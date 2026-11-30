@@ -12,9 +12,10 @@ const MIN_DISTANCE_PX = 70;
 const MAX_DURATION_MS = 600;
 // Ignore touches that start at the very edge so we don't fight the OS back/forward gestures.
 const EDGE_GUARD_PX = 24;
-// Elements that own their own horizontal touch interaction (chart tooltips, inputs, sliders...).
+// Elements that own their own horizontal touch interaction (charts: canvas or SVG with scrub/zoom,
+// inputs, sliders...). Mark anything else with `data-no-swipe`.
 const INTERACTIVE_SELECTOR =
-    'canvas, input, textarea, select, [contenteditable="true"], [role="slider"], [data-no-swipe]';
+    'canvas, svg, input, textarea, select, [contenteditable="true"], [role="slider"], [data-no-swipe]';
 
 function isInHorizontalScroller(target: Element, boundary: Element): boolean {
     for (let el: Element | null = target; el && el !== boundary; el = el.parentElement) {

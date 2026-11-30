@@ -1,0 +1,356 @@
+/*
+ * Chart kit styles (Night glow). Colours come from the --g-* tokens in src/styles/tokens.css.
+ */
+
+.gchart {
+    position: relative;
+    color: var(--g-text);
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+}
+
+.gchart--fill {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+
+.gchart--fill > .gchart-plot {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.gchart-plot {
+    position: relative;
+    /* Vertical page scroll stays native; horizontal drags and pinches belong to the chart. */
+    touch-action: pan-y;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    border-radius: 12px;
+    outline: none;
+    cursor: crosshair;
+}
+
+.gchart-plot--static {
+    cursor: default;
+}
+
+.gchart-plot:focus-visible {
+    box-shadow: 0 0 0 2px var(--g-focus, var(--g-sleep));
+}
+
+.gchart svg {
+    display: block;
+    overflow: visible;
+}
+
+.gchart-overlay {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+}
+
+.gchart-axis text,
+.gchart-axis-text {
+    font-size: 10.5px;
+    fill: var(--g-text-muted);
+    fill-opacity: 0.82;
+    font-variant-numeric: tabular-nums;
+}
+
+.gchart-grid line {
+    stroke: var(--g-border);
+    stroke-width: 1;
+    shape-rendering: crispEdges;
+}
+
+/* Glass tooltip */
+.gchart-tooltip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 7;
+    pointer-events: none;
+    min-width: 112px;
+    max-width: min(260px, calc(100% - 8px));
+    padding: 8px 10px 7px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--g-bg-1) 74%, transparent);
+    border: 1px solid var(--g-border-strong);
+    -webkit-backdrop-filter: blur(var(--g-blur, 16px)) saturate(150%);
+    backdrop-filter: blur(var(--g-blur, 16px)) saturate(150%);
+    box-shadow: 0 12px 32px -10px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    font-size: 12px;
+    line-height: 1.4;
+    will-change: transform;
+}
+
+.gchart-tooltip-title {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--g-text-muted);
+    margin-bottom: 3px;
+    white-space: nowrap;
+}
+
+.gchart-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.gchart-row + .gchart-row {
+    margin-top: 1px;
+}
+
+.gchart-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+}
+
+.gchart-row-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--g-text-muted);
+}
+
+.gchart-row-value {
+    flex: none;
+    font-weight: 600;
+    color: var(--g-text);
+    padding-left: 8px;
+}
+
+.gchart-row--muted .gchart-row-value {
+    font-weight: 500;
+    color: var(--g-text-muted);
+}
+
+/* Legend chips */
+.gchart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.gchart-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 30px;
+    padding: 0 11px;
+    border-radius: var(--g-radius-chip, 999px);
+    border: 1px solid var(--g-border);
+    background: var(--g-surface);
+    color: var(--g-text);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 160ms var(--g-ease, ease), opacity 160ms var(--g-ease, ease), border-color 160ms;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.gchart-chip[aria-pressed='false'] {
+    color: var(--g-text-faint);
+    background: transparent;
+}
+
+.gchart-chip[aria-pressed='false'] .gchart-dot {
+    opacity: 0.35;
+    box-shadow: none;
+}
+
+.gchart-chip:focus-visible,
+.gchart-reset:focus-visible {
+    outline: 2px solid var(--g-focus, var(--g-sleep));
+    outline-offset: 2px;
+}
+
+@media (hover: hover) {
+    .gchart-chip:hover {
+        background: var(--g-surface-hover);
+        border-color: var(--g-border-strong);
+    }
+    .gchart-reset:hover {
+        background: var(--g-surface-hover);
+    }
+}
+
+.gchart-reset {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    z-index: 6;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: var(--g-radius-chip, 999px);
+    border: 1px solid var(--g-border-strong);
+    background: color-mix(in srgb, var(--g-bg-1) 70%, transparent);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    color: var(--g-text);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.gchart-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--g-text-muted);
+    pointer-events: none;
+}
+
+.gchart-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+/* Sleep timeline */
+.gchart-readout {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 30px;
+    margin-bottom: 6px;
+    font-size: 13px;
+    color: var(--g-text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.gchart-readout strong {
+    color: var(--g-text);
+    font-weight: 600;
+}
+
+.gchart-readout-sep {
+    color: var(--g-text-faint);
+}
+
+.gchart-totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 6px;
+    margin-top: 10px;
+}
+
+.gchart-total {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 9px;
+    border-radius: 12px;
+    background: var(--g-surface);
+    border: 1px solid var(--g-border);
+    min-width: 0;
+}
+
+.gchart-total-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--g-text-muted);
+}
+
+.gchart-total-value {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--g-text);
+    white-space: nowrap;
+}
+
+.gchart-total-pct {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--g-text-faint);
+    font-weight: 500;
+}
+
+/* Comparison bars */
+.gchart-cmp {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.gchart-cmp-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+    margin-bottom: 5px;
+}
+
+.gchart-cmp-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--g-text);
+}
+
+.gchart-cmp-sub {
+    color: var(--g-text-faint);
+    font-size: 11.5px;
+    margin-left: 6px;
+}
+
+.gchart-cmp-value {
+    flex: none;
+    font-weight: 600;
+    color: var(--g-text);
+}
+
+.gchart-cmp-ci {
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--g-text-faint);
+    margin-left: 5px;
+}
+
+.gchart-cmp-track {
+    position: relative;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--g-surface);
+    box-shadow: inset 0 0 0 1px var(--g-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .gchart *,
+    .gchart *::before,
+    .gchart *::after {
+        transition-duration: 0ms !important;
+        animation-duration: 0ms !important;
+    }
+}

@@ -2,8 +2,6 @@ import type {
     AuthStatus,
     AutomationConfigUpdate,
     AutomationStatus,
-    ChatMessage,
-    ChatResponse,
     DashboardConfig,
     DayData,
     MessageResponse,
@@ -13,7 +11,7 @@ import type {
     SchemaResponse,
 } from '@/types/api';
 
-export type { AutomationStatus, ChatMessage } from '@/types/api';
+export type { AutomationStatus } from '@/types/api';
 
 /** Dispatched on `window` whenever the backend says the caller isn't authenticated. */
 export const AUTH_REQUIRED_EVENT = 'cracked-oura:auth-required';
@@ -63,7 +61,7 @@ export function errorMessage(err: unknown, fallback = 'Something went wrong.'): 
     return fallback;
 }
 
-interface RequestOptions {
+export interface RequestOptions {
     method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
     /** JSON-serialised into the body. */
     json?: unknown;
@@ -111,7 +109,7 @@ async function parseBody(res: Response): Promise<unknown> {
 }
 
 /** Single entry point for every backend call. Paths are relative (`/api/...`). */
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const { json, body, signal, notifyOn401 = true } = options;
     const method = options.method ?? (json !== undefined || body ? 'POST' : 'GET');
 
@@ -228,7 +226,5 @@ export const api = {
     saveLayout: (layout: DashboardConfig) =>
         request<MessageResponse>('/api/dashboard', { json: layout }),
 
-    // --- Chat ---
-    sendChatMessage: (message: string, history: ChatMessage[], context?: unknown) =>
-        request<ChatResponse>('/api/advisor/chat', { json: { message, history, context } }),
+    // The advisor has its own client: src/lib/advisor-api.ts.
 };

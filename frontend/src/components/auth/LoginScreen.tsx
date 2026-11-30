@@ -73,7 +73,7 @@ export function LoginScreen({ notice, onSuccess, onSetupRequired }: LoginScreenP
             footer={
                 <>
                     Forgot your password? On the computer running Cracked Oura, run{' '}
-                    <code className="whitespace-nowrap rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    <code className="whitespace-nowrap rounded-md bg-white/[0.07] px-1.5 py-0.5 font-mono text-[11px] text-glow-text">
                         python -m backend.src.cli set-password
                     </code>
                 </>

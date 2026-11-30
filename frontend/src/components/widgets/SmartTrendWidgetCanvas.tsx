@@ -1,13 +1,15 @@
-import { useState, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useMultiOuraQuery } from '@/hooks/useMultiOuraQuery';
 import { TrendChartCanvas } from './TrendChartCanvas';
 import { BarChartCanvas } from './BarChartCanvas';
 import { TableWidget } from './TableWidget';
 import type { WidgetInstance } from '@/types';
 import { subDays, subYears, format } from 'date-fns';
+import { SleepTimeline, type HypnogramPoint, type Point } from '@/components/charts';
 
 import { isIntradayKey } from "@/lib/utils";
 import { aggregateDailySeries, normalizeTimeSeriesData, pickAutoAggregationInterval } from '@/lib/data-processing';
+import { isHypnogramKey, stageFromCode } from './chartAdapters';
 
 interface SmartTrendWidgetCanvasProps {
     widget: WidgetInstance;
@@ -15,6 +17,16 @@ interface SmartTrendWidgetCanvasProps {
 
     chartType?: 'area' | 'bar' | 'table';
     onUpdate?: (updates: Partial<WidgetInstance>) => void;
+}
+
+const FIVE_MIN = 5 * 60 * 1000;
+
+function addMinutes(t: string, ms: number): string {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(t);
+    if (!m) return t;
+    const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + ms);
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
 export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: SmartTrendWidgetCanvasProps) {
@@ -34,7 +46,8 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
         }
 
         const rangeType = widget.config.dateRange?.type || 'default';
-        const today = new Date().toISOString().split('T')[0];
+        // Local calendar day (not UTC): evenings west of UTC must not jump to tomorrow.
+        const today = format(new Date(), 'yyyy-MM-dd');
 
         switch (rangeType) {
             case 'custom':
@@ -44,14 +57,7 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
                 };
             case 'relative': {
                 const { value, unit, anchor } = widget.config.dateRange || {};
-
-                let end;
-                if (anchor === 'selected_date') {
-                    end = new Date(date);
-                } else {
-                    // Always use today (start of day) as anchor
-                    end = new Date(today);
-                }
+                const end = anchor === 'selected_date' ? new Date(date) : new Date(today);
 
                 if (value && unit) {
                     let start = end;
@@ -84,7 +90,7 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
                 // Default to last 7 days relative to today for new widgets
                 return { startDate: format(subDays(new Date(today), 7), 'yyyy-MM-dd'), endDate: today };
         }
-    }, [widget.config.dateRange, date, widget.config.dataKey]);
+    }, [widget.config.dateRange, date, widget.config.dataKey, chartType]);
 
     // Determine keys to fetch
     const keysToFetch = useMemo(() => {
@@ -96,26 +102,22 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
 
     const { data, loading, error } = useMultiOuraQuery(keysToFetch, startDate, endDate);
 
-    // Intraday Logic (Simplified for Canvas Test)
-    const [selectedDayIndex] = useState<number | null>(null);
-
     const processedData = useMemo(() => {
         if (keysToFetch.length === 0) return { data: [], isIntraday: false };
 
         const primaryKey = keysToFetch[0];
-        // Heuristic: If we are plotting sleep (hypnogram or detailed sleep), we want the chart
-        // to only show the "in-bed" period, not the full 24h day with empty space.
-        // Passing undefined for start/end lets normalizeTimeSeriesData use the data's own timestamps.
+        // Sleep detail series (hypnogram, sleep HR/HRV) only cover the time in bed: let the data's
+        // own timestamps set the range instead of the whole calendar day.
         const isSleepDetailed = (primaryKey.includes('sleep') || primaryKey.includes('hypnogram')) && isIntradayKey(primaryKey);
 
         return normalizeTimeSeriesData(
             data,
             primaryKey,
-            selectedDayIndex,
+            null,
             isSleepDetailed ? undefined : startDate,
             isSleepDetailed ? undefined : endDate
         );
-    }, [data, selectedDayIndex, keysToFetch, startDate, endDate]);
+    }, [data, keysToFetch, startDate, endDate]);
 
     const aggregatedData = useMemo(() => {
         if (!processedData.data.length) return processedData;
@@ -132,6 +134,31 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
             data: aggregateDailySeries(processedData.data, keysToFetch, interval, 'avg')
         };
     }, [processedData, keysToFetch, widget.config.dateRange?.type]);
+
+    // Hypnogram widgets render as the interactive sleep timeline, with HR / HRV overlaid when
+    // the widget also selects those series.
+    const night = useMemo(() => {
+        const primaryKey = keysToFetch[0];
+        if (!primaryKey || !isHypnogramKey(primaryKey) || !processedData.isIntraday) return null;
+        const hypnogram: HypnogramPoint[] = [];
+        for (const p of processedData.data) {
+            const stage = stageFromCode(p.value);
+            if (stage) hypnogram.push({ t: p.date, stage });
+        }
+        if (!hypnogram.length) return null;
+        const overlay = (match: (k: string) => boolean): Point[] | undefined => {
+            const key = keysToFetch.slice(1).find(match);
+            if (!key) return undefined;
+            return normalizeTimeSeriesData(data, key).data.map(p => ({ t: p.date, v: typeof p.value === 'number' ? p.value : null }));
+        };
+        return {
+            hypnogram,
+            heartRate: overlay(k => /hr_data|heart_rate/i.test(k) && !/hrv/i.test(k)),
+            hrv: overlay(k => /hrv/i.test(k)),
+            start: hypnogram[0].t,
+            end: addMinutes(hypnogram[hypnogram.length - 1].t, FIVE_MIN),
+        };
+    }, [keysToFetch, processedData, data]);
 
     if (keysToFetch.length === 0) {
         return (
@@ -154,7 +181,19 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
         );
     }
 
-
+    if (night && chartType !== 'table') {
+        return (
+            <div className="h-full overflow-y-auto overflow-x-hidden">
+                <SleepTimeline
+                    hypnogram={night.hypnogram}
+                    heartRate={night.heartRate}
+                    hrv={night.hrv}
+                    start={night.start}
+                    end={night.end}
+                />
+            </div>
+        );
+    }
 
     return (
         <div className="h-full flex flex-col relative group">
@@ -163,7 +202,7 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
                     data={aggregatedData.data}
                     dataKey={keysToFetch[0]}
                     categoryKey="date"
-                    color={widget.config.color || '#8AB4F8'}
+                    color={widget.config.color}
                 />
             ) : chartType === 'table' ? (
                 <TableWidget
@@ -177,7 +216,7 @@ export function SmartTrendWidgetCanvas({ widget, date, chartType = 'area' }: Sma
                     dataKey={keysToFetch[0]}
                     dataKeys={keysToFetch}
                     title={widget.title}
-                    color={widget.config.color || '#8AB4F8'}
+                    color={widget.config.color || ''}
                     showPoints={widget.config.showPoints}
                 />
             )}

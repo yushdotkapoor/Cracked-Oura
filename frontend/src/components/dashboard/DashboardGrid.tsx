@@ -1,4 +1,3 @@
-import { useState, useEffect } from 'react';
 import { format } from 'date-fns';
 import RGL, { WidthProvider, type Layout, type LayoutItem } from 'react-grid-layout/legacy';
 import 'react-grid-layout/css/styles.css';
@@ -12,6 +11,8 @@ import { useIsDesktop } from '@/hooks/useMediaQuery';
 import { DateRangeSelector } from './DateRangeSelector';
 
 import { ErrorBoundary } from '../ErrorBoundary';
+import { EmptyState, GlassCard } from '@/components/glow';
+import { LayoutDashboard } from 'lucide-react';
 
 const GridLayout = WidthProvider(RGL);
 
@@ -22,6 +23,8 @@ const MARGIN = 16;
 const MOBILE_MIN_HEIGHT_COMPACT = 160; // score / metric
 const MOBILE_MIN_HEIGHT_CHART = 260;
 const MOBILE_MAX_HEIGHT = 640;
+// Padding inside the dashed edit frame (offset by a matching negative margin).
+const EDIT_PADDING = 12;
 
 interface DashboardGridProps {
     widgets: WidgetInstance[];
@@ -66,12 +69,6 @@ export function DashboardGrid({
 }: DashboardGridProps) {
     const isDesktop = useIsDesktop();
 
-    // Fix for RGL mounting issue
-    const [mounted, setMounted] = useState(false);
-    useEffect(() => setMounted(true), []);
-
-    if (!mounted) return null;
-
     const renderCard = (widget: WidgetInstance, editing: boolean) => {
         // This ensures the button is always visible for charts that support it, INCLUDING intraday ones (so user can pick "Selected Day")
         const supportsDateRange = widget.type === 'trend' || widget.type === 'bar';
@@ -112,10 +109,14 @@ export function DashboardGrid({
 
         if (items.length === 0) {
             return (
-                <div className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
-                    <span className="font-medium">No widgets on this dashboard yet</span>
-                    <span className="text-xs">Add and arrange widgets from a larger screen with "Edit Layout".</span>
-                </div>
+                <GlassCard>
+                    <EmptyState
+                        icon={<LayoutDashboard />}
+                        tone="hrv"
+                        title="No widgets yet"
+                        body={'Add and arrange widgets from a larger screen with "Edit layout".'}
+                    />
+                </GlassCard>
             );
         }
 
@@ -134,8 +135,28 @@ export function DashboardGrid({
         );
     }
 
+    if (!isEditing && widgets.length === 0) {
+        return (
+            <GlassCard>
+                <EmptyState
+                    icon={<LayoutDashboard />}
+                    tone="hrv"
+                    title="This dashboard is empty"
+                    body={'Choose "Edit layout", then "Add widget" to put charts and scores here.'}
+                />
+            </GlassCard>
+        );
+    }
+
+    // Edit mode draws a dashed frame around the grid; the negative margin keeps the
+    // cards exactly where they sit outside edit mode.
     return (
-        <div className={cn("w-full", isEditing && "bg-secondary/10 rounded-xl border border-dashed border-secondary/50")}>
+        <div
+            className={cn(
+                "w-full",
+                isEditing && "-m-3 w-[calc(100%+1.5rem)] min-h-[240px] rounded-[26px] border border-dashed border-glow-accent/35 bg-glow-accent/[0.03]"
+            )}
+        >
             {isEditing ? (
                 <GridLayout
                     className="layout"
@@ -146,8 +167,10 @@ export function DashboardGrid({
                     isResizable={isEditing}
                     onLayoutChange={onLayoutChange}
                     margin={[MARGIN, MARGIN]}
-                    containerPadding={[16, 16]}
+                    containerPadding={[EDIT_PADDING, EDIT_PADDING]}
                     draggableHandle=".drag-handle"
+                    // Render the grid only once its real width is known (no first-frame jump).
+                    measureBeforeMount
                 >
                     {widgets.map((widget) => {
                         const layoutItem = layout.find(l => l.i === widget.id);
@@ -162,7 +185,7 @@ export function DashboardGrid({
                 </GridLayout >
             ) : (
                 <div
-                    className="grid grid-cols-12 gap-4 p-4"
+                    className="grid grid-cols-12 gap-4"
                     style={{
                         gridAutoRows: `${ROW_HEIGHT}px`
                     }}

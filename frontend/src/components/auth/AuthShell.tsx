@@ -1,7 +1,7 @@
-import { forwardRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { forwardRef, useState, type ComponentProps, type CSSProperties, type ReactNode } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { AlertCircle, Eye, EyeOff, Info } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 
@@ -12,27 +12,78 @@ interface AuthShellProps {
     footer?: ReactNode;
 }
 
-/** Centered, phone-friendly card used by the login, setup and startup screens. */
+/** The Night glow background for screens outside the app shell (sign-in, startup). */
+export function AuthBackdrop() {
+    return (
+        <div className="glow-backdrop" aria-hidden="true">
+            <div
+                className="glow-aurora"
+                style={{ '--aurora-a': 'var(--g-sleep)', '--aurora-b': 'var(--g-readiness)' } as CSSProperties}
+            />
+        </div>
+    );
+}
+
+/** The logo inside three glowing score arcs (sleep, readiness, activity) that draw in once. */
+function BrandMark() {
+    const reduceMotion = useReducedMotion();
+    const rings = [
+        { r: 52, color: 'var(--g-sleep)', length: 0.78, delay: 0.05 },
+        { r: 44, color: 'var(--g-readiness)', length: 0.64, delay: 0.15 },
+        { r: 36, color: 'var(--g-activity)', length: 0.5, delay: 0.25 },
+    ];
+    return (
+        <div className="relative h-[120px] w-[120px]" aria-hidden="true">
+            <div className="absolute inset-6 rounded-full bg-glow-accent/25 blur-2xl" />
+            <svg viewBox="0 0 120 120" className="absolute inset-0 -rotate-90 overflow-visible">
+                {rings.map(ring => (
+                    <g key={ring.r}>
+                        <circle cx="60" cy="60" r={ring.r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="3" />
+                        <motion.circle
+                            cx="60"
+                            cy="60"
+                            r={ring.r}
+                            fill="none"
+                            stroke={ring.color}
+                            strokeWidth="3"
+                            strokeLinecap="round"
+                            style={{ filter: `drop-shadow(0 0 4px ${ring.color})` }}
+                            initial={{ pathLength: reduceMotion ? ring.length : 0 }}
+                            animate={{ pathLength: ring.length }}
+                            transition={{ duration: 1.4, ease: [0.22, 1, 0.36, 1], delay: ring.delay }}
+                        />
+                    </g>
+                ))}
+            </svg>
+            <img
+                src="icon.png"
+                alt=""
+                className="absolute left-1/2 top-1/2 h-12 w-12 -translate-x-1/2 -translate-y-1/2 rounded-[14px] border border-white/10"
+            />
+        </div>
+    );
+}
+
+/** Centered, phone-friendly glass card used by the login, setup and startup screens. */
 export function AuthShell({ title, description, children, footer }: AuthShellProps) {
     return (
-        <main className="flex min-h-dvh w-full items-center justify-center bg-background px-4 py-10 text-foreground">
+        <main className="relative flex min-h-dvh w-full items-center justify-center px-4 pb-[calc(env(safe-area-inset-bottom)+2.5rem)] pt-[calc(env(safe-area-inset-top)+2.5rem)] text-glow-text">
+            <AuthBackdrop />
             <div className="w-full max-w-sm">
-                <div className="mb-6 flex flex-col items-center gap-3 text-center">
-                    <img src="icon.png" alt="" className="h-14 w-14 rounded-2xl shadow-sm" />
-                    <span className="text-lg font-semibold tracking-tight">Cracked Oura</span>
+                <div className="mb-7 flex flex-col items-center gap-3 text-center">
+                    <BrandMark />
+                    <span className="text-lg font-semibold tracking-[-0.015em]">Cracked Oura</span>
                 </div>
-                <Card className="shadow-lg">
+                <div className="glass glass-glow p-5 sm:p-6" style={{ '--glow-color': 'var(--g-sleep)' } as CSSProperties}>
                     {(title || description) && (
-                        <CardHeader className="space-y-2 p-5 sm:p-6">
-                            {title && <CardTitle className="text-xl">{title}</CardTitle>}
-                            {description && <CardDescription>{description}</CardDescription>}
-                        </CardHeader>
+                        <div className="mb-5 space-y-1.5">
+                            {title && <h1 className="text-xl font-semibold tracking-[-0.015em]">{title}</h1>}
+                            {description && <div className="text-sm leading-relaxed text-glow-muted">{description}</div>}
+                        </div>
                     )}
-                    <CardContent className={cn('p-5 sm:p-6', (title || description) && 'pt-0 sm:pt-0')}>
-                        {children}
-                    </CardContent>
-                </Card>
-                {footer && <div className="mt-6 text-center text-xs leading-relaxed text-muted-foreground">{footer}</div>}
+                    {children}
+                </div>
+                {footer && <div className="mt-6 text-center text-xs leading-relaxed text-glow-muted">{footer}</div>}
             </div>
         </main>
     );
@@ -57,7 +108,7 @@ export const PasswordInput = forwardRef<HTMLInputElement, PasswordInputProps>(({
             <button
                 type="button"
                 onClick={() => setVisible(v => !v)}
-                className="absolute right-1 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="absolute right-1 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-lg text-glow-muted transition-colors hover:text-glow-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-glow-accent/70"
                 aria-label={visible ? 'Hide password' : 'Show password'}
                 aria-pressed={visible}
             >
@@ -73,7 +124,7 @@ export function FormMessage({ kind = 'error', children }: { kind?: 'error' | 'in
     return (
         <Alert
             variant={kind === 'error' ? 'destructive' : 'default'}
-            className={cn('py-3', kind === 'error' && 'dark:text-red-400 dark:[&>svg]:text-red-400')}
+            className={cn('py-3', kind === 'info' && 'border-glow-accent/25 bg-glow-accent/[0.06] [&>svg]:text-glow-accent')}
         >
             <Icon className="h-4 w-4" />
             <AlertDescription>{children}</AlertDescription>

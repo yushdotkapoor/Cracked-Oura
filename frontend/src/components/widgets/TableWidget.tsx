@@ -2,8 +2,10 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { format, parseISO } from "date-fns";
 import { cn } from "@/lib/utils";
 
+type Row = Record<string, unknown>;
+
 interface TableWidgetProps {
-    data: any[];
+    data: ReadonlyArray<Row>;
     dataKeys: string[];
     selectedDate?: string;
 }
@@ -14,7 +16,7 @@ export function TableWidget({ data, dataKeys, selectedDate }: TableWidgetProps) 
         if (!selectedDate) return true; // Fallback to first if no date
 
         // Check timestamp match
-        if (row.timestamp) {
+        if (typeof row.timestamp === 'string' && row.timestamp) {
             const rowDate = row.timestamp.split('T')[0];
             return rowDate === selectedDate;
         }
@@ -40,9 +42,12 @@ export function TableWidget({ data, dataKeys, selectedDate }: TableWidgetProps) 
         : Object.keys(selectedRow).filter(k => !['timestamp', 'date', 'day', 'id'].includes(k));
 
     // Helper to get nested value
-    const getValue = (obj: any, path: string) => {
+    const getValue = (obj: Row, path: string): unknown => {
         if (obj[path] !== undefined) return obj[path];
-        return path.split('.').reduce((acc, part) => acc && acc[part], obj);
+        return path.split('.').reduce<unknown>(
+            (acc, part) => (acc && typeof acc === 'object' ? (acc as Row)[part] : undefined),
+            obj,
+        );
     };
 
     // Helper to format key to Title Case
@@ -65,17 +70,15 @@ export function TableWidget({ data, dataKeys, selectedDate }: TableWidgetProps) 
     };
 
     // Helper to format time (ISO -> HH:mm)
+    // Wall-clock time as written (the stored offset is the local one): no time-zone conversion.
     const formatTime = (isoString: string) => {
         if (!isoString) return '-';
-        try {
-            return format(parseISO(isoString), 'HH:mm');
-        } catch {
-            return isoString;
-        }
+        const m = /T(\d{2}):(\d{2})/.exec(isoString);
+        return m ? `${m[1]}:${m[2]}` : isoString;
     };
 
     // Helper to format value based on key context
-    const formatValue = (val: any, key: string) => {
+    const formatValue = (val: unknown, key: string): string => {
         const k = key.toLowerCase();
 
         if (val === null || val === undefined) return '-';
@@ -108,7 +111,7 @@ export function TableWidget({ data, dataKeys, selectedDate }: TableWidgetProps) 
             return val.toLocaleString(undefined, { maximumFractionDigits: 2 });
         }
 
-        return val.toString();
+        return String(val);
     };
 
     return (

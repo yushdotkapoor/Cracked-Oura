@@ -1,0 +1,102 @@
+/*
+ * Night glow design tokens. Owned by the design-system work; other code uses these names
+ * (CSS: var(--g-sleep); Tailwind: text-glow-sleep, bg-glow-surface, ...). Hex values so they
+ * also work as SVG fills and canvas colours. Values may be tuned; names must not change.
+ *
+ * The app is dark only. Text colours are checked for WCAG AA (>= 4.5:1) against the
+ * background and the glass surfaces: --g-text 12:1+, --g-text-muted 5.6:1+, --g-text-faint 4.6:1+.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Background: deep navy gradient (0 = darkest, 2 = the lit "horizon" tone) */
+  --g-bg-0: #06070f;
+  --g-bg-1: #0a0d1c;
+  --g-bg-2: #161b3d;
+
+  /* Frosted-glass surfaces (translucent, on top of the background) */
+  --g-surface: rgba(255, 255, 255, 0.04);
+  --g-surface-strong: rgba(255, 255, 255, 0.07);
+  --g-surface-hover: rgba(255, 255, 255, 0.09);
+  --g-border: rgba(255, 255, 255, 0.08);
+  --g-border-strong: rgba(255, 255, 255, 0.16);
+
+  /* Text */
+  --g-text: #e8eaf6;
+  --g-text-muted: #9aa0c0;
+  --g-text-faint: #8a90b4;
+
+  /* Score families: base colour + gradient end */
+  --g-sleep: #8b7cff;
+  --g-sleep-2: #5b8cff;
+  --g-readiness: #2dd4bf;
+  --g-readiness-2: #22d3ee;
+  --g-activity: #fbbf24;
+  --g-activity-2: #fb7185;
+
+  /* Individual signals */
+  --g-hrv: #60a5fa;
+  --g-hr: #f87171;
+  --g-temp: #fb923c;
+  --g-steps: #fbbf24;
+  --g-breath: #a78bfa;
+  --g-spo2: #38bdf8;
+
+  /* Status */
+  --g-good: #34d399;
+  --g-bad: #f87171;
+  --g-warn: #fbbf24;
+  --g-neutral: #9aa0c0;
+
+  /* Sleep stages (hypnogram) */
+  --g-stage-deep: #5b5bd6;
+  --g-stage-light: #7c9cff;
+  --g-stage-rem: #22d3ee;
+  --g-stage-awake: #f472b6;
+
+  /* Shape and effects */
+  --g-radius-card: 20px;
+  --g-radius-chip: 999px;
+  --g-blur: 16px;
+  --g-glow-alpha: 0.35;
+  --g-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --g-duration: 420ms;
+
+  /* --- Additions (also safe to use from other code) --------------------------------- */
+
+  /* Brand accent (buttons, focus, active nav). White text on --g-accent-strong/-2 is >= 4.6:1. */
+  --g-accent: #8b7cff;
+  --g-accent-strong: #6d5df2;
+  --g-accent-2: #5466ea;
+  --g-focus: rgba(139, 124, 255, 0.6);
+
+  /* Opaque stand-ins for glass where translucency would be unreadable or too costly. */
+  --g-surface-solid: #10132a;
+  --g-surface-raised: rgba(18, 22, 46, 0.86);
+  --g-surface-raised-solid: #12162e;
+
+  /* Glass lighting */
+  --g-highlight: rgba(255, 255, 255, 0.07);
+  --g-shadow-card: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 16px 40px -24px rgba(0, 0, 0, 0.7);
+  --g-shadow-float: inset 0 1px 0 0 rgba(255, 255, 255, 0.07), 0 28px 70px -24px rgba(0, 0, 0, 0.8);
+
+  /* Motion */
+  --g-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --g-duration-fast: 180ms;
+
+  /* App shell metrics */
+  --g-sidebar-w: 232px;
+  --g-sidebar-w-compact: 76px;
+  --g-tabbar-h: 64px;
+  --g-safe-top: env(safe-area-inset-top, 0px);
+  --g-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --g-safe-left: env(safe-area-inset-left, 0px);
+  --g-safe-right: env(safe-area-inset-right, 0px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --g-duration: 0ms;
+    --g-duration-fast: 0ms;
+  }
+}

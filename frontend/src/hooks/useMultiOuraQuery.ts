@@ -1,70 +1,62 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
-import { api } from "@/lib/api";
+import { api, isAbortError } from '@/lib/api';
 
-interface QueryResult {
-    date: string;
-    value: any;
-}
+/** One merged row per date: `date`, `timestamp` and one key per requested path. */
+export type MergedRow = { date: string; timestamp: string } & Record<string, unknown>;
 
+/** Fetches several `/api/query` paths in parallel and merges them by date (oldest first). */
 export function useMultiOuraQuery(paths: string[], startDate?: string, endDate?: string) {
-    const [data, setData] = useState<any[]>([]);
+    const [data, setData] = useState<MergedRow[]>([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    // A stable key so callers can pass a fresh array every render.
+    const pathsKey = useMemo(() => JSON.stringify(paths ?? []), [paths]);
 
     useEffect(() => {
-        if (!paths || paths.length === 0) {
-            setData([]);
-            return;
-        }
+        const list = JSON.parse(pathsKey) as string[];
+        let cancelled = false;
 
         const fetchData = async () => {
+            if (list.length === 0) {
+                setData([]);
+                return;
+            }
             setLoading(true);
             setError(null);
             try {
-
-                // Fetch all paths in parallel
-                const promises = paths.map(async (path) => {
-                    const data = await api.getQuery(path, startDate, endDate);
-                    return { path, data: data as QueryResult[] };
-                });
-
-                const results = await Promise.all(promises);
-
-                // Merge data by date
-                const mergedMap = new Map<string, any>();
-
-                results.forEach(({ path, data }) => {
-                    data.forEach(item => {
-                        const dateKey = item.date;
-                        if (!mergedMap.has(dateKey)) {
-                            mergedMap.set(dateKey, {
-                                date: dateKey,
-                                timestamp: dateKey // Ensure timestamp exists for charts
-                            });
-                        }
-                        const entry = mergedMap.get(dateKey);
-
-                        entry[path] = item.value;
-                    });
-                });
-
-                // Convert map to array and sort by date
-                const mergedArray = Array.from(mergedMap.values()).sort((a, b) =>
-                    new Date(a.date).getTime() - new Date(b.date).getTime()
+                const results = await Promise.all(
+                    list.map(async path => ({ path, rows: await api.getQuery<unknown>(path, startDate, endDate) })),
                 );
-
-                setData(mergedArray);
+                const merged = new Map<string, MergedRow>();
+                for (const { path, rows } of results) {
+                    for (const item of rows) {
+                        let entry = merged.get(item.date);
+                        if (!entry) {
+                            entry = { date: item.date, timestamp: item.date };
+                            merged.set(item.date, entry);
+                        }
+                        entry[path] = item.value;
+                    }
+                }
+                const sorted = Array.from(merged.values()).sort(
+                    (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+                );
+                if (!cancelled) setData(sorted);
             } catch (err) {
+                if (cancelled || isAbortError(err)) return;
                 setError(err instanceof Error ? err.message : 'Unknown error');
-                console.error("Multi Query Error:", err);
+                console.error('Multi Query Error:', err);
             } finally {
-                setLoading(false);
+                if (!cancelled) setLoading(false);
             }
         };
 
-        fetchData();
-    }, [JSON.stringify(paths), startDate, endDate]);
+        void fetchData();
+        return () => {
+            cancelled = true;
+        };
+    }, [pathsKey, startDate, endDate]);
 
     return { data, loading, error };
 }

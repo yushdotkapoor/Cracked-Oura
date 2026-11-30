@@ -12,7 +12,7 @@ import {
 import { clearStoredChatHistory } from '@/hooks/useChat';
 import type { AuthStatus } from '@/types/api';
 import { AuthContext, type AuthContextValue } from './auth-context';
-import { AuthShell } from './AuthShell';
+import { AuthBackdrop, AuthShell } from './AuthShell';
 import { LoginScreen } from './LoginScreen';
 import { SetupScreen } from './SetupScreen';
 
@@ -148,8 +148,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
             );
         default:
             return (
-                <div className="flex min-h-dvh items-center justify-center bg-background" role="status" aria-label="Loading">
-                    <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+                <div className="flex min-h-dvh items-center justify-center" role="status" aria-label="Loading">
+                    <AuthBackdrop />
+                    <Loader2 className="h-6 w-6 animate-spin text-glow-muted" />
                 </div>
             );
     }
@@ -161,10 +162,10 @@ function StartingScreen({ attempts, onRetry }: { attempts: number; onRetry: () =
     return (
         <AuthShell>
             <div className="flex flex-col items-center gap-4 py-4 text-center" role="status" aria-live="polite">
-                <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+                <Loader2 className="h-8 w-8 animate-spin text-glow-accent" />
                 <div className="space-y-1.5">
-                    <p className="text-base font-medium">Starting Cracked Oura…</p>
-                    <p className="text-sm text-muted-foreground">
+                    <p className="text-base font-semibold">Starting Cracked Oura…</p>
+                    <p className="text-sm text-glow-muted">
                         {stuck
                             ? "Still can't reach the server. Make sure Cracked Oura is running; we'll keep trying."
                             : slow

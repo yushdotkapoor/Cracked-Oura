@@ -417,3 +417,120 @@ def test_legacy_status_mapping(tmp_path, monkeypatch, legacy_status, state):
     monkeypatch.setenv("CRACKED_OURA_DATA_DIR", str(tmp_path))
     (tmp_path / "oura_config.json").write_text(json.dumps({"status": legacy_status}), encoding="utf-8")
     assert ConfigManager().get_config()["state"] == state
+
+
+# --- Export still being prepared after the in-browser wait ---
+
+
+class SlowExportAutomator(FakeAutomator):
+    """Oura hasn't finished the export: the request flow times out, downloads find nothing until `ready`."""
+
+    def __init__(self):
+        super().__init__()
+        self.ready = False
+        self.export_wait_timed_out = False
+
+    async def request_new_export_and_download(self, save_dir):
+        self.calls.append("request_new_export_and_download")
+        self.export_wait_timed_out = True
+        return None
+
+    async def download_existing_export(self, save_dir):
+        self.calls.append("download_existing_export")
+        if not self.ready:
+            return None
+        return await self._export(save_dir)
+
+
+def _pending_fields():
+    cfg = config_manager.get_config()
+    return cfg.get("export_pending_since"), cfg.get("export_last_check")
+
+
+@pytest.fixture
+def clear_pending():
+    config_manager.set_state("idle", "", export_pending_since=None, export_last_check=None)
+    yield
+    config_manager.set_state("idle", "", export_pending_since=None, export_last_check=None)
+
+
+def test_export_timeout_is_pending_not_an_error(clear_pending):
+    automator = SlowExportAutomator()
+    service = make_service(automator)
+    run(_start_and_wait(service))
+    status = service.status()
+    assert status["state"] == "idle"
+    assert status["last_error"] is None
+    assert "still preparing" in status["message"]
+    since, last = _pending_fields()
+    assert since and last
+
+
+def test_scheduler_follows_up_every_30_minutes_until_the_export_is_ready(clear_pending):
+    automator = SlowExportAutomator()
+    ingest = FakeIngest()
+    service = make_service(automator, ingest)
+    run(_start_and_wait(service))
+    since, _ = _pending_fields()
+    t0 = datetime.fromisoformat(since)
+
+    async def tick(now):
+        started = await service.scheduler_tick(now=now)
+        await service.wait()
+        return started
+
+    # Too soon after the last check: nothing happens; no new export is requested.
+    assert run(tick(t0 + timedelta(minutes=10))) is False
+    # 30 minutes later: download-only check, still not ready -> stays pending, not an error.
+    assert run(tick(t0 + timedelta(minutes=31))) is True
+    assert service.status()["state"] == "idle" and service.status()["last_error"] is None
+    assert _pending_fields()[0] == since
+    # Next check finds the export and imports it; pending is cleared and today counts as synced.
+    automator.ready = True
+    assert run(tick(t0 + timedelta(minutes=62))) is True
+    assert service.status()["state"] == "completed"
+    assert _pending_fields() == (None, None)
+    assert len(ingest.paths) == 1
+    assert automator.calls.count("request_new_export_and_download") == 1
+    assert config_manager.get_config()["last_scheduled_date"] == datetime.now().date().isoformat()
+
+
+def test_daily_sync_does_not_request_a_new_export_while_one_is_pending(clear_pending):
+    automator = SlowExportAutomator()
+    service = make_service(automator)
+    stamp = _today_at(12).isoformat(timespec="seconds")
+    config_manager.set_state("idle", "", export_pending_since=stamp, export_last_check=stamp)
+    assert run(service.scheduler_tick(now=_today_at(12, 5))) is False  # past 11:00, but pending
+    assert "request_new_export_and_download" not in automator.calls
+
+
+def test_pending_export_expires_after_24_hours(clear_pending):
+    automator = SlowExportAutomator()
+    service = make_service(automator)
+    stamp = _today_at(9).isoformat(timespec="seconds")
+    config_manager.set_state("idle", "", export_pending_since=stamp, export_last_check=stamp)
+    assert run(service.scheduler_tick(now=_today_at(9, 1, days=1))) is False
+    status = service.status()
+    assert status["state"] == "error" and "24 hours" in status["last_error"]
+    assert _pending_fields() == (None, None)
+    assert automator.calls == []
+
+
+def test_a_manual_sync_replaces_the_pending_export(clear_pending):
+    automator = FakeAutomator()
+    service = make_service(automator)
+    stamp = _today_at(9).isoformat(timespec="seconds")
+    config_manager.set_state("idle", "", export_pending_since=stamp, export_last_check=stamp)
+    run(_start_and_wait(service))
+    assert service.status()["state"] == "completed"
+    assert _pending_fields() == (None, None)
+
+
+def test_a_manual_sync_counts_as_todays_scheduled_sync():
+    automator = FakeAutomator()
+    service = make_service(automator)
+    run(_start_and_wait(service))  # manual "Sync now" in the afternoon
+    assert config_manager.get_config()["last_scheduled_date"] == datetime.now().date().isoformat()
+    # The scheduler must not start a second sync (and a second export request / code email) today.
+    assert run(service.scheduler_tick(now=_today_at(23, 0))) is False
+    assert automator.calls.count("request_new_export_and_download") == 1

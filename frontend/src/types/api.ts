@@ -114,24 +114,4 @@ export interface DashboardConfig {
     layout?: Dashboard['layout'];
 }
 
-// --- Advisor chat -------------------------------------------------------------
-
-export interface AdvisorThought {
-    step: number;
-    type: string; // 'tool_call' | 'tool_result' | 'error'
-    tool?: string;
-    /** Tool input: named params, or a bare string for single-input tools. */
-    params?: Record<string, unknown> | string;
-    content?: string;
-}
-
-export interface ChatMessage {
-    role: 'user' | 'assistant';
-    content: string;
-    thoughts?: AdvisorThought[];
-}
-
-export interface ChatResponse {
-    response: string;
-    thoughts?: AdvisorThought[];
-}
+// The advisor's types live with its client: src/lib/advisor-api.ts.

@@ -15,18 +15,20 @@ import {
     Battery,
     Thermometer,
     Flame,
-    Tag
+    Tag,
+    type LucideIcon
 } from 'lucide-react';
+import type { SchemaResponse } from '@/types/api';
 
 // --- Types ---
 interface SchemaNode {
-    icon?: any;
+    icon?: LucideIcon;
     fields?: string[];
     children?: Record<string, SchemaNode>;
 }
 
 // --- Constants ---
-const ICON_MAP: Record<string, any> = {
+const ICON_MAP: Record<string, LucideIcon> = {
     sleep: Moon,
     activity: Activity,
     readiness: Zap,
@@ -43,7 +45,7 @@ const ICON_MAP: Record<string, any> = {
     tag: Tag
 };
 
-const JSON_HINTS: Record<string, Record<string, any>> = {
+const JSON_HINTS: Record<string, Record<string, SchemaNode | string[]>> = {
     sleep: {
         contributors: {
             fields: ['deep_sleep', 'efficiency', 'latency', 'rem_sleep', 'restfulness', 'timing', 'total_sleep']
@@ -90,7 +92,9 @@ function FieldNode({ name, node, pathPrefix, onSelect, selectedPath, selectedPat
                 {hasChildren ? (
                     <button
                         onClick={toggle}
-                        className="p-1 hover:bg-accent rounded-sm text-muted-foreground"
+                        className="rounded-md p-1 text-glow-muted hover:bg-white/[0.07] hover:text-glow-text"
+                        aria-label={isExpanded ? `Collapse ${name}` : `Expand ${name}`}
+                        aria-expanded={isExpanded}
                     >
                         {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                     </button>
@@ -105,11 +109,11 @@ function FieldNode({ name, node, pathPrefix, onSelect, selectedPath, selectedPat
                         }
                     }}
                     className={cn(
-                        "flex-1 flex items-center gap-2 p-1.5 text-sm font-medium rounded-sm transition-colors text-left",
-                        !hasChildren && "hover:bg-accent/50",
+                        "flex-1 flex items-center gap-2 p-1.5 text-sm font-medium rounded-lg transition-colors text-left",
+                        !hasChildren && "hover:bg-white/[0.05]",
                         hasChildren && "cursor-default",
                         level > 0 && "text-xs",
-                        !multiSelect && selectedPath === (pathPrefix || name) && "bg-primary/10 text-primary"
+                        !multiSelect && selectedPath === (pathPrefix || name) && "bg-glow-accent/15 text-glow-text"
                     )}
                 >
                     {multiSelect && !hasChildren && (
@@ -119,7 +123,7 @@ function FieldNode({ name, node, pathPrefix, onSelect, selectedPath, selectedPat
                             className="mr-2 h-3.5 w-3.5"
                         />
                     )}
-                    {level === 0 && <Icon className="h-4 w-4 text-primary shrink-0" />}
+                    {level === 0 && <Icon className="h-4 w-4 text-glow-accent shrink-0" />}
                     <span className={cn("truncate", level === 0 && "capitalize")}>{name.replace('_', ' ')}</span>
                 </button>
             </div>
@@ -138,11 +142,11 @@ function FieldNode({ name, node, pathPrefix, onSelect, selectedPath, selectedPat
                                 onClick={() => selectable && onSelect(path)}
                                 disabled={!selectable}
                                 className={cn(
-                                    "flex items-center w-full text-left py-1 text-xs rounded-sm transition-colors",
+                                    "flex items-center w-full text-left py-1.5 text-xs rounded-lg transition-colors",
                                     !selectable && "opacity-50 cursor-not-allowed",
                                     !multiSelect && isSelected
-                                        ? "bg-primary/10 text-primary font-medium"
-                                        : selectable ? "text-muted-foreground hover:bg-accent hover:text-accent-foreground" : "text-muted-foreground"
+                                        ? "bg-glow-accent/15 text-glow-text font-medium"
+                                        : selectable ? "text-glow-muted hover:bg-white/[0.06] hover:text-glow-text" : "text-glow-muted"
                                 )}
                                 style={{ paddingLeft: `${(level + 1) * 12 + 20}px` }}
                             >
@@ -198,7 +202,7 @@ export function DataFieldSelector({ onSelect, selectedPath, selectedPaths, multi
 
     useEffect(() => {
         api.getSchema()
-            .then((data: Record<string, any[]>) => {
+            .then((data: SchemaResponse) => {
                 const newSchema: Record<string, SchemaNode> = {};
 
                 Object.entries(data).forEach(([domain, fields]) => {
@@ -249,17 +253,17 @@ export function DataFieldSelector({ onSelect, selectedPath, selectedPaths, multi
     }, []);
 
     if (loading) {
-        return <div className="p-4 text-xs text-muted-foreground">Loading schema...</div>;
+        return <div className="p-4 text-xs text-glow-muted">Loading data points…</div>;
     }
 
     if (error) {
-        return <div className="p-4 text-xs text-destructive">Error loading schema: {error}</div>;
+        return <div className="p-4 text-xs text-[#fca5a5]">Couldn't load the data points: {error}</div>;
     }
 
     return (
-        <div className="border rounded-md bg-background h-[300px] flex flex-col">
-            <div className="p-2 border-b bg-muted/30 text-xs font-medium text-muted-foreground">
-                Available Data Points
+        <div className="flex h-[300px] flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-black/20">
+            <div className="border-b border-white/[0.06] bg-white/[0.03] px-3 py-2 text-xs font-semibold text-glow-muted">
+                Available data points
             </div>
             <ScrollArea className="flex-1">
                 <div className="p-2 space-y-1">

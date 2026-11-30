@@ -27,7 +27,7 @@ interface DashboardContextType {
 
     // Layout/Widget State (for active dashboard)
     widgets: WidgetInstance[];
-    layout: any[];
+    layout: Dashboard['layout'];
     updateActiveDashboard: (updates: Partial<Dashboard>) => void;
 
     // UI State
@@ -49,7 +49,8 @@ interface DashboardContextType {
     // Data State
     selectedDate: Date;
     setSelectedDate: (date: Date) => void;
-    data: any;
+    /** Day data for `selectedDate` (GET /api/days/{date}), passed to the widgets. */
+    data: ReturnType<typeof useOuraData>;
 }
 
 const DashboardContext = createContext<DashboardContextType | undefined>(undefined);
@@ -79,17 +80,19 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
 
     // --- Effects ---
 
-    // Load saved state
-    useEffect(() => {
+    // Adopt the saved state whenever it (re)loads. Done during render rather than in an
+    // effect, so the first paint after loading already shows the saved dashboards.
+    const [adopted, setAdopted] = useState<{ dashboards: Dashboard[] | null; activeId: string | null }>({
+        dashboards: null,
+        activeId: null,
+    });
+    if (adopted.dashboards !== savedDashboards || adopted.activeId !== savedActiveDashboardId) {
+        setAdopted({ dashboards: savedDashboards, activeId: savedActiveDashboardId });
         if (savedDashboards && savedDashboards.length > 0) {
             setDashboards(savedDashboards);
-            if (savedActiveDashboardId) {
-                setActiveDashboardId(savedActiveDashboardId);
-            } else {
-                setActiveDashboardId(savedDashboards[0].id);
-            }
+            setActiveDashboardId(savedActiveDashboardId || savedDashboards[0].id);
         }
-    }, [savedDashboards, savedActiveDashboardId]);
+    }
 
     // Resize trigger on panel change
     useEffect(() => {
@@ -271,6 +274,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useDashboard() {
     const context = useContext(DashboardContext);
     if (context === undefined) {

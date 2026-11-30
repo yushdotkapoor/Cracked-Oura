@@ -372,3 +372,42 @@ def test_has_display(monkeypatch, platform, env, expected):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     assert automation.has_display() is expected
+
+
+class _UrlOnlyPage:
+    def __init__(self, url):
+        self.url = url
+
+
+class _ClosableContext(_FakeContext):
+    async def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "url, saved",
+    [
+        ("https://membership.ouraring.com/data-export", True),  # signed in: keep refreshed cookies
+        ("https://membership.ouraring.com/login?next=x", False),
+        ("https://cloud.ouraring.com/authn/verify", False),
+        ("about:blank", False),
+    ],
+)
+def test_cleanup_saves_the_refreshed_session_only_when_signed_in(tmp_path, url, saved):
+    bot = OuraAutomator()
+    bot.storage_state_path = str(tmp_path / "oura_session.json")
+    bot.context = _ClosableContext({"cookies": [{"name": "rotated", "value": "new"}], "origins": []})
+    bot.page = _UrlOnlyPage(url)
+    asyncio.run(bot.cleanup())
+    assert os.path.exists(bot.storage_state_path) is saved
+    assert bot.context is None and bot.page is None
+
+
+def test_clear_session_does_not_save_before_removing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bot = OuraAutomator()
+    bot.storage_state_path = str(tmp_path / "oura_session.json")
+    bot.context = _ClosableContext({"cookies": [], "origins": []})
+    bot.page = _UrlOnlyPage("https://membership.ouraring.com/data-export")
+    asyncio.run(bot.clear_session())
+    assert not os.path.exists(bot.storage_state_path)

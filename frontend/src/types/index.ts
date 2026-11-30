@@ -1,3 +1,5 @@
+import type { LayoutItem } from 'react-grid-layout';
+
 export interface WidgetConfig {
     color?: string;
     showLegend?: boolean;
@@ -12,7 +14,7 @@ export interface WidgetConfig {
         unit?: 'days' | 'weeks' | 'months' | 'hours' | 'minutes' | 'years';
         anchor?: 'today' | 'selected_date';
     };
-    [key: string]: any;
+    [key: string]: unknown;
 }
 
 export interface WidgetInstance {
@@ -39,5 +41,5 @@ export interface Dashboard {
     id: string;
     name: string;
     widgets: WidgetInstance[];
-    layout: any[];
+    layout: LayoutItem[];
 }

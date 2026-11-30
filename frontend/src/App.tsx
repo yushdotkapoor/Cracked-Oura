@@ -1,182 +1,104 @@
-import { useEffect } from "react";
-import type { Layout } from "react-grid-layout/legacy";
-import { DashboardProvider, useDashboard } from "@/contexts/DashboardContext";
-import { MainLayout } from "@/components/layout/MainLayout";
-import { DashboardGrid } from "@/components/dashboard/DashboardGrid";
-import { Button } from "@/components/ui/button";
-import { Edit2, Check } from "lucide-react";
-import { SettingsPanel } from "@/components/dashboard/SettingsPanel";
-import { WidgetEditorPanel } from "@/components/dashboard/WidgetEditorPanel";
-import { ChatPanel } from "@/components/dashboard/ChatPanel";
-import { useChat } from "@/hooks/useChat";
-import { ChatPage } from "@/components/dashboard/ChatPage";
-import { useIsDesktop } from "@/hooks/useMediaQuery";
+import { lazy, Suspense, type ComponentType, type ReactNode } from "react";
+import { MotionConfig } from "motion/react";
+import { DashboardProvider } from "@/contexts/DashboardContext";
+import { AppShell } from "@/components/layout/AppShell";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { Skeleton } from "@/components/glow";
+import { useRoute, type Route } from "@/lib/router";
 import { useThemeColorMeta } from "@/hooks/useThemeColorMeta";
+import { TodayPage } from "@/pages/TodayPage";
+import { NotFoundPage } from "@/pages/NotFoundPage";
 
-function DashboardApp() {
-  const {
-    dashboards,
-    activeDashboardId,
-    setActiveDashboardId,
-    addDashboard,
-    deleteDashboard,
-    renameDashboard,
-    widgets,
-    layout,
-    updateActiveDashboard,
-    isEditing,
-    setIsEditing,
-    activePanel,
-    setActivePanel,
-    activeView,
-    setActiveView,
-    startEditingWidget,
-    editingWidget,
-    updateEditingWidget,
-    saveEditingWidget,
-    cancelEditingWidget,
-    deleteWidget,
-    selectedDate,
-    setSelectedDate,
-    data
-  } = useDashboard();
+// Heavier pages load on demand, so the phone's first screen (Today) stays light.
+// Today is the landing page, so it stays in the main bundle; everything else loads on first visit.
+const SleepPage = lazy(() => import("@/pages/SleepPage").then(m => ({ default: m.SleepPage })));
+const InsightsPage = lazy(() => import("@/pages/InsightsPage").then(m => ({ default: m.InsightsPage })));
+const ComparePage = lazy(() => import("@/pages/ComparePage").then(m => ({ default: m.ComparePage })));
+const TrendsPage = lazy(() => import("@/pages/TrendsPage").then(m => ({ default: m.TrendsPage })));
+const AdvisorPage = lazy(() => import("@/pages/AdvisorPage").then(m => ({ default: m.AdvisorPage })));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage").then(m => ({ default: m.SettingsPage })));
 
-  // Chat State
-  const { messages, isLoading, sendMessage, clearHistory } = useChat();
+/**
+ * Dev-only labs (`#/chart-lab`, `#/glow-lab`). The glob resolves to {} in production builds,
+ * and a lab that doesn't exist yet simply isn't listed.
+ */
+const LAB_MODULES: Record<string, () => Promise<Record<string, unknown>>> = import.meta.env.DEV
+  ? import.meta.glob<Record<string, unknown>>(["./pages/ChartLabPage.tsx", "./pages/GlowLabPage.tsx"])
+  : {};
 
-  const isDesktop = useIsDesktop();
+function lazyLab(file: string): ComponentType | null {
+  const load = LAB_MODULES[file];
+  if (!load) return null;
+  return lazy(() =>
+    load().then(mod => {
+      const component = (mod.default ?? Object.values(mod).find(v => typeof v === "function")) as ComponentType | undefined;
+      return { default: component ?? (() => null) };
+    })
+  );
+}
+
+const ChartLabPage = lazyLab("./pages/ChartLabPage.tsx");
+const GlowLabPage = lazyLab("./pages/GlowLabPage.tsx");
+
+function PageFallback() {
+  return (
+    <div className="space-y-4" role="status" aria-label="Loading">
+      <Skeleton className="h-9 w-40" />
+      <Skeleton className="h-4 w-56" />
+      <div className="grid gap-4 pt-4 md:grid-cols-3">
+        <Skeleton className="h-48 rounded-card" />
+        <Skeleton className="h-48 rounded-card" />
+        <Skeleton className="h-48 rounded-card" />
+      </div>
+    </div>
+  );
+}
+
+function renderPage(route: Route): ReactNode {
+  switch (route.name) {
+    case "today":
+      return <TodayPage day={route.params.day} />;
+    case "sleep":
+      return <SleepPage day={route.params.day} />;
+    case "trends":
+      return <TrendsPage />;
+    case "insights":
+      return <InsightsPage />;
+    case "compare":
+      return <ComparePage />;
+    case "advisor":
+      return <AdvisorPage />;
+    case "settings":
+      return <SettingsPage />;
+    case "chart-lab":
+      return ChartLabPage ? <ChartLabPage /> : <NotFoundPage />;
+    case "glow-lab":
+      return GlowLabPage ? <GlowLabPage /> : <NotFoundPage />;
+    default:
+      return <NotFoundPage />;
+  }
+}
+
+function AppRoutes() {
+  const route = useRoute();
   useThemeColorMeta();
 
-  // Editing a 12-column grid isn't practical on a phone: leave edit mode when the
-  // viewport drops below md. `editing` also hides it for the render before the effect runs.
-  const editing = isEditing && isDesktop;
-  useEffect(() => {
-    if (!isDesktop && isEditing) setIsEditing(false);
-  }, [isDesktop, isEditing, setIsEditing]);
-
-  const handleLayoutChange = (newLayout: Layout) => {
-    updateActiveDashboard({ layout: [...newLayout] });
-  };
-
-  const closeRightPanel = () => {
-    if (activePanel === 'editor') cancelEditingWidget();
-    else setActivePanel('none');
-  };
-
-  const renderRightPanel = () => {
-    if (activePanel === 'editor') {
-      return (
-        <WidgetEditorPanel
-          key={editingWidget?.id ?? 'new'}
-          onClose={cancelEditingWidget}
-          onSave={saveEditingWidget}
-          onChange={updateEditingWidget}
-          widget={editingWidget}
-        />
-      );
-    }
-    if (activePanel === 'chat') {
-      return (
-        <ChatPanel
-          onClose={() => setActivePanel('none')}
-          messages={messages}
-          isLoading={isLoading}
-          onSend={sendMessage}
-        />
-      );
-    }
-    if (activePanel === 'settings') {
-      return (
-        <SettingsPanel
-          onClose={() => setActivePanel('none')}
-        />
-      );
-    }
-    return null;
-  };
-
   return (
-    <MainLayout
-      rightPanel={renderRightPanel()}
-      onRightPanelClose={closeRightPanel}
-      enableDaySwipe={activeView === 'dashboard'}
-      onChatToggle={() => setActivePanel(activePanel === 'chat' ? 'none' : 'chat')}
-      isChatOpen={activePanel === 'chat'}
-      selectedDate={selectedDate}
-      onDateChange={(date) => date && setSelectedDate(date)}
-      onSettingsClick={() => setActivePanel(activePanel === 'settings' ? 'none' : 'settings')}
-
-      // Dashboard Props
-      dashboards={dashboards}
-      activeDashboardId={activeDashboardId}
-      onDashboardSelect={(id) => {
-        setActiveDashboardId(id);
-        setActiveView('dashboard');
-      }}
-      onDashboardAdd={addDashboard}
-      onDashboardDelete={deleteDashboard}
-      onDashboardRename={renameDashboard}
-
-      // Navigation
-      activeView={activeView}
-      onChatPageSelect={() => setActiveView('chat-page')}
-
-      headerActions={
-        activeView === 'dashboard' ? (
-          <>
-            {editing && (
-              <Button onClick={() => startEditingWidget()} variant="secondary" size="sm">
-                Add Widget
-              </Button>
-            )}
-            <Button
-              variant={editing ? "default" : "outline"}
-              size="sm"
-              onClick={() => {
-                if (editing) {
-                  if (activePanel === 'editor') setActivePanel('none');
-                }
-                setIsEditing(!editing);
-              }}
-              className="gap-2"
-            >
-              {editing ? <Check className="h-4 w-4" /> : <Edit2 className="h-4 w-4" />}
-              {editing ? "Done Editing" : "Edit Layout"}
-            </Button>
-          </>
-        ) : null
-      }
-    >
-
-      {activeView === 'dashboard' ? (
-        <DashboardGrid
-          widgets={widgets}
-          layout={layout}
-          isEditing={editing}
-          onLayoutChange={handleLayoutChange}
-          onEditWidget={startEditingWidget}
-          onDeleteWidget={deleteWidget}
-          onWidgetChange={updateEditingWidget}
-          data={data}
-          selectedDate={selectedDate}
-        />
-      ) : (
-        <ChatPage
-          messages={messages}
-          isLoading={isLoading}
-          onSend={sendMessage}
-          onClear={clearHistory}
-        />
-      )}
-    </MainLayout>
+    <AppShell route={route}>
+      <ErrorBoundary key={route.name}>
+        <Suspense fallback={<PageFallback />}>{renderPage(route)}</Suspense>
+      </ErrorBoundary>
+    </AppShell>
   );
 }
 
 function App() {
   return (
-    <DashboardProvider>
-      <DashboardApp />
-    </DashboardProvider>
+    <MotionConfig reducedMotion="user">
+      <DashboardProvider>
+        <AppRoutes />
+      </DashboardProvider>
+    </MotionConfig>
   );
 }
 

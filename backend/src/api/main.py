@@ -55,6 +55,9 @@ logger = logging.getLogger("API")
 from backend.src.api.auth import install_auth, is_password_set  # noqa: E402
 from backend.src.api.automation_routes import router as automation_router  # noqa: E402
 from backend.src.api.routes import router  # noqa: E402
+from backend.src.api.data_routes import router as data_router  # noqa: E402
+from backend.src.api.insights_routes import router as insights_router  # noqa: E402
+from backend.src.api.advisor_routes import router as advisor_router  # noqa: E402
 from backend.src.database import init_db  # noqa: E402
 from backend.src.sync import sync_service  # noqa: E402
 
@@ -117,6 +120,9 @@ app = FastAPI(
 
 app.include_router(router)
 app.include_router(automation_router)
+app.include_router(data_router)
+app.include_router(insights_router)
+app.include_router(advisor_router)
 
 # Auth must wrap every API route (and /docs) but not the static UI mounted below.
 install_auth(app)

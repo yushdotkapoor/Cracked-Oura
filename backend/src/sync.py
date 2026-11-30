@@ -38,6 +38,10 @@ PROGRESS_STATES = frozenset(
 RESUMABLE_ACTIONS = ("sync", "download")
 
 SCHEDULER_INTERVAL_SECONDS = 30
+# A first full-history export can take Oura several hours. When the in-browser wait runs out,
+# the scheduler checks for the finished export this often, for up to this long.
+EXPORT_FOLLOWUP_INTERVAL = timedelta(minutes=30)
+EXPORT_FOLLOWUP_MAX_AGE = timedelta(hours=24)
 DOWNLOADS_SUBDIR = "downloads"
 UPLOADS_SUBDIR = "uploads"
 
@@ -103,6 +107,21 @@ def describe_error(exc: BaseException, limit: int = 300) -> str:
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _local_now() -> datetime:
+    return datetime.now()
+
+
+def _parse_local(value: Any) -> Optional[datetime]:
+    """A stored timestamp as a naive local datetime (stored values may carry an offset)."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
 
 
 def parse_schedule_time(value: Any) -> Optional[dtime]:
@@ -332,17 +351,27 @@ class SyncService:
         """Downloads + ingests the latest existing export in the background."""
         return await self._start("download")
 
-    async def _start(self, action: str) -> Dict[str, Any]:
+    async def _start(self, action: str, followup: bool = False) -> Dict[str, Any]:
         self._acquire()
         try:
-            self._set_state("preparing", _START_MESSAGES[action], pending_action=None)
-            self._spawn(self._run_flow(action))
+            fields: Dict[str, Any] = {"pending_action": None}
+            if action == "sync":
+                # A new export request supersedes one we were still waiting for, and any sync
+                # (manual or scheduled) counts as today's: the scheduler won't start another.
+                fields.update(
+                    export_pending_since=None,
+                    export_last_check=None,
+                    last_scheduled_date=_local_now().date().isoformat(),
+                )
+            message = "Checking whether Oura has finished your export..." if followup else _START_MESSAGES[action]
+            self._set_state("preparing", message, **fields)
+            self._spawn(self._run_flow(action, followup=followup))
         except BaseException:
             self._release()
             raise
         return self.status()
 
-    async def _run_flow(self, action: str) -> None:
+    async def _run_flow(self, action: str, followup: bool = False) -> None:
         # A browser left open in otp_required is reused: the automator keeps waiting for the
         # code it already requested instead of sending (and invalidating it with) a new one.
         try:
@@ -365,18 +394,48 @@ class SyncService:
                     return
                 raise SyncError(result.get("message") or "The Oura automation reported an error.")
             if not result:
+                if action == "sync" and getattr(self.automator, "export_wait_timed_out", False):
+                    stamp = _local_now().isoformat(timespec="seconds")
+                    self._set_state(
+                        "idle",
+                        "Oura is still preparing your export (a first export can take hours). "
+                        "Cracked Oura will check for it every 30 minutes and import it when it's ready.",
+                        export_pending_since=stamp,
+                        export_last_check=stamp,
+                        last_error=None,
+                        pending_action=None,
+                    )
+                    logger.info("Export not ready yet; the scheduler will check back for it.")
+                    await self._close_browser()
+                    return
+                if followup:
+                    self._set_state(
+                        "idle",
+                        f"Oura is still preparing your export (last checked {_local_now():%H:%M}). "
+                        "Cracked Oura will keep checking every 30 minutes.",
+                        pending_action=None,
+                    )
+                    await self._close_browser()
+                    return
                 raise SyncError(_NO_FILE_MESSAGES[action])
 
             self._set_state("ingesting", "Importing the export into your local database...")
             await asyncio.to_thread(self.ingest, str(result), str(downloads))
             _clear_dir(downloads)
 
+            fields: Dict[str, Any] = {}
+            if followup:
+                # Fresh data just arrived: don't let today's scheduled sync request another export.
+                fields["last_scheduled_date"] = _local_now().date().isoformat()
             self._set_state(
                 "completed",
                 "Sync complete. Your data is up to date.",
                 last_run=now_iso(),
                 last_error=None,
                 pending_action=None,
+                export_pending_since=None,
+                export_last_check=None,
+                **fields,
             )
             await self._close_browser()
         except asyncio.CancelledError:
@@ -386,7 +445,15 @@ class SyncService:
         except Exception as e:
             reason = describe_error(e)
             logger.error("Sync flow '%s' failed: %s", action, reason)
-            self._set_state("error", f"Sync failed: {reason}", last_error=reason, pending_action=None)
+            if followup:
+                # Keep waiting for the pending export; the next check may well succeed.
+                self._set_state(
+                    "idle",
+                    f"Couldn't check for your Oura export ({reason}). Trying again in 30 minutes.",
+                    pending_action=None,
+                )
+            else:
+                self._set_state("error", f"Sync failed: {reason}", last_error=reason, pending_action=None)
             await self._close_browser()
 
     async def login(self, email: Optional[str] = None) -> Dict[str, Any]:
@@ -457,7 +524,9 @@ class SyncService:
             self._set_state(
                 "preparing", f"Code accepted. Resuming the {resume_action}...", pending_action=None
             )
-            self._spawn(self._run_flow(resume_action))
+            pending_export = bool(self.config.get_config().get("export_pending_since"))
+            followup = resume_action == "download" and pending_export
+            self._spawn(self._run_flow(resume_action, followup=followup))
             return True
 
         self._set_state("completed", "Logged in to Oura.", last_error=None, pending_action=None)
@@ -477,7 +546,9 @@ class SyncService:
             self._set_state("idle", message, pending_action=None)
         except Exception as e:
             reason = describe_error(e)
-            self._set_state("error", f"Could not clear the Oura session: {reason}", last_error=reason, pending_action=None)
+            self._set_state(
+                "error", f"Could not clear the Oura session: {reason}", last_error=reason, pending_action=None
+            )
         finally:
             self._release()
         return self.status()
@@ -497,6 +568,10 @@ class SyncService:
             return False
         if cfg.get("state") == "otp_required" or self.busy:
             return False
+        if cfg.get("export_pending_since"):
+            # Waiting for an export Oura is still preparing: check for it instead of requesting
+            # a new one (which would restart Oura's processing).
+            return await self._export_followup_tick(now, cfg)
         scheduled = parse_schedule_time(cfg.get("schedule_time"))
         today = now.date().isoformat()
         if scheduled is None or cfg.get("last_scheduled_date") == today:
@@ -509,6 +584,25 @@ class SyncService:
             return False
         self.config.update_config(last_scheduled_date=today)
         logger.info("Scheduler: started the daily sync.")
+        return True
+
+    async def _export_followup_tick(self, now: datetime, cfg: Dict[str, Any]) -> bool:
+        pending = _parse_local(cfg.get("export_pending_since"))
+        if pending is None or now - pending > EXPORT_FOLLOWUP_MAX_AGE:
+            reason = "Oura didn't finish the export within 24 hours. Run the sync again to request a new one."
+            self.config.set_state(
+                "error", reason, last_error=reason, export_pending_since=None, export_last_check=None
+            )
+            return False
+        last_check = _parse_local(cfg.get("export_last_check"))
+        if last_check is not None and now - last_check < EXPORT_FOLLOWUP_INTERVAL:
+            return False
+        self.config.update_config(export_last_check=now.isoformat(timespec="seconds"))
+        try:
+            await self._start("download", followup=True)
+        except SyncBusyError:
+            return False
+        logger.info("Scheduler: checking whether the pending Oura export is ready.")
         return True
 
     async def run_scheduler(self, interval: float = SCHEDULER_INTERVAL_SECONDS) -> None:

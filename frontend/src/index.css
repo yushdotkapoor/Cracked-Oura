@@ -2,61 +2,77 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Night glow is dark only. The shadcn HSL variables below are mapped onto the --g-* palette
+ * (src/styles/tokens.css) so every existing shadcn component picks it up.
+ */
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 240 10% 3.9%;
-    --card: 0 0% 100%;
-    --card-foreground: 240 10% 3.9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 3.9%;
-    --primary: 240 5.9% 10%;
-    --primary-foreground: 0 0% 98%;
-    --secondary: 240 4.8% 95.9%;
-    --secondary-foreground: 240 5.9% 10%;
-    --muted: 240 4.8% 95.9%;
-    --muted-foreground: 240 3.8% 46.1%;
-    --accent: 240 4.8% 95.9%;
-    --accent-foreground: 240 5.9% 10%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 240 5.9% 90%;
-    --input: 240 5.9% 90%;
-    --ring: 240 5.9% 10%;
-    --radius: 0.5rem;
+    --background: 230 47% 7%;
+    /* --g-bg-1 */
+    --foreground: 231 44% 94%;
+    /* --g-text */
+    --card: 232 42% 11%;
+    --card-foreground: 231 44% 94%;
+    --popover: 232 42% 12%;
+    --popover-foreground: 231 44% 94%;
+    --primary: 246 85% 66%;
+    /* --g-accent-strong; white text on it is 4.7:1 */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 232 34% 17%;
+    --secondary-foreground: 231 44% 94%;
+    --muted: 232 34% 15%;
+    --muted-foreground: 231 23% 68%;
+    /* --g-text-muted */
+    --accent: 232 34% 19%;
+    --accent-foreground: 231 44% 94%;
+    --destructive: 0 91% 71%;
+    /* readable as text on the dark background (7:1) */
+    --destructive-foreground: 230 47% 7%;
+    --border: 232 30% 19%;
+    --input: 232 28% 24%;
+    --ring: 247 100% 74%;
+    /* --g-accent */
+    --radius: 0.75rem;
   }
 
-  .dark {
-    --background: 240 10% 3.9%;
-    --foreground: 0 0% 98%;
-    --card: 240 10% 3.9%;
-    --card-foreground: 0 0% 98%;
-    --popover: 240 10% 3.9%;
-    --popover-foreground: 0 0% 98%;
-    --primary: 0 0% 98%;
-    --primary-foreground: 240 5.9% 10%;
-    --secondary: 240 3.7% 15.9%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
-    --accent: 240 3.7% 15.9%;
-    --accent-foreground: 0 0% 98%;
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 240 3.7% 15.9%;
-    --input: 240 3.7% 15.9%;
-    --ring: 240 4.9% 83.9%;
-  }
-}
-
-@layer base {
   * {
-    @apply border-border;
+    /* Hairlines: translucent white reads as "glass edge" on every surface. */
+    border-color: var(--g-border);
+  }
+
+  html {
+    background-color: var(--g-bg-0);
+    color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
   }
 
   body {
-    @apply bg-background text-foreground;
+    @apply font-sans;
+    min-height: 100vh;
+    min-height: 100dvh;
+    /* No body background: the html background fills the canvas, and a body background would
+       paint over the fixed z-index:-1 aurora (.glow-backdrop). */
+    background: transparent;
+    color: var(--g-text);
+    font-feature-settings: "cv11", "ss03";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  ::selection {
+    background: rgba(139, 124, 255, 0.38);
+    color: #fff;
+  }
+
+  /* Keyboard focus for elements that don't style their own. */
+  :focus-visible {
+    outline: 2px solid var(--g-focus);
+    outline-offset: 2px;
   }
 
   /* iOS Safari zooms the page when a focused field's font is under 16px; keep fields at 16px on phones. */
@@ -77,9 +93,130 @@
     transition: none !important;
     animation: none !important;
     transform-style: flat !important;
-    /* Try to prevent 3D transform interpolation */
   }
 
+  .react-grid-item.react-grid-placeholder {
+    background: color-mix(in srgb, var(--g-accent) 22%, transparent) !important;
+    border: 1px dashed color-mix(in srgb, var(--g-accent) 60%, transparent);
+    border-radius: var(--g-radius-card);
+    opacity: 1 !important;
+  }
+}
+
+@layer components {
+  /* ------------------------------------------------------------------------------------
+   * Glass. Cards are translucent gradients with a hairline and an inner top highlight.
+   * backdrop-filter is reserved for floating chrome (tab bar, sidebar, sheets, popovers)
+   * and, from tablet width up, for cards: blurring a dozen scrolling cards costs real
+   * frame time on phones and looks the same over the smooth aurora background.
+   * ---------------------------------------------------------------------------------- */
+  .glass {
+    position: relative;
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius-card);
+    background:
+      radial-gradient(120% 80% at 50% -30%, var(--g-highlight), transparent 60%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.022) 100%);
+    box-shadow: var(--g-shadow-card);
+  }
+
+  @media (min-width: 768px) {
+    .glass {
+      -webkit-backdrop-filter: blur(var(--g-blur)) saturate(135%);
+      backdrop-filter: blur(var(--g-blur)) saturate(135%);
+    }
+  }
+
+  /* Floating chrome: always blurred, a denser tint so text stays readable over content. */
+  .glass-raised {
+    border: 1px solid var(--g-border);
+    background: var(--g-surface-raised);
+    box-shadow: var(--g-shadow-float);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    backdrop-filter: blur(22px) saturate(160%);
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .glass-raised {
+      background: var(--g-surface-raised-solid);
+    }
+  }
+
+  /* Coloured glow: set --glow-color on the element (GlassCard does this from `glow`). */
+  .glass-glow {
+    box-shadow:
+      var(--g-shadow-card),
+      0 18px 50px -34px color-mix(in srgb, var(--glow-color) 60%, transparent);
+  }
+
+  .glass-glow::before {
+    content: "";
+    position: absolute;
+    inset: -1px -1px auto -1px;
+    height: 1px;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(90deg,
+        transparent 8%,
+        color-mix(in srgb, var(--glow-color) 85%, transparent) 50%,
+        transparent 92%);
+    opacity: 0.85;
+  }
+
+  .glass-glow::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: radial-gradient(90% 55% at 50% -10%, color-mix(in srgb, var(--glow-color) 14%, transparent), transparent 70%);
+  }
+
+  /* Pressable glass (cards, tiles). Hover only where hover exists, so taps don't stick. */
+  .glass-interactive {
+    cursor: pointer;
+    transition:
+      transform var(--g-duration-fast) var(--g-ease),
+      border-color var(--g-duration-fast) var(--g-ease),
+      background-color var(--g-duration-fast) var(--g-ease),
+      box-shadow var(--g-duration) var(--g-ease);
+  }
+
+  @media (hover: hover) {
+    .glass-interactive:hover {
+      border-color: var(--g-border-strong);
+      background-color: rgba(255, 255, 255, 0.025);
+      transform: translateY(-1px);
+    }
+  }
+
+  .glass-interactive:active {
+    transform: scale(0.985);
+  }
+
+  .glass-interactive:focus-visible {
+    outline: 2px solid var(--g-focus);
+    outline-offset: 3px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+
+    .glass-interactive,
+    .glass-interactive:hover,
+    .glass-interactive:active {
+      transform: none;
+    }
+  }
+
+  /* Small uppercase section label */
+  .eyebrow {
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--g-text-muted);
+  }
 }
 
 @layer utilities {
@@ -106,6 +243,110 @@
   .pr-safe {
     padding-right: env(safe-area-inset-right, 0px);
   }
+
+  /* Brand gradient fill (primary buttons, switches, selected days). */
+  .bg-accent-gradient {
+    background-image: linear-gradient(135deg, var(--g-accent-strong) 0%, var(--g-accent-2) 100%);
+  }
+
+  .text-gradient-accent {
+    background-image: linear-gradient(120deg, #c4bbff 0%, var(--g-accent) 45%, var(--g-sleep-2) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------------------------------
+ * App shell metrics. Phones: content clears the notch and the floating tab bar.
+ * Full-height pages use calc(100dvh - var(--shell-pad-top) - var(--shell-pad-bottom)).
+ * ---------------------------------------------------------------------------------------- */
+:root {
+  --shell-tabbar-bottom: max(12px, calc(env(safe-area-inset-bottom, 0px) - 6px));
+  --shell-pad-top: calc(env(safe-area-inset-top, 0px) + 20px);
+  --shell-pad-bottom: calc(var(--shell-tabbar-bottom) + var(--g-tabbar-h) + 24px);
+}
+
+@media (min-width: 768px) {
+  :root {
+    --shell-pad-top: 36px;
+    --shell-pad-bottom: 40px;
+  }
+}
+
+.shell-main {
+  padding-top: var(--shell-pad-top);
+  padding-bottom: var(--shell-pad-bottom);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+@media (min-width: 640px) {
+  .shell-main {
+    padding-left: max(24px, env(safe-area-inset-left, 0px));
+    padding-right: max(24px, env(safe-area-inset-right, 0px));
+  }
+}
+
+@media (min-width: 768px) {
+  .shell-main {
+    padding-left: 32px;
+    padding-right: max(32px, env(safe-area-inset-right, 0px));
+  }
+}
+
+@media (min-width: 1024px) {
+  .shell-main {
+    padding-left: 40px;
+    padding-right: max(40px, env(safe-area-inset-right, 0px));
+  }
+}
+
+/* ------------------------------------------------------------------------------------------
+ * App background: a fixed navy gradient with a soft aurora and a whisper of grain (reduces
+ * gradient banding). Static on purpose: an animated full-screen layer would keep phones busy.
+ * ---------------------------------------------------------------------------------------- */
+.glow-backdrop {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 100vh;
+  height: 100lvh;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(90% 60% at 50% 120%, color-mix(in srgb, var(--g-bg-2) 70%, transparent), transparent 70%),
+    radial-gradient(70% 45% at 50% 112%, rgba(91, 140, 255, 0.07), transparent 70%),
+    linear-gradient(180deg, #0c1024 0%, var(--g-bg-1) 30%, var(--g-bg-0) 75%, var(--g-bg-0) 100%);
+}
+
+.glow-backdrop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.05;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.55 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+/* The route-tinted aurora (crossfaded by AuroraBackdrop). */
+.glow-aurora {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 80%;
+  background:
+    radial-gradient(60% 55% at 10% 0%, color-mix(in srgb, var(--aurora-a) 24%, transparent), transparent 72%),
+    radial-gradient(50% 45% at 94% 0%, color-mix(in srgb, var(--aurora-b) 16%, transparent), transparent 72%),
+    radial-gradient(100% 60% at 50% 0%, color-mix(in srgb, var(--aurora-a) 7%, transparent), transparent 80%);
 }
 
 /* Custom Resize Handle Styles - High Visibility Update (Outside Layer for Specificity) */
@@ -124,8 +365,8 @@
 .react-grid-item>.react-resizable-handle::after {
   content: "";
   position: absolute;
-  bottom: 2px;
-  right: 2px;
+  bottom: 4px;
+  right: 4px;
   width: 14px;
   height: 14px;
 
@@ -133,16 +374,15 @@
   background: linear-gradient(135deg,
       transparent 0%,
       transparent 40%,
-      hsl(var(--primary)) 40%,
-      hsl(var(--primary)) 60%,
+      var(--g-accent) 40%,
+      var(--g-accent) 60%,
       transparent 60%,
       transparent 80%,
-      hsl(var(--primary)) 80%,
-      hsl(var(--primary)) 100%);
+      var(--g-accent) 80%,
+      var(--g-accent) 100%);
 
-  opacity: 0.5;
+  opacity: 0.55;
   transition: all 0.2s ease-in-out;
-  /* Ensure no box artifacts */
   box-shadow: none;
   border: none;
   /* Clip to bottom-right triangle for clean look */
@@ -155,5 +395,4 @@
   opacity: 1;
   width: 18px;
   height: 18px;
-
 }

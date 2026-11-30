@@ -1,6 +1,4 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Settings, Trash2, GripHorizontal } from "lucide-react";
+import { GripHorizontal, Settings2, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface WidgetCardProps {
@@ -14,6 +12,10 @@ interface WidgetCardProps {
     headerContent?: React.ReactNode;
 }
 
+const ICON_BUTTON =
+    "flex h-8 w-8 items-center justify-center rounded-lg text-glow-muted transition-colors hover:bg-white/[0.08] hover:text-glow-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-glow-accent/70";
+
+/** Glass frame of a dashboard widget: title row (+ date range, edit controls) and the widget body. */
 export function WidgetCard({
     title,
     subtitle,
@@ -25,55 +27,62 @@ export function WidgetCard({
     headerContent
 }: WidgetCardProps) {
     return (
-        <Card className={cn("h-full flex flex-col relative", className)}>
+        <div
+            className={cn(
+                "glass flex h-full flex-col",
+                isEditing && "border-white/[0.14]",
+                className
+            )}
+        >
             {isEditing && (
                 <div
-                    className="absolute top-0 left-1/2 -translate-x-1/2 z-[100] h-5 w-12 flex items-center justify-center bg-secondary/90 hover:bg-secondary backdrop-blur-[2px] rounded-b-lg border-b border-x border-white/10 transition-all shadow-sm cursor-move drag-handle opacity-0 group-hover:opacity-100"
+                    className="drag-handle absolute left-1/2 top-0 z-[100] flex h-5 w-14 -translate-x-1/2 cursor-move items-center justify-center rounded-b-xl border-x border-b border-white/10 bg-white/[0.08] text-glow-muted opacity-70 shadow-sm transition-opacity hover:bg-white/[0.14] hover:text-glow-text group-hover:opacity-100"
                     title="Drag to move"
                 >
-                    <GripHorizontal className="w-4 h-4 text-muted-foreground" />
+                    <GripHorizontal className="h-4 w-4" />
                 </div>
             )}
-            <CardHeader className={cn("flex flex-row items-center justify-between space-y-0 pb-2 px-4 pt-4 relative z-[50]")}>
-                <div className="flex flex-col">
-                    <CardTitle className="text-sm font-medium">{title}</CardTitle>
-                    {subtitle && <p className="text-[10px] text-muted-foreground">{subtitle}</p>}
+            <div className="relative z-[50] flex items-center justify-between gap-2 px-4 pb-1.5 pt-3.5">
+                <div className="flex min-w-0 flex-col">
+                    <h3 className="truncate text-[13px] font-semibold tracking-[-0.005em] text-glow-text/90">{title}</h3>
+                    {subtitle && <p className="truncate text-[11px] text-glow-muted">{subtitle}</p>}
                 </div>
-                <div className="flex items-center gap-2 relative z-[60]">
+                <div className="relative z-[60] flex shrink-0 items-center gap-1.5">
                     {headerContent}
 
                     {isEditing && (
-                        <div className="flex items-center gap-1">
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                className="h-6 w-6"
+                        <div className="flex items-center gap-0.5">
+                            <button
+                                type="button"
+                                className={ICON_BUTTON}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     onEdit?.();
                                 }}
+                                aria-label={`Edit widget ${title}`}
+                                title="Edit widget"
                             >
-                                <Settings className="h-4 w-4" />
-                            </Button>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                className="h-6 w-6 text-destructive hover:text-destructive"
+                                <Settings2 className="h-4 w-4" />
+                            </button>
+                            <button
+                                type="button"
+                                className={cn(ICON_BUTTON, "hover:bg-glow-bad/15 hover:text-[#fca5a5]")}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     onDelete?.();
                                 }}
+                                aria-label={`Delete widget ${title}`}
+                                title="Delete widget"
                             >
                                 <Trash2 className="h-4 w-4" />
-                            </Button>
+                            </button>
                         </div>
                     )}
-
                 </div>
-            </CardHeader>
-            <CardContent className="flex-1 min-h-0 p-4 pt-0 relative z-[1]">
+            </div>
+            <div className="relative z-[1] min-h-0 flex-1 px-4 pb-4">
                 {children}
-            </CardContent>
-        </Card >
+            </div>
+        </div>
     );
 }

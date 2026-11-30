@@ -22,9 +22,9 @@ interface ParsedInput {
 }
 
 // Taller tap targets on phones; desktop keeps the original compact sizes.
-const TRIGGER_CLASS = "h-8 md:h-6 text-xs md:text-[10px] px-2.5 md:px-2 gap-1 shadow-sm relative z-[70]";
-const PRESET_CLASS = "justify-start text-xs h-9 md:h-8 font-normal";
-const SECTION_LABEL_CLASS = "col-span-2 text-[10px] font-semibold text-muted-foreground px-2 py-1 uppercase tracking-wider";
+const TRIGGER_CLASS = "relative z-[70] h-8 gap-1 rounded-full border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-glow-muted hover:text-glow-text md:h-7 md:px-2.5 md:text-[11px] [&_svg]:size-3";
+const PRESET_CLASS = "h-9 justify-start rounded-lg text-xs font-normal md:h-8";
+const SECTION_LABEL_CLASS = "col-span-2 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-glow-muted";
 
 interface DateRangeSelectorProps {
     widget: WidgetInstance;
@@ -249,7 +249,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                         <span className="truncate max-w-[120px]">{format(selectedDate, 'd.M.yyyy')}</span>
                     </Button>
                 </PopoverTrigger>
-                <PopoverContent className="w-auto max-w-[calc(100vw-1rem)] p-2 text-xs text-muted-foreground" align="end" collisionPadding={8}>
+                <PopoverContent className="w-auto max-w-[calc(100vw-1rem)] p-3 text-xs text-glow-muted" align="end" collisionPadding={8}>
                     This widget is locked to the daily view.
                 </PopoverContent>
             </Popover>
@@ -266,13 +266,13 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
             </PopoverTrigger>
             {/* Desktop: presets column beside the custom range. Phones: stacked and scrollable within the viewport. */}
             <PopoverContent
-                className="w-[min(20rem,calc(100vw-1rem))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain p-0 md:w-auto md:max-h-none md:overflow-visible"
+                className="w-[min(21rem,calc(100vw-1rem))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain p-0 md:w-auto md:max-h-none md:overflow-visible"
                 align="end"
                 collisionPadding={8}
             >
-                <div className="flex flex-col md:flex-row md:h-[380px]">
+                <div className="flex flex-col md:h-[400px] md:flex-row">
                     {/* Quick Ranges Column */}
-                    <div className="grid grid-cols-2 gap-1 border-b p-2 md:w-[180px] md:flex md:flex-col md:border-b-0 md:border-r md:overflow-y-auto">
+                    <div className="grid grid-cols-2 gap-1 border-b border-white/[0.06] p-2 md:flex md:w-[180px] md:flex-col md:overflow-y-auto md:border-b-0 md:border-r">
                         <div className={SECTION_LABEL_CLASS}>
                             Relative to Selection
                         </div>
@@ -311,12 +311,12 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                     </div>
 
                     {/* Custom Range Column */}
-                    <div className="flex flex-col md:w-[300px]">
-                        <div className="p-3 border-b">
-                            <div className="text-sm font-medium mb-2">Range</div>
+                    <div className="flex flex-col md:w-[320px]">
+                        <div className="border-b border-white/[0.06] p-3">
+                            <div className="mb-2 text-sm font-semibold">Range</div>
                             <div className="flex gap-2 items-center">
                                 <div className="flex-1">
-                                    <label className="text-[10px] text-muted-foreground">From</label>
+                                    <label className="text-[11px] text-glow-muted">From</label>
                                     <Input
                                         className="h-8 text-xs"
                                         value={inputFrom}
@@ -324,9 +324,9 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                                         placeholder="e.g. 30d, today"
                                     />
                                 </div>
-                                <ArrowRight className="h-3 w-3 text-muted-foreground mt-4" />
+                                <ArrowRight className="mt-4 h-3 w-3 text-glow-muted" />
                                 <div className="flex-1">
-                                    <label className="text-[10px] text-muted-foreground">To</label>
+                                    <label className="text-[11px] text-glow-muted">To</label>
                                     <Input
                                         className="h-8 text-xs"
                                         value={inputTo}
@@ -335,7 +335,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                                     />
                                 </div>
                             </div>
-                            <Button size="sm" className="w-full mt-3 h-7 text-xs" onClick={handleApply}>
+                            <Button size="sm" className="mt-3 h-9 w-full text-xs md:h-8" onClick={handleApply}>
                                 Apply
                             </Button>
                         </div>
@@ -351,7 +351,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                                 }}
                                 // On phones the popover scrolls; focusing a day would scroll the presets out of view.
                                 initialFocus={isDesktop}
-                                className="rounded-md border shadow-none w-full"
+                                className="w-full rounded-xl border border-white/[0.06] p-2 shadow-none"
                             />
                         </div>
                     </div>

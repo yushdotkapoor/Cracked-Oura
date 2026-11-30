@@ -29,7 +29,7 @@ function setupErrorMessage(err: unknown): string {
 
 function Requirement({ met, children }: { met: boolean; children: string }) {
     return (
-        <li className={cn('flex items-center gap-2', met ? 'text-green-600 dark:text-green-500' : 'text-muted-foreground')}>
+        <li className={cn('flex items-center gap-2 transition-colors', met ? 'text-glow-good' : 'text-glow-muted')}>
             {met ? <Check className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5" />}
             <span>{children}</span>
         </li>
@@ -93,14 +93,14 @@ export function SetupScreen({ onComplete, onAlreadySetUp }: SetupScreenProps) {
                         className="h-12 font-mono text-base md:text-base"
                         aria-describedby="setup-code-hint"
                     />
-                    <div id="setup-code-hint" className="text-xs leading-relaxed text-muted-foreground">
+                    <div id="setup-code-hint" className="text-xs leading-relaxed text-glow-muted">
                         <p>
                             The code is printed in the server console when Cracked Oura starts, and saved to{' '}
-                            <code className="rounded bg-muted px-1 py-0.5 font-mono text-foreground">setup_code.txt</code>{' '}
+                            <code className="rounded-md bg-white/[0.07] px-1.5 py-0.5 font-mono text-glow-text">setup_code.txt</code>{' '}
                             in the app data folder.
                         </p>
                         <details className="mt-1.5">
-                            <summary className="cursor-pointer select-none py-1 text-foreground/80 hover:text-foreground">
+                            <summary className="cursor-pointer select-none py-1.5 text-glow-text/80 hover:text-glow-text">
                                 Where is the app data folder?
                             </summary>
                             <ul className="mt-1 space-y-1 break-words">

@@ -86,15 +86,15 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
     };
 
     return (
-        <div className="w-full md:w-[400px] h-full md:border-l bg-card flex flex-col">
-            <div className="p-4 md:p-6 border-b flex items-center justify-between">
-                <h2 className="text-lg font-semibold">{widget ? "Edit Widget" : "Add Widget"}</h2>
-                <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close widget editor">
-                    <X className="h-4 w-4" />
+        <div className="flex h-full w-full flex-col">
+            <div className="flex items-center justify-between border-b border-white/[0.06] py-3 pl-5 pr-3">
+                <h2 className="text-lg font-semibold tracking-[-0.01em]">{widget ? "Edit widget" : "Add widget"}</h2>
+                <Button variant="ghost" size="icon" className="h-11 w-11 rounded-full" onClick={onClose} aria-label="Close widget editor">
+                    <X className="h-5 w-5" />
                 </Button>
             </div>
 
-            <div className="flex-1 p-4 md:p-6 space-y-6 overflow-y-auto">
+            <div className="flex-1 space-y-6 overflow-y-auto overscroll-contain p-5">
                 <div className="space-y-2">
                     <Label htmlFor="title">Title</Label>
                     <Input
@@ -142,7 +142,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                             <SelectItem value="json">JSON Viewer</SelectItem>
                         </SelectContent>
                     </Select>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs text-glow-muted">
                         This determines how the data is visualized.
                     </p>
                 </div>
@@ -154,7 +154,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                         {(type === 'table' || type === 'trend' || type === 'bar' || type === 'radar') && (
                             <div className="flex flex-wrap gap-1 mb-2">
                                 {dataKeys.map(key => (
-                                    <div key={key} className="bg-secondary text-secondary-foreground px-2 py-1 rounded-md text-xs flex items-center gap-1">
+                                    <div key={key} className="flex items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] py-1 pl-2.5 pr-1 font-mono text-[11px] text-glow-text">
                                         <span>{key}</span>
                                         <button
                                             onClick={() => {
@@ -168,7 +168,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                                                     config: { ...widget?.config, dataKeys: newKeys, dataKey: newDataKey, color }
                                                 });
                                             }}
-                                            className="hover:text-destructive"
+                                            className="flex h-5 w-5 items-center justify-center rounded-full text-glow-muted hover:bg-white/[0.08] hover:text-[#fca5a5]"
                                             aria-label={`Remove ${key}`}
                                         >
                                             <X className="h-3 w-3" />
@@ -260,7 +260,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
 
                 <div className="space-y-2">
                     <Label>Accent Color</Label>
-                    <div className="grid grid-cols-4 gap-2">
+                    <div className="grid grid-cols-4 gap-2" role="group" aria-label="Accent color">
                         {[
                             { color: '#8AB4F8', label: 'Blue' },
                             { color: '#4ade80', label: 'Green' },
@@ -270,11 +270,13 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                             { color: '#fb923c', label: 'Orange' },
                             { color: '#e879f9', label: 'Pink' }
                         ].map(({ color: c, label }) => (
-                            <div
+                            <button
+                                type="button"
+                                aria-pressed={color === c}
                                 key={c}
                                 className={cn(
-                                    "flex items-center gap-2 p-2 rounded-md border cursor-pointer hover:bg-secondary/50 transition-all",
-                                    color === c ? "border-primary bg-secondary/50" : "border-transparent"
+                                    "flex items-center gap-2 rounded-xl border p-2 text-left transition-colors hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-glow-accent/70",
+                                    color === c ? "border-white/[0.18] bg-white/[0.07]" : "border-transparent"
                                 )}
                                 onClick={() => {
                                     setColor(c);
@@ -283,9 +285,12 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                                     });
                                 }}
                             >
-                                <div className="w-4 h-4 rounded-full" style={{ backgroundColor: c }} />
+                                <span
+                                    className="h-4 w-4 shrink-0 rounded-full"
+                                    style={{ backgroundColor: c, boxShadow: color === c ? `0 0 10px ${c}` : undefined }}
+                                />
                                 <span className="text-xs">{label}</span>
-                            </div>
+                            </button>
                         ))}
                     </div>
                 </div>
@@ -294,7 +299,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                     <div className="flex items-center justify-between space-x-2">
                         <Label htmlFor="show-points" className="flex flex-col space-y-1">
                             <span>Show Data Points</span>
-                            <span className="font-normal text-xs text-muted-foreground">Show dots for each data point</span>
+                            <span className="font-normal text-xs text-glow-muted">Show dots for each data point</span>
                         </Label>
                         <Switch
                             id="show-points"
@@ -310,12 +315,12 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                 )}
             </div>
 
-            <div className="p-4 md:p-6 border-t bg-card">
+            <div className="border-t border-white/[0.06] p-4">
                 <div className="flex gap-2">
-                    <Button variant="outline" className="w-full" onClick={onClose}>
+                    <Button variant="outline" className="h-11 w-full" onClick={onClose}>
                         Cancel
                     </Button>
-                    <Button className="w-full" onClick={handleSave}>
+                    <Button className="h-11 w-full" onClick={handleSave}>
                         Done
                     </Button>
                 </div>

@@ -8,25 +8,33 @@ import type { WidgetInstance } from '@/types';
 
 interface WidgetRegistryProps {
     widget: WidgetInstance;
-    data?: any;
+    data?: unknown;
     date?: string;
     onUpdate?: (updates: Partial<WidgetInstance>) => void;
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Contributor objects ({deep_sleep: 82, ...}) -> rows for the bar / radar charts. */
+function entriesAsRows(obj: Record<string, unknown>, labelKey: string, extra?: Record<string, unknown>) {
+    return Object.entries(obj).map(([key, value]) => ({ [labelKey]: key.replace(/_/g, ' '), value, ...extra }));
+}
+
 export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryProps) => {
     // Helper to resolve dot notation
-    const resolveData = (path: string) => {
+    const resolveData = (path: string): unknown => {
         if (!path || path === 'root') return data;
-        const keys = path?.split('.') || [];
-        let value = data;
-        for (const key of keys) {
-            value = value?.[key];
+        let value: unknown = data;
+        for (const key of path.split('.')) {
+            value = isRecord(value) ? value[key] : undefined;
         }
         return value;
     };
 
     switch (widget.type) {
-        case 'score':
+        case 'score': {
             const score = resolveData(widget.config.dataKey || '') || 0;
             const scoreLabel = widget.config.dataKey || 'Score';
             return (
@@ -36,6 +44,7 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
                     color={widget.config.color}
                 />
             );
+        }
         case 'trend':
             return (
                 <SmartTrendWidgetCanvas
@@ -44,15 +53,16 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
                     onUpdate={onUpdate}
                 />
             );
-        case 'metric':
-            const metricValue = resolveData(widget.config.dataKey || '') || 0;
+        case 'metric': {
+            const raw = resolveData(widget.config.dataKey || '') || 0;
+            const metricValue = typeof raw === 'number' || typeof raw === 'string' ? raw : 0;
             const metricLabel = widget.config.dataKey || 'Metric';
 
             // Special formatting for duration (if dataKey contains 'total' or 'duration')
-            let displayValue = metricValue;
-            let unit = widget.config.unit;
+            let displayValue: string | number = metricValue;
+            let unit = typeof widget.config.unit === "string" ? widget.config.unit : undefined;
 
-            if (widget.config.dataKey?.includes('sleep.total') || widget.config.dataKey?.includes('duration')) {
+            if ((widget.config.dataKey?.includes('sleep.total') || widget.config.dataKey?.includes('duration')) && typeof metricValue === 'number') {
                 const hours = Math.floor(metricValue / 60);
                 const mins = metricValue % 60;
                 displayValue = `${hours}h ${mins}m`;
@@ -67,22 +77,18 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
                     color={widget.config.color}
                 />
             );
-        case 'bar':
-            let barData = resolveData(widget.config.dataKey || '') || [];
+        }
+        case 'bar': {
+            const barData = resolveData(widget.config.dataKey || '') || [];
 
-            // If data is an object (raw contributors), format it for Bar Chart (Static)
-            // BUT check if it's actually an intraday object (has 'items' array) - if so, let SmartTrendWidget handle it
-            const isIntradayObject = barData && typeof barData === 'object' && Array.isArray((barData as any).items);
+            // A plain object (raw contributors) is a static bar chart. An intraday object (has an
+            // 'items' array) or anything else goes through the time-series widget.
+            const isIntradayObject = isRecord(barData) && Array.isArray(barData.items);
 
-            if (barData && !Array.isArray(barData) && typeof barData === 'object' && !isIntradayObject) {
-                barData = Object.entries(barData).map(([key, value]) => ({
-                    name: key.replace(/_/g, ' '),
-                    value
-                }));
-
+            if (isRecord(barData) && !isIntradayObject) {
                 return (
                     <BarChartCanvas
-                        data={Array.isArray(barData) ? barData : []}
+                        data={entriesAsRows(barData, 'name')}
                         dataKey="value"
                         categoryKey="name"
                         color={widget.config.color}
@@ -91,6 +97,7 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
             }
 
             return <SmartTrendWidgetCanvas widget={widget} date={date || new Date().toISOString()} chartType="bar" />;
+        }
         case 'table':
             return (
                 <SmartTrendWidgetCanvas
@@ -99,29 +106,24 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
                     chartType="table"
                 />
             );
-        case 'radar':
-            let radarData = resolveData(widget.config.dataKey || '') || [];
-
-            // If data is an object (raw contributors), format it for Radar Chart
-            if (radarData && !Array.isArray(radarData) && typeof radarData === 'object') {
-                radarData = Object.entries(radarData).map(([key, value]) => ({
-                    subject: key.replace(/_/g, ' '),
-                    value,
-                    fullMark: 100
-                }));
-            }
+        case 'radar': {
+            const radarData = resolveData(widget.config.dataKey || '') || [];
+            // A plain object (raw contributors) becomes one axis per key.
+            const rows = isRecord(radarData)
+                ? entriesAsRows(radarData, 'subject', { fullMark: 100 })
+                : Array.isArray(radarData) ? radarData.filter(isRecord) : [];
 
             return (
                 <RadarChartCanvas
-                    data={Array.isArray(radarData) ? radarData : []}
+                    data={rows}
                     dataKey="value"
                     axisKey="subject"
                     color={widget.config.color}
                 />
             );
-        case 'json':
-            // If root is selected, use the date to fetch full dump
-            // Otherwise use the resolved data
+        }
+        case 'json': {
+            // If root is selected, use the date to fetch full dump; otherwise use the resolved data
             const isRoot = !widget.config.dataKey || widget.config.dataKey === 'root';
             const jsonData = resolveData(widget.config.dataKey || 'root');
 
@@ -132,6 +134,7 @@ export const WidgetRegistry = ({ widget, data, date, onUpdate }: WidgetRegistryP
                     fetchFullDump={isRoot}
                 />
             );
+        }
         default:
             return (
                 <div className="flex items-center justify-center h-full text-muted-foreground">

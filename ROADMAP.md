@@ -140,15 +140,42 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - [ ] ⬜ **Enter the code from your phone:** the code arrives by email on the phone, so a notification that deep-links to the code screen closes the loop
 - [ ] ⬜ **Optional Capacitor app:** biometric app lock, secure token storage, native push. Only if home-screen install turns out not to be enough.
 
-## Phase 3: Capabilities ⬜
+## Phase 3: Insights, advisor v2 and the Night glow UI 🚧 (started 2026-11-30)
 
-- [ ] **Data coverage:** cycle tracking / period and ovulation files (upstream #19); log any export files the importer doesn't understand so gaps are visible
-- [ ] **Schema migrations** (Alembic): today `create_all` never adds new columns to an existing database
-- [ ] **Advisor v2:** replace the LangChain SQL agent (fragile, and `langchain-community` is sunsetting) with a tool-calling assistant over a curated set of read-only queries. Stream responses and render markdown. Ollama stays the default. Cloud models (Claude, OpenAI; upstream #13) are opt-in and show a clear warning that data will leave the machine.
-- [ ] **Insights** (the README promises "correlations"): metric correlations, tag impact (e.g. alcohol → HRV), personal baselines and anomaly flags, weekly summary
+The user's priorities: insights, the AI advisor rebuild, more data, and a "cooler, more interactive" UI.
+Chosen look: **Night glow** (deep navy, glowing gradient score rings, frosted glass, smooth motion), with
+four interactive features: score drill-down, scrub & zoom charts, an interactive sleep timeline, and compare periods.
+
+Foundation (done): a shared metric catalogue and loader (`backend/src/metric_catalog.py`, 55 daily metrics),
+a realistic synthetic export with planted effects for development and tests (`backend/src/devtools/synthetic_export.py`),
+and Night glow design tokens (`frontend/src/styles/tokens.css`).
+
+**Phase 3A ✅ (five parallel workers, code complete):**
+- [x] **Data API:** metric catalogue + series (day/week/month), day detail, night detail (hypnogram, HR, HRV), tags; schema migrations (add missing columns automatically); an import report listing export files we don't import yet
+- [x] **Insights engine:** personal baselines (28-day median and band), anomalies and multi-day events (possible illness, poor/great recovery), correlations with lag and CIs, tag impact with bootstrap CIs and confidence, period comparison, deterministic weekly summary
+- [x] **Advisor v2:** Ollama native tool calling over curated read-only tools (plus a guarded read-only SQL escape hatch), streaming (SSE), digest fallback for models without tools, model picker, eval to choose the best installed model; LangChain removed. Local models only.
+- [x] **Night glow design system + shell:** tokens, bundled Inter, dark-only theme, glass primitives (ScoreRing, StatTile, Sheet, SyncBanner…), hash routing, phone bottom tab bar
+- [x] **Interactive chart kit:** TimeSeriesChart (scrub, brush/pinch/wheel zoom, baseline bands, tag markers, synced crosshairs), SleepTimeline, ScatterPlot, ComparisonBars, Sparkline; dashboard widgets migrated
+
+Phase 3A results worth keeping in mind:
+- Insights recover every planted effect in the synthetic data. Tag effects are weekday-matched and leave out possible-illness days, so "sauna → fewer steps" (really a Sunday effect) drops to low confidence. Correlation p-values use an autocorrelation-adjusted sample size, and unusual days are labelled with what likely explains them.
+- Advisor eval on this machine (RTX 5080, 8 questions each): **gemma4:26b** is the default. It got 8/8 correct and grounded answers with a ~10 s median, 2–6× faster than qwen3.8:27b at the same accuracy. dolphin-llama3:8b has no tool support and was unreliable in digest mode.
+- The shared metric loader takes ~50 ms for 55 metrics × 3 years; every insights endpoint is under 300 ms.
+
+**Phase 3B (in progress):**
+- [ ] **Today page:** score rings with drill-down sheets (contributors + 30/90-day history with baseline band), key metrics vs. baseline, last night at a glance, tags and workouts, sync status banner ("last synced", code needed, failures)
+- [ ] **Sleep page:** full interactive sleep timeline per night, swipe between nights
+- [ ] **Insights page:** events and anomalies, correlation explorer, tag impact, weekly summary
+- [ ] **Compare page:** this week vs last, custom ranges, before/after a tag
+- [ ] **Advisor page:** streaming chat with tool steps, mini charts from tool results, Markdown, model picker
+- [ ] Remove chart.js once every widget uses the new kit
+- [ ] **More data:** import the files the user's real export contains that we don't support yet (the import report lists them), e.g. cycle tracking (upstream #19)
+- [ ] Run the live service from a separate checkout so development never touches what the phone sees
+
+**Later:**
 - [ ] **Backup and export:** encrypted backup/restore of the data dir; CSV/JSON export of any metric
-- [ ] **Optional Oura API v2 source** for people who do pay for a membership (OAuth, near-real-time, no scraping), alongside the export path
-- [ ] **Performance:** TanStack Query cache, one batched query endpoint per dashboard, code-splitting, standardize on one chart library (Chart.js *or* Recharts)
+- [ ] **Optional Oura API v2 source** for people who pay for a membership
+- [ ] **Performance:** request caching (e.g. TanStack Query), code-splitting
 
 ## Phase 4: Hardening and distribution ⬜
 

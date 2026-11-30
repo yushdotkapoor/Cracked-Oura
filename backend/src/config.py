@@ -36,8 +36,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "schedule_time": "11:00",
     "is_active": True,
     "headless": True,
-    "llm_model": "llama3.1:latest",
-    "llm_host": "http://localhost:11434",
+    # Advisor: a local Ollama model (empty or not installed = the recommended installed model).
+    "llm_model": "gemma4:26b",
+    "llm_host": "http://127.0.0.1:11434",
     # Sync state (persisted so the UI shows the last outcome after a restart).
     "state": "idle",
     "message": "",
@@ -46,6 +47,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "last_error": None,
     # Local date (YYYY-MM-DD) of the last scheduler-triggered sync.
     "last_scheduled_date": None,
+    # Set when Oura was still preparing a requested export after the in-browser wait: the
+    # scheduler then checks for the finished export periodically (see sync.EXPORT_FOLLOWUP_*).
+    "export_pending_since": None,
+    "export_last_check": None,
 }
 
 

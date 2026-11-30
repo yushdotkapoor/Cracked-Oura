@@ -1,0 +1,320 @@
+"""
+The catalogue of daily metrics and one loader for them. Shared by the metrics API, the
+insights engine and the AI advisor, so every part of the app names and scales metrics the same way.
+
+Metric ids are stable strings like "sleep.score", "readiness.hrv_balance", "night.average_hrv".
+Values come back in display units (hours, minutes, ms, bpm, °C, ...), already scaled.
+
+    from backend.src.metric_catalog import CATALOG, load_daily, load_tag_events
+    df = load_daily(["sleep.score", "night.average_hrv"], start=date(2026, 1, 1), end=date(2026, 3, 1))
+    # -> DataFrame indexed by datetime.date (every day in range, NaN where missing), one column per id
+
+Day convention (Oura's): sleep, readiness and "night.*" metrics belong to the day you wake up;
+activity metrics to the calendar day. A tag logged on the evening of day D therefore shows up
+in the sleep/readiness metrics of day D+1 (see load_tag_events: `night_day`).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from typing import Callable, Dict, Iterable, List, Optional
+
+import pandas as pd
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+
+@dataclass(frozen=True)
+class Metric:
+    id: str
+    label: str
+    unit: str  # display unit; "" for unitless scores
+    category: str  # sleep | readiness | activity | night | stress | body
+    table: str
+    column: str  # SQL column; for JSON contributors this is the JSON column
+    json_key: Optional[str] = None  # key inside a JSON column
+    scale: float = 1.0  # stored value * scale = display value
+    higher_is_better: Optional[bool] = True  # None = neither (e.g. bedtime, temperature)
+    decimals: int = 0
+    description: str = ""
+    kind: str = "number"  # number | score | duration | time_of_day | ordinal
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _scores(category: str, table: str, keys: Dict[str, str]) -> List[Metric]:
+    return [
+        Metric(f"{category}.{key}", label, "", category, table, "contributors", json_key=key, kind="score",
+               description=f"{category.title()} contributor (0-100)")
+        for key, label in keys.items()
+    ]
+
+
+_METRICS: List[Metric] = [
+    # --- Scores ---
+    Metric("sleep.score", "Sleep score", "", "sleep", "sleep", "score", kind="score"),
+    Metric("readiness.score", "Readiness score", "", "readiness", "readiness", "score", kind="score"),
+    Metric("activity.score", "Activity score", "", "activity", "activity", "score", kind="score"),
+    *_scores("sleep", "sleep", {
+        "deep_sleep": "Deep sleep (contributor)", "efficiency": "Efficiency (contributor)",
+        "latency": "Latency (contributor)", "rem_sleep": "REM sleep (contributor)",
+        "restfulness": "Restfulness", "timing": "Timing", "total_sleep": "Total sleep (contributor)",
+    }),
+    *_scores("readiness", "readiness", {
+        "activity_balance": "Activity balance", "body_temperature": "Body temperature (contributor)",
+        "hrv_balance": "HRV balance", "previous_day_activity": "Previous day activity",
+        "previous_night": "Previous night", "recovery_index": "Recovery index",
+        "resting_heart_rate": "Resting heart rate (contributor)", "sleep_balance": "Sleep balance",
+    }),
+    *_scores("activity", "activity", {
+        "meet_daily_targets": "Meet daily targets", "move_every_hour": "Move every hour",
+        "recovery_time": "Recovery time", "stay_active": "Stay active",
+        "training_frequency": "Training frequency", "training_volume": "Training volume",
+    }),
+    # --- The main night (longest long_sleep session that ends on that day) ---
+    Metric("night.total_sleep", "Total sleep", "h", "night", "sleep_session", "total_sleep_duration",
+           scale=1 / 3600, decimals=2, kind="duration"),
+    Metric("night.deep_sleep", "Deep sleep", "h", "night", "sleep_session", "deep_sleep_duration",
+           scale=1 / 3600, decimals=2, kind="duration"),
+    Metric("night.rem_sleep", "REM sleep", "h", "night", "sleep_session", "rem_sleep_duration",
+           scale=1 / 3600, decimals=2, kind="duration"),
+    Metric("night.light_sleep", "Light sleep", "h", "night", "sleep_session", "light_sleep_duration",
+           scale=1 / 3600, decimals=2, higher_is_better=None, kind="duration"),
+    Metric("night.awake_time", "Awake time", "min", "night", "sleep_session", "awake_time",
+           scale=1 / 60, higher_is_better=False, kind="duration"),
+    Metric("night.time_in_bed", "Time in bed", "h", "night", "sleep_session", "time_in_bed",
+           scale=1 / 3600, decimals=2, higher_is_better=None, kind="duration"),
+    Metric("night.latency", "Time to fall asleep", "min", "night", "sleep_session", "latency",
+           scale=1 / 60, higher_is_better=False, kind="duration"),
+    Metric("night.efficiency", "Sleep efficiency", "%", "night", "sleep_session", "efficiency"),
+    Metric("night.average_hrv", "HRV (night average)", "ms", "night", "sleep_session", "average_hrv"),
+    Metric("night.average_heart_rate", "Heart rate (night average)", "bpm", "night", "sleep_session",
+           "average_heart_rate", higher_is_better=False, decimals=1),
+    Metric("night.lowest_heart_rate", "Resting heart rate (lowest)", "bpm", "night", "sleep_session",
+           "lowest_heart_rate", higher_is_better=False),
+    Metric("night.average_breath", "Respiratory rate", "/min", "night", "sleep_session", "average_breath",
+           higher_is_better=None, decimals=1),
+    Metric("night.restless_periods", "Restless periods", "", "night", "sleep_session", "restless_periods",
+           higher_is_better=False),
+    Metric("night.bedtime", "Bedtime", "h", "night", "sleep_session", "start_time", higher_is_better=None,
+           decimals=2, kind="time_of_day",
+           description="Hours after 18:00 local time (e.g. 5.0 = 23:00, 6.5 = 00:30)"),
+    Metric("night.wake_time", "Wake time", "h", "night", "sleep_session", "end_time", higher_is_better=None,
+           decimals=2, kind="time_of_day", description="Hours after midnight local time"),
+    # --- Body ---
+    Metric("readiness.temperature_deviation", "Temperature deviation", "°C", "body", "readiness",
+           "temperature_deviation", higher_is_better=None, decimals=2),
+    Metric("sleep.average_spo2", "Blood oxygen (SpO2)", "%", "body", "sleep", "average_spo2", decimals=1),
+    Metric("sleep.breathing_disturbance_index", "Breathing disturbance index", "", "body", "sleep",
+           "breathing_disturbance_index", higher_is_better=False),
+    Metric("body.vascular_age", "Cardiovascular age", "years", "body", "cardiovascular_age", "vascular_age",
+           higher_is_better=False),
+    # --- Activity ---
+    Metric("activity.steps", "Steps", "", "activity", "activity", "steps"),
+    Metric("activity.active_calories", "Active calories", "kcal", "activity", "activity", "active_calories"),
+    Metric("activity.total_calories", "Total calories", "kcal", "activity", "activity", "total_calories",
+           higher_is_better=None),
+    Metric("activity.high_activity_time", "High activity", "min", "activity", "activity", "high_activity_time",
+           scale=1 / 60, kind="duration"),
+    Metric("activity.medium_activity_time", "Medium activity", "min", "activity", "activity",
+           "medium_activity_time", scale=1 / 60, kind="duration"),
+    Metric("activity.low_activity_time", "Low activity", "min", "activity", "activity", "low_activity_time",
+           scale=1 / 60, kind="duration"),
+    Metric("activity.sedentary_time", "Sedentary time", "h", "activity", "activity", "sedentary_time",
+           scale=1 / 3600, decimals=1, higher_is_better=False, kind="duration"),
+    # --- Stress & resilience ---
+    Metric("stress.stress_high", "High stress time", "min", "stress", "readiness", "stress_high", scale=1 / 60,
+           higher_is_better=False, kind="duration"),
+    Metric("stress.recovery_high", "High recovery time", "min", "stress", "readiness", "recovery_high",
+           scale=1 / 60, kind="duration"),
+    Metric("stress.resilience_level", "Resilience level", "", "stress", "resilience", "level", kind="ordinal",
+           description="1 limited, 2 adequate, 3 solid, 4 strong, 5 exceptional"),
+    Metric("stress.sleep_recovery", "Sleep recovery (resilience)", "", "stress", "resilience", "sleep_recovery",
+           kind="score"),
+    Metric("stress.daytime_recovery", "Daytime recovery (resilience)", "", "stress", "resilience",
+           "daytime_recovery", kind="score"),
+]
+
+CATALOG: Dict[str, Metric] = {m.id: m for m in _METRICS}
+
+RESILIENCE_LEVELS = {"limited": 1, "adequate": 2, "solid": 3, "strong": 4, "exceptional": 5}
+
+# Oura's enhanced tag codes -> friendly labels. Unknown codes are shown as their cleaned-up code.
+TAG_LABELS = {
+    "tag_generic_alcohol": "Alcohol",
+    "tag_generic_late_meal": "Late meal",
+    "tag_generic_caffeine": "Caffeine",
+    "tag_generic_sauna": "Sauna",
+    "tag_generic_nocturnal_awakening": "Woke up at night",
+    "tag_generic_stress": "Stress",
+    "tag_generic_sick": "Sick",
+    "tag_generic_travel": "Travel",
+}
+
+
+def tag_label(code: Optional[str], custom_name: Optional[str] = None) -> str:
+    if custom_name:
+        return custom_name
+    if not code:
+        return "Tag"
+    if code in TAG_LABELS:
+        return TAG_LABELS[code]
+    return code.replace("tag_generic_", "").replace("tag_", "").replace("_", " ").capitalize()
+
+
+def get_metric(metric_id: str) -> Metric:
+    try:
+        return CATALOG[metric_id]
+    except KeyError:
+        raise KeyError(f"Unknown metric '{metric_id}'") from None
+
+
+def _engine() -> Engine:
+    from backend.src.database import engine  # late import: the data dir is resolved at import time
+
+    return engine
+
+
+def _parse_dt(value) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _hours_after(value, origin_hour: int) -> Optional[float]:
+    dt = _parse_dt(value)
+    if dt is None:
+        return None
+    hours = dt.hour + dt.minute / 60 + dt.second / 3600 - origin_hour
+    return hours + 24 if hours < 0 else hours
+
+
+_TRANSFORMS: Dict[str, Callable] = {
+    "night.bedtime": lambda v: _hours_after(v, 18),
+    "night.wake_time": lambda v: _hours_after(v, 0),
+    "stress.resilience_level": lambda v: RESILIENCE_LEVELS.get(str(v).lower()) if v is not None else None,
+}
+
+
+def _main_nights_sql(columns: Iterable[str], start: date, end: date) -> tuple:
+    cols = ", ".join(sorted(set(columns)))
+    sql = f"""
+        SELECT day, {cols} FROM (
+            SELECT ss.*, ROW_NUMBER() OVER (
+                PARTITION BY day
+                ORDER BY CASE WHEN type = 'long_sleep' THEN 0 ELSE 1 END, COALESCE(total_sleep_duration, 0) DESC
+            ) AS rn
+            FROM sleep_session ss WHERE day BETWEEN :start AND :end
+        ) WHERE rn = 1
+    """
+    return sql, {"start": start.isoformat(), "end": end.isoformat()}
+
+
+def load_daily(metric_ids: Iterable[str], start: date, end: date, engine: Optional[Engine] = None) -> pd.DataFrame:
+    """
+    One row per day in [start, end] (inclusive, every day present, NaN where missing),
+    one float column per metric id, values in display units.
+    """
+    ids = list(dict.fromkeys(metric_ids))
+    metrics = [get_metric(i) for i in ids]
+    index = pd.Index([start + timedelta(days=i) for i in range((end - start).days + 1)], name="day")
+    out = pd.DataFrame(index=index, columns=ids, dtype=float)
+    if not ids or end < start:
+        return out
+    engine = engine or _engine()
+
+    by_table: Dict[str, List[Metric]] = {}
+    for m in metrics:
+        by_table.setdefault(m.table, []).append(m)
+
+    columns_out: Dict[str, pd.Series] = {}
+    with engine.connect() as conn:
+        for table, ms in by_table.items():
+            columns = {m.column for m in ms}
+            if table == "sleep_session":
+                sql, params = _main_nights_sql(columns, start, end)
+            else:
+                sql = f"SELECT day, {', '.join(sorted(columns))} FROM {table} WHERE day BETWEEN :start AND :end"
+                params = {"start": start.isoformat(), "end": end.isoformat()}
+            rows = conn.execute(text(sql), params).fetchall()
+            if not rows:
+                continue
+            frame = pd.DataFrame(rows, columns=["day", *sorted(columns)] if table != "sleep_session"
+                                 else ["day", *sorted(set(columns))])
+            frame["day"] = pd.to_datetime(frame["day"].astype(str).str[:10], errors="coerce").dt.date
+            frame = frame.dropna(subset=["day"]).drop_duplicates(subset="day", keep="last").set_index("day")
+
+            parsed_json: Dict[str, pd.Series] = {}  # each JSON column is parsed once, not once per metric
+            for m in ms:
+                raw = frame[m.column]
+                if m.json_key:
+                    if m.column not in parsed_json:
+                        parsed_json[m.column] = raw.map(_as_dict)
+                    raw = parsed_json[m.column].map(lambda d, k=m.json_key: d.get(k) if d else None)
+                if m.id in _TRANSFORMS:
+                    values = pd.to_numeric(raw.map(_TRANSFORMS[m.id]), errors="coerce")
+                else:
+                    values = pd.to_numeric(raw, errors="coerce") * m.scale
+                columns_out[m.id] = values.round(max(m.decimals, 4))
+
+    for metric_id, values in columns_out.items():
+        out[metric_id] = values.reindex(out.index).astype(float)
+    return out
+
+
+def _as_dict(value) -> Optional[dict]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def data_range(engine: Optional[Engine] = None) -> Optional[tuple]:
+    """(first_day, last_day) with any daily data, or None for an empty database."""
+    engine = engine or _engine()
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT MIN(d), MAX(d) FROM (SELECT day AS d FROM sleep UNION ALL SELECT day FROM readiness "
+            "UNION ALL SELECT day FROM activity)"
+        )).fetchone()
+    if not row or not row[0]:
+        return None
+    return date.fromisoformat(str(row[0])[:10]), date.fromisoformat(str(row[1])[:10])
+
+
+def load_tag_events(start: date, end: date, engine: Optional[Engine] = None) -> pd.DataFrame:
+    """
+    Tags whose local start date falls in [start, end].
+    Columns: id, code, label, start_time, end_time, day (local date logged), night_day (the
+    sleep/readiness day the tag can affect: day + 1, or the same day if logged before 06:00).
+    """
+    engine = engine or _engine()
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, tag_type_code, comment, start_time, end_time FROM tag "
+            "WHERE date(start_time) BETWEEN :start AND :end ORDER BY start_time"
+        ), {"start": start.isoformat(), "end": end.isoformat()}).mappings().all()
+    records = []
+    for r in rows:
+        st = _parse_dt(r["start_time"])
+        if st is None:
+            continue
+        records.append({
+            "id": r["id"], "code": r["tag_type_code"], "label": tag_label(r["tag_type_code"]),
+            "start_time": st, "end_time": _parse_dt(r["end_time"]),
+            # Logged before 06:00 counts as the night already under way (e.g. 00:30 on a night out).
+            "day": st.date(), "night_day": st.date() + timedelta(days=1 if st.hour >= 6 else 0),
+        })
+    return pd.DataFrame(records, columns=["id", "code", "label", "start_time", "end_time", "day", "night_day"])

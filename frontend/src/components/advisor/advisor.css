@@ -1,0 +1,92 @@
+/* Advisor page extras (imported by components/advisor/index.ts). Tokens: src/styles/tokens.css. */
+
+/* Numbers in answers: brighter, semibold, tabular. */
+.advisor-md .md-num {
+  font-weight: 600;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.advisor-md .md-date {
+  white-space: nowrap;
+}
+
+/* Streaming caret after the last word. */
+.advisor-md .md-caret {
+  display: inline-block;
+  width: 0.55em;
+  height: 1.05em;
+  margin-left: 0.15em;
+  vertical-align: -0.16em;
+  border-radius: 3px;
+  background: linear-gradient(180deg, var(--g-accent), var(--g-sleep-2));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--g-accent) 70%, transparent);
+  animation: advisor-caret 1s steps(2, jump-none) infinite;
+}
+
+@keyframes advisor-caret {
+  0% { opacity: 1; }
+  100% { opacity: 0.25; }
+}
+
+/* The thinking orb: a soft breathing glow. */
+.advisor-orb {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 999px;
+  background:
+    radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.75), transparent 38%),
+    conic-gradient(from 210deg, var(--g-accent), var(--g-readiness), var(--g-sleep-2), var(--g-accent));
+  box-shadow: 0 0 18px color-mix(in srgb, var(--g-accent) 65%, transparent);
+  animation: advisor-orb-spin 3.2s linear infinite, advisor-orb-breathe 1.8s ease-in-out infinite;
+}
+
+.advisor-orb::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: inherit;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--g-accent) 45%, transparent), transparent);
+  animation: advisor-orb-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes advisor-orb-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes advisor-orb-breathe {
+  0%, 100% { opacity: 0.75; scale: 0.94; }
+  50% { opacity: 1; scale: 1.04; }
+}
+
+/* Status text shimmer while thinking. */
+.advisor-shimmer-text {
+  background: linear-gradient(90deg, var(--g-text-muted) 0%, var(--g-text) 45%, var(--g-text-muted) 70%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: advisor-text-shimmer 2.2s linear infinite;
+}
+
+@keyframes advisor-text-shimmer {
+  from { background-position: 120% 0; }
+  to { background-position: -120% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .advisor-md .md-caret,
+  .advisor-orb,
+  .advisor-orb::after,
+  .advisor-shimmer-text {
+    animation: none;
+  }
+
+  .advisor-shimmer-text {
+    color: var(--g-text-muted);
+    background: none;
+  }
+}

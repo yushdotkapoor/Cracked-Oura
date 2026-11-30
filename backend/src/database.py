@@ -52,10 +52,14 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 def init_db():
     """
     Initializes the database schema.
-    Creates all tables defined in `models.py` if they do not already exist.
+    Creates all tables defined in `models.py` if they do not already exist, then brings an
+    existing database up to date (missing columns and indexes, see migrations.py).
     """
+    from .migrations import run_migrations
+
     try:
         Base.metadata.create_all(bind=engine)
+        run_migrations(engine)
         logger.info(f"Database initialized at {DB_PATH}")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")

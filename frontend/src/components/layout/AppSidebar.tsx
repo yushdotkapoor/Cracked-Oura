@@ -1,247 +1,91 @@
-import { useState } from 'react';
-import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
-import {
-    LayoutDashboard,
-    Settings,
-    ChevronLeft,
-    ChevronRight,
-    Plus,
-    MoreVertical,
-    Trash2,
-    Edit2,
-    Sparkles,
-    X
-} from "lucide-react";
-import {
-    DropdownMenu,
-    DropdownMenuContent,
-    DropdownMenuItem,
-    DropdownMenuTrigger,
-} from "../ui/dropdown-menu";
-import type { Dashboard } from "@/types";
+import { motion, useReducedMotion } from 'motion/react';
+import { Link, type Route } from '@/lib/router';
+import { cn } from '@/lib/utils';
+import { SyncStatusPill } from '@/components/glow';
+import { NAV_ITEMS, SIDEBAR_ITEMS, type NavItem } from './nav';
 
-interface AppSidebarProps {
-    className?: string;
-    dashboards: Dashboard[];
-    activeDashboardId: string;
-    onDashboardSelect: (id: string) => void;
-    onDashboardAdd: () => void;
-    onDashboardDelete: (id: string) => void;
-    onDashboardRename: (id: string, newName: string) => void;
-    onSettingsClick?: () => void;
-    onChatPageSelect?: () => void;
-    activeView?: 'dashboard' | 'chat-page';
-    /** "drawer" renders the always-expanded mobile navigation shown inside MobileNavDrawer. */
-    variant?: 'sidebar' | 'drawer';
-    /** Drawer only: renders a close button in the header. */
-    onClose?: () => void;
+function SidebarLink({ item, active }: { item: NavItem; active: boolean }) {
+    const reduceMotion = useReducedMotion();
+    const Icon = item.icon;
+    const spring = reduceMotion ? { duration: 0 } : { type: 'spring' as const, stiffness: 520, damping: 44 };
+    return (
+        <Link
+            to={item.path}
+            aria-current={active ? 'page' : undefined}
+            aria-label={item.label}
+            title={item.label}
+            className={cn(
+                'group relative flex h-11 items-center justify-center gap-3 rounded-xl px-3 text-sm font-medium outline-none transition-colors lg:justify-start',
+                'focus-visible:ring-2 focus-visible:ring-glow-accent/70',
+                active ? 'text-glow-text' : 'text-glow-muted hover:bg-white/[0.04] hover:text-glow-text',
+            )}
+        >
+            {active && (
+                <>
+                    <motion.span
+                        layoutId="sidebar-active"
+                        transition={spring}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-xl border border-white/[0.08] bg-white/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                    />
+                    <motion.span
+                        layoutId="sidebar-active-bar"
+                        transition={spring}
+                        aria-hidden="true"
+                        className="absolute -left-3 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full"
+                        style={{ background: item.tone, boxShadow: `0 0 12px ${item.tone}` }}
+                    />
+                </>
+            )}
+            <Icon
+                aria-hidden="true"
+                className="relative h-[19px] w-[19px] shrink-0 transition-colors"
+                strokeWidth={active ? 2.2 : 1.9}
+                style={active ? { color: item.tone, filter: `drop-shadow(0 0 6px ${item.tone})` } : undefined}
+            />
+            <span className="relative hidden truncate lg:inline">{item.label}</span>
+        </Link>
+    );
 }
 
-export function AppSidebar({
-    className,
-    dashboards,
-    activeDashboardId,
-    onDashboardSelect,
-    onDashboardAdd,
-    onDashboardDelete,
-    onDashboardRename,
-    onSettingsClick,
-    onChatPageSelect,
-    activeView = 'dashboard',
-    variant = 'sidebar',
-    onClose
-}: AppSidebarProps) {
-    const isDrawer = variant === 'drawer';
-    const [collapsedState, setCollapsed] = useState(false);
-    // The drawer is already a full-height overlay, so it never collapses to icons.
-    const collapsed = !isDrawer && collapsedState;
-    const [editingId, setEditingId] = useState<string | null>(null);
-    const [editName, setEditName] = useState("");
-
-    const handleStartEdit = (dashboard: Dashboard) => {
-        setEditingId(dashboard.id);
-        setEditName(dashboard.name);
-    };
-
-    const handleSaveEdit = () => {
-        if (editingId && editName.trim()) {
-            onDashboardRename(editingId, editName.trim());
-        }
-        setEditingId(null);
-    };
-
+/**
+ * Desktop navigation: a slim glass column (icons only from md, labels from lg).
+ * No backdrop blur: nothing scrolls under it.
+ */
+export function AppSidebar({ route, className }: { route: Route; className?: string }) {
     return (
-        <div className={cn(
-            "flex flex-col bg-card pt-safe pb-safe",
-            isDrawer ? "h-full w-full pl-safe" : cn("border-r", collapsed ? "w-16" : "w-64"),
-            className
-        )}>
-            {/* Header */}
-            <div className="h-16 flex items-center px-4 border-b">
-                <div className={cn("flex items-center gap-2 overflow-hidden", collapsed && "justify-center w-full")}>
-                    <div className="h-8 w-8 rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
-                        <img src="icon.png" alt="Logo" className="h-full w-full object-cover" />
-                    </div>
-                    {!collapsed && (
-                        <span className="font-bold text-lg whitespace-nowrap">Cracked Oura</span>
-                    )}
+        <aside
+            className={cn(
+                'fixed inset-y-0 left-0 z-30 hidden w-[var(--g-sidebar-w-compact)] flex-col border-r border-white/[0.06] bg-[linear-gradient(180deg,rgba(255,255,255,0.035),rgba(255,255,255,0.015))] pb-safe pl-safe pt-safe md:flex lg:w-[var(--g-sidebar-w)]',
+                className,
+            )}
+        >
+            <Link
+                to="/today"
+                className="mx-3 mt-5 flex h-11 items-center justify-center gap-3 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-glow-accent/70 lg:justify-start lg:px-2"
+                aria-label="Cracked Oura, go to Today"
+            >
+                <span className="relative flex h-9 w-9 shrink-0 items-center justify-center">
+                    <span aria-hidden="true" className="absolute inset-0 rounded-xl bg-glow-accent/40 blur-md" />
+                    <img src="icon.png" alt="" className="relative h-9 w-9 rounded-xl border border-white/10 object-cover" />
+                </span>
+                <span className="hidden text-[15px] font-semibold tracking-[-0.01em] text-glow-text lg:inline">Cracked Oura</span>
+            </Link>
+
+            <nav aria-label="Main" className="mt-8 flex-1 space-y-1 px-3">
+                {SIDEBAR_ITEMS.map(item => (
+                    <SidebarLink key={item.name} item={item} active={route.name === item.name} />
+                ))}
+            </nav>
+
+            <div className="space-y-3 px-3 pb-5">
+                <div className="flex justify-center lg:justify-start lg:px-1">
+                    <SyncStatusPill className="hidden lg:inline-flex" />
+                    <SyncStatusPill compact className="lg:hidden" />
                 </div>
-                {isDrawer && onClose && (
-                    <Button
-                        variant="ghost"
-                        size="icon"
-                        className="ml-auto h-9 w-9 shrink-0"
-                        onClick={onClose}
-                        aria-label="Close navigation"
-                    >
-                        <X className="h-5 w-5" />
-                    </Button>
-                )}
+                <div className="h-px bg-white/[0.06]" />
+                <SidebarLink item={NAV_ITEMS.settings} active={route.name === 'settings'} />
             </div>
-
-            {/* Navigation */}
-            <ScrollArea className="flex-1 py-4">
-                <div className="px-2 space-y-1">
-                    {dashboards.map(dashboard => (
-                        <div key={dashboard.id} className="group relative flex items-center">
-                            {editingId === dashboard.id && !collapsed ? (
-                                <div className="flex items-center w-full px-2">
-                                    <Input
-                                        value={editName}
-                                        onChange={(e) => setEditName(e.target.value)}
-                                        onBlur={handleSaveEdit}
-                                        onKeyDown={(e) => e.key === 'Enter' && handleSaveEdit()}
-                                        autoFocus
-                                        aria-label="Dashboard name"
-                                        className="h-8 text-sm"
-                                    />
-                                </div>
-                            ) : (
-                                <Button
-                                    variant={activeDashboardId === dashboard.id ? "secondary" : "ghost"}
-                                    className={cn(
-                                        "w-full justify-start gap-3",
-                                        collapsed ? "px-2 justify-center" : "px-4",
-                                        activeDashboardId === dashboard.id && "bg-secondary/50"
-                                    )}
-                                    onClick={() => onDashboardSelect(dashboard.id)}
-                                    title={collapsed ? dashboard.name : undefined}
-                                >
-                                    <LayoutDashboard className="h-5 w-5 shrink-0" />
-                                    {!collapsed && <span className="truncate flex-1 text-left">{dashboard.name}</span>}
-                                </Button>
-                            )}
-
-                            {!collapsed && !editingId && (
-                                <DropdownMenu>
-                                    <DropdownMenuTrigger asChild>
-                                        <Button
-                                            variant="ghost"
-                                            size="icon"
-                                            className="h-8 w-8 absolute right-1 text-muted-foreground hover:text-foreground"
-                                            aria-label={`Options for ${dashboard.name}`}
-                                        >
-                                            <MoreVertical className="h-4 w-4" />
-                                        </Button>
-                                    </DropdownMenuTrigger>
-                                    <DropdownMenuContent align="end">
-                                        <DropdownMenuItem onClick={() => handleStartEdit(dashboard)}>
-                                            <Edit2 className="h-4 w-4 mr-2" />
-                                            Rename
-                                        </DropdownMenuItem>
-                                        <DropdownMenuItem
-                                            className="text-destructive focus:text-destructive"
-                                            onClick={() => onDashboardDelete(dashboard.id)}
-                                            disabled={dashboards.length <= 1}
-                                        >
-                                            <Trash2 className="h-4 w-4 mr-2" />
-                                            Delete
-                                        </DropdownMenuItem>
-                                    </DropdownMenuContent>
-                                </DropdownMenu>
-                            )}
-                        </div>
-                    ))}
-
-                    {!collapsed && (
-                        <Button
-                            variant="ghost"
-                            className="w-full justify-start gap-3 px-4 text-muted-foreground hover:text-foreground"
-                            onClick={onDashboardAdd}
-                        >
-                            <Plus className="h-5 w-5 shrink-0" />
-                            <span>Add Dashboard</span>
-                        </Button>
-                    )}
-                    {collapsed && (
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            className="w-full justify-center"
-                            onClick={onDashboardAdd}
-                            title="Add Dashboard"
-                            aria-label="Add Dashboard"
-                        >
-                            <Plus className="h-5 w-5" />
-                        </Button>
-                    )}
-                </div>
-
-                {/* Chat Page Link */}
-                <div className="px-2 mt-2 pt-2 border-t">
-                    <Button
-                        variant={activeView === 'chat-page' ? "secondary" : "ghost"}
-                        className={cn(
-                            "w-full justify-start gap-3",
-                            collapsed ? "px-2 justify-center" : "px-4",
-                            activeView === 'chat-page' && "bg-secondary/50"
-                        )}
-                        onClick={onChatPageSelect}
-                        title={collapsed ? "AI Chat" : undefined}
-                    >
-                        <Sparkles className="h-5 w-5 shrink-0" />
-                        {!collapsed && <span className="truncate flex-1 text-left">AI Chat</span>}
-                    </Button>
-                </div>
-            </ScrollArea>
-
-            {/* Footer */}
-            <div className="p-2 border-t space-y-2">
-                {isDrawer ? (
-                    <Button
-                        variant="ghost"
-                        className="w-full justify-start gap-3 px-4"
-                        onClick={onSettingsClick}
-                    >
-                        <Settings className="h-5 w-5 shrink-0" />
-                        <span>Settings</span>
-                    </Button>
-                ) : (
-                    <>
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            className="w-full"
-                            onClick={() => setCollapsed(!collapsed)}
-                            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-                        >
-                            {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-                        </Button>
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            className="w-full"
-                            onClick={onSettingsClick}
-                            aria-label="Settings"
-                        >
-                            <Settings className="h-5 w-5" />
-                        </Button>
-                    </>
-                )}
-            </div>
-        </div>
+        </aside>
     );
 }

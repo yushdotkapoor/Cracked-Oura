@@ -21,7 +21,6 @@ from ..models import (
 )
 from .schemas import DayDataResponse, SettingsRequest
 from ..ingestion.manager import InvalidExportError
-from ..llm import DataAnalyst
 from ..sync import BUSY_DETAIL, UPLOADS_SUBDIR, SyncBusyError, private_dir, sync_service
 
 # Logging
@@ -33,10 +32,6 @@ router = APIRouter()
 # -----------------------------------------------------------------------------
 # Data Models and request/response schemas
 # -----------------------------------------------------------------------------
-
-class ChatRequest(BaseModel):
-    message: str
-    history: List[dict] = []
 
 class Dashboard(BaseModel):
     id: str
@@ -50,28 +45,7 @@ class DashboardConfigRequest(BaseModel):
     layout: Optional[List[Any]] = None
     widgets: Optional[List[Any]] = None
 
-# -----------------------------------------------------------------------------
-# Chat / Advisor Endpoints
-# -----------------------------------------------------------------------------
-
-@router.post("/api/advisor/chat")
-def chat(request: ChatRequest):
-    """
-    Interacts with the AI Advisor (LangChain SQL Agent).
-    Sync def: FastAPI runs it in the threadpool so the slow LLM call doesn't block the event loop.
-    """
-    try:
-        logger.info("Incoming Chat Request.")
-        advisor = DataAnalyst()
-            
-        # Append latest user message to history references
-        full_history = request.history + [{"role": "user", "content": request.message}]
-        
-        response = advisor.chat(full_history)
-        return response
-    except Exception as e:
-        logger.exception("Advisor chat failed")
-        raise HTTPException(status_code=500, detail=str(e))
+# The advisor endpoints (/api/advisor/*) live in advisor_routes.py.
 
 # -----------------------------------------------------------------------------
 # Settings Endpoints (compatibility aliases of /api/automation/config)

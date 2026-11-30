@@ -49,3 +49,36 @@ def anon_client(app):
     from fastapi.testclient import TestClient
 
     return TestClient(app)
+
+
+# Synthetic data: 240 days ending on this fixed date, generated with seed 7.
+SYNTHETIC_END = "2026-11-30"
+SYNTHETIC_DAYS = 240
+_DATA_TABLES = (
+    "sleep", "readiness", "activity", "resilience", "sleep_session", "workout", "meditation",
+    "heart_rate", "temperature", "ring_battery", "ring_configuration", "tag", "cardiovascular_age",
+)
+
+
+@pytest.fixture(scope="module")
+def seeded_db(app, tmp_path_factory):
+    """
+    Fills the test database with the synthetic export (see backend/src/devtools/synthetic_export.py,
+    KNOWN_EFFECTS lists the planted effects) for one test module, then empties the data tables again.
+    """
+    from datetime import date
+
+    from sqlalchemy import text
+
+    from backend.src.database import engine
+    from backend.src.devtools.synthetic_export import write_zip
+    from backend.src.sync import ingest_export
+
+    zip_path = tmp_path_factory.mktemp("synthetic") / "export.zip"
+    write_zip(str(zip_path), days=SYNTHETIC_DAYS, end=date.fromisoformat(SYNTHETIC_END), seed=7)
+    ingest_export(str(zip_path))
+    end = date.fromisoformat(SYNTHETIC_END)
+    yield {"start": date.fromordinal(end.toordinal() - SYNTHETIC_DAYS + 1), "end": end}
+    with engine.begin() as conn:
+        for table in _DATA_TABLES:
+            conn.execute(text(f"DELETE FROM {table}"))

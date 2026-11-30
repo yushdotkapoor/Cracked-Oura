@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
 import {
     AlertCircle,
@@ -10,7 +10,7 @@ import {
     Loader2,
     LogIn,
     LogOut,
-    Mail,
+    KeyRound,
     RefreshCw,
     ShieldCheck,
     Trash2,
@@ -27,6 +27,7 @@ import { api, ApiError, errorMessage, isRetryableError } from '@/lib/api';
 import { logout, MIN_PASSWORD_LENGTH, useAuth } from '@/components/auth/auth-context';
 import { HiddenUsername, PasswordInput } from '@/components/auth/AuthShell';
 import { clearStoredChatHistory } from '@/hooks/useChat';
+import { GlassCard, publishSyncStatus, SegmentedControl } from '@/components/glow';
 import type { AutomationAction, AutomationConfigUpdate, AutomationState, AutomationStatus, DashboardConfig } from '@/types/api';
 
 interface SettingsPanelProps {
@@ -35,64 +36,66 @@ interface SettingsPanelProps {
 
 type TabId = 'sync' | 'layout' | 'account';
 
-const TABS: { id: TabId; label: string }[] = [
-    { id: 'sync', label: 'Sync' },
-    { id: 'layout', label: 'Layout' },
-    { id: 'account', label: 'Account' },
+const TABS: { value: TabId; label: string }[] = [
+    { value: 'sync', label: 'Sync' },
+    { value: 'layout', label: 'Layout' },
+    { value: 'account', label: 'Account' },
 ];
 
-export function SettingsPanel({ onClose }: SettingsPanelProps) {
-    const [activeTab, setActiveTab] = useState<TabId>('sync');
+/** "page": sections are glass cards (two columns on wide screens); "panel": a narrow side column. */
+type SettingsLayout = 'page' | 'panel';
+const LayoutContext = createContext<SettingsLayout>('panel');
+
+/**
+ * The settings tabs (Sync, Layout, Account). Rendered as the #/settings page and inside
+ * SettingsPanel. Tabs stay mounted so drafts, the OTP field and status polling survive switching.
+ */
+export function SettingsView({ layout = 'page', initialTab = 'sync' }: { layout?: SettingsLayout; initialTab?: TabId }) {
+    const [activeTab, setActiveTab] = useState<TabId>(initialTab);
+    const idPrefix = `settings-${layout}`;
 
     return (
-        <div className="w-full md:w-[400px] h-full flex flex-col bg-card md:border-l">
-            {/* Header */}
-            <div className="flex items-center justify-between border-b px-4 py-3 sm:px-6">
-                <h2 className="text-lg font-semibold">Settings</h2>
-                <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close settings">
+        <LayoutContext.Provider value={layout}>
+            <div className={cn(layout === 'panel' ? 'px-4 pt-4 sm:px-6' : 'mb-5 sm:max-w-sm md:mb-6')}>
+                <SegmentedControl
+                    options={TABS}
+                    value={activeTab}
+                    onChange={setActiveTab}
+                    aria-label="Settings sections"
+                    idPrefix={idPrefix}
+                    fullWidth
+                />
+            </div>
+            {TABS.map(tab => (
+                <div
+                    key={tab.value}
+                    id={`${idPrefix}-panel-${tab.value}`}
+                    role="tabpanel"
+                    aria-labelledby={`${idPrefix}-tab-${tab.value}`}
+                    hidden={activeTab !== tab.value}
+                    className={layout === 'panel' ? 'space-y-8 p-4 pb-10 sm:p-6' : undefined}
+                >
+                    {tab.value === 'sync' && <SyncTab />}
+                    {tab.value === 'layout' && <LayoutTab />}
+                    {tab.value === 'account' && <AccountTab />}
+                </div>
+            ))}
+        </LayoutContext.Provider>
+    );
+}
+
+/** Settings as a side panel with a close button (kept for screens that open it beside content). */
+export function SettingsPanel({ onClose }: SettingsPanelProps) {
+    return (
+        <div className="flex h-full w-full flex-col md:w-[400px]">
+            <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3 sm:px-6">
+                <h2 className="text-lg font-semibold tracking-[-0.01em]">Settings</h2>
+                <Button variant="ghost" size="icon" className="h-11 w-11 rounded-full" onClick={onClose} aria-label="Close settings">
                     <X className="h-5 w-5" />
                 </Button>
             </div>
-
-            {/* Tabs */}
-            <div className="flex border-b" role="tablist" aria-label="Settings sections">
-                {TABS.map(tab => (
-                    <button
-                        key={tab.id}
-                        id={`settings-tab-${tab.id}`}
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === tab.id}
-                        aria-controls={`settings-panel-${tab.id}`}
-                        className={cn(
-                            "flex-1 py-3 text-sm font-medium border-b-2 transition-colors",
-                            activeTab === tab.id
-                                ? "border-primary text-primary"
-                                : "border-transparent text-muted-foreground hover:text-foreground"
-                        )}
-                        onClick={() => setActiveTab(tab.id)}
-                    >
-                        {tab.label}
-                    </button>
-                ))}
-            </div>
-
             <div className="flex-1 overflow-y-auto overscroll-contain">
-                {/* Tabs stay mounted so drafts, the OTP field and status polling survive switching. */}
-                {TABS.map(tab => (
-                    <div
-                        key={tab.id}
-                        id={`settings-panel-${tab.id}`}
-                        role="tabpanel"
-                        aria-labelledby={`settings-tab-${tab.id}`}
-                        hidden={activeTab !== tab.id}
-                        className="space-y-8 p-4 pb-10 sm:p-6"
-                    >
-                        {tab.id === 'sync' && <SyncTab />}
-                        {tab.id === 'layout' && <LayoutTab />}
-                        {tab.id === 'account' && <AccountTab />}
-                    </div>
-                ))}
+                <SettingsView layout="panel" />
             </div>
         </div>
     );
@@ -105,7 +108,57 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 type Notice = { kind: 'success' | 'error' | 'info'; text: string };
 
 function SectionTitle({ children }: { children: ReactNode }) {
-    return <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{children}</h3>;
+    return <h3 className="eyebrow">{children}</h3>;
+}
+
+/** A settings section: a glass card on the page, a plain block in the side panel. */
+function Section({ title, children, className, as = 'section', ...rest }: {
+    title?: ReactNode;
+    children: ReactNode;
+    className?: string;
+    as?: 'section' | 'form';
+    onSubmit?: (e: FormEvent<HTMLFormElement>) => void;
+    noValidate?: boolean;
+}) {
+    const layout = useContext(LayoutContext);
+    const body = (
+        <>
+            {title && <SectionTitle>{title}</SectionTitle>}
+            {children}
+        </>
+    );
+    if (layout === 'page') {
+        return (
+            <GlassCard as={as} className={cn('space-y-4 p-5 sm:p-6', className)} {...rest}>
+                {body}
+            </GlassCard>
+        );
+    }
+    const Tag = as;
+    return (
+        <Tag className={cn('space-y-3', className)} {...rest}>
+            {body}
+        </Tag>
+    );
+}
+
+/** Two columns on wide pages; a single stack in the side panel and on phones. */
+function Columns({ left, right }: { left: ReactNode; right: ReactNode }) {
+    const layout = useContext(LayoutContext);
+    if (layout === 'panel') {
+        return (
+            <>
+                {left}
+                {right}
+            </>
+        );
+    }
+    return (
+        <div className="grid gap-4 md:gap-5 xl:grid-cols-2 xl:items-start">
+            <div className="space-y-4 md:space-y-5">{left}</div>
+            <div className="space-y-4 md:space-y-5">{right}</div>
+        </div>
+    );
 }
 
 function NoticeAlert({ notice, children }: { notice: Notice; children?: ReactNode }) {
@@ -115,8 +168,8 @@ function NoticeAlert({ notice, children }: { notice: Notice; children?: ReactNod
             variant={notice.kind === 'error' ? 'destructive' : 'default'}
             className={cn(
                 'py-3',
-                notice.kind === 'success' && 'border-green-500/40 [&>svg]:text-green-500',
-                notice.kind === 'error' && 'dark:text-red-400 dark:[&>svg]:text-red-400',
+                notice.kind === 'success' && 'border-glow-good/30 bg-glow-good/[0.07] [&>svg]:text-glow-good',
+                notice.kind === 'info' && 'border-glow-accent/25 bg-glow-accent/[0.06] [&>svg]:text-glow-accent',
             )}
         >
             <Icon className="h-4 w-4" />
@@ -156,12 +209,12 @@ const STATE_INFO: Record<AutomationState, { label: string; tone: Tone }> = {
     error: { label: 'Something went wrong', tone: 'error' },
 };
 
-const TONE_DOT: Record<Tone, string> = {
-    neutral: 'bg-muted-foreground/60',
-    progress: 'bg-amber-500 animate-pulse',
-    attention: 'bg-blue-500',
-    success: 'bg-green-500',
-    error: 'bg-red-500',
+const TONE_COLOR: Record<Tone, string> = {
+    neutral: 'var(--g-neutral)',
+    progress: 'var(--g-accent)',
+    attention: 'var(--g-accent)',
+    success: 'var(--g-good)',
+    error: 'var(--g-bad)',
 };
 
 const ACTION_LABEL: Record<AutomationAction, string> = {
@@ -218,6 +271,8 @@ function useAutomationStatus() {
         if (!activeRef.current) return;
         setStatus(next);
         setLoadError(null);
+        // Keep the sync pill and banner elsewhere in the app in step.
+        publishSyncStatus(next);
         failuresRef.current = 0;
 
         if (lastStateRef.current === 'ingesting' && next.state === 'completed') setDataUpdated(true);
@@ -449,160 +504,173 @@ function SyncTab() {
     const info = status ? stateInfo(status) : STATE_INFO.idle;
     const lastRun = formatWhen(status?.last_run ?? null);
     const nextRun = formatWhen(status?.next_run ?? null);
+    const toneColor = TONE_COLOR[info.tone];
 
-    return (
-        <>
-            {/* Status */}
-            <section className="space-y-3">
-                <SectionTitle>Status</SectionTitle>
-                {!status ? (
-                    loadError ? (
-                        <NoticeAlert notice={{ kind: 'error', text: `Couldn't load sync status: ${loadError}` }} />
-                    ) : (
-                        <div className="flex items-center gap-2 rounded-lg border p-4 text-sm text-muted-foreground">
-                            <Loader2 className="h-4 w-4 animate-spin" /> Loading status…
-                        </div>
-                    )
+    const statusSection = (
+        <Section title="Status">
+            {!status ? (
+                loadError ? (
+                    <NoticeAlert notice={{ kind: 'error', text: `Couldn't load sync status: ${loadError}` }} />
                 ) : (
-                    <div className="space-y-3 rounded-lg border bg-secondary/30 p-4" aria-live="polite">
-                        <div className="flex items-start gap-3">
-                            <span className={cn('mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full', TONE_DOT[info.tone])} aria-hidden="true" />
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                                <p className="text-sm font-medium">{info.label}</p>
-                                {status.message && status.message !== info.label && (
-                                    <p className="break-words text-sm text-muted-foreground">{status.message}</p>
-                                )}
-                            </div>
-                            {status.busy && <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-label="Working" />}
-                        </div>
-
-                        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                            <dt className="text-muted-foreground">Last sync</dt>
-                            <dd className="break-words">{lastRun ?? 'Never'}</dd>
-                            <dt className="text-muted-foreground">Next sync</dt>
-                            <dd className="break-words">
-                                {status.is_active ? (nextRun ?? 'Not scheduled') : 'Auto-sync is off'}
-                            </dd>
-                        </dl>
-
-                        {status.last_error && (
-                            <p className="break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive dark:text-red-400">
-                                <span className="font-medium">Last error:</span> {status.last_error}
-                            </p>
-                        )}
-
-                        {loadError && (
-                            <p className="text-xs text-muted-foreground">Connection problem ({loadError}). Retrying…</p>
-                        )}
-
-                        {dataUpdated && (
-                            <Button variant="outline" size="sm" className="w-full" onClick={() => window.location.reload()}>
-                                <RefreshCw /> Reload dashboard to see new data
-                            </Button>
-                        )}
+                    <div className="flex items-center gap-2 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-4 text-sm text-glow-muted">
+                        <Loader2 className="h-4 w-4 animate-spin" /> Loading status…
                     </div>
-                )}
-
-                {notice && <NoticeAlert notice={notice} />}
-            </section>
-
-            {/* OTP */}
-            {status?.state === 'otp_required' && (
-                <form onSubmit={handleSubmitOtp} className="space-y-3 rounded-lg border border-blue-500/40 bg-blue-500/5 p-4" noValidate>
+                )
+            ) : (
+                <div className="space-y-4 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-4" aria-live="polite">
                     <div className="flex items-start gap-3">
-                        <Mail className="mt-0.5 h-5 w-5 shrink-0 text-blue-500" />
-                        <div className="space-y-1">
-                            <p className="text-sm font-medium">Enter the code from Oura</p>
-                            <p className="text-xs text-muted-foreground">
-                                Oura emailed a one-time code to {status.email || 'your email address'}.
-                                {status.pending_action && status.pending_action !== 'login' &&
-                                    ` Once it's verified, the ${ACTION_LABEL[status.pending_action] ?? status.pending_action} will continue.`}
-                            </p>
+                        <span className="relative mt-1 flex h-3 w-3 shrink-0 items-center justify-center" aria-hidden="true">
+                            {info.tone === 'progress' && (
+                                <span className="absolute inset-0 animate-ping rounded-full opacity-60 motion-reduce:animate-none" style={{ background: toneColor }} />
+                            )}
+                            <span className="relative h-2.5 w-2.5 rounded-full" style={{ background: toneColor, boxShadow: `0 0 10px ${toneColor}` }} />
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                            <p className="text-[15px] font-semibold text-glow-text">{info.label}</p>
+                            {status.message && status.message !== info.label && (
+                                <p className="break-words text-sm text-glow-muted">{status.message}</p>
+                            )}
                         </div>
+                        {status.busy && <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-glow-accent" aria-label="Working" />}
                     </div>
-                    <Label htmlFor="oura-otp" className="sr-only">Verification code</Label>
-                    <Input
-                        id="oura-otp"
-                        name="otp"
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        autoFocus
-                        placeholder="Verification code"
-                        maxLength={12}
-                        value={otp}
-                        onChange={e => setOtp(e.target.value.replace(/\s+/g, ''))}
-                        className="h-12 text-center font-mono text-lg tracking-[0.25em] placeholder:font-sans placeholder:text-sm placeholder:tracking-normal md:text-lg"
-                    />
-                    <Button type="submit" className="h-11 w-full" disabled={!otp.trim() || pending !== null}>
-                        {pending === 'otp' && <Loader2 className="animate-spin" />}
-                        Verify code
-                    </Button>
-                </form>
+
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 border-t border-white/[0.06] pt-3 text-[13px]">
+                        <dt className="text-glow-muted">Last sync</dt>
+                        <dd className="break-words tabular-nums text-glow-text">{lastRun ?? 'Never'}</dd>
+                        <dt className="text-glow-muted">Next sync</dt>
+                        <dd className="break-words tabular-nums text-glow-text">
+                            {status.is_active ? (nextRun ?? 'Not scheduled') : 'Auto-sync is off'}
+                        </dd>
+                    </dl>
+
+                    {status.last_error && (
+                        <p className="break-words rounded-xl border border-glow-bad/25 bg-glow-bad/[0.08] px-3 py-2 text-xs text-[#fca5a5]">
+                            <span className="font-semibold">Last error:</span> {status.last_error}
+                        </p>
+                    )}
+
+                    {loadError && (
+                        <p className="text-xs text-glow-muted">Connection problem ({loadError}). Retrying…</p>
+                    )}
+
+                    {dataUpdated && (
+                        <Button variant="secondary" className="h-11 w-full" onClick={() => window.location.reload()}>
+                            <RefreshCw /> Reload to see new data
+                        </Button>
+                    )}
+                </div>
             )}
 
-            {/* Actions */}
-            <section className="space-y-3">
-                <SectionTitle>Sync</SectionTitle>
-                <Button className="h-11 w-full" onClick={handleSync} disabled={actionsLocked}>
-                    {pending === 'sync' ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                    Sync now
+            {notice && <NoticeAlert notice={notice} />}
+        </Section>
+    );
+
+    const otpSection = status?.state === 'otp_required' && (
+        <GlassCard
+            as="form"
+            glow="sleep"
+            onSubmit={handleSubmitOtp}
+            noValidate
+            className="space-y-4 p-5 sm:p-6"
+        >
+            <div className="flex items-start gap-3">
+                <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-glow-accent/15 text-glow-accent shadow-[inset_0_0_0_1px_rgba(139,124,255,0.3)]"
+                    aria-hidden="true"
+                >
+                    <KeyRound className="h-5 w-5" />
+                </span>
+                <div className="space-y-1">
+                    <p className="text-[15px] font-semibold text-glow-text">Enter the code from Oura</p>
+                    <p className="text-[13px] leading-relaxed text-glow-muted">
+                        Oura emailed a one-time code to {status.email || 'your email address'}.
+                        {status.pending_action && status.pending_action !== 'login' &&
+                            ` Once it's verified, the ${ACTION_LABEL[status.pending_action] ?? status.pending_action} will continue.`}
+                    </p>
+                </div>
+            </div>
+            <Label htmlFor="oura-otp" className="sr-only">Verification code</Label>
+            <Input
+                id="oura-otp"
+                name="otp"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                placeholder="Verification code"
+                maxLength={12}
+                value={otp}
+                onChange={e => setOtp(e.target.value.replace(/\s+/g, ''))}
+                className="h-14 rounded-2xl text-center font-mono text-xl tracking-[0.3em] placeholder:font-sans placeholder:text-sm placeholder:tracking-normal md:text-xl"
+            />
+            <Button type="submit" className="h-12 w-full text-[15px]" disabled={!otp.trim() || pending !== null}>
+                {pending === 'otp' && <Loader2 className="animate-spin" />}
+                Verify code
+            </Button>
+        </GlassCard>
+    );
+
+    const actionsSection = (
+        <Section title="Sync">
+            <Button className="h-12 w-full text-[15px]" onClick={handleSync} disabled={actionsLocked}>
+                {pending === 'sync' ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                Sync now
+            </Button>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
+                <Button variant="outline" className="h-11" onClick={handleDownload} disabled={actionsLocked}>
+                    {pending === 'download' ? <Loader2 className="animate-spin" /> : <Download />}
+                    Download latest export
                 </Button>
-                <div className="grid grid-cols-1 gap-2">
-                    <Button variant="outline" className="h-11" onClick={handleDownload} disabled={actionsLocked}>
-                        {pending === 'download' ? <Loader2 className="animate-spin" /> : <Download />}
-                        Download latest export
-                    </Button>
-                    <Button variant="outline" className="h-11" onClick={handleLogin} disabled={actionsLocked || !form.email.trim()}>
-                        {pending === 'login' ? <Loader2 className="animate-spin" /> : <LogIn />}
-                        {pending === 'login' ? 'Signing in…' : 'Sign in to Oura'}
-                    </Button>
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                    <span className="font-medium text-foreground/80">Sync now</span> asks Oura for a fresh export, waits for it, then imports it.{' '}
-                    <span className="font-medium text-foreground/80">Download latest export</span> imports the newest export Oura already has.
-                </p>
-            </section>
+                <Button variant="outline" className="h-11" onClick={handleLogin} disabled={actionsLocked || !form.email.trim()}>
+                    {pending === 'login' ? <Loader2 className="animate-spin" /> : <LogIn />}
+                    {pending === 'login' ? 'Signing in…' : 'Sign in to Oura'}
+                </Button>
+            </div>
+            <p className="text-xs leading-relaxed text-glow-muted">
+                <span className="font-medium text-glow-text">Sync now</span> asks Oura for a fresh export, waits for it, then imports it.{' '}
+                <span className="font-medium text-glow-text">Download latest export</span> imports the newest export Oura already has.
+            </p>
+        </Section>
+    );
 
-            {/* Settings */}
-            <form onSubmit={handleSaveConfig} className="space-y-4" noValidate>
-                <SectionTitle>Automatic sync</SectionTitle>
+    const scheduleSection = (
+        <Section as="form" title="Automatic sync" onSubmit={handleSaveConfig} noValidate>
+            <div className="space-y-2">
+                <Label htmlFor="oura-email">Oura account email</Label>
+                <Input
+                    id="oura-email"
+                    name="email"
+                    type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder="you@example.com"
+                    value={form.email}
+                    onChange={e => editField('email', e.target.value)}
+                    disabled={!status}
+                    className="h-11"
+                />
+            </div>
 
-                <div className="space-y-2">
-                    <Label htmlFor="oura-email">Oura account email</Label>
-                    <Input
-                        id="oura-email"
-                        name="email"
-                        type="email"
-                        inputMode="email"
-                        autoComplete="email"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        placeholder="you@example.com"
-                        value={form.email}
-                        onChange={e => editField('email', e.target.value)}
-                        disabled={!status}
-                        className="h-11"
-                    />
-                </div>
+            <div className="space-y-2">
+                <Label htmlFor="sync-time">Daily sync time</Label>
+                <Input
+                    id="sync-time"
+                    name="schedule_time"
+                    type="time"
+                    value={form.schedule_time}
+                    onChange={e => editField('schedule_time', e.target.value)}
+                    disabled={!status}
+                    className="h-11 tabular-nums"
+                />
+                <p className="text-xs text-glow-muted">Uses the clock of the computer running Cracked Oura.</p>
+            </div>
 
-                <div className="space-y-2">
-                    <Label htmlFor="sync-time">Daily sync time</Label>
-                    <Input
-                        id="sync-time"
-                        name="schedule_time"
-                        type="time"
-                        value={form.schedule_time}
-                        onChange={e => editField('schedule_time', e.target.value)}
-                        disabled={!status}
-                        className="h-11"
-                    />
-                    <p className="text-xs text-muted-foreground">Uses the clock of the computer running Cracked Oura.</p>
-                </div>
-
-                <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
-                    <div className="space-y-0.5">
+            <div className="divide-y divide-white/[0.06] rounded-2xl border border-white/[0.06] bg-white/[0.02]">
+                <div className="flex min-h-[64px] items-center justify-between gap-4 px-4 py-3">
+                    <div className="space-y-1">
                         <Label htmlFor="auto-sync">Sync automatically every day</Label>
-                        <p className="text-xs text-muted-foreground">Runs at the time above.</p>
+                        <p className="text-xs text-glow-muted">Runs at the time above.</p>
                     </div>
                     <Switch
                         id="auto-sync"
@@ -612,10 +680,10 @@ function SyncTab() {
                     />
                 </div>
 
-                <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
-                    <div className="space-y-0.5">
+                <div className="flex min-h-[64px] items-center justify-between gap-4 px-4 py-3">
+                    <div className="space-y-1">
                         <Label htmlFor="headless">Run browser in background</Label>
-                        <p className="text-xs text-muted-foreground">Turn off to watch the browser window while it signs in.</p>
+                        <p className="text-xs text-glow-muted">Turn off to watch the browser window while it signs in.</p>
                     </div>
                     <Switch
                         id="headless"
@@ -624,91 +692,109 @@ function SyncTab() {
                         disabled={!status}
                     />
                 </div>
+            </div>
 
-                <div className="flex items-center gap-3">
-                    <Button type="submit" variant={dirty ? 'default' : 'outline'} className="h-11 flex-1" disabled={!dirty || pending !== null}>
-                        {pending === 'save' && <Loader2 className="animate-spin" />}
-                        Save settings
+            <div className="flex items-center gap-3">
+                <Button type="submit" variant={dirty ? 'default' : 'outline'} className="h-11 flex-1" disabled={!dirty || pending !== null}>
+                    {pending === 'save' && <Loader2 className="animate-spin" />}
+                    Save settings
+                </Button>
+                {dirty && (
+                    <Button type="button" variant="ghost" className="h-11" onClick={() => setDraft({})} disabled={pending !== null}>
+                        Discard
                     </Button>
-                    {dirty && (
-                        <Button type="button" variant="ghost" className="h-11" onClick={() => setDraft({})} disabled={pending !== null}>
-                            Discard
+                )}
+            </div>
+        </Section>
+    );
+
+    const importSection = (
+        <Section title="Manual import">
+            <p className="text-xs leading-relaxed text-glow-muted">
+                Already have an export? Upload the ZIP file you downloaded from Oura.
+            </p>
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept=".zip,application/zip,application/x-zip-compressed"
+                className="hidden"
+                onChange={handleFileChange}
+                aria-hidden="true"
+                tabIndex={-1}
+            />
+            <Button
+                variant="outline"
+                className="h-11 w-full"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading !== null}
+            >
+                {uploading ? <Loader2 className="animate-spin" /> : <FileArchive />}
+                {uploading ? 'Uploading and importing…' : 'Choose ZIP file'}
+            </Button>
+            {uploading && (
+                <p className="break-all text-xs text-glow-muted">
+                    {uploading}: keep this page open until the import finishes.
+                </p>
+            )}
+            {uploadNotice && (
+                <NoticeAlert notice={uploadNotice}>
+                    {uploadNotice.kind === 'success' && (
+                        <Button variant="link" className="ml-1 h-auto p-0 text-sm" onClick={() => window.location.reload()}>
+                            Reload dashboard
                         </Button>
                     )}
-                </div>
-            </form>
-
-            {/* Manual import */}
-            <section className="space-y-3">
-                <SectionTitle>Manual import</SectionTitle>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                    Already have an export? Upload the ZIP file you downloaded from Oura.
-                </p>
-                <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".zip,application/zip,application/x-zip-compressed"
-                    className="hidden"
-                    onChange={handleFileChange}
-                    aria-hidden="true"
-                    tabIndex={-1}
-                />
-                <Button
-                    variant="outline"
-                    className="h-11 w-full"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={uploading !== null}
-                >
-                    {uploading ? <Loader2 className="animate-spin" /> : <FileArchive />}
-                    {uploading ? 'Uploading and importing…' : 'Choose ZIP file'}
-                </Button>
-                {uploading && (
-                    <p className="break-all text-xs text-muted-foreground">
-                        {uploading}: keep this page open until the import finishes.
-                    </p>
-                )}
-                {uploadNotice && (
-                    <NoticeAlert notice={uploadNotice}>
-                        {uploadNotice.kind === 'success' && (
-                            <Button variant="link" className="ml-1 h-auto p-0 text-sm" onClick={() => window.location.reload()}>
-                                Reload dashboard
-                            </Button>
-                        )}
-                    </NoticeAlert>
-                )}
-            </section>
-
-            {/* Activity log */}
-            {log.length > 0 && (
-                <section className="space-y-3">
-                    <SectionTitle>Activity</SectionTitle>
-                    <ol className="max-h-40 space-y-1 overflow-y-auto rounded-md bg-muted/50 p-3 font-mono text-xs text-muted-foreground">
-                        {log.map((entry, i) => (
-                            <li key={i} className="break-words">
-                                <span className="opacity-60">[{entry.at.toLocaleTimeString()}]</span> {entry.text}
-                            </li>
-                        ))}
-                    </ol>
-                </section>
+                </NoticeAlert>
             )}
+        </Section>
+    );
 
-            {/* Oura session */}
-            <section className="space-y-3 border-t pt-6">
-                <SectionTitle>Oura session</SectionTitle>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                    Cracked Oura keeps you signed in to Oura so daily syncs don't need a new email code. Clear it to sign out of Oura on this server.
-                </p>
-                <Button
-                    variant="outline"
-                    className="h-11 w-full border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive dark:text-red-400 dark:hover:text-red-400"
-                    onClick={handleClearSession}
-                    disabled={actionsLocked}
-                >
-                    {pending === 'clear' ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                    Clear Oura session
-                </Button>
-            </section>
-        </>
+    const activitySection = log.length > 0 && (
+        <Section title="Activity">
+            <ol className="max-h-44 space-y-1 overflow-y-auto overscroll-contain rounded-xl border border-white/[0.06] bg-black/20 p-3 font-mono text-xs text-glow-muted">
+                {log.map((entry, i) => (
+                    <li key={i} className="break-words">
+                        <span className="text-glow-faint">[{entry.at.toLocaleTimeString()}]</span> {entry.text}
+                    </li>
+                ))}
+            </ol>
+        </Section>
+    );
+
+    const sessionSection = (
+        <Section title="Oura session">
+            <p className="text-xs leading-relaxed text-glow-muted">
+                Cracked Oura keeps you signed in to Oura so daily syncs don't need a new email code. Clear it to sign out of Oura on this server.
+            </p>
+            <Button
+                variant="outline"
+                className="h-11 w-full border-glow-bad/35 text-[#fca5a5] hover:border-glow-bad/60 hover:bg-glow-bad/10 hover:text-[#fecaca]"
+                onClick={handleClearSession}
+                disabled={actionsLocked}
+            >
+                {pending === 'clear' ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                Clear Oura session
+            </Button>
+        </Section>
+    );
+
+    return (
+        <Columns
+            left={
+                <>
+                    {statusSection}
+                    {otpSection}
+                    {actionsSection}
+                    {activitySection}
+                </>
+            }
+            right={
+                <>
+                    {scheduleSection}
+                    {importSection}
+                    {sessionSection}
+                </>
+            }
+        />
     );
 }
 
@@ -777,32 +863,37 @@ function LayoutTab() {
     };
 
     return (
-        <section className="space-y-4">
-            <SectionTitle>Layout actions</SectionTitle>
-
-            <Button variant="outline" className="h-11 w-full" onClick={handleCopy} disabled={busy}>
-                <Copy /> Copy layout to clipboard
-            </Button>
-
-            <div className="space-y-2">
-                <Label htmlFor="import-layout-area">Import layout</Label>
-                <textarea
-                    id="import-layout-area"
-                    placeholder="Paste layout JSON here..."
-                    value={layoutJson}
-                    onChange={e => setLayoutJson(e.target.value)}
-                    spellCheck={false}
-                    className="flex min-h-[150px] w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                />
-                <Button variant="outline" className="h-11 w-full" onClick={handleImport} disabled={busy || !layoutJson.trim()}>
-                    {busy ? <Loader2 className="animate-spin" /> : <Upload />}
-                    Import layout
+        <div className="max-w-2xl space-y-4 md:space-y-5">
+            <Section title="Back up your dashboards">
+                <p className="text-xs leading-relaxed text-glow-muted">
+                    Copies every Trends dashboard (widgets and layout) as JSON, so you can keep a backup or move it to another server.
+                </p>
+                <Button variant="outline" className="h-11 w-full" onClick={handleCopy} disabled={busy}>
+                    <Copy /> Copy layout to clipboard
                 </Button>
-                <p className="text-xs text-muted-foreground">Importing replaces your dashboards and reloads the page.</p>
-            </div>
+            </Section>
 
-            {notice && <NoticeAlert notice={notice} />}
-        </section>
+            <Section title="Import layout">
+                <div className="space-y-2">
+                    <Label htmlFor="import-layout-area" className="sr-only">Layout JSON</Label>
+                    <textarea
+                        id="import-layout-area"
+                        placeholder="Paste layout JSON here…"
+                        value={layoutJson}
+                        onChange={e => setLayoutJson(e.target.value)}
+                        spellCheck={false}
+                        className="flex min-h-[160px] w-full rounded-xl border border-white/[0.10] bg-black/20 px-3.5 py-3 font-mono text-xs text-glow-text shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)] transition-[border-color,box-shadow] placeholder:text-glow-faint hover:border-white/[0.16] focus-visible:border-glow-accent/70 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-glow-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
+                    />
+                    <Button variant="outline" className="h-11 w-full" onClick={handleImport} disabled={busy || !layoutJson.trim()}>
+                        {busy ? <Loader2 className="animate-spin" /> : <Upload />}
+                        Import layout
+                    </Button>
+                    <p className="text-xs text-glow-muted">Importing replaces your dashboards and reloads the page.</p>
+                </div>
+
+                {notice && <NoticeAlert notice={notice} />}
+            </Section>
+        </div>
     );
 }
 
@@ -835,42 +926,47 @@ function AccountTab() {
     };
 
     return (
-        <>
-            <section className="space-y-3">
-                <SectionTitle>Signed in</SectionTitle>
-                <div className="flex items-start gap-3 rounded-lg border p-4 text-sm">
-                    <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-green-500" />
-                    <p className="text-muted-foreground">
-                        {method === 'token'
-                            ? 'Signed in automatically by the Cracked Oura desktop app. No password is needed on this device.'
-                            : 'Signed in with your Cracked Oura password on this device.'}
-                    </p>
-                </div>
-                {notice && <NoticeAlert notice={notice} />}
-            </section>
+        <Columns
+            left={
+                <>
+                    <Section title="Signed in">
+                        <div className="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-4 text-sm">
+                            <span
+                                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-glow-good/15 text-glow-good"
+                                aria-hidden="true"
+                            >
+                                <ShieldCheck className="h-5 w-5" />
+                            </span>
+                            <p className="pt-1.5 text-glow-muted">
+                                {method === 'token'
+                                    ? 'Signed in automatically by the Cracked Oura desktop app. No password is needed on this device.'
+                                    : 'Signed in with your Cracked Oura password on this device.'}
+                            </p>
+                        </div>
+                        {notice && <NoticeAlert notice={notice} />}
+                        {method !== 'token' && (
+                            <div className="space-y-2 pt-1">
+                                <Button variant="outline" className="h-11 w-full" onClick={handleLogout} disabled={loggingOut}>
+                                    {loggingOut ? <Loader2 className="animate-spin" /> : <LogOut />}
+                                    Log out
+                                </Button>
+                                <p className="text-xs text-glow-muted">Signs this device out and removes its chat history.</p>
+                            </div>
+                        )}
+                    </Section>
 
-            {method === 'session' && <ChangePasswordForm />}
-
-            <section className="space-y-3">
-                <SectionTitle>Privacy</SectionTitle>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                    Advisor chat history is stored in this browser so it survives reloads. It's deleted when you log out.
-                </p>
-                <Button variant="outline" className="h-11 w-full" onClick={handleClearChat}>
-                    <Trash2 /> Clear chat history
-                </Button>
-            </section>
-
-            {method !== 'token' && (
-                <section className="space-y-3 border-t pt-6">
-                    <Button variant="outline" className="h-11 w-full" onClick={handleLogout} disabled={loggingOut}>
-                        {loggingOut ? <Loader2 className="animate-spin" /> : <LogOut />}
-                        Log out
-                    </Button>
-                    <p className="text-xs text-muted-foreground">Signs this device out and removes its chat history.</p>
-                </section>
-            )}
-        </>
+                    <Section title="Privacy">
+                        <p className="text-xs leading-relaxed text-glow-muted">
+                            Advisor chat history is stored in this browser so it survives reloads. It's deleted when you log out.
+                        </p>
+                        <Button variant="outline" className="h-11 w-full" onClick={handleClearChat}>
+                            <Trash2 /> Clear chat history
+                        </Button>
+                    </Section>
+                </>
+            }
+            right={method === 'session' ? <ChangePasswordForm /> : null}
+        />
     );
 }
 
@@ -912,8 +1008,7 @@ function ChangePasswordForm() {
     };
 
     return (
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-            <SectionTitle>Change password</SectionTitle>
+        <Section as="form" title="Change password" onSubmit={handleSubmit} noValidate>
             <HiddenUsername />
             <div className="space-y-2">
                 <Label htmlFor="current-password">Current password</Label>
@@ -940,7 +1035,7 @@ function ChangePasswordForm() {
                     className="h-11"
                     aria-describedby="new-password-hint"
                 />
-                <p id="new-password-hint" className={cn('text-xs', next && !longEnough ? 'text-destructive dark:text-red-400' : 'text-muted-foreground')}>
+                <p id="new-password-hint" className={cn('text-xs', next && !longEnough ? 'text-[#fca5a5]' : 'text-glow-muted')}>
                     At least {MIN_PASSWORD_LENGTH} characters.
                 </p>
             </div>
@@ -957,7 +1052,7 @@ function ChangePasswordForm() {
                     aria-invalid={confirm.length > 0 && !matches ? true : undefined}
                 />
                 {confirm.length > 0 && !matches && (
-                    <p className="text-xs text-destructive dark:text-red-400">Passwords don't match.</p>
+                    <p className="text-xs text-[#fca5a5]">Passwords don't match.</p>
                 )}
             </div>
             <Button type="submit" className="h-11 w-full" disabled={!canSubmit}>
@@ -965,6 +1060,6 @@ function ChangePasswordForm() {
                 Change password
             </Button>
             {notice && <NoticeAlert notice={notice} />}
-        </form>
+        </Section>
     );
 }

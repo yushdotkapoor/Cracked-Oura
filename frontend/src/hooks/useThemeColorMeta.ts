@@ -1,30 +1,22 @@
 import { useEffect } from "react";
 
-export const THEME_COLOR_DARK = "#0f1115";
-export const THEME_COLOR_LIGHT = "#ffffff";
+/** Browser/status-bar tint on mobile: the Night glow background (`--g-bg-0`). */
+export const THEME_COLOR_DARK = "#06070f";
+/** Kept for compatibility; the app no longer has a light theme. */
+export const THEME_COLOR_LIGHT = THEME_COLOR_DARK;
 
 /**
- * Keeps `<meta name="theme-color">` (browser/status bar tint on mobile) in sync
- * with the app's own light/dark class on <html>, which can differ from the OS setting.
+ * Makes sure `<meta name="theme-color">` matches the Night glow background. index.html already
+ * ships the right value; this repairs it if something (an old cached page, an extension) changed it.
  */
-export function useThemeColorMeta() {
+export function useThemeColorMeta(color: string = THEME_COLOR_DARK) {
     useEffect(() => {
-        const root = document.documentElement;
         let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
         if (!meta) {
             meta = document.createElement("meta");
             meta.name = "theme-color";
             document.head.appendChild(meta);
         }
-        const themeMeta = meta;
-
-        const apply = () => {
-            themeMeta.content = root.classList.contains("dark") ? THEME_COLOR_DARK : THEME_COLOR_LIGHT;
-        };
-        apply();
-
-        const observer = new MutationObserver(apply);
-        observer.observe(root, { attributes: true, attributeFilter: ["class"] });
-        return () => observer.disconnect();
-    }, []);
+        meta.content = color;
+    }, [color]);
 }

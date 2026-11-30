@@ -164,6 +164,7 @@ class OuraAutomator:
         self.playwright = None
         self._is_initialized = False
         self.storage_state_path = get_session_path()
+        self.export_wait_timed_out = False
         # Sessions used to be written to the working directory (read-only in an
         # AppImage, and the repo root in dev); they are migrated on first use.
         self._legacy_storage_state_path = os.path.join(os.getcwd(), SESSION_FILENAME)
@@ -303,8 +304,17 @@ class OuraAutomator:
         self.email = email
         return await self.login()
 
-    async def cleanup(self):
-        """Closes browser resources and stops Playwright. Safe to call twice."""
+    async def cleanup(self, save_session: bool = True):
+        """
+        Closes browser resources and stops Playwright. Safe to call twice.
+        Saves the session first while on an authenticated Oura page: Oura refreshes its cookies
+        during long waits, and a stale copy would force a new emailed code on the next sync.
+        """
+        if save_session and self._on_authenticated_page():
+            try:
+                await self.save_context()
+            except Exception as e:
+                logger.warning(f"Could not save the session before closing: {e}")
         for name, resource in (
             ("context", self.context),
             ("browser", self.browser),
@@ -331,7 +341,7 @@ class OuraAutomator:
 
     async def clear_session(self) -> bool:
         """Clears stored session file and closes browser resources."""
-        await self.cleanup()
+        await self.cleanup(save_session=False)
         removed = False
         for path in {self.storage_state_path, self._legacy_storage_state_path}:
             if os.path.isfile(path):
@@ -439,6 +449,16 @@ class OuraAutomator:
         )
         self._report_progress("otp_required", message)
         return {"status": "otp_required", "message": message}
+
+    def _on_authenticated_page(self) -> bool:
+        """True on any membership page we only see when signed in (not login/verification)."""
+        if not self.context or not self.page:
+            return False
+        try:
+            url = self.page.url
+        except Exception:
+            return False
+        return url.startswith(self.base_url) and "login" not in url and "authn" not in url
 
     def _is_logged_in(self) -> bool:
         """Determines if user is logged in based on current URL."""
@@ -647,6 +667,9 @@ class OuraAutomator:
         {"status": "otp_required"} when a verification code is needed.
         """
         logger.info("Starting Data Request Flow...")
+        # True only when the export was requested but Oura hadn't finished it within the wait
+        # window (the caller can then check back later instead of reporting a failure).
+        self.export_wait_timed_out = False
         if not self._is_initialized:
             await self.initialize()
 
@@ -674,6 +697,7 @@ class OuraAutomator:
             is_ready = await self._wait_for_processing()
             if not is_ready:
                 logger.warning("Timed out waiting for export processing.")
+                self.export_wait_timed_out = True
                 return None
 
             # 4. Download
@@ -837,6 +861,8 @@ class OuraAutomator:
             try:
                 await self.page.reload()
                 await self.page.wait_for_load_state("networkidle", timeout=30000)
+                if self._on_authenticated_page():
+                    await self.save_context()  # keep the refreshed cookies (see cleanup)
             except Exception as e:
                 logger.warning(f"Reload while waiting for export failed: {e}")
 

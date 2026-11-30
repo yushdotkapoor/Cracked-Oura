@@ -34,21 +34,23 @@ See all of your Oura ring data without subscription. Thanks to EU's right to dat
 <img width="1470" height="916" alt="Cracked Oura logn term charts" src="https://github.com/user-attachments/assets/6cbd5345-d81e-4000-ade0-a0ea4e21508c" />
 
 
-### Desktop Dashboard that can be customized
-View your Sleep, Readiness, and Activity scores, etc in a desktop dashboards that is at least as good as the official Oura dashboard. The dashboards can be customized to show the data that you want to see. 
+### Night glow: a dashboard built for your phone
+A dark, glowing interface that works as well on an iPhone (add it to your Home Screen) as on a laptop.
+- **Today:** your sleep, readiness and activity scores as glowing rings with how they compare with *your* usual (your 28-day personal baseline). Tap any score or metric to see what went into it and its history.
+- **Sleep:** an interactive timeline of each night (sleep stages with heart rate and HRV underneath; tap any moment), stage totals, and a 30-night sleep schedule.
+- **Insights:** a plain-English weekly summary, unusual days and multi-day patterns (such as a possible illness: temperature up, HRV down, resting heart rate up), how your tags affect you (e.g. alcohol and HRV) with honest confidence levels, and a correlation explorer.
+- **Compare:** this week against last week, any two date ranges, or days with and without a tag.
+- **Trends:** the customizable widget dashboard from the original app.
+- Every chart can be scrubbed (drag to read values) and zoomed (pinch, drag or scroll), with your usual range shaded behind the line.
+
+Insights are computed on your own machine with simple, transparent statistics: medians and ranges for baselines; rank correlations with confidence intervals adjusted for day-to-day dependence; tag effects compared on matching weekdays with illness days left out. Correlation isn't causation, and nothing here is medical advice.
 
 <img width="1470" height="916" alt="Cracked Oura widget editor" src="https://github.com/user-attachments/assets/39103072-e176-4b13-86df-95eaacdd3ac1" />
-<img width="1470" height="916" alt="Cracked Oura layout editor" src="https://github.com/user-attachments/assets/43925f97-9d94-48aa-8b26-36a096499c0c" />
 
 ### AI Health Analyst
-Oura's own AI advisor is quite limited. It does not have access to your historical data and cannot answer questions about your health trends, because it has only a few days of data available. 
+Oura's own AI advisor only sees a few days of data. Cracked Oura's advisor answers questions about your whole history ("How does alcohol affect my sleep?", "Compare this week with last week") using a **local model through [Ollama](https://ollama.com)**, so your data never leaves your computer.
 
-Cracked Oura can leverage local LLMs to analyze your health data and provide insights. 
-
-> [!NOTE]
-> This feature is still experimental, not documented, and under development and will be improved in the future. 
-
-<img width="1470" height="916" alt="Cracked Oura advisor" src="https://github.com/user-attachments/assets/e9ce6ac2-60da-486f-a01f-8cd03dce6337" />
+It doesn't write free-form database queries: the model calls a fixed set of read-only tools (metric history, day and night details, baselines, tag effects, correlations, comparisons) and must base its numbers on what they return. Answers stream in, and the steps it took are shown. Pick the model in the Advisor page. With the models we tested, `gemma4:26b` was the best balance of accuracy and speed (about 10 s per answer on a 16 GB GPU); models without tool support fall back to a precomputed summary.
 
 ---
 
@@ -105,6 +107,12 @@ pip install -r requirements-dev.txt   # runtime deps + pytest, PyInstaller, lint
 cd ../frontend
 npm ci --legacy-peer-deps   # react-day-picker v8 still declares React <= 18
 npm run dev                 # starts Vite + Electron, which starts the backend
+```
+
+For development you don't need real data: generate a realistic synthetic export (8 months, with known patterns planted for the insights to find) into its own data folder:
+```bash
+backend/venv/bin/python -m backend.src.devtools.synthetic_export --days 240 --seed-data-dir /tmp/oura-dev
+CRACKED_OURA_DATA_DIR=/tmp/oura-dev backend/venv/bin/python -m backend.src.api.main --reload
 ```
 
 Run the backend tests from the repository root:
@@ -171,6 +179,12 @@ journalctl --user -u cracked-oura -f     # logs
   ```
   Forward TCP 27443 on your router to this machine. Copy `~/.local/share/CrackedOura/pki/devices/<device>.mobileconfig` to the device (AirDrop works) and install it; the password is in `<device>.password` next to it. On iPhone, also turn on the CA under Settings → General → About → Certificate Trust Settings. To remove a lost device: `revoke-device <name>`, then `install` again.
 
+**Deploying updates.** Run the service from its own checkout so working on the code never changes what your phone sees until you choose to deploy:
+```bash
+deploy/update-live.sh            # deploys the current commit to ~/Oura-live and restarts the service
+deploy/update-live.sh <commit>   # deploy (or roll back to) a specific commit
+```
+
 **4. Sync.** In **Settings → Sync**, enter your Oura email and choose **Sign in to Oura**. Oura emails you a code; enter it in the same screen (from your phone works). After that the daily sync runs on its own until Oura asks for a new code.
 
 ### Security Model
@@ -178,7 +192,7 @@ journalctl --user -u cracked-oura -f     # logs
 - The server listens on `127.0.0.1` by default and refuses to listen on other interfaces until a password is set.
 - No cross-site (CORS) access by default; strict security headers; API responses are never cached.
 - Your Oura session, config and database files are readable only by your user (`0600`). Codes and passwords are never logged.
-- The AI advisor opens the database read-only and runs against a local model (Ollama).
+- The AI advisor runs on a local model (Ollama) and can only call read-only tools; its SQL escape hatch uses a read-only connection with an authorizer that blocks writes, `ATTACH` and `VACUUM INTO`.
 
 ### Configuration
 | Variable | Default | Purpose |
