@@ -141,7 +141,7 @@ backend/venv/bin/python -m playwright install chromium      # browser for the Ou
 backend/venv/bin/python -m backend.src.cli set-password     # so you never need the setup code
 ```
 
-**2. Run it as a service** that starts on boot and restarts if it crashes. It listens on `127.0.0.1:8000` only:
+**2. Run it as a service** that starts on boot and restarts if it crashes. It listens on `127.0.0.1:27419` only (an uncommon port, so it won't clash with other dev servers or the desktop app on 8000):
 ```bash
 mkdir -p ~/.config/systemd/user
 sed "s|@REPO@|$PWD|g" deploy/systemd/cracked-oura.service > ~/.config/systemd/user/cracked-oura.service
@@ -150,18 +150,18 @@ sudo loginctl enable-linger "$USER"      # keep running after you log out
 journalctl --user -u cracked-oura -f     # logs
 ```
 
-**3. Reach it privately.** Never open port 8000 to the internet or forward it on your router. Pick one:
+**3. Reach it privately.** Never open port 27419 to the internet or forward it on your router. Pick one:
 
 - **Tailscale (phone and laptop, recommended).** Your devices join a private network, and the server gets an HTTPS address that only they can reach.
   ```bash
   curl -fsSL https://tailscale.com/install.sh | sh
   sudo tailscale up                      # sign in once
-  sudo tailscale serve --bg 8000         # https://<machine>.<tailnet>.ts.net
+  sudo tailscale serve --bg 27419        # https://<machine>.<tailnet>.ts.net
   ```
   If `tailscale serve` says HTTPS is off, enable **MagicDNS** and **HTTPS certificates** on the DNS page of the Tailscale admin console. Then install the Tailscale app on your phone, open the address and use **Add to Home Screen**. Don't use `tailscale funnel`: that publishes the site to the whole internet.
 - **SSH tunnel (laptop, nothing to install).**
   ```bash
-  ssh -N -L 8000:127.0.0.1:8000 you@your-server   # then open http://localhost:8000
+  ssh -N -L 27419:127.0.0.1:27419 you@your-server   # then open http://localhost:27419
   ```
 
 **4. Sync.** In **Settings → Sync**, enter your Oura email and choose **Sign in to Oura**. Oura emails you a code; enter it in the same screen (from your phone works). After that the daily sync runs on its own until Oura asks for a new code.

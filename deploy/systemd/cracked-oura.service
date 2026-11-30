@@ -9,7 +9,8 @@
 #
 # Logs: journalctl --user -u cracked-oura -f
 #
-# It listens on 127.0.0.1 only. Reach it with `tailscale serve` or an SSH tunnel
+# It listens on 127.0.0.1:27419 only (an uncommon port, so it won't clash with
+# dev servers or the desktop app on 8000). Reach it with `tailscale serve` or an SSH tunnel
 # (see README, "Headless server"); never open the port to the internet.
 
 [Unit]
@@ -22,7 +23,7 @@ Type=simple
 WorkingDirectory=@REPO@
 ExecStart=@REPO@/backend/venv/bin/python -m backend.src.api.main
 Environment=CRACKED_OURA_HOST=127.0.0.1
-Environment=CRACKED_OURA_PORT=8000
+Environment=CRACKED_OURA_PORT=27419
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
