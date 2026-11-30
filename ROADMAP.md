@@ -68,7 +68,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - [x] Backend test harness (`backend/tests`, run with `backend/venv/bin/python -m pytest backend/tests` from repo root)
 - [x] `CRACKED_OURA_DATA_DIR` override for tests, Docker and portable installs
 
-## Phase 1: Make it work and make it safe ✅ code complete (branch `phase-1/secure-sync`, not yet committed)
+## Phase 1: Make it work and make it safe ✅ code complete (commit 8233939 on `main`)
 
 **Exit criteria:** a fresh install can sign in to Oura, sync on schedule and resume after a code. No endpoint is reachable without auth. The desktop app works without any login prompt. All tests pass.
 
