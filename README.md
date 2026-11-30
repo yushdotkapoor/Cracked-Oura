@@ -163,6 +163,13 @@ journalctl --user -u cracked-oura -f     # logs
   ```bash
   ssh -N -L 27419:127.0.0.1:27419 you@your-server   # then open http://localhost:27419
   ```
+- **A normal web address, no VPN (client certificates).** nginx answers only devices that hold a key you issued; everyone else gets a closed connection, with no login page and no sign of what's running. You need a hostname that points at your home (your router's dynamic DNS works) and one forwarded port.
+  ```bash
+  deploy/remote-access/oura-access.sh init home.example.net 27443   # private CA limited to that name
+  deploy/remote-access/oura-access.sh add-device iphone              # also: mac, ipad, ...
+  sudo deploy/remote-access/oura-access.sh install                   # nginx site + firewall rule
+  ```
+  Forward TCP 27443 on your router to this machine. Copy `~/.local/share/CrackedOura/pki/devices/<device>.mobileconfig` to the device (AirDrop works) and install it; the password is in `<device>.password` next to it. On iPhone, also turn on the CA under Settings → General → About → Certificate Trust Settings. To remove a lost device: `revoke-device <name>`, then `install` again.
 
 **4. Sync.** In **Settings → Sync**, enter your Oura email and choose **Sign in to Oura**. Oura emails you a code; enter it in the same screen (from your phone works). After that the daily sync runs on its own until Oura asks for a new code.
 
