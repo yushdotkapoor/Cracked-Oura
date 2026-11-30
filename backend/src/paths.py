@@ -26,10 +26,11 @@ def get_user_data_dir() -> Path:
         # Linux / Fallback
         path = Path.home() / ".local" / "share" / app_name
 
-    # Ensure the directory exists
+    # Ensure the directory exists and only this user can read it (it holds health data and the Oura session)
     try:
         if not path.exists():
             path.mkdir(parents=True, exist_ok=True)
+        _make_private(path)
     except Exception as e:
         # Fallback to home/cracked_oura just in case
         fallback = Path.home() / ".cracked_oura"
@@ -41,3 +42,14 @@ def get_user_data_dir() -> Path:
              pass # Last resort
         
     return path
+
+
+def _make_private(path: Path) -> None:
+    """Best effort: 0700 on POSIX for a directory we own (older versions created it 0775)."""
+    if os.name != "posix":
+        return
+    try:
+        if path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077:
+            path.chmod(0o700)
+    except OSError as e:
+        logger.warning(f"Could not restrict permissions on {path}: {e}")

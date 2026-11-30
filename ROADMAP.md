@@ -123,7 +123,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - [ ] The desktop app always uses port 8000. If something else holds it, the app shows the login screen; pick a free port and pass it to the backend instead
 - [ ] The login rate limit is also global, so anyone who can reach the login page can lock out browser logins for 15 minutes (not a problem on a private tailnet, but worth revisiting before any wider exposure)
 - [ ] Desktop upgrade note: moving from `file://` to `app://` resets localStorage once (theme, chat history)
-- [ ] Build and smoke-test the packaged installers (PyInstaller + electron-builder) on Linux, macOS and Windows
+- [ ] ~~Build and smoke-test the packaged installers~~ Dropped (2026-11-30): this fork runs as a self-hosted web app; desktop installers aren't needed
 
 ## Phase 2: Web and mobile access 🚧 (started alongside Phase 1)
 
@@ -156,7 +156,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - [ ] Passkey (WebAuthn) login for the web UI
 - [ ] CI (GitHub Actions): pytest, `tsc`, ESLint, web build; Dependabot; triage the 45 `npm audit` advisories (all in dev/build tooling: confirm none reach the shipped Electron runtime)
 - [ ] Pay down the ESLint debt (100 problems at audit time → 60 after Phase 1, all in widgets/ui/context files)
-- [ ] Signed/notarized macOS builds (upstream #8, #15, #4); Windows build fixes (#5); Linux AppImage/deb
+- [ ] ~~Signed/notarized macOS builds; Windows build fixes; Linux AppImage/deb~~ Dropped: not needed for the self-hosted setup
 - [ ] Upgrade `react-day-picker` to v9 (upstream PR #17) so `npm install` works without flags
 - [ ] Contribute Phase 1 fixes back upstream
 

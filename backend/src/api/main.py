@@ -33,6 +33,8 @@ def _configure_logging() -> None:
     try:
         if not os.path.exists(LOG_FILE):
             os.close(os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT, 0o600))
+        elif os.name == "posix":
+            os.chmod(LOG_FILE, 0o600)  # older versions created it world-readable
         handlers.append(
             logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
         )
@@ -160,6 +162,9 @@ def _port() -> int:
 
 def main() -> None:
     import uvicorn
+
+    if os.name == "posix":
+        os.umask(0o077)  # every file the server creates (logs, downloads, rotated logs) is private
 
     host = os.getenv("CRACKED_OURA_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = _port()
