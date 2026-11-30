@@ -352,3 +352,23 @@ def test_rejected_code_is_reported_and_not_reused(monkeypatch):
     assert result["status"] == "error"
     assert "Invalid or expired" in result["message"]
     assert bot._pending_otp_reusable() is False
+
+
+@pytest.mark.parametrize(
+    "platform, env, expected",
+    [
+        ("linux", {}, False),
+        ("linux", {"DISPLAY": ":0"}, True),
+        ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, True),
+        ("darwin", {}, True),
+        ("win32", {}, True),
+    ],
+)
+def test_has_display(monkeypatch, platform, env, expected):
+    """A visible browser is impossible on a headless Linux server, so sync must fall back to headless."""
+    monkeypatch.setattr(automation.sys, "platform", platform)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert automation.has_display() is expected

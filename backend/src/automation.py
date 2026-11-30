@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -77,6 +78,13 @@ def pick_verification_option(labels: Sequence[Optional[str]]) -> Optional[int]:
         if _EMAIL_CODE_RE.search(labels[i] or ""):
             return i
     return usable[-1] if usable else None
+
+
+def has_display() -> bool:
+    """False on a Linux server with no X11/Wayland session, where a visible browser can't open."""
+    if not sys.platform.startswith("linux"):
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def mask_email(email: Optional[str]) -> str:
@@ -195,6 +203,11 @@ class OuraAutomator:
         # If headless not provided, read from config
         if headless is None:
             headless = config.get("headless", True)
+        if not headless and not has_display():
+            logger.warning(
+                "No display available (headless server); running the browser hidden."
+            )
+            headless = True
 
         # Load credentials from config if not already set
         if not self.email:

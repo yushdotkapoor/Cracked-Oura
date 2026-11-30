@@ -1,0 +1,38 @@
+# Cracked Oura as a systemd *user* service for a headless server.
+#
+# Install (from the repository root, as the user who owns the data):
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|@REPO@|$PWD|g" deploy/systemd/cracked-oura.service > ~/.config/systemd/user/cracked-oura.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cracked-oura
+#   sudo loginctl enable-linger "$USER"   # keep it running after you log out
+#
+# Logs: journalctl --user -u cracked-oura -f
+#
+# It listens on 127.0.0.1 only. Reach it with `tailscale serve` or an SSH tunnel
+# (see README, "Headless server"); never open the port to the internet.
+
+[Unit]
+Description=Cracked Oura (dashboard + daily Oura sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/backend/venv/bin/python -m backend.src.api.main
+Environment=CRACKED_OURA_HOST=127.0.0.1
+Environment=CRACKED_OURA_PORT=8000
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Hardening that works for user services
+NoNewPrivileges=true
+PrivateTmp=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=default.target

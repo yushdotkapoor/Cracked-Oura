@@ -131,15 +131,9 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 - [x] **Responsive shell:** drawer navigation, compact header and date control, single-column widget stack, full-screen panels, safe-area insets, swipe between days (verified with screenshots at 375/390px; still needs a check on a real phone for notch and keyboard behaviour)
 - [x] **Installable web app:** manifest, icons (incl. maskable), Apple meta tags, theme colour that follows the app theme. Deliberately **no service worker caching** of health data. (Home-screen install not yet tried on a real device.)
-- [ ] ⬜ **Self-hosting package:** Docker image + compose (review upstream PR #24), systemd unit, headless Playwright in the container, volume for the data dir
-- [ ] ⬜ **Remote-access guide (Tailscale):**
-  ```bash
-  python -m backend.src.cli set-password          # once
-  CRACKED_OURA_HOST=127.0.0.1 python -m backend.src.api.main
-  tailscale serve --bg 8000                       # HTTPS, reachable only inside your tailnet
-  # Phone: install Tailscale → open https://<machine>.<tailnet>.ts.net → Add to Home Screen
-  ```
-  Still to check: whether `tailscale serve` sends `X-Forwarded-Proto: https` (it decides whether the cookie gets the `Secure` flag).
+- [x] **Headless server (systemd):** `deploy/systemd/cracked-oura.service` user unit (loopback only, `UMask=0077`, basic hardening), no dev auto-reload outside `--reload`, the Oura browser always hidden when there's no display. Verified with a hardened transient unit: server starts, headless Chromium launches, and 13/13 login checks pass with Tailscale-style proxy headers and through an SSH tunnel.
+- [x] **Remote-access guide:** README "Headless server" (Tailscale serve or SSH tunnel; never port-forward, never `tailscale funnel`). Still to confirm on a real tailnet: `tailscale serve` should send `X-Forwarded-Proto: https`, which gives the cookie its `Secure` flag (login works either way).
+- [ ] ⬜ **Docker image + compose** (review upstream PR #24): headless Playwright in the container, volume for the data dir
 - [ ] ⬜ **Phone-first day view:** score rings, sleep stages (hypnogram), HR/HRV for the night, swipe between days, pull to refresh
 - [ ] ⬜ **Notifications** (upstream #6): "Oura needs your code", "sync finished/failed". Start with self-hostable [ntfy](https://ntfy.sh) or Telegram, then Web Push (a push-only service worker with no data caching).
 - [ ] ⬜ **Enter the code from your phone:** the code arrives by email on the phone, so a notification that deep-links to the code screen closes the loop

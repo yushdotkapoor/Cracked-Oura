@@ -6,6 +6,7 @@ Environment:
 - CRACKED_OURA_STATIC_DIR                 built web UI served at / (default: <repo>/frontend/dist)
 - CRACKED_OURA_ALLOWED_ORIGINS            comma-separated CORS origins; unset = no CORS at all
 - CRACKED_OURA_DEBUG=1                    enables /docs, /redoc and /openapi.json
+- CRACKED_OURA_RELOAD=1 (or --reload)     auto-reload on code changes, for development only
 """
 import asyncio
 import ipaddress
@@ -187,9 +188,16 @@ def main() -> None:
             except OSError:
                 pass
             raise
-    else:
+    elif _wants_reload(sys.argv[1:]):
         # Development: auto-reload (run from the repo root)
         uvicorn.run("backend.src.api.main:app", host=host, port=port, reload=True, reload_dirs=["backend"])
+    else:
+        # Self-hosted server (e.g. a systemd service): one process, no file watcher
+        uvicorn.run(app, host=host, port=port, reload=False)
+
+
+def _wants_reload(args: List[str]) -> bool:
+    return "--reload" in args or os.getenv("CRACKED_OURA_RELOAD", "").strip().lower() in ("1", "true", "yes")
 
 
 if __name__ == "__main__":
