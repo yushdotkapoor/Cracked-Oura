@@ -1,17 +1,12 @@
-fastapi
-uvicorn[standard]
-sqlalchemy
-pandas
-pytest
-black
-flake8
-python-multipart
-httpx
-playwright
-requests
-langchain
-langchain-community
-langchain-ollama
-langchain-experimental
-faiss-cpu
-pydantic>=2.0.0
+# Runtime dependencies of the backend (direct imports only), pinned to tested versions.
+# Development and build tools live in requirements-dev.txt.
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+python-multipart==0.0.34
+pydantic==2.14.4
+sqlalchemy==2.1.9
+pandas==3.1.1
+playwright==1.65.2
+langchain-community==0.4.2
+langchain-ollama==1.2.0

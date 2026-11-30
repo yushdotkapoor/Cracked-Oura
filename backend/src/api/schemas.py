@@ -1,7 +1,7 @@
 
-from typing import List, Optional, Dict, Any
+from typing import List, Literal, Optional, Dict, Any
 from datetime import date, datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # --- Daily Summaries ---
 
@@ -20,8 +20,7 @@ class SleepResponse(BaseModel):
     average_spo2: Optional[float] = None
     breathing_disturbance_index: Optional[float] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ActivityResponse(BaseModel):
     day: date
@@ -51,8 +50,7 @@ class ActivityResponse(BaseModel):
     target_calories: Optional[int] = None
     target_meters: Optional[int] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ReadinessResponse(BaseModel):
     day: date
@@ -66,8 +64,7 @@ class ReadinessResponse(BaseModel):
     recovery_high: Optional[int] = None
     day_summary: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ResilienceResponse(BaseModel):
     day: date
@@ -76,15 +73,13 @@ class ResilienceResponse(BaseModel):
     daytime_recovery: Optional[float] = None
     stress: Optional[float] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CardiovascularAgeResponse(BaseModel):
     day: date
     vascular_age: Optional[int] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- Sessions ---
 
@@ -127,8 +122,7 @@ class SleepSessionResponse(BaseModel):
     sleep_score_delta: Optional[int] = None
     time_in_bed: Optional[int] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class WorkoutResponse(BaseModel):
     id: str
@@ -142,8 +136,7 @@ class WorkoutResponse(BaseModel):
     label: Optional[str] = None
     source: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class MeditationResponse(BaseModel):
     id: str
@@ -153,8 +146,7 @@ class MeditationResponse(BaseModel):
     type: Optional[str] = None
     mood: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- Time Series ---
 
@@ -163,15 +155,13 @@ class HeartRateResponse(BaseModel):
     bpm: int
     source: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class TemperatureResponse(BaseModel):
     timestamp: datetime
     skin_temp: Optional[float] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class RingBatteryResponse(BaseModel):
     timestamp: datetime
@@ -179,8 +169,7 @@ class RingBatteryResponse(BaseModel):
     charging: bool
     in_charger: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- Metadata ---
 
@@ -191,8 +180,7 @@ class RingConfigurationResponse(BaseModel):
     color: Optional[str] = None
     hardware_type: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class TagResponse(BaseModel):
     id: str
@@ -201,8 +189,7 @@ class TagResponse(BaseModel):
     tag_type_code: Optional[str] = None
     comment: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- Comprehensive Day Data ---
 
@@ -223,3 +210,78 @@ class DayDataResponse(BaseModel):
     # Time Series (Optional)
     heart_rate: Optional[List[HeartRateResponse]] = None
     temperature: Optional[List[TemperatureResponse]] = None
+
+
+# --- Automation / sync ---
+
+SyncState = Literal[
+    "idle", "preparing", "logging_in", "otp_required", "requesting_export",
+    "waiting_for_export", "downloading", "ingesting", "completed", "error",
+]
+PendingAction = Literal["sync", "download", "login"]
+
+SCHEDULE_TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+def _normalize_email(value: Optional[str]) -> Optional[str]:
+    """Allows "" (clears the email); otherwise requires something shaped like an address."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value and ("@" not in value or value.startswith("@") or value.endswith("@") or " " in value):
+        raise ValueError("Enter a valid email address")
+    return value
+
+
+class AutomationStatus(BaseModel):
+    """Payload returned by every /api/automation endpoint."""
+    state: SyncState
+    message: str
+    busy: bool
+    pending_action: Optional[PendingAction] = None
+    last_run: Optional[str] = None
+    next_run: Optional[str] = None
+    last_error: Optional[str] = None
+    email: str
+    schedule_time: str
+    is_active: bool
+    headless: bool
+
+
+class AutomationConfigUpdate(BaseModel):
+    """Partial update: omitted fields keep their current value."""
+    model_config = ConfigDict(extra="forbid")
+
+    email: Optional[str] = Field(default=None, max_length=254)
+    schedule_time: Optional[str] = Field(default=None, pattern=SCHEDULE_TIME_PATTERN)
+    is_active: Optional[bool] = None
+    headless: Optional[bool] = None
+
+    _check_email = field_validator("email")(_normalize_email)
+
+
+class AutomationLoginRequest(BaseModel):
+    email: Optional[str] = Field(default=None, max_length=254)
+
+    _check_email = field_validator("email")(_normalize_email)
+
+
+class OTPSubmitRequest(BaseModel):
+    otp: str = Field(min_length=1, max_length=32)
+    resume: Optional[Literal["sync", "download", "none"]] = None
+
+    @field_validator("otp")
+    @classmethod
+    def _clean_otp(cls, value: str) -> str:
+        cleaned = "".join(value.split())
+        if not cleaned.isalnum():
+            raise ValueError("The code may only contain letters and digits")
+        return cleaned
+
+
+class SettingsRequest(BaseModel):
+    """Legacy /api/settings body (alias of the automation config)."""
+    daily_sync_time: str = Field(pattern=SCHEDULE_TIME_PATTERN)
+    email: Optional[str] = Field(default=None, max_length=254)
+
+    _check_email = field_validator("email")(_normalize_email)

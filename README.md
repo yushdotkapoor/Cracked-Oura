@@ -89,6 +89,7 @@ We welcome contributions.
 -   **Backend:** Python, FastAPI, SQLite
 
 ### Build from Source
+Requires Python 3.11+ and Node.js 20+.
 ```bash
 # 1. Clone Repository
 git clone https://github.com/EIrno/Cracked-Oura.git
@@ -98,12 +99,17 @@ cd Cracked-Oura
 cd backend
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # runtime deps + pytest, PyInstaller, linters
 
 # 3. Setup Frontend
 cd ../frontend
-npm install
-npm run dev
+npm ci --legacy-peer-deps   # react-day-picker v8 still declares React <= 18
+npm run dev                 # starts Vite + Electron, which starts the backend
+```
+
+Run the backend tests from the repository root:
+```bash
+backend/venv/bin/python -m pytest backend/tests
 ```
 
 ### Build for Production
@@ -113,3 +119,39 @@ cd frontend
 npm run build
 # Output will be in frontend/dist-electron/
 ```
+
+### Run in a Browser / Self-host
+The backend can serve the web UI itself, so you can use Cracked Oura from a browser or a phone.
+```bash
+cd frontend && npm run build:web && cd ..        # builds frontend/dist
+backend/venv/bin/python -m backend.src.api.main  # serves UI + API on http://127.0.0.1:8000
+```
+On first start the server prints a one-time **setup code** (also saved to `setup_code.txt` in the data folder). Open the UI, enter the code and choose a password. You can also set the password from a terminal:
+```bash
+backend/venv/bin/python -m backend.src.cli set-password   # also: revoke-sessions, status
+```
+
+**Phone access:** don't expose port 8000 to the internet. Keep the server on `127.0.0.1` and publish it only inside your private [Tailscale](https://tailscale.com) network:
+```bash
+tailscale serve --bg 8000   # https://<machine>.<tailnet>.ts.net, reachable only by your devices
+```
+Then open that address on your phone and use **Add to Home Screen**.
+
+### Security Model
+- Every `/api` call needs a login. The desktop app uses a random token generated at each launch, so there's no password prompt; browsers and phones use a password and an HttpOnly session cookie.
+- The server listens on `127.0.0.1` by default and refuses to listen on other interfaces until a password is set.
+- No cross-site (CORS) access by default; strict security headers; API responses are never cached.
+- Your Oura session, config and database files are readable only by your user (`0600`). Codes and passwords are never logged.
+- The AI advisor opens the database read-only and runs against a local model (Ollama).
+
+### Configuration
+| Variable | Default | Purpose |
+|---|---|---|
+| `CRACKED_OURA_DATA_DIR` | OS app-data folder | Where the database, config and session live |
+| `CRACKED_OURA_HOST` / `CRACKED_OURA_PORT` | `127.0.0.1` / `8000` | Address the backend listens on |
+| `CRACKED_OURA_STATIC_DIR` | `frontend/dist` | Built web UI to serve |
+| `CRACKED_OURA_ALLOWED_ORIGINS` | unset (no CORS) | Comma-separated origins allowed to call the API cross-site |
+| `CRACKED_OURA_MAX_UPLOAD_MB` | `2048` | Maximum size of an uploaded export zip |
+| `CRACKED_OURA_DEBUG` | unset | Set to `1` to enable `/docs` (still requires login) |
+
+See [ROADMAP.md](ROADMAP.md) for what's planned next.

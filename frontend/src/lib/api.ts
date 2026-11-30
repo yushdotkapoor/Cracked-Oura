@@ -1,146 +1,234 @@
-const BASE_URL = 'http://localhost:8000';
+import type {
+    AuthStatus,
+    AutomationConfigUpdate,
+    AutomationStatus,
+    ChatMessage,
+    ChatResponse,
+    DashboardConfig,
+    DayData,
+    MessageResponse,
+    OkResponse,
+    OtpResume,
+    QueryPoint,
+    SchemaResponse,
+} from '@/types/api';
 
-export interface AutomationStatusResponse {
-    status: 'idle' | 'login_needed' | 'otp_needed' | 'logged_in' | 'exporting' | 'ready_to_download' | 'downloading' | 'completed' | 'error';
-    message?: string;
+export type { AutomationStatus, ChatMessage } from '@/types/api';
+
+/** Dispatched on `window` whenever the backend says the caller isn't authenticated. */
+export const AUTH_REQUIRED_EVENT = 'cracked-oura:auth-required';
+
+export interface AuthRequiredDetail {
+    /** 'logout' when the user signed out on purpose; otherwise the session was lost. */
+    reason?: 'logout' | 'unauthenticated';
 }
 
-export interface ChatMessage {
-    role: 'user' | 'assistant';
-    content: string;
-    thoughts?: any[];
+export function notifyAuthRequired(detail: AuthRequiredDetail = { reason: 'unauthenticated' }) {
+    window.dispatchEvent(new CustomEvent<AuthRequiredDetail>(AUTH_REQUIRED_EVENT, { detail }));
+}
+
+/**
+ * Error thrown for any failed API call.
+ * `status` is the HTTP status, or 0 when the server couldn't be reached at all.
+ */
+export class ApiError extends Error {
+    readonly status: number;
+    readonly detail: string;
+    /** Seconds from a `Retry-After` header (e.g. login rate limiting), if any. */
+    readonly retryAfter: number | null;
+
+    constructor(status: number, detail: string, retryAfter: number | null = null) {
+        super(detail);
+        this.name = 'ApiError';
+        this.status = status;
+        this.detail = detail;
+        this.retryAfter = retryAfter;
+    }
+}
+
+/** True for failures worth retrying: server unreachable or a 5xx. Never for 4xx (incl. 401). */
+export function isRetryableError(err: unknown): boolean {
+    if (err instanceof ApiError) return err.status === 0 || err.status >= 500;
+    return false;
+}
+
+export function isAbortError(err: unknown): boolean {
+    return err instanceof DOMException && err.name === 'AbortError';
+}
+
+/** A message suitable for showing to the user. */
+export function errorMessage(err: unknown, fallback = 'Something went wrong.'): string {
+    if (err instanceof ApiError) return err.detail || fallback;
+    if (err instanceof Error && err.message) return err.message;
+    return fallback;
+}
+
+interface RequestOptions {
+    method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+    /** JSON-serialised into the body. */
+    json?: unknown;
+    /** Sent as-is (multipart uploads). */
+    body?: FormData;
+    signal?: AbortSignal;
+    /**
+     * Set to false where a 401 means "wrong password" rather than "not signed in"
+     * (login, change-password), so it doesn't kick the user back to the login screen.
+     * A 401 with the generic "Not authenticated" detail still notifies.
+     */
+    notifyOn401?: boolean;
+}
+
+function detailFrom(payload: unknown, res: Response): string {
+    if (payload && typeof payload === 'object' && 'detail' in payload) {
+        const detail = (payload as { detail: unknown }).detail;
+        if (typeof detail === 'string') return detail;
+        // FastAPI validation errors: [{loc, msg, type}, ...]
+        if (Array.isArray(detail)) {
+            const msgs = detail
+                .map(d => (d && typeof d === 'object' && 'msg' in d ? String((d as { msg: unknown }).msg) : ''))
+                .filter(Boolean);
+            if (msgs.length) return msgs.join('; ');
+        }
+    }
+    if (typeof payload === 'string' && payload.trim() && payload.length < 300 && !payload.trimStart().startsWith('<')) {
+        return payload.trim();
+    }
+    return `Request failed (${res.status}${res.statusText ? ` ${res.statusText}` : ''})`;
+}
+
+async function parseBody(res: Response): Promise<unknown> {
+    if (res.status === 204) return undefined;
+    const text = await res.text();
+    if (!text) return undefined;
+    if ((res.headers.get('content-type') || '').includes('application/json')) {
+        try {
+            return JSON.parse(text);
+        } catch {
+            return text;
+        }
+    }
+    return text;
+}
+
+/** Single entry point for every backend call. Paths are relative (`/api/...`). */
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const { json, body, signal, notifyOn401 = true } = options;
+    const method = options.method ?? (json !== undefined || body ? 'POST' : 'GET');
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    let payload: BodyInit | undefined = body;
+    if (json !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        payload = JSON.stringify(json);
+    }
+
+    let res: Response;
+    try {
+        res = await fetch(path, { method, headers, body: payload, signal, credentials: 'same-origin' });
+    } catch (err) {
+        if (isAbortError(err)) throw err;
+        throw new ApiError(0, 'Cannot reach the Cracked Oura server.');
+    }
+
+    let data: unknown;
+    try {
+        data = await parseBody(res);
+    } catch (err) {
+        if (isAbortError(err)) throw err;
+        data = undefined;
+    }
+
+    if (!res.ok) {
+        const detail = detailFrom(data, res);
+        if (res.status === 401 && (notifyOn401 || detail === 'Not authenticated')) {
+            notifyAuthRequired();
+        }
+        const retryAfterHeader = Number(res.headers.get('Retry-After'));
+        throw new ApiError(res.status, detail, Number.isFinite(retryAfterHeader) && retryAfterHeader > 0 ? retryAfterHeader : null);
+    }
+
+    return data as T;
+}
+
+function getQuery<V = number>(path: string, startDate?: string, endDate?: string) {
+    const params = new URLSearchParams({ path });
+    if (startDate) params.append('start_date', startDate);
+    if (endDate) params.append('end_date', endDate);
+    return request<QueryPoint<V>[]>(`/api/query?${params.toString()}`);
 }
 
 export const api = {
-    // --- Settings & Automation ---
-    getSettings: async () => {
-        const res = await fetch(`${BASE_URL}/api/settings`);
-        if (!res.ok) throw new Error('Failed to fetch settings');
-        return res.json();
-    },
+    // --- Auth (web access to this app) ---
+    getAuthStatus: (signal?: AbortSignal) =>
+        request<AuthStatus>('/api/auth/status', { signal }),
 
-    saveSettings: async (settings: { daily_sync_time: string; email?: string }) => {
-        const res = await fetch(`${BASE_URL}/api/settings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(settings)
-        });
-        if (!res.ok) throw new Error('Failed to save settings');
-        return res.json();
-    },
+    authLogin: (password: string) =>
+        request<OkResponse>('/api/auth/login', { json: { password }, notifyOn401: false }),
 
-    clearSession: async () => {
-        const res = await fetch(`${BASE_URL}/api/automation/clear-session`, { method: 'POST' });
-        if (!res.ok) throw new Error('Failed to clear session');
-        return res.json();
-    },
+    authSetup: (setupCode: string, password: string) =>
+        request<OkResponse>('/api/auth/setup', { json: { setup_code: setupCode, password } }),
 
-    startLogin: async (email: string) => {
-        const res = await fetch(`${BASE_URL}/api/automation/start-login`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email })
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Login failed');
-        return data;
-    },
+    authLogout: () =>
+        request<OkResponse>('/api/auth/logout', { method: 'POST' }),
 
-    submitOtp: async (otp: string) => {
-        const res = await fetch(`${BASE_URL}/api/automation/submit-otp`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ otp })
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'OTP failed');
-        return data;
-    },
+    changePassword: (currentPassword: string, newPassword: string) =>
+        request<OkResponse>('/api/auth/change-password', {
+            json: { current_password: currentPassword, new_password: newPassword },
+            notifyOn401: false,
+        }),
 
-    requestExport: async () => {
-        const res = await fetch(`${BASE_URL}/api/automation/request-export`, { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Export request failed');
-        return data;
-    },
+    // --- Oura automation & sync ---
+    getAutomationStatus: (signal?: AbortSignal) =>
+        request<AutomationStatus>('/api/automation/status', { signal }),
 
-    checkStatus: async (): Promise<AutomationStatusResponse> => {
-        const res = await fetch(`${BASE_URL}/api/automation/check-status`, { method: 'POST' });
-        if (!res.ok) throw new Error('Failed to check status');
-        return res.json();
-    },
+    updateAutomationConfig: (config: AutomationConfigUpdate) =>
+        request<AutomationStatus>('/api/automation/config', { json: config }),
 
-    downloadExport: async () => {
-        const res = await fetch(`${BASE_URL}/api/automation/download`, { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Download failed');
-        return data;
-    },
+    /** Signs in to Oura. Resolves once the login finished: state is otp_required, completed or error. */
+    login: (email?: string) =>
+        request<AutomationStatus>('/api/automation/login', { json: email ? { email } : {} }),
 
-    uploadZip: async (file: File) => {
+    /** Omit `resume` to continue the server's `pending_action`. */
+    submitOtp: (otp: string, resume?: OtpResume) =>
+        request<AutomationStatus>('/api/automation/submit-otp', { json: resume ? { otp, resume } : { otp } }),
+
+    /** Request a fresh export, wait for it, download and ingest (background). 409 if already running. */
+    sync: () =>
+        request<AutomationStatus>('/api/automation/sync', { method: 'POST' }),
+
+    /** Download the most recent existing export and ingest it (background). 409 if already running. */
+    downloadLatest: () =>
+        request<AutomationStatus>('/api/automation/download-latest', { method: 'POST' }),
+
+    clearSession: () =>
+        request<AutomationStatus>('/api/automation/clear-session', { method: 'POST' }),
+
+    uploadZip: (file: File) => {
         const formData = new FormData();
         formData.append('file', file);
-        const res = await fetch(`${BASE_URL}/api/ingest/zip`, {
-            method: 'POST',
-            body: formData,
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Upload failed');
-        return data;
+        return request<MessageResponse>('/api/ingest/zip', { body: formData });
     },
 
     // --- Dashboard Data ---
-    getDailyData: async (date: string) => {
-        const res = await fetch(`${BASE_URL}/api/days/${date}`);
-        if (!res.ok) throw new Error('Failed to fetch daily data');
-        return res.json();
+    getDailyData: (date: string, options: { includeDetails?: boolean; signal?: AbortSignal } = {}) => {
+        const query = options.includeDetails ? '?include_details=true' : '';
+        return request<DayData>(`/api/days/${encodeURIComponent(date)}${query}`, { signal: options.signal });
     },
 
-    getQuery: async (path: string, startDate?: string, endDate?: string) => {
-        const params = new URLSearchParams({ path });
-        if (startDate) params.append('start_date', startDate);
-        if (endDate) params.append('end_date', endDate);
+    getQuery,
 
-        const res = await fetch(`${BASE_URL}/api/query?${params.toString()}`);
-        if (!res.ok) throw new Error('Failed to fetch query data');
-        return res.json();
-    },
+    getSchema: () => request<SchemaResponse>('/api/schema'),
 
-    getSchema: async () => {
-        const res = await fetch(`${BASE_URL}/api/schema`);
-        if (!res.ok) throw new Error('Failed to fetch schema');
-        return res.json();
-    },
-
-    getTrends: async (metric: string, startDate: string, endDate: string) => {
-        return api.getQuery(metric, startDate, endDate);
-    },
+    getTrends: (metric: string, startDate: string, endDate: string) =>
+        getQuery(metric, startDate, endDate),
 
     // --- Layout ---
-    getLayout: async () => {
-        const res = await fetch(`${BASE_URL}/api/dashboard`);
-        if (!res.ok) throw new Error('Failed to fetch layout');
-        return res.json();
-    },
+    getLayout: () => request<DashboardConfig>('/api/dashboard'),
 
-    saveLayout: async (layout: any) => {
-        const res = await fetch(`${BASE_URL}/api/dashboard`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(layout)
-        });
-        if (!res.ok) throw new Error('Failed to save layout');
-        return res.json();
-    },
+    saveLayout: (layout: DashboardConfig) =>
+        request<MessageResponse>('/api/dashboard', { json: layout }),
 
     // --- Chat ---
-    sendChatMessage: async (message: string, history: ChatMessage[], context?: any) => {
-        const res = await fetch(`${BASE_URL}/api/advisor/chat`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message, history, context })
-        });
-        if (!res.ok) throw new Error('Chat request failed');
-        return res.json();
-    }
+    sendChatMessage: (message: string, history: ChatMessage[], context?: unknown) =>
+        request<ChatResponse>('/api/advisor/chat', { json: { message, history, context } }),
 };

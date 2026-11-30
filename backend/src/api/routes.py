@@ -1,34 +1,28 @@
-
+import asyncio
 import logging
 import os
-import shutil
 import tempfile
-import json
-import traceback
 from typing import List, Optional, Any
 from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import MultipartParser, parse_options_header
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
 
 # Constants and Configuration
-from ..config import config_manager
-from ..database import get_db, SessionLocal
+from ..config import config_manager, max_upload_bytes
+from ..database import get_db
 from ..models import (
     Sleep, Activity, Readiness, Resilience, SleepSession, Workout, Meditation, 
     RingBattery, HeartRate, Temperature, RingConfiguration, Tag, CardiovascularAge
 )
-from .schemas import (
-    DayDataResponse,
-    SleepResponse, ActivityResponse, ReadinessResponse,
-    SleepSessionResponse, WorkoutResponse, HeartRateResponse, 
-    ResilienceResponse, TemperatureResponse, MeditationResponse
-)
-from ..ingestion import OuraParser
-from ..automation import automator
+from .schemas import DayDataResponse, SettingsRequest
+from ..ingestion.manager import InvalidExportError
 from ..llm import DataAnalyst
+from ..sync import BUSY_DETAIL, UPLOADS_SUBDIR, SyncBusyError, private_dir, sync_service
 
 # Logging
 logger = logging.getLogger("API")
@@ -44,16 +38,6 @@ class ChatRequest(BaseModel):
     message: str
     history: List[dict] = []
 
-class LoginRequest(BaseModel):
-    email: str
-
-class OTPRequest(BaseModel):
-    otp: str
-
-class SettingsRequest(BaseModel):
-    daily_sync_time: str
-    email: Optional[str] = None
-
 class Dashboard(BaseModel):
     id: str
     name: str
@@ -66,75 +50,18 @@ class DashboardConfigRequest(BaseModel):
     layout: Optional[List[Any]] = None
     widgets: Optional[List[Any]] = None
 
-class IngestRequest(BaseModel):
-    file_path: str
-
-# -----------------------------------------------------------------------------
-# Background Tasks
-# -----------------------------------------------------------------------------
-
-async def run_full_sync_task(db_session_factory):
-    """
-    Executes the full synchronization process:
-    1. Request export from Oura Cloud (via playwright).
-    2. Wait for export generation.
-    3. Download the export zip.
-    4. Ingest data into the local SQLite database.
-    """
-    config_manager.update_status("Processing", message="Starting full sync...")
-    try:
-        # Create temp dir for the download
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config_manager.update_status("Processing", message="Requesting and waiting for export (this may take hours)...")
-            
-            # This step blocks while waiting for Oura to generate the export
-            result = await automator.request_new_export_and_download(temp_dir)
-            
-            # Handle OTP requirement
-            if isinstance(result, dict) and result.get("status") == "otp_required":
-                config_manager.update_status("Error", message="OTP required. Please login manually in settings.")
-                logger.warning("Full sync failed: OTP required.")
-                return
-
-            zip_path = result
-            
-            # Process successfully downloaded file
-            if zip_path and isinstance(zip_path, str):
-                config_manager.update_status("Processing", message=f"Downloaded to {zip_path}. Ingesting...")
-                logger.info(f"Full sync: Downloaded to {zip_path}. Ingesting...")
-                
-                # Ingest into Database
-                db = db_session_factory()
-                try:
-                    parser = OuraParser(db)
-                    parser.parse_zip(zip_path)
-                    logger.info("Full sync: Ingestion complete.")
-                    
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    config_manager.update_status("Idle", message="Sync and ingestion complete!", last_run=now_str)
-                finally:
-                    db.close()
-            else:
-                logger.error("Full sync failed: No file downloaded.")
-                config_manager.update_status("Error", message="No file downloaded (timeout?)")
-                
-    except Exception as e:
-        logger.error(f"Full sync task error: {e}")
-        config_manager.update_status("Error", message=f"Sync failed: {e}")
-    finally:
-        await automator.cleanup()
-
 # -----------------------------------------------------------------------------
 # Chat / Advisor Endpoints
 # -----------------------------------------------------------------------------
 
 @router.post("/api/advisor/chat")
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     """
     Interacts with the AI Advisor (LangChain SQL Agent).
+    Sync def: FastAPI runs it in the threadpool so the slow LLM call doesn't block the event loop.
     """
     try:
-        logger.info(f"Incoming Chat Request.")
+        logger.info("Incoming Chat Request.")
         advisor = DataAnalyst()
             
         # Append latest user message to history references
@@ -143,111 +70,27 @@ async def chat(request: ChatRequest):
         response = advisor.chat(full_history)
         return response
     except Exception as e:
-        traceback.print_exc()
+        logger.exception("Advisor chat failed")
         raise HTTPException(status_code=500, detail=str(e))
 
 # -----------------------------------------------------------------------------
-# Automation & Authentication Endpoints
-# -----------------------------------------------------------------------------
-
-@router.post("/api/automation/start-login")
-async def start_login(request: LoginRequest):
-    """Initiates the login process via Playwright."""
-    try:
-        result = await automator.start_login(request.email)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.post("/api/automation/submit-otp")
-async def submit_otp(request: OTPRequest):
-    """Submits the OTP code to the active Playwright session."""
-    try:
-        result = await automator.submit_otp(request.otp)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.post("/api/automation/request-export")
-async def request_export(background_tasks: BackgroundTasks):
-    """
-    Starts the full export -> wait -> download -> ingest process in the background.
-    """
-    cfg = config_manager.get_config()
-    if cfg.get("status") == "Processing":
-        raise HTTPException(status_code=409, detail="Sync already in progress")
-        
-    background_tasks.add_task(run_full_sync_task, SessionLocal)
-    return {"message": "Full sync started in background."}
-
-@router.post("/api/automation/check-status")
-async def check_status():
-    """Returns the current automation status from the persistent config."""
-    return config_manager.get_config()
-
-@router.post("/api/automation/download")
-async def download_export(db: Session = Depends(get_db)):
-    """
-    Attempts to download an *existing* export from Oura Cloud and ingest it.
-    Does not request a new export generation.
-    """
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            zip_path = await automator.download_existing_export(temp_dir)
-            
-            if isinstance(zip_path, dict) and zip_path.get("status") == "error":
-                raise HTTPException(status_code=500, detail=f"Download failed: {zip_path.get('message')}")
-            
-            if not zip_path:
-                raise HTTPException(status_code=500, detail="Download failed: Button not found or timeout.")
-
-            # Ingest
-            parser = OuraParser(db)
-            parser.parse_zip(zip_path)
-            
-            return {"message": "Download and ingestion successful!"}
-    except HTTPException as he:
-        raise he
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.post("/api/automation/clear-session")
-async def clear_session():
-    """Clears the automation session (cookies/storage)."""
-    try:
-        await automator.clear_session()
-        return {"message": "Session cleared"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-# -----------------------------------------------------------------------------
-# Settings Endpoints
+# Settings Endpoints (compatibility aliases of /api/automation/config)
 # -----------------------------------------------------------------------------
 
 @router.post("/api/settings")
 async def save_settings(request: SettingsRequest):
-    """Updates global application settings."""
-    try:
-        updates = {"schedule_time": request.daily_sync_time}
-        if request.email is not None:
-             updates["email"] = request.email
-             
-        config_manager.update_config(**updates)
-        return {"message": "Settings saved"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Updates the daily sync time and (optionally) the Oura account email."""
+    sync_service.update_settings(schedule_time=request.daily_sync_time, email=request.email)
+    return {"message": "Settings saved"}
 
 @router.get("/api/settings")
 async def get_settings():
-    """Retrieves current application settings."""
-    try:
-        config = config_manager.get_config()
-        return {
-            "daily_sync_time": config.get("schedule_time", "09:00"),
-            "email": config.get("email", "")
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Retrieves the daily sync time and Oura account email."""
+    config = config_manager.get_config()
+    return {
+        "daily_sync_time": config.get("schedule_time") or "11:00",
+        "email": config.get("email") or "",
+    }
 
 # -----------------------------------------------------------------------------
 # Dashboard Configuration Endpoints
@@ -255,40 +98,33 @@ async def get_settings():
 
 @router.get("/api/dashboard")
 async def get_dashboard_config():
-    """Retrieves the saved dashboard layout and widgets."""
-    try:
-        config = config_manager.get_config()
-        return config.get("dashboard", {"dashboards": [], "activeDashboardId": None})
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Retrieves the saved dashboards, or the default layout when none are saved yet."""
+    return config_manager.get_dashboard()
 
 @router.post("/api/dashboard")
 async def save_dashboard_config(request: DashboardConfigRequest):
     """Saves the dashboard configuration."""
-    try:
-        update_data = {}
-        if request.dashboards is not None:
-            update_data["dashboards"] = [d.dict() for d in request.dashboards]
-        if request.activeDashboardId is not None:
-            update_data["activeDashboardId"] = request.activeDashboardId
-        
-        # Legacy fallback
-        if request.layout is not None:
-            update_data["layout"] = request.layout
-        if request.widgets is not None:
-            update_data["widgets"] = request.widgets
+    update_data = {}
+    if request.dashboards is not None:
+        update_data["dashboards"] = [d.model_dump() for d in request.dashboards]
+    if request.activeDashboardId is not None:
+        update_data["activeDashboardId"] = request.activeDashboardId
 
-        config_manager.update_config(dashboard=update_data)
-        return {"message": "Dashboard saved"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    # Legacy fallback
+    if request.layout is not None:
+        update_data["layout"] = request.layout
+    if request.widgets is not None:
+        update_data["widgets"] = request.widgets
+
+    config_manager.save_dashboard(update_data)
+    return {"message": "Dashboard saved"}
 
 # -----------------------------------------------------------------------------
 # Data Access Endpoints
 # -----------------------------------------------------------------------------
 
 @router.get("/api/days/{date_str}", response_model=DayDataResponse)
-async def get_day_data(
+def get_day_data(
     date_str: str, 
     include_details: bool = False,
     db: Session = Depends(get_db)
@@ -499,7 +335,7 @@ def get_schema():
                     try:
                         type_str = str(col.type).upper()
                         is_json = 'JSON' in type_str
-                    except:
+                    except Exception:
                         pass
                     
                     fields.append({
@@ -516,31 +352,162 @@ def get_schema():
 
         return schema
     except Exception as e:
-        logger.error(f"Schema Critical Error: {e}")
-        traceback.print_exc()
+        logger.exception("Schema Critical Error")
         raise HTTPException(status_code=500, detail=str(e))
 
 # -----------------------------------------------------------------------------
 # Data Ingestion Endpoints (Uploads)
 # -----------------------------------------------------------------------------
 
-@router.post("/api/ingest/zip")
-async def ingest_zip(file: UploadFile = File(...), db: Session = Depends(get_db)):
+# Multipart framing (boundaries + part headers) on top of the file bytes.
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+_UPLOAD_WRITE_BUFFER_BYTES = 1024 * 1024
+_UPLOAD_FIELD = "file"
+
+
+class UploadTooLargeError(Exception):
+    pass
+
+
+def _too_large(limit: int) -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail=f"The file is larger than the {limit / (1024 * 1024):g} MB upload limit.",
+    )
+
+
+async def _receive_upload(request: Request, dest_path: str, limit: int) -> bool:
     """
-    Endpoint for uploading and ingesting an Oura export ZIP file manually.
+    Streams the multipart field `file` straight to `dest_path` while it arrives, aborting with
+    UploadTooLargeError once it exceeds `limit` bytes. Other fields are ignored.
+    Returns False if the request had no `file` field.
     """
-    parser = OuraParser(db)
+    content_type, params = parse_options_header(request.headers.get("content-type", ""))
+    boundary = params.get(b"boundary")
+    if content_type != b"multipart/form-data" or not boundary:
+        raise HTTPException(status_code=400, detail="Upload the ZIP as multipart/form-data in a 'file' field.")
+
+    part = {"headers": [], "name": b"", "value": b"", "is_file": False}
+    found = {"file": False}
+    pending: List[bytes] = []  # file bytes parsed but not yet written
+    counters = {"total": 0, "pending": 0}
+
+    def on_part_begin():
+        part.update(headers=[], name=b"", value=b"", is_file=False)
+
+    def on_header_field(data, start, end):
+        part["name"] += data[start:end]
+
+    def on_header_value(data, start, end):
+        part["value"] += data[start:end]
+
+    def on_header_end():
+        part["headers"].append((part["name"].lower(), part["value"]))
+        part["name"], part["value"] = b"", b""
+
+    def on_headers_finished():
+        disposition = dict(part["headers"]).get(b"content-disposition", b"")
+        _, options = parse_options_header(disposition)
+        # Only the first `file` field is kept.
+        part["is_file"] = (
+            not found["file"] and options.get(b"name") == _UPLOAD_FIELD.encode() and b"filename" in options
+        )
+        if part["is_file"]:
+            found["file"] = True
+
+    def on_part_data(data, start, end):
+        if not part["is_file"]:
+            return
+        counters["total"] += end - start
+        if counters["total"] > limit:
+            raise UploadTooLargeError()
+        pending.append(bytes(data[start:end]))
+        counters["pending"] += end - start
+
+    parser = MultipartParser(boundary, {
+        "on_part_begin": on_part_begin,
+        "on_header_field": on_header_field,
+        "on_header_value": on_header_value,
+        "on_header_end": on_header_end,
+        "on_headers_finished": on_headers_finished,
+        "on_part_data": on_part_data,
+    })
+
+    async def flush(out):
+        if pending:
+            data = b"".join(pending)
+            pending.clear()
+            counters["pending"] = 0
+            await asyncio.to_thread(out.write, data)
+
+    with open(dest_path, "wb") as out:
+        try:
+            async for chunk in request.stream():
+                parser.write(chunk)
+                if counters["pending"] >= _UPLOAD_WRITE_BUFFER_BYTES:
+                    await flush(out)
+            parser.finalize()
+        except FormParserError as e:
+            raise HTTPException(status_code=400, detail=f"Malformed upload: {e}")
+        await flush(out)
+    return found["file"]
+
+
+@router.post(
+    "/api/ingest/zip",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": [_UPLOAD_FIELD],
+                        "properties": {_UPLOAD_FIELD: {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
+)
+async def ingest_zip(request: Request):
+    """
+    Uploads an Oura export ZIP (multipart field `file`) and ingests it.
+    400: not a ZIP / not an Oura export. 409: a sync is running. 413: over CRACKED_OURA_MAX_UPLOAD_MB.
+    """
+    limit = max_upload_bytes()
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > limit + _MULTIPART_OVERHEAD_BYTES:
+        raise _too_large(limit)
+    if sync_service.busy:
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
+
+    upload_dir = private_dir(UPLOADS_SUBDIR)
+    fd, tmp_path = tempfile.mkstemp(prefix="upload-", suffix=".zip", dir=upload_dir)
+    os.close(fd)
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp_file:
-            shutil.copyfileobj(file.file, tmp_file)
-            tmp_path = tmp_file.name
-            
-        logger.info(f"Received ZIP file, saved to {tmp_path}")
-        
-        parser.parse_zip(tmp_path)
-        os.remove(tmp_path)
-        
+        try:
+            has_file = await _receive_upload(request, tmp_path, limit)
+        except UploadTooLargeError:
+            raise _too_large(limit)
+        if not has_file:
+            raise HTTPException(status_code=400, detail="No file was uploaded (expected a 'file' field).")
+
+        logger.info("Received ZIP upload (%d bytes). Ingesting...", os.path.getsize(tmp_path))
+        try:
+            with sync_service.exclusive():
+                await asyncio.to_thread(sync_service.ingest, tmp_path, str(upload_dir))
+        except SyncBusyError:
+            raise HTTPException(status_code=409, detail=BUSY_DETAIL)
+        except InvalidExportError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.exception("Ingestion of uploaded ZIP failed")
+            raise HTTPException(status_code=500, detail=f"Ingestion failed: {e}")
+
         return {"message": "Ingestion successful"}
-    except Exception as e:
-        logger.error(f"Ingestion error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass

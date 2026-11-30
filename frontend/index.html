@@ -4,8 +4,22 @@
 <head>
   <meta charset="UTF-8" />
   <link rel="icon" type="image/x-icon" href="icon.png" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- viewport-fit=cover lets the UI draw under notches (padded with env(safe-area-inset-*));
+       interactive-widget keeps the chat input above the on-screen keyboard on Android. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>Cracked Oura</title>
+  <meta name="description" content="Self-hosted dashboard for your Oura Ring data" />
+  <!-- Updated at runtime to follow the in-app light/dark theme (see useThemeColorMeta). -->
+  <meta name="theme-color" content="#0f1115" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <!-- Installable web app (home screen). No service worker: health data is never cached offline. -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Cracked Oura" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 </head>
 
 <body>

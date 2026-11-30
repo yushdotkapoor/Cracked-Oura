@@ -1,413 +1,196 @@
-from fastapi import FastAPI, BackgroundTasks, Request
-from fastapi.middleware.cors import CORSMiddleware
-from backend.src.api.routes import router
-from backend.src.database import init_db
+"""
+Cracked Oura API server.
 
+Environment:
+- CRACKED_OURA_HOST / CRACKED_OURA_PORT   bind address for `python -m backend.src.api.main` (127.0.0.1:8000)
+- CRACKED_OURA_STATIC_DIR                 built web UI served at / (default: <repo>/frontend/dist)
+- CRACKED_OURA_ALLOWED_ORIGINS            comma-separated CORS origins; unset = no CORS at all
+- CRACKED_OURA_DEBUG=1                    enables /docs, /redoc and /openapi.json
+"""
 import asyncio
+import ipaddress
 import logging
-from datetime import datetime, timedelta
-from backend.src.automation import automator
-from backend.src.ingestion import OuraParser
-from backend.src.database import SessionLocal
-from backend.src.config import config_manager
+import logging.handlers
 import os
-from pydantic import BaseModel
+import sys
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import List, Optional
 
-from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
-# Configure logging
 from backend.src.paths import get_user_data_dir
-import logging
-import os
 
-log_dir = get_user_data_dir()
-log_file = os.path.join(log_dir, "backend_debug.log")
+LOG_FILE = os.path.join(get_user_data_dir(), "backend_debug.log")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler(log_file),
-        logging.StreamHandler()
-    ]
-)
+
+def _configure_logging() -> None:
+    """Console + a private rotating log file in the data dir. Never log codes, tokens or passwords."""
+    handlers: List[logging.Handler] = [logging.StreamHandler()]
+    try:
+        if not os.path.exists(LOG_FILE):
+            os.close(os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT, 0o600))
+        handlers.append(
+            logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        )
+    except OSError as e:
+        print(f"Could not open log file {LOG_FILE}: {e}", file=sys.stderr)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,  # other modules may already have called basicConfig at import time
+    )
+
+
+_configure_logging()
 logger = logging.getLogger("API")
-logger.info(f"API Starting... Logging to {log_file}")
+
+# Imported after logging is configured.
+from backend.src.api.auth import install_auth, is_password_set  # noqa: E402
+from backend.src.api.automation_routes import router as automation_router  # noqa: E402
+from backend.src.api.routes import router  # noqa: E402
+from backend.src.database import init_db  # noqa: E402
+from backend.src.sync import sync_service  # noqa: E402
+
+
+def _default_static_dir() -> Optional[Path]:
+    """<repo>/frontend/dist when running from source (this file is backend/src/api/main.py)."""
+    parents = Path(__file__).resolve().parents
+    return parents[3] / "frontend" / "dist" if len(parents) > 3 else None
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _allowed_origins() -> List[str]:
+    origins = [o.strip().rstrip("/") for o in os.getenv("CRACKED_OURA_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    if "*" in origins:
+        logger.warning("Ignoring '*' in CRACKED_OURA_ALLOWED_ORIGINS: list explicit origins instead.")
+        origins = [o for o in origins if o != "*"]
+    return origins
+
+
+def _static_dir() -> Optional[Path]:
+    configured = os.getenv("CRACKED_OURA_STATIC_DIR", "").strip()
+    path = Path(configured).expanduser() if configured else _default_static_dir()
+    if path is not None and (path / "index.html").is_file():
+        return path
+    if configured:
+        logger.warning("CRACKED_OURA_STATIC_DIR=%s has no index.html; the web UI is not served.", path)
+    return None
+
+
+DEBUG = _env_flag("CRACKED_OURA_DEBUG")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     init_db()
-    
-    # Reset status on startup in case it was stuck
-    cfg = config_manager.get_config()
-    if cfg.get("status") not in ["Idle", "Error"]:
-        logger.info("Startup: Resetting stuck status to Idle.")
-        config_manager.update_status("Idle")
-        
-    # Start background worker
-    task = asyncio.create_task(background_worker())
-    
-    yield
-    
-    # Shutdown (optional cleanup)
-    # task.cancel()
+    sync_service.recover_after_restart()
+    scheduler = asyncio.create_task(sync_service.run_scheduler(), name="sync-scheduler")
+    logger.info("API started. Logging to %s", LOG_FILE)
+    try:
+        yield
+    finally:
+        scheduler.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler
+        await sync_service.shutdown()
+
 
 app = FastAPI(
     title="Cracked Oura API",
     description="API for accessing Oura Ring data stored in local SQLite database.",
     version="0.1.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/docs" if DEBUG else None,
+    redoc_url="/redoc" if DEBUG else None,
+    openapi_url="/openapi.json" if DEBUG else None,
 )
 
-# Configure CORS
-origins = [
-    "http://localhost",
-    "http://localhost:3000", # Frontend
-    "http://localhost:8000", # Backend
-]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Include routers
 app.include_router(router)
+app.include_router(automation_router)
 
-# --- API Models for Automation ---
-class AutomationConfig(BaseModel):
-    email: str
-    schedule_time: str
-    is_active: bool
-    headless: bool = True
+# Auth must wrap every API route (and /docs) but not the static UI mounted below.
+install_auth(app)
 
-# --- Endpoints ---
-
-@app.get("/api/automation/status")
-async def get_automation_status():
-    """Returns the current automation configuration and status."""
-    return config_manager.get_config()
-
-@app.post("/api/automation/config")
-async def update_automation_config(config: AutomationConfig):
-    """Updates automation settings."""
-    config_manager.update_config(
-        email=config.email, 
-        schedule_time=config.schedule_time,
-        is_active=config.is_active,
-        headless=config.headless
+# Added after auth so CORS is the outermost middleware: preflights are answered before auth
+# and 401s still carry CORS headers. Without CRACKED_OURA_ALLOWED_ORIGINS there is no CORS.
+_origins = _allowed_origins()
+if _origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
-    # Configure automator with new email settings immediately
-    automator.email = config.email
-        
-    return {"status": "success", "message": "Configuration updated."}
 
-class OTPRequest(BaseModel):
-    otp: str
-    action: str = "run" # run, download, test
+# Static UI last, so it never shadows an API route.
+_dist = _static_dir()
+if _dist is not None:
+    app.mount("/", StaticFiles(directory=str(_dist), html=True), name="static")
 
-@app.post("/api/automation/submit-otp")
-async def submit_otp(request: OTPRequest, background_tasks: BackgroundTasks):
-    """
-    Submits OTP code to the running automation session.
-    """
-    logger.info(f"Received OTP: {request.otp}, Action: {request.action}")
-    config_manager.update_status("Submitting OTP...")
-    
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
     try:
-        result = await automator.submit_otp(request.otp)
-        if result["status"] == "success":
-            if request.action == "run":
-                config_manager.update_status("Login Successful! Resuming Full Run...")
-                background_tasks.add_task(run_ingestion_task, force=True)
-                return {"status": "success", "message": "OTP Accepted. Resuming full automation."}
-            
-            elif request.action == "download":
-                config_manager.update_status("Login Successful! Resuming Download...")
-                background_tasks.add_task(run_download_existing_task)
-                return {"status": "success", "message": "OTP Accepted. Resuming download."}
-            
-            elif request.action == "test":
-                config_manager.update_status("Login Successful! Session saved.")
-                await automator.cleanup()
-                return {"status": "success", "message": "OTP Accepted. Login verified."}
-            
-            else:
-                # Default fallback
-                config_manager.update_status("Login Successful!")
-                return {"status": "success", "message": "OTP Accepted."}
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
-        else:
-            config_manager.update_status(f"OTP Error: {result['message']}")
-            return {"status": "error", "message": result['message']}
-    except Exception as e:
-        config_manager.update_status(f"OTP Error: {str(e)}")
-        return {"status": "error", "message": str(e)}
 
-@app.post("/api/automation/run-now")
-async def run_automation(background_tasks: BackgroundTasks):
-    """
-    Manually triggers the full "Request New + Download" flow.
-    """
-    logger.info("Manual automation trigger received.")
-    config_manager.update_status("Starting manual run...")
-    
+def _port() -> int:
+    raw = os.getenv("CRACKED_OURA_PORT", "8000").strip() or "8000"
     try:
-        # Initialize if needed
-        cfg = config_manager.get_config()
-        await automator.initialize(headless=cfg.get("headless", False))
-        automator.email = cfg.get("email", "")
-
-        background_tasks.add_task(run_ingestion_task, force=True)
-        return {"status": "started", "message": "Automation started."}
-
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-@app.post("/api/automation/clear-session")
-async def clear_session():
-    """Clears the current automation session."""
-    try:
-        if await automator.clear_session():
-            config_manager.update_status("Session cleared.")
-            return {"status": "success", "message": "Session cleared. Please login again."}
-        return {"status": "info", "message": "No session found to clear."}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-@app.post("/api/automation/test-login")
-async def test_login():
-    """Tests the login functionality with current credentials."""
-    try:
-        config_manager.update_status("Testing Login...")
-        cfg = config_manager.get_config()
-        await automator.initialize(headless=cfg.get("headless", False))
-        automator.email = cfg.get("email", "")
-        res = await automator.login()
-        if res and res.get("status") == "otp_required":
-             config_manager.update_status("Waiting for OTP...")
-             return {"status": "otp_required", "message": "OTP Required"}
-        
-        config_manager.update_status("Login Check Complete.")
-        await automator.cleanup() # Close browser if successful
-        return res
-    except Exception as e:
-        config_manager.update_status(f"Login Error: {str(e)}")
-        return {"status": "error", "message": str(e)}
-
-async def run_download_existing_task():
-    """
-    Standalone task for downloading existing export.
-    """
-    logger.info("Starting download existing task...")
-    try:
-        cfg = config_manager.get_config()
-        # Ensure automator is initialized and configured
-        if not automator._is_initialized:
-            await automator.initialize(headless=cfg.get("headless", True))
-        
-        automator.email = cfg.get("email", "")
-        
-        # Use user data dir for downloads
-        from backend.src.paths import get_user_data_dir
-        save_dir = str(get_user_data_dir())
-        
-        result = await automator.download_existing_export(save_dir=save_dir)
-        
-        if isinstance(result, dict) and result.get("status") == "otp_required":
-            config_manager.update_status("Waiting for OTP...")
-            return
-
-        file_path = result
-        
-        if file_path:
-            logger.info(f"Export downloaded to {file_path}. Starting ingestion...")
-            await process_ingestion(file_path)
-        else:
-            logger.info("No existing export found.")
-        
-        # Cleanup on success (if not waiting for OTP)
-        await automator.cleanup()
-
-    except Exception as e:
-        logger.error(f"Download task failed: {e}")
-        await automator.cleanup() # Cleanup on error
+        port = int(raw)
+        if not 0 < port < 65536:
+            raise ValueError
+        return port
+    except ValueError:
+        print(f"Invalid CRACKED_OURA_PORT={raw!r}: expected a number between 1 and 65535.", file=sys.stderr)
+        sys.exit(2)
 
 
-@app.post("/api/automation/download-latest")
-async def download_latest_existing(background_tasks: BackgroundTasks):
-    """Downloads the latest EXISTING export (if any). Does NOT request new."""
-    background_tasks.add_task(run_download_existing_task)
-    return {"status": "started", "message": "Checking for existing downloads..."}
-
-
-# --- Background Logic ---
-
-async def run_ingestion_task(force=False):
-    """
-    The core logic for checking, requesting, and downloading data.
-    """
-    cfg = config_manager.get_config()
-    if not force and not cfg.get("is_active", True):
-        return
-
-    logger.info("Background worker: Starting ingestion task...")
-    config_manager.update_status("Starting...")
-    
-    try:
-        # 1. Initialize
-        config_manager.update_status("Initializing...")
-        headless_mode = cfg.get("headless", True)
-        await automator.initialize(headless=headless_mode)
-        
-        # Configure credentials
-        automator.email = cfg.get("email", "")
-        
-        # Check login first
-        login_res = await automator.login()
-        if login_res and login_res.get("status") == "otp_required":
-             logger.info("Background worker: OTP Required.")
-             config_manager.update_status("Waiting for OTP...")
-             return
-        
-        # 2. Run Full Automation (Request -> Wait -> Download)
-        config_manager.update_status("Running Automation...")
-        
-        # Use user data dir for downloads
-        from backend.src.paths import get_user_data_dir
-        save_dir = str(get_user_data_dir())
-
-        # This function handles login, requesting, waiting, and downloading
-        result = await automator.request_new_export_and_download(save_dir=save_dir)
-        
-        if isinstance(result, dict) and result.get("status") == "otp_required":
-             config_manager.update_status("Waiting for OTP...")
-             return
-
-        file_path = result
-        
-        if file_path:
-            logger.info(f"Background worker status: Downloaded to {file_path}")
-            config_manager.update_status("Downloading...")
-            
-            # 3. Ingest
-            await process_ingestion(file_path)
-        else:
-            logger.info("Background worker: No file downloaded (Timeout or Error).")
-            config_manager.update_status("Failed to download export.")
-        
-        # Cleanup on success
-        await automator.cleanup()
-
-    except Exception as e:
-        logger.error(f"Background worker error: {e}")
-        config_manager.update_status(f"Error: {str(e)}")
-        await automator.cleanup() # Cleanup on error
-
-async def process_ingestion(zip_path):
-    logger.info(f"Background worker: Downloaded to {zip_path}")
-    
-    # Ingest
-    config_manager.update_status("Ingesting...")
-    db = SessionLocal()
-    try:
-        parser = OuraParser(db)
-        parser.parse_zip(zip_path)
-        logger.info("Background worker: Ingestion successful.")
-        
-        # Success!
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        config_manager.update_status("Idle", last_run=now_str)
-        
-    except Exception as e:
-        logger.error(f"Background worker: Ingestion failed: {e}")
-        config_manager.update_status(f"Ingestion Failed: {str(e)}")
-    finally:
-        db.close()
-
-
-async def background_worker():
-    logger.info("Background worker started.")
-    while True:
-        try:
-            # Check every minute if it's time to run
-            now = datetime.now()
-            cfg = config_manager.get_config()
-            
-            # Calculate next run time for display
-            schedule_time_str = cfg.get("schedule_time", "11:00")
-            try:
-                sh, sm = map(int, schedule_time_str.split(":"))
-                run_today = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
-                if now > run_today:
-                    next_run = run_today + timedelta(days=1)
-                else:
-                    next_run = run_today
-                
-                config_manager.update_status(cfg.get("status", "Idle"), next_run=next_run.strftime("%Y-%m-%d %H:%M:%S"))
-
-                if now.hour == sh and now.minute == sm:
-                     await run_ingestion_task()
-                
-                # If in "Waiting" state, poll every 5 minutes            
-                elif "Waiting" in cfg.get("status", ""):
-                    if now.minute % 5 == 0:
-                        logger.info("Background worker: Polling for export status...")
-                        await run_ingestion_task()
-                     
-            except Exception as e:
-                logger.error(f"Scheduler error: {e}")
-
-            # Sleep 60 seconds
-            await asyncio.sleep(60)
-                    
-        except Exception as e:
-            logger.error(f"Background worker loop error: {e}")
-            await asyncio.sleep(60)
-
-# Mount Static Files
-from fastapi.staticfiles import StaticFiles
-import os
-
-# Robustly find the frontend/dist directory relative to this file
-# engine/src/api/main.py -> ../../../frontend/dist
-current_dir = os.path.dirname(os.path.abspath(__file__))
-dist_dir = os.path.join(current_dir, "../../../frontend/dist")
-
-if os.path.exists(dist_dir):
-    app.mount("/", StaticFiles(directory=dist_dir, html=True), name="static")
-else:
-    pass
-
-
-if __name__ == "__main__":
+def main() -> None:
     import uvicorn
-    import sys
-    
-    # Check if running as a PyInstaller bundle
-    if getattr(sys, 'frozen', False):
+
+    host = os.getenv("CRACKED_OURA_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = _port()
+
+    if not _is_loopback(host) and not is_password_set():
+        print(
+            f"Refusing to listen on {host}: this would expose your health data to the network "
+            "without a password.\nSet one first with:  python -m backend.src.cli set-password\n"
+            "(or use CRACKED_OURA_HOST=127.0.0.1).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if getattr(sys, "frozen", False):
+        # PyInstaller bundle (desktop app)
         try:
-            # Production (Frozen)
-            uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
+            uvicorn.run(app, host=host, port=port, reload=False)
         except Exception as e:
-            # Emergency logging if startup fails
-            from backend.src.paths import get_user_data_dir
-            import os
             import traceback
-            
+
             try:
                 log_path = os.path.join(get_user_data_dir(), "startup_crash.log")
                 with open(log_path, "w", encoding="utf-8") as f:
                     f.write(f"Startup Crash: {e}\n")
                     f.write(traceback.format_exc())
-            except:
-                pass # Failed to write log
-            raise e
+            except OSError:
+                pass
+            raise
     else:
-        # Development
-        # Run the server with auto-reload
-        uvicorn.run("backend.src.api.main:app", host="0.0.0.0", port=8000, reload=True, reload_dirs=["backend"])
+        # Development: auto-reload (run from the repo root)
+        uvicorn.run("backend.src.api.main:app", host=host, port=port, reload=True, reload_dirs=["backend"])
+
+
+if __name__ == "__main__":
+    main()

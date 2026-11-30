@@ -5,8 +5,26 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Calendar } from "@/components/ui/calendar";
 import { Calendar as CalendarIcon, ArrowRight, Lock } from "lucide-react";
 import { format, parseISO, subDays, subHours, subMinutes, subYears, isValid, parse } from "date-fns";
-import { isIntradayKey } from "@/lib/utils";
-import type { WidgetInstance } from "@/types";
+import { cn, isIntradayKey } from "@/lib/utils";
+import { useIsDesktop } from "@/hooks/useMediaQuery";
+import type { WidgetInstance, WidgetConfig } from "@/types";
+
+type DateRange = NonNullable<WidgetConfig["dateRange"]>;
+type DateRangeUnit = NonNullable<DateRange["unit"]>;
+type DateRangeAnchor = NonNullable<DateRange["anchor"]>;
+
+interface ParsedInput {
+    date?: Date;
+    isRelative?: boolean;
+    value?: number;
+    unit?: DateRangeUnit;
+    keyword?: 'today' | 'selection';
+}
+
+// Taller tap targets on phones; desktop keeps the original compact sizes.
+const TRIGGER_CLASS = "h-8 md:h-6 text-xs md:text-[10px] px-2.5 md:px-2 gap-1 shadow-sm relative z-[70]";
+const PRESET_CLASS = "justify-start text-xs h-9 md:h-8 font-normal";
+const SECTION_LABEL_CLASS = "col-span-2 text-[10px] font-semibold text-muted-foreground px-2 py-1 uppercase tracking-wider";
 
 interface DateRangeSelectorProps {
     widget: WidgetInstance;
@@ -20,6 +38,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
     const [tempRange, setTempRange] = useState<{ from: Date | undefined; to?: Date | undefined } | undefined>(undefined);
     const [inputFrom, setInputFrom] = useState("");
     const [inputTo, setInputTo] = useState("");
+    const isDesktop = useIsDesktop();
 
     // Initialize temp range and inputs from widget config when opening
     useEffect(() => {
@@ -91,7 +110,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
 
 
 
-    const parseInput = (input: string): { date?: Date, isRelative?: boolean, value?: number, unit?: string, keyword?: string } => {
+    const parseInput = (input: string): ParsedInput => {
         const lower = input.toLowerCase().trim();
 
         // Keywords
@@ -137,7 +156,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                     dateRange: {
                         type: 'relative',
                         value: from.value,
-                        unit: from.unit as any,
+                        unit: from.unit,
                         anchor: to.keyword === 'selection' ? 'selected_date' : 'today'
                     }
                 }
@@ -160,7 +179,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
 
         // Case 3: Absolute dates
         let startDate = from.date;
-        let endDate = to.date;
+        const endDate = to.date;
 
         // Resolve relative start date if end date is known
         if (from.isRelative && from.value && from.unit && endDate) {
@@ -185,15 +204,15 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
         }
     };
 
-    const handlePreset = (type: any, value?: number, unit?: string, anchor?: string) => {
+    const handlePreset = (type: DateRange["type"], value?: number, unit?: DateRangeUnit, anchor?: DateRangeAnchor) => {
         onUpdate({
             config: {
                 ...widget.config,
                 dateRange: {
                     type,
                     value,
-                    unit: unit as any,
-                    anchor: anchor as any
+                    unit,
+                    anchor
                 }
             }
         });
@@ -225,12 +244,12 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
         return (
             <Popover>
                 <PopoverTrigger asChild>
-                    <Button variant="outline" size="sm" className="h-6 text-[10px] px-2 gap-1 shadow-sm relative z-[70]">
+                    <Button variant="outline" size="sm" className={TRIGGER_CLASS}>
                         <Lock className="h-3 w-3" />
                         <span className="truncate max-w-[120px]">{format(selectedDate, 'd.M.yyyy')}</span>
                     </Button>
                 </PopoverTrigger>
-                <PopoverContent className="w-auto p-2 text-xs text-muted-foreground" align="end">
+                <PopoverContent className="w-auto max-w-[calc(100vw-1rem)] p-2 text-xs text-muted-foreground" align="end" collisionPadding={8}>
                     This widget is locked to the daily view.
                 </PopoverContent>
             </Popover>
@@ -240,54 +259,59 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
     return (
         <Popover open={isOpen} onOpenChange={setIsOpen}>
             <PopoverTrigger asChild>
-                <Button variant="outline" size="sm" className="h-6 text-[10px] px-2 gap-1 shadow-sm relative z-[70]">
+                <Button variant="outline" size="sm" className={TRIGGER_CLASS}>
                     <CalendarIcon className="h-3 w-3" />
                     <span className="truncate max-w-[120px]">{getLabel()}</span>
                 </Button>
             </PopoverTrigger>
-            <PopoverContent className="w-auto p-0" align="end">
-                <div className="flex h-[380px]">
+            {/* Desktop: presets column beside the custom range. Phones: stacked and scrollable within the viewport. */}
+            <PopoverContent
+                className="w-[min(20rem,calc(100vw-1rem))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain p-0 md:w-auto md:max-h-none md:overflow-visible"
+                align="end"
+                collisionPadding={8}
+            >
+                <div className="flex flex-col md:flex-row md:h-[380px]">
                     {/* Quick Ranges Column */}
-                    <div className="w-[180px] border-r p-2 flex flex-col gap-1 overflow-y-auto">
-                        <div className="text-[10px] font-semibold text-muted-foreground px-2 py-1 uppercase tracking-wider">
+                    <div className="grid grid-cols-2 gap-1 border-b p-2 md:w-[180px] md:flex md:flex-col md:border-b-0 md:border-r md:overflow-y-auto">
+                        <div className={SECTION_LABEL_CLASS}>
                             Relative to Selection
                         </div>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('selected_day')}>
                             Selection
                         </Button>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('relative', 7, 'days', 'selected_date')}>
                             7d - selection
                         </Button>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('relative', 30, 'days', 'selected_date')}>
                             30d - selection
                         </Button>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('relative', 90, 'days', 'selected_date')}>
                             90d - selection
                         </Button>
 
-                        <div className="text-[10px] font-semibold text-muted-foreground px-2 py-1 mt-2 uppercase tracking-wider">
+                        <div className={cn(SECTION_LABEL_CLASS, "mt-2")}>
                             Relative to Today
                         </div>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('last_30')}>
                             30d - today
                         </Button>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('last_90')}>
                             90d - today
                         </Button>
-                        <Button variant="ghost" size="sm" className="justify-start text-xs h-8 font-normal"
+                        <Button variant="ghost" size="sm" className={PRESET_CLASS}
                             onClick={() => handlePreset('all')}>
                             All Time
                         </Button>
                     </div>
 
                     {/* Custom Range Column */}
-                    <div className="flex flex-col w-[300px]">
+                    <div className="flex flex-col md:w-[300px]">
                         <div className="p-3 border-b">
                             <div className="text-sm font-medium mb-2">Range</div>
                             <div className="flex gap-2 items-center">
@@ -315,7 +339,7 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                                 Apply
                             </Button>
                         </div>
-                        <div className="p-2 flex-1 overflow-auto">
+                        <div className="p-2 flex-1 md:overflow-auto">
                             <Calendar
                                 mode="range"
                                 selected={tempRange}
@@ -325,7 +349,8 @@ export function DateRangeSelector({ widget, onUpdate, selectedDate = new Date(),
                                     if (range?.to) setInputTo(format(range.to, 'yyyy-MM-dd'));
                                     else setInputTo("");
                                 }}
-                                initialFocus
+                                // On phones the popover scrolls; focusing a day would scroll the presets out of view.
+                                initialFocus={isDesktop}
                                 className="rounded-md border shadow-none w-full"
                             />
                         </div>

@@ -2,12 +2,34 @@ import { useState } from "react";
 import { ChevronDown, ChevronRight, Terminal, Database } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export function ThoughtsDisplay({ thoughts }: { thoughts: any[] }) {
+/** One step of the advisor's agent trace, as returned by `/api/advisor/chat`. */
+export interface Thought {
+    step: number;
+    type: string;
+    tool?: string;
+    /** Tool input: an object of named params, or a bare string for single-input tools. */
+    params?: Record<string, unknown> | string;
+    content?: unknown;
+}
+
+function getParam(thought: Thought | undefined, name: string): string | undefined {
+    const params = thought?.params;
+    if (typeof params === 'string') return params;
+    const value = params?.[name];
+    return typeof value === 'string' ? value : undefined;
+}
+
+function contentToString(content: unknown, pretty = false): string {
+    if (typeof content === 'string') return content;
+    return JSON.stringify(content, null, pretty ? 2 : undefined) ?? '';
+}
+
+export function ThoughtsDisplay({ thoughts }: { thoughts: Thought[] }) {
     const [isOpen, setIsOpen] = useState(false);
 
     // Find SQL query
     const sqlStep = thoughts.find(t => t.tool === 'run_sql');
-    const sqlQuery = sqlStep?.params?.query;
+    const sqlQuery = getParam(sqlStep, 'query');
 
     return (
         <div className="w-full max-w-2xl bg-card border rounded-lg overflow-hidden text-sm mt-3">
@@ -36,12 +58,12 @@ export function ThoughtsDisplay({ thoughts }: { thoughts: any[] }) {
                         </div>
                         <div className="space-y-2">
                             <div className="text-yellow-600 dark:text-yellow-400 overflow-x-auto whitespace-pre-wrap bg-background p-2 rounded border">
-                                {step.params?.code}
+                                {getParam(step, 'code')}
                             </div>
                             {resultStep && (
                                 <div className="text-muted-foreground overflow-x-auto whitespace-pre-wrap bg-background/50 p-2 rounded border border-dashed">
                                     <span className="text-[10px] uppercase tracking-wider font-semibold text-muted-foreground/70 block mb-1">Result</span>
-                                    {typeof resultStep.content === 'string' ? resultStep.content : JSON.stringify(resultStep.content)}
+                                    {contentToString(resultStep.content)}
                                 </div>
                             )}
                         </div>
@@ -74,9 +96,9 @@ export function ThoughtsDisplay({ thoughts }: { thoughts: any[] }) {
     );
 }
 
-function ThoughtStep({ step }: { step: any }) {
+function ThoughtStep({ step }: { step: Thought }) {
     const [isExpanded, setIsExpanded] = useState(false);
-    const content = typeof step.content === 'string' ? step.content : JSON.stringify(step.content, null, 2);
+    const content = contentToString(step.content, true);
     const isLong = content.split('\n').length > 10;
 
     return (

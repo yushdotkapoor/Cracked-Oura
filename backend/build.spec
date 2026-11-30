@@ -8,7 +8,8 @@ a = Analysis(
     binaries=[],
     datas=[
         ('src', 'backend/src'),  # Map 'src' to 'backend/src' inside bundle so 'backend.src' imports work
-        # Add any other data files here
+        # The whole src tree is copied, so resources next to the code (e.g. src/default_dashboard.json)
+        # ship automatically. Add data files that live outside src here.
     ],
     hiddenimports=[
         'uvicorn.logging',

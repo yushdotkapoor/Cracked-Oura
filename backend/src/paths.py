@@ -8,13 +8,17 @@ logger = logging.getLogger("Paths")
 def get_user_data_dir() -> Path:
     """
     Returns the platform-specific user data directory for the application.
+    Set CRACKED_OURA_DATA_DIR to override it (Docker, tests, portable installs).
     - Windows: %APPDATA%/CrackedOura
     - macOS: ~/Library/Application Support/CrackedOura
     - Linux: ~/.local/share/CrackedOura
     """
     app_name = "CrackedOura"
-    
-    if sys.platform == "win32":
+
+    override = os.getenv("CRACKED_OURA_DATA_DIR")
+    if override:
+        path = Path(override).expanduser()
+    elif sys.platform == "win32":
         path = Path(os.getenv("APPDATA")) / app_name
     elif sys.platform == "darwin":
         path = Path.home() / "Library" / "Application Support" / app_name

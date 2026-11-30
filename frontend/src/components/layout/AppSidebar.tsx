@@ -12,7 +12,8 @@ import {
     MoreVertical,
     Trash2,
     Edit2,
-    Sparkles
+    Sparkles,
+    X
 } from "lucide-react";
 import {
     DropdownMenu,
@@ -33,6 +34,10 @@ interface AppSidebarProps {
     onSettingsClick?: () => void;
     onChatPageSelect?: () => void;
     activeView?: 'dashboard' | 'chat-page';
+    /** "drawer" renders the always-expanded mobile navigation shown inside MobileNavDrawer. */
+    variant?: 'sidebar' | 'drawer';
+    /** Drawer only: renders a close button in the header. */
+    onClose?: () => void;
 }
 
 export function AppSidebar({
@@ -45,9 +50,14 @@ export function AppSidebar({
     onDashboardRename,
     onSettingsClick,
     onChatPageSelect,
-    activeView = 'dashboard'
+    activeView = 'dashboard',
+    variant = 'sidebar',
+    onClose
 }: AppSidebarProps) {
-    const [collapsed, setCollapsed] = useState(false);
+    const isDrawer = variant === 'drawer';
+    const [collapsedState, setCollapsed] = useState(false);
+    // The drawer is already a full-height overlay, so it never collapses to icons.
+    const collapsed = !isDrawer && collapsedState;
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editName, setEditName] = useState("");
 
@@ -65,8 +75,8 @@ export function AppSidebar({
 
     return (
         <div className={cn(
-            "flex flex-col border-r bg-card",
-            collapsed ? "w-16" : "w-64",
+            "flex flex-col bg-card pt-safe pb-safe",
+            isDrawer ? "h-full w-full pl-safe" : cn("border-r", collapsed ? "w-16" : "w-64"),
             className
         )}>
             {/* Header */}
@@ -79,6 +89,17 @@ export function AppSidebar({
                         <span className="font-bold text-lg whitespace-nowrap">Cracked Oura</span>
                     )}
                 </div>
+                {isDrawer && onClose && (
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        className="ml-auto h-9 w-9 shrink-0"
+                        onClick={onClose}
+                        aria-label="Close navigation"
+                    >
+                        <X className="h-5 w-5" />
+                    </Button>
+                )}
             </div>
 
             {/* Navigation */}
@@ -94,6 +115,7 @@ export function AppSidebar({
                                         onBlur={handleSaveEdit}
                                         onKeyDown={(e) => e.key === 'Enter' && handleSaveEdit()}
                                         autoFocus
+                                        aria-label="Dashboard name"
                                         className="h-8 text-sm"
                                     />
                                 </div>
@@ -120,6 +142,7 @@ export function AppSidebar({
                                             variant="ghost"
                                             size="icon"
                                             className="h-8 w-8 absolute right-1 text-muted-foreground hover:text-foreground"
+                                            aria-label={`Options for ${dashboard.name}`}
                                         >
                                             <MoreVertical className="h-4 w-4" />
                                         </Button>
@@ -160,6 +183,7 @@ export function AppSidebar({
                             className="w-full justify-center"
                             onClick={onDashboardAdd}
                             title="Add Dashboard"
+                            aria-label="Add Dashboard"
                         >
                             <Plus className="h-5 w-5" />
                         </Button>
@@ -186,22 +210,37 @@ export function AppSidebar({
 
             {/* Footer */}
             <div className="p-2 border-t space-y-2">
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    className="w-full"
-                    onClick={() => setCollapsed(!collapsed)}
-                >
-                    {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-                </Button>
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    className="w-full"
-                    onClick={onSettingsClick}
-                >
-                    <Settings className="h-5 w-5" />
-                </Button>
+                {isDrawer ? (
+                    <Button
+                        variant="ghost"
+                        className="w-full justify-start gap-3 px-4"
+                        onClick={onSettingsClick}
+                    >
+                        <Settings className="h-5 w-5 shrink-0" />
+                        <span>Settings</span>
+                    </Button>
+                ) : (
+                    <>
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            className="w-full"
+                            onClick={() => setCollapsed(!collapsed)}
+                            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+                        >
+                            {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+                        </Button>
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            className="w-full"
+                            onClick={onSettingsClick}
+                            aria-label="Settings"
+                        >
+                            <Settings className="h-5 w-5" />
+                        </Button>
+                    </>
+                )}
             </div>
         </div>
     );

@@ -32,7 +32,7 @@ export function ChatPanel({ onClose, messages, isLoading, onSend }: ChatPanelPro
     };
 
     return (
-        <div className="w-[400px] border-l bg-card flex flex-col h-full shadow-xl z-20">
+        <div className="w-full md:w-[400px] h-full md:border-l bg-card flex flex-col shadow-xl z-20">
             <div className="p-4 border-b flex items-center justify-between bg-muted/30">
                 <div className="flex items-center gap-2">
                     <Bot className="h-5 w-5 text-primary" />
@@ -41,7 +41,7 @@ export function ChatPanel({ onClose, messages, isLoading, onSend }: ChatPanelPro
                         <p className="text-xs text-muted-foreground">Ask about your health data</p>
                     </div>
                 </div>
-                <Button variant="ghost" size="icon" onClick={onClose} className="h-8 w-8">
+                <Button variant="ghost" size="icon" onClick={onClose} className="h-9 w-9 md:h-8 md:w-8" aria-label="Close chat">
                     <X className="h-4 w-4" />
                 </Button>
             </div>
@@ -76,7 +76,7 @@ export function ChatPanel({ onClose, messages, isLoading, onSend }: ChatPanelPro
                                 {msg.role === 'user' ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
                             </div>
                             <div className={cn(
-                                "p-3 rounded-lg max-w-[80%]",
+                                "p-3 rounded-lg max-w-[85%] md:max-w-[80%] min-w-0 break-words",
                                 msg.role === 'user'
                                     ? "bg-primary text-primary-foreground rounded-tr-none"
                                     : "bg-muted rounded-tl-none"
@@ -119,8 +119,10 @@ export function ChatPanel({ onClose, messages, isLoading, onSend }: ChatPanelPro
                         placeholder="Ask a question..."
                         disabled={isLoading}
                         className="flex-1"
+                        enterKeyHint="send"
+                        aria-label="Message"
                     />
-                    <Button type="submit" size="icon" disabled={isLoading || !input.trim()}>
+                    <Button type="submit" size="icon" disabled={isLoading || !input.trim()} aria-label="Send">
                         <Send className="h-4 w-4" />
                     </Button>
                 </form>

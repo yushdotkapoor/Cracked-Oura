@@ -1,90 +1,52 @@
 import { useState, useEffect } from 'react';
 
-import { api } from '@/lib/api';
+import { api, isAbortError, isRetryableError } from '@/lib/api';
+import type { DayData } from '@/types/api';
 
-export interface DailyScore {
-    score: number;
-    contributors: any;
-    activity_balance?: number;
-    body_temperature?: number;
-    hrv_balance?: number;
-    previous_day_activity?: number;
-    previous_night?: number;
-    recovery_index?: number;
-    resting_heart_rate?: number;
-    sleep_balance?: number;
-    steps?: number;
-    total_sleep_duration?: number;
-}
+const MAX_ATTEMPTS = 10;
+const RETRY_DELAY_MS = 1000;
 
-export interface SleepSession {
-    sleep_phase_5_min: string;
-    sleep_phase_30_sec: string;
-    deep_sleep_duration: number;
-    rem_sleep_duration: number;
-    light_sleep_duration: number;
-    awake_time: number;
-    start_time: string;
-    hr_data: any;
-    hrv_data: any;
-    type?: string;
-}
-
-export interface ResilienceData {
-    day: string;
-    level: string;
-    contributors: any;
-    sleep_recovery?: number;
-    daytime_recovery?: number;
-    stress?: number;
-}
+type SleepSessionData = NonNullable<DayData['sleep_sessions']>[number];
 
 export const useOuraData = (date: string) => {
-    const [data, setData] = useState<any>(null);
-    const [history, setHistory] = useState<{ sleep: any[], activity: any[], readiness: any[] }>({ sleep: [], activity: [], readiness: [] });
+    const [data, setData] = useState<DayData | null>(null);
 
     useEffect(() => {
         if (!date) return;
 
-        // Fetch full daily dump with retry
+        const controller = new AbortController();
+        let retryTimer: number | undefined;
         let attempts = 0;
-        const maxAttempts = 10;
 
+        // Retry only while the backend is unreachable/starting (network error or 5xx).
+        // A 4xx (e.g. 401 -> login screen) won't fix itself by retrying.
         const fetchData = () => {
-            api.getDailyData(date)
-                .then(data => setData(data))
-                .catch(() => {
+            api.getDailyData(date, { signal: controller.signal })
+                .then(setData)
+                .catch(err => {
+                    if (isAbortError(err)) return;
                     attempts++;
-                    if (attempts < maxAttempts) {
-                        setTimeout(fetchData, 1000);
+                    if (isRetryableError(err) && attempts < MAX_ATTEMPTS) {
+                        retryTimer = window.setTimeout(fetchData, RETRY_DELAY_MS);
+                    } else {
+                        // Don't keep showing the previous day's data for this date.
+                        setData(null);
                     }
                 });
         };
         fetchData();
 
-        // Fetch history for heatmaps (last 365 days)
-        const oneYearAgo = new Date(new Date(date).setDate(new Date(date).getDate() - 365)).toISOString().split('T')[0];
-        Promise.all([
-            api.getQuery('sleep.score', oneYearAgo, date),
-            api.getQuery('activity.score', oneYearAgo, date),
-            api.getQuery('readiness.score', oneYearAgo, date)
-        ]).then(([sleepData, activityData, readinessData]) => {
-            setHistory({
-                sleep: sleepData,
-                activity: activityData,
-                readiness: readinessData
-            });
-        }).catch(err => console.error("Error fetching history:", err));
-
+        return () => {
+            controller.abort();
+            window.clearTimeout(retryTimer);
+        };
     }, [date]);
-
-
 
     return {
         // Pass through the raw data structure but add formatted helpers where needed
         ...data,
         // Adapter: Find primary sleep session (longest one) for widgets expecting singular 'sleep_session'
-        sleep_session: data?.sleep_sessions?.reduce((longest: any, current: any) => {
+        sleep_session: data?.sleep_sessions?.reduce<SleepSessionData | null>((longest, current) => {
             if (!longest) return current;
             return (current.total_sleep_duration || 0) > (longest.total_sleep_duration || 0) ? current : longest;
         }, null),
@@ -103,6 +65,5 @@ export const useOuraData = (date: string) => {
             breathing_disturbance_index: data.sleep.breathing_disturbance_index
         } : null,
         resilience: data?.resilience ? [data.resilience] : [], // Adapter for array expectation if needed
-        history
     };
 };

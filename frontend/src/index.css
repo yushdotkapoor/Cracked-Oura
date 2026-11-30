@@ -56,6 +56,16 @@
 
   body {
     @apply bg-background text-foreground;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* iOS Safari zooms the page when a focused field's font is under 16px; keep fields at 16px on phones. */
+  @media (max-width: 767.98px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    textarea,
+    select {
+      font-size: 16px;
+    }
   }
 
   /* Disable React Grid Layout animations for instant resize */
@@ -70,6 +80,32 @@
     /* Try to prevent 3D transform interpolation */
   }
 
+}
+
+@layer utilities {
+
+  /* Full viewport height that follows mobile browser toolbars (falls back to 100vh). */
+  .h-app {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  /* Safe-area insets for notches / home indicator (viewport-fit=cover). They are 0 on desktop. */
+  .pt-safe {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .pl-safe {
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .pr-safe {
+    padding-right: env(safe-area-inset-right, 0px);
+  }
 }
 
 /* Custom Resize Handle Styles - High Visibility Update (Outside Layer for Specificity) */

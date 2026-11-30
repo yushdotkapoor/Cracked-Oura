@@ -1,42 +1,45 @@
-import os
 import logging
+import os
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+
 from .models import Base
-
-# Configure Logger
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("Database")
-
 from .paths import get_user_data_dir
-import sys
-import traceback
+
+logger = logging.getLogger("Database")
 
 # --- Configuration ---
 
-try:
-    # Use user data directory for database
-    BASE_DIR = get_user_data_dir()
-    DB_PATH = os.path.join(BASE_DIR, "oura_database.db")
-    DATABASE_URL = f"sqlite:///{DB_PATH}"
+BASE_DIR = get_user_data_dir()
+DB_PATH = os.path.join(BASE_DIR, "oura_database.db")
+DATABASE_URL = f"sqlite:///{DB_PATH}"
 
-    # Verify we can write to this directory
-    test_file = os.path.join(BASE_DIR, "write_test.tmp")
-    with open(test_file, "w", encoding="utf-8") as f:
-        f.write("test")
-    os.remove(test_file)
 
-except Exception as e:
-    # CRITICAL: Write crash report to Documents
-    crash_file = os.path.expanduser("~/Documents/cracked_oura_backend_crash.txt")
-    with open(crash_file, "w", encoding="utf-8") as f:
-        f.write(f"Database Config CRASH: {e}\n")
-        f.write(traceback.format_exc())
-    sys.exit(1)
+def _prepare_db_file(path: str) -> None:
+    """
+    Makes sure the data dir is writable and the database file is private (0600).
+    SQLite creates its journal/WAL files with the database file's permissions.
+    """
+    try:
+        if not os.path.exists(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(fd)
+        os.chmod(path, 0o600)
+    except OSError as e:
+        logger.critical(
+            "Cannot create the database at %s: %s. Check that the data directory is writable "
+            "(set CRACKED_OURA_DATA_DIR to use a different location).",
+            path,
+            e,
+        )
+        raise RuntimeError(f"Database location is not writable: {path}") from e
+
+
+_prepare_db_file(DB_PATH)
 
 # --- SQLAlchemy Setup ---
 
-# Create the SQLAlchemy engine
 # echo=False disables raw SQL logging to keep console output clean
 engine = create_engine(DATABASE_URL, echo=False)
 
@@ -44,6 +47,7 @@ engine = create_engine(DATABASE_URL, echo=False)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # --- Utilities ---
+
 
 def init_db():
     """
@@ -55,13 +59,14 @@ def init_db():
         logger.info(f"Database initialized at {DB_PATH}")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
-        raise e
+        raise
+
 
 def get_db():
     """
     FastAPI Dependency for database sessions.
     Ensures that a session is created for each request and closed afterwards.
-    
+
     Yields:
         Session: The SQLAlchemy database session.
     """

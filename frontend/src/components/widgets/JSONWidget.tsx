@@ -1,15 +1,16 @@
 import { useState, useEffect } from 'react';
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
+import { api, isAbortError } from "@/lib/api";
 import { ChevronRight, ChevronDown, Loader2 } from "lucide-react";
 
 interface JSONWidgetProps {
-    data: any;
+    data: unknown;
     date?: string;
     fetchFullDump?: boolean;
 }
 
-const JsonNode = ({ label, data, level = 0 }: { label: string, data: any, level?: number }) => {
+const JsonNode = ({ label, data, level = 0 }: { label: string, data: unknown, level?: number }) => {
     const [isOpen, setIsOpen] = useState(false);
     const isObject = data !== null && typeof data === 'object';
     const isEmpty = isObject && Object.keys(data).length === 0;
@@ -49,7 +50,7 @@ const JsonNode = ({ label, data, level = 0 }: { label: string, data: any, level?
 
             {isOpen && (
                 <div className="border-l border-border ml-2 pl-2 my-1">
-                    {Object.entries(data).map(([key, value]) => (
+                    {Object.entries(data as object).map(([key, value]) => (
                         <JsonNode key={key} label={key} data={value} level={0} />
                     ))}
                 </div>
@@ -59,28 +60,25 @@ const JsonNode = ({ label, data, level = 0 }: { label: string, data: any, level?
 };
 
 export function JSONWidget({ data, date, fetchFullDump }: JSONWidgetProps) {
-    const [fullData, setFullData] = useState<any>(null);
-    const [loading, setLoading] = useState(false);
+    // Full dump keyed by the date it was fetched for, so a date change shows the spinner again.
+    const [fullDump, setFullDump] = useState<{ date: string; data: unknown } | null>(null);
 
     useEffect(() => {
-        if (fetchFullDump && date) {
-            setLoading(true);
-            fetch(`http://localhost:8000/api/days/${date}?include_details=true`)
-                .then(res => res.json())
-                .then(json => {
-                    setFullData(json);
-                    setLoading(false);
-                })
-                .catch(err => {
-                    console.error("Error fetching full dump:", err);
-                    setLoading(false);
-                });
-        } else {
-            setFullData(null);
-        }
+        if (!fetchFullDump || !date) return;
+
+        const controller = new AbortController();
+        api.getDailyData(date, { includeDetails: true, signal: controller.signal })
+            .then(json => setFullDump({ date, data: json }))
+            .catch(err => {
+                if (isAbortError(err)) return;
+                console.error("Error fetching full dump:", err);
+                setFullDump({ date, data: null });
+            });
+        return () => controller.abort();
     }, [date, fetchFullDump]);
 
-    const displayData = fetchFullDump ? fullData : data;
+    const loading = Boolean(fetchFullDump && date && fullDump?.date !== date);
+    const displayData = fetchFullDump ? (loading ? null : fullDump?.data) : data;
 
     if (loading) {
         return (
@@ -91,7 +89,7 @@ export function JSONWidget({ data, date, fetchFullDump }: JSONWidgetProps) {
         );
     }
 
-    if (!displayData) {
+    if (displayData === null || displayData === undefined) {
         return (
             <div className="flex items-center justify-center h-full text-muted-foreground">
                 No data available
@@ -102,9 +100,11 @@ export function JSONWidget({ data, date, fetchFullDump }: JSONWidgetProps) {
     return (
         <ScrollArea className="h-full w-full rounded-md border bg-card p-2">
             <div className="space-y-1">
-                {Object.entries(displayData).map(([key, value]) => (
-                    <JsonNode key={key} label={key} data={value} />
-                ))}
+                {typeof displayData === 'object'
+                    ? Object.entries(displayData).map(([key, value]) => (
+                        <JsonNode key={key} label={key} data={value} />
+                    ))
+                    : <JsonNode label="value" data={displayData} />}
             </div>
         </ScrollArea>
     );

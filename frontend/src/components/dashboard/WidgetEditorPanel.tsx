@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -7,8 +7,10 @@ import { Switch } from "@/components/ui/switch";
 import { X } from "lucide-react";
 import { cn, isIntradayKey } from "@/lib/utils";
 import { DataFieldSelector } from "./DataFieldSelector";
-import type { WidgetInstance } from "@/types";
+import type { WidgetInstance, WidgetConfig } from "@/types";
 
+type WidgetType = "score" | "trend" | "metric" | "bar" | "radar" | "json" | "table";
+type DateRangeType = NonNullable<WidgetConfig["dateRange"]>["type"];
 
 interface WidgetEditorPanelProps {
     onClose: () => void;
@@ -17,49 +19,22 @@ interface WidgetEditorPanelProps {
     widget?: WidgetInstance; // If provided, we are editing
 }
 
+// Form state is initialised from `widget` on mount. The parent renders this panel with
+// `key={widget.id}`, so switching to another widget remounts it with fresh state, while
+// live edits of the same widget (which flow back in through `widget`) don't reset the form.
 export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetEditorPanelProps) {
-    const [title, setTitle] = useState("");
-    const [type, setType] = useState<"score" | "trend" | "metric" | "bar" | "radar" | "json" | "table">("score");
-    const [dataKey, setDataKey] = useState("");
-    const [dataKeys, setDataKeys] = useState<string[]>([]);
-    const [color, setColor] = useState("#8AB4F8");
-    const [dateRangeType, setDateRangeType] = useState<'all' | 'custom' | 'to_today' | 'last_30' | 'last_90' | 'selected_day' | 'relative'>('last_30');
-    const [startDate, setStartDate] = useState("");
-    const [endDate, setEndDate] = useState("");
-    const [showPoints, setShowPoints] = useState(false);
-
-    useEffect(() => {
-        if (widget) {
-            setTitle(widget.title);
-            setType(widget.type as any);
-            setDataKey(widget.config.dataKey || "");
-            setDataKeys(widget.config.dataKeys || (widget.config.dataKey ? [widget.config.dataKey] : []));
-            setColor(widget.config.color || "#8AB4F8");
-            setShowPoints(widget.config.showPoints || false);
-
-            // Date Range
-            if (widget.config.dateRange) {
-                setDateRangeType(widget.config.dateRange.type);
-                setStartDate(widget.config.dateRange.startDate || "");
-                setEndDate(widget.config.dateRange.endDate || "");
-            } else {
-                setDateRangeType('last_30');
-                setStartDate("");
-                setEndDate("");
-            }
-        } else {
-            // Defaults for new widget
-            setTitle("New Widget");
-            setType("score");
-            setDataKey("sleep.score");
-            setDataKeys(["sleep.score"]);
-            setColor("#8AB4F8");
-            setShowPoints(false);
-            setDateRangeType('last_30');
-            setStartDate("");
-            setEndDate("");
-        }
-    }, [widget?.id]); // Only reset when widget ID changes, not on every update
+    const [title, setTitle] = useState(() => widget ? widget.title : "New Widget");
+    const [type, setType] = useState<WidgetType>(() => widget ? widget.type as WidgetType : "score");
+    const [dataKey, setDataKey] = useState(() => widget ? widget.config.dataKey || "" : "sleep.score");
+    const [dataKeys, setDataKeys] = useState<string[]>(() => {
+        if (!widget) return ["sleep.score"];
+        return widget.config.dataKeys || (widget.config.dataKey ? [widget.config.dataKey] : []);
+    });
+    const [color, setColor] = useState(() => widget?.config.color || "#8AB4F8");
+    const [dateRangeType] = useState<DateRangeType>(() => widget?.config.dateRange?.type ?? 'last_30');
+    const [startDate] = useState(() => widget?.config.dateRange?.startDate || "");
+    const [endDate] = useState(() => widget?.config.dateRange?.endDate || "");
+    const [showPoints, setShowPoints] = useState(() => widget?.config.showPoints || false);
 
     // Helper to update parent
     const updateWidget = (updates: Partial<WidgetInstance>) => {
@@ -111,15 +86,15 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
     };
 
     return (
-        <div className="w-[400px] border-l bg-card flex flex-col h-full">
-            <div className="p-6 border-b flex items-center justify-between">
+        <div className="w-full md:w-[400px] h-full md:border-l bg-card flex flex-col">
+            <div className="p-4 md:p-6 border-b flex items-center justify-between">
                 <h2 className="text-lg font-semibold">{widget ? "Edit Widget" : "Add Widget"}</h2>
-                <Button variant="ghost" size="icon" onClick={onClose}>
+                <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close widget editor">
                     <X className="h-4 w-4" />
                 </Button>
             </div>
 
-            <div className="flex-1 p-6 space-y-6 overflow-y-auto">
+            <div className="flex-1 p-4 md:p-6 space-y-6 overflow-y-auto">
                 <div className="space-y-2">
                     <Label htmlFor="title">Title</Label>
                     <Input
@@ -137,7 +112,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                     <Label htmlFor="type">Widget Type</Label>
                     <Select
                         value={type}
-                        onValueChange={(v: "score" | "trend" | "metric" | "bar" | "radar" | "json" | "table") => {
+                        onValueChange={(v: WidgetType) => {
                             setType(v);
                             // Find the first valid data source for this new type
                             const validOptions = DATA_OPTIONS.filter(opt => opt.types.includes(v));
@@ -194,6 +169,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                                                 });
                                             }}
                                             className="hover:text-destructive"
+                                            aria-label={`Remove ${key}`}
                                         >
                                             <X className="h-3 w-3" />
                                         </button>
@@ -334,7 +310,7 @@ export function WidgetEditorPanel({ onClose, onSave, onChange, widget }: WidgetE
                 )}
             </div>
 
-            <div className="p-6 border-t bg-card">
+            <div className="p-4 md:p-6 border-t bg-card">
                 <div className="flex gap-2">
                     <Button variant="outline" className="w-full" onClick={onClose}>
                         Cancel
