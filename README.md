@@ -177,7 +177,7 @@ journalctl --user -u cracked-oura -f     # logs
   deploy/remote-access/oura-access.sh add-device iphone              # also: mac, ipad, ...
   sudo deploy/remote-access/oura-access.sh install                   # nginx site + firewall rule
   ```
-  Forward TCP 27443 on your router to this machine. Copy `~/.local/share/CrackedOura/pki/devices/<device>.mobileconfig` to the device (AirDrop works) and install it; the password is in `<device>.password` next to it. On iPhone, also turn on the CA under Settings → General → About → Certificate Trust Settings. To remove a lost device: `revoke-device <name>`, then `install` again.
+  Forward TCP 27443 on your router to this machine. Copy `~/.local/share/CrackedOura/pki/devices/<device>.mobileconfig` to the device (AirDrop works) and install it; the password is in `<device>.password` next to it. On iPhone, also turn on the CA under Settings → General → About → Certificate Trust Settings. To remove a lost device: `revoke-device <name>`, then `install` again. For the app's icon on an iPhone home screen, run `oura-access.sh icon-profile` and install `~/.local/share/CrackedOura/pki/home-screen-icon.mobileconfig` the same way. Safari's "Add to Home Screen" shows a letter instead, because iOS fetches the icon without the device key.
 
 **Deploying updates.** Run the service from its own checkout so working on the code never changes what your phone sees until you choose to deploy:
 ```bash

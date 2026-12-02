@@ -11,6 +11,7 @@
 #   oura-access.sh add-device <name>        issue a key for a device (iphone, mac, ...)
 #   oura-access.sh revoke-device <name>     remove a device (then run install again)
 #   oura-access.sh list                     show devices and expiry dates
+#   oura-access.sh icon-profile             profile that puts the app (with its icon) on an iPhone home screen
 #   sudo oura-access.sh install             copy certificates + site config into nginx, open the port, reload
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
@@ -248,6 +249,71 @@ cmd_list() {
     [ "$found" = 1 ] || echo "  (none)"
 }
 
+# iOS fetches home-screen icons from a system process that doesn't present the device key, so
+# nginx refuses it and iOS falls back to a letter. A Web Clip profile carries the icon itself,
+# which keeps "no response without a key" intact.
+cmd_icon_profile() {
+    load_settings
+    local icon="$SCRIPT_DIR/../../frontend/public/apple-touch-icon.png"
+    local out="$PKI_DIR/home-screen-icon.mobileconfig"
+    [ -f "$icon" ] || die "icon not found: $icon"
+    local icon_b64
+    icon_b64=$(base64 -w 64 < "$icon")
+    cat > "$out" <<PROFILE
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.webClip.managed</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>local.crackedoura.webclip.app</string>
+            <key>PayloadUUID</key>
+            <string>$(new_uuid)</string>
+            <key>PayloadDisplayName</key>
+            <string>Cracked Oura</string>
+            <key>Label</key>
+            <string>Cracked Oura</string>
+            <key>URL</key>
+            <string>https://$HOST:$PORT/</string>
+            <key>Icon</key>
+            <data>
+$icon_b64
+            </data>
+            <key>FullScreen</key>
+            <true/>
+            <key>Precomposed</key>
+            <true/>
+            <key>IsRemovable</key>
+            <true/>
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key>
+    <string>Cracked Oura home screen icon</string>
+    <key>PayloadDescription</key>
+    <string>Adds Cracked Oura to the home screen. Opening it still needs the device key profile.</string>
+    <key>PayloadIdentifier</key>
+    <string>local.crackedoura.webclip</string>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>$(new_uuid)</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+</dict>
+</plist>
+PROFILE
+    echo "Wrote $out"
+    echo "Install it on the iPhone (AirDrop works; no password), then delete the old home-screen icon."
+}
+
 render_site() {
     local listen=$1 conf_dir=$2
     sed -e "s|@LISTEN@|$listen|g" -e "s|@HOST@|$HOST|g" -e "s|@CONF_DIR@|$conf_dir|g" \
@@ -294,7 +360,8 @@ case "${1:-}" in
     add-device) shift; cmd_add_device "$@" ;;
     revoke-device) shift; cmd_revoke_device "$@" ;;
     list) cmd_list ;;
+    icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
