@@ -466,7 +466,7 @@ def test_export_timeout_is_pending_not_an_error(clear_pending):
     assert since and last
 
 
-def test_scheduler_follows_up_every_30_minutes_until_the_export_is_ready(clear_pending):
+def test_scheduler_follows_up_every_20_minutes_until_the_export_is_ready(clear_pending):
     automator = SlowExportAutomator()
     ingest = FakeIngest()
     service = make_service(automator, ingest)
@@ -481,13 +481,13 @@ def test_scheduler_follows_up_every_30_minutes_until_the_export_is_ready(clear_p
 
     # Too soon after the last check: nothing happens; no new export is requested.
     assert run(tick(t0 + timedelta(minutes=10))) is False
-    # 30 minutes later: download-only check, still not ready -> stays pending, not an error.
-    assert run(tick(t0 + timedelta(minutes=31))) is True
+    # 20 minutes later: download-only check, still not ready -> stays pending, not an error.
+    assert run(tick(t0 + timedelta(minutes=21))) is True
     assert service.status()["state"] == "idle" and service.status()["last_error"] is None
     assert _pending_fields()[0] == since
     # Next check finds the export and imports it; pending is cleared and today counts as synced.
     automator.ready = True
-    assert run(tick(t0 + timedelta(minutes=62))) is True
+    assert run(tick(t0 + timedelta(minutes=42))) is True
     assert service.status()["state"] == "completed"
     assert _pending_fields() == (None, None)
     assert len(ingest.paths) == 1
@@ -504,7 +504,7 @@ def test_daily_sync_does_not_request_a_new_export_while_one_is_pending(clear_pen
     assert "request_new_export_and_download" not in automator.calls
 
 
-def test_pending_export_is_checked_hourly_after_the_first_day(clear_pending):
+def test_pending_export_is_still_checked_every_20_minutes_after_days(clear_pending):
     automator = SlowExportAutomator()
     service = make_service(automator)
     since = _today_at(9)
@@ -521,10 +521,11 @@ def test_pending_export_is_checked_hourly_after_the_first_day(clear_pending):
         await service.wait()
         return started
 
-    # Oura can take days: a 3-day-old export is still waited for, but checked hourly, not every 30 min.
-    assert run(tick(last + timedelta(minutes=40))) is False
+    # Oura can take days: a 3-day-old export is still waited for, at the same pace (a slower
+    # pace let Oura's login lapse and email a new code).
+    assert run(tick(last + timedelta(minutes=15))) is False
     assert service.status()["last_error"] is None
-    assert run(tick(last + timedelta(minutes=61))) is True
+    assert run(tick(last + timedelta(minutes=21))) is True
     assert service.status()["state"] == "idle" and service.status()["last_error"] is None
     assert _pending_fields()[0] == since.isoformat(timespec="seconds")
     assert "request_new_export_and_download" not in automator.calls

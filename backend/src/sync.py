@@ -39,11 +39,10 @@ RESUMABLE_ACTIONS = ("sync", "download")
 
 SCHEDULER_INTERVAL_SECONDS = 30
 # Oura says an export can take up to 10 days to prepare. When the in-browser wait runs out, the
-# scheduler checks for the finished export: every 30 minutes for the first day, then hourly,
-# and gives up (so the next sync requests a new one) after 11 days.
-EXPORT_FOLLOWUP_INTERVAL = timedelta(minutes=30)
-EXPORT_FOLLOWUP_SLOW_INTERVAL = timedelta(hours=1)
-EXPORT_FOLLOWUP_FAST_PERIOD = timedelta(days=1)
+# scheduler checks for the finished export this often, and gives up (so the next sync requests a
+# new one) after 11 days. Oura signs you out after about 30 idle minutes (a 1-hour gap needed a
+# new emailed code), so checks must stay well under that to keep the saved login alive.
+EXPORT_FOLLOWUP_INTERVAL = timedelta(minutes=20)
 EXPORT_FOLLOWUP_MAX_AGE = timedelta(days=11)
 DOWNLOADS_SUBDIR = "downloads"
 UPLOADS_SUBDIR = "uploads"
@@ -601,10 +600,7 @@ class SyncService:
             )
             return False
         last_check = _parse_local(cfg.get("export_last_check"))
-        interval = EXPORT_FOLLOWUP_INTERVAL
-        if now - pending >= EXPORT_FOLLOWUP_FAST_PERIOD:
-            interval = EXPORT_FOLLOWUP_SLOW_INTERVAL
-        if last_check is not None and now - last_check < interval:
+        if last_check is not None and now - last_check < EXPORT_FOLLOWUP_INTERVAL:
             return False
         self.config.update_config(export_last_check=now.isoformat(timespec="seconds"))
         try:
