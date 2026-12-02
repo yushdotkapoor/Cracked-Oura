@@ -504,14 +504,40 @@ def test_daily_sync_does_not_request_a_new_export_while_one_is_pending(clear_pen
     assert "request_new_export_and_download" not in automator.calls
 
 
-def test_pending_export_expires_after_24_hours(clear_pending):
+def test_pending_export_is_checked_hourly_after_the_first_day(clear_pending):
+    automator = SlowExportAutomator()
+    service = make_service(automator)
+    since = _today_at(9)
+    last = since + timedelta(days=3)
+    config_manager.set_state(
+        "idle",
+        "",
+        export_pending_since=since.isoformat(timespec="seconds"),
+        export_last_check=last.isoformat(timespec="seconds"),
+    )
+
+    async def tick(now):
+        started = await service.scheduler_tick(now=now)
+        await service.wait()
+        return started
+
+    # Oura can take days: a 3-day-old export is still waited for, but checked hourly, not every 30 min.
+    assert run(tick(last + timedelta(minutes=40))) is False
+    assert service.status()["last_error"] is None
+    assert run(tick(last + timedelta(minutes=61))) is True
+    assert service.status()["state"] == "idle" and service.status()["last_error"] is None
+    assert _pending_fields()[0] == since.isoformat(timespec="seconds")
+    assert "request_new_export_and_download" not in automator.calls
+
+
+def test_pending_export_expires_after_11_days(clear_pending):
     automator = SlowExportAutomator()
     service = make_service(automator)
     stamp = _today_at(9).isoformat(timespec="seconds")
     config_manager.set_state("idle", "", export_pending_since=stamp, export_last_check=stamp)
-    assert run(service.scheduler_tick(now=_today_at(9, 1, days=1))) is False
+    assert run(service.scheduler_tick(now=_today_at(9, 1, days=11))) is False
     status = service.status()
-    assert status["state"] == "error" and "24 hours" in status["last_error"]
+    assert status["state"] == "error" and "11 days" in status["last_error"]
     assert _pending_fields() == (None, None)
     assert automator.calls == []
 

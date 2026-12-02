@@ -38,10 +38,13 @@ PROGRESS_STATES = frozenset(
 RESUMABLE_ACTIONS = ("sync", "download")
 
 SCHEDULER_INTERVAL_SECONDS = 30
-# A first full-history export can take Oura several hours. When the in-browser wait runs out,
-# the scheduler checks for the finished export this often, for up to this long.
+# Oura says an export can take up to 10 days to prepare. When the in-browser wait runs out, the
+# scheduler checks for the finished export: every 30 minutes for the first day, then hourly,
+# and gives up (so the next sync requests a new one) after 11 days.
 EXPORT_FOLLOWUP_INTERVAL = timedelta(minutes=30)
-EXPORT_FOLLOWUP_MAX_AGE = timedelta(hours=24)
+EXPORT_FOLLOWUP_SLOW_INTERVAL = timedelta(hours=1)
+EXPORT_FOLLOWUP_FAST_PERIOD = timedelta(days=1)
+EXPORT_FOLLOWUP_MAX_AGE = timedelta(days=11)
 DOWNLOADS_SUBDIR = "downloads"
 UPLOADS_SUBDIR = "uploads"
 
@@ -589,13 +592,19 @@ class SyncService:
     async def _export_followup_tick(self, now: datetime, cfg: Dict[str, Any]) -> bool:
         pending = _parse_local(cfg.get("export_pending_since"))
         if pending is None or now - pending > EXPORT_FOLLOWUP_MAX_AGE:
-            reason = "Oura didn't finish the export within 24 hours. Run the sync again to request a new one."
+            reason = (
+                f"Oura didn't finish the export within {EXPORT_FOLLOWUP_MAX_AGE.days} days. "
+                "Run the sync again to request a new one."
+            )
             self.config.set_state(
                 "error", reason, last_error=reason, export_pending_since=None, export_last_check=None
             )
             return False
         last_check = _parse_local(cfg.get("export_last_check"))
-        if last_check is not None and now - last_check < EXPORT_FOLLOWUP_INTERVAL:
+        interval = EXPORT_FOLLOWUP_INTERVAL
+        if now - pending >= EXPORT_FOLLOWUP_FAST_PERIOD:
+            interval = EXPORT_FOLLOWUP_SLOW_INTERVAL
+        if last_check is not None and now - last_check < interval:
             return False
         self.config.update_config(export_last_check=now.isoformat(timespec="seconds"))
         try:
