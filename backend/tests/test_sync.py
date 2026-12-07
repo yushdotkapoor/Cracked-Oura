@@ -85,7 +85,9 @@ class FakeIngest:
 @pytest.fixture(autouse=True)
 def reset_state():
     config_manager.set_state(
-        "idle", "", pending_action=None, last_error=None, last_run=None, last_scheduled_date=None
+        "idle", "", pending_action=None, last_error=None, last_run=None, last_scheduled_date=None,
+        otp_requested_at=None, otp_unanswered=0, login_retry_after=None, login_retry_action=None,
+        export_pending_since=None, export_last_check=None,
     )
     config_manager.update_config(email=EMAIL, schedule_time="11:00", is_active=True, headless=True)
     yield
@@ -291,12 +293,148 @@ def _today_at(hour, minute=0, days=0):
 def test_scheduler_does_not_run_while_otp_required():
     automator = FakeAutomator()
     service = make_service(automator)
-    config_manager.set_state("otp_required", "Enter the code", pending_action="sync")
+    asked = _today_at(12)
+    config_manager.set_state(
+        "otp_required", "Enter the code", pending_action="sync", otp_requested_at=asked.isoformat()
+    )
 
-    assert run(service.scheduler_tick(now=_today_at(12))) is False
-    assert run(service.scheduler_tick(now=_today_at(12, days=1))) is False
+    assert run(service.scheduler_tick(now=asked + timedelta(minutes=5))) is False
+    assert run(service.scheduler_tick(now=asked + timedelta(minutes=29))) is False
     assert automator.calls == []
     assert service.status()["state"] == "otp_required"
+    assert service.status()["otp_requested_at"].startswith(asked.strftime("%Y-%m-%dT%H:%M"))
+
+
+# --- Unanswered login codes ---
+
+
+async def _tick_and_wait(service, now):
+    started = await service.scheduler_tick(now=now)
+    await service.wait()
+    return started
+
+
+def test_an_unanswered_code_expires_and_the_sync_is_retried_after_a_backoff():
+    automator = FakeAutomator(login_results=[OTP_REQUIRED])
+    service = make_service(automator)
+    t0 = _today_at(11, 1)
+    assert run(_tick_and_wait(service, t0)) is True  # the daily sync needs a code
+    assert service.status()["state"] == "otp_required"
+    config_manager.update_config(otp_requested_at=t0.isoformat())
+
+    # Nobody enters it: after 30 minutes the waiting login is closed (no new code yet).
+    assert run(_tick_and_wait(service, t0 + timedelta(minutes=31))) is False
+    status = service.status()
+    assert status["state"] == "idle" and status["login_retry_action"] == "sync"
+    assert "wasn't entered in time" in status["message"] and "14:3" in status["message"]
+    assert automator.calls[-1] == "cleanup"
+    cfg = config_manager.get_config()
+    assert cfg["otp_unanswered"] == 1 and cfg["last_scheduled_date"] is None
+
+    # Nothing is retried before the backoff (3 hours) ends...
+    calls = len(automator.calls)
+    assert run(_tick_and_wait(service, t0 + timedelta(hours=2))) is False
+    assert len(automator.calls) == calls
+    # ... then the sync is retried, which asks for a new code (here: the saved login works).
+    assert run(_tick_and_wait(service, t0 + timedelta(hours=3, minutes=35))) is True
+    status = service.status()
+    assert status["state"] == "completed" and status["login_retry_action"] is None
+    assert status["login_retry_at"] is None
+    assert config_manager.get_config()["otp_unanswered"] == 0
+    assert automator.calls.count("request_new_export_and_download") == 1
+
+
+def test_the_backoff_grows_with_each_unanswered_code():
+    service = make_service(FakeAutomator())
+    now = _today_at(12)
+    hours = []
+    for count in range(4):
+        config_manager.set_state(
+            "otp_required", "", pending_action="sync",
+            otp_requested_at=(now - timedelta(hours=1)).isoformat(), otp_unanswered=count,
+        )
+        run(service.scheduler_tick(now=now))
+        retry = datetime.fromisoformat(config_manager.get_config()["login_retry_after"])
+        hours.append((retry - now).total_seconds() / 3600)
+    assert hours == [3, 6, 12, 12]
+
+
+def test_an_unanswered_code_for_a_manual_download_is_not_retried_automatically():
+    service = make_service(FakeAutomator())
+    now = _today_at(12)
+    config_manager.set_state(
+        "otp_required", "", pending_action="download", otp_requested_at=(now - timedelta(hours=1)).isoformat()
+    )
+    run(service.scheduler_tick(now=now))
+    status = service.status()
+    assert status["state"] == "idle" and status["login_retry_action"] == "download"
+    assert status["login_retry_at"] is None
+    assert "Send a new code" in status["message"]
+
+
+def test_an_unanswered_code_for_a_pending_export_check_is_retried(clear_pending):
+    automator = SlowExportAutomator()
+    service = make_service(automator)
+    now = _today_at(12)
+    config_manager.set_state(
+        "otp_required", "", pending_action="download", otp_requested_at=(now - timedelta(hours=1)).isoformat(),
+        export_pending_since=(now - timedelta(days=1)).isoformat(timespec="seconds"),
+        export_last_check=(now - timedelta(hours=1)).isoformat(timespec="seconds"),
+    )
+    run(service.scheduler_tick(now=now))
+    assert service.status()["login_retry_at"] is not None
+    assert run(_tick_and_wait(service, now + timedelta(hours=1))) is False  # backing off
+    assert run(_tick_and_wait(service, now + timedelta(hours=3, minutes=1))) is True  # checks again
+    assert "download_existing_export" in automator.calls
+
+
+def test_send_new_code_restarts_the_waiting_flow_with_a_fresh_login():
+    automator = FakeAutomator(login_results=[OTP_REQUIRED, OTP_REQUIRED])
+    service = make_service(automator)
+    run(_start_and_wait(service))
+    assert service.status()["state"] == "otp_required"
+
+    async def resend():
+        payload = await service.send_new_code()
+        await service.wait()
+        return payload
+
+    run(resend())
+    # The old browser was closed (so Oura emails a new code) and the sync asked again.
+    assert automator.calls.count("cleanup") >= 1
+    assert automator.calls.count("login") == 2
+    status = service.status()
+    assert status["state"] == "otp_required" and status["pending_action"] == "sync"
+
+
+def test_send_new_code_after_an_expired_code_resumes_that_flow():
+    automator = FakeAutomator()
+    service = make_service(automator)
+    config_manager.set_state("idle", "", login_retry_action="download", otp_unanswered=2,
+                             login_retry_after=_today_at(23).isoformat())
+
+    async def resend():
+        await service.send_new_code()
+        await service.wait()
+
+    run(resend())
+    status = service.status()
+    assert status["state"] == "completed"
+    assert "download_existing_export" in automator.calls
+    cfg = config_manager.get_config()
+    assert cfg["otp_unanswered"] == 0 and cfg["login_retry_after"] is None
+
+
+def test_send_new_code_without_a_waiting_login_is_a_conflict():
+    service = make_service(FakeAutomator())
+    with pytest.raises(SyncConflictError):
+        run(service.send_new_code())
+    assert not service.busy
+
+
+def test_send_new_code_endpoint(client):
+    res = client.post("/api/automation/send-new-code")
+    assert res.status_code == 409
 
 
 def test_scheduler_runs_once_per_day_after_the_scheduled_time():

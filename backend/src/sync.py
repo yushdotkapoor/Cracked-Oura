@@ -44,6 +44,12 @@ SCHEDULER_INTERVAL_SECONDS = 30
 # new emailed code), so checks must stay well under that to keep the saved login alive.
 EXPORT_FOLLOWUP_INTERVAL = timedelta(minutes=20)
 EXPORT_FOLLOWUP_MAX_AGE = timedelta(days=11)
+# An emailed login code nobody enters must not stall syncing for days: after this long the
+# scheduler closes the waiting login and asks for a new code later, backing off so an
+# unattended server sends at most a few code emails a day.
+OTP_ANSWER_WINDOW = timedelta(minutes=30)
+LOGIN_RETRY_BACKOFF = (timedelta(hours=3), timedelta(hours=6), timedelta(hours=12))
+_FOLLOWUP_MINUTES = int(EXPORT_FOLLOWUP_INTERVAL.total_seconds() // 60)
 DOWNLOADS_SUBDIR = "downloads"
 UPLOADS_SUBDIR = "uploads"
 
@@ -124,6 +130,21 @@ def _parse_local(value: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def _aware_iso(value: Any) -> Optional[str]:
+    """A stored local timestamp as ISO-8601 with this machine's UTC offset (for the UI)."""
+    dt = _parse_local(value)
+    return dt.astimezone().isoformat(timespec="seconds") if dt else None
+
+
+def _clock(when: datetime, now: datetime) -> str:
+    """'14:30', or 'tomorrow 09:30' / 'Tue 09:30' when it isn't today."""
+    if when.date() == now.date():
+        return f"{when:%H:%M}"
+    if when.date() == now.date() + timedelta(days=1):
+        return f"tomorrow {when:%H:%M}"
+    return f"{when:%a %H:%M}"
 
 
 def parse_schedule_time(value: Any) -> Optional[dtime]:
@@ -230,6 +251,11 @@ class SyncService:
             "schedule_time": cfg.get("schedule_time") or "11:00",
             "is_active": bool(cfg.get("is_active", True)),
             "headless": bool(cfg.get("headless", True)),
+            "otp_requested_at": _aware_iso(cfg.get("otp_requested_at")) if state == "otp_required" else None,
+            # Set after a code went unanswered: "Send a new code" resumes this flow, and the
+            # scheduler asks again by itself at login_retry_at (if the flow is an automatic one).
+            "login_retry_action": cfg.get("login_retry_action") if state != "otp_required" else None,
+            "login_retry_at": _aware_iso(cfg.get("login_retry_after")),
         }
 
     @staticmethod
@@ -263,8 +289,10 @@ class SyncService:
         elif state == "otp_required":
             self._set_state(
                 "idle",
-                "The pending Oura login expired when the app restarted. Start the sync again.",
+                "The pending Oura login expired when the app restarted.",
                 pending_action=None,
+                otp_requested_at=None,
+                login_retry_action=cfg.get("pending_action"),
             )
         elif state not in SYNC_STATES:
             self._set_state("idle", "", pending_action=None)
@@ -299,7 +327,17 @@ class SyncService:
             "otp_required",
             f"Oura emailed a login code to {email}. Enter it to continue.",
             pending_action=action,
+            otp_requested_at=_local_now().isoformat(timespec="seconds"),
+            login_retry_action=None,
         )
+
+    def _login_succeeded(self) -> None:
+        """Clears the unanswered-code backoff once Oura has accepted a login."""
+        cfg = self.config.get_config()
+        if cfg.get("otp_unanswered") or cfg.get("login_retry_after") or cfg.get("login_retry_action"):
+            self.config.set_fields(
+                otp_unanswered=0, login_retry_after=None, login_retry_action=None, otp_requested_at=None
+            )
 
     async def _ensure_logged_in(self, action: str) -> bool:
         """Logs in (reusing the saved session). False means we stopped in otp_required."""
@@ -323,6 +361,7 @@ class SyncService:
                 return False
             if status not in (None, "success"):
                 raise SyncError(result.get("message") or "Oura login failed.")
+        self._login_succeeded()
         return True
 
     # --- Flows ---
@@ -356,22 +395,68 @@ class SyncService:
     async def _start(self, action: str, followup: bool = False) -> Dict[str, Any]:
         self._acquire()
         try:
-            fields: Dict[str, Any] = {"pending_action": None}
-            if action == "sync":
-                # A new export request supersedes one we were still waiting for, and any sync
-                # (manual or scheduled) counts as today's: the scheduler won't start another.
-                fields.update(
-                    export_pending_since=None,
-                    export_last_check=None,
-                    last_scheduled_date=_local_now().date().isoformat(),
-                )
-            message = "Checking whether Oura has finished your export..." if followup else _START_MESSAGES[action]
-            self._set_state("preparing", message, **fields)
-            self._spawn(self._run_flow(action, followup=followup))
+            self._begin(action, followup)
         except BaseException:
             self._release()
             raise
         return self.status()
+
+    def _begin(self, action: str, followup: bool = False) -> None:
+        """Starts `action` in the background; the caller holds the busy lock."""
+        fields: Dict[str, Any] = {"pending_action": None, "login_retry_action": None}
+        if action == "sync":
+            # A new export request supersedes one we were still waiting for, and any sync
+            # (manual or scheduled) counts as today's: the scheduler won't start another.
+            fields.update(
+                export_pending_since=None,
+                export_last_check=None,
+                last_scheduled_date=_local_now().date().isoformat(),
+            )
+        message = "Checking whether Oura has finished your export..." if followup else _START_MESSAGES[action]
+        self._set_state("preparing", message, **fields)
+        self._spawn(self._run_flow(action, followup=followup))
+
+    async def send_new_code(self) -> Dict[str, Any]:
+        """
+        Asks Oura for a fresh login code (closing any login still waiting on an old one) and
+        resumes the flow the code is for: the pending one, or the one whose code went unanswered.
+        Raises SyncBusyError, or SyncConflictError when no login is waiting.
+        """
+        self._acquire()
+        try:
+            cfg = self.config.get_config()
+            if cfg.get("state") == "otp_required":
+                action = cfg.get("pending_action") or "login"
+            elif cfg.get("login_retry_action"):
+                action = cfg["login_retry_action"]
+            else:
+                raise SyncConflictError(NO_PENDING_LOGIN_DETAIL)
+            await self._close_browser()  # a fresh browser makes Oura email a fresh code
+            if action in RESUMABLE_ACTIONS:
+                followup = action == "download" and bool(cfg.get("export_pending_since"))
+                self._begin(action, followup)
+            else:
+                self._set_state(
+                    "preparing", "Asking Oura for a new login code...", pending_action=None, login_retry_action=None
+                )
+                self._spawn(self._run_login())
+        except BaseException:
+            self._release()
+            raise
+        return self.status()
+
+    async def _run_login(self) -> None:
+        """Background login: ends in completed, otp_required (pending 'login') or error."""
+        try:
+            if await self._ensure_logged_in("login"):
+                email_now = mask_email(self.config.get_config().get("email"))
+                self._set_state("completed", f"Logged in to Oura as {email_now}.", last_error=None, pending_action=None)
+                await self._close_browser()
+        except Exception as e:
+            reason = describe_error(e)
+            logger.error("Oura login failed: %s", reason)
+            self._set_state("error", f"Login failed: {reason}", last_error=reason, pending_action=None)
+            await self._close_browser()
 
     async def _run_flow(self, action: str, followup: bool = False) -> None:
         # A browser left open in otp_required is reused: the automator keeps waiting for the
@@ -400,8 +485,9 @@ class SyncService:
                     stamp = _local_now().isoformat(timespec="seconds")
                     self._set_state(
                         "idle",
-                        "Oura is still preparing your export (a first export can take hours). "
-                        "Cracked Oura will check for it every 30 minutes and import it when it's ready.",
+                        "Oura is still preparing your export (this can take days). "
+                        f"Cracked Oura will check for it every {_FOLLOWUP_MINUTES} minutes and import it "
+                        "when it's ready.",
                         export_pending_since=stamp,
                         export_last_check=stamp,
                         last_error=None,
@@ -414,7 +500,7 @@ class SyncService:
                     self._set_state(
                         "idle",
                         f"Oura is still preparing your export (last checked {_local_now():%H:%M}). "
-                        "Cracked Oura will keep checking every 30 minutes.",
+                        f"Cracked Oura will keep checking every {_FOLLOWUP_MINUTES} minutes.",
                         pending_action=None,
                     )
                     await self._close_browser()
@@ -451,7 +537,7 @@ class SyncService:
                 # Keep waiting for the pending export; the next check may well succeed.
                 self._set_state(
                     "idle",
-                    f"Couldn't check for your Oura export ({reason}). Trying again in 30 minutes.",
+                    f"Couldn't check for your Oura export ({reason}). Trying again in {_FOLLOWUP_MINUTES} minutes.",
                     pending_action=None,
                 )
             else:
@@ -522,6 +608,7 @@ class SyncService:
                 self._set_state("error", f"Login failed: {reason}", last_error=reason, pending_action=None)
             return False
 
+        self._login_succeeded()
         if resume_action:
             self._set_state(
                 "preparing", f"Code accepted. Resuming the {resume_action}...", pending_action=None
@@ -561,15 +648,23 @@ class SyncService:
         """
         Starts the daily sync once per calendar day, at the first check at/after `schedule_time`
         (so a missed minute or an app that was closed at that time still syncs that day).
-        Never runs while a login code is pending: a new login would invalidate the emailed code.
-        Returns True if a sync was started.
+        Never starts a flow while a login code is pending (a new login would invalidate the
+        emailed code), but gives up on a code left unanswered too long; after that it waits
+        until `login_retry_after` before asking for another. Returns True if a flow was started.
         """
         now = now or datetime.now()
         cfg = self.config.get_config()
+        if cfg.get("state") == "otp_required":
+            if not self.busy:
+                await self._expire_unanswered_code(cfg, now)
+            return False
         if not cfg.get("is_active", True) or not cfg.get("email"):
             return False
-        if cfg.get("state") == "otp_required" or self.busy:
+        if self.busy:
             return False
+        retry_after = _parse_local(cfg.get("login_retry_after"))
+        if retry_after is not None and now < retry_after:
+            return False  # backing off after an unanswered code
         if cfg.get("export_pending_since"):
             # Waiting for an export Oura is still preparing: check for it instead of requesting
             # a new one (which would restart Oura's processing).
@@ -587,6 +682,47 @@ class SyncService:
         self.config.update_config(last_scheduled_date=today)
         logger.info("Scheduler: started the daily sync.")
         return True
+
+    async def _expire_unanswered_code(self, cfg: Dict[str, Any], now: datetime) -> None:
+        """
+        Gives up on a login code nobody entered within OTP_ANSWER_WINDOW: closes the waiting
+        login and, for an automatic flow (a sync, or a check for a pending export), lets the
+        scheduler ask for a new code after a backoff (3 h, 6 h, then every 12 h).
+        """
+        requested = _parse_local(cfg.get("otp_requested_at"))
+        if requested is not None and now - requested < OTP_ANSWER_WINDOW:
+            return
+        try:
+            self._acquire()
+        except SyncBusyError:
+            return
+        try:
+            action = cfg.get("pending_action")
+            count = int(cfg.get("otp_unanswered") or 0) + 1
+            fields: Dict[str, Any] = {
+                "pending_action": None,
+                "otp_requested_at": None,
+                "otp_unanswered": count,
+                "login_retry_action": action,
+                "login_retry_after": None,
+            }
+            automatic = action == "sync" or (action == "download" and cfg.get("export_pending_since"))
+            if automatic:
+                retry_at = now + LOGIN_RETRY_BACKOFF[min(count, len(LOGIN_RETRY_BACKOFF)) - 1]
+                fields["login_retry_after"] = retry_at.isoformat(timespec="seconds")
+                if action == "sync":
+                    fields["last_scheduled_date"] = None  # so the scheduler retries the sync
+                message = (
+                    "Oura's login code wasn't entered in time. Cracked Oura will ask for a new one "
+                    f"at {_clock(retry_at, now)}, or tap Send a new code."
+                )
+            else:
+                message = "Oura's login code wasn't entered in time. Tap Send a new code to try again."
+            logger.info("Login code went unanswered (%d in a row); closing the waiting login.", count)
+            await self._close_browser()
+            self._set_state("idle", message, **fields)
+        finally:
+            self._release()
 
     async def _export_followup_tick(self, now: datetime, cfg: Dict[str, Any]) -> bool:
         pending = _parse_local(cfg.get("export_pending_since"))

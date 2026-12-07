@@ -108,7 +108,7 @@ export function isSyncing(status: AutomationStatus): boolean {
     return status.busy || PROGRESS_STATES.has(status.state);
 }
 
-export type SyncKind = 'loading' | 'unavailable' | 'syncing' | 'otp' | 'error' | 'never' | 'stale' | 'synced';
+export type SyncKind = 'loading' | 'unavailable' | 'syncing' | 'otp' | 'login' | 'error' | 'never' | 'stale' | 'synced';
 
 export interface SyncSummary {
     kind: SyncKind;
@@ -131,6 +131,8 @@ export function summarizeSync(snap: SyncSnapshot, now: Date = new Date()): SyncS
 
     if (status.state === 'otp_required') return { kind: 'otp', label: 'Code needed', lastSync };
     if (isSyncing(status)) return { kind: 'syncing', label: 'Syncing…', lastSync };
+    // A login code went unanswered: syncing waits for a new one.
+    if (status.login_retry_action) return { kind: 'login', label: 'Sign-in needed', lastSync };
     if (status.state === 'error') return { kind: 'error', label: 'Sync failed', lastSync };
     if (!lastSync) return { kind: 'never', label: 'Not synced yet', lastSync };
     const ago = formatAgo(lastSync, now);

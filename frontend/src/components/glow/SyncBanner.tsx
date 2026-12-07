@@ -15,7 +15,7 @@ interface BannerContent {
     action: string;
 }
 
-function bannerFor(summary: SyncSummary, lastError: string | null, now: Date): BannerContent | null {
+function bannerFor(summary: SyncSummary, lastError: string | null, message: string, now: Date): BannerContent | null {
     const lastKey = summary.lastSync?.toISOString() ?? 'never';
     switch (summary.kind) {
         case 'otp':
@@ -26,6 +26,15 @@ function bannerFor(summary: SyncSummary, lastError: string | null, now: Date): B
                 title: 'Oura sent you a login code — enter it',
                 body: "Syncing is paused until you enter the code from Oura's email.",
                 action: 'Enter code',
+            };
+        case 'login':
+            return {
+                key: `login:${lastKey}:${message}`,
+                tone: 'var(--g-accent)',
+                icon: KeyRound,
+                title: 'Oura needs a new login code',
+                body: message || "The last code wasn't entered in time, so syncing is paused.",
+                action: 'Send new code',
             };
         case 'error':
             return {
@@ -65,15 +74,15 @@ function readDismissed(): string | null {
 }
 
 /**
- * Prominent glass banner when sync needs attention: an Oura login code is pending, the last
- * sync failed, or the last successful sync is older than 36 h. Dismissible until the reason changes.
+ * Prominent glass banner when sync needs attention: an Oura login code is pending or went
+ * unanswered, the last sync failed, or the last successful sync is older than 36 h. Dismissible until the reason changes.
  */
 export function SyncBanner({ className }: { className?: string }) {
     const snap = useSyncStatus();
     const reduceMotion = useReducedMotion();
     const [dismissed, setDismissed] = useState<string | null>(readDismissed);
     const now = new Date();
-    const content = bannerFor(summarizeSync(snap, now), snap.status?.last_error ?? null, now);
+    const content = bannerFor(summarizeSync(snap, now), snap.status?.last_error ?? null, snap.status?.message ?? '', now);
     const visible = content && content.key !== dismissed ? content : null;
 
     const dismiss = (key: string) => {

@@ -54,6 +54,12 @@ export interface AutomationStatus {
     schedule_time: string;
     is_active: boolean;
     headless: boolean;
+    /** ISO-8601. While otp_required: when Oura emailed the code. */
+    otp_requested_at: string | null;
+    /** Set after a code went unanswered: the flow "Send a new code" resumes. */
+    login_retry_action: AutomationAction | null;
+    /** ISO-8601. When the server will ask Oura for a new code by itself (automatic flows only). */
+    login_retry_at: string | null;
 }
 
 export interface AutomationConfigUpdate {

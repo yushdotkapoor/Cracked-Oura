@@ -13,6 +13,7 @@ from backend.src.sync import UPLOADS_SUBDIR, sync_service
 STATUS_KEYS = {
     "state", "message", "busy", "pending_action", "last_run", "next_run", "last_error",
     "email", "schedule_time", "is_active", "headless",
+    "otp_requested_at", "login_retry_action", "login_retry_at",
 }
 
 EXPECTED_ROUTES = {
@@ -22,6 +23,7 @@ EXPECTED_ROUTES = {
     ("POST", "/api/automation/submit-otp"),
     ("POST", "/api/automation/sync"),
     ("POST", "/api/automation/download-latest"),
+    ("POST", "/api/automation/send-new-code"),
     ("POST", "/api/automation/clear-session"),
     ("GET", "/api/settings"),
     ("POST", "/api/settings"),

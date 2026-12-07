@@ -333,7 +333,7 @@ function useAutomationStatus() {
     return { status, loadError, log, dataUpdated, refresh, applyResult };
 }
 
-type PendingOp = 'save' | 'login' | 'otp' | 'sync' | 'download' | 'clear';
+type PendingOp = 'save' | 'login' | 'otp' | 'resend' | 'sync' | 'download' | 'clear';
 
 interface ConfigForm {
     email: string;
@@ -386,6 +386,8 @@ function SyncTab() {
     const dirty = Object.keys(changes).length > 0;
 
     const actionsLocked = !status || status.busy || pending !== null;
+    const otpSentParsed = status?.otp_requested_at ? parseISO(status.otp_requested_at) : null;
+    const otpSentAt = otpSentParsed && isValid(otpSentParsed) ? otpSentParsed : null;
 
     const editField = <K extends keyof ConfigForm>(key: K, value: ConfigForm[K]) => {
         setDraft(prev => ({ ...prev, [key]: value }));
@@ -463,6 +465,12 @@ function SyncTab() {
         if (next?.busy) {
             setNotice({ kind: 'info', text: 'Sync started. Oura can take a while to prepare the export; you can close this panel.' });
         }
+    };
+
+    const handleSendNewCode = async () => {
+        setOtp('');
+        const next = await run('resend', api.sendNewCode);
+        if (next) setNotice({ kind: 'info', text: 'Asking Oura for a new code. Check your email in a minute.' });
     };
 
     const handleDownload = async () => {
@@ -605,6 +613,42 @@ function SyncTab() {
             <Button type="submit" className="h-12 w-full text-[15px]" disabled={!otp.trim() || pending !== null}>
                 {pending === 'otp' && <Loader2 className="animate-spin" />}
                 Verify code
+            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-x-2 text-[13px] text-glow-muted">
+                {otpSentAt && <span>Code sent at {format(otpSentAt, 'p')}.</span>}
+                <Button
+                    type="button"
+                    variant="link"
+                    className="h-11 px-1 text-[13px]"
+                    onClick={handleSendNewCode}
+                    disabled={pending !== null}
+                >
+                    {pending === 'resend' && <Loader2 className="animate-spin" />}
+                    Send a new code
+                </Button>
+            </div>
+        </GlassCard>
+    );
+
+    const loginRetrySection = status && status.state !== 'otp_required' && status.login_retry_action && (
+        <GlassCard glow="sleep" className="space-y-4 p-5 sm:p-6">
+            <div className="flex items-start gap-3">
+                <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-glow-accent/15 text-glow-accent shadow-[inset_0_0_0_1px_rgba(139,124,255,0.3)]"
+                    aria-hidden="true"
+                >
+                    <KeyRound className="h-5 w-5" />
+                </span>
+                <div className="space-y-1">
+                    <p className="text-[15px] font-semibold text-glow-text">Oura needs a new login code</p>
+                    <p className="text-[13px] leading-relaxed text-glow-muted">
+                        {status.message || "The last code wasn't entered in time, so syncing is paused."}
+                    </p>
+                </div>
+            </div>
+            <Button className="h-12 w-full text-[15px]" onClick={handleSendNewCode} disabled={actionsLocked}>
+                {pending === 'resend' && <Loader2 className="animate-spin" />}
+                Send a new code
             </Button>
         </GlassCard>
     );
@@ -783,6 +827,7 @@ function SyncTab() {
                 <>
                     {statusSection}
                     {otpSection}
+                    {loginRetrySection}
                     {actionsSection}
                     {activitySection}
                 </>

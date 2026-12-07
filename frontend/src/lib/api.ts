@@ -190,6 +190,10 @@ export const api = {
     submitOtp: (otp: string, resume?: OtpResume) =>
         request<AutomationStatus>('/api/automation/submit-otp', { json: resume ? { otp, resume } : { otp } }),
 
+    /** Ask Oura for a fresh login code and resume the flow waiting for it (background). 409 if busy or nothing waits. */
+    sendNewCode: () =>
+        request<AutomationStatus>('/api/automation/send-new-code', { method: 'POST' }),
+
     /** Request a fresh export, wait for it, download and ingest (background). 409 if already running. */
     sync: () =>
         request<AutomationStatus>('/api/automation/sync', { method: 'POST' }),

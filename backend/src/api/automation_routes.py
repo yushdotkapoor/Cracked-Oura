@@ -48,6 +48,17 @@ async def submit_otp(request: OTPSubmitRequest):
         raise HTTPException(status_code=409, detail=str(e))
 
 
+@router.post("/send-new-code", response_model=AutomationStatus, status_code=202)
+async def send_new_code():
+    """Asks Oura for a fresh login code and resumes the flow that was waiting for one."""
+    try:
+        return await sync_service.send_new_code()
+    except SyncBusyError:
+        raise _busy()
+    except SyncConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
 @router.post("/sync", response_model=AutomationStatus, status_code=202)
 async def start_sync():
     """Starts the full sync (request export, wait, download, ingest) in the background."""

@@ -8,6 +8,7 @@ const DOT: Record<SyncKind, string> = {
     unavailable: 'bg-glow-neutral',
     syncing: 'bg-glow-accent',
     otp: 'bg-glow-accent animate-glow-pulse motion-reduce:animate-none',
+    login: 'bg-glow-accent animate-glow-pulse motion-reduce:animate-none',
     error: 'bg-glow-bad',
     never: 'bg-glow-neutral',
     stale: 'bg-glow-warn',
@@ -17,6 +18,7 @@ const DOT: Record<SyncKind, string> = {
 const GLOW: Partial<Record<SyncKind, string>> = {
     syncing: '0 0 10px var(--g-accent)',
     otp: '0 0 10px var(--g-accent)',
+    login: '0 0 10px var(--g-accent)',
     error: '0 0 10px var(--g-bad)',
     stale: '0 0 8px var(--g-warn)',
     synced: '0 0 8px var(--g-good)',
@@ -24,6 +26,7 @@ const GLOW: Partial<Record<SyncKind, string>> = {
 
 const TEXT: Partial<Record<SyncKind, string>> = {
     otp: 'text-glow-text',
+    login: 'text-glow-text',
     error: 'text-[#fca5a5]',
 };
 

@@ -51,6 +51,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # scheduler then checks for the finished export periodically (see sync.EXPORT_FOLLOWUP_*).
     "export_pending_since": None,
     "export_last_check": None,
+    # Login codes: when the current one was requested; how many in a row went unanswered (the
+    # scheduler gives up on a code after sync.OTP_ANSWER_WINDOW and retries with a backoff);
+    # when it may ask again; and which flow the next code resumes.
+    "otp_requested_at": None,
+    "otp_unanswered": 0,
+    "login_retry_after": None,
+    "login_retry_action": None,
 }
 
 
@@ -230,6 +237,11 @@ class ConfigManager:
         updates = {k: v for k, v in kwargs.items() if v is not None}
         if updates:
             self._write_main(updates)
+
+    def set_fields(self, **fields: Any):
+        """Writes fields verbatim (None clears a field), leaving the sync state as it is."""
+        if fields:
+            self._write_main(fields)
 
     def set_state(self, state: str, message: str, **fields: Any):
         """Sets the sync state + message and any extra fields verbatim (None clears a field)."""

@@ -246,6 +246,12 @@ class AutomationStatus(BaseModel):
     schedule_time: str
     is_active: bool
     headless: bool
+    # While otp_required: when the code was emailed.
+    otp_requested_at: Optional[str] = None
+    # After a code went unanswered: the flow "Send a new code" resumes, and when the
+    # scheduler will ask for a new code by itself (only for automatic flows).
+    login_retry_action: Optional[PendingAction] = None
+    login_retry_at: Optional[str] = None
 
 
 class AutomationConfigUpdate(BaseModel):
