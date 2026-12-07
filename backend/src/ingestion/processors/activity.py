@@ -124,7 +124,8 @@ class ActivityProcessor(IngestionBase):
         """Merges daytime stress data into the Activity table."""
         logger.info(f"Merging {len(df)} stress records into Activity...")
         
-        df['timestamp'] = pd.to_datetime(df['timestamp'])
+        # Oura writes these in UTC: group by the local day the reading belongs to.
+        df = df.assign(timestamp=self.tz.to_local_series(df['timestamp'])).dropna(subset=['timestamp'])
         df['day'] = df['timestamp'].dt.date
         
         grouped = df.groupby('day')

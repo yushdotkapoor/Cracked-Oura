@@ -59,6 +59,10 @@ MIN_SCALE = {
     "night.efficiency": 1.5,  # %
     "night.latency": 3.0,  # min
     "readiness.temperature_deviation": 0.15,  # °C
+    # Computed from raw readings (raw_metrics.py): the fallbacks when Oura's numbers are missing.
+    "body.skin_temp_deviation": 0.15,  # °C
+    "body.skin_temp": 0.15,  # °C
+    "night.lowest_hr_raw": 1.0,  # bpm
     "night.average_breath": 0.3,  # breaths/min
     "activity.steps": 500.0,
 }

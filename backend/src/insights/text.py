@@ -21,6 +21,9 @@ SHORT_NAMES = {
     "night.efficiency": "sleep efficiency",
     "night.latency": "time to fall asleep",
     "readiness.temperature_deviation": "body temperature",
+    "body.skin_temp_deviation": "body temperature",
+    "body.skin_temp": "night skin temperature",
+    "night.lowest_hr_raw": "resting heart rate",
     "night.average_breath": "breathing rate",
     "activity.steps": "steps",
     "sleep.average_spo2": "blood oxygen",
@@ -31,6 +34,7 @@ SHORT_NAMES = {
 WORSE = {
     "night.average_hrv": "lower HRV",
     "night.lowest_heart_rate": "a higher resting heart rate",
+    "night.lowest_hr_raw": "a higher resting heart rate",
     "night.total_sleep": "less sleep",
     "sleep.score": "lower sleep scores",
     "night.deep_sleep": "less deep sleep",
@@ -43,6 +47,7 @@ WORSE = {
 BETTER = {
     "night.average_hrv": "higher HRV",
     "night.lowest_heart_rate": "a lower resting heart rate",
+    "night.lowest_hr_raw": "a lower resting heart rate",
     "night.total_sleep": "more sleep",
     "sleep.score": "higher sleep scores",
     "night.deep_sleep": "more deep sleep",
@@ -78,8 +83,10 @@ def value(mid: str, v: float) -> str:
         return _hours_minutes(v)
     if m.unit == "min":
         return f"{v:.0f} min"
-    if m.unit == "°C":
+    if m.unit == "°C" and "deviation" in mid:
         return f"{0.0 if abs(v) < 0.05 else v:+.1f} °C"
+    if m.unit == "°C":
+        return f"{v:.1f} °C"
     if m.unit == "%":
         return f"{v:.{m.decimals}f}%"
     if mid == "activity.steps":

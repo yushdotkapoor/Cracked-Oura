@@ -16,6 +16,7 @@ from .processors.sleep import SleepProcessor
 from .processors.activity import ActivityProcessor
 from .processors.readiness import ReadinessProcessor
 from .processors.common import CommonProcessor
+from .timezones import TimezoneMap
 
 logger = logging.getLogger("OuraParser")
 
@@ -52,6 +53,8 @@ USED_COLUMNS: Dict[str, FrozenSet[str]] = {
     "enhancedtag.csv": frozenset({"id", "start_time", "end_time", "tag_type_code", "comment"}),
     "dailycardiovascularage.csv": frozenset({"id", "day", "vascular_age"}),
     "ringbatterylevel.csv": frozenset({"timestamp", "level", "charging", "in_charger"}),
+    # Time zone changes: used to convert every timestamp to local wall-clock time (see timezones.py).
+    "timezone.csv": frozenset({"timestamp", "identifier", "offset"}),
 }
 
 # Columns we skip on purpose because they hold nothing new (a merged file's own record id, a
@@ -94,14 +97,44 @@ def import_report_path() -> Path:
     return Path(get_user_data_dir()) / IMPORT_REPORT_FILENAME
 
 
-def _known_export_files(dir_path: str) -> Dict[str, str]:
-    """Known export file name (lower case) -> its path in `dir_path`, matching names case-insensitively."""
-    found: Dict[str, str] = {}
+# Oura splits big files into numbered parts: heartrate_0.csv, heartrate_1.csv, ...
+_PART_FILE = re.compile(r"^(?P<base>.+)_(?P<n>\d+)\.csv$")
+
+
+def _export_key(fname: str) -> Optional[str]:
+    """The known export file (lower case) a file name is, or is a numbered part of; else None."""
+    name = fname.lower()
+    if name in KNOWN_EXPORT_FILES:
+        return name
+    match = _PART_FILE.match(name)
+    if match and f"{match.group('base')}.csv" in KNOWN_EXPORT_FILES:
+        return f"{match.group('base')}.csv"
+    return None
+
+
+def _part_order(fname: str) -> Tuple[int, int]:
+    """Sort key: the unnumbered file first, then parts by number."""
+    match = _PART_FILE.match(fname.lower())
+    return (1, int(match.group("n"))) if match else (0, 0)
+
+
+def _known_export_files(dir_path: str) -> Dict[str, List[str]]:
+    """
+    Known export file name (lower case) -> the paths in `dir_path` holding it: the file itself
+    and/or its numbered parts, matching names case-insensitively. When two names differ only in
+    case, the lower-case one is used.
+    """
+    chosen: Dict[str, Tuple[str, str]] = {}  # lower-case file name -> (key, actual file name)
     for fname in sorted(os.listdir(dir_path)):
-        key = fname.lower()
-        path = os.path.join(dir_path, fname)
-        if key in KNOWN_EXPORT_FILES and os.path.isfile(path) and (key not in found or fname == key):
-            found[key] = path
+        key = _export_key(fname)
+        if key is None or not os.path.isfile(os.path.join(dir_path, fname)):
+            continue
+        lower = fname.lower()
+        if lower not in chosen or fname == lower:
+            chosen[lower] = (key, fname)
+    found: Dict[str, List[str]] = {}
+    for key, fname in sorted(chosen.values(), key=lambda kf: (kf[0], _part_order(kf[1]), kf[1])):
+        found.setdefault(key, []).append(os.path.join(dir_path, fname))
     return found
 
 
@@ -131,12 +164,15 @@ class ImportReport:
 
     def __init__(self) -> None:
         self.files: List[dict] = []
-        self._known: Dict[str, dict] = {}  # lower-case known file name -> entry
+        self._known: Dict[str, List[dict]] = {}  # known file name -> entries (the file and/or its parts)
 
     def scan(self, root: str, export_dir: Optional[str]) -> None:
         """Lists every CSV under `root`; known files directly in `export_dir` are the imported ones."""
         export_dir = os.path.normpath(export_dir) if export_dir else None
-        imported = set(_known_export_files(export_dir).values()) if export_dir else set()
+        imported = (
+            {path for paths in _known_export_files(export_dir).values() for path in paths}
+            if export_dir else set()
+        )
         for dirpath, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if d != "__MACOSX")  # macOS resource forks, not data
             in_export = export_dir is not None and os.path.normpath(dirpath) == export_dir
@@ -152,8 +188,8 @@ class ImportReport:
                     self.files.append({"name": name, "rows": None, "status": "failed", "unused_columns": [],
                                        "error": e.__class__.__name__})
                     continue
-                key = fname.lower()
-                known = in_export and os.path.join(export_dir, fname) in imported
+                key = _export_key(fname)
+                known = key is not None and in_export and os.path.join(export_dir, fname) in imported
                 skip = USED_COLUMNS[key] | REDUNDANT_COLUMNS.get(key, frozenset()) if known else frozenset()
                 unused = [c for c in columns if c not in skip]
                 if rows == 0:
@@ -165,7 +201,7 @@ class ImportReport:
                 entry = {"name": name, "rows": rows, "status": status, "unused_columns": unused}
                 self.files.append(entry)
                 if known:
-                    self._known[key] = entry
+                    self._known.setdefault(key, []).append(entry)
 
     def add_other_files(self, names: Iterable[str], export_prefix: Optional[str]) -> None:
         """Non-CSV files of the archive (not extracted): listed as unknown, without a row count."""
@@ -182,10 +218,10 @@ class ImportReport:
 
     def mark_failed(self, names: Iterable[str], error: BaseException) -> None:
         for key in names:
-            entry = self._known.get(key)
-            if entry is not None and entry["status"] != "empty":
-                entry["status"] = "failed"
-                entry["error"] = error.__class__.__name__
+            for entry in self._known.get(key, []):
+                if entry["status"] != "empty":
+                    entry["status"] = "failed"
+                    entry["error"] = error.__class__.__name__
 
     def to_dict(self) -> dict:
         return {
@@ -271,7 +307,7 @@ class OuraParser(IngestionBase):
         """Returns the extracted folder that holds the most known Oura CSV files, if any."""
         best_dir, best_count = None, 0
         for root, _dirs, files in os.walk(root_dir):
-            count = len(KNOWN_EXPORT_FILES.intersection(f.lower() for f in files))
+            count = len({_export_key(f) for f in files} - {None})
             if count > best_count:
                 best_dir, best_count = root, count
         return best_dir
@@ -291,8 +327,11 @@ class OuraParser(IngestionBase):
         errors: List[Tuple[str, BaseException]] = []
 
         def read(name: str) -> Optional[pd.DataFrame]:
-            path = files.get(name)
-            return self._read_csv_robust(path) if path else None
+            """The file's rows, all its parts concatenated; None if the export doesn't have it."""
+            frames = [df for df in (self._read_csv_robust(p) for p in files.get(name, [])) if df is not None]
+            if not frames:
+                return None
+            return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
 
         @contextmanager
         def step(*names: str):
@@ -305,6 +344,8 @@ class OuraParser(IngestionBase):
                 errors.append((", ".join(n for n in names if n in files), e))
 
         try:
+            with step("timezone.csv"):
+                self._set_timezones(TimezoneMap.from_frame(read("timezone.csv")))
             self._parse_known_files(files, read, step)
         finally:
             if own_report:
@@ -317,7 +358,13 @@ class OuraParser(IngestionBase):
                 "see the import report."
             ) from errors[0][1]
 
-    def _parse_known_files(self, files: Dict[str, str], read, step) -> None:
+    def _set_timezones(self, tz: TimezoneMap) -> None:
+        """Every processor converts timestamps with an offset using the export's time zone history."""
+        for processor in (self, self.sleep_processor, self.activity_processor, self.readiness_processor,
+                          self.common_processor):
+            processor.tz = tz
+
+    def _parse_known_files(self, files: Dict[str, List[str]], read, step) -> None:
         # --- 1. Sleep Data ---
         # Merge dailysleep.csv + sleeptime.csv + dailyspo2.csv
         with step("dailysleep.csv", "sleeptime.csv", "dailyspo2.csv"):
@@ -401,12 +448,20 @@ class OuraParser(IngestionBase):
             "temperature.csv": self.common_processor.process_temperature,
         }
 
+        # Readings files are imported in one go (all numbered parts together), since importing
+        # replaces the stored readings of the period they cover.
+        all_parts_at_once = {"heartrate.csv", "temperature.csv"}
         for filename, func in path_map.items():
-            fpath = files.get(filename)
-            if fpath:
+            paths = files.get(filename, [])
+            if paths:
                 with step(filename):
-                    logger.info(f"Processing {filename}...")
-                    func(fpath)
+                    if filename in all_parts_at_once:
+                        logger.info(f"Processing {', '.join(os.path.basename(p) for p in paths)}...")
+                        func(paths)
+                        continue
+                    for fpath in paths:  # the file, or each of its numbered parts
+                        logger.info(f"Processing {os.path.basename(fpath)}...")
+                        func(fpath)
 
         # DataFrame-based common processors
         common_map = {

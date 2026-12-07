@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import warnings
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -15,6 +16,56 @@ TEMP = "readiness.temperature_deviation"
 HRV = "night.average_hrv"
 RHR = "night.lowest_heart_rate"
 READINESS = "readiness.score"
+
+# Oura's own calculations, and the same quantities computed from the ring's raw readings
+# (raw_metrics.py) that stand in on days Oura's value is missing.
+RAW_FALLBACKS = {TEMP: "body.skin_temp_deviation", RHR: "night.lowest_hr_raw"}
+RAW_IDS = tuple(RAW_FALLBACKS.values())
+
+
+def _merge(primary: Dict[str, np.ndarray], fallback: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """
+    Baseline stats of one of Oura's metrics with the raw-derived stand-in's stats on the days
+    Oura's value is missing. `fallback_used` marks those days. Each part keeps its own baseline,
+    so z-scores stay comparable.
+    """
+    use = np.isnan(primary["value"]) & ~np.isnan(fallback["value"])
+    merged = {k: np.where(use, fallback[k], primary[k]) if k in fallback else v for k, v in primary.items()}
+    merged["fallback_used"] = use
+    return merged
+
+
+def _event_stats(snap: Snapshot, ids, start: date, end: date) -> Dict[str, Dict[str, np.ndarray]]:
+    """Baseline stats for the listed metrics in [start, end], with raw fallbacks merged in."""
+    ids = list(ids)
+    snap.ensure(ids + [RAW_FALLBACKS[m] for m in ids if m in RAW_FALLBACKS])
+    stats = {mid: snap.baseline(mid, start, end) for mid in ids}
+    for mid, raw in RAW_FALLBACKS.items():
+        if mid in stats:
+            stats[mid] = _merge(stats[mid], snap.baseline(raw, start, end))
+    return stats
+
+
+def _recovery_z(stats: Dict[str, Dict[str, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Readiness z per day, or, where Oura's readiness is missing, the mean of the HRV z and the
+    inverted resting-heart-rate z (both measured). Returns (z, True where the stand-in was used).
+    """
+    ready = stats[READINESS]["z"]
+    pair = np.vstack([stats[HRV]["z"], -stats[RHR]["z"]])
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN days give NaN, as intended
+        composite = np.nanmean(pair, axis=0)
+    use = np.isnan(ready) & ~np.isnan(composite)
+    return np.where(use, composite, ready), use
+
+
+def _shown_id(stats: Dict[str, Dict[str, np.ndarray]], mid: str, i0: int, i1: int) -> str:
+    """The metric an event points at: Oura's, unless the raw stand-in supplied most of its days."""
+    used = stats[mid].get("fallback_used")
+    if used is not None and mid in RAW_FALLBACKS and used[i0:i1 + 1].mean() > 0.5:
+        return RAW_FALLBACKS[mid]
+    return mid
 
 
 def _runs(mask: np.ndarray, min_len: int) -> List[Tuple[int, int]]:
@@ -69,7 +120,7 @@ def illness_days(snap: Snapshot, start: date, end: date) -> Set[date]:
         e2 = min(end + timedelta(days=C.EVENT_LOOKAROUND_DAYS), snap.last)
         if s2 > e2:
             return set()
-        stats = {mid: snap.baseline(mid, s2, e2) for mid in (TEMP, HRV, RHR)}
+        stats = _event_stats(snap, (TEMP, HRV, RHR), s2, e2)
         found = set()
         for i0, i1 in _illness_runs(stats):
             for i in range(i0, i1 + 1):
@@ -95,7 +146,7 @@ def _illness_summary(stats, temp, i0: int, i1: int, first: date, last: date) -> 
     k = i1 - i0 + 1
     peak = float(np.nanmax(temp[i0:i1 + 1]))
     parts = [f"body temperature up to {text.value(TEMP, peak)}"]
-    metrics = [TEMP]
+    metrics = [_shown_id(stats, TEMP, i0, i1)]
     hrv_mean, hrv_base, hrv_z = _usual(stats, HRV, i0, i1)
     if np.isfinite(hrv_z) and hrv_z <= -C.EVENT_CONTEXT_Z and hrv_base > 0:
         parts.append(f"HRV {abs(hrv_mean - hrv_base) / hrv_base * 100:.0f}% below usual")
@@ -103,7 +154,7 @@ def _illness_summary(stats, temp, i0: int, i1: int, first: date, last: date) -> 
     rhr_mean, rhr_base, rhr_z = _usual(stats, RHR, i0, i1)
     if np.isfinite(rhr_z) and rhr_z >= C.EVENT_CONTEXT_Z:
         parts.append(f"resting heart rate {text.amount(RHR, rhr_mean - rhr_base)} above usual")
-        metrics.append(RHR)
+        metrics.append(_shown_id(stats, RHR, i0, i1))
     summary = f"Possible illness on {text.span(first, last)} ({k} days): {text.join(parts)}."
     return summary, metrics
 
@@ -122,9 +173,35 @@ def _context(stats, i0: int, i1: int, worse: bool, skip: Tuple[str, ...]) -> Lis
     return [mid for _, mid in sorted(found, reverse=True)[:3]]
 
 
+def _measured_recovery_summary(stats, kind: str, i0: int, i1: int, first: date,
+                               last: date) -> Tuple[str, List[str]]:
+    """The recovery summary from HRV and resting heart rate, for events found without Oura's readiness."""
+    worse = kind == "poor_recovery"
+    parts, metrics = [], []
+    for mid in (HRV, RHR):
+        mean, base, _ = _usual(stats, mid, i0, i1)
+        if np.isfinite(mean) and np.isfinite(base):
+            parts.append(f"{text.name(mid)} {text.value(mid, mean)} (usual {text.value(mid, base)})")
+            metrics.append(_shown_id(stats, mid, i0, i1))
+    context = _context(stats, i0, i1, worse=worse, skip=(READINESS, HRV, RHR, TEMP))
+    if worse:
+        summary = f"Recovery stayed well below your usual on {text.span(first, last)}"
+        if parts:
+            summary += f": {text.join(parts)}"
+        if context:
+            summary += f", with {text.join(text.WORSE[m] for m in context)}"
+        return summary + ".", [*metrics, *context]
+    summary = f"Great recovery on {text.span(first, last)}"
+    if parts:
+        summary += f": {text.join(parts)}"
+    return summary + ".", [*metrics, *context]
+
+
 def _recovery_summary(stats, kind: str, i0: int, i1: int, first: date, last: date) -> Tuple[str, List[str]]:
     k = i1 - i0 + 1
     r_mean, r_base, _ = _usual(stats, READINESS, i0, i1)
+    if not (np.isfinite(r_mean) and np.isfinite(r_base)):
+        return _measured_recovery_summary(stats, kind, i0, i1, first, last)
     if kind == "poor_recovery":
         context = _context(stats, i0, i1, worse=True, skip=(READINESS, TEMP))
         summary = (f"Readiness stayed well below your usual on {text.span(first, last)}, averaging "
@@ -148,10 +225,10 @@ def find_events(snap: Snapshot, start: date, end: date) -> List[dict]:
     e2 = min(end + timedelta(days=C.EVENT_LOOKAROUND_DAYS), snap.last)
     if s2 > e2:
         return []
-    snap.ensure(C.KEY_METRICS)
-    stats = {mid: snap.baseline(mid, s2, e2) for mid in C.KEY_METRICS}
+    stats = _event_stats(snap, C.KEY_METRICS, s2, e2)
     temp = stats[TEMP]["value"]
-    hrv_z, ready_z = stats[HRV]["z"], stats[READINESS]["z"]
+    hrv_z = stats[HRV]["z"]
+    ready_z, _ = _recovery_z(stats)
     ill_runs = _illness_runs(stats)
     with np.errstate(invalid="ignore"):
         in_illness = np.zeros(temp.size, dtype=bool)

@@ -3,11 +3,13 @@ import json
 import uuid
 import os
 import logging
-from datetime import datetime, date
+import re
+from datetime import datetime, date, timedelta
 from typing import List, Any, Type, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.sqlite import insert
 from backend.src.models import Base
+from .timezones import TimezoneMap
 
 # Configure Logger
 logging.basicConfig(level=logging.INFO)
@@ -20,6 +22,9 @@ class IngestionBase:
     """
     def __init__(self, session: Session):
         self.session = session
+        # Converts timestamps with an offset to local wall-clock time (set from the export's
+        # timezone.csv by the parser; this machine's zone until then).
+        self.tz = TimezoneMap()
 
     def _read_csv_robust(self, file_path: str) -> Optional[pd.DataFrame]:
         """Reads CSV handling Oura's sometimes malformed quoting and mismatched column counts."""
@@ -37,7 +42,9 @@ class IngestionBase:
         raw_data_lines = lines[1:]
         
         # Heuristic for specific Oura files known to have column alignment issues
-        if 'dailyactivity.csv' in file_path.lower() or 'sleepmodel.csv' in file_path.lower():
+        # (also for a numbered part such as sleepmodel_0.csv)
+        base_name = re.sub(r'_\d+\.csv$', '.csv', os.path.basename(file_path).lower())
+        if base_name in ('dailyactivity.csv', 'sleepmodel.csv'):
             # Check for column mismatch in first data row
             if raw_data_lines and len(header) > len(raw_data_lines[0].split(';')):
                 # Data is often aligned to the end (missing start columns)
@@ -136,6 +143,25 @@ class IngestionBase:
                 logger.debug(f"First record sample: {data[0]}")
             raise e
 
+    # Largest UTC offset: an older import may have stored a reading up to this far from where it belongs.
+    _MAX_OFFSET = timedelta(hours=14)
+
+    def _replace_readings(self, model: Type[Base], records: List[Any]) -> None:
+        """
+        Stores timestamped readings (heart rate, temperature, ...), first removing the stored ones in
+        the period they cover. Every export holds the full history, so this replaces earlier imports,
+        including readings an older version stored at UTC instead of local time.
+        """
+        stamps = [r["timestamp"] if isinstance(r, dict) else r.timestamp for r in records]
+        stamps = [t for t in stamps if t is not None]
+        if not stamps:
+            return
+        lo, hi = min(stamps) - self._MAX_OFFSET, max(stamps) + self._MAX_OFFSET
+        self.session.query(model).filter(model.timestamp >= lo, model.timestamp <= hi).delete(
+            synchronize_session=False)
+        self.session.commit()
+        self._batch_upsert(model, records, ['timestamp'])
+
     def _batch_upsert(self, model: Type[Base], data: List[Any], index_elements: List[str], batch_size=1000):
         """Batch upsert wrapper to avoid SQLite limit restrictions."""
         if not data:
@@ -170,9 +196,11 @@ class IngestionBase:
         if isinstance(val, str):
             val = val.replace('"', '')
         try:
-            return pd.to_datetime(val, format='ISO8601').to_pydatetime()
+            dt = pd.to_datetime(val, format='ISO8601').to_pydatetime()
         except:
             return None
+        # Stored as local wall-clock time: Oura writes some files in UTC and others in local time.
+        return self.tz.to_local(dt) if dt.tzinfo is not None else dt
 
     def _parse_date(self, val):
         if pd.isna(val) or val == "":

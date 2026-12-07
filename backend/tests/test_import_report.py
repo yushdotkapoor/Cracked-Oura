@@ -96,14 +96,16 @@ def test_report_lists_every_file(tmp_path, report_path, db_session, client):
     assert files["enhancedtag.csv"]["unused_columns"] == ["custom_name"]
     assert files["ringconfiguration.csv"]["unused_columns"] == ["design", "set_up_at"]
     assert files["sleepmodel.csv"]["unused_columns"] == []
-    assert files["heartrate.csv"]["rows"] > 1000
+    # Numbered parts of a big file are imported like the file itself.
+    assert files["heartrate_0.csv"]["rows"] > 500 and files["heartrate_1.csv"]["rows"] > 500
+    assert files["heartrate_0.csv"]["status"] == files["heartrate_1.csv"]["status"] == "imported"
     # Files outside the export folder, or not CSV, are listed as unknown.
     assert files["archive/dailysleep.csv"]["status"] == "unknown"
     assert files["notes/extra.json"] == {"name": "notes/extra.json", "rows": None, "status": "unknown",
                                          "unused_columns": []}
     assert files["README.txt"]["status"] == "unknown"
     assert not any("MACOSX" in name or name.startswith("._") for name in files)
-    imported = {n for n, f in files.items() if f["status"] == "imported"}
+    imported = {manager._export_key(n) for n, f in files.items() if f["status"] == "imported"}
     assert imported == KNOWN_EXPORT_FILES - {"session.csv", "dailycardiovascularage.csv"}
 
     # Names and counts only: no values from any file.
@@ -114,6 +116,8 @@ def test_report_lists_every_file(tmp_path, report_path, db_session, client):
     with db_session.get_bind().connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM sleep")).scalar() == 30
         assert conn.execute(text("SELECT COUNT(*) FROM tag")).scalar() > 0
+        hr_rows = files["heartrate_0.csv"]["rows"] + files["heartrate_1.csv"]["rows"]
+        assert conn.execute(text("SELECT COUNT(*) FROM heart_rate")).scalar() == hr_rows
 
     # ... and the API serves the report.
     res = client.get("/api/import/report")
@@ -160,6 +164,34 @@ def test_parse_directory_matches_names_case_insensitively(tmp_path, report_path,
     report = _by_name(json.loads(report_path.read_text()))
     assert report["DailySleep.csv"]["status"] == "imported"
     assert report["dailyreadiness.csv"]["status"] == "imported"
+
+
+def test_numbered_parts_are_imported_and_reported(tmp_path, report_path, db_session):
+    folder = tmp_path / "export"
+    folder.mkdir()
+    header = "timestamp;bpm;source;algorithm\n"
+    (folder / "heartrate_0.csv").write_text(
+        header + "2026-11-01T10:00:00+00:00;61;awake;a\n2026-11-01T10:05:00+00:00;63;awake;a\n")
+    (folder / "HeartRate_1.csv").write_text(header + "2026-11-01T10:10:00+00:00;64;awake;a\n")
+    (folder / "heartrate_extra.csv").write_text(header + "2026-11-01T10:15:00+00:00;65;awake;a\n")
+    (folder / "temperature.csv").write_text("timestamp;skin_temp\n2026-11-01T10:00:00+00:00;34.5\n")
+    OuraParser(db_session).parse_directory(str(folder))
+    with db_session.get_bind().connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM heart_rate")).scalar() == 3
+    report = _by_name(json.loads(report_path.read_text()))
+    assert report["heartrate_0.csv"] == {"name": "heartrate_0.csv", "rows": 2, "status": "imported",
+                                         "unused_columns": ["algorithm"]}
+    assert report["HeartRate_1.csv"]["status"] == "imported"
+    assert report["heartrate_extra.csv"]["status"] == "unknown"  # not a numbered part
+
+
+def test_export_folder_is_found_by_its_numbered_parts(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "dailysleep.csv").write_text("id;day;score\n")
+    for name in ("dailysleep.csv", "heartrate_0.csv", "heartrate_1.csv"):
+        (tmp_path / "b" / name).write_text("x\n")
+    assert OuraParser._find_export_dir(str(tmp_path)) == str(tmp_path / "b")
 
 
 def test_known_files_and_used_columns_agree():

@@ -59,6 +59,11 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
+def _iso_utc(dt: datetime) -> str:
+    """Like real exports, the high-frequency files carry UTC timestamps (sleep sessions are local)."""
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
 def _json_cell(value) -> str:
     """JSON in a ';' CSV cell, quoted the way Oura's export does (inner quotes doubled)."""
     text = json.dumps(value, separators=(", ", ": "))
@@ -407,33 +412,42 @@ def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict
                                            "size"], [["syn-ring", "stealth_black", "heritage", "2.9.21", "gen3",
                                                       f"{start}T09:00:00+00:00", 10]])
 
-    # High-frequency data only for the last 30 days (keeps ingestion fast)
-    hf_days = all_days[-30:]
+    # High-frequency data only from two weeks before the second illness on (keeps ingestion fast,
+    # and lets the raw-reading metrics build a baseline and see that illness).
+    hf_days = all_days[max(0, min(int(days * 0.75) - 14, days - 30)):]
     hr_rows, temp_rows, batt_rows, dstress_rows = [], [], [], []
+    temp_dev_by_day = {row[1]: row[3] for row in readiness_rows}
     for d in hf_days:
         night = nights[all_days.index(d)]
         for slot in range(7 * 12, 23 * 12):  # daytime, every 5 min
             ts = datetime.combine(d, time(0, 0), TZ) + timedelta(minutes=5 * slot)
             in_workout = states[all_days.index(d)].workout and 17.5 <= slot / 12 < 18.5
             bpm = int(rng.normal(128, 12)) if in_workout else int(rng.normal(72, 7))
-            hr_rows.append([_iso(ts), bpm, "workout" if in_workout else "awake"])
+            hr_rows.append([_iso_utc(ts), bpm, "workout" if in_workout else "awake"])
         for k, v in enumerate(night.hr):
             if v is not None:
-                hr_rows.append([_iso(night.bedtime_start + timedelta(minutes=5 * k)), int(v), "sleep"])
+                hr_rows.append([_iso_utc(night.bedtime_start + timedelta(minutes=5 * k)), int(v), "sleep"])
         for k in range(0, len(night.phases), 2):
-            temp_rows.append([_iso(night.bedtime_start + timedelta(minutes=5 * k)),
-                              round(float(34.6 + rng.normal(0, 0.15)), 2)])
+            # The night's planted temperature deviation shows up in the raw skin temperature too.
+            temp_rows.append([_iso_utc(night.bedtime_start + timedelta(minutes=5 * k)),
+                              round(float(34.6 + temp_dev_by_day.get(d.isoformat(), 0) + rng.normal(0, 0.1)), 2)])
         for h in range(0, 24, 2):
             ts = datetime.combine(d, time(h, 0), TZ)
             charging = h == 8
-            batt_rows.append([_iso(ts), int(max(5, 100 - (h * 3 + rng.integers(0, 5)) % 95)), charging, charging])
+            batt_rows.append([_iso_utc(ts), int(max(5, 100 - (h * 3 + rng.integers(0, 5)) % 95)), charging, charging])
         for q in range(9 * 4, 21 * 4):
             ts = datetime.combine(d, time(0, 0), TZ) + timedelta(minutes=15 * q)
-            dstress_rows.append([_iso(ts), int(max(0, rng.normal(30, 20))), int(max(0, rng.normal(25, 15)))])
-    files["heartrate.csv"] = _csv(["timestamp", "bpm", "source"], hr_rows)
+            dstress_rows.append([_iso_utc(ts), int(max(0, rng.normal(30, 20))), int(max(0, rng.normal(25, 15)))])
+    # Like real exports, the large heart-rate file comes in numbered parts.
+    half = len(hr_rows) // 2
+    files["heartrate_0.csv"] = _csv(["timestamp", "bpm", "source"], hr_rows[:half])
+    files["heartrate_1.csv"] = _csv(["timestamp", "bpm", "source"], hr_rows[half:])
     files["temperature.csv"] = _csv(["timestamp", "skin_temp"], temp_rows)
     files["ringbatterylevel.csv"] = _csv(["timestamp", "level", "charging", "in_charger"], batt_rows)
     files["daytimestress.csv"] = _csv(["timestamp", "stress_value", "recovery_value"], dstress_rows)
+    # One time zone for the whole period (Etc/GMT+5 is UTC-5, the zone of every local timestamp here).
+    files["timezone.csv"] = _csv(["timestamp", "identifier", "offset"],
+                                 [[_iso(datetime.combine(all_days[0], time(0, 0), TZ)), "Etc/GMT+5", -18000]])
     return files
 
 

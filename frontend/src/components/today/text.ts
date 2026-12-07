@@ -11,12 +11,25 @@ function joinNames(names: string[]): string {
 export function heroSentence(items: { kind: ScoreKind; score: number | null; where: VsUsual }[]): string {
     const scored = items.filter(i => i.score != null);
     if (!scored.length) return 'No scores for this day yet. They appear after your ring syncs.';
+    return usualSentence(scored.map(i => ({ name: SCORE_LABEL[i.kind].toLowerCase(), where: i.where })));
+}
+
+/**
+ * For a day without Oura's scores (e.g. an export without them): the same verdict from the
+ * ring's measurements. "Oura's scores aren't in your data for this day. From your measurements:
+ * HRV is above your usual; sleep time and resting heart rate are in their usual range."
+ */
+export function measuredSentence(items: { name: string; where: VsUsual }[]): string | null {
+    if (!items.some(i => i.where !== 'unknown')) return null;
+    return `Oura's scores aren't in your data for this day. From your measurements: ${usualSentence(items, false)}`;
+}
+
+function usualSentence(items: { name: string; where: VsUsual }[], capitalize = true): string {
     const groups: Record<'up' | 'down' | 'in', string[]> = { up: [], down: [], in: [] };
-    for (const i of scored) {
-        const name = SCORE_LABEL[i.kind].toLowerCase();
-        if (i.where === 'well-above' || i.where === 'above') groups.up.push(name);
-        else if (i.where === 'well-below' || i.where === 'below') groups.down.push(name);
-        else if (i.where === 'within') groups.in.push(name);
+    for (const i of items) {
+        if (i.where === 'well-above' || i.where === 'above') groups.up.push(i.name);
+        else if (i.where === 'well-below' || i.where === 'below') groups.down.push(i.name);
+        else if (i.where === 'within') groups.in.push(i.name);
     }
     const verb = (n: string[]) => (n.length > 1 ? 'are' : 'is');
     const clauses: string[] = [];
@@ -28,5 +41,5 @@ export function heroSentence(items: { kind: ScoreKind; score: number | null; whe
     }
     if (!clauses.length) return 'Your usual ranges appear after a week of data.';
     const text = clauses.join('; ');
-    return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+    return `${capitalize ? text.charAt(0).toUpperCase() : text.charAt(0)}${text.slice(1)}.`;
 }

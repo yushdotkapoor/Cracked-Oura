@@ -52,6 +52,9 @@ def _scores(category: str, table: str, keys: Dict[str, str]) -> List[Metric]:
     ]
 
 
+# Metrics on this pseudo-table are computed from raw readings by raw_metrics.load, not read from a column.
+RAW_TABLE = "raw"
+
 _METRICS: List[Metric] = [
     # --- Scores ---
     Metric("sleep.score", "Sleep score", "", "sleep", "sleep", "score", kind="score"),
@@ -111,6 +114,19 @@ _METRICS: List[Metric] = [
            "breathing_disturbance_index", higher_is_better=False),
     Metric("body.vascular_age", "Cardiovascular age", "years", "body", "cardiovascular_age", "vascular_age",
            higher_is_better=False),
+    # --- Computed by Cracked Oura from the ring's raw readings (see raw_metrics.py) ---
+    Metric("body.skin_temp", "Skin temperature (night)", "°C", "body", RAW_TABLE, "skin_temp",
+           higher_is_better=None, decimals=2,
+           description="Skin temperature during the main sleep (its warm plateau: the 95th percentile of the "
+                       "ring's raw readings)"),
+    Metric("body.skin_temp_deviation", "Skin temperature vs usual", "°C", "body", RAW_TABLE,
+           "skin_temp_deviation", higher_is_better=None, decimals=2,
+           description="Last night's skin temperature minus the median of the previous 28 nights, computed by "
+                       "Cracked Oura from raw readings"),
+    Metric("night.lowest_hr_raw", "Lowest heart rate (raw readings)", "bpm", "night", RAW_TABLE, "lowest_hr_raw",
+           higher_is_better=False,
+           description="Lowest 5-minute average heart rate during the main sleep, computed by Cracked Oura from "
+                       "the ring's raw heart-rate readings"),
     # --- Activity ---
     Metric("activity.steps", "Steps", "", "activity", "activity", "steps"),
     Metric("activity.active_calories", "Active calories", "kcal", "activity", "activity", "active_calories"),
@@ -238,6 +254,15 @@ def load_daily(metric_ids: Iterable[str], start: date, end: date, engine: Option
     with engine.connect() as conn:
         for table, ms in by_table.items():
             columns = {m.column for m in ms}
+            if table == RAW_TABLE:
+                from backend.src import raw_metrics
+
+                computed = raw_metrics.load(conn, columns, start, end)
+                for m in ms:
+                    values = computed.get(m.column)
+                    if values is not None and not values.empty:
+                        columns_out[m.id] = (pd.to_numeric(values, errors="coerce") * m.scale).round(max(m.decimals, 4))
+                continue
             if table == "sleep_session":
                 sql, params = _main_nights_sql(columns, start, end)
             else:

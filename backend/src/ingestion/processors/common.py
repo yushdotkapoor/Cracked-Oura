@@ -1,55 +1,53 @@
 import pandas as pd
 import uuid
 import logging
+from typing import Optional, Sequence, Union
 from backend.src.models import HeartRate, Temperature, RingConfiguration, Tag, CardiovascularAge, RingBattery
 from backend.src.ingestion.base import IngestionBase
 
 logger = logging.getLogger("CommonProcessor")
 
 class CommonProcessor(IngestionBase):
-    def process_heart_rate(self, file_path: str):
-        df = self._read_csv_robust(file_path)
-        if df is None or df.empty:
+    def _read_parts(self, paths: Union[str, Sequence[str]]) -> Optional[pd.DataFrame]:
+        """One file, or all numbered parts of one (heartrate_0.csv, heartrate_1.csv, ...), as one frame."""
+        frames = [df for df in (self._read_csv_robust(p) for p in ([paths] if isinstance(paths, str) else paths))
+                  if df is not None and not df.empty]
+        if not frames:
+            return None
+        return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+
+    def _readings(self, df: pd.DataFrame, value_column: str, numeric) -> pd.DataFrame:
+        """timestamp (local wall-clock time) and value columns, rows without either dropped."""
+        if "timestamp" not in df.columns or value_column not in df.columns:
+            return pd.DataFrame(columns=["timestamp", "value"])
+        out = pd.DataFrame({
+            "timestamp": self.tz.to_local_series(df["timestamp"]),
+            "value": numeric(df[value_column]),
+        }, index=df.index)
+        return out.dropna(subset=["timestamp", "value"]).drop_duplicates(subset="timestamp", keep="last")
+
+    def process_heart_rate(self, paths: Union[str, Sequence[str]]):
+        df = self._read_parts(paths)
+        if df is None:
             return
+        readings = self._readings(df, "bpm", lambda c: pd.to_numeric(c, errors="coerce").round())
+        source = df["source"].fillna("").astype(str) if "source" in df.columns else pd.Series("", index=df.index)
+        records = [
+            {"timestamp": ts.to_pydatetime(), "bpm": int(bpm), "source": src}
+            for ts, bpm, src in zip(readings["timestamp"], readings["value"], source.loc[readings.index])
+        ]
+        self._replace_readings(HeartRate, records)
 
-        records = []
-        for _, row in df.iterrows():
-            try:
-                bpm = self._parse_int(row.get('bpm'))
-                if bpm is None:
-                    continue
-                hr = HeartRate(
-                    timestamp=self._parse_datetime(row.get('timestamp')),
-                    bpm=bpm,
-                    source=row.get('source') or ''
-                )
-                records.append(hr)
-            except Exception as e:
-                continue
-        
-        self._batch_upsert(HeartRate, records, ['timestamp'])
-
-    def process_temperature(self, file_path: str):
-        df = self._read_csv_robust(file_path)
-        if df is None or df.empty:
+    def process_temperature(self, paths: Union[str, Sequence[str]]):
+        df = self._read_parts(paths)
+        if df is None:
             return
-
-        records = []
-        for _, row in df.iterrows():
-            try:
-                skin_temp = self._parse_float(row.get('skin_temp'))
-                if skin_temp is None:
-                    continue
-
-                temp = Temperature(
-                    timestamp=self._parse_datetime(row.get('timestamp')),
-                    skin_temp=skin_temp
-                )
-                records.append(temp)
-            except Exception:
-                continue
-        
-        self._batch_upsert(Temperature, records, ['timestamp'])
+        readings = self._readings(df, "skin_temp", lambda c: pd.to_numeric(c, errors="coerce"))
+        records = [
+            {"timestamp": ts.to_pydatetime(), "skin_temp": float(v)}
+            for ts, v in zip(readings["timestamp"], readings["value"])
+        ]
+        self._replace_readings(Temperature, records)
 
     def process_ring_battery(self, df: pd.DataFrame):
         records = []
@@ -61,11 +59,12 @@ class CommonProcessor(IngestionBase):
                     charging=bool(self._parse_int(row.get('charging'))),
                     in_charger=bool(self._parse_int(row.get('in_charger')))
                 )
-                records.append(batt)
+                if batt.timestamp is not None:
+                    records.append(batt)
             except Exception:
                 pass
-        
-        self._batch_upsert(RingBattery, records, ['timestamp'])
+
+        self._replace_readings(RingBattery, records)
 
     def process_ring_configuration(self, df: pd.DataFrame):
         records = []
