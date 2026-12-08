@@ -1,6 +1,8 @@
 from typing import Optional
 from datetime import date, datetime
-from sqlalchemy import String, Float, Date, DateTime, JSON, Text, Integer, Boolean
+from sqlalchemy import (
+    BigInteger, Boolean, Date, DateTime, Float, Index, Integer, JSON, LargeBinary, String, Text, UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
@@ -157,12 +159,15 @@ class HeartRate(Base):
     timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
     bpm: Mapped[int] = mapped_column(Integer)
     source: Mapped[str] = mapped_column(String)
+    # The ring_device.id whose decoder wrote the row; null for rows from an Oura export.
+    ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
 
 class Temperature(Base):
     __tablename__ = "temperature"
 
     timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
     skin_temp: Mapped[float] = mapped_column(Float)
+    ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
 
 class RingBattery(Base):
     __tablename__ = "ring_battery"
@@ -171,6 +176,7 @@ class RingBattery(Base):
     level: Mapped[int] = mapped_column(Integer)
     charging: Mapped[bool] = mapped_column(Boolean)
     in_charger: Mapped[bool] = mapped_column(Boolean)
+    ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
 
 # --- Metadata ---
 
@@ -198,3 +204,153 @@ class CardiovascularAge(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     day: Mapped[date] = mapped_column(Date, unique=True, index=True)
     vascular_age: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+# --- Ring upload (raw store and decoder bookkeeping) ---
+#
+# Instants are BigInteger Unix milliseconds named *_ms; DateTime columns hold naive local time in
+# SQLAlchemy's text form, which raw sqlite3 writers produce with ring.db.sql_datetime. No foreign
+# keys are declared, as in the rest of this file. Columns with a default also carry a server
+# default, because ring code writes these tables through raw sqlite3 (ring.db), which never applies
+# SQLAlchemy's Python-side defaults. ring_device, ring_upload_batch and ring_record use SQLite's
+# AUTOINCREMENT, so an id is never handed out twice: ring_id on the reading tables, batch_pk and
+# last_batch_pk all refer to these ids.
+
+
+class RingDevice(Base):
+    __tablename__ = "ring_device"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    serial: Mapped[str] = mapped_column(String, nullable=False, unique=True, index=True)  # ^[A-Za-z0-9]{1,32}$
+    hardware_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    firmware_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    bootloader_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    api_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # server clock at authorisation
+    registered_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    cutover_utc_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # start of the interval
+    cutover_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # same instant, local
+    # The cutover registration computed before the bound of the newest export reading moved it later
+    # (amendment 3 C3-A4); null when the bound did not move it.
+    cutover_clamped_from_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    end_utc_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # null = open interval
+    end_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # same instant, local
+    battery_percent: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    battery_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+
+
+class RingUploadBatch(Base):
+    __tablename__ = "ring_upload_batch"
+    __table_args__ = (
+        Index("ix_ring_batch_ring", "ring_id", "id"),
+        Index("ix_ring_batch_session", "session_id", "session_seq"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)  # server order of arrival
+    batch_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(String, nullable=False)  # the id in ring_devices.json
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    final: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    captured_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # client's clock; diagnosis only
+    received_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # server clock: the records' seen time
+    record_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_ring_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # null when no records
+    body_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    cursor_start_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # diagnosis only
+    cursor_end_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # diagnosis only
+    # The whole header. No default: a missing header fails, and none_as_null makes an explicit None fail
+    # too (plain JSON would store the text 'null', which NOT NULL accepts).
+    header: Mapped[dict] = mapped_column(JSON(none_as_null=True), nullable=False)
+
+
+class RingRecord(Base):
+    """The raw store. Rows are never updated and never deleted."""
+
+    __tablename__ = "ring_record"
+    __table_args__ = (
+        UniqueConstraint("ring_id", "tag", "ring_ms", "body", name="uq_ring_record_identity"),
+        Index("ix_ring_record_batch", "batch_pk", "seq"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    tag: Mapped[int] = mapped_column(Integer, nullable=False)
+    ring_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    body: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    ctl: Mapped[int] = mapped_column(Integer, nullable=False)
+    flags: Mapped[int] = mapped_column(Integer, nullable=False)
+    batch_pk: Mapped[int] = mapped_column(Integer, nullable=False)  # the batch that inserted it
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)  # index in that batch
+
+
+class RingPhoneAnchor(Base):
+    __tablename__ = "ring_phone_anchor"
+    __table_args__ = (UniqueConstraint("ring_id", "ring_ms", "unix_ms", name="uq_ring_phone_anchor_identity"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    batch_pk: Mapped[int] = mapped_column(Integer, nullable=False)
+    ring_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    unix_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class RingTimezone(Base):
+    __tablename__ = "ring_timezone"
+    __table_args__ = (UniqueConstraint("ring_id", "at_ms", name="uq_ring_timezone_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tz_name: Mapped[str] = mapped_column(String, nullable=False)  # as sent; may be unknown to the server
+    utc_offset_s: Mapped[int] = mapped_column(Integer, nullable=False)
+    device_id: Mapped[str] = mapped_column(String, nullable=False)
+    batch_pk: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+class RingDecodeState(Base):
+    __tablename__ = "ring_decode_state"
+
+    ring_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    decoder_version: Mapped[int] = mapped_column(Integer, nullable=False)  # 0 = never decoded
+    pending: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    last_batch_pk: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    redecode_from_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    fail_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_try_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    # chunk start date -> {"fails": int, "next_try_at_ms": int, "error": class name}
+    failed_chunks: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default="{}")
+    last_run_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    last_ok_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # class name only, or "busy"
+    undated_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    outside_interval_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    approx_dated_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    collided_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # chunk start date -> rows that chunk's last emission did not insert; collided_rows is always the sum of
+    # its values, both written in the chunk's transaction (amendment 3 C3-D1, C3-F2)
+    collided_by_chunk: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default="{}")
+    zone_data_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # amendment 3 C3-F2
+    # 0x76 bedtime records whose window bounds could not be dated (amendment 10 F-4) / that lie far from their
+    # window (amendment 10 section P item 2, approved by the Project Agent): record counters like undated_records
+    undated_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    far_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Re-decode requests made for this ring; it only grows, so a request that writes the value already being
+    # served is not lost (decided by the Project Agent from the amendment 3 check, finding H1; amendment 14).
+    # WP1a adds the column only: WP1, WP4 and WP3p write it.
+    redecode_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    ambiguous_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    lock_stops: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class RingDecodeError(Base):
+    __tablename__ = "ring_decode_error"
+
+    record_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    decoder_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    error: Mapped[str] = mapped_column(String, nullable=False)  # exception class name only
