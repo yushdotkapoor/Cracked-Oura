@@ -112,7 +112,9 @@ def _valid_state(data: Any) -> bool:
     or for cert_sha1, first_used_at and revoked_at a string or null. Anything else is a malformed file
     (fail closed), so no reader ever meets, say, a name that is a number.
     """
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("devices"), dict):
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), dict):
+        return False
+    if type(data.get("version")) is not int or data["version"] != VERSION:  # not true, not 1.0
         return False
     for device_id, entry in data["devices"].items():
         if not isinstance(device_id, str) or not isinstance(entry, dict) or not _ENTRY_KEYS <= entry.keys():

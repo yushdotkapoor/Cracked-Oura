@@ -503,10 +503,18 @@ def test_the_bundle_has_exactly_the_six_fields_and_no_passphrase(env, capsys, pk
     assert str(path) in out
 
 
-def test_the_bundle_base_url_drops_a_trailing_slash(env, capsys, pki):
-    assert _run(capsys, *_bundle_args(pki, **{"--url": "https://10.0.0.5:27443/"}))[0] == 0
+@pytest.mark.parametrize("url, base_url", [
+    ("https://10.0.0.5:27443/", "https://10.0.0.5:27443"),
+    ("https://oura.example.net", "https://oura.example.net"),
+    ("HTTPS://Oura.Example.NET:8443", "https://Oura.Example.NET:8443"),
+    ("https://[::1]:8443", "https://[::1]:8443"),
+    ("https://[2001:db8::7]", "https://[2001:db8::7]"),
+    ("https://a-b.c0.example:65535", "https://a-b.c0.example:65535"),
+])
+def test_the_bundle_base_url(env, capsys, pki, url, base_url):
+    assert _run(capsys, *_bundle_args(pki, **{"--url": url}))[0] == 0
     bundle = json.loads((pki / "out" / "phone.ouraring").read_text())
-    assert bundle["base_url"] == "https://10.0.0.5:27443"
+    assert bundle["base_url"] == base_url
 
 
 @pytest.mark.parametrize("changes", [
@@ -520,6 +528,27 @@ def test_the_bundle_base_url_drops_a_trailing_slash(env, capsys, pki):
     {"--url": "oura.example.net:8443"},
     {"--url": "https://oura.exa mple.net"},
     {"--url": "https://oura.example.net\n:8443"},
+    {"--url": "https://oura.example.net:"},          # an empty port
+    {"--url": "https://oura.example.net:08443"},     # a leading zero
+    {"--url": "https://oura.example.net:0"},
+    {"--url": "https://oura.example.net:65536"},
+    {"--url": "https://oura.example.net:84a3"},
+    {"--url": "https://-oura.example.net:8443"},     # a label starting with '-'
+    {"--url": "https://oura.-example.net:8443"},
+    {"--url": "https://oura-.example.net:8443"},
+    {"--url": "https://oura\\x.example.net:8443"},  # a backslash
+    {"--url": "https://oura.example.net\\:8443"},
+    {"--url": "https://oura_x.example.net:8443"},
+    {"--url": "https://oura..example.net:8443"},
+    {"--url": "https://oura.example.net.:8443"},
+    {"--url": "https://:8443"},
+    {"--url": "https://010.0.0.5:8443"},
+    {"--url": "https://256.0.0.1:8443"},
+    {"--url": "https://::1:8443"},
+    {"--url": "https://[::1:8443"},
+    {"--url": "https://[::1]8443"},
+    {"--url": "https://[fe80::1%eth0]:8443"},
+    {"--url": "https://[oura.example.net]:8443"},
     {"--ca": "CA_KEY"},          # the CA's private key instead of its certificate
     {"--ca": "CA_AND_KEY"},      # a certificate followed by a key
     {"--ca": "TWO_CERTS"},
@@ -715,3 +744,22 @@ def test_set_key_when_another_key_was_stored_while_the_owner_typed(env, prompts,
     assert code == 1 and "meantime" in err and "--replace" in err
     assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex()]
     _assert_no_material(out + err, KEY_A, KEY_B)
+
+
+def test_set_key_replace_with_the_stored_key_replaces_nothing_and_says_so(env, prompts, capsys):
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    before = _keys_file(env).read_bytes()
+    prompts.secret = [KEY_A.hex(), KEY_A.hex()]
+    code, out, err = _run(capsys, "set-key", SERIAL, "--replace")
+    assert code == 0
+    assert "previous" not in out and "replaced" not in out
+    assert _keys_file(env).read_bytes() == before
+    _assert_no_material(out + err, KEY_A)
+
+
+def test_set_key_replace_names_the_key_it_moved(env, prompts, capsys):
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    prompts.secret = [KEY_B.hex(), KEY_B.hex()]
+    code, out, _ = _run(capsys, "set-key", SERIAL, "--replace")
+    assert code == 0
+    assert f"replaced (fingerprint {keys.fingerprint(KEY_A)})" in out

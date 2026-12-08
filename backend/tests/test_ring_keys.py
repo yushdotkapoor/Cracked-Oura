@@ -443,6 +443,7 @@ def _bad_previous(**changes):
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff\xfe", b"[]", b"null", b'{"version": 2, "rings": {}}', b'{"version": 1, "rings": []}',
     b'{"version": 1}', b"[" * 100000,
+    b'{"version": true, "rings": {}}', b'{"version": 1.0, "rings": {}}', b'{"version": "1", "rings": {}}',
     json.dumps(_valid_file(key_hex=KEY_A.hex().upper())).encode(),
     json.dumps(_valid_file(key_hex=KEY_A.hex()[:-1])).encode(),
     json.dumps(_valid_file(key_hex=7)).encode(),
@@ -829,3 +830,10 @@ def test_a_symlinked_key_file_is_refused_and_its_target_not_changed(env, tmp_pat
     assert _file(env).is_symlink()
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert json.loads(target.read_text()) == _valid_file()
+
+
+def test_replace_returns_the_fingerprint_of_the_key_it_moved(env):
+    assert keys.replace(SERIAL, KEY_A) is None          # nothing was stored
+    assert keys.replace(SERIAL, KEY_A) is None          # the same key: nothing moved
+    assert keys.replace(SERIAL, KEY_B) == keys.fingerprint(KEY_A)
+    assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex(), KEY_A.hex()]

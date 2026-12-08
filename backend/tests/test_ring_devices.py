@@ -308,6 +308,7 @@ def test_verify_sees_a_revocation_written_by_another_process(scratch):
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff\xfe", b"[]", b'{"version": 2, "devices": {}}', b'{"version": 1, "devices": []}',
     b'{"version": 1, "devices": {"abcd1234": {"name": "x"}}}',
+    b'{"version": true, "devices": {}}', b'{"version": 1.0, "devices": {}}', b'{"version": "1", "devices": {}}',
 ])
 def test_an_unreadable_file_fails_closed_and_is_not_overwritten(scratch, content):
     device_id, token = devices.create_device("phone")

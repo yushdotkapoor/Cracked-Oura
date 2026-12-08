@@ -213,7 +213,9 @@ def _valid_entry(entry: Any) -> bool:
 
 def _valid_state(data: Any) -> bool:
     """True when `data` has the shape of the file, with every field of its type and form."""
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("rings"), dict):
+    if not isinstance(data, dict) or not isinstance(data.get("rings"), dict):
+        return False
+    if type(data.get("version")) is not int or data["version"] != VERSION:  # not true, not 1.0
         return False
     return all(SERIAL_RE.fullmatch(serial) and _valid_entry(entry) for serial, entry in data["rings"].items())
 
@@ -398,33 +400,38 @@ def escrow(serial: str, key: bytes, device_id: str) -> None:
                     _hash_of_hex(key_hex)[:FINGERPRINT_LENGTH])
 
 
-def replace(serial: str, key: bytes) -> None:
+def replace(serial: str, key: bytes) -> Optional[str]:
     """
     For `cli ring set-key --replace` only. Stores `key` for `serial`; a different key stored before
     moves to "previous" with its set_at and the time it was replaced. The new key starts unverified
     and without a confirmed offline copy. The same key again changes nothing.
+
+    Returns the fingerprint of the key moved to "previous", or None when none was (no key was stored,
+    or it was this key).
     """
     serial = _check_serial(serial)
     key_hex = _key_hex(key)
 
-    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[bool, Optional[str]], bool]:
         now_ms = _now_ms()
         entry = data["rings"].get(serial)
         if entry is None:
             data["rings"][serial] = _new_entry(key_hex, CLI_DEVICE_ID, now_ms)
-            return True, True
+            return (True, None), True
         if _same_key(entry["key_hex"], key_hex):
-            return False, False
+            return (False, None), False
         new = _new_entry(key_hex, CLI_DEVICE_ID, now_ms)
         new["previous"] = list(entry["previous"]) + [
             {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "replaced_at": _iso_from_ms(now_ms)},
         ]
         data["rings"][serial] = new
-        return True, True
+        return (True, _hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH]), True
 
-    if _mutate(apply):
+    changed, replaced = _mutate(apply)
+    if changed:
         logger.info("The key of ring %s was set from the command line (fingerprint %s).", serial,
                     _hash_of_hex(key_hex)[:FINGERPRINT_LENGTH])
+    return replaced
 
 
 def mark_verified(serial: str, key_sha256: str, offline_copy_confirmed: bool) -> None:
