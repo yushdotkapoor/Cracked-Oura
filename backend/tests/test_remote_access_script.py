@@ -538,7 +538,10 @@ def test_add_app_writes_certificate_token_and_bundle(box):
     assert str(bundle_path) in out and str(devices / "test1.password") in out
     assert f"sudo {box.script('new')} install" in out
     assert f"rm -r {bundle_dir}" in out and "iCloud" in out
-    for secret in (bundle["token"], bundle["token"].split("_")[-1], password):
+    # The secret half of the token is base64url and may itself hold "_": split off the two known parts only.
+    token_secret = bundle["token"].split("_", 2)[2]
+    assert len(token_secret) == 43
+    for secret in (bundle["token"], token_secret, password):
         assert secret not in done.stdout + done.stderr
         assert all(secret not in arg for arg in calls[0]["argv"])
     assert "cor1_" not in done.stdout + done.stderr
