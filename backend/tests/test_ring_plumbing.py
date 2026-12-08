@@ -355,29 +355,62 @@ OLDER_WP1A_ROWS = (
 )
 
 
-def _older_wp1a_database(path):
-    """A database as the 401bfc8 build left it: main's tables and rows, the ring_id columns its run_migrations
-    added, its ring tables, and ring rows."""
+# The eight columns added to WP1a's tables since v3 (amendment 14 section 2), as the design declares them:
+# column -> (type, NOT NULL, default as PRAGMA table_info shows it).
+LATER_COLUMNS = {
+    "ring_decode_state.ambiguous_records": ("INTEGER", 1, "'0'"),
+    "ring_decode_state.lock_stops": ("INTEGER", 1, "'0'"),
+    "ring_decode_state.collided_by_chunk": ("JSON", 1, "'{}'"),
+    "ring_decode_state.zone_data_version": ("VARCHAR", 0, None),
+    "ring_decode_state.undated_windows": ("INTEGER", 1, "'0'"),
+    "ring_decode_state.far_windows": ("INTEGER", 1, "'0'"),
+    "ring_decode_state.redecode_requests": ("INTEGER", 1, "'0'"),
+    "ring_device.cutover_clamped_from_ms": ("BIGINT", 0, None),
+}
+# 401bfc8 already had the two counters of amendment 1 D1-1; a build to v3 alone had none of the eight.
+_A1_COUNTERS = {"ring_decode_state.ambiguous_records", "ring_decode_state.lock_stops"}
+OLDER_BUILDS = {"401bfc8": set(LATER_COLUMNS) - _A1_COUNTERS, "v3": set(LATER_COLUMNS)}
+
+
+def _older_wp1a_database(path, build="401bfc8"):
+    """A database as an older WP1a build left it: main's tables and rows, the ring_id columns its
+    run_migrations added, its ring tables, and ring rows. "401bfc8" is that build; "v3" is the same without the
+    two counters of amendment 1, so it lacks all eight later columns."""
+    schema, rows = OLDER_WP1A_RING_SCHEMA, OLDER_WP1A_ROWS
+    if build == "v3":
+        counters = ", ambiguous_records INTEGER DEFAULT '0' NOT NULL, lock_stops INTEGER DEFAULT '0' NOT NULL"
+        assert sum(counters in ddl for ddl in schema) == 1
+        schema = tuple(ddl.replace(counters, "") for ddl in schema)
+        state_row = ("INSERT INTO ring_decode_state (ring_id, decoder_version, pending, collided_rows, "
+                     "ambiguous_records, lock_stops) VALUES (1, 3, 0, 2, 1, 4)")
+        assert state_row in rows
+        rows = tuple("INSERT INTO ring_decode_state (ring_id, decoder_version, pending, collided_rows) "
+                     "VALUES (1, 3, 0, 2)" if sql == state_row else sql for sql in rows)
     engine = _main_database(path)
     with engine.begin() as conn:
         for table in ("heart_rate", "temperature", "ring_battery"):
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN ring_id INTEGER"))
-        for sql in OLDER_WP1A_RING_SCHEMA + OLDER_WP1A_ROWS:
+        for sql in schema + rows:
             conn.execute(text(sql))
     return engine
 
 
-def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
+@pytest.mark.parametrize("build", sorted(OLDER_BUILDS))
+def test_database_from_an_older_wp1a_build_upgrades_without_loss(build, tmp_path):
     """
     WP1a adds no migration of its own: its tables are made whole by create_all, which is what happens to every
     database made by main (the test above). A database from an older WP1a build already has the ring tables, so
-    run_migrations adds the columns they lack by its general rule: nullable, without a default. Such a database
-    upgrades without error and loses nothing, but there the NOT NULL columns added since are nullable and read
-    NULL in its existing rows.
+    run_migrations adds the columns they lack. A NOT NULL column with a literal server default arrives as
+    NOT NULL DEFAULT <literal> and its existing rows read the default (amendment 14 section 2, FIX1); a nullable
+    column arrives nullable and reads NULL. The upgraded tables are declared as D1 says, like fresh ones.
     """
-    engine = _older_wp1a_database(tmp_path / "older.db")
+    engine = _older_wp1a_database(tmp_path / "older.db", build)
+    missing = OLDER_BUILDS[build]
     tables = set(inspect(engine).get_table_names())
     old_info = {t: _table_info(engine, t) for t in tables}
+    for name in LATER_COLUMNS:
+        table, column = name.split(".")
+        assert (column not in {c[1] for c in old_info[table]}) == (name in missing), name
     old_rows = _dump(engine, tables)
     with engine.connect() as conn:
         old_sequence = sorted(tuple(r) for r in conn.execute(text("SELECT name, seq FROM sqlite_sequence")))
@@ -388,10 +421,7 @@ def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
     result = run_migrations(engine)
 
     assert result["errors"] == [] and result["created_tables"] == []
-    assert set(result["added_columns"]) == {
-        "ring_device.cutover_clamped_from_ms", "ring_decode_state.collided_by_chunk",
-        "ring_decode_state.zone_data_version", "ring_decode_state.undated_windows", "ring_decode_state.far_windows",
-        "ring_decode_state.redecode_requests"}
+    assert set(result["added_columns"]) == missing
     assert set(inspect(engine).get_table_names()) == tables
     new_rows = _dump(engine, tables)
     for table in tables:
@@ -402,16 +432,43 @@ def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
     with engine.connect() as conn:
         assert sorted(tuple(r) for r in conn.execute(text("SELECT name, seq FROM sqlite_sequence"))) == old_sequence
 
-    # The added columns, by run_migrations' rule: nullable, no default, NULL in the existing row.
-    added = _table_info(engine, "ring_decode_state")[len(old_info["ring_decode_state"]):]
-    assert [(c[1], c[2], c[3], c[4]) for c in added] == [
-        ("collided_by_chunk", "JSON", 0, None), ("zone_data_version", "VARCHAR", 0, None),
-        ("undated_windows", "INTEGER", 0, None), ("far_windows", "INTEGER", 0, None),
-        ("redecode_requests", "INTEGER", 0, None)]
+    # Each added column is declared as the design says: type, NOT NULL and default.
+    for table in ("ring_decode_state", "ring_device"):
+        added = {f"{table}.{c[1]}": (c[2], c[3], c[4]) for c in _table_info(engine, table)[len(old_info[table]):]}
+        assert added == {name: spec for name, spec in LATER_COLUMNS.items()
+                         if name in missing and name.startswith(table + ".")}
+    _assert_d1_schema(engine)  # so the upgraded ring tables equal freshly created ones, column for column
+
+    # The existing row took the defaults, as an integer 0 and the text '{}'; its own values are kept.
+    columns = ("collided_rows", "ambiguous_records", "lock_stops", "collided_by_chunk", "zone_data_version",
+               "undated_windows", "far_windows", "redecode_requests")
+    select_list = ", ".join(f"{c}, typeof({c})" for c in columns)
     with engine.connect() as conn:
-        row = conn.execute(text("SELECT collided_rows, lock_stops, collided_by_chunk, undated_windows, far_windows, "
-                                "redecode_requests FROM ring_decode_state WHERE ring_id = 1")).one()
-    assert tuple(row) == (2, 4, None, None, None, None)
+        row = tuple(conn.execute(text(f"SELECT {select_list} FROM ring_decode_state WHERE ring_id = 1")).one())
+        clamped = conn.execute(text("SELECT cutover_clamped_from_ms FROM ring_device")).scalars().all()
+    counters = (0, "integer", 0, "integer") if build == "v3" else (1, "integer", 4, "integer")
+    assert row == (2, "integer") + counters + ("{}", "text", None, "null", 0, "integer", 0, "integer", 0, "integer")
+    assert clamped == [None]
+    with Session(engine) as session:  # and the ORM reads them as the models' types
+        state = session.get(RingDecodeState, 1)
+        assert (state.collided_by_chunk, state.undated_windows, state.far_windows, state.redecode_requests,
+                state.zone_data_version) == ({}, 0, 0, 0, None)
+        assert (state.ambiguous_records, state.lock_stops) == ((0, 0) if build == "v3" else (1, 4))
+
+    # NOT NULL holds on the upgraded table, and a row written without the columns gets the defaults.
+    for name in sorted(missing):
+        table, column = name.split(".")
+        if not LATER_COLUMNS[name][1]:
+            continue
+        with engine.connect() as conn:
+            with pytest.raises(IntegrityError, match="NOT NULL"):
+                conn.execute(text(f"UPDATE {table} SET {column} = NULL"))
+            conn.rollback()
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (2, 0, 1)"))
+        row = conn.execute(text(f"SELECT {', '.join(columns)} FROM ring_decode_state WHERE ring_id = 2")).one()
+        assert tuple(row) == (0, 0, 0, "{}", None, 0, 0, 0)
+        conn.execute(text("DELETE FROM ring_decode_state WHERE ring_id = 2"))
 
     # A second start changes nothing.
     again = run_migrations(engine)

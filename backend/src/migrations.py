@@ -6,8 +6,10 @@ older version keeps its old tables. This module brings such a database up to dat
 touching the data:
 
 - creates missing tables (`create_all`),
-- adds columns that the models have and the table lacks (`ALTER TABLE ... ADD COLUMN`, always
-  nullable: SQLite can't add a NOT NULL column without a default),
+- adds columns that the models have and the table lacks (`ALTER TABLE ... ADD COLUMN`). A column
+  that is NOT NULL and has a literal server default is added as `NOT NULL DEFAULT <literal>`, as
+  `create_all` would have made it; every other column is added nullable and without a default
+  (SQLite can't add a NOT NULL column without a default),
 - creates missing indexes (the models' indexes plus EXTRA_INDEXES),
 - runs numbered data steps (STEPS) the database hasn't had yet and records the version in
   `schema_meta`.
@@ -21,7 +23,7 @@ import logging
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
-from sqlalchemy import inspect, text
+from sqlalchemy import Column, DefaultClause, inspect, text
 from sqlalchemy.engine import Connection, Engine
 
 from .models import Base
@@ -79,6 +81,28 @@ def _existing_columns(conn: Connection, table: str) -> set:
     return {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))}
 
 
+def _literal_default(col: Column) -> Optional[str]:
+    """
+    The SQL string literal of the column's server default, or None when the column must be added the
+    old way (nullable, no default).
+
+    Only a NOT NULL column whose server default is a plain string (`server_default="0"`) qualifies.
+    SQLAlchemy writes such a default into CREATE TABLE as a quoted string literal (DEFAULT '0'), so the
+    upgraded table ends up declared like a freshly created one. An SQL expression (`text("...")`,
+    `func.now()`), a computed or identity column and a Python-side `default=` are left alone: SQLite
+    refuses a non-constant default in ADD COLUMN, and a Python default never reaches the schema.
+    """
+    if col.nullable:
+        return None
+    default = col.server_default
+    if type(default) is not DefaultClause or type(default.arg) is not str:
+        return None
+    value = default.arg
+    if "\x00" in value:
+        return None  # cannot be written inside an SQL string literal
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _add_missing_columns(engine: Engine, result: dict) -> None:
     with engine.connect() as conn:
         tables = set(inspect(conn).get_table_names())
@@ -98,11 +122,17 @@ def _add_missing_columns(engine: Engine, result: dict) -> None:
             continue
         col_type = col.type.compile(dialect=engine.dialect)
         ddl = f"ALTER TABLE {_quote(engine, table.name)} ADD COLUMN {_quote(engine, col.name)} {col_type}"
+        default = _literal_default(col)
         try:
             with engine.begin() as conn:
-                conn.execute(text(ddl))
+                if default is None:
+                    conn.execute(text(ddl))
+                else:
+                    # Existing rows take the default. Sent as written: text() would read a colon inside
+                    # the literal as a bind parameter.
+                    conn.exec_driver_sql(f"{ddl} NOT NULL DEFAULT {default}")
             result["added_columns"].append(name)
-            if not col.nullable:
+            if not col.nullable and default is None:
                 logger.info("Added %s as nullable (rows from older versions have no value).", name)
         except Exception as e:  # noqa: BLE001 - keep starting up; logged
             logger.warning("Could not add column %s: %s", name, e.__class__.__name__)

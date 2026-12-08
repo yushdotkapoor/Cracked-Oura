@@ -1,13 +1,22 @@
 """Schema migrations: older databases gain the new columns and indexes, data stays intact."""
+import hashlib
+import subprocess
+import types
 from datetime import date
+from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import (
+    JSON, Column, Computed, FetchedValue, Integer, MetaData, String, Table, create_engine, event, func, inspect, text,
+)
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.src import migrations
 from backend.src.migrations import SCHEMA_VERSION, get_schema_version, run_migrations
 from backend.src.models import Base, SleepSession
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _engine(path):
@@ -159,6 +168,191 @@ def test_a_failing_step_is_retried_next_start(tmp_path, monkeypatch):
     assert result["version"] == 0
     monkeypatch.setattr(migrations, "STEPS", {2: lambda conn: None})
     assert run_migrations(engine)["version"] == 2
+
+
+# --- Columns added to an existing table ---------------------------------------------------------
+
+
+def _alter_statements(engine, run):
+    """The ALTER TABLE statements `run` sends to the database, as the driver receives them, in order."""
+    seen = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("ALTER TABLE"):
+            seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        run()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    return seen
+
+
+def _models_at(commit):
+    """The declarative Base of backend/src/models.py as it was at `commit`, read from git."""
+    try:
+        shown = subprocess.run(["git", "show", f"{commit}:backend/src/models.py"], cwd=REPO_ROOT,
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pytest.skip("git is not available")
+    if shown.returncode != 0:
+        pytest.skip(f"commit {commit} is not in this checkout")
+    module = types.ModuleType(f"models_at_{commit}")
+    exec(compile(shown.stdout, f"{commit}:backend/src/models.py", "exec"), module.__dict__)
+    return module.Base
+
+
+# Recorded with migrations.py as it was before literal defaults were added (6a20a80), by this same test.
+MAIN_3BFBBF8_ALTERS = 106
+MAIN_3BFBBF8_ALTERS_SHA256 = "94d8b8887b72e49829eadbeea973b15f25d65d2c66a51b8c3167c9d1571f9c0c"
+
+
+def test_ddl_for_the_models_of_3bfbbf8_is_byte_identical(tmp_path, monkeypatch):
+    # Every table of main's models at 3bfbbf8 exists with its key columns only, so run_migrations has to add
+    # every other column of every table. None of them has a server default: the statements must be exactly
+    # the ones the older migrations.py sent.
+    old_base = _models_at("3bfbbf8")
+    assert not any(c.server_default is not None for t in old_base.metadata.sorted_tables for c in t.columns)
+    engine = _engine(tmp_path / "keys_only.db")
+    keys_only = MetaData()
+    for table in old_base.metadata.sorted_tables:
+        Table(table.name, keys_only, *(Column(c.name, c.type, primary_key=True) for c in table.primary_key))
+    keys_only.create_all(engine)
+    monkeypatch.setattr(migrations, "Base", old_base)
+    result = {}
+
+    statements = _alter_statements(engine, lambda: result.update(run_migrations(engine)))
+
+    assert result["errors"] == []
+    expected = [f"{t.name}.{c.name}" for t in old_base.metadata.sorted_tables for c in t.columns if not c.primary_key]
+    assert result["added_columns"] == expected and len(statements) == len(expected) == MAIN_3BFBBF8_ALTERS
+    assert not any("DEFAULT" in ddl or "NOT NULL" in ddl for ddl in statements)
+    assert statements[0] == "ALTER TABLE activity ADD COLUMN day DATE"
+    assert hashlib.sha256("\n".join(statements).encode()).hexdigest() == MAIN_3BFBBF8_ALTERS_SHA256
+    info = _rows(engine, "PRAGMA table_info(heart_rate)")  # NOT NULL in the models, still added nullable
+    assert [(c[1], c[3], c[4]) for c in info if not c[5]] == [("bpm", 0, None), ("source", 0, None)]
+
+
+# Literal server defaults that must arrive as the same text, whatever they hold.
+LITERALS = {
+    "plain": "0", "object": "{}", "empty": "", "quote": "it's", "quotes": "''", "double": 'say "hi"',
+    "colon": "a :name b", "percent": "100%s", "mark": "?", "inject": "x'); DROP TABLE thing; --",
+    "backslash": "a\\b", "newline": "a\nb", "accent": "café", "number": "-12.5",
+}
+
+
+def _thing_database(path):
+    engine = _engine(path)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE thing (id INTEGER NOT NULL PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE other (id INTEGER NOT NULL PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO thing VALUES (1), (2)"))
+        conn.execute(text("INSERT INTO other VALUES (7)"))
+    return engine
+
+
+def _use_models(monkeypatch, *columns):
+    metadata = MetaData()
+    Table("thing", metadata, Column("id", Integer, primary_key=True), *columns)
+    Table("other", metadata, Column("id", Integer, primary_key=True))
+    monkeypatch.setattr(migrations, "Base", types.SimpleNamespace(metadata=metadata))
+    return metadata
+
+
+def test_not_null_columns_with_a_literal_default_are_added_not_null_with_it(tmp_path, monkeypatch):
+    engine = _thing_database(tmp_path / "literal.db")
+    _use_models(monkeypatch,
+                Column("count", Integer, nullable=False, server_default="0"),
+                Column("doc", JSON, nullable=False, server_default="{}"),
+                *(Column(name, String, nullable=False, server_default=value) for name, value in LITERALS.items()))
+    result = {}
+
+    statements = _alter_statements(engine, lambda: result.update(run_migrations(engine)))
+
+    assert result["errors"] == []
+    assert result["added_columns"] == ["thing.count", "thing.doc"] + [f"thing.{name}" for name in LITERALS]
+    assert statements[:2] == ["ALTER TABLE thing ADD COLUMN count INTEGER NOT NULL DEFAULT '0'",
+                              "ALTER TABLE thing ADD COLUMN doc JSON NOT NULL DEFAULT '{}'"]
+    assert "ALTER TABLE thing ADD COLUMN quote VARCHAR NOT NULL DEFAULT 'it''s'" in statements
+    info = {c[1]: (c[2], c[3], c[4]) for c in _rows(engine, "PRAGMA table_info(thing)")}
+    assert info["count"] == ("INTEGER", 1, "'0'") and info["doc"] == ("JSON", 1, "'{}'")
+    # The existing rows hold the defaults: an integer 0, and each text exactly as the model spells it.
+    assert _rows(engine, "SELECT id, count, typeof(count), doc, typeof(doc) FROM thing ORDER BY id") == [
+        (1, 0, "integer", "{}", "text"), (2, 0, "integer", "{}", "text")]
+    names = list(LITERALS)
+    for row in _rows(engine, f"SELECT {', '.join(names)} FROM thing"):
+        assert dict(zip(names, row)) == LITERALS
+    # ...and so does a row inserted later; NULL is refused.
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO thing (id) VALUES (3)"))
+    assert dict(zip(names, _rows(engine, f"SELECT {', '.join(names)} FROM thing WHERE id = 3")[0])) == LITERALS
+    for column in ["count", "doc"] + names:
+        with engine.connect() as conn:
+            with pytest.raises(IntegrityError, match="NOT NULL"):
+                conn.execute(text(f"UPDATE thing SET {column} = NULL"))
+    # Nothing else was touched, and the upgraded table is declared as create_all declares a fresh one.
+    assert _rows(engine, "SELECT * FROM other") == [(7,)] and _columns(engine, "other") == {"id"}
+    fresh = _engine(tmp_path / "fresh.db")
+    migrations.Base.metadata.create_all(fresh)
+    assert _rows(engine, "PRAGMA table_info(thing)") == _rows(fresh, "PRAGMA table_info(thing)")
+    assert run_migrations(engine)["added_columns"] == []
+
+
+def test_columns_without_a_literal_default_are_added_as_before(tmp_path, monkeypatch):
+    engine = _thing_database(tmp_path / "fallback.db")
+    _use_models(monkeypatch,
+                Column("bare", Integer, nullable=False),                                    # no default at all
+                Column("python_value", Integer, nullable=False, default=0),                  # Python side only
+                Column("python_call", JSON, nullable=False, default=dict),
+                Column("expression", Integer, nullable=False, server_default=text("(1 + 1)")),
+                Column("function", String, nullable=False, server_default=func.current_timestamp()),
+                Column("fetched", Integer, nullable=False, server_default=FetchedValue()),
+                Column("nul", String, nullable=False, server_default="a\x00b"),
+                Column("optional", Integer, nullable=True, server_default="5"),              # nullable: as before
+                Column("plain", String))
+    result = {}
+
+    statements = _alter_statements(engine, lambda: result.update(run_migrations(engine)))
+
+    assert result["errors"] == []
+    assert statements == [
+        "ALTER TABLE thing ADD COLUMN bare INTEGER",
+        "ALTER TABLE thing ADD COLUMN python_value INTEGER",
+        "ALTER TABLE thing ADD COLUMN python_call JSON",
+        "ALTER TABLE thing ADD COLUMN expression INTEGER",
+        "ALTER TABLE thing ADD COLUMN function VARCHAR",
+        "ALTER TABLE thing ADD COLUMN fetched INTEGER",
+        "ALTER TABLE thing ADD COLUMN nul VARCHAR",
+        "ALTER TABLE thing ADD COLUMN optional INTEGER",
+        "ALTER TABLE thing ADD COLUMN plain VARCHAR",
+    ]
+    info = _rows(engine, "PRAGMA table_info(thing)")[1:]
+    assert [(c[3], c[4]) for c in info] == [(0, None)] * 9  # all nullable, none with a default
+    assert _rows(engine, "SELECT * FROM thing ORDER BY id") == [(1,) + (None,) * 9, (2,) + (None,) * 9]
+
+
+def test_a_computed_column_is_not_given_a_default(tmp_path, monkeypatch):
+    # Its "server default" is the generation expression, not a literal: it is added by the old statement
+    # (a plain nullable column, as before this rule existed), and the next column still gets its default.
+    engine = _thing_database(tmp_path / "computed.db")
+    _use_models(monkeypatch, Column("twice", Integer, Computed("id * 2"), nullable=False),
+                Column("count", Integer, nullable=False, server_default="0"))
+    result = {}
+    statements = _alter_statements(engine, lambda: result.update(run_migrations(engine)))
+    assert statements == ["ALTER TABLE thing ADD COLUMN twice INTEGER",
+                          "ALTER TABLE thing ADD COLUMN count INTEGER NOT NULL DEFAULT '0'"]
+    assert result["added_columns"] == ["thing.twice", "thing.count"] and result["errors"] == []
+
+
+def test_log_says_nullable_only_for_columns_added_nullable(tmp_path, monkeypatch, caplog):
+    engine = _thing_database(tmp_path / "log.db")
+    _use_models(monkeypatch, Column("bare", Integer, nullable=False),
+                Column("count", Integer, nullable=False, server_default="0"))
+    with caplog.at_level("INFO", logger="Migrations"):
+        run_migrations(engine)
+    notes = [r.getMessage() for r in caplog.records if "as nullable" in r.getMessage()]
+    assert len(notes) == 1 and "thing.bare" in notes[0]
 
 
 @pytest.mark.usefixtures("app")
