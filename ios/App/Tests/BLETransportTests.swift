@@ -619,43 +619,70 @@ final class BLETransportTests: XCTestCase {
     // MARK: The driver's record of its own cancels
 
     func testADisconnectFollowedAtOnceByAConnectWaitsForTheOldCallback() {
-        var cancels = PendingCancels()
+        var cancels = PendingCancels(limit: 10)
         // disconnect(): the driver cancels the connected ring. connect() straight after gets the same
         // peripheral back, still linked as far as the system is concerned.
-        cancels.cancelled("ring", linkExisted: true)
-        XCTAssertTrue(cancels.mustWait(for: "ring", nowDisconnected: false), "the new attempt must not take it yet")
-        XCTAssertTrue(cancels.mustWait(for: "ring", nowDisconnected: false), "asking twice changes nothing")
+        cancels.cancelled("ring", linkExisted: true, at: 100)
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 100.1), .until(110),
+                       "the new attempt must not take it yet")
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 101), .until(110),
+                       "asking twice changes nothing")
         // The old connection's callback: it is the driver's own, so nothing is reported for it ...
         XCTAssertTrue(cancels.disconnectArrived("ring"))
         // ... and the waiting attempt goes on.
-        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: true))
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 101.5), .no)
         // From here on a disconnect of that ring is a real one.
         XCTAssertFalse(cancels.disconnectArrived("ring"))
-        XCTAssertEqual(cancels, PendingCancels())
+        XCTAssertEqual(cancels, PendingCancels(limit: 10))
+    }
+
+    func testACallbackThatNeverComesHoldsTheNextAttemptOnlyUntilTheLimit() {
+        // The ring was still connecting or disconnecting when it was cancelled, and the system neither
+        // calls back nor reports it as disconnected.
+        var cancels = PendingCancels(limit: 2.5)
+        cancels.cancelled("ring", linkExisted: true, at: 50)
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 51), .until(52.5))
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 52.4), .until(52.5))
+        // The driver asks again at the deadline: the attempt goes on, and the record is dropped ...
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 52.5), .no)
+        XCTAssertEqual(cancels, PendingCancels(limit: 2.5))
+        // ... so a callback that comes after all is reported, as an event of the new attempt.
+        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        // An attempt that first asks after the limit has passed does not wait at all.
+        cancels.cancelled("ring", linkExisted: true, at: 60)
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 75), .no)
+        XCTAssertEqual(cancels, PendingCancels(limit: 2.5))
+        // The bound the driver uses unless it is given another.
+        var standard = PendingCancels()
+        XCTAssertEqual(standard.limit, PendingCancels.defaultLimit)
+        XCTAssertEqual(PendingCancels.defaultLimit, 10)
+        standard.cancelled("ring", linkExisted: true, at: 0)
+        XCTAssertEqual(standard.mustWait(for: "ring", nowDisconnected: false, at: 9.9), .until(10))
+        XCTAssertEqual(standard.mustWait(for: "ring", nowDisconnected: false, at: 10), .no)
     }
 
     func testPendingCancelsAreKeptPerPeripheralAndCannotHoldAnAttemptForEver() {
         var cancels = PendingCancels()
         // Nothing cancelled: a disconnect is a real one, and nothing waits.
         XCTAssertFalse(cancels.disconnectArrived("ring"))
-        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 1), .no)
         // Cancelling what the system already has as disconnected brings no callback: nothing to wait for.
-        cancels.cancelled("ring", linkExisted: false)
-        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        cancels.cancelled("ring", linkExisted: false, at: 1)
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 1), .no)
         XCTAssertFalse(cancels.disconnectArrived("ring"))
         // Another ring is not held up by this one's cancel.
-        cancels.cancelled("ring", linkExisted: true)
-        XCTAssertFalse(cancels.mustWait(for: "other", nowDisconnected: false))
+        cancels.cancelled("ring", linkExisted: true, at: 2)
+        XCTAssertEqual(cancels.mustWait(for: "other", nowDisconnected: false, at: 2), .no)
         XCTAssertFalse(cancels.disconnectArrived("other"))
-        // A callback that never came: once the system has the ring as disconnected the attempt goes on,
-        // and a disconnect after that is taken as real.
-        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: true))
+        // A callback that never came: once the system has the ring as disconnected the attempt goes on
+        // before the limit, and a disconnect after that is taken as real.
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 3), .no)
         XCTAssertFalse(cancels.disconnectArrived("ring"))
         // Bluetooth switched off: no callbacks are owed.
-        cancels.cancelled("ring", linkExisted: true)
-        cancels.cancelled("other", linkExisted: true)
+        cancels.cancelled("ring", linkExisted: true, at: 4)
+        cancels.cancelled("other", linkExisted: true, at: 4)
         cancels.forgetAll()
-        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 4), .no)
         XCTAssertFalse(cancels.disconnectArrived("other"))
     }
 

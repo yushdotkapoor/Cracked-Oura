@@ -454,37 +454,62 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 /// the same peripheral, and looks like the new attempt failing. With it the driver (1) does not start on
 /// a peripheral until the callback of its own cancel has arrived, and (2) knows that callback for what it
 /// is and reports nothing for it.
+///
+/// The wait is bounded: a callback that has not come `limit` seconds after the cancel is taken as lost,
+/// the record is dropped and the attempt goes on. Should the callback come after all, it is then taken
+/// for the new attempt's, which fails with an error a caller retries; nothing waits for ever. Times are
+/// seconds of a monotonic clock, given by the caller.
 public struct PendingCancels: Equatable, Sendable {
-    private var waiting: Set<String> = []
-
-    public init() {}
-
-    /// The driver cancelled the connection (or pending connect) to `peripheral`. `linkExisted` is false
-    /// when the system already had it as disconnected: then no callback will come and nothing is recorded.
-    public mutating func cancelled(_ peripheral: String, linkExisted: Bool) {
-        if linkExisted { waiting.insert(peripheral) }
+    /// What a new attempt does about `peripheral`.
+    public enum Wait: Equatable, Sendable {
+        /// Go on: no callback is owed, or the one owed is overdue.
+        case no
+        /// Wait for the callback, and ask again at the given time if it has not come by then.
+        case until(TimeInterval)
     }
 
-    /// Whether a new attempt must wait before it connects to `peripheral`. `nowDisconnected` is what the
-    /// system says at this moment: a peripheral it has as disconnected owes no callback any more, so a
-    /// lost callback cannot hold the next attempt up for ever.
-    public mutating func mustWait(for peripheral: String, nowDisconnected: Bool) -> Bool {
-        if nowDisconnected {
-            waiting.remove(peripheral)
-            return false
+    /// The bound when the driver is not given another. The design sets none; this is a choice that a
+    /// measurement on the phone may change. A cancel is normally answered within a second; ten leave room
+    /// for a link whose teardown waits for the supervision timeout.
+    public static let defaultLimit: TimeInterval = 10
+
+    public let limit: TimeInterval
+    /// The peripherals whose callback is owed, with the time of the cancel.
+    private var waiting: [String: TimeInterval] = [:]
+
+    public init(limit: TimeInterval = PendingCancels.defaultLimit) {
+        self.limit = limit
+    }
+
+    /// The driver cancelled the connection (or pending connect) to `peripheral` at `now`. `linkExisted`
+    /// is false when the system already had it as disconnected: then no callback will come and nothing is
+    /// recorded.
+    public mutating func cancelled(_ peripheral: String, linkExisted: Bool, at now: TimeInterval) {
+        if linkExisted { waiting[peripheral] = now }
+    }
+
+    /// Whether a new attempt must wait, at `now`, before it connects to `peripheral`. `nowDisconnected`
+    /// is what the system says at this moment: a peripheral it has as disconnected owes no callback any
+    /// more. A callback still owed `limit` seconds after the cancel is given up on.
+    public mutating func mustWait(for peripheral: String, nowDisconnected: Bool, at now: TimeInterval) -> Wait {
+        guard let since = waiting[peripheral] else { return .no }
+        let deadline = since + limit
+        if nowDisconnected || now >= deadline {
+            waiting[peripheral] = nil
+            return .no
         }
-        return waiting.contains(peripheral)
+        return .until(deadline)
     }
 
     /// A "disconnected" callback arrived for `peripheral`. True if it answers the driver's own cancel:
     /// the driver then reports nothing and lets a waiting attempt go on.
     public mutating func disconnectArrived(_ peripheral: String) -> Bool {
-        waiting.remove(peripheral) != nil
+        waiting.removeValue(forKey: peripheral) != nil
     }
 
     /// Bluetooth went away: the system drops every link and owes no callbacks.
     public mutating func forgetAll() {
-        waiting = []
+        waiting = [:]
     }
 }
 
@@ -508,13 +533,21 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     private var writeCharacteristic: CBCharacteristic?
     private var awaitingSubscription: Set<CBUUID> = []
     private var announcedReady = false
-    private var pendingCancels = PendingCancels()
+    private var pendingCancels: PendingCancels
 
     /// `restoreIdentifier` nil turns state restoration off (unit tests on the Mac, the J test build).
+    /// `cancelLimit` bounds the wait for the callback of the driver's own cancel (`PendingCancels`).
     /// Not public: the app's one driver is the one inside `BLECentral.shared`.
-    init(restoreIdentifier: String? = RingGATT.restoreIdentifier) {
+    init(restoreIdentifier: String? = RingGATT.restoreIdentifier,
+         cancelLimit: TimeInterval = PendingCancels.defaultLimit) {
         self.restoreIdentifier = restoreIdentifier
+        self.pendingCancels = PendingCancels(limit: cancelLimit)
         super.init()
+    }
+
+    /// Seconds of a monotonic clock, for `PendingCancels`.
+    private static func now() -> TimeInterval {
+        TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
     }
 
     public func setHandler(_ handler: @escaping @Sendable (UInt64, BLEEvent) -> Void) {
@@ -572,7 +605,8 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         if let central, central.state == .poweredOn {
             if central.isScanning { central.stopScan() }
             if let peripheral {
-                pendingCancels.cancelled(peripheral.identifier.uuidString, linkExisted: peripheral.state != .disconnected)
+                pendingCancels.cancelled(peripheral.identifier.uuidString,
+                                         linkExisted: peripheral.state != .disconnected, at: Self.now())
                 central.cancelPeripheralConnection(peripheral)
             }
         }
@@ -611,9 +645,19 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     }
 
     private func connect(_ found: CBPeripheral) {
-        if pendingCancels.mustWait(for: found.identifier.uuidString, nowDisconnected: found.state == .disconnected) {
-            // Our own cancel of this peripheral is still on its way. `didDisconnectPeripheral` calls
-            // `proceed()` again; `peripheral` stays nil until then.
+        let now = Self.now()
+        switch pendingCancels.mustWait(for: found.identifier.uuidString,
+                                       nowDisconnected: found.state == .disconnected, at: now) {
+        case .no:
+            break
+        case .until(let deadline):
+            // Our own cancel of this peripheral is still on its way; `peripheral` stays nil until it has
+            // come. `didDisconnectPeripheral` calls `proceed()` again when it comes; if it has not come by
+            // the deadline, `recheck` does, and the attempt goes on without it.
+            let waiting = attempt
+            queue.asyncAfter(deadline: .now() + max(deadline - now, 0)) { [weak self] in
+                self?.recheck(attempt: waiting)
+            }
             return
         }
         if central?.isScanning == true { central?.stopScan() }
@@ -625,6 +669,14 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
             // Stays pending until the ring is in range; CoreBluetooth has no timeout of its own.
             central?.connect(found, options: nil)
         }
+    }
+
+    /// An attempt that waited for the callback of an earlier cancel, once that callback is overdue.
+    private func recheck(attempt waiting: UInt64) {
+        guard attempt == waiting, active, peripheral == nil else { return }
+        // As when the callback comes: a scan is started again so that the ring is reported again.
+        if central?.isScanning == true { central?.stopScan() }
+        proceed()
     }
 
     private func attCode(_ error: Error?) -> Int? {
