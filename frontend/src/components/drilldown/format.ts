@@ -70,8 +70,9 @@ export function isBedtime(id: string): boolean {
     return id === 'night.bedtime' || id.endsWith('.bedtime');
 }
 
+/** Temperature deviations cross zero and are shown signed, including the raw `body.skin_temp_deviation`. */
 export function isTemperature(id: string): boolean {
-    return id.includes('temperature_deviation');
+    return id.includes('temperature_deviation') || id.includes('skin_temp_deviation');
 }
 
 const RESILIENCE = ['Limited', 'Adequate', 'Solid', 'Strong', 'Exceptional'];
