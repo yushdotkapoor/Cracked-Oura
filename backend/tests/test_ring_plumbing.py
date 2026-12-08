@@ -4,6 +4,7 @@ ring.intervals) and the `ring_env` fixture. Design v3 D1-D3, A3, A5, I1 WP1a; am
 D2-1, I1-1 WP1a.
 """
 import dataclasses
+import errno
 import logging
 import os
 import stat
@@ -108,6 +109,101 @@ _MAIN_ROWS = (
 )
 
 
+# D1 and D1-1, written out from the design (not from models.py): column -> (type, NOT NULL, default, pk),
+# and every index as (unique, columns in order).
+_N, _NN = 0, 1
+D1_COLUMNS = {
+    "ring_device": {
+        "id": ("INTEGER", _NN, None, 1), "serial": ("VARCHAR", _NN, None, 0),
+        "hardware_id": ("VARCHAR", _N, None, 0), "firmware_version": ("VARCHAR", _N, None, 0),
+        "bootloader_version": ("VARCHAR", _N, None, 0), "api_version": ("VARCHAR", _N, None, 0),
+        "created_at_ms": ("BIGINT", _NN, None, 0), "registered_at_ms": ("BIGINT", _N, None, 0),
+        "cutover_utc_ms": ("BIGINT", _N, None, 0), "cutover_at": ("DATETIME", _N, None, 0),
+        "end_utc_ms": ("BIGINT", _N, None, 0), "end_at": ("DATETIME", _N, None, 0),
+        "battery_percent": ("INTEGER", _N, None, 0), "battery_at_ms": ("BIGINT", _N, None, 0),
+    },
+    "ring_upload_batch": {
+        "id": ("INTEGER", _NN, None, 1), "batch_id": ("VARCHAR(36)", _NN, None, 0),
+        "device_id": ("VARCHAR", _NN, None, 0), "ring_id": ("INTEGER", _NN, None, 0),
+        "session_id": ("VARCHAR(36)", _NN, None, 0), "session_seq": ("INTEGER", _NN, None, 0),
+        "final": ("BOOLEAN", _NN, None, 0), "captured_at_ms": ("BIGINT", _NN, None, 0),
+        "received_at_ms": ("BIGINT", _NN, None, 0), "record_count": ("INTEGER", _NN, None, 0),
+        "new_count": ("INTEGER", _NN, None, 0), "max_ring_ms": ("BIGINT", _N, None, 0),
+        "body_sha256": ("VARCHAR(64)", _NN, None, 0), "cursor_start_ms": ("BIGINT", _NN, None, 0),
+        "cursor_end_ms": ("BIGINT", _NN, None, 0), "header": ("JSON", _NN, None, 0),
+    },
+    "ring_record": {
+        "id": ("INTEGER", _NN, None, 1), "ring_id": ("INTEGER", _NN, None, 0), "tag": ("INTEGER", _NN, None, 0),
+        "ring_ms": ("BIGINT", _NN, None, 0), "body": ("BLOB", _NN, None, 0), "ctl": ("INTEGER", _NN, None, 0),
+        "flags": ("INTEGER", _NN, None, 0), "batch_pk": ("INTEGER", _NN, None, 0), "seq": ("INTEGER", _NN, None, 0),
+    },
+    "ring_phone_anchor": {
+        "id": ("INTEGER", _NN, None, 1), "ring_id": ("INTEGER", _NN, None, 0), "batch_pk": ("INTEGER", _NN, None, 0),
+        "ring_ms": ("BIGINT", _NN, None, 0), "unix_ms": ("BIGINT", _NN, None, 0),
+    },
+    "ring_timezone": {
+        "id": ("INTEGER", _NN, None, 1), "ring_id": ("INTEGER", _NN, None, 0), "at_ms": ("BIGINT", _NN, None, 0),
+        "tz_name": ("VARCHAR", _NN, None, 0), "utc_offset_s": ("INTEGER", _NN, None, 0),
+        "device_id": ("VARCHAR", _NN, None, 0), "batch_pk": ("INTEGER", _N, None, 0),
+    },
+    "ring_decode_state": {
+        "ring_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
+        "pending": ("BOOLEAN", _NN, None, 0), "last_batch_pk": ("INTEGER", _NN, "'0'", 0),
+        "redecode_from_ms": ("BIGINT", _N, None, 0), "fail_count": ("INTEGER", _NN, "'0'", 0),
+        "next_try_at_ms": ("BIGINT", _N, None, 0), "failed_chunks": ("JSON", _NN, "'{}'", 0),
+        "last_run_at_ms": ("BIGINT", _N, None, 0), "last_ok_at_ms": ("BIGINT", _N, None, 0),
+        "last_error": ("TEXT", _N, None, 0), "undated_records": ("INTEGER", _NN, "'0'", 0),
+        "outside_interval_records": ("INTEGER", _NN, "'0'", 0), "approx_dated_records": ("INTEGER", _NN, "'0'", 0),
+        "collided_rows": ("INTEGER", _NN, "'0'", 0), "ambiguous_records": ("INTEGER", _NN, "'0'", 0),
+        "lock_stops": ("INTEGER", _NN, "'0'", 0),
+    },
+    "ring_decode_error": {
+        "record_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
+        "error": ("VARCHAR", _NN, None, 0),
+    },
+}
+D1_INDEXES = {
+    "ring_device": {(1, ("serial",))},
+    "ring_upload_batch": {(1, ("batch_id",)), (0, ("ring_id", "id")), (0, ("session_id", "session_seq"))},
+    "ring_record": {(1, ("ring_id", "tag", "ring_ms", "body")), (0, ("batch_pk", "seq"))},
+    "ring_phone_anchor": {(1, ("ring_id", "ring_ms", "unix_ms"))},
+    "ring_timezone": {(1, ("ring_id", "at_ms"))},
+    "ring_decode_state": set(),
+    "ring_decode_error": set(),
+}
+D1_INDEX_NAMES = {"ix_ring_batch_ring", "ix_ring_batch_session", "ix_ring_record_batch"}
+NEVER_REUSE_IDS = {"ring_device", "ring_upload_batch", "ring_record"}  # SQLite AUTOINCREMENT
+
+
+def _assert_d1_schema(engine):
+    with engine.connect() as conn:
+        names = set()
+        for table, columns in D1_COLUMNS.items():
+            info = {r[1]: (r[2], r[3], r[4], r[5]) for r in conn.execute(text(f"PRAGMA table_info({table})"))}
+            assert info == columns, table
+            indexes = set()
+            for ix in conn.execute(text(f"PRAGMA index_list({table})")).all():
+                names.add(ix[1])
+                cols = tuple(r[2] for r in conn.execute(text(f"PRAGMA index_info({ix[1]})")))
+                indexes.add((ix[2], cols))
+            assert indexes == D1_INDEXES[table], table
+            ddl = conn.execute(text("SELECT sql FROM sqlite_master WHERE name = :t"), {"t": table}).scalar()
+            assert ("AUTOINCREMENT" in ddl) == (table in NEVER_REUSE_IDS), table
+        assert D1_INDEX_NAMES <= names
+        ddl = conn.execute(text("SELECT sql FROM sqlite_master WHERE name = 'ring_record'")).scalar()
+        assert "CONSTRAINT uq_ring_record_identity UNIQUE (ring_id, tag, ring_ms, body)" in ddl
+
+
+def test_ring_tables_are_as_d1_says(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
+    Base.metadata.create_all(bind=engine)
+    run_migrations(engine)
+    _assert_d1_schema(engine)
+    for table in ("heart_rate", "temperature", "ring_battery"):
+        info = {c[1]: (c[2], c[3], c[4], c[5]) for c in _table_info(engine, table)}
+        assert info["ring_id"] == ("INTEGER", 0, None, 0)
+
+
 def _main_database(path):
     engine = create_engine(f"sqlite:///{path}")
     with engine.begin() as conn:
@@ -173,7 +269,8 @@ def test_main_database_gains_the_ring_tables_and_columns_without_loss(tmp_path):
             assert new_rows[table] == old_rows[table], table
     assert ("2026-03-01 23:05:00.250000", "text", 57, "integer", "rest", "text") in old_rows["heart_rate"]
 
-    # The new tables are as the models declare them, with their indexes.
+    # The new tables are as D1 says, and as the models declare them.
+    _assert_d1_schema(engine)
     for table in RING_TABLES:
         assert [c[1] for c in _table_info(engine, table)] == [c.name for c in Base.metadata.tables[table].columns]
     indexes = {ix["name"] for t in RING_TABLES for ix in inspect(engine).get_indexes(t)}
@@ -410,6 +507,12 @@ def test_is_lock_error(ring_env):
     assert not db.is_lock_error(ValueError("database is locked"))
     assert not db.is_lock_error(sqlite3.OperationalError("disk I/O error"))
 
+    import sqlalchemy.exc
+
+    assert db.is_lock_error(sqlalchemy.exc.OperationalError("BEGIN", {}, locked.value))
+    assert not db.is_lock_error(sqlalchemy.exc.OperationalError("SELECT", {}, missing.value))
+    assert not db.is_lock_error(sqlalchemy.exc.IntegrityError("INSERT", {}, sqlite3.IntegrityError("x")))
+
 
 # --- ring.role -----------------------------------------------------------------------------------
 
@@ -555,6 +658,37 @@ def test_take_server_lock_second_process_exits(tmp_path):
     assert third.returncode == 0 and out == "locked\n"
 
 
+@pytest.mark.parametrize("error, message", [
+    (BlockingIOError(errno.EWOULDBLOCK, "held"), "Another Cracked Oura server"),
+    (OSError(errno.ENOLCK, "no locks"), "Cannot lock"),
+])
+def test_take_server_lock_failure_messages(ring_env, monkeypatch, tmp_path, error, message):
+    from backend.src import database
+    from backend.src.ring import role
+
+    def fail(handle):
+        raise error
+
+    monkeypatch.setattr(database, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(role, "_lock_exclusive", fail)
+    held = list(role._held)
+    with pytest.raises(SystemExit) as exit_info:
+        role.take_server_lock()
+    assert message in str(exit_info.value.code)
+    assert role._held == held
+
+
+def test_take_server_lock_cannot_open(ring_env, monkeypatch, tmp_path):
+    from backend.src import database
+    from backend.src.ring import role
+
+    (tmp_path / "server.lock").mkdir()
+    monkeypatch.setattr(database, "BASE_DIR", tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        role.take_server_lock()
+    assert "Cannot open the server lock" in str(exit_info.value.code)
+
+
 # --- ring.intervals ------------------------------------------------------------------------------
 
 def _add_rings(ring_env):
@@ -665,7 +799,8 @@ def test_ring_error_every_code():
 
 
 @pytest.mark.parametrize("args", [
-    (400, "no_such_code", None), (500, "bad_header", None), (503, "busy", None), (400, "bad_header", 30),
+    (400, "no_such_code", None), (500, "bad_header", None), (429, "rate", None), (429, "byte_budget", None),
+    (400, "bad_header", 30), (503, "role_not_set", 30),
     (429, "rate", -1), (429, "rate", True), (429, "rate", 1.5), (429, "rate", "30"),
 ])
 def test_ring_error_refuses_what_is_not_in_the_table(args):
@@ -684,6 +819,14 @@ def test_ring_error_exception():
     assert (err.status, err.code, err.retry_after) == (503, "busy", 30)
     plain = RingError(409, "another_ring_active")
     assert plain.retry_after is None and isinstance(plain, Exception)
+
+
+def test_busy_always_carries_retry_after_30():
+    from backend.src.ring.errors import RingError, ring_error
+
+    assert RingError(503, "busy").retry_after == 30
+    assert ring_error(503, "busy").headers["retry-after"] == "30"
+    assert ring_error(503, "busy", 5).headers["retry-after"] == "5"
 
 
 # --- datalock ------------------------------------------------------------------------------------

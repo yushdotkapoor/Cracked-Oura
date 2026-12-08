@@ -13,13 +13,19 @@ primary key value in SQLite, so two writers would store the same reading twice.
 import sqlite3
 from datetime import datetime
 
+from sqlalchemy.exc import DBAPIError
+
 BUSY_TIMEOUT_S = 30
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 _SQLITE_BUSY, _SQLITE_LOCKED = 5, 6  # primary result codes; extended codes keep them in the low byte
 
 
 def connect() -> sqlite3.Connection:
-    """A connection to the application's database file: timeout=30, autocommit (isolation_level=None)."""
+    """
+    A connection to the application's database file: timeout=30, autocommit (isolation_level=None).
+    Like any sqlite3 connection it may be used only in the thread that opened it, so a worker thread
+    (asyncio.to_thread) opens its own.
+    """
     from .. import database  # late import: the data dir is resolved when the database module loads
 
     return sqlite3.connect(database.DB_PATH, timeout=BUSY_TIMEOUT_S, isolation_level=None)
@@ -35,7 +41,12 @@ def sql_datetime(dt: datetime) -> str:
 
 
 def is_lock_error(exc: BaseException) -> bool:
-    """True for sqlite3's "database is locked" / busy errors (SQLITE_BUSY, SQLITE_LOCKED)."""
+    """
+    True for sqlite3's "database is locked" / busy errors (SQLITE_BUSY, SQLITE_LOCKED), also when
+    SQLAlchemy has wrapped one (its `.orig`).
+    """
+    if isinstance(exc, DBAPIError):
+        exc = exc.orig
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)

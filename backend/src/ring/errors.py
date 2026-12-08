@@ -2,8 +2,9 @@
 Errors of the ring API (design A3): every error is JSON {"detail": <fixed text>, "code": <code>}.
 
 The table below is the only place the texts live. No response built here contains any part of the
-request. A code that is not in the table, a status that does not match the code, or a Retry-After
-on the wrong code is a programming error and raises ValueError, so tests catch it.
+request. A code that is not in the table, a status that does not match the code, a Retry-After on a
+code that takes none, or a missing one on `rate` or `byte_budget` is a programming error and raises
+ValueError, so tests catch it. `busy` always carries Retry-After: 30 (A3), so it is filled in.
 """
 from typing import Dict, FrozenSet, Optional, Tuple
 
@@ -40,31 +41,34 @@ ERRORS: Dict[str, Tuple[int, str]] = {
 
 # Codes that always carry a Retry-After header (A3), and only these.
 RETRY_AFTER_CODES: FrozenSet[str] = frozenset({"rate", "byte_budget", "busy"})
+# Codes whose Retry-After is fixed by A3 and used when the caller gives none.
+DEFAULT_RETRY_AFTER: Dict[str, int] = {"busy": 30}
 
 
-def _check(status: int, code: str, retry_after: Optional[int]) -> str:
-    """The fixed text for `code`, after checking the arguments against the table."""
+def _check(status: int, code: str, retry_after: Optional[int]) -> Tuple[str, Optional[int]]:
+    """The fixed text for `code` and the Retry-After to send, after checking the arguments against the table."""
     if code not in ERRORS:
         raise ValueError(f"unknown ring error code {code!r}")
     expected, text = ERRORS[code]
     if status != expected:
         raise ValueError(f"ring error code {code!r} has status {expected}, not {status}")
     if retry_after is None:
-        if code in RETRY_AFTER_CODES:
+        retry_after = DEFAULT_RETRY_AFTER.get(code)
+        if retry_after is None and code in RETRY_AFTER_CODES:
             raise ValueError(f"ring error code {code!r} needs retry_after")
     else:
         if code not in RETRY_AFTER_CODES:
             raise ValueError(f"ring error code {code!r} takes no retry_after")
         if isinstance(retry_after, bool) or not isinstance(retry_after, int) or retry_after < 0:
             raise ValueError("retry_after must be a non-negative int of seconds")
-    return text
+    return text, retry_after
 
 
 class RingError(Exception):
     """A domain error the router turns into `ring_error(status, code, retry_after)`."""
 
     def __init__(self, status: int, code: str, retry_after: Optional[int] = None) -> None:
-        _check(status, code, retry_after)
+        _, retry_after = _check(status, code, retry_after)
         super().__init__(f"{status} {code}")
         self.status = status
         self.code = code
@@ -73,6 +77,6 @@ class RingError(Exception):
 
 def ring_error(status: int, code: str, retry_after: Optional[int] = None) -> JSONResponse:
     """The JSON error response for `code`, with Retry-After when the code carries one."""
-    text = _check(status, code, retry_after)
+    text, retry_after = _check(status, code, retry_after)
     headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return JSONResponse({"detail": text, "code": code}, status_code=status, headers=headers)

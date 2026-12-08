@@ -7,6 +7,7 @@ changed by code. A missing file means "no marker"; so does a malformed one, whic
 The data directory is the one holding the database this process opened (`database.BASE_DIR`), so
 the role, the lock and the database can never refer to different directories.
 """
+import errno
 import logging
 import os
 from pathlib import Path
@@ -129,18 +130,24 @@ def _fsync_dir(path: Path) -> None:
 def take_server_lock() -> object:
     """
     Takes an exclusive lock on `<data_dir>/server.lock` for the life of the process and returns its
-    handle. Raises SystemExit with a message when another process holds it.
+    handle. Raises SystemExit with a message when another process holds it, or when the lock cannot be
+    taken at all.
     """
     directory = _data_dir()
     path = directory / LOCK_NAME
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise SystemExit(f"Cannot open the server lock {path} ({e.__class__.__name__}).")
     handle = os.fdopen(fd, "r+b")
     try:
         _lock_exclusive(handle)
-    except OSError:
+    except OSError as e:
         handle.close()
-        raise SystemExit(f"Another Cracked Oura server or tool is using the data directory {directory}. "
-                         "Stop it first.")
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            raise SystemExit(f"Another Cracked Oura server or tool is using the data directory {directory}. "
+                             "Stop it first.")
+        raise SystemExit(f"Cannot lock {path} ({e.__class__.__name__}).")
     _held.append(handle)
     return handle
 
