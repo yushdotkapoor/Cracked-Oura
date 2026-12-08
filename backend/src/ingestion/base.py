@@ -6,6 +6,7 @@ import logging
 import re
 from datetime import datetime, date, timedelta
 from typing import List, Any, Type, Optional
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.sqlite import insert
 from backend.src.models import Base
@@ -14,6 +15,22 @@ from .timezones import TimezoneMap
 # Configure Logger
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("IngestionBase")
+
+# The import cannot change or delete a row that carries a ring id (see _upsert and _replace_readings).
+# The ring decoder reads this before it writes: it never runs on a tree whose import lacks the guard.
+IMPORT_GUARDS_RING_ROWS = True
+
+_RING_ID = "ring_id"
+
+# Written in the transaction of each phase-2 delete that removed a row. It can only lower an existing
+# request, and the counter makes a request visible to a decode run already serving the same value.
+_REDECODE_REQUEST = """
+    UPDATE ring_decode_state SET pending = 1,
+           redecode_from_ms = MIN(COALESCE(redecode_from_ms, c.cutover_utc_ms), c.cutover_utc_ms),
+           redecode_requests = redecode_requests + 1
+    FROM (SELECT id, cutover_utc_ms FROM ring_device WHERE cutover_utc_ms IS NOT NULL) AS c
+    WHERE ring_decode_state.ring_id = c.id AND ring_decode_state.collided_rows > 0
+"""
 
 class IngestionBase:
     """
@@ -104,10 +121,17 @@ class IngestionBase:
 
     def _upsert(self, model: Type[Base], data: List[Any], index_elements: List[str]):
         """
-        Generic SQLite upsert (INSERT OR REPLACE) implementation.
+        Generic SQLite upsert (INSERT ... ON CONFLICT DO UPDATE) implementation.
+
+        A model with a `ring_id` column (heart_rate, temperature, ring_battery) is shared with the ring
+        decoder. For it the statement never names `ring_id`, neither in the inserted values nor in the
+        update, and it updates only `WHERE ring_id IS NULL`: a row that carries a ring id is left exactly as
+        it is, and the export's reading for that timestamp is not written.
         """
         if not data:
             return
+
+        guarded = _RING_ID in model.__table__.columns
 
         # Convert ORM objects to dicts if needed
         if isinstance(data[0], model):
@@ -115,21 +139,26 @@ class IngestionBase:
             for obj in data:
                 row_dict = {}
                 for col in model.__table__.columns:
-                     val = getattr(obj, col.name)
-                     row_dict[col.name] = val
+                    row_dict[col.name] = getattr(obj, col.name)
                 clean_data.append(row_dict)
             data = clean_data
+        if guarded:
+            data = [{k: v for k, v in row.items() if k != _RING_ID} for row in data]
 
         try:
             stmt = insert(model).values(data)
-            
-            # Columns to update on conflict (all except the index/primary key)
-            update_dict = {col.name: col for col in stmt.excluded if col.name not in index_elements}
-            
+
+            # Columns to update on conflict (all except the index/primary key, and never ring_id)
+            update_dict = {
+                col.name: col for col in stmt.excluded
+                if col.name not in index_elements and not (guarded and col.name == _RING_ID)
+            }
+
             if update_dict:
                 stmt = stmt.on_conflict_do_update(
                     index_elements=index_elements,
-                    set_=update_dict
+                    set_=update_dict,
+                    where=model.ring_id.is_(None) if guarded else None,
                 )
             else:
                 stmt = stmt.on_conflict_do_nothing(index_elements=index_elements)
@@ -145,22 +174,61 @@ class IngestionBase:
 
     # Largest UTC offset: an older import may have stored a reading up to this far from where it belongs.
     _MAX_OFFSET = timedelta(hours=14)
+    # Stamps per phase-2 delete: one bounded transaction each (5,000 binds are far below SQLite's limit,
+    # and a transaction of this size was measured as not blocking readers).
+    _DELETE_SLICE = 5000
 
     def _replace_readings(self, model: Type[Base], records: List[Any]) -> None:
         """
-        Stores timestamped readings (heart rate, temperature, ...), first removing the stored ones in
-        the period they cover. Every export holds the full history, so this replaces earlier imports,
-        including readings an older version stored at UTC instead of local time.
+        Stores timestamped readings (heart rate, temperature, ...) and then removes the stored export
+        readings in the period they cover that this export no longer has. Every export holds the full
+        history, so this replaces earlier imports, including readings an older version stored at UTC
+        instead of local time.
+
+        Write first, delete last: phase 1 only writes, so a failure at any point leaves stale or doubled
+        readings until the next import, never a reading that was deleted and not written back. Rows with
+        a ring id are never written, changed or deleted (see _upsert; every delete has ring_id IS NULL).
         """
-        stamps = [r["timestamp"] if isinstance(r, dict) else r.timestamp for r in records]
-        stamps = [t for t in stamps if t is not None]
-        if not stamps:
+        def stamp(r):
+            return r["timestamp"] if isinstance(r, dict) else r.timestamp
+
+        records = sorted((r for r in records if stamp(r) is not None), key=stamp)
+        if not records:
             return
-        lo, hi = min(stamps) - self._MAX_OFFSET, max(stamps) + self._MAX_OFFSET
-        self.session.query(model).filter(model.timestamp >= lo, model.timestamp <= hi).delete(
-            synchronize_session=False)
-        self.session.commit()
+        stamps = sorted({stamp(r) for r in records})
+        lo, hi = stamps[0] - self._MAX_OFFSET, stamps[-1] + self._MAX_OFFSET
+
+        # Phase 1: write. Nothing is deleted. One transaction per 1,000 rows.
         self._batch_upsert(model, records, ['timestamp'])
+
+        # Phase 2: remove export rows the new export no longer has. One transaction per slice.
+        for i in range(0, len(stamps), self._DELETE_SLICE):
+            chunk = stamps[i:i + self._DELETE_SLICE]
+            a = lo if i == 0 else chunk[0]
+            nxt = i + self._DELETE_SLICE
+            b = stamps[nxt] if nxt < len(stamps) else hi + timedelta(microseconds=1)
+            self._delete_stale(model, a, b, chunk)
+
+    def _delete_stale(self, model: Type[Base], a: datetime, b: datetime, keep: List[datetime]) -> int:
+        """
+        One phase-2 transaction: deletes the export rows (ring_id IS NULL) with a <= timestamp < b whose
+        timestamp is not in `keep`. When it removed a row, the same transaction asks every ring that has
+        collisions for a re-decode from its cutover: a ring reading that was not written because an export
+        row held its timestamp must be written once that export row is gone.
+        """
+        try:
+            removed = self.session.query(model).filter(
+                model.ring_id.is_(None), model.timestamp >= a, model.timestamp < b,
+                model.timestamp.notin_(keep),
+            ).delete(synchronize_session=False)
+            if removed:
+                self.session.execute(text(_REDECODE_REQUEST))
+            self.session.commit()
+        except Exception as e:
+            self.session.rollback()
+            logger.error(f"Error removing stale rows from {model.__tablename__}: {e}")
+            raise
+        return removed
 
     def _batch_upsert(self, model: Type[Base], data: List[Any], index_elements: List[str], batch_size=1000):
         """Batch upsert wrapper to avoid SQLite limit restrictions."""

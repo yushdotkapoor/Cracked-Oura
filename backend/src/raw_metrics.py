@@ -11,11 +11,14 @@ Timestamps in both tables are stored as local wall-clock time, so they compare d
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Dict, Iterable
+from typing import Dict, Iterable, Sequence
 
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
+
+from .metric_catalog import MAIN_NIGHT_ORDER
+from .ring.intervals import era_boundaries, era_index
 
 # A night needs at least this many readings (temperature: about one a minute) ...
 MIN_TEMP_READINGS = 30
@@ -34,11 +37,11 @@ TEMP_BASELINE_MIN = 7
 
 COLUMNS = ("skin_temp", "skin_temp_deviation", "lowest_hr_raw")
 
-_MAIN_NIGHTS = """
+_MAIN_NIGHTS = f"""
     SELECT day, bedtime_start, bedtime_end FROM (
         SELECT ss.*, ROW_NUMBER() OVER (
             PARTITION BY day
-            ORDER BY CASE WHEN type = 'long_sleep' THEN 0 ELSE 1 END, COALESCE(total_sleep_duration, 0) DESC
+            ORDER BY {MAIN_NIGHT_ORDER}
         ) AS rn
         FROM sleep_session ss WHERE day BETWEEN :start AND :end
     ) WHERE rn = 1 AND bedtime_start IS NOT NULL AND bedtime_end IS NOT NULL
@@ -108,14 +111,21 @@ def _lowest_hr(conn: Connection, start: date, end: date) -> pd.Series:
     return lowest[per_night.size() >= MIN_HR_BINS]
 
 
-def _deviation(nightly: pd.Series, start: date, end: date) -> pd.Series:
-    """Each night minus the median of the previous TEMP_BASELINE_DAYS calendar days' nights."""
+def _deviation(nightly: pd.Series, start: date, end: date, boundaries: Sequence[date] = ()) -> pd.Series:
+    """
+    Each night minus the median of the previous TEMP_BASELINE_DAYS calendar days' nights.
+    `boundaries` are the era boundary dates (ring cutovers and ends): a night's baseline uses only nights
+    of its own era, because the two sources measure differently. So the first TEMP_BASELINE_MIN nights
+    after a boundary have no deviation.
+    """
     if nightly.empty:
         return pd.Series(dtype=float)
     first = min(nightly.index)
     days = pd.Index([first + timedelta(days=i) for i in range((end - first).days + 1)])
     series = nightly.reindex(days).astype(float)
-    baseline = series.shift(1).rolling(TEMP_BASELINE_DAYS, min_periods=TEMP_BASELINE_MIN).median()
+    eras = [era_index(boundaries, d) for d in days]
+    baseline = series.groupby(eras, sort=False).transform(
+        lambda s: s.shift(1).rolling(TEMP_BASELINE_DAYS, min_periods=TEMP_BASELINE_MIN).median())
     deviation = (series - baseline).dropna()
     return deviation[[d >= start for d in deviation.index]]
 
@@ -130,7 +140,7 @@ def load(conn: Connection, columns: Iterable[str], start: date, end: date) -> Di
         if "skin_temp" in wanted:
             out["skin_temp"] = temps[[d >= start for d in temps.index]] if not temps.empty else temps
         if "skin_temp_deviation" in wanted:
-            out["skin_temp_deviation"] = _deviation(temps, start, end)
+            out["skin_temp_deviation"] = _deviation(temps, start, end, era_boundaries(conn))
     if "lowest_hr_raw" in wanted:
         out["lowest_hr_raw"] = _lowest_hr(conn, start, end)
     return out
