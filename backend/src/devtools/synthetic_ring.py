@@ -15,7 +15,8 @@ What is simulated
 The ring. A millisecond counter that starts near zero at the start (boot 0) and again at every reboot, and runs at
 exactly one millisecond per millisecond: no drift, so the truth is exact. The ring writes, on fixed grids of true time
 (all whole seconds): 0x41 at each boot; 0x42 at each phone sync (the app's `12 09`) and 0x85 every 10 minutes, both
-carrying the true Unix seconds, unless `write_clock_records` is false, which leaves only the phone anchors; 0x46 every
+carrying the true Unix seconds, unless `write_clock_records` is false, which leaves only the phone anchors (and see
+`clock_records` below for a ring that writes the 0x42 but no 0x85); 0x46 every
 minute (three values, the largest about 32 C by day and following the night's skin curve at night); 0x47 every 30 s;
 0x5d every 30 minutes at night (six pairs, 5 minutes apart, stamped at the last); 0x75 at night (ten 30-second
 samples per record, stamped at the last; a shorter last record); 0x80 once per 5-minute UTC bin by day (beats starting
@@ -62,6 +63,14 @@ Options (integer options are night indexes; reading of the design, where it leav
   session of that stretch [`upload_after` = its index; at least two nights].
 - `out_of_order`: that night's session is listed after the next night's [the two sessions swap places in the list;
   `upload_after` stays their own index].
+- `clock_records` (amendment 15, G-2): which clock records the ring writes. `"all"`, the default: the 0x42 at each
+  sync and the 0x85 every 10 minutes, as described above. `"sync_only"`: the 0x42 at each sync and no 0x85, the ring
+  whose only anchors are its syncs. Nothing else differs: the records are the default's with every 0x85 removed,
+  `nights` and `hr_bins` are the default's, and `true_unix_ms` and `boot_of` lack only the 0x85 keys. The fetches
+  are cut anew (still at most 4,096 records each), so batch boundaries and final anchors are not the default's.
+  Any other value: ValueError. [`write_clock_records` stays the master switch and keeps its meaning: false means
+  no 0x42 and no 0x85 whatever else is asked, so `clock_records="all"` with it false is what it always was, and
+  `clock_records="sync_only"` with it false asks for a 0x42 that may not be written: ValueError.]
 
 `late_session`, `out_of_order` (with the night after it) and `upload_delay` may not touch the same night. None of the
 upload options changes a record: they only change how the sessions are packed and ordered.
@@ -221,6 +230,7 @@ BAD_BEATS = (3, 5)
 BATTERY_LOW, BATTERY_FULL = 20, 100       # 1 % an hour, recharged at 20 %
 BATTERY_START = (60, 95)
 BATTERY_MV_BASE, BATTERY_MV_PER_PERCENT = 3400, 8
+CLOCK_RECORDS_ALL, CLOCK_RECORDS_SYNC_ONLY = "all", "sync_only"   # the values of `clock_records` (amendment 15, G-2)
 _PRIORITY = {0x41: 0, 0x42: 2}            # same instant: a boot record first, the clock record last
 
 
@@ -737,7 +747,7 @@ def _night_records(b: _Builder, night: _Night, tz_entries: list[tuple[int, str]]
     )
 
 
-def _day_records(b: _Builder, nights: list[_Night], start: int, end: int, write_clock: bool,
+def _day_records(b: _Builder, nights: list[_Night], start: int, end: int, write_beacons: bool,
                  truth_bins: dict[int, int]) -> None:
     seed, ring = b.seed, b.ring
     bounds = [(n.start_ms, n.end_ms, n) for n in sorted(nights, key=lambda n: n.start_ms)]
@@ -771,8 +781,9 @@ def _day_records(b: _Builder, nights: list[_Night], start: int, end: int, write_
         body = layouts.encode_temperatures([(skin - second) / 100, skin / 100, ambient / 100])
         b.add(t, layouts.TAG_TEMPERATURE, body)
 
-    # 0x85 every 10 minutes
-    if write_clock:
+    # 0x85 every 10 minutes. No other stream draws from a generator this loop uses, so leaving it out changes no
+    # other record.
+    if write_beacons:
         for t in _grid(start, end, BEACON_PERIOD_MS, BEACON_PHASE_MS):
             b.add(t, layouts.TAG_RTC_BEACON, layouts.encode_time_anchor(t // SECOND_MS, tag=layouts.TAG_RTC_BEACON))
 
@@ -965,12 +976,18 @@ def generate(seed: int, start_utc: datetime, nights: int, *, tz: str = "Europe/L
              second_device: bool = False, late_session: Optional[int] = None,
              unfinished_session: Optional[int] = None, split_night: Optional[int] = None,
              write_clock_records: bool = True, upload_delay: Optional[tuple[int, int]] = None,
-             out_of_order: Optional[int] = None) -> Synthetic:
+             out_of_order: Optional[int] = None, clock_records: str = CLOCK_RECORDS_ALL) -> Synthetic:
     """A seeded synthetic series of `nights` nights from `start_utc`; see the module docstring."""
     o = _validate(seed, start_utc, nights, tz, serial, reboots, stalls, tz_changes, second_device, late_session,
                   unfinished_session, split_night, upload_delay, out_of_order)
     if not isinstance(dst_fallback, bool) or not isinstance(write_clock_records, bool):
         raise TypeError("dst_fallback and write_clock_records must be bools")
+    if clock_records not in (CLOCK_RECORDS_ALL, CLOCK_RECORDS_SYNC_ONLY):  # by equality: any other type too
+        raise ValueError(f'clock_records must be "{CLOCK_RECORDS_ALL}" or "{CLOCK_RECORDS_SYNC_ONLY}"')
+    if clock_records == CLOCK_RECORDS_SYNC_ONLY and not write_clock_records:
+        raise ValueError('clock_records="sync_only" asks for a 0x42 at each sync and write_clock_records=False for '
+                         "no clock record at all: choose one")
+    write_beacons = write_clock_records and clock_records == CLOCK_RECORDS_ALL
     start = o["start_ms"]
     plan, events, tz_entries = _schedule(seed, nights, tz, o)
     end = plan[-1].sync_ms
@@ -984,7 +1001,7 @@ def generate(seed: int, start_utc: datetime, nights: int, *, tz: str = "Europe/L
     night_truth = [_night_records(b, night, tz_entries, bins) for night in plan]
     if dst_fallback and not any(_spans_fallback(n) for n in plan):
         raise ValueError("dst_fallback: no night spans a fall-back transition of its zone")
-    _day_records(b, plan, start, end, write_clock_records, bins)
+    _day_records(b, plan, start, end, write_beacons, bins)
     boot_starts = [start] + [e[2] for e in sorted(events, key=lambda e: e[1]) if e[0] == "reboot"]
     _other_records(b, start, end, boot_starts)
     if write_clock_records:
