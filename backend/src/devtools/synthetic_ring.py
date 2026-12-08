@@ -7,7 +7,8 @@ C3-I2). Seeded and invented: no value here comes from a real ring, a real export
 Every body of a tag that `layouts.decode_record` reads is built by an encoder of ring/layouts.py. Bodies of the other
 tags are seeded random bytes (amendment 1, F1-1), and the one malformed 0x46 is `encode_temperatures` output with its
 last byte removed. Every upload body is built by `wire.encode_batch`, with the header in the canonical form of
-amendment 1, A2-2. Nothing here touches a database, a file, the network or the wall clock.
+amendment 1, A2-2. Nothing here touches a database, the network or the wall clock; the only file it reads is the
+zone database (through zoneinfo), and it writes none.
 
 What is simulated
 -----------------
@@ -40,6 +41,11 @@ Options (integer options are night indexes; reading of the design, where it leav
   uploaded by the next sync, in storage order.
 - `stalls`: the counter stops for 45 to 90 minutes during the day before that night and then continues from where it
   stopped [no record is written while it is stopped, so every record keeps a unique identity].
+  KNOWN LIMIT: the design's clock rule cannot date the records written before a stall to their true_unix_ms. Those
+  written after the last 0x85 or 0x42 before the stall (up to ten minutes of them) bind forward to the first anchor
+  after it (amendment 1, E1-2: the counter barely moved, so nothing fails the "between" test) and are dated late by
+  the stall's length. The truth stays the simulated instant. Pipeline tests must not compare the dated records of a
+  series with `stalls` to the truth.
 - `tz_changes`: (night, zone): the wearer is in that zone from that night on. The phone records the tz_log entry 5 to
   25 minutes after the previous sync [the first time the app runs after landing]; the night is 23:00 in the new zone.
 - `dst_fallback`: [a check, not a change: some night must span a fall-back transition of its zone, both copies of the
@@ -66,15 +72,19 @@ the session ends. The first entry is the starting zone at the start.
 
 Uploading. `upload_order(synthetic)` lists the sessions in the order `upload_after` gives; `upload_plan(synthetic)`
 lists every batch in that order with a server clock for it (`received_at_ms`), which the decoder takes as the records'
-seen time. Neither is in the design's signature; they only apply `upload_after`.
+seen time. Neither is in the design's signature; they only apply `upload_after`, and refuse (ValueError) one that is
+out of range or points back to an earlier session, rather than leave a session out.
 
 Truth
 -----
 - `nights`: one NightTruth per night: `day`, the local date of the end in the zone the uploaded tz_log puts there;
   `start_utc`, `end_utc` (aware UTC) of the merged 0x76 window; `lowest_hr` and `mean_rmssd` over its 0x5d pairs
   (none has a zero value); `awake_epochs`, the full 5-minute epochs from the start whose 0x47 motion sums to 20 s or
-  more (awake epochs sum to at least 30, the others to at most 15); `skin_plateau_c`, the night's plateau, which is
-  the largest 0x75 value and the largest night 0x46 value, and held by most of the night's samples.
+  more (awake epochs sum to at least 30, the others to at most 15); `skin_plateau_c`, the night's plateau: the
+  linear 0.95 quantile (as raw_metrics takes it) of the night's 0x75 values, and also of its 0x46 skin values (the
+  largest value of each 0x46). In each stream the median is below it and the maximum above it: a ramp from 1.2 to
+  2.5 C below over the first 30 to 70 minutes, then dips and a few peaks of up to 0.3 C, with 55 to 75 % of the
+  values below the plateau and 1 to n // 100 above it. The repeated-local-time rule of D3 is not applied.
 - `hr_bins`: the heart rate F2 puts in each 5-minute UTC bin (key: the bin start, aware UTC): the 0x5d HR by night
   (one pair per bin) and half_up(60000 / median kept interval) by day, where the kept intervals of each 0x80 record have
   an exact median by construction. The repeated-local-time rule of D3 is not applied.
@@ -183,8 +193,9 @@ MALFORMED_AT_S = (60, 25 * 60)
 PLATEAU_CENTI = (3450, 3580)
 RAMP_DROP_CENTI = (120, 250)
 RAMP_MS = (30 * MINUTE_MS, 70 * MINUTE_MS)
-DIP_SHARE = 0.3
+SKIN_BELOW_SHARE = (55, 75)               # % of a night's skin values below the plateau: the ramp and the dips
 DIP_CENTI = (1, 30)
+PEAK_CENTI = (1, 30)                      # and 1 to n // 100 of them above it
 DAY_SKIN_CENTI = (3100, 3300)
 SECOND_CHANNEL_BELOW_CENTI = (50, 300)
 AMBIENT_CENTI = (2000, 2800)
@@ -279,7 +290,7 @@ class _Night:
     full_epochs: int = 0
     motion: dict[int, int] = field(default_factory=dict)   # 0x47 value at each motion-grid time of the night
     curve: tuple[int, int, int, int] = (0, 0, 0, 0)        # see _skin_curve
-    skin_rng: Optional[random.Random] = None               # the dips of the night's 0x46 values
+    skin_rng: Optional[random.Random] = None               # the dips and peaks of the night's 0x46 values
 
 
 @dataclass(frozen=True)
@@ -615,13 +626,22 @@ def _skin_curve(night: _Night, rng: random.Random) -> tuple[int, int, int, int]:
     return plateau, drop, night.targets[0][0] + ramp, night.targets[0][0]
 
 
-def _skin_at(curve: tuple[int, int, int, int], t: int, rng: random.Random) -> int:
+def _skin_values(curve: tuple[int, int, int, int], times: Sequence[int], rng: random.Random) -> list[int]:
+    """
+    One stream's skin values at `times` (sorted, all in the night): the ramp, then the plateau with dips below it and
+    a few peaks above it. The counts are fixed so that the linear 0.95 quantile is the plateau exactly while the
+    median is below it and the maximum above it: with n values, `below` (ramp and dips) is 55 to 75 % of n, more than
+    half and at most the quantile's lower index, and `above` is 1 to n // 100, fewer than the values past its upper
+    index. That holds for n >= 27; a night has at least 390 values in each stream.
+    """
     plateau, drop, ramp_end, bed = curve
-    if t < ramp_end:
-        return plateau - drop + drop * (t - bed) // (ramp_end - bed)
-    if rng.random() < DIP_SHARE:
-        return plateau - rng.randint(*DIP_CENTI)
-    return plateau
+    n = len(times)
+    ramp = [plateau - drop + drop * (t - bed) // (ramp_end - bed) for t in times if t < ramp_end]  # all below
+    below = rng.randint(max(len(ramp), n // 2 + 1, n * SKIN_BELOW_SHARE[0] // 100), n * SKIN_BELOW_SHARE[1] // 100)
+    above = rng.randint(1, max(1, n // 100))
+    kinds = [-1] * (below - len(ramp)) + [1] * above + [0] * (n - below - above)
+    rng.shuffle(kinds)
+    return ramp + [plateau + k * rng.randint(*(DIP_CENTI if k < 0 else PEAK_CENTI)) for k in kinds]
 
 
 def _awake_plan(epochs: int, rng: random.Random, gap: Optional[tuple[int, int]]) -> list[bool]:
@@ -678,7 +698,8 @@ def _night_records(b: _Builder, night: _Night, tz_entries: list[tuple[int, str]]
 
     # 0x75: 30-second samples on the motion grid, ten to a record, stamped at the last
     curve = _skin_curve(night, rng)
-    samples = [(t, _skin_at(curve, t, rng)) for t in range(bed + MOTION_PHASE_MS, wake, SLEEP_TEMP_PERIOD_MS)]
+    sample_times = range(bed + MOTION_PHASE_MS, wake, SLEEP_TEMP_PERIOD_MS)
+    samples = list(zip(sample_times, _skin_values(curve, sample_times, rng)))
     for g in range(0, len(samples), SLEEP_TEMP_SAMPLES_PER_RECORD):
         group = samples[g:g + SLEEP_TEMP_SAMPLES_PER_RECORD]
         body = layouts.encode_temperatures([c / 100 for _, c in group], tag=layouts.TAG_SLEEP_TEMPERATURE)
@@ -737,15 +758,16 @@ def _day_records(b: _Builder, nights: list[_Night], start: int, end: int, write_
             value = night.motion.get(t, value)
         b.add(t, layouts.TAG_MOTION, layouts.encode_motion(value))
 
-    # 0x46 every minute: three values, the largest the skin
+    # 0x46 every minute: three values, the largest the skin; at night the skin follows the night's curve
     rng = _rng(seed, "temperature")
-    for t in _grid(start, end, TEMPERATURE_PERIOD_MS, TEMPERATURE_PHASE_MS):
-        skin = rng.randint(*DAY_SKIN_CENTI)
-        second = rng.randint(*SECOND_CHANNEL_BELOW_CENTI)
-        ambient = rng.randint(*AMBIENT_CENTI)
-        night = night_at(t)
-        if night is not None:
-            skin = _skin_at(night.curve, t, night.skin_rng)
+    points = [(t, night_at(t), rng.randint(*DAY_SKIN_CENTI), rng.randint(*SECOND_CHANNEL_BELOW_CENTI),
+               rng.randint(*AMBIENT_CENTI)) for t in _grid(start, end, TEMPERATURE_PERIOD_MS, TEMPERATURE_PHASE_MS)]
+    night_skin: dict[int, int] = {}
+    for night in nights:
+        times = [t for t, at, *_ in points if at is night]
+        night_skin.update(zip(times, _skin_values(night.curve, times, night.skin_rng)))
+    for t, _, skin, second, ambient in points:
+        skin = night_skin.get(t, skin)
         body = layouts.encode_temperatures([(skin - second) / 100, skin / 100, ambient / 100])
         b.add(t, layouts.TAG_TEMPERATURE, body)
 
@@ -897,6 +919,18 @@ def _bodies(session: _Session, serial: str, seed: int) -> list[bytes]:
 
 
 def _order(upload_after: Sequence[int]) -> list[int]:
+    """
+    Every index once. Each `upload_after[j]` must be j itself or a later index: a session waits only for one listed
+    after it, so no cycle can form (a cycle needs a step back). Anything else would leave a session out: ValueError.
+    """
+    for j, after in enumerate(upload_after):
+        if not _is_int(after):
+            raise TypeError(f"upload_after of session {j} must be an int")
+        if not 0 <= after < len(upload_after):
+            raise ValueError(f"upload_after of session {j} is {after}: there is no such session")
+        if after < j:
+            raise ValueError(f"upload_after of session {j} is {after}, which is listed before it: a session may "
+                             "only wait for a later one (a step back is how a cycle or a lost session arises)")
     order: list[int] = []
     waiting: dict[int, list[int]] = {}
 
@@ -1044,6 +1078,8 @@ def upload_order(synthetic: Synthetic) -> list[int]:
     """
     Session indexes in upload order: the list order, except that a session whose `upload_after` is another session
     is uploaded right after that one (after the sessions waiting for it that come before it in the list).
+    ValueError when an `upload_after` is out of range or points back to an earlier session (which includes every
+    cycle); TypeError when it is not an int. `generate` never produces either.
     """
     return _order([s.upload_after for s in synthetic.sessions])
 
@@ -1052,6 +1088,7 @@ def upload_plan(synthetic: Synthetic) -> list[PlannedUpload]:
     """
     Every batch in upload order with a server clock for it: the batch's capture time plus UPLOAD_LATENCY_MS, but never
     before the previous upload (so a session uploaded late is received when the session it waited for was).
+    Refuses what `upload_order` refuses.
     """
     captured = [[wire.parse_batch(body).header.session.captured_at_ms for body in s.batches]
                 for s in synthetic.sessions]
