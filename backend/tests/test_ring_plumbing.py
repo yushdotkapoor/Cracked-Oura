@@ -704,8 +704,10 @@ def test_ring_env_clears_ring_state_and_keeps_export_rows(ring_env, monkeypatch)
 
     from backend.src.database import engine
 
+    ring_files = ("ring_keys.json", "ring_devices.json", "backup_status.json", "instance_role")
+    cached_modules = ("backend.src.ring.devices", "backend.src.ring.keys")
     resets = []
-    for name in conftest.RING_CACHED_MODULES:
+    for name in cached_modules:
         module = type(sys)(name)
         module._reset_for_tests = lambda name=name: resets.append(name)
         monkeypatch.setitem(sys.modules, name, module)
@@ -732,7 +734,7 @@ def test_ring_env_clears_ring_state_and_keeps_export_rows(ring_env, monkeypatch)
                           "('2031-01-01 00:00:01.000000', 51, 0, 0, NULL)"))
         for session_id in ("ring-AAA1-1924992000", "ring-", "RING-AAA1-1", "Ring-AAA1-1", "ringAAA1", "xring-1"):
             conn.execute(text("INSERT INTO sleep_session (id, day) VALUES (:id, '2031-01-01')"), {"id": session_id})
-    for name in conftest.RING_FILES:
+    for name in ring_files:
         Path(ring_env.data_dir, name).write_text("{}")
     try:
         conftest._clear_ring_state()
@@ -748,8 +750,8 @@ def test_ring_env_clears_ring_state_and_keeps_export_rows(ring_env, monkeypatch)
             conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('BBB2', 1)"))
             assert conn.execute(text("SELECT id FROM ring_device")).scalar() == 1  # ids restart
             conn.rollback()
-        assert [name for name in conftest.RING_FILES if Path(ring_env.data_dir, name).exists()] == []
-        assert sorted(resets) == sorted(conftest.RING_CACHED_MODULES)
+        assert [name for name in ring_files if Path(ring_env.data_dir, name).exists()] == []
+        assert sorted(resets) == sorted(cached_modules)
     finally:
         with engine.begin() as conn:
             for table in ("heart_rate", "temperature", "ring_battery"):
@@ -762,10 +764,21 @@ def test_ring_env_refuses_a_database_outside_the_test_directory(ring_env, monkey
 
     from backend.src import database
 
+    with database.engine.begin() as conn:
+        conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('AAA1', 1)"))
+    ring_env.set_role("scratch")
+    # A database in another directory, consistently configured (as a live one would be).
     monkeypatch.setattr(database, "BASE_DIR", tmp_path)
-    with pytest.raises(RuntimeError):
-        conftest._clear_ring_state()
-    monkeypatch.undo()
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "oura_database.db"))
     with pytest.raises(RuntimeError):
         conftest._clear_ring_state()
+    monkeypatch.undo()
+    # The directory is right but the database file is elsewhere.
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "oura_database.db"))
+    with pytest.raises(RuntimeError):
+        conftest._clear_ring_state()
+    monkeypatch.undo()
+    # Nothing was cleared.
+    with database.engine.connect() as conn:
+        assert conn.execute(text("SELECT serial FROM ring_device")).scalars().all() == ["AAA1"]
+    assert Path(ring_env.data_dir, "instance_role").read_text() == "scratch\n"
