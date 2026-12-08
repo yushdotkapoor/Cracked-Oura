@@ -1,6 +1,6 @@
 """
 Tests for backend/src/devtools/synthetic_ring.py: design v3 I1 WP3g and I2; amendment 1 F1-1 and I2-1; amendment 3
-C3-I2. Synthetic data only.
+C3-I2; amendment 15 G-2 (`clock_records`). Synthetic data only.
 
 Acceptance (v3 I1 WP3g): the same seed gives the same bytes; every batch parses with wire.parse_batch; the truth
 object matches what was encoded. The bodies are read back with wire.parse_batch and layouts.decode_record, never with
@@ -244,6 +244,66 @@ def test_the_bytes_do_not_depend_on_the_process():
         out = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, env=env, capture_output=True, text=True,
                              check=True)
         assert out.stdout.strip() == expected
+
+
+# --- The default mode is pinned (amendment 15, G-2) ---------------------------------------------------
+
+def truth_digest(truth: sr.Truth) -> str:
+    h = hashlib.sha256()
+    for part in (truth.nights, sorted(truth.hr_bins.items()), sorted(truth.boot_of.items()),
+                 sorted(truth.true_unix_ms.items())):
+        h.update(repr(part).encode())
+    return h.hexdigest()
+
+
+VECTOR_START = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)   # the start of amendment 15's vectors
+VECTOR = dict(seed=7, start_utc=VECTOR_START, nights=6, reboots=(2,), upload_delay=(1, 3))
+
+# (options, digest of the upload bodies, digest of the truth), recorded from main at abb12a5, before the
+# `clock_records` option existed. "Every existing call returns the same bytes" (G-2): these may never change.
+PINNED = [
+    (dict(),
+     "c1f2f4a175f17047c7d1a86a266d1270c276dc17228da36840335149544bef70",
+     "d759bab63b6555e299e7b93d41bc4d1683c38dd2617d818be1ced2e9675a1bb0"),
+    (dict(seed=1, nights=1),
+     "988af27d6e66795ca3c20f7716703bcb79d24c5d22e64b1389648fe96954ac70",
+     "1f461a5e4f9bfe1ef9be4015855d67f133e985f67a192597a71aa5d90a55c81e"),
+    (dict(seed=2),
+     "e7c841856c5237f33e9cdc272e11b7b602b72f7e8600f2bf62ef7e8ee1f11959",
+     "2b072b5287e667fc0007716c0d32737f4a428990d3265ca55b370d855eaf127a"),
+    (ALL_OPTIONS,
+     "29fac18e57598d6e7d659fb9060b93a338aab2e55b9168510c4b44a55f94ab8b",
+     "523ad30616e3bac48538032189fc7dd17905eb947ae0554495d1c4341a255421"),
+    (dict(ALL_OPTIONS, seed=11),
+     "9973b83603c72f6f92710967585cff09f04588b17b2d8a46b50b91a496016196",
+     "76bdd9e7792b9775660f6c8473c05718400320ebdd08f89b8ed9d2db63c99299"),
+    (dict(write_clock_records=False, reboots=(0, 2), nights=4),
+     "0f21fe28401130bce87206efff8100326418c3bdc46fe95c5df6a886576c69d5",
+     "735684cd85430434a8657729b9f0bfbfa2226c242ecbd908f38f50091b470e28"),
+    (dict(seed=3, upload_delay=(0, 3), out_of_order=3, nights=5, tz="Asia/Tokyo"),
+     "dcc943732849ffafa9ebd38d2967c8cd70375d5899d71c20b938053c53d844eb",
+     "63f660e564e5c54af98a326f5f19b83a418cf1504a03c6ef0cb1c5da789706ad"),
+    (dict(seed=5, tz_changes=((1, "Pacific/Kiritimati"), (2, "Pacific/Pago_Pago")), nights=4),
+     "8bcfe3d2e713ba8d946eeb2d9ec3e1966e947727452c358679453175afdc445f",
+     "efb8fd000883ca64bbe1cba9c6a21823e8f68712950f4ed226792ea9f5db5936"),
+    (VECTOR,
+     "a5577ce6c92084117821add922c94336235e03519ea81eae0ace8965e1609138",
+     "0368d2c3f21d66fe45142b8cb685209b84629cbfb859783ee23834dd59d5a3da"),
+    (dict(seed=7, start_utc=VECTOR_START, nights=6, stalls=(2,)),
+     "662aee5633b27b1f30cd5c4281907c20c1cefb07367e9e5be5dd9b54c9406b47",
+     "987355670da8fcc2224338602e9fd3043bcbdf1683ff7d5ed3e795407dc14964"),
+    (dict(seed=9, start_utc=datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc), nights=6, dst_fallback=True,
+          serial="OTHER42"),
+     "fd0d7009cf04a91227dce007335e350e52efacdca0f9caa64b0f4196d9aec90c",
+     "a9d3f9b68fb46994a82423a2d384f639628be47575200b64a1c14d9ffa7a8686"),
+]
+
+
+@pytest.mark.parametrize("options, bodies, truth", PINNED)
+def test_the_default_output_is_what_it_was_before_clock_records_existed(options, bodies, truth):
+    syn = series(**options)
+    assert digest(syn) == bodies
+    assert truth_digest(syn.truth) == truth
 
 
 # --- Every batch parses ------------------------------------------------------------------------------
@@ -973,3 +1033,182 @@ def test_no_value_of_optional_type_is_missing_from_the_truth():
             assert value is not None
         assert isinstance(night.lowest_hr, int) and isinstance(night.awake_epochs, int)
         assert isinstance(night.mean_rmssd, float) and isinstance(night.skin_plateau_c, float)
+
+
+# --- clock_records (amendment 15, G-2) ---------------------------------------------------------------
+
+BEACON, TIME_SYNC = 0x85, 0x42
+SYNC_ONLY_CONFIGS = [
+    dict(clock_records="sync_only"),
+    dict(clock_records="sync_only", nights=1),
+    dict(clock_records="sync_only", **ALL_OPTIONS),
+    dict(clock_records="sync_only", **{k: v for k, v in VECTOR.items()}),
+    dict(clock_records="sync_only", upload_delay=(0, 3), out_of_order=3, nights=5, tz="Asia/Tokyo"),
+    dict(clock_records="sync_only", seed=5, tz_changes=((1, "Pacific/Kiritimati"), (2, "Pacific/Pago_Pago")),
+         nights=4),
+]
+
+
+def without_clock_mode(options: dict) -> dict:
+    return {k: v for k, v in options.items() if k != "clock_records"}
+
+
+def phone_identities(syn: sr.Synthetic) -> list:
+    """The identity of every record the phone uploaded, read from the upload bodies."""
+    rd = read(syn)
+    phone = set(phone_sessions(syn))
+    return [r.identity for r in rd.records if r.session in phone]
+
+
+def c3_e1_bound(syn: sr.Synthetic) -> int:
+    """How many uploaded rows C3-E1 binds (an R anchor to its own run; another row when it is continuous with the
+    first R anchor after it or the last before it in its batch). No row is uploaded twice in the series it is used on,
+    so "the rows a batch inserted" are the batch's rows."""
+    bound = 0
+    for _, _, batch in read(syn).batches:
+        records = batch.records
+        anchors = [i for i, r in enumerate(records) if r.tag in (TIME_SYNC, BEACON)]
+        for x, r in enumerate(records):
+            after = bisect.bisect_left(anchors, x)
+            near = anchors[max(after - 1, 0):after] + anchors[after:after + 1]
+            bound += x in near or any(_binds(records, x, a) for a in near)
+    return bound
+
+
+@pytest.mark.parametrize("options", [o for o, _, _ in PINNED])
+def test_clock_records_all_is_the_default_byte_for_byte(options):
+    """G-2: "the default mode's output is byte-identical with and without `clock_records="all"`". The PINNED set
+    includes `write_clock_records=False`, with which "all" still means no clock record."""
+    plain, named = series(**options), series(clock_records="all", **options)
+    assert named.sessions == plain.sessions
+    assert digest(named) == digest(plain)
+    assert named.truth == plain.truth
+
+
+@pytest.mark.parametrize("options", SYNC_ONLY_CONFIGS)
+def test_sync_only_is_the_default_without_its_0x85(options):
+    """G-2, "Expected behaviour, exactly", for the vector's arguments and for other option sets."""
+    default, sync = series(**without_clock_mode(options)), series(**options)
+    uploaded, default_uploaded = phone_identities(sync), phone_identities(default)
+    assert len(uploaded) == len(set(uploaded))
+    beacons = {i for i in default_uploaded if i[0] == BEACON}
+    assert len(beacons) > 100 * options.get("nights", 3)
+    assert set(uploaded) == set(default_uploaded) - beacons
+    assert len(uploaded) == len(default_uploaded) - len(beacons)
+    assert not any(i[0] == BEACON for i in uploaded)
+    assert sync.truth.nights == default.truth.nights
+    assert sync.truth.hr_bins == default.truth.hr_bins
+    assert sync.truth.true_unix_ms == {k: v for k, v in default.truth.true_unix_ms.items() if k[0] != BEACON}
+    assert sync.truth.boot_of == {k: v for k, v in default.truth.boot_of.items() if k[0] != BEACON}
+    assert set(sync.truth.true_unix_ms) == set(uploaded)        # the truth is about exactly what was uploaded
+    assert [s.upload_after for s in sync.sessions] == [s.upload_after for s in default.sessions]
+    assert [s.device for s in sync.sessions] == [s.device for s in default.sessions]
+
+
+@pytest.mark.parametrize("options", SYNC_ONLY_CONFIGS)
+def test_sync_only_writes_one_0x42_at_each_sync(options):
+    """G-2: "the ring writes a 0x42 at each phone sync": one per session, the session's last record, carrying the
+    time the phone set (the header's clock_set) and the true time."""
+    syn = series(**options)
+    rd = read(syn)
+    sessions = phone_sessions(syn)
+    assert len(sessions) == len(syn.truth.nights)
+    for s in sessions:
+        records, headers = rd.session_records(s), rd.headers(s)
+        clocks = [r for r in records if r.tag == TIME_SYNC]
+        assert len(clocks) == 1 and clocks[0] is records[-1]
+        anchor = decode_record(TIME_SYNC, clocks[0].body)
+        assert anchor.unix_s == headers[0].clock_set.unix_s and anchor.tz_byte == 0
+        assert anchor.unix_s * 1000 == syn.truth.true_unix_ms[clocks[0].identity]
+        if headers[-1].session.final:
+            assert headers[-1].anchor.ring_ms == clocks[0].ring_ms
+
+
+@pytest.mark.parametrize("options", SYNC_ONLY_CONFIGS)
+def test_sync_only_batches_are_cut_anew_in_storage_order(options):
+    """G-2: "Batches are cut anew (at most 4,096 records a fetch)": every fetch but a session's last is full, and the
+    records are delivered in the order the ring stored them (true time)."""
+    syn = series(**options)
+    rd = read(syn)
+    true_ms = syn.truth.true_unix_ms
+    for s in range(len(syn.sessions)):
+        data = [b for q, _, b in rd.batches if q == s and b.records]
+        assert all(len(b.records) == sr.FETCH_MAX_RECORDS for b in data[:-1])
+        assert 0 < len(data[-1].records) <= sr.FETCH_MAX_RECORDS
+        times = [true_ms[r.identity] for r in rd.session_records(s)]
+        assert times == sorted(times)
+    assert all(not b.records for _, _, b in rd.batches if b.header.session.final)
+
+
+@pytest.mark.parametrize("options", [dict(clock_records="sync_only", reboots=(1,), nights=4),
+                                     dict(clock_records="sync_only", **ALL_OPTIONS)])
+def test_the_truth_matches_the_records_in_sync_only_too(options):
+    """The checks that recompute the truth from the decoded records, run on the new mode (they do not look at 0x85)."""
+    test_every_batch_parses_and_re_encodes_to_the_same_bytes(options)
+    test_the_truth_holds_every_record_once(options)
+    test_the_counter_runs_at_one_ms_per_ms_between_boots_and_stalls(options)
+    test_night_truth_matches_the_records(options)
+    test_hr_bins_match_the_records(options)
+    test_0x75_samples_fall_on_the_night_0x47_times(options)
+    test_every_0x42_carries_tz_byte_0(options)
+
+
+def test_the_vector_of_amendment_15_g2():
+    """The table of G-2 for seed 7, 2026-01-05T12:00Z, 6 nights, reboots=(2,), upload_delay=(1, 3): the record
+    counts, the anchors of each boot (the two R segments) and the bound rows. The table's `ambiguous` and
+    wrongly-dated columns need clock.py and belong to WP3p."""
+    rows = {}
+    for name, extra in (("default", {}), ("none", dict(write_clock_records=False)),
+                        ("sync_only", dict(clock_records="sync_only"))):
+        syn = series(**VECTOR, **extra)
+        tags = Counter(i[0] for i in phone_identities(syn))
+        by_boot = Counter(boot for identity, boot in syn.truth.boot_of.items() if identity[0] in (TIME_SYNC, BEACON))
+        rows[name] = (sum(tags.values()), tags[TIME_SYNC], tags[BEACON], [by_boot[0], by_boot[1]], c3_e1_bound(syn))
+    assert rows["default"] == (27_801, 6, 836, [284, 558], 27_801)
+    assert rows["none"] == (26_959, 0, 0, [0, 0], 0)
+    assert rows["sync_only"] == (26_965, 6, 0, [2, 4], 1_166)
+    assert rows["sync_only"][0] == rows["default"][0] - rows["default"][2]      # 26,965 = 27,801 - 836
+
+
+def test_sync_only_leaves_most_records_of_a_late_upload_unbound():
+    """What a1 F3-4 as reworded by G-2 relies on: with an anchor only at each sync, a batch's records more than an hour
+    from its 0x42 have nothing to bind to, while with the default's 0x85 every record binds."""
+    sync = series(**VECTOR, clock_records="sync_only")
+    total = len(phone_identities(sync))
+    assert 0 < c3_e1_bound(sync) < total // 10
+    default = series(**VECTOR)
+    assert c3_e1_bound(default) == len(phone_identities(default))
+
+
+@pytest.mark.parametrize("value", ["", "ALL", "Sync_only", "sync-only", "none", "beacons", " all", None, 1, True, False,
+                                   b"all", ("all",), ["sync_only"]])
+def test_an_unknown_clock_records_value_is_refused(value):
+    with pytest.raises(ValueError, match="clock_records"):
+        series(clock_records=value)
+    with pytest.raises(ValueError, match="clock_records"):
+        series(clock_records=value, write_clock_records=False)
+
+
+def test_sync_only_without_clock_records_is_refused():
+    """G-2: `clock_records="sync_only"` with `write_clock_records=False` is a ValueError; the message names both."""
+    with pytest.raises(ValueError, match="sync_only.*write_clock_records"):
+        series(clock_records="sync_only", write_clock_records=False)
+    # The other three combinations are accepted, and "all" with no clock records writes none.
+    bare = series(clock_records="all", write_clock_records=False)
+    assert not any(i[0] in (TIME_SYNC, BEACON) for i in phone_identities(bare))
+    assert Counter(i[0] for i in phone_identities(series(clock_records="sync_only")))[TIME_SYNC] == 3
+    assert Counter(i[0] for i in phone_identities(series(clock_records="all", write_clock_records=True)))[BEACON] > 300
+
+
+def test_write_clock_records_must_still_be_a_bool_whatever_the_clock_mode():
+    for mode in ("all", "sync_only"):
+        with pytest.raises(TypeError):
+            series(clock_records=mode, write_clock_records=None)
+
+
+def test_clock_records_is_keyword_only_and_defaults_to_all():
+    import inspect
+
+    parameter = inspect.signature(sr.generate).parameters["clock_records"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.default == "all"
+    assert list(inspect.signature(sr.generate).parameters)[-1] == "clock_records"   # added after every old option
