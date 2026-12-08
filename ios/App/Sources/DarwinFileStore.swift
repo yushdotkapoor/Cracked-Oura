@@ -11,7 +11,8 @@
 // commit from these: write `x.tmp`, rename, sync the directory.
 //
 // Paths: a relative path is taken under the root; an absolute path must lie under the root. A path that
-// leaves the root (`..`) is refused. `list` returns the names (not paths) of the regular files directly
+// leaves the root (`..`) is refused, and so is one that passes through or ends at a symbolic link below
+// the root (a link could lead out of it). `list` returns the names (not paths) of the regular files directly
 // in a directory, sorted; a directory that does not exist lists as empty. `read` of a missing file is
 // nil; `remove` of a missing file is not an error; `size` of a missing file throws.
 
@@ -44,7 +45,8 @@ public struct DarwinFileStore: FileStore {
     public let root: String
     private let onSync: (@Sendable (SyncEvent) -> Void)?
 
-    /// Creates the root (and its missing parents) if needed and marks it protected and not backed up.
+    /// Creates the root (and its missing parents) if needed. Whether it was there or not, it is then made
+    /// private (mode 0700), protected and not backed up: a root left by an older build is tightened too.
     public init(root: String) throws {
         try self.init(root: root, onSync: nil)
     }
@@ -56,6 +58,8 @@ public struct DarwinFileStore: FileStore {
         self.root = "/" + parts.joined(separator: "/")
         self.onSync = onSync
         try makeDirectories(self.root)
+        guard chmod(self.root, 0o700) == 0 else { throw FileStoreError.io(operation: "chmod", code: errno) }
+        try protect(self.root, isDirectory: true)
     }
 
     /// The store at `Application Support/Ring/` of this app.
@@ -69,7 +73,7 @@ public struct DarwinFileStore: FileStore {
 
     public func read(_ path: String) throws -> [UInt8]? {
         let full = try resolveFile(path)
-        let fd = open(full, O_RDONLY | O_CLOEXEC)
+        let fd = open(full, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw FileStoreError.io(operation: "open", code: errno)
@@ -94,9 +98,11 @@ public struct DarwinFileStore: FileStore {
     public func writeDurably(_ path: String, _ data: [UInt8]) throws {
         let full = try resolveFile(path)
         try makeDirectories(Self.parent(full))
-        let fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        let fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw FileStoreError.io(operation: "open", code: errno) }
         do {
+            // The mode given to `open` counts only when the file is created; an existing file is tightened.
+            guard fchmod(fd, 0o600) == 0 else { throw FileStoreError.io(operation: "fchmod", code: errno) }
             try protect(full, isDirectory: false)
             var offset = 0
             while offset < data.count {
@@ -198,12 +204,29 @@ public struct DarwinFileStore: FileStore {
     func resolve(_ path: String) throws -> String {
         let parts = try Self.components(path)
         let joined = parts.joined(separator: "/")
+        var full = parts.isEmpty ? root : root + "/" + joined
         if path.hasPrefix("/") {
-            let absolute = "/" + joined
-            guard absolute == root || absolute.hasPrefix(root + "/") else { throw FileStoreError.badPath(path) }
-            return absolute
+            full = "/" + joined
+            guard full == root || full.hasPrefix(root + "/") else { throw FileStoreError.badPath(path) }
         }
-        return parts.isEmpty ? root : root + "/" + joined
+        try refuseLinks(full, path)
+        return full
+    }
+
+    /// Confinement by the path's text is not enough: a symbolic link below the root could lead out of it.
+    /// Every existing component below the root (the last one included) must not be a link. The root's
+    /// own path is not checked; the system may reach it through links of its own.
+    private func refuseLinks(_ full: String, _ path: String) throws {
+        var current = root
+        for part in full.dropFirst(root.count).split(separator: "/") {
+            current += "/" + part
+            var info = stat()
+            guard lstat(current, &info) == 0 else {
+                if errno == ENOENT || errno == ENOTDIR { return }
+                throw FileStoreError.io(operation: "lstat", code: errno)
+            }
+            if (info.st_mode & S_IFMT) == S_IFLNK { throw FileStoreError.badPath(path) }
+        }
     }
 
     private func resolveFile(_ path: String) throws -> String {
@@ -259,18 +282,43 @@ public struct DarwinFileStore: FileStore {
     /// Forces what the descriptor refers to onto the medium, then tells the test hook.
     private func force(_ fd: Int32, _ event: SyncEvent) throws {
         #if canImport(Darwin)
-        // F_FULLFSYNC asks the drive to empty its cache. A file system that does not offer it answers
-        // with an error; fsync is then the strongest thing available.
-        if fcntl(fd, F_FULLFSYNC) != 0 {
-            guard fsync(fd) == 0 else { throw FileStoreError.io(operation: "fsync", code: errno) }
+        // F_FULLFSYNC asks the drive to empty its cache: the guarantee the state commit rests on.
+        fullSync: while fcntl(fd, F_FULLFSYNC) != 0 {
+            let code = errno
+            switch Self.afterFailedFullSync(code) {
+            case .retry: continue
+            case .fail: throw FileStoreError.io(operation: "fullfsync", code: code)
+            case .plainSync:
+                try Self.plainSync(fd)
+                break fullSync
+            }
         }
         #else
+        try Self.plainSync(fd)
+        #endif
+        onSync?(event)
+    }
+
+    enum FullSyncFailure: Equatable {
+        case retry, plainSync, fail
+    }
+
+    /// What to do when `F_FULLFSYNC` fails with `code`. Only a file system that does not offer it
+    /// (ENOTSUP, ENOTTY) is answered with a plain fsync, then the strongest thing there is. An interrupted
+    /// call is made again. Anything else (EIO ...) means the bytes may not be on the medium: the write fails.
+    static func afterFailedFullSync(_ code: Int32) -> FullSyncFailure {
+        switch code {
+        case EINTR: return .retry
+        case ENOTSUP, ENOTTY: return .plainSync
+        default: return .fail
+        }
+    }
+
+    private static func plainSync(_ fd: Int32) throws {
         while fsync(fd) != 0 {
             if errno == EINTR { continue }
             throw FileStoreError.io(operation: "fsync", code: errno)
         }
-        #endif
-        onSync?(event)
     }
 
     // The libc calls whose names the methods above shadow.

@@ -164,6 +164,59 @@ final class DarwinFileStoreTests: XCTestCase {
         XCTAssertEqual(try store.resolve("Outbox/d.orb"), root + "/Outbox/d.orb")
     }
 
+    func testASymbolicLinkCannotLeadOutOfTheRoot() throws {
+        let outside = (root as NSString).deletingLastPathComponent + "/outside"
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: root + "/link", withDestinationPath: outside)
+        try Data([9]).write(to: URL(fileURLWithPath: outside + "/secret.bin"))
+        try FileManager.default.createSymbolicLink(atPath: root + "/file-link", withDestinationPath: outside + "/secret.bin")
+        try store.writeDurably("real.bin", [1])
+
+        XCTAssertThrowsError(try store.writeDurably("link/escaped.bin", [1, 2, 3])) {
+            XCTAssertEqual($0 as? FileStoreError, .badPath("link/escaped.bin"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside + "/escaped.bin"))
+        XCTAssertThrowsError(try store.writeDurably("link/deeper/escaped.bin", [1]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside + "/deeper"))
+        XCTAssertThrowsError(try store.read("link/secret.bin"))
+        XCTAssertThrowsError(try store.read(root + "/link/secret.bin"))
+        XCTAssertThrowsError(try store.list("link"))
+        XCTAssertThrowsError(try store.syncDirectory("link"))
+        XCTAssertThrowsError(try store.rename("real.bin", "link/moved.bin"))
+        XCTAssertThrowsError(try store.remove("link/secret.bin"))
+        // A link in the place of the file itself is not followed either.
+        XCTAssertThrowsError(try store.read("file-link"))
+        XCTAssertThrowsError(try store.writeDurably("file-link", [7, 7]))
+        XCTAssertThrowsError(try store.size("file-link")) {
+            XCTAssertEqual($0 as? FileStoreError, .badPath("file-link"))
+        }
+        XCTAssertEqual([UInt8](try Data(contentsOf: URL(fileURLWithPath: outside + "/secret.bin"))), [9])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside), ["secret.bin"])
+        XCTAssertEqual(try store.read("real.bin"), [1])
+        XCTAssertEqual(try store.list(""), ["real.bin"], "links are never listed")
+    }
+
+    func testAnExistingFileAndRootAreTightened() throws {
+        try store.writeDurably("state.json", [1])
+        XCTAssertEqual(chmod(root + "/state.json", 0o644), 0)
+        XCTAssertEqual(chmod(root, 0o755), 0)
+        try store.writeDurably("state.json", [2])
+        XCTAssertEqual(try mode(root + "/state.json"), 0o600)
+        // A store opened on a root that is already there (every launch but the first).
+        _ = try DarwinFileStore(root: root)
+        XCTAssertEqual(try mode(root), 0o700)
+        XCTAssertEqual(try store.read("state.json"), [2])
+    }
+
+    func testOnlyAMissingFullSyncFallsBackToAPlainOne() {
+        XCTAssertEqual(DarwinFileStore.afterFailedFullSync(ENOTSUP), .plainSync)
+        XCTAssertEqual(DarwinFileStore.afterFailedFullSync(ENOTTY), .plainSync)
+        XCTAssertEqual(DarwinFileStore.afterFailedFullSync(EINTR), .retry)
+        for code in [EIO, ENOSPC, EBADF, EDQUOT, EINVAL, EROFS] {
+            XCTAssertEqual(DarwinFileStore.afterFailedFullSync(code), .fail, "errno \(code)")
+        }
+    }
+
     func testAFileWhereADirectoryIsNeededIsAnError() throws {
         try store.writeDurably("Outbox", [1])
         XCTAssertThrowsError(try store.writeDurably("Outbox/a.orb", [1]))
