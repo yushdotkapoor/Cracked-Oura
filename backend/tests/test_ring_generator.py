@@ -246,6 +246,66 @@ def test_the_bytes_do_not_depend_on_the_process():
         assert out.stdout.strip() == expected
 
 
+# --- The default mode is pinned (amendment 15, G-2) ---------------------------------------------------
+
+def truth_digest(truth: sr.Truth) -> str:
+    h = hashlib.sha256()
+    for part in (truth.nights, sorted(truth.hr_bins.items()), sorted(truth.boot_of.items()),
+                 sorted(truth.true_unix_ms.items())):
+        h.update(repr(part).encode())
+    return h.hexdigest()
+
+
+VECTOR_START = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)   # the start of amendment 15's vectors
+VECTOR = dict(seed=7, start_utc=VECTOR_START, nights=6, reboots=(2,), upload_delay=(1, 3))
+
+# (options, digest of the upload bodies, digest of the truth), recorded from main at abb12a5, before the
+# `clock_records` option existed. "Every existing call returns the same bytes" (G-2): these may never change.
+PINNED = [
+    (dict(),
+     "c1f2f4a175f17047c7d1a86a266d1270c276dc17228da36840335149544bef70",
+     "d759bab63b6555e299e7b93d41bc4d1683c38dd2617d818be1ced2e9675a1bb0"),
+    (dict(seed=1, nights=1),
+     "988af27d6e66795ca3c20f7716703bcb79d24c5d22e64b1389648fe96954ac70",
+     "1f461a5e4f9bfe1ef9be4015855d67f133e985f67a192597a71aa5d90a55c81e"),
+    (dict(seed=2),
+     "e7c841856c5237f33e9cdc272e11b7b602b72f7e8600f2bf62ef7e8ee1f11959",
+     "2b072b5287e667fc0007716c0d32737f4a428990d3265ca55b370d855eaf127a"),
+    (ALL_OPTIONS,
+     "29fac18e57598d6e7d659fb9060b93a338aab2e55b9168510c4b44a55f94ab8b",
+     "523ad30616e3bac48538032189fc7dd17905eb947ae0554495d1c4341a255421"),
+    (dict(ALL_OPTIONS, seed=11),
+     "9973b83603c72f6f92710967585cff09f04588b17b2d8a46b50b91a496016196",
+     "76bdd9e7792b9775660f6c8473c05718400320ebdd08f89b8ed9d2db63c99299"),
+    (dict(write_clock_records=False, reboots=(0, 2), nights=4),
+     "0f21fe28401130bce87206efff8100326418c3bdc46fe95c5df6a886576c69d5",
+     "735684cd85430434a8657729b9f0bfbfa2226c242ecbd908f38f50091b470e28"),
+    (dict(seed=3, upload_delay=(0, 3), out_of_order=3, nights=5, tz="Asia/Tokyo"),
+     "dcc943732849ffafa9ebd38d2967c8cd70375d5899d71c20b938053c53d844eb",
+     "63f660e564e5c54af98a326f5f19b83a418cf1504a03c6ef0cb1c5da789706ad"),
+    (dict(seed=5, tz_changes=((1, "Pacific/Kiritimati"), (2, "Pacific/Pago_Pago")), nights=4),
+     "8bcfe3d2e713ba8d946eeb2d9ec3e1966e947727452c358679453175afdc445f",
+     "efb8fd000883ca64bbe1cba9c6a21823e8f68712950f4ed226792ea9f5db5936"),
+    (VECTOR,
+     "a5577ce6c92084117821add922c94336235e03519ea81eae0ace8965e1609138",
+     "0368d2c3f21d66fe45142b8cb685209b84629cbfb859783ee23834dd59d5a3da"),
+    (dict(seed=7, start_utc=VECTOR_START, nights=6, stalls=(2,)),
+     "662aee5633b27b1f30cd5c4281907c20c1cefb07367e9e5be5dd9b54c9406b47",
+     "987355670da8fcc2224338602e9fd3043bcbdf1683ff7d5ed3e795407dc14964"),
+    (dict(seed=9, start_utc=datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc), nights=6, dst_fallback=True,
+          serial="OTHER42"),
+     "fd0d7009cf04a91227dce007335e350e52efacdca0f9caa64b0f4196d9aec90c",
+     "a9d3f9b68fb46994a82423a2d384f639628be47575200b64a1c14d9ffa7a8686"),
+]
+
+
+@pytest.mark.parametrize("options, bodies, truth", PINNED)
+def test_the_default_output_is_what_it_was_before_clock_records_existed(options, bodies, truth):
+    syn = series(**options)
+    assert digest(syn) == bodies
+    assert truth_digest(syn.truth) == truth
+
+
 # --- Every batch parses ------------------------------------------------------------------------------
 
 CONFIGS = [
