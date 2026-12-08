@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { AlertCircle, AlertTriangle, CircleDot, Info, RefreshCw } from 'lucide-react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { GlassCard, Skeleton } from '@/components/glow';
@@ -25,7 +25,7 @@ const STATE_DOT: Record<RingView['state'], string> = {
     ended: 'text-glow-muted',
 };
 
-/** Text with `commands` in backticks drawn as code. */
+/** One of the card's own lines, with `commands` in backticks drawn as code. Never given server text. */
 function NoticeText({ text }: { text: string }) {
     return (
         <>
@@ -36,28 +36,35 @@ function NoticeText({ text }: { text: string }) {
     );
 }
 
+/**
+ * A group of lines. It is announced when it appears (the card fills in after the page has loaded):
+ * at once when a line is a problem, otherwise when the reader is idle.
+ */
 function Notices({ notices }: { notices: RingNotice[] }) {
     if (notices.length === 0) return null;
+    const urgent = notices.some(notice => notice.tone === 'problem');
     return (
-        <ul className="space-y-2">
-            {notices.map(notice => {
-                const style = NOTICE_STYLE[notice.tone];
-                const Icon = style.icon;
-                return (
-                    <li
-                        key={notice.id}
-                        data-notice={notice.id}
-                        className={cn('flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-[13px] leading-relaxed text-glow-text', style.box)}
-                    >
-                        <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', style.iconColor)} aria-hidden="true" />
-                        <p className="min-w-0 break-words">
-                            <span className="sr-only">{style.label}: </span>
-                            <NoticeText text={notice.text} />
-                        </p>
-                    </li>
-                );
-            })}
-        </ul>
+        <div role={urgent ? 'alert' : 'status'}>
+            <ul className="space-y-2">
+                {notices.map(notice => {
+                    const style = NOTICE_STYLE[notice.tone];
+                    const Icon = style.icon;
+                    return (
+                        <li
+                            key={notice.id}
+                            data-notice={notice.id}
+                            className={cn('flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-[13px] leading-relaxed text-glow-text', style.box)}
+                        >
+                            <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', style.iconColor)} aria-hidden="true" />
+                            <p className="min-w-0 break-words">
+                                <span className="sr-only">{style.label}: </span>
+                                {notice.verbatim ? notice.text : <NoticeText text={notice.text} />}
+                            </p>
+                        </li>
+                    );
+                })}
+            </ul>
+        </div>
     );
 }
 
@@ -114,9 +121,11 @@ function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }
     if (state.phase === 'error') {
         return (
             <div className="flex flex-wrap items-center justify-between gap-3">
-                <Quiet title="Ring status is not available">{state.message}</Quiet>
+                <div role="alert">
+                    <Quiet title="Ring status is not available">{state.message}</Quiet>
+                </div>
                 {onRetry && (
-                    <Button variant="outline" size="sm" onClick={onRetry}>
+                    <Button type="button" variant="outline" size="sm" onClick={onRetry}>
                         <RefreshCw />
                         Try again
                     </Button>
@@ -157,44 +166,58 @@ function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }
     );
 }
 
+interface RingCardViewProps {
+    state: RingCardState;
+    onRetry?: () => void;
+    /** The card's own element, which can take keyboard focus from a script (not from the Tab key). */
+    cardRef?: Ref<HTMLElement>;
+}
+
 /** The card for a given state. No fetching; RingCard supplies the state. */
-export function RingCardView({ state, onRetry }: { state: RingCardState; onRetry?: () => void }) {
+export function RingCardView({ state, onRetry, cardRef }: RingCardViewProps) {
     return (
-        <GlassCard as="section" aria-label="Ring" className="space-y-4 p-5 sm:p-6">
+        <GlassCard ref={cardRef} tabIndex={-1} as="section" aria-label="Ring" className="space-y-4 p-5 sm:p-6">
             <h3 className="eyebrow">Ring</h3>
             <Body state={state} onRetry={onRetry} />
         </GlassCard>
     );
 }
 
-function RingCardLoader() {
+type LoadRingCardState = typeof loadRingCardState;
+
+function RingCardLoader({ load }: { load: LoadRingCardState }) {
     const [state, setState] = useState<RingCardState>({ phase: 'loading' });
     const [attempt, setAttempt] = useState(0);
+    const cardRef = useRef<HTMLElement>(null);
 
     useEffect(() => {
         const controller = new AbortController();
-        void loadRingCardState(controller.signal).then(next => {
+        void load(controller.signal).then(next => {
             if (next && !controller.signal.aborted) setState(next);
         });
         return () => controller.abort();
-    }, [attempt]);
+    }, [attempt, load]);
 
     const retry = useCallback(() => {
+        // "Try again" leaves the page with the error. Keyboard focus moves to the card, where the
+        // answer appears, rather than being dropped to the top of the page.
+        cardRef.current?.focus();
         setState({ phase: 'loading' });
         setAttempt(n => n + 1);
     }, []);
 
-    return <RingCardView state={state} onRetry={retry} />;
+    return <RingCardView state={state} onRetry={retry} cardRef={cardRef} />;
 }
 
 /**
  * Settings card for the ring that uploads to this server: last upload, newest data, battery,
  * decode state, key copies and backup age. A failure here never takes the Settings page down.
+ * `load` is the status call; it is a prop only so that a test can stand in for the server.
  */
-export function RingCard() {
+export function RingCard({ load = loadRingCardState }: { load?: LoadRingCardState }) {
     return (
         <ErrorBoundary fallback={<RingCardView state={{ phase: 'error', message: 'The ring status could not be shown.' }} />}>
-            <RingCardLoader />
+            <RingCardLoader load={load} />
         </ErrorBoundary>
     );
 }

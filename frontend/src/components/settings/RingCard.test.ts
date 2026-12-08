@@ -9,11 +9,15 @@
  * No test runner is installed in this project, so this uses Node's own (`node:test`) and loads the
  * sources through Vite's server-side module loader (no port is opened). Nothing is fetched: the
  * responses are the fixtures of src/lib/ring-api.fixtures.ts.
+ *
+ * There is no DOM library either. The fetching component is mounted with react-dom's own client on
+ * the small stand-in document at the end of this file, which has just what React needs to draw the
+ * card, run its effects and deliver a click.
  */
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { createElement } from 'react';
+import { act, createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 
@@ -689,6 +693,55 @@ describe('RingCardView', () => {
         assert.doesNotMatch(out, /`/);
     });
 
+    test('server text is drawn as it is: its backticks never become a command', () => {
+        const out = html(ready(fx.statusWith([{
+            ...fx.RING_HEALTHY,
+            decode: { ...fx.DECODE_CLEAN, last_error: 'Layout`Error`' },
+            key: { ...fx.KEY_SAFE, warning: 'Run `rm -rf` now, said `the server`' },
+        }])));
+        assert.ok(out.includes('Run `rm -rf` now, said `the server`'), out);
+        assert.ok(out.includes('Decoding stopped with an error: Layout`Error`.'), out);
+        assert.doesNotMatch(out, /<code/);
+        // The card's own command next to them is still code.
+        const mixed = html(ready(fx.statusWith([{
+            ...fx.RING_HEALTHY, export_rows_after_cutover: 3, key: { ...fx.KEY_SAFE, warning: 'a `b` c' },
+        }])));
+        assert.ok(mixed.includes('a `b` c'));
+        assert.equal(mixed.match(/<code/g)?.length, 1);
+        assert.ok(mixed.includes('>cli ring set-cutover</code>'));
+    });
+
+    test('the error state is an alert, with Try again only when a retry is possible', () => {
+        const state: RingCardState = { phase: 'error', message: 'boom' };
+        const out = html(state, () => undefined);
+        assert.match(out, /<div role="alert"><div><p[^>]*>Ring status is not available<\/p><p[^>]*>boom<\/p><\/div><\/div>/);
+        assert.match(out, /<button[^>]* type="button"[^>]*>.*Try again<\/button>/);
+        assert.doesNotMatch(html(state), /<button|Try again/);
+        assert.doesNotMatch(html({ phase: 'loading' }, () => undefined), /<button|role="alert"/);
+        assert.match(html({ phase: 'loading' }), /role="status" aria-label="Loading ring status"/);
+    });
+
+    test('lines are announced: a group with a problem as an alert, any other politely', () => {
+        const groups = (out: string) => [...out.matchAll(/<div role="(alert|status)"><ul[^>]*>(.*?)<\/ul><\/div>/g)]
+            .map(m => [m[1], [...m[2].matchAll(/data-notice="([^"]+)"/g)].map(n => n[1]).join(' ')]);
+        // Warnings and notes only.
+        assert.deepEqual(groups(html(ready(fx.statusWith([withDecode({ far_windows: 1, approx_dated_records: 1 })])))),
+            [['status', 'far-windows approx-dated']]);
+        // One problem among them, and a backup problem below.
+        assert.deepEqual(groups(html(ready(fx.statusWith([withDecode({ far_windows: 1, failed_records: 1 })], { backup: { last_ok_at_ms: null } })))),
+            [['alert', 'failed-records far-windows'], ['alert', 'backup-missing']]);
+        // Every line of the card is inside one of the groups.
+        const troubled = html(ready(fx.STATUS_TROUBLED));
+        assert.equal(groups(troubled).flatMap(g => g[1].split(' ')).length, 19);
+        assert.equal(troubled.match(/data-notice=/g)?.length, 19);
+        // No line, no region.
+        assert.doesNotMatch(html(ready(fx.STATUS_HEALTHY)), /role="(alert|status)"/);
+    });
+
+    test('the card can take focus from a script but is not a tab stop', () => {
+        assert.match(html({ phase: 'loading' }), /^<section[^>]*tabindex="-1"[^>]*aria-label="Ring"/);
+    });
+
     test('two rings are both drawn', () => {
         const out = html(ready(fx.statusWith([fx.RING_ENDED, fx.RING_HEALTHY])));
         assert.match(out, /data-ring="SYNTH0000004"/);
@@ -824,6 +877,228 @@ describe('a response that breaks the stated shape', () => {
     });
 });
 
+// -----------------------------------------------------------------------------
+// The mounted card: its effect, its retry and its error boundary
+// -----------------------------------------------------------------------------
+
+describe('RingCard, mounted', () => {
+    let dom: FakeDocument;
+    let createRoot: typeof import('react-dom/client').createRoot;
+    const globals = globalThis as Record<string, unknown>;
+    const mounted: { unmount: () => void }[] = [];
+
+    before(async () => {
+        dom = new FakeDocument();
+        globals.window = dom.defaultView;
+        globals.document = dom;
+        globals.IS_REACT_ACT_ENVIRONMENT = true;
+        // Loaded only now: react-dom's client looks for a document when it is first loaded.
+        ({ createRoot } = await import('react-dom/client'));
+    });
+
+    after(() => {
+        delete globals.window;
+        delete globals.document;
+        delete globals.IS_REACT_ACT_ENVIRONMENT;
+    });
+
+    /** Mounts the card on a page with one other line, so a test can see whether the page survives. */
+    async function mount(props: Parameters<Card['RingCard']>[0] = {}) {
+        const container = dom.createElement('div');
+        dom.body.appendChild(container);
+        const root = createRoot(container as unknown as Element);
+        const render = (next: Parameters<Card['RingCard']>[0]) => act(async () => {
+            root.render(createElement('div', null, createElement('p', null, 'Rest of the page'), createElement(card.RingCard, next)));
+        });
+        await render(props);
+        const handle = {
+            container,
+            render,
+            unmount() {
+                act(() => root.unmount());
+                if (container.parentNode) dom.body.removeChild(container);
+            },
+        };
+        mounted.push(handle);
+        return handle;
+    }
+
+    /** Lets pending promises and effects run until `done` holds. */
+    async function settle(done: () => boolean, what: string): Promise<void> {
+        for (let i = 0; i < 200 && !done(); i += 1) {
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        }
+        assert.ok(done(), `timed out waiting for: ${what}`);
+    }
+
+    /**
+     * How many elements below `root` match. Elements are never handed to an assertion themselves:
+     * each carries React's bookkeeping, far too large to print when a check fails.
+     */
+    function count(root: FakeElement, match: (element: FakeElement) => boolean): number {
+        let n = 0;
+        root.find(element => {
+            if (match(element)) n += 1;
+            return false;
+        });
+        return n;
+    }
+
+    function cleanup() {
+        for (const m of mounted.splice(0)) m.unmount();
+    }
+
+    /** `fetch` answering each call with the next response; the last one repeats. */
+    function fetchSequence(...responses: (() => Response | Promise<Response>)[]) {
+        const original = globalThis.fetch;
+        const calls: string[] = [];
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            calls.push(String(input));
+            return responses[Math.min(calls.length, responses.length) - 1]();
+        }) as typeof fetch;
+        return { calls, restore: () => { globalThis.fetch = original; } };
+    }
+
+    test('asks the server once when mounted and shows the answer', async () => {
+        let answer: (response: Response) => void = () => undefined;
+        const server = fetchSequence(() => new Promise<Response>(resolve => { answer = resolve; }));
+        try {
+            const { container } = await mount();
+            // Before the answer: the call is out, the loading state is shown, and nothing of the ring.
+            assert.deepEqual(server.calls, ['/api/ring/v1/status']);
+            assert.equal(count(container, e => e.getAttribute('aria-label') === 'Loading ring status'), 1);
+            assert.doesNotMatch(container.textContent, /SYNTH0000002/);
+            answer(json(200, fx.STATUS_HEALTHY));
+            await settle(() => container.textContent.includes('SYNTH0000002'), 'the ring to be shown');
+            assert.equal(count(container, e => e.getAttribute('aria-label') === 'Loading ring status'), 0);
+            assert.match(container.textContent, /5,120 records from phone/);
+            assert.deepEqual(server.calls, ['/api/ring/v1/status']);
+            // Drawing the answer does not ask again.
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+            assert.equal(server.calls.length, 1);
+        } finally {
+            cleanup();
+            server.restore();
+        }
+    });
+
+    test('Try again asks the server again, shows the new answer, and leaves focus on the card', async () => {
+        let answer: (response: Response) => void = () => undefined;
+        const server = fetchSequence(() => json(500, { detail: 'boom' }), () => new Promise<Response>(resolve => { answer = resolve; }));
+        try {
+            const { container } = await mount();
+            await settle(() => container.textContent.includes('Ring status is not available'), 'the error state');
+            assert.equal(server.calls.length, 1);
+            const alert = container.find(e => e.getAttribute('role') === 'alert');
+            assert.equal(alert?.textContent, 'Ring status is not availableboom');
+
+            const button = container.find(e => e.tagName === 'BUTTON');
+            assert.equal(button?.textContent, 'Try again');
+            assert.ok(button);
+            button.focus();
+            assert.ok(dom.activeElement === button, 'the button did not take focus');
+            await act(async () => { button.click(); });
+
+            // At once, before the server answers: asked again, loading shown, the error and its button
+            // gone, and focus on the card rather than nowhere.
+            assert.equal(server.calls.length, 2);
+            assert.equal(count(container, e => e.getAttribute('aria-label') === 'Loading ring status'), 1);
+            const section = container.find(e => e.tagName === 'SECTION');
+            assert.equal(section?.getAttribute('aria-label'), 'Ring');
+            assert.ok(dom.activeElement === section, `focus is on ${dom.activeElement.tagName}, not on the card`);
+            assert.equal(count(container, e => e.tagName === 'BUTTON'), 0);
+            assert.doesNotMatch(container.textContent, /Ring status is not available/);
+
+            answer(json(200, fx.STATUS_HEALTHY));
+            await settle(() => container.textContent.includes('SYNTH0000002'), 'the ring to be shown after the retry');
+            assert.equal(server.calls.length, 2);
+            assert.ok(dom.activeElement === section, `focus is on ${dom.activeElement.tagName}, not on the card`);
+            assert.equal(count(container, e => e.getAttribute('role') === 'alert'), 0);
+        } finally {
+            cleanup();
+            server.restore();
+        }
+    });
+
+    test('a second failure shows the error state again, with Try again', async () => {
+        const server = fetchSequence(() => json(500, { detail: 'first' }), () => json(500, { detail: 'second' }));
+        try {
+            const { container } = await mount();
+            await settle(() => container.textContent.includes('first'), 'the first error');
+            await act(async () => { container.find(e => e.tagName === 'BUTTON')?.click(); });
+            await settle(() => container.textContent.includes('second'), 'the second error');
+            assert.equal(server.calls.length, 2);
+            assert.equal(container.find(e => e.tagName === 'BUTTON')?.textContent, 'Try again');
+        } finally {
+            cleanup();
+            server.restore();
+        }
+    });
+
+    test('an answer that arrives after the card is gone is dropped, and its call is cancelled', async () => {
+        const signals: AbortSignal[] = [];
+        let answer: (state: RingCardState) => void = () => undefined;
+        const load = (signal?: AbortSignal) => new Promise<RingCardState | null>(resolve => {
+            if (signal) signals.push(signal);
+            answer = resolve;
+        });
+        const { container, unmount } = await mount({ load });
+        assert.equal(signals.length, 1);
+        assert.equal(signals[0].aborted, false);
+        unmount();
+        assert.equal(signals[0].aborted, true);
+        const errors: unknown[][] = [];
+        const original = console.error;
+        console.error = (...args: unknown[]) => { errors.push(args); };
+        try {
+            await act(async () => { answer({ phase: 'error', message: 'late' }); });
+        } finally {
+            console.error = original;
+        }
+        assert.deepEqual(errors, []);
+        assert.doesNotMatch(container.textContent, /late/);
+    });
+
+    test('an answer to a call that was replaced is dropped, whenever it arrives', async () => {
+        const pending: { signal?: AbortSignal; answer: (state: RingCardState) => void }[] = [];
+        const loader = () => (signal?: AbortSignal) => new Promise<RingCardState | null>(answer => { pending.push({ signal, answer }); });
+        try {
+            const { container, render } = await mount({ load: loader() });
+            await render({ load: loader() });
+            assert.deepEqual(pending.map(p => p.signal?.aborted), [true, false]);
+            await act(async () => { pending[1].answer(ready(fx.STATUS_HEALTHY)); });
+            assert.match(container.textContent, /SYNTH0000002/);
+            // The first call ignores its cancellation and answers late.
+            await act(async () => { pending[0].answer({ phase: 'error', message: 'late' }); });
+            assert.match(container.textContent, /SYNTH0000002/);
+            assert.doesNotMatch(container.textContent, /late/);
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('a failure while drawing shows the error state and leaves the rest of the page standing', async () => {
+        const broken = { phase: 'ready', model: null } as unknown as RingCardState;
+        const original = console.error;
+        const logged: unknown[][] = [];
+        console.error = (...args: unknown[]) => { logged.push(args); };
+        try {
+            const { container } = await mount({ load: async () => broken });
+            await settle(() => container.textContent.includes('The ring status could not be shown.'), 'the fallback');
+            assert.match(container.textContent, /Rest of the page/);
+            assert.match(container.textContent, /Ring status is not available/);
+            assert.equal(container.find(e => e.getAttribute('role') === 'alert')?.textContent,
+                'Ring status is not availableThe ring status could not be shown.');
+            assert.equal(count(container, e => e.tagName === 'SECTION' && e.getAttribute('aria-label') === 'Ring'), 1);
+            // The failure was reported, not swallowed.
+            assert.ok(logged.length > 0);
+        } finally {
+            console.error = original;
+            cleanup();
+        }
+    });
+});
+
 describe('SettingsPage', () => {
     test('renders with the ring card below the settings tabs', () => {
         const out = renderToStaticMarkup(createElement(settings.SettingsPage));
@@ -854,3 +1129,217 @@ describe('skin temperature format', () => {
         assert.equal(format.formatTickFor(skin, 0.5), '+0.5');
     });
 });
+
+// -----------------------------------------------------------------------------
+// A stand-in document
+// -----------------------------------------------------------------------------
+//
+// Just enough of the DOM for react-dom's client to draw the card, run its effects and deliver a
+// click: a tree of nodes, attributes, event listeners and one focused element. No layout, no CSS,
+// no parsing. It is not a general DOM and is used only by the "mounted" tests above.
+
+type Listener = (event: FakeEvent) => void;
+
+interface FakeEvent {
+    type: string;
+    target: FakeNode;
+    currentTarget: FakeNode | null;
+    bubbles: boolean;
+    cancelable: boolean;
+    defaultPrevented: boolean;
+    eventPhase: number;
+    timeStamp: number;
+    button: number;
+    detail: number;
+    preventDefault(): void;
+    stopPropagation(): void;
+}
+
+class FakeNode {
+    nodeType = 0;
+    nodeName = '';
+    parentNode: FakeNode | null = null;
+    childNodes: FakeNode[] = [];
+    ownerDocument: FakeDocument | null = null;
+    listeners: { type: string; listener: Listener; capture: boolean }[] = [];
+    /** Text of a text node. */
+    nodeValue: string | null = null;
+    /** React keeps its own bookkeeping on the nodes it creates. */
+    [key: string]: unknown;
+
+    get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
+    get lastChild(): FakeNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): FakeNode | null {
+        const siblings = this.parentNode?.childNodes ?? [];
+        return siblings[siblings.indexOf(this) + 1] ?? null;
+    }
+    get previousSibling(): FakeNode | null {
+        const siblings = this.parentNode?.childNodes ?? [];
+        return siblings[siblings.indexOf(this) - 1] ?? null;
+    }
+
+    get textContent(): string {
+        return this.nodeType === 3 ? this.nodeValue ?? '' : this.childNodes.map(c => c.textContent).join('');
+    }
+    set textContent(value: string) {
+        if (this.nodeType === 3) {
+            this.nodeValue = value;
+            return;
+        }
+        for (const child of [...this.childNodes]) this.removeChild(child);
+        if (value !== '' && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(value));
+    }
+
+    contains(other: FakeNode | null): boolean {
+        for (let node = other; node; node = node.parentNode) if (node === this) return true;
+        return false;
+    }
+
+    appendChild<T extends FakeNode>(child: T): T {
+        return this.insertBefore(child, null);
+    }
+
+    insertBefore<T extends FakeNode>(child: T, before: FakeNode | null): T {
+        child.parentNode?.removeChild(child);
+        const at = before ? this.childNodes.indexOf(before) : this.childNodes.length;
+        assert.ok(at >= 0, 'insertBefore: the reference node is not a child');
+        this.childNodes.splice(at, 0, child);
+        child.parentNode = this;
+        return child;
+    }
+
+    removeChild<T extends FakeNode>(child: T): T {
+        const at = this.childNodes.indexOf(child);
+        assert.ok(at >= 0, 'removeChild: not a child');
+        // As in a browser: focus does not stay on an element that left the page.
+        const doc = this.ownerDocument;
+        if (doc && doc.activeElement !== doc.body && child.contains(doc.activeElement)) doc.activeElement = doc.body;
+        this.childNodes.splice(at, 1);
+        child.parentNode = null;
+        return child;
+    }
+
+    addEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }) {
+        const capture = typeof options === 'boolean' ? options : options?.capture === true;
+        this.listeners.push({ type, listener, capture });
+    }
+
+    removeEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }) {
+        const capture = typeof options === 'boolean' ? options : options?.capture === true;
+        this.listeners = this.listeners.filter(l => !(l.type === type && l.listener === listener && l.capture === capture));
+    }
+
+    /** Delivers an event the way a browser does: down from the top (capture), then back up (bubble). */
+    dispatchEvent(event: FakeEvent): boolean {
+        const chain: FakeNode[] = [this];
+        for (let node = this.parentNode; node; node = node.parentNode) chain.push(node);
+        let stopped = false;
+        event.stopPropagation = () => { stopped = true; };
+        const run = (node: FakeNode, capture: boolean) => {
+            event.currentTarget = node;
+            for (const l of [...node.listeners]) if (l.type === event.type && l.capture === capture) l.listener(event);
+        };
+        event.eventPhase = 1;
+        for (const node of [...chain].reverse()) if (!stopped) run(node, true);
+        event.eventPhase = 3;
+        for (const node of chain) if (!stopped) run(node, false);
+        event.currentTarget = null;
+        return !event.defaultPrevented;
+    }
+}
+
+class FakeElement extends FakeNode {
+    tagName: string;
+    namespaceURI: string;
+    attributes = new Map<string, string>();
+    style: Record<string, unknown> = {
+        setProperty(name: string, value: string) { this[name] = value; },
+        removeProperty(name: string) { delete this[name]; },
+    };
+
+    constructor(doc: FakeDocument, name: string, namespaceURI: string) {
+        super();
+        this.nodeType = 1;
+        this.ownerDocument = doc;
+        this.namespaceURI = namespaceURI;
+        this.tagName = namespaceURI === HTML_NS ? name.toUpperCase() : name;
+        this.nodeName = this.tagName;
+    }
+
+    setAttribute(name: string, value: unknown) { this.attributes.set(name, String(value)); }
+    setAttributeNS(_ns: string | null, name: string, value: unknown) { this.setAttribute(name, value); }
+    getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+    hasAttribute(name: string): boolean { return this.attributes.has(name); }
+    removeAttribute(name: string) { this.attributes.delete(name); }
+    removeAttributeNS(_ns: string | null, name: string) { this.removeAttribute(name); }
+
+    focus() {
+        if (this.ownerDocument?.contains(this)) this.ownerDocument.activeElement = this;
+    }
+    blur() {
+        if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+
+    click() {
+        let prevented = false;
+        this.dispatchEvent({
+            type: 'click', target: this, currentTarget: null, bubbles: true, cancelable: true, eventPhase: 0,
+            timeStamp: performance.now(), button: 0, detail: 1,
+            get defaultPrevented() { return prevented; },
+            preventDefault() { prevented = true; },
+            stopPropagation() { /* replaced on dispatch */ },
+        });
+    }
+
+    /** The first element below this one, in document order, that `match` accepts. */
+    find(match: (element: FakeElement) => boolean): FakeElement | null {
+        for (const child of this.childNodes) {
+            if (!(child instanceof FakeElement)) continue;
+            if (match(child)) return child;
+            const below = child.find(match);
+            if (below) return below;
+        }
+        return null;
+    }
+}
+
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
+
+class FakeDocument extends FakeNode {
+    documentElement: FakeElement;
+    body: FakeElement;
+    activeElement: FakeElement;
+    /** The `window` of this document. */
+    defaultView: Record<string, unknown>;
+
+    constructor() {
+        super();
+        this.nodeType = 9;
+        this.nodeName = '#document';
+        this.documentElement = new FakeElement(this, 'html', HTML_NS);
+        this.body = new FakeElement(this, 'body', HTML_NS);
+        this.appendChild(this.documentElement);
+        this.documentElement.appendChild(this.body);
+        this.activeElement = this.body;
+        const windowEvents = new FakeNode();
+        this.defaultView = {
+            document: this,
+            // react-dom asks whether the focused element is one of these.
+            HTMLIFrameElement: class {},
+            addEventListener: windowEvents.addEventListener.bind(windowEvents),
+            removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+        };
+    }
+
+    createElement(name: string): FakeElement { return new FakeElement(this, name, HTML_NS); }
+    createElementNS(namespaceURI: string, name: string): FakeElement { return new FakeElement(this, name, namespaceURI); }
+
+    createTextNode(value: string): FakeNode {
+        const node = new FakeNode();
+        node.nodeType = 3;
+        node.nodeName = '#text';
+        node.nodeValue = String(value);
+        node.ownerDocument = this;
+        return node;
+    }
+}
