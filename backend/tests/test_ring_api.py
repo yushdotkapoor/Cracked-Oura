@@ -17,6 +17,7 @@ import types
 from datetime import datetime, timezone
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -1246,6 +1247,70 @@ def test_a_killed_upload_loses_nothing_when_the_series_is_resent(api, monkeypatc
     assert failures >= 3
     assert set(stored_records()) == set(synthetic.truth.true_unix_ms)
     assert one("SELECT COUNT(*) FROM ring_upload_batch")[0] == len(plan)
+
+
+# --- device token first use: the write runs off the event loop (auth.py, ring/devices.py) -----------
+
+def test_the_first_use_write_runs_off_the_event_loop(api, monkeypatch):
+    _, client = api.device()
+    token = client.headers["Authorization"].split(" ", 1)[1]
+    assert devices.first_use_pending(token, CERT) is True
+    assert devices.first_use_pending(token, OTHER_CERT) is False        # not a token `verify` would accept
+    assert devices.first_use_pending("cor1_00000000_" + "A" * 43, CERT) is False
+    assert devices.first_use_pending("nonsense", None) is False
+
+    seen = {"writes": []}
+    real_write = devices.write_private
+
+    def recording_write(path, text):
+        seen["writes"].append(threading.get_ident())
+        return real_write(path, text)
+
+    async def loop_thread(request: Request):
+        return {"thread": threading.get_ident()}
+
+    monkeypatch.setattr(devices, "write_private", recording_write)
+    api.app.router.routes.insert(0, APIRoute(f"{BASE}/whoami", loop_thread))
+    try:
+        res = client.get(f"{BASE}/whoami")
+        assert res.status_code == 200
+        loop_ident = res.json()["thread"]
+        # The first request wrote first_used_at, with its fsync, in a worker thread.
+        assert len(seen["writes"]) == 1 and seen["writes"][0] != loop_ident
+        assert devices.list_devices()[0]["first_used_at"] is not None
+        assert devices.first_use_pending(token, CERT) is False
+        # Later requests write nothing and are checked in place.
+        assert client.get(f"{BASE}/whoami").status_code == 200
+        assert len(seen["writes"]) == 1
+    finally:
+        api.app.router.routes.pop(0)
+
+
+def test_only_a_first_use_goes_to_a_worker_thread(api, monkeypatch):
+    _, client = api.device()
+    calls = []
+    real_to_thread = asyncio.to_thread
+
+    async def counting_to_thread(func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(auth.asyncio, "to_thread", counting_to_thread)
+    assert_error(client.get(f"{BASE}/nothing"), 404, "not_found")
+    assert calls == ["_authenticate"]
+    assert_error(client.get(f"{BASE}/nothing"), 404, "not_found")
+    assert_error(api.owner().get(f"{BASE}/nothing"), 404, "not_found")
+    assert_error(api.anon().get(f"{BASE}/nothing"), 401, "no_credentials")
+    bad = TestClient(api.app, headers={"Authorization": "Bearer cor1_00000000_" + "A" * 43})
+    assert_error(bad.get(f"{BASE}/nothing"), 401, "bad_token")
+    assert calls == ["_authenticate"]
+
+
+def test_a_token_revoked_before_its_first_use_is_still_refused(api):
+    _, client = api.device()
+    assert devices.revoke_device("phone") is True
+    assert_error(client.get(f"{BASE}/status"), 401, "bad_token")
+    assert devices.list_devices()[0]["first_used_at"] is None
 
 
 # --- main.py: the decode-loop stub and the server lock ----------------------------------------------

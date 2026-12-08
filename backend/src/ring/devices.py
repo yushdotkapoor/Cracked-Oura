@@ -14,8 +14,10 @@ Every write is a read-modify-write under an exclusive `flock` on `<file>.lock` (
 threads of this process): temporary file, fsync, chmod 0600, `os.replace`, directory fsync. Reads are
 cached by the file's stat and need no lock, because a write replaces the file in one step.
 
-`verify` runs on the server's event loop, so it never waits for a lock: recording a first use gives up
-when another thread or process is writing, and is tried again on the next request.
+`verify` never waits for a lock: recording a first use gives up when another thread or process is
+writing, and is tried again on the next request. That write still ends in an fsync, so the server does
+not run it on the event loop: the auth middleware asks `first_use_pending` (a cached read, no write)
+and, when it says yes, calls `verify` in a worker thread.
 
 A file that has an unexpected shape fails closed: no token verifies, and no write replaces it (the
 owner repairs or removes it by hand). A read that fails (for example too many open files) refuses
@@ -416,6 +418,22 @@ def verify(token: str, fingerprint_header: Optional[str]) -> Optional[str]:
     if entry.get("first_used_at") is None:
         return _record_first_use(device_id, token, fingerprint_header)
     return device_id
+
+
+def first_use_pending(token: str, fingerprint_header: Optional[str]) -> bool:
+    """
+    True when `verify` with these arguments would accept the token and then write `first_used_at`: the
+    one case in which `verify` writes the file. Reads through the stat cache and writes nothing, so the
+    caller can decide where to run `verify`. It decides nothing about the token: `verify` checks it again.
+    """
+    device_id = _parse_token(token)
+    if device_id is None:
+        return False
+    data = _load()
+    if data is None:
+        return False
+    entry = data["devices"].get(device_id)
+    return _entry_accepts(entry, token, fingerprint_header) and entry.get("first_used_at") is None
 
 
 def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[str]) -> Optional[str]:
