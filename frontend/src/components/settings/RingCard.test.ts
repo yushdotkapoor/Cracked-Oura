@@ -92,10 +92,31 @@ function withDecode(patch: Partial<RingObject['decode']>): RingObject {
     return { ...fx.RING_HEALTHY, decode: { ...fx.DECODE_CLEAN, ...patch } };
 }
 
-function html(state: RingCardState): string {
-    return renderToStaticMarkup(createElement(card.RingCardView, { state }))
-        .replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+function unescape(markup: string): string {
+    return markup.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 }
+
+function html(state: RingCardState, onRetry?: () => void): string {
+    return unescape(renderToStaticMarkup(createElement(card.RingCardView, { state, onRetry })));
+}
+
+/** Only what a reader sees: the markup without its tags and attributes. */
+function visibleText(state: RingCardState): string {
+    return unescape(renderToStaticMarkup(createElement(card.RingCardView, { state })).replace(/<[^>]*>/g, ' '));
+}
+
+/** Runs `run` as a viewer in the given time zone, then puts the zone back. */
+function inZone<T>(zone: string, run: () => T): T {
+    const original = process.env.TZ;
+    process.env.TZ = zone;
+    try {
+        return run();
+    } finally {
+        process.env.TZ = original;
+    }
+}
+
+const ZONES = ['UTC', 'Pacific/Auckland'];
 
 function ready(status: RingStatus): RingCardState {
     return { phase: 'ready', model: ringApi.describeRingStatus(status) };
@@ -306,6 +327,14 @@ describe('describeRingStatus', () => {
                 '2 stretches of ring data could not be decoded, starting 2026-11-30, 2026-12-07.'],
             [{ lock_stops: 6 }, 'lock-stops', 'Decoding was stopped by a busy database 6 times in a row. It is retried.'],
             [{ lock_stops: 1 }, 'lock-stops', 'Decoding was stopped by a busy database once. It is retried.'],
+            // Exactly one: the line is there, in the singular.
+            [{ failed_chunks: ['2026-11-30'] }, 'failed-chunks', '1 stretch of ring data could not be decoded, starting 2026-11-30.'],
+            [{ failed_records: 1 }, 'failed-records', '1 record could not be decoded.'],
+            [{ undated_records: 1 }, 'undated-records', '1 record could not be dated and is not shown.'],
+            [{ outside_interval_records: 1 }, 'outside-interval', "1 record is dated outside this ring's start and end and is not shown."],
+            [{ ambiguous_records: 1 }, 'ambiguous-records', '1 record could belong to more than one restart of the ring, so its time is a guess.'],
+            [{ collided_rows: 1 }, 'collided-rows', '1 ring reading is hidden by a reading from Oura or another ring.'],
+            [{ approx_dated_records: 1 }, 'approx-dated', "1 record is dated from the phone's clock for now and may shift slightly."],
         ];
         for (const [patch, id, text] of cases) {
             const { view } = describeOne(withDecode(patch));
@@ -326,7 +355,9 @@ describe('describeRingStatus', () => {
         assert.equal(fact(busy.view.facts, 'decode').value, 'Waiting for the database');
 
         const failed = describeOne(withDecode({ last_error: 'LayoutError' }));
-        assert.deepEqual(failed.view.notices, [{ id: 'decode-error', tone: 'problem', text: 'Decoding stopped with an error: LayoutError.' }]);
+        assert.deepEqual(failed.view.notices, [{
+            id: 'decode-error', tone: 'problem', text: 'Decoding stopped with an error: LayoutError.', verbatim: true,
+        }]);
         assert.equal(fact(failed.view.facts, 'decode').value, 'Stopped on an error');
 
         assert.equal(fact(describeOne(withDecode({ pending: true })).view.facts, 'decode').value, 'New data waiting to be decoded');
@@ -365,7 +396,7 @@ describe('describeRingStatus', () => {
     test('the key-copy warning is the server text; an unproven key is named only on a registered ring', () => {
         const warning = 'Only one copy of the ring key is confirmed.';
         const oneCopy = describeOne({ ...fx.RING_HEALTHY, key: { ...fx.KEY_SAFE, offline_copy_confirmed: false, confirmed_copies: 1, warning } });
-        assert.deepEqual(oneCopy.view.notices, [{ id: 'key-warning', tone: 'problem', text: warning }]);
+        assert.deepEqual(oneCopy.view.notices, [{ id: 'key-warning', tone: 'problem', text: warning, verbatim: true }]);
         assert.equal(fact(oneCopy.view.facts, 'key').value, '1 of 2 copies confirmed');
 
         const unproven = describeOne({ ...fx.RING_HEALTHY, key: { ...fx.KEY_SAFE, verified: false } });
@@ -395,6 +426,148 @@ describe('describeRingStatus', () => {
             '1 failed import is kept but will not be retried (expired, or older than the last completed import). It is removed after 30 days.');
         assert.deepEqual(line({ count: 0, oldest_age_s: null, retryable_sha256: null }), []);
         assert.deepEqual(line(undefined), []);
+    });
+
+    test('with a UTC instant the 36-hour warning is the same for a viewer in any zone', () => {
+        for (const zone of ZONES) {
+            inZone(zone, () => {
+                // Exactly 36 hours before the server clock: no warning. One second older: the warning.
+                const at36 = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-07T13:00:00', last_record_utc_ms: fx.NOW_MS - 36 * HOUR });
+                assert.deepEqual(at36.view.notices, [], zone);
+                const over = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-07T12:59:59', last_record_utc_ms: fx.NOW_MS - 36 * HOUR - 1000 });
+                assert.deepEqual(over.view.notices, [{ id: 'stale-data', tone: 'problem', text: 'No new ring data since 7 Dec 2026, 12:59.' }], zone);
+                // The time shown is the ring's own wall clock, never converted.
+                assert.equal(fact(over.view.facts, 'newest-data').value, '7 Dec 2026, 12:59', zone);
+
+                // The wall clock is not consulted for the age once the instant is there: a wall clock
+                // that reads fresh in every zone does not hide stale data, and one that reads old in
+                // every zone does not raise the warning.
+                const stale = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-08T11:00:00', last_record_utc_ms: fx.NOW_MS - 37 * HOUR });
+                assert.deepEqual(ids(stale.view.notices), ['stale-data'], zone);
+                const fresh = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-01T00:00:00', last_record_utc_ms: fx.NOW_MS - HOUR });
+                assert.deepEqual(fresh.view.notices, [], zone);
+            });
+        }
+    });
+
+    test('without a UTC instant the wall clock is read in the viewer\'s zone, as before', () => {
+        // 2026-12-07T10:00:00 is 26 hours old read in UTC and 39 hours old read in Auckland (UTC+13).
+        const ring = { ...fx.RING_HEALTHY, last_record_local: '2026-12-07T10:00:00' };
+        inZone('UTC', () => assert.deepEqual(describeOne(ring).view.notices, []));
+        inZone('Pacific/Auckland', () => assert.deepEqual(ids(describeOne(ring).view.notices), ['stale-data']));
+        // A null or unreadable instant is the same as none.
+        for (const last_record_utc_ms of [null, undefined, 'soon', 1e20] as unknown as number[]) {
+            const withBad = { ...ring, last_record_utc_ms };
+            inZone('UTC', () => assert.deepEqual(describeOne(withBad).view.notices, []));
+            inZone('Pacific/Auckland', () => assert.deepEqual(ids(describeOne(withBad).view.notices), ['stale-data']));
+        }
+        // The boundary of the fallback, in each zone: 36 hours before the server clock as that zone's wall clock.
+        inZone('Pacific/Auckland', () => {
+            assert.deepEqual(describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-07T13:00:00' }).view.notices, []);
+            assert.deepEqual(ids(describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-12-07T12:59:59' }).view.notices), ['stale-data']);
+        });
+    });
+
+    test('with a UTC instant the warning is still only for a registered ring', () => {
+        for (const zone of ZONES) {
+            inZone(zone, () => {
+                const old = { last_record_utc_ms: fx.NOW_MS - 400 * HOUR };
+                assert.deepEqual(describeOne({ ...fx.RING_ENDED, ...old }).view.notices, [], zone);
+                assert.deepEqual(describeOne({ ...fx.RING_NULLS, last_record_local: '2026-11-01T00:00:00', ...old }).view.notices, [], zone);
+                assert.deepEqual(ids(describeOne({ ...fx.RING_HEALTHY, ...old }).view.notices), ['stale-data'], zone);
+            });
+        }
+    });
+
+    test('the retry-copy line takes the age of the retryable copy when the server sends it', () => {
+        const sha = 'a'.repeat(64);
+        const text = (import_retry: RingStatus['import_retry']) => describeOne(fx.RING_HEALTHY, { import_retry }).model.serverNotices[0].text;
+        // Several copies kept: the oldest is 20 days old, the retryable one 2.
+        assert.equal(text({ count: 3, oldest_age_s: 20 * 86_400, retryable_sha256: sha, retryable_age_s: 2 * 86_400 + 5 }),
+            'A failed import is kept for retry (made 2 days ago). Run `cli import-retry --newest`.');
+        // It wins over oldest_age_s also when one copy is kept.
+        assert.equal(text({ count: 1, oldest_age_s: 9 * 86_400, retryable_sha256: sha, retryable_age_s: 86_400 }),
+            'A failed import is kept for retry (made 1 day ago). Run `cli import-retry --newest`.');
+        assert.equal(text({ count: 2, oldest_age_s: 9 * 86_400, retryable_sha256: sha, retryable_age_s: 0 }),
+            'A failed import is kept for retry (made today). Run `cli import-retry --newest`.');
+        // Null or unreadable: today's behaviour.
+        for (const retryable_age_s of [null, undefined, '3'] as unknown as number[]) {
+            assert.equal(text({ count: 1, oldest_age_s: 3 * 86_400, retryable_sha256: sha, retryable_age_s }),
+                'A failed import is kept for retry (made 3 days ago). Run `cli import-retry --newest`.');
+            assert.equal(text({ count: 2, oldest_age_s: 3 * 86_400, retryable_sha256: sha, retryable_age_s }),
+                'A failed import is kept for retry. Run `cli import-retry --newest`.');
+        }
+        // No retryable copy: the age is not used.
+        assert.deepEqual(ids(describeOne(fx.RING_HEALTHY, {
+            import_retry: { count: 1, oldest_age_s: 40 * 86_400, retryable_sha256: null, retryable_age_s: 86_400 },
+        }).model.serverNotices), ['import-retry-stale']);
+    });
+
+    test('an upload or a battery reading without its value falls back, it is not drawn as nonsense', () => {
+        const hollowUpload = { at_ms: null, device: null, records: null } as unknown as RingObject['last_upload'];
+        assert.deepEqual(fact(describeOne({ ...fx.RING_HEALTHY, last_upload: hollowUpload }).view.facts, 'last-upload'),
+            { id: 'last-upload', label: 'Last upload', value: 'Nothing uploaded yet' });
+        const hollowBattery = { percent: null, at_ms: null } as unknown as RingObject['battery'];
+        assert.deepEqual(fact(describeOne({ ...fx.RING_HEALTHY, battery: hollowBattery }).view.facts, 'battery'),
+            { id: 'battery', label: 'Battery', value: 'Not reported yet' });
+
+        // One part missing: the rest is still shown, and nothing is invented for the missing part.
+        const upload = (patch: object) => fact(describeOne({
+            ...fx.RING_HEALTHY, last_upload: { ...fx.RING_HEALTHY.last_upload, ...patch } as RingObject['last_upload'],
+        }).view.facts, 'last-upload');
+        assert.equal(upload({ at_ms: 'x' }).value, 'Nothing uploaded yet');
+        assert.equal(upload({ at_ms: 1e20 }).value, 'Nothing uploaded yet');
+        assert.deepEqual([upload({ records: null }).value, upload({ records: null }).detail], ['8 Dec 2026, 09:00 (3 hours ago)', 'From phone']);
+        assert.equal(upload({ device: null }).detail, '5,120 records from an unnamed device');
+        assert.equal(upload({ device: 7 }).detail, '5,120 records from an unnamed device');
+        assert.equal(upload({ records: 1 }).detail, '1 record from phone');
+
+        const battery = (patch: object) => fact(describeOne({
+            ...fx.RING_HEALTHY, battery: { ...fx.RING_HEALTHY.battery, ...patch } as RingObject['battery'],
+        }).view.facts, 'battery');
+        assert.deepEqual(battery({ at_ms: null }), { id: 'battery', label: 'Battery', value: '82%', detail: undefined });
+        assert.equal(battery({ percent: null }).value, 'Not reported yet');
+        assert.equal(battery({ percent: '82' }).value, 'Not reported yet');
+        assert.equal(battery({ percent: 101 }).value, 'Not reported yet');
+        assert.equal(battery({ percent: -1 }).value, 'Not reported yet');
+        assert.equal(battery({ percent: 0 }).value, '0%');
+        assert.equal(battery({ percent: 100 }).value, '100%');
+    });
+
+    test('an instant that cannot be read is treated as missing', () => {
+        for (const bad of [null, undefined, '1796731200000', 1e20, -1e20, true, {}, []] as unknown as number[]) {
+            const label = JSON.stringify(bad) ?? 'undefined';
+            const { model, view } = describeOne(
+                { ...fx.RING_HEALTHY, cutover_clamped_from_ms: bad, decode: { ...fx.DECODE_CLEAN, last_ok_at_ms: bad } },
+                { backup: { last_ok_at_ms: bad } },
+            );
+            assert.equal(fact(view.facts, 'decode').detail, 'No run has finished yet', label);
+            assert.deepEqual(view.notices, [], label);
+            assert.equal(model.backupFact.value, 'Never', label);
+            assert.deepEqual(ids(model.backupNotices), ['backup-missing'], label);
+            // An unreadable server clock falls back to the viewer's; the ages are then from a real clock.
+            const viewerClock = ringApi.describeRingStatus({ ...fx.STATUS_HEALTHY, server_time_ms: bad });
+            assert.match(viewerClock.backupFact.value, /^8 Dec 2026, 07:00 \((just now|[\d,]+ (minute|hour|day)s? ago)\)$/, label);
+        }
+    });
+
+    test('server text is marked to be drawn as it is; the card\'s own lines are not', () => {
+        const { view } = describeOne({
+            ...fx.RING_HEALTHY,
+            cutover_clamped_from_ms: 0,
+            export_rows_after_cutover: 2,
+            decode: { ...fx.DECODE_CLEAN, last_error: 'Layout`Error`', failed_chunks: ['2026-11-30'] },
+            key: { ...fx.KEY_SAFE, warning: 'Run `rm` now' },
+        });
+        const verbatim = Object.fromEntries(view.notices.map(n => [n.id, n.verbatim === true]));
+        assert.deepEqual(verbatim, {
+            'decode-error': true, 'failed-chunks': false, 'cutover-clamped': false, 'export-rows-after-cutover': false, 'key-warning': true,
+        });
+        // Server values quoted inside one of the card's lines: a backtick in them makes the line verbatim.
+        const odd = describeOne({
+            ...fx.RING_HEALTHY, serial: 'SY`NTH', cutover_clamped_from_ms: 0, decode: { ...fx.DECODE_CLEAN, failed_chunks: ['2026`11'] },
+        });
+        assert.deepEqual(odd.view.notices.map(n => [n.id, n.verbatim === true]), [['failed-chunks', true], ['cutover-clamped', true]]);
     });
 
     test('the troubled fixture raises every line the design lists, once each', () => {
@@ -520,6 +693,134 @@ describe('RingCardView', () => {
         const out = html(ready(fx.statusWith([fx.RING_ENDED, fx.RING_HEALTHY])));
         assert.match(out, /data-ring="SYNTH0000004"/);
         assert.match(out, /data-ring="SYNTH0000002"/);
+    });
+});
+
+// -----------------------------------------------------------------------------
+// Responses that break the stated shape
+// -----------------------------------------------------------------------------
+
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type Path = (string | number)[];
+
+/** Every place in a JSON value, as the keys that lead to it. The value itself (the empty path) is not listed. */
+function paths(value: Json, prefix: Path = []): Path[] {
+    if (typeof value !== 'object' || value === null) return [];
+    const keys: (string | number)[] = Array.isArray(value) ? value.map((_, i) => i) : Object.keys(value);
+    return keys.flatMap(key => {
+        const here = [...prefix, key];
+        return [here, ...paths((value as Record<string | number, Json>)[key], here)];
+    });
+}
+
+/** A deep copy with the value at `path` replaced; `undefined` removes the key. */
+function replaced(value: Json, path: Path, replacement: Json | undefined): Json {
+    const copy = structuredClone(value);
+    let at = copy as Record<string | number, Json>;
+    for (const key of path.slice(0, -1)) at = at[key] as Record<string | number, Json>;
+    const last = path[path.length - 1];
+    if (replacement === undefined) delete at[last];
+    else at[last] = replacement;
+    return copy;
+}
+
+/** Every leaf replaced by `replacement`; objects and arrays keep their shape. */
+function hollowed(value: Json, replacement: Json): Json {
+    if (Array.isArray(value)) return value.map(v => hollowed(v, replacement));
+    if (typeof value === 'object' && value !== null) {
+        return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, hollowed(v, replacement)]));
+    }
+    return replacement;
+}
+
+/** What must never reach a reader: a value drawn without being understood. */
+const NONSENSE = /\bnull\b|undefined|NaN|Invalid|\[object|\btrue\b|\bfalse\b|Infinity/;
+
+describe('a response that breaks the stated shape', () => {
+    /** The troubled fixture with both optional additions, so that every field the card reads is present. */
+    function full(): Json {
+        const ring = { ...fx.RING_TROUBLED, last_record_utc_ms: fx.NOW_MS - 52 * HOUR };
+        return structuredClone(fx.statusWith([ring, fx.RING_ENDED], {
+            backup: { last_ok_at_ms: fx.NOW_MS - 50 * HOUR },
+            import_retry: { count: 2, oldest_age_s: 9 * 86_400, retryable_sha256: 'a'.repeat(64), retryable_age_s: 3 * 86_400 },
+        })) as unknown as Json;
+    }
+
+    /** Describes and draws a response; fails on a throw or on nonsense in what a reader sees. */
+    function draw(status: Json, label: string): string {
+        let seen: string;
+        try {
+            seen = visibleText({ phase: 'ready', model: ringApi.describeRingStatus(status as unknown as RingStatus) });
+        } catch (err) {
+            assert.fail(`${label}: ${String(err)}`);
+        }
+        assert.doesNotMatch(seen, NONSENSE, label);
+        return seen;
+    }
+
+    test('the full response has every field the fuzz is meant to reach', () => {
+        const all = paths(full()).map(p => p.join('.'));
+        assert.equal(all.length, 118);
+        for (const key of ['rings.0.last_record_utc_ms', 'rings.0.last_upload.at_ms', 'rings.0.battery.percent', 'rings.0.decode.lock_stops',
+            'rings.0.key.warning', 'rings.1.end_at', 'backup.last_ok_at_ms', 'devices.1.revoked', 'import_retry.retryable_age_s', 'server_time_ms']) {
+            assert.ok(all.includes(key), key);
+        }
+        draw(full(), 'unchanged');
+    });
+
+    test('any one field null, missing or of the wrong kind: the card still draws, without nonsense', () => {
+        const replacements: (Json | undefined)[] = [null, undefined, 'x', '', 0, 12, -1, 1.5, 1e20, -1e20, true, false, {}, [], [null], { at_ms: null }];
+        let drawn = 0;
+        for (const path of paths(full())) {
+            for (const replacement of replacements) {
+                draw(replaced(full(), path, replacement), `${path.join('.')} = ${JSON.stringify(replacement) ?? 'missing'}`);
+                drawn += 1;
+            }
+        }
+        assert.equal(drawn, 118 * 16);
+    });
+
+    test('every field null at once, and every field of one wrong kind at once', () => {
+        for (const replacement of [null, 'x', 12, -1, 1e20, true, false] as Json[]) {
+            const label = `all = ${JSON.stringify(replacement)}`;
+            const status = hollowed(full(), replacement) as { rings: { serial: Json }[] };
+            // With a readable serial the rings are drawn, and every fact falls back.
+            status.rings.forEach((ring, i) => { ring.serial = `SYNTH000000${i}`; });
+            const seen = draw(status as unknown as Json, label);
+            assert.match(seen, /SYNTH0000000/, label);
+            if (typeof replacement !== 'number') {
+                for (const text of ['Nothing uploaded yet', 'No data yet', 'Not reported yet', 'No run has finished yet', 'Not started',
+                    '0 of 2 copies confirmed', 'Never', 'No backup of the server has completed yet.']) {
+                    assert.ok(seen.includes(text), `${label}: missing "${text}"`);
+                }
+            }
+        }
+        // Null in every field including the serials: no ring is drawn, and nothing throws.
+        assert.match(draw(hollowed(full(), null), 'all null'), /No ring connected/);
+    });
+
+    test('a ring list with entries that are not rings draws the rings that are', () => {
+        const status = { ...fx.STATUS_HEALTHY, rings: [null, 7, 'ring', [], {}, { serial: 9 }, { serial: '' }, fx.RING_HEALTHY] } as unknown as Json;
+        const model = ringApi.describeRingStatus(status as unknown as RingStatus);
+        assert.deepEqual(model.rings.map(r => r.serial), ['SYNTH0000002']);
+        draw(status, 'mixed ring list');
+    });
+
+    test('a state the card does not know is shown as waiting, also one named like a built-in property', () => {
+        for (const state of ['toString', 'constructor', '__proto__', 'paused', null, 3]) {
+            const view = describeOne({ ...fx.RING_HEALTHY, state } as unknown as RingObject).view;
+            assert.deepEqual([view.state, view.stateLabel], ['authorised', 'Waiting for the app to register it'], String(state));
+        }
+    });
+
+    test('a wall clock that names no real time is not shown', () => {
+        for (const bad of ['2026-13-01T00:00:00', '2026-00-10T00:00:00', '2026-12-32T00:00:00', '2026-12-08T24:00:00', '2026-12-08T10:60:00', 7, {}]) {
+            assert.equal(ringApi.formatWallClock(bad), null, String(bad));
+            assert.equal(ringApi.wallClockMs(bad), null, String(bad));
+        }
+        const view = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-13-01T00:00:00', cutover_at: '2026-12-08T24:00:00' }).view;
+        assert.equal(fact(view.facts, 'newest-data').value, 'No data yet');
+        assert.equal(fact(view.facts, 'interval').value, 'Not started');
     });
 });
 

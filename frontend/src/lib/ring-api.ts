@@ -86,6 +86,11 @@ export interface RingObject {
     last_upload: RingLastUpload | null;
     /** Newest heart-rate timestamp of this ring, local wall clock. */
     last_record_local: string | null;
+    /**
+     * The same reading as a UTC instant. Not in the design's status shape: read when a server sends
+     * it, so the 36-hour warning does not depend on the viewer's time zone.
+     */
+    last_record_utc_ms?: number | null;
     /** Oura readings stored after this ring's start (and before its end). */
     export_rows_after_cutover: number;
     decode: RingDecode;
@@ -106,6 +111,11 @@ export interface ImportRetryStatus {
     oldest_age_s: number | null;
     /** SHA-256 of the one kept export that can still be retried, if any. */
     retryable_sha256: string | null;
+    /**
+     * Age of that retryable copy. Not in the design's status shape: read when a server sends it;
+     * without it the age is known only when one copy is kept (`oldest_age_s` is then its age).
+     */
+    retryable_age_s?: number | null;
 }
 
 export interface RingStatus {
@@ -156,8 +166,14 @@ export type RingNoticeTone = 'problem' | 'warning' | 'info';
 export interface RingNotice {
     id: string;
     tone: RingNoticeTone;
-    /** Plain text; a command is wrapped in backticks. */
+    /** Plain text; in the card's own lines a command is wrapped in backticks. */
     text: string;
+    /**
+     * True when the text carries words from the server that the card does not control (a key
+     * warning, an error name). Such a line is drawn exactly as it is: a backtick in it is a
+     * backtick, never the start of a command.
+     */
+    verbatim?: boolean;
 }
 
 export interface RingFact {
@@ -202,9 +218,33 @@ const STATE_LABEL: Record<RingState, string> = {
 
 const nf = new Intl.NumberFormat('en-US');
 
+/** The furthest instant a Date can hold, either side of 1970. */
+const MAX_INSTANT_MS = 8.64e15;
+
 /** A count from the server, or 0 when it is missing or not a positive number. */
 function count(value: unknown): number {
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/** A number from the server, or null when it is anything else. */
+function finite(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** An instant (ms since 1970) from the server, or null when it is not one a date can show. */
+function instant(value: unknown): number | null {
+    const ms = finite(value);
+    return ms !== null && Math.abs(ms) <= MAX_INSTANT_MS ? ms : null;
+}
+
+/** Text from the server, or null when it is missing, empty or not text. */
+function text(value: unknown): string | null {
+    return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/** An object from the server, or an empty one, so a field read never throws. */
+function fields<T>(value: T | null | undefined): Partial<T> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {};
 }
 
 /** "1 record" / "1,204 records". */
@@ -220,10 +260,13 @@ interface WallClock {
     y: number; mo: number; d: number; h: number; mi: number; s: number;
 }
 
-function parseWallClock(text: string | null | undefined): WallClock | null {
-    const m = typeof text === 'string' ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(text) : null;
+function parseWallClock(value: unknown): WallClock | null {
+    const m = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(value) : null;
     if (!m) return null;
-    return { y: +m[1], mo: +m[2], d: +m[3], h: +m[4], mi: +m[5], s: +(m[6] ?? 0) };
+    const w = { y: +m[1], mo: +m[2], d: +m[3], h: +m[4], mi: +m[5], s: +(m[6] ?? 0) };
+    // Not a time of day or a day of a month: nothing to show.
+    if (w.mo < 1 || w.mo > 12 || w.d < 1 || w.d > 31 || w.h > 23 || w.mi > 59 || w.s > 59) return null;
+    return w;
 }
 
 function showWallClock(w: WallClock): string {
@@ -231,25 +274,27 @@ function showWallClock(w: WallClock): string {
 }
 
 /** "7 Dec 2026, 23:05" from a local wall clock 'YYYY-MM-DDTHH:MM:SS'. No time-zone conversion. */
-export function formatWallClock(text: string | null | undefined): string | null {
-    const w = parseWallClock(text);
+export function formatWallClock(value: unknown): string | null {
+    const w = parseWallClock(value);
     return w ? showWallClock(w) : null;
 }
 
 /**
  * A local wall clock as the instant it names in the viewer's zone. The response does not say which
  * zone a ring's local times are in, so this is exact only when the viewer is in the ring's zone.
+ * Used for the 36-hour warning only when the server sends no `last_record_utc_ms`.
  */
-export function wallClockMs(text: string | null | undefined): number | null {
-    const w = parseWallClock(text);
+export function wallClockMs(value: unknown): number | null {
+    const w = parseWallClock(value);
     if (!w) return null;
     const ms = new Date(w.y, w.mo - 1, w.d, w.h, w.mi, w.s).getTime();
     return Number.isFinite(ms) ? ms : null;
 }
 
 /** "7 Dec 2026, 23:05" for an instant, in the viewer's zone. */
-export function formatInstant(ms: number | null | undefined): string | null {
-    if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+export function formatInstant(value: unknown): string | null {
+    const ms = instant(value);
+    if (ms === null) return null;
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return null;
     return showWallClock({ y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), s: 0 });
@@ -265,31 +310,43 @@ export function formatAge(ageMs: number): string {
     return `${plural(Math.floor(hours / 24), 'day')} ago`;
 }
 
-function instantWithAge(ms: number, nowMs: number): string {
-    return `${formatInstant(ms)} (${formatAge(nowMs - ms)})`;
+/** "7 Dec 2026, 23:05 (3 hours ago)", or null when `value` is not an instant. */
+function instantWithAge(value: unknown, nowMs: number): string | null {
+    const ms = instant(value);
+    const shown = formatInstant(ms);
+    return ms === null || shown === null ? null : `${shown} (${formatAge(nowMs - ms)})`;
+}
+
+/** Whether a line that quotes these server values must be drawn as it is (see RingNotice.verbatim). */
+function quotesBacktick(...values: string[]): boolean {
+    return values.some(v => v.includes('`'));
 }
 
 function decodeNotices(ring: RingObject): RingNotice[] {
-    const d = ring.decode ?? ({} as Partial<RingDecode>);
+    const d = fields(ring.decode);
     const out: RingNotice[] = [];
-    const add = (id: string, tone: RingNoticeTone, text: string) => out.push({ id, tone, text });
+    const add = (id: string, tone: RingNoticeTone, line: string, verbatim = false) =>
+        out.push(verbatim ? { id, tone, text: line, verbatim } : { id, tone, text: line });
 
     const lockStops = count(d.lock_stops);
-    if (d.last_error === 'busy') {
+    const lastError = text(d.last_error);
+    if (lastError === 'busy') {
         add('decode-busy', 'warning',
             'Decoding keeps stopping because the database is busy. It is retried, and the count clears once a run finishes.');
-    } else if (d.last_error) {
-        add('decode-error', 'problem', `Decoding stopped with an error: ${d.last_error}.`);
+    } else if (lastError !== null) {
+        // The error's name is the server's text.
+        add('decode-error', 'problem', `Decoding stopped with an error: ${lastError}.`, true);
     }
-    if (lockStops > 0 && d.last_error !== 'busy') {
+    if (lockStops > 0 && lastError !== 'busy') {
         add('lock-stops', 'info',
             `Decoding was stopped by a busy database ${lockStops === 1 ? 'once' : `${nf.format(lockStops)} times in a row`}. It is retried.`);
     }
 
-    const chunks = Array.isArray(d.failed_chunks) ? d.failed_chunks.filter(c => typeof c === 'string') : [];
+    const chunks = Array.isArray(d.failed_chunks) ? d.failed_chunks.filter(c => text(c) !== null) : [];
     if (chunks.length > 0) {
         add('failed-chunks', 'problem',
-            `${plural(chunks.length, 'stretch', 'stretches')} of ring data could not be decoded, starting ${chunks.join(', ')}.`);
+            `${plural(chunks.length, 'stretch', 'stretches')} of ring data could not be decoded, starting ${chunks.join(', ')}.`,
+            quotesBacktick(...chunks));
     }
     const failed = count(d.failed_records);
     if (failed > 0) add('failed-records', 'problem', `${plural(failed, 'record')} could not be decoded.`);
@@ -336,47 +393,64 @@ function decodeNotices(ring: RingObject): RingNotice[] {
 function describeRing(ring: RingObject, nowMs: number): RingView {
     const facts: RingFact[] = [];
     const notices: RingNotice[] = [];
-    const state: RingState = ring.state in STATE_LABEL ? ring.state : 'authorised';
+    const state: RingState = typeof ring.state === 'string' && Object.hasOwn(STATE_LABEL, ring.state) ? ring.state : 'authorised';
 
-    // Last upload
-    const up = ring.last_upload;
-    facts.push(up
-        ? {
+    // Last upload. Without a time there is no upload to speak of.
+    const up = fields(ring.last_upload);
+    const uploaded = instantWithAge(up.at_ms, nowMs);
+    if (uploaded === null) {
+        facts.push({ id: 'last-upload', label: 'Last upload', value: 'Nothing uploaded yet' });
+    } else {
+        const records = finite(up.records);
+        const device = text(up.device) ?? 'an unnamed device';
+        facts.push({
             id: 'last-upload',
             label: 'Last upload',
-            value: instantWithAge(up.at_ms, nowMs),
-            detail: `${plural(count(up.records), 'record')} from ${up.device || 'an unnamed device'}`,
-        }
-        : { id: 'last-upload', label: 'Last upload', value: 'Nothing uploaded yet' });
+            value: uploaded,
+            detail: records === null ? `From ${device}` : `${plural(count(records), 'record')} from ${device}`,
+        });
+    }
 
-    // Newest ring data, and the 36-hour warning (only while the ring is in use)
-    const newest = formatWallClock(ring.last_record_local);
-    const newestMs = wallClockMs(ring.last_record_local);
+    // Newest ring data, and the 36-hour warning (only while the ring is in use). The age comes from
+    // the UTC instant when the server sends one; the wall clock read in the viewer's zone is the
+    // fallback, and is right only for a viewer in the ring's zone.
+    const newestUtcMs = instant(ring.last_record_utc_ms);
+    const newest = formatWallClock(ring.last_record_local) ?? formatInstant(newestUtcMs);
+    const newestMs = newestUtcMs ?? wallClockMs(ring.last_record_local);
     facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
     if (state === 'registered' && newest !== null && newestMs !== null && nowMs - newestMs > STALE_DATA_MS) {
         notices.push({ id: 'stale-data', tone: 'problem', text: `No new ring data since ${newest}.` });
     }
 
-    // Battery
-    const battery = ring.battery;
-    facts.push(battery
-        ? { id: 'battery', label: 'Battery', value: `${Math.round(battery.percent)}%`, detail: `Read ${formatAge(nowMs - battery.at_ms)}` }
-        : { id: 'battery', label: 'Battery', value: 'Not reported yet' });
+    // Battery. A level outside 0 to 100 is not a level.
+    const battery = fields(ring.battery);
+    const percent = finite(battery.percent);
+    if (percent === null || percent < 0 || percent > 100) {
+        facts.push({ id: 'battery', label: 'Battery', value: 'Not reported yet' });
+    } else {
+        const readAt = instant(battery.at_ms);
+        facts.push({
+            id: 'battery',
+            label: 'Battery',
+            value: `${Math.round(percent)}%`,
+            detail: readAt === null ? undefined : `Read ${formatAge(nowMs - readAt)}`,
+        });
+    }
 
     // Decode state
-    const decode = ring.decode ?? ({} as Partial<RingDecode>);
-    const decodeValue = decode.last_error === 'busy'
+    const decode = fields(ring.decode);
+    const lastError = text(decode.last_error);
+    const decodeValue = lastError === 'busy'
         ? 'Waiting for the database'
-        : decode.last_error
+        : lastError !== null
             ? 'Stopped on an error'
-            : decode.pending ? 'New data waiting to be decoded' : 'Up to date';
+            : decode.pending === true ? 'New data waiting to be decoded' : 'Up to date';
+    const lastOk = instantWithAge(decode.last_ok_at_ms, nowMs);
     facts.push({
         id: 'decode',
         label: 'Decoding',
         value: decodeValue,
-        detail: typeof decode.last_ok_at_ms === 'number'
-            ? `Last finished ${formatInstant(decode.last_ok_at_ms)} (${formatAge(nowMs - decode.last_ok_at_ms)})`
-            : 'No run has finished yet',
+        detail: lastOk === null ? 'No run has finished yet' : `Last finished ${lastOk}`,
     });
     notices.push(...decodeNotices(ring));
 
@@ -404,12 +478,14 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
         value: start ?? 'Not started',
         detail: end ? `Until ${end}` : undefined,
     });
-    if (typeof ring.cutover_clamped_from_ms === 'number') {
+    if (instant(ring.cutover_clamped_from_ms) !== null) {
         notices.push({
             id: 'cutover-clamped',
             tone: 'info',
             text: "The ring's start was moved later so that it does not overlap readings imported from Oura. "
                 + `To move it earlier, run \`cli ring set-cutover ${ring.serial} <time> --force --allow-overlap\`.`,
+            // The serial is the server's text: one with a backtick in it must not end the command early.
+            ...(quotesBacktick(ring.serial) ? { verbatim: true } : {}),
         });
     }
     const exportRows = count(ring.export_rows_after_cutover);
@@ -423,37 +499,44 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
     }
 
     // Key copies
-    const key = ring.key ?? ({} as Partial<RingKey>);
+    const key = fields(ring.key);
     const copies = count(key.confirmed_copies);
+    const fingerprint = text(key.fingerprint);
     facts.push({
         id: 'key',
         label: 'Ring key',
-        value: `${copies} of 2 copies confirmed`,
+        value: `${nf.format(copies)} of 2 copies confirmed`,
         detail: [
-            key.escrowed ? 'Server copy stored' : 'No server copy',
-            key.offline_copy_confirmed ? 'offline copy confirmed' : 'offline copy not confirmed',
-            key.fingerprint ? `fingerprint ${key.fingerprint}` : null,
+            key.escrowed === true ? 'Server copy stored' : 'No server copy',
+            key.offline_copy_confirmed === true ? 'offline copy confirmed' : 'offline copy not confirmed',
+            fingerprint ? `fingerprint ${fingerprint}` : null,
         ].filter(Boolean).join(', '),
     });
-    if (key.warning) notices.push({ id: 'key-warning', tone: 'problem', text: key.warning });
+    // The warning is the server's own sentence.
+    const keyWarning = text(key.warning);
+    if (keyWarning !== null) notices.push({ id: 'key-warning', tone: 'problem', text: keyWarning, verbatim: true });
     if (state === 'registered' && key.verified !== true) {
         notices.push({ id: 'key-unverified', tone: 'warning', text: 'Key not yet proven on the ring.' });
     }
 
     // Device details
-    const hardware = [ring.firmware ? `firmware ${ring.firmware}` : null, ring.hardware_id ? `hardware ${ring.hardware_id}` : null]
+    const firmware = text(ring.firmware);
+    const hardwareId = text(ring.hardware_id);
+    const hardware = [firmware ? `firmware ${firmware}` : null, hardwareId ? `hardware ${hardwareId}` : null]
         .filter(Boolean).join(', ');
     if (hardware) facts.push({ id: 'hardware', label: 'Ring', value: hardware.charAt(0).toUpperCase() + hardware.slice(1) });
 
     return { serial: ring.serial, state, stateLabel: STATE_LABEL[state], facts, notices };
 }
 
-function importRetryNotices(retry: ImportRetryStatus | undefined): RingNotice[] {
-    if (!retry) return [];
+function importRetryNotices(status: ImportRetryStatus | null | undefined): RingNotice[] {
+    const retry = fields(status);
     const n = count(retry.count);
-    if (retry.retryable_sha256) {
-        // `oldest_age_s` is the retryable copy's age only when it is the one copy kept.
-        const days = n === 1 && typeof retry.oldest_age_s === 'number' ? Math.floor(Math.max(0, retry.oldest_age_s) / 86_400) : null;
+    if (text(retry.retryable_sha256) !== null) {
+        // The retryable copy's own age when the server sends it. Otherwise `oldest_age_s`, which is
+        // that copy's age only when it is the one copy kept.
+        const ageS = finite(retry.retryable_age_s) ?? (n === 1 ? finite(retry.oldest_age_s) : null);
+        const days = ageS === null ? null : Math.floor(Math.max(0, ageS) / 86_400);
         const made = days === null ? '' : ` (made ${days === 0 ? 'today' : `${plural(days, 'day')} ago`})`;
         return [{
             id: 'import-retry',
@@ -478,18 +561,20 @@ function importRetryNotices(retry: ImportRetryStatus | undefined): RingNotice[] 
  * server's own clock from the response, so ages do not depend on the viewer's clock.
  */
 export function describeRingStatus(status: RingStatus, nowMs?: number): RingCardModel {
-    const now = typeof nowMs === 'number' ? nowMs
-        : typeof status.server_time_ms === 'number' ? status.server_time_ms : Date.now();
-    const rings = (Array.isArray(status.rings) ? status.rings : []).filter(r => r && typeof r.serial === 'string');
+    const now = instant(nowMs) ?? instant(status.server_time_ms) ?? Date.now();
+    const rings = (Array.isArray(status.rings) ? status.rings : [])
+        .filter(r => typeof r === 'object' && r !== null && text(r.serial) !== null);
 
-    const backupAt = status.backup?.last_ok_at_ms;
+    // A backup time that cannot be read is treated as no backup: the warning is the safe side.
+    const backupAt = instant(fields(status.backup).last_ok_at_ms);
+    const backupShown = instantWithAge(backupAt, now);
     const backupNotices: RingNotice[] = [];
     let backupFact: RingFact;
-    if (typeof backupAt !== 'number') {
+    if (backupAt === null || backupShown === null) {
         backupFact = { id: 'backup', label: 'Last backup', value: 'Never' };
         backupNotices.push({ id: 'backup-missing', tone: 'problem', text: 'No backup of the server has completed yet.' });
     } else {
-        backupFact = { id: 'backup', label: 'Last backup', value: instantWithAge(backupAt, now) };
+        backupFact = { id: 'backup', label: 'Last backup', value: backupShown };
         if (now - backupAt > STALE_BACKUP_MS) {
             backupNotices.push({
                 id: 'backup-stale',
@@ -501,7 +586,9 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
 
     let devices: RingFact | null = null;
     if (Array.isArray(status.devices)) {
-        const active = status.devices.filter(d => d && !d.revoked).map(d => d.name);
+        const active = status.devices
+            .filter(d => typeof d === 'object' && d !== null && !d.revoked && text(d.name) !== null)
+            .map(d => d.name);
         devices = { id: 'devices', label: 'Devices allowed to upload', value: active.length ? active.join(', ') : 'None' };
     }
 
