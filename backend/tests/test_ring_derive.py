@@ -1,8 +1,8 @@
-# Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3, 4 and 10
-# (/tmp/ring-design; amendment 10, SHA-256 c3c5e1f6...18ee, replaces 5 to 9). The `interval` keyword is amendment 2,
-# B-F3; the guard and its test lines are amendment 10, F-5, plus two decisions of the Project Agent (rule 8, labels
-# only from written sessions, and the reading of rule 2, #180443e6); time_in_bed is amendment 4, N6, and the series
-# amendment 10, F-1. Synthetic data only.
+# Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3, 4, 10 and 11
+# (/tmp/ring-design; amendment 10, SHA-256 c3c5e1f6...18ee, replaces 5 to 9; amendment 11, 12b248ae...1506, replaces
+# rule 2 of amendment 10's F-5). The `interval` keyword is amendment 2, B-F3; the guard and its test lines are
+# amendment 10, F-5 and amendment 11, plus one decision of the Project Agent (rule 8, labels only from written
+# sessions); time_in_bed is amendment 4, N6, and the series amendment 10, F-1. Synthetic data only.
 #
 # Every expected value is written out by hand (times, bins, slot lists, averages, rounding); none is computed by
 # calling the code under test. Times are UTC milliseconds built with calendar.timegm. The injected convert_ds
@@ -844,9 +844,12 @@ def test_heart_rate_rows_are_in_utc_order_across_both_sources():
 #    starting before the cutover is not: test_interval_writes_a_session_only_when_its_whole_window_is_inside and
 #    test_interval_drops_a_session_starting_1_s_before_the_cutover_and_keeps_one_starting_at_it.
 # 5. A 0x47 record is never dropped or split: test_interval_never_drops_or_splits_a_0x47_record.
-# The Project Agent's two decisions: rule 8 (an awake bin inside an unwritten session) in both tests of line 4; the
-# reading of rule 2 in test_beats_after_the_end_still_set_the_median_and_change_the_bpm, the straddling test and
-# test_the_beat_filter_median_is_the_whole_records_even_across_the_end.
+# The Project Agent's rule 8 (an awake bin inside an unwritten session): both tests of line 4.
+# Rule 2 as amendment 11 writes it: test_beats_after_the_end_still_set_the_median_and_change_the_bpm, the straddling
+# test and test_the_beat_filter_median_is_the_whole_records_even_across_the_end. Amendment 11's own test line (its
+# vector with the cutover at least 1 s after a bin start, expecting one row of 86 bpm) is not here: under F-5 rule 3
+# that bin starts before the cutover and is dropped, so derive writes no row. The straddling test runs the same
+# vector with the cutover exactly on a bin start, where the bin is kept and the row is 86.
 
 CUT = utc_ms(2026, 6, 1, 12, 0)      # on the 5-minute grid
 END = utc_ms(2026, 6, 3, 12, 0)      # on the 5-minute grid
@@ -996,7 +999,7 @@ def test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_
 
 
 def test_a_record_straddling_the_cutover_counts_its_outside_beats_in_time_and_median():
-    # F-5 rule 2 as clarified (#180443e6). Cutover 12:05:00 (on the grid). One record dated 12:04:41.5, quality 1:
+    # F-5 rule 2 as amendment 11 writes it. Cutover 12:05:00 (on the grid). One record dated 12:04:41.5, quality 1:
     # 30 x 600 ms (12:04:42.1 to 12:04:59.5, before the cutover), 20 x 700 ms (12:05:00.2 to 12:05:13.5) and
     # 21 x 1000 ms (12:05:14.5 to 12:05:34.5), all in bin 12:05.
     # As built: m over all 71 plausible beats is 700 (the 36th); 1000 is 300 > 210 away and dropped; bin 12:05
@@ -1004,7 +1007,8 @@ def test_a_record_straddling_the_cutover_counts_its_outside_beats_in_time_and_me
     # Outside beats left out of the median: m of the 41 inside beats is 1000; 700 is 300 <= 300 away and kept; 41
     # beats, median 1000 -> 60 bpm. Outside beats not advancing the running time: every beat is placed from the
     # record time, before the cutover, and nothing is kept.
-    # (The vector of design-v3-amend11.md, not in force, with the cutover on a bin start so rule 3 keeps the bin.)
+    # (Amendment 11's vector with the cutover exactly on a bin start, so that rule 3 keeps the bin. Amendment 11
+    # places the cutover at least 1 s after a bin start, where rule 3 drops this bin and no row is written.)
     cut = CUT + 5 * MIN
     samples = [Sample(cut - 18_500, 1, Beats(((600, 1),) * 30 + ((700, 1),) * 20 + ((1000, 1),) * 21))]
     assert run(samples, interval=(cut, None)).heart_rate == [(L(2026, 6, 1, 12, 5), 86, "awake")]

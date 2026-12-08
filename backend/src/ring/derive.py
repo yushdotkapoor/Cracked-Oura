@@ -7,11 +7,12 @@ any order, the time-zone map, the serial, `convert_ds` and `interval`) and the n
 meant to run outside the write transaction; the pipeline (F3) reads the interval once per run, calls derive with
 it, and stops the run if the interval it re-reads inside a chunk's transaction differs (amendment 10, F-5 step 5d).
 
-Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3, 4 and 10 (design-v3-amend10.md,
-SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9): F2 as changed by amendment 4 N6 (time in bed) and N7
-(repeats removed), and by amendment 10 F-1 (the series) and F-5 (the interval guard, seven rules). Plus two
-decisions of the Project Agent that F-5 does not yet state: rule 8 below (labels only from written sessions;
-amendment 10, section P item 1, approved) and the reading of rule 2 (message #180443e6).
+Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3, 4, 10 and 11
+(design-v3-amend10.md, SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9; design-v3-amend11.md,
+12b248ae...1506, which replaces rule 2 of amendment 10's F-5): F2 as changed by amendment 4 N6 (time in bed) and N7
+(repeats removed), and by amendment 10 F-1 (the series) and F-5 (the interval guard, seven rules, rule 2 as
+amendment 11 writes it). Plus one decision of the Project Agent that F-5 does not yet state: rule 8 below (labels
+only from written sessions; amendment 10, section P item 1, approved).
 
 These are our own simple rules (binning, plausibility filters, merging bedtime windows, a motion-threshold
 sleep estimate). Nothing here comes from Oura's models, scoring or calibration.
@@ -55,14 +56,14 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
   None. Datetimes are naive local datetimes and `day` a date; the stored text format is the writer's.
 
 The `interval` argument (the keyword of amendment 2, B-F3) is `(cutover_utc_ms, end_utc_ms or None)`; None
-filters nothing. Its guard is amendment 10, F-5, the one authoritative copy (rules 1 to 7), plus rule 8, the
-Project Agent's decision. An instant t passes when `cutover <= t` and (end is None or `t < end`). The record-level
-guard (step 5c) runs before derive, in the pipeline. Inside derive, in F-5's order:
+filters nothing. Its guard is amendment 10, F-5, the one authoritative copy (rules 1 to 7, rule 2 replaced by
+amendment 11), plus rule 8, the Project Agent's decision. An instant t passes when `cutover <= t` and (end is None
+or `t < end`). The record-level guard (step 5c) runs before derive, in the pipeline. Inside derive, in F-5's order:
 
 1. A 0x5d pair is judged by its stamped instant. A pair that fails feeds nothing: no heart-rate row and no entry
    in a session's hr_data or hrv_data.
 2. A 0x80 beat is judged by its own instant: record time plus the running sum of the intervals of all the record's
-   beats. A beat that fails is excluded from the bins only (Project Agent #180443e6): like a beat dropped for
+   beats. A beat that fails is excluded from the bins only (amendment 11): like a beat dropped for
    quality or range it still advances the record's running beat time, and it still counts in the record's median
    m for the 30 % test. Outside beats are not removed before m is computed.
 3. A heart-rate row is then judged by the start of its 5-minute bin, whatever it was built from.
