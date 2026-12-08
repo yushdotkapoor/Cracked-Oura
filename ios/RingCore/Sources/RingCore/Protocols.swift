@@ -1,0 +1,94 @@
+// The injected protocols (design v3 G4 as replaced by amendment 3 C3-G4, with amendment 14 G-4).
+// RingCore declares them; the app implements all of them (WP6a to WP6d). Nothing here touches the system.
+
+/// One Bluetooth link to one ring. The app creates one transport per ring, constructed with that ring's
+/// stored `peripheral_id`, so `connect()` takes no argument (amendment 14 G-4).
+public protocol RingTransport: AnyObject, Sendable {
+    /// Connects, discovers, subscribes; returns when ready.
+    func connect() async throws
+    /// Deliberate; safe to call when not connected.
+    func disconnect() async
+    func write(_ bytes: [UInt8]) async throws
+    /// One stream per connection, created by `connect()`. Exactly one consumer. Unbounded buffering, so no
+    /// notification is dropped while the consumer is busy. It finishes only when the link is lost or
+    /// `disconnect()` is called. RingCore reads it from one task for the whole session and never cancels
+    /// that task before END.
+    func notifications() -> AsyncStream<[UInt8]>
+    /// Read by the bond proof.
+    var lastAttErrorWasInsufficientSecurity: Bool { get }
+}
+
+/// One AES-128 block encryption (the app's AESCipher, WP6a).
+public protocol BlockCipher: Sendable {
+    func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8]
+}
+
+/// SHA-256. Named so that it clashes with neither CryptoKit's `Digest` nor anything in the standard library.
+public protocol RingDigest: Sendable {
+    func sha256(_ data: [UInt8]) -> [UInt8]
+}
+
+/// Phone time. Named so that it does not clash with the standard library's `Clock`.
+public protocol RingClock: Sendable {
+    func nowMs() -> UInt64
+    func sleep(ms: UInt64) async
+}
+
+public protocol TimeZoneProvider: Sendable {
+    func current() -> (name: String, utcOffsetSeconds: Int)
+}
+
+public protocol IDSource: Sendable {
+    /// A new UUIDv4 as lowercase text.
+    func uuid() -> String
+}
+
+public protocol FileStore: Sendable {
+    func read(_ path: String) throws -> [UInt8]?
+    func writeDurably(_ path: String, _ data: [UInt8]) throws
+    func rename(_ from: String, _ to: String) throws
+    func remove(_ path: String) throws
+    func list(_ directory: String) throws -> [String]
+    func syncDirectory(_ directory: String) throws
+    func size(_ path: String) throws -> Int
+}
+
+public protocol Log: Sendable {
+    func note(_ category: String, _ message: String)
+}
+
+/// A local notification. The kinds are `upload_pause`, `drain_pause` and `sync_latch` (amendment 14 G-4).
+public protocol Notifier: Sendable {
+    func notify(kind: String, text: String)
+}
+
+/// The uploader, told when a batch file has been sealed.
+public protocol BatchSink: Sendable {
+    func sealed(batchId: String)
+}
+
+public protocol KeyStore: Sendable {
+    func key(serial: String) throws -> [UInt8]?
+    func store(key: [UInt8], serial: String) throws
+    func randomKey() throws -> [UInt8]
+}
+
+public enum OwnerQuestion: Sendable {
+    case confirmReset, pairingPromptSeen, pairingPromptSeenAgain
+    case showKey(groups: [String]), enterKey, enterExistingKey(fingerprint: String), approveBundling
+    case confirmOuraAppCutOff, confirmForgotten
+}
+
+public enum OwnerAnswer: Sendable {
+    case yes, no, text(String), cancelled
+}
+
+public enum PairingStep: String, Sendable {
+    case p1, p2, p3, p4, p5
+    case r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17
+}
+
+public protocol OwnerPrompt: Sendable {
+    func ask(_ question: OwnerQuestion) async -> OwnerAnswer
+    func show(step: PairingStep, message: String) async
+}
