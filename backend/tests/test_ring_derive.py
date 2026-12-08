@@ -1,4 +1,5 @@
-# Tests for backend/src/ring/derive.py (design v3, F2 and I1 WP3d). Synthetic data only.
+# Tests for backend/src/ring/derive.py (design v3, F2 and I1 WP3d; the `interval` argument and its tests are from
+# amendment 2, B-F3 and B-I1, /tmp/ring-design/design-v3-amend2.md). Synthetic data only.
 #
 # Every expected value is written out by hand (times, bins, slot lists, averages, rounding); none is computed by
 # calling the code under test. Times are UTC milliseconds built with calendar.timegm. The injected convert_ds
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import calendar
 import random
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from zoneinfo import ZoneInfo
 
@@ -107,6 +108,13 @@ def test_no_samples_gives_no_rows():
 def test_samples_derive_does_not_use_give_no_rows():
     rows = run([Sample(W0, 1, TimeAnchor(1_780_000_000, 0)), Sample(W0 + SEC, 2, Motion(4))])
     assert rows == ChunkRows([], [], [], [])
+
+
+def test_a_fixed_offset_zone_map_works():
+    # The pipeline maps a zone name the server does not know to its fixed offset (design v3 amendment 2, B-E2).
+    plus_5_30 = TimezoneMap([(datetime(2020, 1, 1, tzinfo=timezone.utc), timezone(timedelta(seconds=19_800)))])
+    rows = derive([Sample(utc_ms(2026, 6, 1, 10, 0), 1, Battery(95, 4200))], plus_5_30, SERIAL, convert)
+    assert rows.ring_battery == [(L(2026, 6, 1, 15, 30), 95)]
 
 
 def test_an_empty_timezone_map_is_refused():
@@ -720,20 +728,21 @@ def test_heart_rate_rows_are_in_utc_order_across_both_sources():
     ]
 
 
-# --- interval ---
+# --- interval (design v3 amendment 2, B-F3 and the WP3d tests of B-I1) ---
 
 CUT = utc_ms(2026, 6, 1, 12, 0)      # on the 5-minute grid
-END = utc_ms(2026, 6, 3, 12, 0)
+END = utc_ms(2026, 6, 3, 12, 0)      # on the 5-minute grid
 
 
-def test_interval_keeps_a_row_at_the_cutover_and_drops_one_at_the_end():
+def test_interval_keeps_a_row_at_the_cutover_and_drops_the_one_before():
     rows = run([
         Sample(CUT - 1, 1, Battery(10, 3700)),
         Sample(CUT, 2, Battery(11, 3710)),
-        Sample(END - 1, 3, Battery(12, 3720)),
-        Sample(END, 4, Battery(13, 3730)),
+        Sample(CUT - 1, 3, SleepTemperatures((35.0,))),
+        Sample(CUT, 4, SleepTemperatures((35.5,))),
     ], interval=(CUT, END))
-    assert rows.ring_battery == [(L(2026, 6, 1, 12, 0), 11), (L(2026, 6, 3, 11, 59, 59), 12)]
+    assert rows.ring_battery == [(L(2026, 6, 1, 12, 0), 11)]
+    assert rows.temperature == [(L(2026, 6, 1, 12, 0), 35.5)]
 
 
 def test_interval_with_no_end_keeps_everything_after_the_cutover():
@@ -742,33 +751,97 @@ def test_interval_with_no_end_keeps_everything_after_the_cutover():
     assert rows.ring_battery == [(L(2026, 6, 3, 13, 0), 11)]
 
 
-def test_interval_drops_a_session_that_starts_before_the_cutover():
-    straddling = run([window_sample(CUT - 10 * MIN, CUT + 2 * HOUR), beats_record(CUT + 30 * MIN, 1, 20)],
-                     interval=(CUT, None))
-    assert straddling.sessions == []
+def test_interval_drops_a_session_starting_1_s_before_the_cutover_and_keeps_one_starting_at_it():
+    early = run([window_sample(CUT - SEC, CUT + 2 * HOUR), beats_record(CUT + 30 * MIN, 1, 20)],
+                interval=(CUT, None))
+    assert early.sessions == []
     # With its session not written, the bin inside it is awake.
-    assert straddling.heart_rate == [(L(2026, 6, 1, 12, 30), 60, "awake")]
-    at_cutover = run([window_sample(CUT, CUT + 2 * HOUR)], interval=(CUT, None))
-    assert bounds(at_cutover) == [(L(2026, 6, 1, 12, 0), L(2026, 6, 1, 14, 0))]
+    assert early.heart_rate == [(L(2026, 6, 1, 12, 30), 60, "awake")]
+    on_time = run([window_sample(CUT, CUT + 2 * HOUR), beats_record(CUT + 30 * MIN, 1, 20)], interval=(CUT, None))
+    assert bounds(on_time) == [(L(2026, 6, 1, 12, 0), L(2026, 6, 1, 14, 0))]
+    assert on_time.heart_rate == [(L(2026, 6, 1, 12, 30), 60, "rest")]
 
 
-def test_interval_judges_a_batched_pair_by_its_own_time():
-    # The record is after the cutover; its first pair is stamped 5 min earlier, before it.
-    rows = run([Sample(CUT + SEC, 1, HrvWindows(((70, 40), (60, 40))))], interval=(CUT, None))
-    assert rows.heart_rate == [(L(2026, 6, 1, 12, 0), 60, "rest")]
+def test_interval_drops_exactly_the_pairs_stamped_before_the_cutover():
+    # The 0x5d record is dated 12:10, after the cutover; its four pairs are stamped 11:55, 12:00, 12:05, 12:10.
+    samples = [
+        window_sample(CUT, CUT + 2 * HOUR),
+        Sample(CUT + 10 * MIN, 1, HrvWindows(((70, 40), (61, 41), (62, 42), (63, 43)))),
+    ]
+    rows = run(samples, interval=(CUT, None))
+    assert rows.heart_rate == [
+        (L(2026, 6, 1, 12, 0), 61, "rest"),
+        (L(2026, 6, 1, 12, 5), 62, "rest"),
+        (L(2026, 6, 1, 12, 10), 63, "rest"),
+    ]
+    session = only_session(rows)
+    assert session["hr_data"] == [
+        {"timestamp": "2026-06-01T12:00:00", "value": 61},
+        {"timestamp": "2026-06-01T12:05:00", "value": 62},
+        {"timestamp": "2026-06-01T12:10:00", "value": 63},
+    ]
+    assert [p["value"] for p in session["hrv_data"]] == [41, 42, 43]
+    assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (62.0, 42, 61)
+    # Without the interval the 11:55 pair is a heart-rate row too (it lies before the session either way).
+    assert run(samples).heart_rate[0] == (L(2026, 6, 1, 11, 55), 70, "rest")
+
+
+def test_interval_drops_a_beat_bin_whose_start_is_before_the_cutover():
+    # Cutover at 12:00:30; the beats (12:01:01-12:01:20) are after it but their bin starts at 12:00.
+    rows = run([beats_record(CUT + MIN, 1, 20)], interval=(CUT + 30 * SEC, None))
+    assert rows.heart_rate == []
+    assert run([beats_record(CUT + MIN, 1, 20)], interval=(CUT, None)).heart_rate == [
+        (L(2026, 6, 1, 12, 0), 60, "awake")]
+
+
+def test_interval_drops_rows_at_and_after_the_end_and_keeps_the_one_1_ms_before():
+    rows = run([
+        Sample(END - 1, 1, Battery(12, 3720)),
+        Sample(END, 2, Battery(13, 3730)),
+        Sample(END + 1, 3, Battery(14, 3740)),
+        Sample(END - 1, 4, SleepTemperatures((36.0,))),
+        Sample(END, 5, SleepTemperatures((36.1,))),
+        Sample(END + 1, 6, SleepTemperatures((36.2,))),
+        beats_record(END - 5 * MIN, 7, 20),          # bin 11:55
+        beats_record(END, 8, 20),                    # bin 12:00 = end
+        beats_record(END + 5 * MIN, 9, 20),          # bin 12:05
+    ], interval=(CUT, END))
+    assert rows.ring_battery == [(L(2026, 6, 3, 11, 59, 59), 12)]
+    assert rows.temperature == [(L(2026, 6, 3, 11, 59, 59), 36.0)]
+    assert rows.heart_rate == [(L(2026, 6, 3, 11, 55), 60, "awake")]
+    # A bin starting 1 ms before the end is kept.
+    assert run([beats_record(END, 8, 20)], interval=(CUT, END + 1)).heart_rate == [
+        (L(2026, 6, 3, 12, 0), 60, "awake")]
+    # Sessions, one call each (they would merge): start 1 ms before the end kept, at and after it dropped.
+    assert len(run([window_sample(END - 1, END + HOUR)], interval=(CUT, END)).sessions) == 1
+    assert run([window_sample(END, END + HOUR)], interval=(CUT, END)).sessions == []
+    assert run([window_sample(END + 1, END + HOUR)], interval=(CUT, END)).sessions == []
+
+
+def test_interval_end_drops_a_pair_from_the_series_of_a_session_that_runs_past_it():
+    # Session 11:00-13:00 starts inside the interval. Pairs: 11:55 (50) and 12:00 (52) from a record dated 12:00,
+    # 11:59:59.999 (51) from a record dated then. The 12:00 pair is at the end, so it is dropped everywhere.
+    samples = [
+        window_sample(END - HOUR, END + HOUR),
+        Sample(END, 1, HrvWindows(((50, 30), (52, 32)))),
+        Sample(END - 1, 2, HrvWindows(((51, 31),))),
+    ]
+    session = only_session(run(samples, interval=(CUT, END)))
+    assert session["hr_data"] == [
+        {"timestamp": "2026-06-03T11:55:00", "value": 50},
+        {"timestamp": "2026-06-03T11:59:59", "value": 51},
+    ]
+    assert [p["value"] for p in session["hrv_data"]] == [30, 31]
+    assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (50.5, 31, 50)
+    assert run(samples, interval=(CUT, END)).heart_rate == [(L(2026, 6, 3, 11, 55), 51, "rest")]
+    unfiltered = only_session(run(samples))
+    assert [p["value"] for p in unfiltered["hr_data"]] == [50, 51, 52]
+    assert unfiltered["average_heart_rate"] == 51.0
 
 
 def test_interval_judges_a_temperature_sample_by_its_own_time():
     rows = run([Sample(CUT + 30 * SEC, 1, SleepTemperatures((36.0, 36.1, 36.2)))], interval=(CUT, None))
     assert rows.temperature == [(L(2026, 6, 1, 12, 0, 0), 36.1), (L(2026, 6, 1, 12, 0, 30), 36.2)]
-
-
-def test_interval_judges_a_beat_bin_by_its_floored_start():
-    # Cutover at 12:00:30; the beats are after it but their bin starts at 12:00.
-    rows = run([beats_record(CUT + MIN, 1, 20)], interval=(CUT + 30 * SEC, None))
-    assert rows.heart_rate == []
-    assert run([beats_record(CUT + MIN, 1, 20)], interval=(CUT, None)).heart_rate == [
-        (L(2026, 6, 1, 12, 0), 60, "awake")]
 
 
 # --- one mixed set: interval None, and determinism under shuffling ---
@@ -797,14 +870,13 @@ def mixed_samples() -> list[Sample]:
     return samples
 
 
-def test_interval_none_equals_an_interval_that_admits_everything():
+def test_interval_none_gives_the_same_output_as_without_the_argument():
     samples = mixed_samples()
-    unfiltered = run(samples)
+    unfiltered = derive(samples, UTC_MAP, SERIAL, convert)  # no interval argument
     assert unfiltered.sessions and unfiltered.heart_rate and unfiltered.temperature and unfiltered.ring_battery
     assert unfiltered.sessions[0]["efficiency"] is not None
-    assert run(samples, interval=None) == unfiltered
+    assert derive(samples, UTC_MAP, SERIAL, convert, interval=None) == unfiltered
     assert run(samples, interval=(0, None)) == unfiltered
-    assert derive(samples, UTC_MAP, SERIAL, convert) == unfiltered
 
 
 def test_the_same_samples_in_any_order_give_the_same_rows():

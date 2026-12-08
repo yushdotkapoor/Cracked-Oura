@@ -41,10 +41,14 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
   average_heart_rate, average_hrv and lowest_heart_rate are then null. movement_30_sec is always written.
 - The session dict holds every sleep_session column; the ones F2 does not set (and low_battery_alert) are
   None. Datetimes are naive local datetimes and `day` a date; the stored text format is the writer's.
-- `interval` (agreed with the Project Agent; not in the design's signature): `(cutover_utc_ms, end_utc_ms or
-  None)`. A row is kept only when its own instant t has `cutover <= t` and (end is None or `t < end`): a
-  session by its start (F2 rule 4), a heart-rate row by its bin start, a temperature row by its sample's
-  instant, a battery row by its record's instant. None filters nothing.
+
+The `interval` argument is specified by design v3 amendment 2, B-F3 and B-I1 (/tmp/ring-design/design-v3-amend2.md):
+`(cutover_utc_ms, end_utc_ms or None)`. A row is kept only when its own UTC instant t has `cutover <= t` and
+(end is None or `t < end`): a session by its start (F2 rule 4), a temperature or battery row by its sample's
+instant, a heart-rate row by the start of its bin, and a 0x5d pair by its stamped instant (a pair that fails
+appears neither in a heart-rate bin nor in a session's hr_data and hrv_data). None filters nothing. The
+record-level guard of E1 runs before derive, in the pipeline. 0x80 beats and 0x47 records have no instant of their
+own in B-F3: a beat counts in its bin and a motion record in its session whatever its own time.
 """
 from __future__ import annotations
 
@@ -485,7 +489,9 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
     ordered = sorted(samples, key=_sample_key)
 
     windows = [window for window in _session_windows(ordered, convert_ds) if _admits(interval, window[0])]
-    pairs = _hrv_pairs(ordered)
+    # A 0x5d pair is judged by its stamped instant; one outside the interval feeds neither a heart-rate bin nor a
+    # session's hr_data and hrv_data (amendment 2, B-F3).
+    pairs = [pair for pair in _hrv_pairs(ordered) if _admits(interval, pair.unix_ms)]
     pair_times = [p.unix_ms for p in pairs]
     motions = sorted(
         (s.unix_ms, s.decoded.motion_seconds) for s in ordered if isinstance(s.decoded, Motion)
