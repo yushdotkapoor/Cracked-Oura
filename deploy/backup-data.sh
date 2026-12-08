@@ -222,7 +222,9 @@ fi
 # --- 2. The public key ---------------------------------------------------------------------------
 
 keyring="${GNUPGHOME:-$HOME/.gnupg}"
-key_listing=$(gpg --batch --no-tty --with-colons --fixed-list-mode --list-keys -- "$FPR" 2>/dev/null) ||
+# --no-groups here and when encrypting: a gpg.conf "group" named like the fingerprint is ignored, so the
+# key listed is the key encrypted to.
+key_listing=$(gpg --batch --no-tty --no-groups --with-colons --fixed-list-mode --list-keys -- "$FPR" 2>/dev/null) ||
     refuse "the public key $FPR is not in the GnuPG keyring of $(id -un) ($keyring). Import the owner's backup public key first. $setup_hint"
 pub_lines=$(printf '%s\n' "$key_listing" | grep -c '^pub:' || true)
 [ "$pub_lines" = 1 ] || refuse "gpg lists $pub_lines keys for $FPR; expected exactly one."
@@ -243,7 +245,7 @@ esac
 key_uid=$(printf '%s\n' "$key_listing" | awk -F: '$1 == "uid" { print $10; exit }')
 
 if [ "$CHECK_ONLY" = 1 ]; then
-    if gpg --batch --no-tty --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
+    if gpg --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
         warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
     fi
     dest_note="exists and can be written"
@@ -318,8 +320,9 @@ chmod 0700 -- "$WORK"
 # transactions only, including those still in a WAL file. -init /dev/null skips ~/.sqliterc.
 (cd -- "$WORK" && sqlite3 -init /dev/null -batch -bail "$DB" ".timeout $SQLITE_TIMEOUT_MS" ".backup $DB_NAME") ||
     die "the SQLite online backup of $DB failed; no archive was written."
-check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) ||
-    die "cannot open the database snapshot; no archive was written."
+# The verdict is "ok" or a list of problems; sqlite3 exits non-zero for some kinds of damage, zero for
+# others. Anything but "ok", from either path, stops the run.
+check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) || true
 [ "$check" = ok ] || die "the database snapshot failed SQLite's quick_check (${check%%$'\n'*}); no archive was written."
 
 members=("$DB_NAME")
@@ -348,10 +351,13 @@ done
 [ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists; nothing was overwritten."
 PARTIAL=$(mktemp -- "$DEST_DIR/.$ARCHIVE_NAME.partial.XXXXXX") || die "cannot write to DEST $DEST_DIR."
 # --trust-model always: the key is chosen by its full fingerprint in a file only the owner can write;
-# that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf is added.
+# that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf (encrypt-to,
+# hidden-encrypt-to) is added. --no-groups: a gpg.conf "group" named like the fingerprint cannot
+# swap in another key.
 # 8<&- 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the locks.
 tar --create --file=- --directory="$WORK" "${members[@]}" |
-    gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --encrypt --recipient "$FPR" --output - \
+    gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --no-groups --encrypt --recipient "$FPR" \
+        --output - \
         >"$PARTIAL" 8<&- 9<&- ||
     die "tar or gpg failed; no archive was written."
 [ -s "$PARTIAL" ] || die "gpg wrote an empty archive."

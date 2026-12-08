@@ -109,7 +109,9 @@ rm ~/cracked-oura-backup.pub.asc
 ```
 
 You don't need to set trust on the key: the script names it by its full fingerprint, and that is the
-trust decision (`gpg --trust-model always`).
+trust decision (`gpg --trust-model always`). Settings in this account's `gpg.conf` that would add or
+swap a recipient (`encrypt-to`, `hidden-encrypt-to`, a `group` named like the fingerprint) are ignored:
+every archive is encrypted to that one key and no other.
 
 ### 4. Set the fingerprint and the destination (server)
 
@@ -270,8 +272,16 @@ private half. They check that:
 - the snapshot waits for a write lock instead of failing;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
+- each archive is encrypted to the pinned key only: not to another key with the same user id, and not to
+  a key that `gpg.conf` adds or swaps in;
+- the archive name is the UTC time, whatever the local time zone;
+- `cli ring show-key` run on a restored directory prints the key with its fingerprint;
 - every refusal writes nothing and keeps the old status;
-- every later failure exits non-zero, keeps the old status and leaves no plaintext or partial file.
+- every later failure (a damaged snapshot, `tar` or `gpg` failing, a failure after the archive is
+  stored) exits non-zero, keeps the old status and leaves no plaintext or partial file;
+- `KEEP` pruning, the clean-up after a killed run, the DEST lock, and that an existing archive is never
+  replaced;
+- the tests' own guard: no gpg and no script run without `GNUPGHOME` set to a path under `/tmp`.
 
 ### By hand, with your key (the design's acceptance checks)
 

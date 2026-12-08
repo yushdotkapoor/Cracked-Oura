@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -72,6 +73,7 @@ class Keys:
     server: Path  # GNUPGHOME with the public keys only (this server)
     fpr: str  # an encryption-capable key
     sign_only: str  # a key that cannot encrypt
+    decoy: str  # another encryption-capable key with the same user id as `fpr`
 
 
 def _scratch_gnupghome(home: Path) -> Path:
@@ -93,13 +95,17 @@ def _gpg(home: Path, *args: str, stdin: Optional[bytes] = None, check: bool = Tr
     )
 
 
+def _primary_fingerprints(home: Path) -> List[str]:
+    listing = _gpg(home, "--with-colons", "--list-secret-keys").stdout.decode().splitlines()
+    return [listing[i + 1].split(":")[9] for i, line in enumerate(listing) if line.startswith("sec:")]
+
+
 def _new_key(home: Path, uid: str, algo: str, usage: str) -> str:
-    _gpg(home, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", uid, algo, usage, "never")
-    listing = _gpg(home, "--with-colons", "--list-secret-keys", uid).stdout.decode().splitlines()
-    for index, line in enumerate(listing):
-        if line.startswith("sec:"):
-            return next(row.split(":")[9] for row in listing[index:] if row.startswith("fpr:"))
-    raise AssertionError(f"no key generated for {uid}")
+    before = set(_primary_fingerprints(home))
+    _gpg(home, "--yes", "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", uid, algo, usage,
+         "never")
+    (new,) = set(_primary_fingerprints(home)) - before
+    return new
 
 
 @pytest.fixture(scope="module")
@@ -111,9 +117,10 @@ def keys():
     try:
         fpr = _new_key(owner, "WP-B throwaway test key <wpb-test@example.invalid>", "default", "default")
         sign_only = _new_key(owner, "WP-B throwaway sign-only key <wpb-sign@example.invalid>", "ed25519", "sign")
-        _gpg(server, "--import", stdin=_gpg(owner, "--export", fpr, sign_only).stdout)
-        assert _gpg(server, "--list-secret-keys", fpr, check=False).returncode != 0, "server must hold no secret key"
-        yield Keys(base=base, owner=owner, server=server, fpr=fpr, sign_only=sign_only)
+        decoy = _new_key(owner, "WP-B throwaway test key <wpb-test@example.invalid>", "default", "default")
+        _gpg(server, "--import", stdin=_gpg(owner, "--export", fpr, sign_only, decoy).stdout)
+        assert _gpg(server, "--list-secret-keys", check=False).stdout == b"", "server must hold no secret key"
+        yield Keys(base=base, owner=owner, server=server, fpr=fpr, sign_only=sign_only, decoy=decoy)
     finally:
         for home in (owner, server):
             subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=60)
@@ -140,7 +147,9 @@ def _make_data_dir(data: Path) -> None:
     con.commit()
     con.close()
     os.chmod(data / DB_NAME, 0o600)
-    ring_keys = {"version": 1, "rings": {"TESTSERIAL1": {"key_hex": TEST_KEY_HEX, "set_at": "2026-12-01T00:00:00Z"}}}
+    ring_keys = {"version": 1, "rings": {"TESTSERIAL1": {
+        "key_hex": TEST_KEY_HEX, "set_at": "2026-12-01T00:00:00.000+00:00", "device_id": "cli",
+        "verified_at": None, "offline_copy_confirmed_at": None, "previous": []}}}
     _write(data / "ring_keys.json", json.dumps(ring_keys).encode())
     _write(data / "ring_devices.json", b'{"version": 1, "devices": {}}')
     _write(data / "auth.json", b'{"password_hash": "made-up", "sessions": {}}')
@@ -171,6 +180,7 @@ class Scratch:
         self.data = root / "data"
         self.dest = root / "dest"
         self.tmpdir = root / "tmp"
+        self.extra_homes: List[Path] = []
         self.home.mkdir(mode=0o700)
         self.tmpdir.mkdir(mode=0o700)
         _make_data_dir(self.data)
@@ -225,10 +235,22 @@ class Scratch:
     def archives(self, dest: Optional[Path] = None) -> List[Path]:
         return sorted((dest or self.dest).iterdir())
 
+    def server_home_with(self, gpg_conf: str) -> Path:
+        """A copy of the server's GnuPG home (public keys only) with this gpg.conf."""
+        home = self.root / "gnupg-server"
+        shutil.copytree(self.keys.server, home, ignore=shutil.ignore_patterns("S.*", "*.lock", ".#*"))
+        home.chmod(0o700)
+        (home / "gpg.conf").write_text(gpg_conf)
+        self.extra_homes.append(_scratch_gnupghome(home))
+        return home
+
 
 @pytest.fixture
-def scratch(tmp_path, keys) -> Scratch:
-    return Scratch(tmp_path, keys)
+def scratch(tmp_path, keys):
+    made = Scratch(tmp_path, keys)
+    yield made
+    for home in made.extra_homes:
+        subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=60)
 
 
 def _restore(keys: Keys, archive: Path, into: Path) -> List[str]:
@@ -838,14 +860,14 @@ def _hold_lock(s: Scratch) -> int:
 
 def _stub(s: Scratch, tool: str, body: str) -> Dict[str, str]:
     """
-    Puts a shell script named `tool` first on PATH: it runs `body` (which may exit), then the real tool
-    with the same arguments. Returns the environment change.
+    Puts a shell script named `tool` first on PATH: it runs `body` (which may exit; $REAL is the real
+    tool), then the real tool with the same arguments. Returns the environment change.
     """
     stub_dir = s.root / "stub-bin"
     stub_dir.mkdir(mode=0o700, exist_ok=True)
     real = shutil.which(tool)
     assert real and not real.startswith(str(stub_dir))
-    (stub_dir / tool).write_text(f"#!/bin/sh\n{body}exec \"{real}\" \"$@\"\n")
+    (stub_dir / tool).write_text(f"#!/bin/sh\nREAL=\"{real}\"\n{body}exec \"$REAL\" \"$@\"\n")
     (stub_dir / tool).chmod(0o700)
     return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
 
@@ -866,7 +888,43 @@ def _symlinked_listed_file(s: Scratch) -> None:
     (s.data / "auth.json").symlink_to(s.data / "oura_config.json")
 
 
+def _corrupt_last_page(s: Scratch) -> None:
+    """Zeroes the page-type byte of the database's last page: `.backup` copies it, quick_check rejects it."""
+    db = s.data / DB_NAME
+    data = bytearray(db.read_bytes())
+    page_size = int.from_bytes(data[16:18], "big") or 65536
+    data[len(data) - page_size] = 0
+    db.write_bytes(bytes(data))
+
+
+def _failing_tar(s: Scratch) -> Dict[str, str]:
+    """A tar that writes some bytes and fails: gpg still succeeds, so only pipefail catches it."""
+    return _stub(s, "tar", 'case " $* " in *" --create "*) printf "a few bytes"; exit 2 ;; esac\n')
+
+
+def _failing_sync_of_partial(s: Scratch) -> Dict[str, str]:
+    return _stub(s, "sync", 'case "$*" in *.partial.*) exit 1 ;; esac\n')
+
+
+def _failing_status_write(s: Scratch) -> Dict[str, str]:
+    return _stub(s, "mktemp", 'case "$*" in *.backup_status.json.*) exit 1 ;; esac\n')
+
+
+def _corrupt_index_page(s: Scratch) -> None:
+    """An index built after the rows ends the file, so the damaged page is an index page: sqlite3 exits 0
+    and lists the problem instead of failing."""
+    con = sqlite3.connect(s.data / DB_NAME)
+    con.execute("CREATE INDEX heart_rate_note ON heart_rate (note)")
+    con.commit()
+    con.close()
+    _corrupt_last_page(s)
+
+
 FAILURE_CASES = {
+    "snapshot fails quick_check (table page)": (_corrupt_last_page, "failed SQLite's quick_check"),
+    "snapshot fails quick_check (index page)": (_corrupt_index_page, "failed SQLite's quick_check"),
+    "tar fails, gpg succeeds": (_failing_tar, "tar or gpg failed"),
+    "archive cannot be flushed": (_failing_sync_of_partial, "cannot flush"),
     "database is not SQLite": (_corrupt_database, "SQLite online backup"),
     "encryption fails": (_failing_gpg, "tar or gpg failed"),
     "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
@@ -894,6 +952,97 @@ def test_failure_exits_non_zero_and_leaves_the_status_untouched(scratch, case):
     assert _tree(scratch.data) == data_before  # no private directory, no status temp file
     assert not scratch.dest.exists() or list(scratch.dest.iterdir()) == []  # no archive, no partial file
     assert list(scratch.tmpdir.iterdir()) == []
+
+
+def test_after_the_archive_is_stored_a_failure_still_leaves_the_status_untouched(scratch, keys):
+    """The archive is in DEST, then flushing DEST or writing the status fails: exit 1, old status kept."""
+    scratch.good_conf()
+    failing_sync = _stub(scratch, "sync", f'if [ "$2" = "{scratch.dest}" ]; then exit 1; fi\n')
+    result = scratch.run(env=scratch.env(**failing_sync))
+    assert result.returncode == 1 and "cannot flush" in result.stderr, result.stderr
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+    assert len(scratch.archives()) == 1 and not any(p.name.startswith(".") for p in scratch.dest.iterdir())
+
+    shutil.rmtree(scratch.root / "stub-bin")
+    result = scratch.run(env=scratch.env(**_failing_status_write(scratch)))
+    assert result.returncode == 1 and "status file" in result.stderr, result.stderr
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+    assert not any(p.name.startswith(".backup_status") for p in scratch.data.iterdir())
+
+
+# --- Which key the archive is encrypted to -------------------------------------------------------------
+
+
+def _recipient_key_ids(keys: Keys, archive: Path) -> List[str]:
+    """The key ids of the archive's public-key packets, read without decrypting."""
+    listing = _gpg(keys.server, "--list-only", "--list-packets", str(archive)).stdout.decode()
+    return re.findall(r":pubkey enc packet: .*keyid ([0-9A-F]{16})", listing)
+
+
+def _encryption_subkey_id(keys: Keys, fpr: str) -> str:
+    listing = _gpg(keys.server, "--with-colons", "--list-keys", fpr).stdout.decode()
+    rows = [row.split(":") for row in listing.splitlines()]
+    (key_id,) = [row[4] for row in rows if row[0] == "sub" and "e" in row[11]]
+    return key_id
+
+
+@pytest.mark.parametrize("pinned", ["fpr", "decoy"])
+def test_encrypts_to_the_pinned_fingerprint_when_two_keys_share_the_user_id(scratch, keys, pinned):
+    """gpg given the shared user id picks one of the two; only the fingerprint names the right one."""
+    fpr = getattr(keys, pinned)
+    scratch.conf(f"RECIPIENT={fpr}\nDEST={scratch.dest}\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert _recipient_key_ids(keys, scratch.archives()[0]) == [_encryption_subkey_id(keys, fpr)]
+
+
+@pytest.mark.parametrize("gpg_conf", ["encrypt-to {decoy}\n", "hidden-encrypt-to {decoy}\n", "group {fpr}={decoy}\n"])
+def test_gpg_conf_cannot_add_or_swap_a_recipient(scratch, keys, gpg_conf):
+    home = scratch.server_home_with(gpg_conf.format(fpr=keys.fpr, decoy=keys.decoy))
+    scratch.good_conf()
+    result = scratch.run(env=scratch.env(GNUPGHOME=str(home)))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    ids = re.findall(r"keyid ([0-9A-F]{16})", _gpg(home, "--list-only", "--list-packets", str(archive)).stdout.decode())
+    assert ids == [_encryption_subkey_id(keys, keys.fpr)]
+
+
+def test_refuses_when_gpg_lists_more_than_one_key_for_the_fingerprint(scratch, keys):
+    scratch.good_conf()
+    env = _stub(scratch, "gpg", 'for a in "$@"; do if [ "$a" = --list-keys ]; then out=$("$REAL" "$@") || exit $?; '
+                                'printf "%s\\n%s\\n" "$out" "$out"; exit 0; fi; done\n')
+    before = _tree(scratch.data)
+    result = scratch.run(env=scratch.env(**env))
+    assert result.returncode == 2 and "expected exactly one" in result.stderr, result.stderr
+    assert _tree(scratch.data) == before and not scratch.dest.exists()
+
+
+def test_the_archive_name_is_utc_whatever_the_local_zone(scratch, keys):
+    scratch.good_conf()
+    before = time.time()
+    result = scratch.run(env=scratch.env(TZ="Pacific/Kiritimati"))  # UTC+14
+    after = time.time()
+    assert result.returncode == 0, result.stderr
+    stamp = re.fullmatch(r"cracked-oura-(\d{8}T\d{6})Z\.tar\.gpg", scratch.archives()[0].name).group(1)
+    named = time.mktime(time.strptime(stamp, "%Y%m%dT%H%M%S")) - time.mktime(time.gmtime(0))
+    assert before - 2 <= named <= after + 1, (stamp, before, after)
+
+
+def test_the_restored_key_is_what_cli_ring_show_key_prints(scratch, keys):
+    """The design's acceptance: on the restored directory, `cli ring show-key` prints the live fingerprint."""
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    restored = scratch.root / "restore"
+    _restore(keys, scratch.archives()[0], restored)
+    env = scratch.env(CRACKED_OURA_DATA_DIR=str(restored))
+    shown = subprocess.run(
+        [sys.executable, "-m", "backend.src.cli", "ring", "show-key", "TESTSERIAL1"], input="TESTSERIAL1\n",
+        env=env, cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    assert shown.returncode == 0, shown.stderr
+    assert f"fingerprint {TEST_KEY_FINGERPRINT}" in shown.stdout
+    assert " ".join(TEST_KEY_HEX[i:i + 4] for i in range(0, 32, 4)) in shown.stdout
 
 
 # --- Unit files (written to the repository, never installed by tests) ---------------------------
