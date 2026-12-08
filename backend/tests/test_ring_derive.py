@@ -941,6 +941,19 @@ def test_the_beat_filter_median_is_the_whole_records_even_across_the_end():
     assert run(samples).heart_rate == [(L(2026, 6, 3, 12, 0), 40, "awake")]
 
 
+def test_beats_after_the_end_still_set_the_median_and_change_the_bpm():
+    # A record dated 11:59:23 with 20 beats of 1000 ms (11:59:24 to 11:59:43), 20 of 800 ms (11:59:43.8 to
+    # 11:59:59), both inside, then 60 of 1200 ms (from 12:00:00.2, after the end).
+    # As built: m over all 100 plausible beats is 1200 (the 50th and 51st). 1000 is within 360 of it and kept;
+    # 800 is 400 away and dropped. Bin 11:55 holds the 20 beats of 1000 ms: 60 bpm.
+    # Had the after-end beats been removed first: m of the 40 inside beats = (800 + 1000) / 2 = 900, both kept
+    # (100 <= 270), the bin median is 900 and 60000 / 900 = 66.7 -> 67 bpm.
+    samples = [Sample(END - 37 * SEC, 1, Beats(((1000, 1),) * 20 + ((800, 1),) * 20 + ((1200, 1),) * 60))]
+    assert run(samples, interval=(CUT, END)).heart_rate == [(L(2026, 6, 3, 11, 55), 60, "awake")]
+    # Unfiltered, the 60 beats of 1200 ms (12:00:00.2 to 12:01:12) make bin 12:00: 60000 / 1200 = 50.
+    assert run(samples).heart_rate == [(L(2026, 6, 3, 11, 55), 60, "awake"), (L(2026, 6, 3, 12, 0), 50, "awake")]
+
+
 def test_interval_judges_batched_temperatures_and_sub_second_instants_exactly():
     # A 0x75 record dated END + 30 s holds samples stamped END - 30 s, END and END + 30 s: only the first is kept.
     rows = run([Sample(END + 30 * SEC, 1, SleepTemperatures((36.0, 36.1, 36.2)))], interval=(CUT, END))

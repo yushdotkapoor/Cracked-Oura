@@ -54,8 +54,9 @@ derive, in the pipeline.
 
 - A 0x5d pair is judged first, by its stamped instant, and a 0x80 beat by its own instant (B2: record time plus
   the running sum of intervals). One that is outside counts in no heart-rate bin, and a pair that is outside is in
-  no session's hr_data or hrv_data. The beat filter itself is a property of the record: its median m is that of
-  all the record's plausible beats, inside the interval or not, and an outside beat still adds to the running time.
+  no session's hr_data or hrv_data. A beat outside the interval is excluded from the bins only (Project Agent
+  #180443e6): like a beat dropped for quality or range it still advances the record's running beat time, and it
+  still counts in the record's median m for the 30 % test. Outside beats are not removed before m is computed.
 - A heart-rate row is then judged by the start of its bin, so a pair or beat that is inside while its bin start
   is not writes no heart-rate row; such a pair stays in its session's series.
 - A session is written only when its whole merged window is inside (B1): `cutover <= start` and (end is None or
@@ -422,7 +423,8 @@ def _beat_bins(samples: Sequence[Sample], interval: Optional[IntervalBounds]) ->
         if not isinstance(sample.decoded, Beats):
             continue
         beats = sample.decoded.beats
-        plausible = [ibi for ibi, quality in beats if _plausible_beat(ibi, quality)]  # the whole record's
+        # The whole record's plausible beats, inside the interval or not: the interval excludes beats from bins only.
+        plausible = [ibi for ibi, quality in beats if _plausible_beat(ibi, quality)]
         if not plausible:
             continue
         median = _median(plausible)
