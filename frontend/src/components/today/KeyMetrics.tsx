@@ -103,7 +103,7 @@ export function KeyMetrics({ day, metrics, baselines, byId, onOpen }: {
                             day={day}
                             onOpen={onOpen}
                             source={standIn ? source : undefined}
-                            note={standIn ? 'From ring' : undefined}
+                            note={standIn ? 'From raw readings' : undefined}
                         />
                     );
                 })}
