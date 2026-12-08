@@ -14,8 +14,12 @@ Every write is a read-modify-write under an exclusive `flock` on `<file>.lock` (
 threads of this process): temporary file, fsync, chmod 0600, `os.replace`, directory fsync. Reads are
 cached by the file's stat and need no lock, because a write replaces the file in one step.
 
-A file that cannot be read or has an unexpected shape fails closed: no token verifies, and no write
-replaces it (the owner repairs or removes it by hand).
+`verify` runs on the server's event loop, so it never waits for a lock: recording a first use gives up
+when another thread or process is writing, and is tried again on the next request.
+
+A file that has an unexpected shape fails closed: no token verifies, and no write replaces it (the
+owner repairs or removes it by hand). A read that fails (for example too many open files) refuses
+that request only; it is not remembered.
 
 The data directory is the one holding the database this process opened (`database.BASE_DIR`), like
 the role marker (ring/role.py).
@@ -55,7 +59,9 @@ _ENTRY_KEYS = frozenset({"name", "scope", "token_sha256", "cert_sha1", "created_
 _T = TypeVar("_T")
 
 # Serialises the read-modify-writes of this process; the flock serialises them across processes.
-_lock = threading.Lock()
+_write_lock = threading.Lock()
+# Guards _cache only, so a reader never waits for a write in progress.
+_cache_lock = threading.Lock()
 _cache: Dict[str, Any] = {"key": None, "data": None}
 
 
@@ -65,6 +71,10 @@ class DeviceError(ValueError):
 
 class DeviceFileError(DeviceError):
     """ring_devices.json cannot be read or has an unexpected shape; it is left as it is."""
+
+
+class _Busy(Exception):
+    """Another thread or process holds the write lock, and the caller chose not to wait."""
 
 
 # --- Paths and time ------------------------------------------------------------------------------
@@ -106,21 +116,37 @@ def _stat_key(path: Path, st: os.stat_result) -> tuple:
     return (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _parse_file(path: Path) -> Dict[str, Any]:
-    """The state in `path`; DeviceFileError when it cannot be read or has an unexpected shape."""
+def _read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
+    """The state in `raw`; DeviceFileError when it is not UTF-8 JSON of the expected shape."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
     if not _valid_state(data):
         raise DeviceFileError(f"{path} does not have the expected structure.")
     return data
 
 
+def _parse_file(path: Path) -> Dict[str, Any]:
+    """The state in `path`; DeviceFileError when it cannot be read or has an unexpected shape."""
+    try:
+        raw = _read_bytes(path)
+    except OSError as e:
+        raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
+    return _parse_bytes(raw, path)
+
+
 def _load() -> Optional[Dict[str, Any]]:
     """
     The state, re-read only when the file's stat changed; None when the file is unreadable or
     malformed (nothing verifies then). A missing file is an empty state. Do not mutate the result.
+
+    A malformed file is remembered under its stat (its content cannot change without the stat
+    changing). A failed read is not: the next call tries again.
     """
     path = _path()
     try:
@@ -128,18 +154,23 @@ def _load() -> Optional[Dict[str, Any]]:
     except FileNotFoundError:
         return _empty_state()
     except OSError as e:
-        logger.error("%s cannot be read (%s); no device token is accepted.", path, e.__class__.__name__)
+        logger.error("%s cannot be read (%s); this request is refused.", path, e.__class__.__name__)
         return None
     key = _stat_key(path, st)
-    with _lock:
+    with _cache_lock:
         if _cache["key"] == key:
             return _cache["data"]
     try:
-        data = _parse_file(path)
+        raw = _read_bytes(path)
+    except OSError as e:
+        logger.error("%s cannot be read (%s); this request is refused.", path, e.__class__.__name__)
+        return None
+    try:
+        data: Optional[Dict[str, Any]] = _parse_bytes(raw, path)
     except DeviceFileError as e:
         logger.error("%s No device token is accepted until it is repaired.", e)
         data = None
-    with _lock:
+    with _cache_lock:
         _cache["key"], _cache["data"] = key, data
     return data
 
@@ -147,19 +178,27 @@ def _load() -> Optional[Dict[str, Any]]:
 # --- Writing -------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def _file_lock(path: Path) -> Iterator[None]:
-    """An exclusive lock on `<path>.lock`, held until the block ends (blocks while another holds it)."""
+def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
+    """
+    An exclusive lock on `<path>.lock`, held until the block ends. With `wait` it blocks while another
+    holds it; without, it raises _Busy at once.
+    """
     lock_path = path.with_name(path.name + ".lock")
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if os.name == "nt":
-            import msvcrt
+        try:
+            if os.name == "nt":
+                import msvcrt
 
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if wait:
+                raise
+            raise _Busy() from None
         yield
     finally:
         os.close(fd)  # closing the descriptor releases the lock
@@ -188,20 +227,28 @@ def _write_private(path: Path, text: str) -> None:
                 os.close(dir_fd)
 
 
-def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]]) -> _T:
+def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) -> _T:
     """
     Read-modify-write under both locks. `fn` changes the state it is given in place and returns
     (result, changed); the file is written only when it changed. A missing file starts empty; an
-    unreadable or malformed one raises DeviceFileError and is not touched.
+    unreadable or malformed one raises DeviceFileError and is not touched. Without `wait`, raises
+    _Busy instead of waiting for either lock.
     """
     path = _path()
-    with _lock, _file_lock(path):
-        data = _parse_file(path) if path.exists() else _empty_state()
-        result, changed = fn(data)
-        if changed:
-            _write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
-            _cache["key"], _cache["data"] = _stat_key(path, path.stat()), data
-        return result
+    if not _write_lock.acquire(blocking=wait):
+        raise _Busy()
+    try:
+        with _file_lock(path, wait):
+            data = _parse_file(path) if path.exists() else _empty_state()
+            result, changed = fn(data)
+            if changed:
+                _write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                key = _stat_key(path, path.stat())
+                with _cache_lock:
+                    _cache["key"], _cache["data"] = key, data
+            return result
+    finally:
+        _write_lock.release()
 
 
 # --- Public helpers ------------------------------------------------------------------------------
@@ -261,10 +308,12 @@ def create_device(name: str, cert_sha1: Optional[str] = None) -> Tuple[str, str]
 def list_devices() -> List[Dict[str, Any]]:
     """
     Every device, sorted by name: id, name, scope, cert_sha1, created_at, first_used_at, revoked_at and
-    revoked (bool). Never the token hash. Raises DeviceFileError when the file is unreadable.
+    revoked (bool). Never the token hash. Read through the stat cache. Raises DeviceFileError when the
+    file cannot be read or is malformed.
     """
-    path = _path()
-    data = _parse_file(path) if path.exists() else _empty_state()
+    data = _load()
+    if data is None:
+        raise DeviceFileError(f"{_path()} cannot be read or does not have the expected structure.")
     out = []
     for device_id, entry in data["devices"].items():
         out.append({
@@ -359,7 +408,11 @@ def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[s
         return True, True
 
     try:
-        accepted = _mutate(apply)
+        accepted = _mutate(apply, wait=False)
+    except _Busy:
+        # Someone is writing the file. The cached read accepted the token, as it would have a moment
+        # earlier; the first use is recorded on a later request.
+        return device_id
     except DeviceFileError:
         return None
     except OSError as e:
@@ -371,5 +424,5 @@ def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[s
 
 def _reset_for_tests() -> None:
     """Forgets the cached state (the conftest removes the file itself)."""
-    with _lock:
+    with _cache_lock:
         _cache["key"], _cache["data"] = None, None

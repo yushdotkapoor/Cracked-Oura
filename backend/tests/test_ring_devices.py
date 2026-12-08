@@ -1,4 +1,5 @@
 """Device tokens (design B1): backend/src/ring/devices.py."""
+import errno
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -202,11 +204,75 @@ def test_a_used_token_verifies_without_taking_the_write_lock(scratch, monkeypatc
     device_id, token = devices.create_device("phone")
     assert devices.verify(token, None) == device_id
 
-    def no_write(fn):
+    def no_write(fn, wait=True):
         raise AssertionError("verify wrote although first_used_at is set")
 
     monkeypatch.setattr(devices, "_mutate", no_write)
     assert devices.verify(token, None) == device_id
+
+
+def _verify_in_thread(token, seconds=5.0):
+    """(finished, result) of devices.verify run in a thread that is given `seconds` to finish."""
+    result = {}
+    thread = threading.Thread(target=lambda: result.setdefault("id", devices.verify(token, None)), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return not thread.is_alive(), result.get("id"), thread
+
+
+def test_first_use_does_not_wait_while_another_process_holds_the_file_lock(scratch):
+    """verify runs on the event loop: waiting for the flock would stall every request of the server."""
+    import fcntl
+
+    device_id, token = devices.create_device("phone")
+    fd = os.open(str(_file(scratch)) + ".lock", os.O_RDWR)  # its own open file: flock treats it as another holder
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        finished, result, thread = _verify_in_thread(token)
+        assert finished, "verify waited for the file lock"
+        assert result == device_id
+        assert _read(scratch)["devices"][device_id]["first_used_at"] is None  # recorded later
+    finally:
+        os.close(fd)
+        thread.join(10)
+    assert devices.verify(token, None) == device_id
+    assert _read(scratch)["devices"][device_id]["first_used_at"] is not None
+
+
+def test_first_use_does_not_wait_while_another_thread_writes(scratch):
+    device_id, token = devices.create_device("phone")
+    devices._reset_for_tests()  # verify must read the file, not only the cache
+    with devices._write_lock:
+        finished, result, thread = _verify_in_thread(token)
+    thread.join(10)
+    assert finished, "verify waited for a writer thread"
+    assert result == device_id
+    assert _read(scratch)["devices"][device_id]["first_used_at"] is None
+
+
+def test_a_read_error_refuses_that_request_only(scratch, monkeypatch):
+    device_id, token = devices.create_device("phone")
+    devices._reset_for_tests()
+    real = devices._read_bytes
+
+    def too_many_files(path):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(devices, "_read_bytes", too_many_files)
+    assert devices.verify(token, None) is None
+    monkeypatch.setattr(devices, "_read_bytes", real)
+    assert devices.verify(token, None) == device_id
+
+
+def test_list_devices_reads_through_the_stat_cache(scratch, monkeypatch):
+    devices.create_device("phone")
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
+
+    def no_read(path):
+        raise AssertionError("the unchanged file was read again")
+
+    monkeypatch.setattr(devices, "_read_bytes", no_read)
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
 
 
 def test_a_failed_verify_does_not_set_first_used_at(env):
