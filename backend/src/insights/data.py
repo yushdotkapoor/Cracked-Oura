@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from backend.src import metric_catalog as mc
+from backend.src.ring.intervals import era_boundaries, era_index
 
 from . import constants as C
 from . import stats
@@ -53,6 +54,9 @@ class Snapshot:
         self.first: Optional[date] = rng[0] if rng else None
         self.last: Optional[date] = rng[1] if rng else None
         self.n = (self.last - self.first).days + 1 if rng else 0
+        # Era boundary dates (every ring's cutover and end, local), loaded once per snapshot.
+        with mc._engine().connect() as conn:
+            self.boundaries: List[date] = era_boundaries(conn)
         self._values: Dict[str, np.ndarray] = {}
         self._tags: Optional[pd.DataFrame] = None
         self._memo: Dict[tuple, object] = {}
@@ -64,6 +68,25 @@ class Snapshot:
 
     def pos(self, day: date) -> int:
         return (day - self.first).days
+
+    def era(self, day: date) -> int:
+        """
+        The number of boundary dates strictly before `day`: days with the same number have the same data
+        source. A boundary day itself belongs to the era before it.
+        """
+        return era_index(self.boundaries, day)
+
+    def era_mask(self, metric_id: str, start: date, end: date, of: date) -> Optional[np.ndarray]:
+        """
+        For a metric whose method changes with the source: True for each day in [start, end] whose era
+        differs from that of `of` (its value must not enter a statistic about `of`). None when nothing is
+        masked: another metric, or no boundary at all.
+        """
+        if metric_id not in C.METHOD_CHANGE_METRICS or not self.boundaries:
+            return None
+        own = self.era(of)
+        return np.array([self.era(start + timedelta(days=i)) != own for i in range((end - start).days + 1)],
+                        dtype=bool)
 
     def ensure(self, ids: Iterable[str]) -> None:
         """Loads every listed metric that isn't cached yet, in one query per table."""
@@ -112,7 +135,19 @@ class Snapshot:
                     "scale": np.zeros(length), "value": nan, "z": nan}
         vals = self.values(metric_id)
         positions = np.arange(self.pos(start), self.pos(end) + 1)
-        st = stats.window_stats(stats.trailing_windows(vals, positions), C.MIN_SCALE.get(metric_id, 0.0))
+        windows = stats.trailing_windows(vals, positions)
+        if metric_id in C.METHOD_CHANGE_METRICS and self.boundaries:
+            # Row k is the window of evaluated day positions[k]; cell j is the day `width - j` days before
+            # it. A cell from another era than its own row's day is not part of that day's "usual". The
+            # mask is per row, because the evaluated days can span eras.
+            width = windows.shape[1]
+            lo = int(positions[0]) - width if positions.size else 0
+            eras = np.array([self.era(self.first + timedelta(days=int(p)))
+                             for p in range(lo, int(positions[-1]) + 1)]) if positions.size else np.empty(0)
+            cell_eras = eras[(positions[:, None] + np.arange(-width, 0)[None, :]) - lo]
+            row_eras = eras[positions - lo]
+            windows = np.where(cell_eras != row_eras[:, None], np.nan, windows)
+        st = stats.window_stats(windows, C.MIN_SCALE.get(metric_id, 0.0))
         st["value"] = self.series(metric_id, start, end)
         st["z"] = stats.robust_z(st["value"], st)
         return st

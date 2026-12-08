@@ -25,7 +25,24 @@ KEY_METRICS = (
 )
 
 # Percent changes make no sense for these (values cross zero or are clock times).
-NO_PERCENT_METRICS = frozenset({"readiness.temperature_deviation", "night.bedtime", "night.wake_time"})
+NO_PERCENT_METRICS = frozenset({
+    "readiness.temperature_deviation", "body.skin_temp_deviation", "night.bedtime", "night.wake_time",
+})
+
+# Metrics whose method changes when the source changes between Oura's export and the ring's own records
+# (in either direction). Their "usual" uses only days of the evaluated day's era (see Snapshot.era), so
+# it is unknown until BASELINE_MIN_VALUES nights of the new source exist. night.average_hrv is not here.
+METHOD_CHANGE_METRICS = frozenset({
+    "body.skin_temp_deviation",
+    "body.skin_temp",
+    "night.lowest_hr_raw",
+    "night.lowest_heart_rate",
+    "night.total_sleep",
+    "night.efficiency",
+    "night.latency",
+    "night.awake_time",
+    "night.time_in_bed",
+})
 
 # --- Date windows --------------------------------------------------------------------------------
 
