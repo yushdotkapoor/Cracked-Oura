@@ -31,12 +31,14 @@ the role marker and ring_devices.json.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -221,7 +223,36 @@ def _stat_key(path: Path, st: os.stat_result) -> tuple:
 
 
 def _read_bytes(path: Path) -> bytes:
-    return path.read_bytes()
+    """
+    The bytes of ring_keys.json, opened without following a symbolic link (a link raises OSError) and
+    without waiting on a FIFO; anything but a regular file raises OSError. A file whose mode allows more
+    than 0600 (group or other bits, execute, set-id) is narrowed to 0600 through the open descriptor
+    before it is read, and that is logged with the old mode only.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, "a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & ~0o600:
+            try:
+                os.fchmod(fd, 0o600)
+                logger.warning("%s had mode %o, open to more than its owner; it is now 0600.", path, mode)
+            except OSError as e:
+                logger.warning("%s has mode %o, open to more than its owner, and could not be made 0600 (%s).",
+                               path, mode, e.__class__.__name__)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
 
 
 def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
@@ -269,7 +300,7 @@ def _load_summaries() -> Dict[str, KeySummary]:
     """
     path = _path()
     try:
-        st = path.stat()
+        st = os.lstat(path)
     except FileNotFoundError:
         return {}
     except OSError as e:

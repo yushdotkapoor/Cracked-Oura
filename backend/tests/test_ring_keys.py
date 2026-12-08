@@ -781,3 +781,51 @@ def test_a_directory_in_place_of_the_key_file_is_refused(env):
         assert _file(env).is_dir()
     finally:
         _file(env).rmdir()
+
+
+# --- a key file with a loose mode (review 5) -----------------------------------------------------
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o700, 0o666, 0o4600])
+@pytest.mark.parametrize("reader", ["summary", "all_keys", "write"])
+def test_a_key_file_open_to_others_is_narrowed_to_0600_when_read(env, caplog, mode, reader):
+    caplog.set_level(logging.DEBUG)
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    before = _file(env).read_bytes()
+    os.chmod(_file(env), mode)
+    if reader == "summary":
+        assert keys.summary(SERIAL).fingerprint == keys.fingerprint(KEY_A)
+    elif reader == "all_keys":
+        assert keys.all_keys(SERIAL)[0]["key_hex"] == KEY_A.hex()
+    else:
+        keys.escrow(SERIAL, KEY_A, DEVICE)  # reads under the lock; the same key writes nothing
+    assert stat.S_IMODE(_file(env).stat().st_mode) == 0o600
+    assert _file(env).read_bytes() == before
+    assert "0600" in caplog.text and f"{mode:o}" in caplog.text
+    _assert_no_material(caplog.text, KEY_A)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400])
+def test_a_key_file_of_0600_or_stricter_is_left_as_it_is(env, caplog, mode):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    os.chmod(_file(env), mode)
+    caplog.set_level(logging.DEBUG)
+    assert keys.summary(SERIAL).escrowed
+    assert stat.S_IMODE(_file(env).stat().st_mode) == mode
+    assert "0600" not in caplog.text
+    os.chmod(_file(env), 0o600)
+
+
+def test_a_symlinked_key_file_is_refused_and_its_target_not_changed(env, tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps(_valid_file()))
+    os.chmod(target, 0o644)
+    _file(env).symlink_to(target)
+    for call in (lambda: keys.summary(SERIAL), lambda: keys.all_keys(SERIAL),
+                 lambda: keys.escrow("OTHER", KEY_C, DEVICE)):
+        with pytest.raises(keys.KeyFileError):
+            call()
+    assert _file(env).is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert json.loads(target.read_text()) == _valid_file()
