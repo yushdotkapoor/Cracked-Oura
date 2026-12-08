@@ -74,7 +74,16 @@ class Keys:
     sign_only: str  # a key that cannot encrypt
 
 
+def _scratch_gnupghome(home: Path) -> Path:
+    """`home` if it is a GnuPG home under /tmp; RuntimeError otherwise (the real ~/.gnupg is never used)."""
+    resolved = Path(os.path.realpath(home))
+    if not resolved.is_relative_to(os.path.realpath("/tmp")):
+        raise RuntimeError(f"refusing to run gpg with a GnuPG home outside /tmp: {home}")
+    return resolved
+
+
 def _gpg(home: Path, *args: str, stdin: Optional[bytes] = None, check: bool = True) -> subprocess.CompletedProcess:
+    _scratch_gnupghome(home)
     return subprocess.run(
         ["gpg", "--homedir", str(home), "--batch", "--no-tty", *args],
         input=stdin,
@@ -187,16 +196,31 @@ class Scratch:
                 env.pop(name, None)
             else:
                 env[name] = value
-        for name in ("HOME", "GNUPGHOME", "CRACKED_OURA_DATA_DIR"):
-            if name in env:
-                resolved = Path(env[name]).resolve()
-                assert resolved.is_relative_to(self.root) or resolved.is_relative_to(self.keys.base), (name, resolved)
+        self.check_env(env)
         return env
 
-    def run(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(SCRIPT), *args], env=env or self.env(), capture_output=True, text=True, timeout=600, cwd=self.root
-        )
+    def check_env(self, env: Dict[str, str]) -> None:
+        """
+        RuntimeError unless the environment keeps the script and gpg away from the user's own keyring,
+        gpg-agent, backups and data. GNUPGHOME must be set: with HOME alone gpg takes HOME/.gnupg for its
+        default home and talks to the user's real gpg-agent socket. GNUPGHOME, HOME and the data directory
+        must lie under /tmp, inside this test's scratch directory or the throwaway keys' directory.
+        """
+        for name in ("HOME", "GNUPGHOME"):
+            if not env.get(name):
+                raise RuntimeError(f"refusing to run without {name} set to a scratch path")
+        _scratch_gnupghome(Path(env["GNUPGHOME"]))
+        for name in ("HOME", "GNUPGHOME", "CRACKED_OURA_DATA_DIR"):
+            if name in env:
+                resolved = Path(os.path.realpath(env[name]))
+                inside = resolved.is_relative_to(self.root) or resolved.is_relative_to(self.keys.base)
+                if not inside or not resolved.is_relative_to(os.path.realpath("/tmp")):
+                    raise RuntimeError(f"refusing to run with {name}={env[name]}: not a scratch path under /tmp")
+
+    def run(self, *args: str, env: Optional[Dict[str, str]] = None, script: Path = SCRIPT):
+        env = env if env is not None else self.env()
+        self.check_env(env)
+        return subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=600, cwd=self.root)
 
     def archives(self, dest: Optional[Path] = None) -> List[Path]:
         return sorted((dest or self.dest).iterdir())
@@ -671,6 +695,14 @@ def _refusal_cases():
         "DEST is a file": (
             lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.root}/afile\n"), _write(s.root / "afile", b"x")),
             "not a directory"),
+        "DEST not writable": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
+                       s.dest.chmod(0o500)),
+            "is not writable"),
+        "DEST cannot be created": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.root}/read-only/dest\n"),
+                       (s.root / "read-only").mkdir(mode=0o500)),
+            "cannot create DEST"),
         "DEST writable by others": (
             lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
                        s.dest.chmod(0o777)),
@@ -704,6 +736,79 @@ def test_refuses_a_destination_inside_the_repository(scratch, keys):
     assert result.returncode == 2 and "inside the repository" in result.stderr, result.stderr
     assert not created
     assert _tree(scratch.root) == before
+
+
+def test_running_through_a_symlink_finds_the_real_repository(scratch, keys):
+    """A link in ~/bin used to make ~ the repository, so the default DEST (~/backups/...) was refused."""
+    link = scratch.home / "bin" / "backup-data.sh"
+    link.parent.mkdir(mode=0o700)
+    link.symlink_to(SCRIPT)
+    scratch.conf(f"RECIPIENT={keys.fpr}\n")
+    result = scratch.run(script=link)
+    assert result.returncode == 0, result.stderr
+    assert len(scratch.archives(scratch.home / "backups" / "cracked-oura")) == 1
+
+    inside = REPO / "wpb-test-destination-must-not-be-created"
+    assert not inside.exists()
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={inside}\n")
+    try:
+        result = scratch.run(script=link)
+        created = inside.exists()
+    finally:
+        shutil.rmtree(inside, ignore_errors=True)
+    assert result.returncode == 2 and "inside the repository" in result.stderr and not created, result.stderr
+
+
+def test_refuses_a_data_directory_path_with_a_newline(scratch, keys):
+    data = scratch.root / "data\nwith-a-newline"
+    _make_data_dir(data)
+    _write(data / "backup.conf", f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n".encode())
+    before = _tree(scratch.root)
+    result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=str(data)))
+    assert result.returncode == 2 and "newline" in result.stderr, result.stderr
+    assert _tree(scratch.root) == before
+
+
+@pytest.mark.parametrize("case", ["read-only DEST", "DEST under a read-only directory"])
+def test_check_refuses_a_dest_it_cannot_write(scratch, keys, case):
+    if case == "read-only DEST":
+        dest = scratch.dest
+        dest.mkdir(mode=0o700)
+        dest.chmod(0o500)
+    else:
+        (scratch.root / "read-only").mkdir(mode=0o500)
+        dest = scratch.root / "read-only" / "dest"
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={dest}\n")
+    before = _tree(scratch.root)
+    result = scratch.run("--check")
+    assert result.returncode == 2 and "writable" in result.stderr, (result.returncode, result.stderr)
+    assert _tree(scratch.root) == before
+
+
+def test_an_existing_dest_readable_by_others_is_tightened_to_0700(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    scratch.dest.chmod(0o755)
+    scratch.good_conf()
+    check = scratch.run("--check")
+    assert check.returncode == 0 and "tightened to 0700" in check.stdout, check
+    assert _mode(scratch.dest) == 0o755  # --check changes nothing
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert _mode(scratch.dest) == 0o700
+
+
+def test_the_environment_helper_refuses_anything_that_could_reach_a_real_keyring(scratch):
+    """Checked without running gpg or the script: each call must raise before anything runs."""
+    with pytest.raises(RuntimeError):
+        scratch.env(GNUPGHOME=None)
+    with pytest.raises(RuntimeError):
+        scratch.env(GNUPGHOME=str(Path.home() / ".gnupg"))
+    with pytest.raises(RuntimeError):
+        scratch.env(HOME=None)
+    with pytest.raises(RuntimeError):
+        scratch.check_env({"PATH": "/usr/bin:/bin", "HOME": str(scratch.home)})
+    with pytest.raises(RuntimeError):
+        _scratch_gnupghome(Path.home() / ".gnupg")
 
 
 def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, keys):
@@ -756,11 +861,6 @@ def _corrupt_database(s: Scratch) -> None:
     _write(s.data / DB_NAME, b"not a database " * 1000)
 
 
-def _read_only_destination(s: Scratch) -> None:
-    s.dest.mkdir(mode=0o700)
-    s.dest.chmod(0o500)
-
-
 def _symlinked_listed_file(s: Scratch) -> None:
     (s.data / "auth.json").unlink()
     (s.data / "auth.json").symlink_to(s.data / "oura_config.json")
@@ -769,7 +869,6 @@ def _symlinked_listed_file(s: Scratch) -> None:
 FAILURE_CASES = {
     "database is not SQLite": (_corrupt_database, "SQLite online backup"),
     "encryption fails": (_failing_gpg, "tar or gpg failed"),
-    "DEST not writable": (_read_only_destination, "cannot write to DEST"),
     "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
     "another backup is running": (_hold_lock, "another backup"),
 }
@@ -814,6 +913,7 @@ def test_unit_files_run_the_script_daily():
     assert service["Type"] == ["oneshot"]
     assert service["ExecStart"] == ["@REPO@/deploy/backup-data.sh"]
     assert service["UMask"] == ["0077"]
+    assert service["TimeoutStartSec"] == ["30min"]
     assert "CRACKED_OURA_DATA_DIR" not in " ".join(service.get("Environment", []))  # same default as the server
     timer = _unit(TIMER_UNIT)
     assert timer["OnCalendar"] and timer["Persistent"] == ["true"]
@@ -834,3 +934,23 @@ def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_
         assert f"| `{name}` |" in table, name
     assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
     assert "`KEEP` is optional and defaults to 30" in text
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    ends = [i for i in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if i != -1]
+    return text[start:min(ends) if ends else len(text)]
+
+
+def test_docs_setup_and_restore_commands_are_safe_to_follow():
+    text = DOCS.read_text()
+    # The restore onto the server names the data directory as $DATA does, not a hard-coded default.
+    assert "~/.local/share/CrackedOura" not in _section(text, "## Restore onto the server")
+    # The private-key export is written under umask 077.
+    export = next(line for line in text.splitlines() if "--export-secret-keys" in line)
+    assert "umask 077" in export
+    # A user timer runs while logged out only with lingering.
+    assert "loginctl enable-linger" in _section(text, "### 5. First backup, then the timer")
+    # Testing never reaches the real keyring: GNUPGHOME is set explicitly.
+    assert "must set `GNUPGHOME`" in text
+    assert "can be written" in _section(text, "### 4. Set the fingerprint")

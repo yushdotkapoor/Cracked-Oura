@@ -42,7 +42,8 @@ and if the name is still taken it fails.
 **Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
 `backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
 number from 1; the key is not in this account's keyring, is revoked or expired, or cannot encrypt;
-`DEST` lies inside the data directory or inside the repository.
+`DEST` lies inside the data directory or inside the repository, or cannot be written or created; the
+data directory's path contains a newline.
 
 **Failures.** If any later step fails (exit code 1), the script removes its plaintext copies and the
 partial archive, and leaves `backup_status.json` untouched.
@@ -79,10 +80,13 @@ If the Mac is lost together with the key, no backup can ever be opened again. Ex
 once, store the file in your password manager or on an offline USB stick, then delete it from disk:
 
 ```sh
-gpg --armor --export-secret-keys FPR > cracked-oura-backup-SECRET.asc   # protected by the passphrase
+( umask 077; gpg --armor --export-secret-keys FPR > cracked-oura-backup-SECRET.asc )   # file mode 0600
 # store it somewhere safe, then:
 rm cracked-oura-backup-SECRET.asc
 ```
+
+The file is protected by the passphrase; `umask 077` also keeps other accounts on the Mac from reading
+it while it is on disk.
 
 Store `~/.gnupg/openpgp-revocs.d/FPR.rev` (the revocation certificate) the same way.
 
@@ -127,8 +131,10 @@ deploy/backup-data.sh --check
 The file is never run as shell code, so `$HOME` in it is not expanded. It must be owned by you and not
 writable by others.
 
-`--check` validates all of this and prints the recipient and destination without writing anything. It
-also warns if the private key is in this keyring.
+`--check` validates all of this and prints the recipient, the destination and `KEEP` without writing
+anything. It checks that `DEST` can be written (or, if it does not exist yet, created), and says when an
+existing `DEST` that others can read will be tightened to mode 0700 by the first run. It also warns if
+the private key is in this keyring.
 
 ### 5. First backup, then the timer (server)
 
@@ -143,7 +149,12 @@ done
 systemctl --user daemon-reload
 systemctl --user enable --now cracked-oura-backup.timer
 systemctl --user list-timers cracked-oura-backup.timer
+sudo loginctl enable-linger "$USER"     # once: user timers then run while you are logged out
 ```
+
+Without lingering, systemd stops your user timers when your last session ends, and no backup runs
+until you log in again. `loginctl show-user "$USER" -p Linger` prints `Linger=yes` once it is on (the
+`cracked-oura` service needs it too, so it may be on already).
 
 The timer runs at 04:30 local time, plus up to 10 minutes of random delay. If the machine was off at
 that time, it runs as soon as possible afterwards. The service runs the script from the checkout the
@@ -178,9 +189,10 @@ rm -rf "$R"                                      # the restored files are plaint
 The Python line prints each ring serial with the fingerprint of its key, not the key itself. It must
 match the fingerprint the server shows. Skip it while there is no `ring_keys.json`.
 
-Once `cli ring show-key` exists (WP2k), the design's check is, from a checkout with its venv:
-`CRACKED_OURA_DATA_DIR="$R" backend/venv/bin/python -m backend.src.cli ring show-key <serial>`. It must
-print a key with the live fingerprint.
+The design's own check uses `cli ring show-key`, from a checkout of this repository with its venv,
+before the `rm -rf`: `CRACKED_OURA_DATA_DIR="$R" backend/venv/bin/python -m backend.src.cli ring show-key
+<serial>`. Type the serial when asked. It prints the key in clear with its fingerprint, which must be
+the live one.
 
 ## Restore onto the server (after losing its disk)
 
@@ -189,12 +201,14 @@ systemctl --user stop cracked-oura
 DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
 [ -e "$DATA" ] && mv "$DATA" "$DATA.old-$(date +%Y%m%d)"      # keep whatever is left
 mkdir -m 700 "$DATA"
+echo "$DATA"                                                    # the path to use on the Mac
 ```
 
-Decrypt on the Mac and unpack over ssh:
+Decrypt on the Mac and unpack over ssh, with `SERVER_DATA` set to the path the server printed:
 
 ```sh
-gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> 'tar -x -f - -C ~/.local/share/CrackedOura'
+SERVER_DATA=<the path printed by echo "$DATA" on the server>
+gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'"
 ```
 
 Then, on the server:
@@ -229,6 +243,13 @@ To keep more history, raise `KEEP` in `backup.conf`. Your off-machine copy (step
 retention: `rsync --ignore-existing` there never deletes anything.
 
 ## Verify
+
+**Testing safely.** Every command you run to try the script, gpg or a restore on test data must set
+`GNUPGHOME` explicitly to a throwaway directory under `/tmp` (for example
+`export GNUPGHOME=$(mktemp -d /tmp/gnupg-test.XXXXXX)`), and `CRACKED_OURA_DATA_DIR` to a scratch data
+directory. Setting `HOME` alone is not enough: gpg then takes `$HOME/.gnupg` for its default home and
+talks to your real gpg-agent. The automated tests below must set `GNUPGHOME` for every gpg they run, and
+they refuse to run otherwise.
 
 ### Automated (throwaway keys, no real data)
 
@@ -293,5 +314,6 @@ Run these on the server after setup, from the live checkout, with
 | `revoked` / `has expired` / `no usable encryption key` | make a new key (step 1) and update `RECIPIENT` |
 | `inside the data directory` / `inside the repository` | choose another `DEST` |
 | `writable by other users` | `chmod 600 backup.conf` or `chmod 700 DEST` |
+| `is not writable` / `cannot create DEST` | fix the permissions of `DEST` or of its parent, or choose another `DEST` |
 | `another backup … is running` | wait for it to finish |
 | `SQLite online backup … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |

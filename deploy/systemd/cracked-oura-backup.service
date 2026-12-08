@@ -22,6 +22,9 @@ Description=Cracked Oura encrypted backup of the data directory
 Type=oneshot
 ExecStart=@REPO@/deploy/backup-data.sh
 UMask=0077
+# A run normally takes seconds to minutes; it may wait up to 20 minutes for another backup writing to
+# the same DEST. One that hangs past 30 minutes is stopped (SIGTERM; the script then removes its files).
+TimeoutStartSec=30min
 # A backup is background work: lowest CPU and I/O priority.
 Nice=10
 IOSchedulingClass=idle

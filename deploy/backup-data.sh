@@ -111,8 +111,10 @@ owner_and_mode() { stat -c '%u %a' -- "$1"; }
 # --- 1. Data directory and configuration -------------------------------------------------------
 
 data_dir_raw=$(expand_home "${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}")
+case $data_dir_raw in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
 [ -d "$data_dir_raw" ] || refuse "the data directory $data_dir_raw does not exist (set CRACKED_OURA_DATA_DIR)."
 DATA_DIR=$(realpath -e -- "$data_dir_raw") || refuse "cannot resolve the data directory $data_dir_raw."
+case $DATA_DIR in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
 DB=$DATA_DIR/$DB_NAME
 if [ -L "$DB" ] || [ ! -f "$DB" ]; then
     refuse "no database file at $DB."
@@ -182,7 +184,10 @@ if is_within "$DEST_DIR" "$DATA_DIR"; then
 fi
 # Outside this repository, and outside every working tree of it (the development tree, the live
 # checkout of deploy/update-live.sh, other worktrees).
-REPO_DIR=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")/..")
+# The script's real path: run through a symbolic link (say ~/bin/backup-data.sh), the link's directory
+# is not the repository.
+SCRIPT_PATH=$(realpath -e -- "${BASH_SOURCE[0]}") || refuse "cannot resolve the script's own path."
+REPO_DIR=$(realpath -e -- "$(dirname -- "$SCRIPT_PATH")/..") || refuse "cannot resolve the repository."
 repo_trees=("$REPO_DIR")
 if command -v git >/dev/null 2>&1; then
     while IFS= read -r tree_line; do
@@ -194,11 +199,24 @@ for tree in "${repo_trees[@]}"; do
         refuse "DEST ($DEST_DIR) is inside the repository working tree $tree; choose a directory outside it."
     fi
 done
+# An existing DEST must be ours, not writable by others, and writable by us; one that others can read
+# or enter is tightened to 0700 by the run. A missing DEST must be creatable.
+DEST_TIGHTEN=0
 if [ -e "$DEST_DIR" ] || [ -L "$DEST_DIR" ]; then
     [ -d "$DEST_DIR" ] || refuse "DEST ($DEST_DIR) exists and is not a directory."
     dest_stat=$(owner_and_mode "$DEST_DIR") || refuse "cannot stat $DEST_DIR."
     [ "${dest_stat%% *}" = "$(id -u)" ] || refuse "DEST ($DEST_DIR) is not owned by $(id -un)."
     (((8#${dest_stat##* } & 8#022) == 0)) || refuse "DEST ($DEST_DIR) is writable by other users; run: chmod 700 '$DEST_DIR'"
+    if [ ! -w "$DEST_DIR" ] || [ ! -x "$DEST_DIR" ]; then
+        refuse "DEST ($DEST_DIR) is not writable by $(id -un)."
+    fi
+    if (((8#${dest_stat##* } & 8#077) != 0)); then DEST_TIGHTEN=1; fi
+else
+    dest_parent=$DEST_DIR
+    while [ ! -e "$dest_parent" ]; do dest_parent=$(dirname -- "$dest_parent"); done
+    if [ ! -d "$dest_parent" ] || [ ! -w "$dest_parent" ] || [ ! -x "$dest_parent" ]; then
+        refuse "cannot create DEST ($DEST_DIR): $dest_parent is not a writable directory."
+    fi
 fi
 
 # --- 2. The public key ---------------------------------------------------------------------------
@@ -228,8 +246,11 @@ if [ "$CHECK_ONLY" = 1 ]; then
     if gpg --batch --no-tty --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
         warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
     fi
-    dest_note="exists"
+    dest_note="exists and can be written"
     [ -e "$DEST_DIR" ] || dest_note="will be created with mode 0700"
+    if [ "$DEST_TIGHTEN" = 1 ]; then
+        dest_note="exists and can be written; mode ${dest_stat##* } will be tightened to 0700"
+    fi
     printf '%s: ok: data directory %s\n' "$PROG" "$DATA_DIR"
     printf '%s: ok: recipient %s (%s)\n' "$PROG" "$FPR" "$key_uid"
     printf '%s: ok: destination %s (%s)\n' "$PROG" "$DEST_DIR" "$dest_note"
@@ -276,6 +297,8 @@ if [ ! -d "$DEST_DIR" ]; then
     # umask 077 gives every directory created here mode 0700; chmod states it for the last one.
     mkdir -p -- "$DEST_DIR" || die "cannot create DEST $DEST_DIR."
     chmod 0700 -- "$DEST_DIR"
+elif [ "$DEST_TIGHTEN" = 1 ]; then
+    chmod 0700 -- "$DEST_DIR" || die "cannot tighten DEST $DEST_DIR to mode 0700."
 fi
 
 # One writer in DEST at a time: other data directories may back up to the same DEST (the default DEST
