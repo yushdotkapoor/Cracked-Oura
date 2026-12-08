@@ -20,6 +20,7 @@ import subprocess
 import sys
 import traceback
 import tracemalloc
+import zoneinfo
 from pathlib import Path
 
 import pytest
@@ -339,6 +340,61 @@ def header_accepted(header):
     return parsed
 
 
+# The header vector of amendment 1 A2-2: the canonical form RingCore writes, shared with the Swift tests.
+HEADER_VECTOR = (
+    b'{"anchor":{"ring_ms":1221517694,"unix_ms":1798761600100},"batch_id":"00000000-0000-4000-8000-0000000'
+    b'00002","battery":{"at_ms":1798761590000,"charging_progress":0,"charging_recommended":0,"percent":95}'
+    b',"clock_set":null,"phone":{"app":"1.0 (1)","model":"iPhone15,2","os":"iOS 17.5","time_ms":1798761600'
+    b'456,"tz":"America/St_Johns","utc_offset_s":-12600},"ring":{"api":"1.2.3","bootloader":null,"firmware'
+    b'":"2.10.4","hardware_id":"HW5TEST","serial":"SYNTHETIC0001"},"session":{"captured_at_ms":17987616001'
+    b'23,"cursor_end_ms":1221517694,"cursor_start_ms":1221433268,"final":true,"id":"00000000-0000-4000-800'
+    b'0-0000000000a1","seq":3},"tz_log":[{"at_ms":1798700000000,"tz":"Europe/Lisbon","utc_offset_s":0},{"a'
+    b't_ms":1798750000000,"tz":"America/St_Johns","utc_offset_s":-12600}],"v":1}'
+)
+HEADER_VECTOR_SHA256 = "f7c9454e087b1672e81ae3aeca8af29bf52209e95828912e0f8d648d6c3913f4"
+HEADER_VECTOR_VALUES = {
+    "v": 1,
+    "batch_id": "00000000-0000-4000-8000-000000000002",
+    "ring": {"serial": "SYNTHETIC0001", "hardware_id": "HW5TEST", "firmware": "2.10.4", "bootloader": None,
+             "api": "1.2.3"},
+    "session": {"id": "00000000-0000-4000-8000-0000000000a1", "seq": 3, "final": True,
+                "cursor_start_ms": 1221433268, "cursor_end_ms": 1221517694, "captured_at_ms": 1798761600123},
+    "phone": {"time_ms": 1798761600456, "tz": "America/St_Johns", "utc_offset_s": -12600, "app": "1.0 (1)",
+              "os": "iOS 17.5", "model": "iPhone15,2"},
+    "battery": {"percent": 95, "charging_progress": 0, "charging_recommended": 0, "at_ms": 1798761590000},
+    "clock_set": None,
+    "anchor": {"ring_ms": 1221517694, "unix_ms": 1798761600100},
+    "tz_log": [{"at_ms": 1798700000000, "tz": "Europe/Lisbon", "utc_offset_s": 0},
+               {"at_ms": 1798750000000, "tz": "America/St_Johns", "utc_offset_s": -12600}],
+}
+
+
+def test_header_vector_is_the_one_in_the_design_and_parses_to_its_values():
+    assert len(HEADER_VECTOR) == 774
+    assert hashlib.sha256(HEADER_VECTOR).hexdigest() == HEADER_VECTOR_SHA256
+    parsed = wire.parse_header(HEADER_VECTOR)
+    assert parsed.model_dump() == HEADER_VECTOR_VALUES
+    assert parsed.clock_set is None and parsed.ring.bootloader is None and parsed.session.final is True
+    # It is the canonical form: Python's sorted, compact, non-ASCII-preserving dump gives the same bytes.
+    assert json.dumps(HEADER_VECTOR_VALUES, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8") == HEADER_VECTOR
+    batch = wire.parse_batch(wire.encode_batch(HEADER_VECTOR, GOLDEN_RECORDS))
+    assert batch.header == parsed and batch.records == GOLDEN_RECORDS
+
+
+def test_header_vector_with_unknown_zone_names_still_parses():
+    # Amendment 2 B-I1: "a header with an unknown zone name, and one with localtime, parse; known_zone is
+    # false for both and true for Europe/Lisbon".
+    for name in ("Mars/Olympus_Mons", "localtime"):
+        data = HEADER_VECTOR.replace(b"America/St_Johns", name.encode())
+        assert data != HEADER_VECTOR and data.count(name.encode()) == 2
+        parsed = wire.parse_header(data)
+        assert parsed.phone.tz == name and [e.tz for e in parsed.tz_log] == ["Europe/Lisbon", name]
+        assert parsed.phone.utc_offset_s == -12600 and parsed.tz_log[1].utc_offset_s == -12600
+        assert wire.known_zone(name) is False
+    assert wire.known_zone("Europe/Lisbon") is True
+
+
 def leaf_paths(value, prefix=()):
     if isinstance(value, dict):
         for key, item in value.items():
@@ -491,12 +547,60 @@ def test_serials_matching_the_pattern_are_accepted(value):
     header_accepted(with_change(("ring", "serial"), value))
 
 
+# Names the server's zone database does not hold, host aliases, and strings that are not zone names at all.
+UNKNOWN_ZONES = ["Mars/Olympus_Mons", "europe/lisbon", "Europe/Lisbon ", "", "../etc/passwd", "/etc/localtime",
+                 "localtime", "posixrules", "build/etc/localtime", "Europe/localtime", "UTC+1", "+01:00", "?",
+                 "Europe/Lisbon\x00", "a\nb\x7f", "[{" * 32, "\u00e9" * 64]
+
+
 @pytest.mark.parametrize("path", ZONES)
-@pytest.mark.parametrize("value", ["Mars/Olympus_Mons", "europe/lisbon", "Europe/Lisbon ", "", "../etc/passwd",
-                                   "/etc/localtime", "localtime", "posixrules", "build/etc/localtime", "UTC+1",
-                                   "+01:00", 0])
-def test_unknown_zones_are_rejected(path, value):
+@pytest.mark.parametrize("value", UNKNOWN_ZONES)
+def test_unknown_zone_names_reject_nothing(path, value):
+    # Amendment 2 B-A2 and B-E2: a zone name is a string of at most 64 scalars and nothing more. A batch is
+    # re-sent byte for byte until a 200, so refusing one name would refuse the batch for ever.
+    assert not wire.known_zone(value)
+    parsed = header_accepted(with_change(path, value))
+    assert with_change_get(parsed.model_dump(), path) == value
+    header_json = encode_json(with_change(path, value))
+    batch = wire.parse_batch(wire.encode_batch(header_json, [WireRecord(*OK_RECORD)]))
+    assert with_change_get(batch.header.model_dump(), path) == value
+
+
+@pytest.mark.parametrize("path", ZONES)
+@pytest.mark.parametrize("value", [0, None, ["UTC"], {"tz": "UTC"}, True, "a" * 65, "Europe/Lisbon" * 5])
+def test_zone_names_are_still_strings_of_at_most_64(path, value):
     header_rejected(with_change(path, value))
+
+
+@pytest.mark.parametrize("name", UNKNOWN_ZONES + [0, None, 1.5, b"UTC", ("UTC",), ["UTC"], {"UTC"}])
+def test_known_zone_is_false_for_everything_else(name):
+    assert wire.known_zone(name) is False
+
+
+@pytest.mark.parametrize("name", ["Europe/Lisbon", "UTC", "Etc/GMT+12", "America/St_Johns", "Pacific/Chatham",
+                                  "Asia/Kolkata"])
+def test_known_zone_is_true_for_names_in_the_zone_database(name):
+    assert wire.known_zone(name) is True
+    assert name in zoneinfo.available_timezones()
+
+
+def test_known_zone_is_part_of_the_module_interface():
+    assert "known_zone" in dir(wire) and callable(wire.known_zone)
+    assert not hasattr(wire, "_zone")  # the validator that consulted the zone database is gone
+    assert wire.ZoneName is wire.Text  # so a zone name is checked exactly as any other string is
+
+
+def test_parsing_a_header_never_consults_the_zone_database(monkeypatch):
+    def consulted(*args, **kwargs):
+        raise AssertionError("the zone database was consulted")
+
+    monkeypatch.setattr(wire, "_known_zones", consulted)
+    monkeypatch.setattr(wire, "known_zone", consulted)
+    monkeypatch.setattr(wire.zoneinfo, "available_timezones", consulted)
+    monkeypatch.setattr(wire.zoneinfo, "ZoneInfo", consulted)
+    for value in ["Mars/Olympus_Mons", "localtime", "Europe/Lisbon"]:
+        for path in ZONES:
+            header_accepted(with_change(path, value))
 
 
 def run_python(code, *args, **env):
@@ -512,21 +616,23 @@ header, names = json.loads(sys.argv[1]), sys.argv[2:]
 results = {}
 for name in names:
     header["phone"]["tz"] = name
+    header["tz_log"][0]["tz"] = name
     try:
-        wire.parse_header(json.dumps(header).encode())
-        results[name] = "accepted"
+        parsed = wire.parse_header(json.dumps(header).encode())
+        results[name] = ["accepted", parsed.phone.tz == name == parsed.tz_log[0].tz, wire.known_zone(name)]
     except wire.WireError as error:
-        results[name] = error.reason
+        results[name] = [error.reason]
 print(json.dumps({"listed": sorted(set(names) & zoneinfo.available_timezones()), "results": results}))
 """
 HOST_ALIASES = ["localtime", "posixrules", "build/etc/localtime"]
 
 
 @pytest.mark.parametrize("zone_path", ["planted", "/usr/share/zoneinfo"])
-def test_host_zone_aliases_are_rejected_whatever_the_zone_path(zone_path, tmp_path):
+def test_host_zone_aliases_parse_but_are_not_known_whatever_the_zone_path(zone_path, tmp_path):
     # With the system's zone path zoneinfo lists "localtime" (the server's own zone, not an IANA name);
     # Anaconda's lists "build/etc/localtime". The planted path holds every alias, so the filter is always
-    # exercised, wherever the tests run.
+    # exercised, wherever the tests run. A header that names one parses (amendment 2 B-I1); known_zone is
+    # false for it, so the decoder never resolves it through zoneinfo (B-E2).
     if zone_path == "planted":
         tzdata = pytest.importorskip("tzdata")
         tzif = (Path(tzdata.__file__).parent / "zoneinfo" / "Europe" / "Lisbon").read_bytes()
@@ -536,14 +642,15 @@ def test_host_zone_aliases_are_rejected_whatever_the_zone_path(zone_path, tmp_pa
         zone_path = str(tmp_path)
     elif not Path(zone_path).is_dir():
         pytest.skip("no system zone database")
-    result = run_python(ZONE_PROBE, json.dumps(valid_header()), *HOST_ALIASES, "Europe/Lisbon", "UTC",
-                        PYTHONTZPATH=zone_path)
+    result = run_python(ZONE_PROBE, json.dumps(valid_header()), *HOST_ALIASES, "Mars/Olympus_Mons", "Europe/Lisbon",
+                        "UTC", PYTHONTZPATH=zone_path)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     if zone_path == str(tmp_path):
         assert {"localtime", "build/etc/localtime"} <= set(report["listed"])
-    assert report["results"] == {**{name: "schema" for name in HOST_ALIASES},
-                                 "Europe/Lisbon": "accepted", "UTC": "accepted"}
+    assert report["results"] == {**{name: ["accepted", True, False] for name in HOST_ALIASES},
+                                 "Mars/Olympus_Mons": ["accepted", True, False],
+                                 "Europe/Lisbon": ["accepted", True, True], "UTC": ["accepted", True, True]}
 
 
 @pytest.mark.parametrize("path", ZONES)
@@ -552,7 +659,7 @@ def test_known_zones_are_accepted(path, value):
     header_accepted(with_change(path, value))
 
 
-@pytest.mark.parametrize("path", TEXT)
+@pytest.mark.parametrize("path", TEXT + ZONES)
 def test_strings_are_at_most_64_characters(path):
     header_accepted(with_change(path, "\u00e9" * 64))
     header_accepted(with_change(path, ""))
@@ -732,7 +839,8 @@ def _echo_cases():
     yield raw(MARKB + b"{}")                                                     # not JSON
     yield raw(encode_json({**valid_header(), MARK: MARK}))                       # unknown key
     yield raw(encode_json(with_change(("phone", "app"), big)))                   # string too long
-    yield raw(encode_json(with_change(("phone", "tz"), MARK)))                   # unknown zone
+    yield raw(encode_json(with_change(("phone", "tz"), big)))                    # zone name too long
+    yield raw(encode_json(with_change(("tz_log", 0, "tz"), [MARK])))             # zone name not a string
     yield raw(encode_json(with_change(("batch_id",), MARK)))                     # not a UUID
     yield raw(encode_json(with_change(("ring", "serial"), MARK + "-")))          # bad serial
     yield raw(encode_json(with_change(("session", "seq"), 77777777777777777)))   # out of range

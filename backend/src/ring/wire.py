@@ -68,6 +68,7 @@ UTC_OFFSET_LIMIT_S = 50400
 # The largest valid header holds 520: 7 strings of 64 brackets, 8 objects and the list, 64 tz_log entries.
 MAX_HEADER_BRACKETS = 1024
 # Host aliases that zoneinfo can list but that are not IANA names: localtime is the server's own zone.
+# They are never resolved through zoneinfo and count as unknown (amendment 2 B-E2).
 _NOT_ZONES = frozenset({"localtime", "posixrules"})
 
 # --- Errors ----------------------------------------------------------------------------------------
@@ -155,6 +156,19 @@ def _known_zones() -> frozenset:
     return frozenset(name for name in zoneinfo.available_timezones() if name.rsplit("/", 1)[-1] not in _NOT_ZONES)
 
 
+def known_zone(name: str) -> bool:
+    """
+    Whether the server knows this zone name: it is in zoneinfo.available_timezones() and its last path
+    component is not localtime or posixrules (amendment 2 B-E2).
+
+    The header parser does NOT ask this: a zone name on the wire is an ordinary string, and an unknown one
+    rejects nothing. It is for the code that turns a stored name into a zone (`store`, `pipeline`), which
+    calls ZoneInfo(name) only when this is true and otherwise uses the entry's utc_offset_s (amendment 3
+    C3-A2). The set is read once per process, so a zone file that vanishes later can still fail to load.
+    """
+    return isinstance(name, str) and name in _known_zones()
+
+
 def _utf8_text(value: str) -> str:
     # A JSON escape can produce a lone surrogate, which could not be stored as UTF-8 text later.
     try:
@@ -176,16 +190,13 @@ def _serial(value: str) -> str:
     return value
 
 
-def _zone(value: str) -> str:
-    if value not in _known_zones():
-        raise ValueError("not a known time zone")
-    return value
-
-
 Text = Annotated[StrictStr, Field(max_length=MAX_STRING), AfterValidator(_utf8_text)]
 Uuid4 = Annotated[StrictStr, Field(max_length=MAX_STRING), AfterValidator(_uuid4)]
 Serial = Annotated[StrictStr, Field(max_length=MAX_STRING), AfterValidator(_serial)]
-ZoneName = Annotated[StrictStr, Field(max_length=MAX_STRING), AfterValidator(_zone)]
+# A zone name is a string under the same rule as any other and nothing more: the zone database is not
+# consulted, because a header the server refuses is refused for ever (amendment 2 B-A2, B-E2). known_zone()
+# tells the decoder whether to resolve it by name or by its offset.
+ZoneName = Text
 Int53 = Annotated[StrictInt, Field(ge=0, lt=INT_LIMIT)]
 Byte = Annotated[StrictInt, Field(ge=0, le=0xFF)]
 Percent = Annotated[StrictInt, Field(ge=0, le=100)]
