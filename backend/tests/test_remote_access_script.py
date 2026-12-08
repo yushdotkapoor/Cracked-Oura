@@ -6,19 +6,23 @@ the data directory and the nginx directory all point into it, the certificates a
 here, and the script is a copy placed in a throwaway tree. Nothing here reads /etc, the real PKI
 directory or the real data directory, and nothing reloads nginx.
 
-Three groups:
+Four groups:
 - the commands that existed before `add-app`, run with the script as it was (taken from git) and as
   it is now, side by side, and compared;
 - `add-app` and the new half of `revoke-device`, against a stand-in for `backend.src.cli ring ...`
   that uses the real `ring.devices` module (the real commands belong to WP2k), and against the real
   CLI as soon as it has them;
-- the template: the fingerprint header, and `nginx -t` on the rendered file when nginx is installed.
+- the template: the fingerprint header, and `nginx -t` on the rendered file when nginx is installed;
+- what the script does when things go wrong around it: a full disk or a failing command while a state
+  file is rewritten (a broken grep, cat or sync on PATH, /dev/full), signals at each stage of add-app,
+  a backend without the `ring` commands, and names and paths made of shell, sed, awk or regex syntax.
 """
 import base64
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -40,6 +44,8 @@ HOST = "oura.example.test"
 PORT = "47443"
 
 BASH = shutil.which("bash")
+GREP = shutil.which("grep")
+CAT = shutil.which("cat")
 OPENSSL = "/usr/bin/openssl" if os.access("/usr/bin/openssl", os.X_OK) else shutil.which("openssl")
 NGINX = shutil.which("nginx") or ("/usr/sbin/nginx" if os.access("/usr/sbin/nginx", os.X_OK) else None)
 
@@ -68,7 +74,13 @@ if argv[:3] != ["-m", "backend.src.cli", "ring"]:
 if mode == "fail":
     print("stand-in: deliberate failure", file=sys.stderr)
     sys.exit(1)
+if mode == "no-ring":
+    # What the backend CLI says while it has no `ring` group (argparse, exit code 2).
+    print("usage: python -m backend.src.cli [-h] command ...", file=sys.stderr)
+    print("python -m backend.src.cli: error: argument command: invalid choice: 'ring'", file=sys.stderr)
+    sys.exit(2)
 if mode == "hang":
+    open(os.environ["FAKE_CLI_MARK"], "w").close()
     time.sleep(60)
     sys.exit(1)
 
@@ -89,6 +101,16 @@ sys.path.insert(0, os.environ["FAKE_CLI_REPO"])
 from backend.src.ring import devices
 
 if args.cmd == "revoke-device":
+    if os.environ.get("FAKE_CLI_REVOKE_MARK"):
+        # A revocation that takes a while, so a signal can arrive while it runs.
+        open(os.environ["FAKE_CLI_REVOKE_MARK"], "w").close()
+        time.sleep(1.0)
+    if os.environ.get("FAKE_CLI_STDERR"):
+        print(os.environ["FAKE_CLI_STDERR"], file=sys.stderr)
+    if os.environ.get("FAKE_CLI_REVOKE_RC"):
+        if os.environ.get("FAKE_CLI_REVOKE_SAYS", "x"):
+            print(os.environ.get("FAKE_CLI_REVOKE_SAYS", "stand-in: revoke refused"), file=sys.stderr)
+        sys.exit(int(os.environ["FAKE_CLI_REVOKE_RC"]))
     sys.exit(0 if devices.revoke_device(args.name) else 3)
 
 try:
@@ -100,6 +122,10 @@ except devices.DeviceError as exc:
 print(f"Token: {token}")
 if mode == "no-bundle" or not args.bundle_out:
     sys.exit(0)
+if mode in ("slow", "create-then-hang"):
+    # The token exists; say so, then take a while (slow) or never finish (create-then-hang).
+    open(os.environ["FAKE_CLI_MARK"], "w").close()
+    time.sleep(1.0 if mode == "slow" else 60)
 ca_der = subprocess.check_output([os.environ["FAKE_CLI_OPENSSL"], "x509", "-in", args.ca, "-outform", "DER"])
 bundle = {
     "v": 1, "name": args.name, "base_url": args.url,
@@ -110,6 +136,9 @@ bundle = {
 fd = os.open(args.bundle_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as out:
     json.dump(bundle, out)
+if mode == "bundle-then-fail":
+    print("stand-in: failed after the bundle", file=sys.stderr)
+    sys.exit(1)
 '''
 
 
@@ -250,6 +279,40 @@ class Sandbox:
             assert shutil.which(name, path=path) == str(self.stubbin / name)
         return path
 
+    def stub_path(self, name: str, body: str) -> str:
+        """A PATH on which `name` is the given /bin/sh script."""
+        stub = self.stubbin / name
+        stub.write_text("#!/bin/sh\n" + body)
+        stub.chmod(0o755)
+        path = f"{self.stubbin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        assert shutil.which(name, path=path) == str(stub)
+        return path
+
+    def broken_grep(self) -> str:
+        """
+        A PATH whose grep misbehaves, as GREP_STUB_MODE says, in the one call that writes the new
+        devices.map (the only one with -vxF) and is the real grep everywhere else.
+        """
+        return self.stub_path("grep", (
+            'case " $* " in *" -vxF "*) ;; *) exec "%(grep)s" "$@" ;; esac\n'
+            'case "$GREP_STUB_MODE" in\n'
+            '    devfull) exec "%(grep)s" "$@" > /dev/full ;;\n'       # the disk is full
+            '    error) "%(grep)s" "$@" | head -n 1; exit 2 ;;\n'      # half the output, then an error
+            '    lying) "%(grep)s" "$@" | head -n 1; exit 0 ;;\n'      # half the output, "success"
+            '    late-error) "%(grep)s" "$@"; exit 2 ;;\n'             # all the output, then an error
+            '    empty) exit 1 ;;\n'                                   # nothing, "no lines selected"
+            '    *) echo "unknown GREP_STUB_MODE" >&2; exit 99 ;;\n'
+            'esac\n'
+        ) % {"grep": GREP})
+
+    def token(self, name: str) -> dict:
+        entries = [e for e in self.devices_json().values() if e["name"] == name]
+        assert len(entries) == 1
+        return entries[0]
+
+    def has_tokens(self) -> bool:
+        return (self.data / "ring_devices.json").exists() and bool(self.devices_json())
+
 
 @pytest.fixture(scope="module")
 def old_files() -> tuple:
@@ -314,10 +377,17 @@ def test_usage_gains_only_the_add_app_line(both):
         old = both.result("old", *args)
         new = both.result("new", *args)
         assert old[0] == new[0] == 1 and old[2] == new[2] == ""
-        new_lines = new[1].splitlines()
+        new_lines, old_lines = new[1].splitlines(), old[1].splitlines()
         added = [line for line in new_lines if "add-app" in line]
         assert len(added) == 1 and added[0].startswith("  oura-access.sh add-app <name>")
-        assert [line for line in new_lines if "add-app" not in line] == old[1].splitlines()
+        # The other addition is one paragraph on the two warning lines of revoke-device.
+        start = new_lines.index(
+            "revoke-device also revokes the device's ring token (only app devices have one). When that step"
+        )
+        paragraph = new_lines[start:start + 5]
+        assert paragraph[-1] == "" and 'two lines starting with "warning:" on standard error' in " ".join(paragraph)
+        rest = new_lines[:start] + new_lines[start + 5:]
+        assert [line for line in rest if "add-app" not in line] == old_lines
 
 
 def test_init_is_unchanged(tmp_path, old_files):
@@ -412,6 +482,24 @@ def test_render_gains_only_the_fingerprint_header(both):
     old, new = both.result("old", "render"), both.result("new", "render")
     assert old[0] == new[0] == 1 and old[1] == new[1] == ""
     assert re.sub(r"line \d+", "line N", new[2]) == re.sub(r"line \d+", "line N", old[2])
+
+
+def test_render_takes_its_arguments_as_text(both):
+    # Characters that mean something to sed arrive in the file as themselves.
+    odd_dir = "/tmp/a|b&c\\d"
+    done = both.run("new", "render", "127.0.0.1:47931", odd_dir)
+    assert done.returncode == 0 and done.stderr == ""
+    plain = both.run("new", "render", "127.0.0.1:47931", "/tmp/PLAIN")
+    assert done.stdout == plain.stdout.replace("/tmp/PLAIN", odd_dir) and odd_dir in done.stdout
+    # A line break would end the sed command and run the rest as sed commands, `e` (run a shell
+    # command) among them. The old script did run it.
+    hostile = "/x|\ne touch PWNED\n#"
+    done = both.run("new", "render", "127.0.0.1:47931", hostile)
+    assert done.returncode == 1 and done.stdout == ""
+    assert done.stderr == "error: a line break cannot be part of the site configuration\n"
+    assert not (both.root / "PWNED").exists()
+    both.run("old", "render", "127.0.0.1:47931", hostile)
+    assert (both.root / "PWNED").exists()
 
 
 # --- The template ---------------------------------------------------------------------------------
@@ -589,11 +677,47 @@ def test_add_app_rolls_back_when_the_ring_command_fails(box, mode):
     assert "App device" not in done.stdout and "cor1_" not in done.stdout + done.stderr
     # No certificate files, no devices.map line, no bundle directory: as before the command.
     assert _state(box) == before
-    assert len(box.cli_calls()) == 1
-    # The name is free again on the certificate side.
+    calls = [c["argv"][3:5] for c in box.cli_calls()]
     if mode == "fail":
+        # The command made no token, so there is none to revoke and the name is free again.
+        assert calls == [["add-device", "test1"]]
+        assert not box.has_tokens()
+        assert "ring token" not in done.stderr
         retry = box.run("new", "add-app", "test1")
         assert retry.returncode == 0, retry.stderr
+    else:
+        # The command made the token and then no bundle: the token this run made is revoked.
+        assert calls == [["add-device", "test1"], ["revoke-device", "test1"]]
+        assert box.token("test1")["revoked_at"] is not None
+        assert "The ring token made for 'test1' was revoked again." in done.stderr
+        assert "warning" not in done.stderr
+
+
+def test_add_app_revokes_the_token_when_the_ring_command_fails_after_writing_the_bundle(box):
+    # A bundle holds the token, so a bundle means this run made a token, whatever the exit code.
+    box.set_role("live")
+    before = _state(box)
+    done = box.run("new", "add-app", "test1", FAKE_CLI_MODE="bundle-then-fail")
+    assert done.returncode == 1 and _state(box) == before
+    assert "stand-in: failed after the bundle" in done.stderr
+    assert "The ring token made for 'test1' was revoked again." in done.stderr
+    assert box.token("test1")["revoked_at"] is not None
+    assert "cor1_" not in done.stdout + done.stderr
+
+
+def test_add_app_says_so_when_it_cannot_revoke_the_token_it_made(box):
+    box.set_role("live")
+    before = _state(box)
+    done = box.run("new", "add-app", "test1", FAKE_CLI_MODE="no-bundle", FAKE_CLI_REVOKE_RC="1")
+    assert done.returncode == 1 and _state(box) == before
+    assert box.token("test1")["revoked_at"] is None
+    warnings = [line for line in done.stderr.splitlines() if line.startswith("warning: ")]
+    assert warnings == [
+        "warning: the ring token made for 'test1' could NOT be revoked: stand-in: revoke refused",
+        f"warning: revoke it yourself: (cd {box.tree('new')} && backend/venv/bin/python -m backend.src.cli "
+        "ring revoke-device test1)",
+    ]
+    assert "was revoked again" not in done.stderr
 
 
 def test_add_app_with_a_taken_token_name_rolls_back_and_keeps_that_token(box):
@@ -610,31 +734,125 @@ def test_add_app_with_a_taken_token_name_rolls_back_and_keeps_that_token(box):
     assert _state(box) == before
     entries = list(box.devices_json().values())
     assert len(entries) == 1 and entries[0]["cert_sha1"] == "ab" * 20 and entries[0]["revoked_at"] is None
+    # The rollback revokes only a token of this run: the ring command was called once, to add.
+    assert [c["argv"][3] for c in box.cli_calls()] == ["add-device", "add-device"]
+    assert "ring token made for" not in done.stderr
 
 
-def test_add_app_killed_midway_leaves_nothing_behind(box):
-    before = _state(box)
+SIGNALS = [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)]
+
+
+def _default_signals() -> None:
+    # A shell cannot trap a signal that was ignored when it started, and a test runner started in
+    # the background ignores SIGINT: give the script the dispositions of a terminal.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: bool = False, **extra: str) -> tuple:
+    """Starts `add-app test1`, waits for the mark file (the script is where the test wants it), sends the signal."""
+    mark = box.root / "cli.mark"
     proc = subprocess.Popen(
-        [BASH, str(box.script("new")), "add-app", "test1"], env=box.env("new", FAKE_CLI_MODE="hang"),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, start_new_session=True,
+        [BASH, str(box.script("new")), "add-app", "test1"],
+        env=box.env("new", FAKE_CLI_MARK=str(mark), FAKE_CLI_REVOKE_MARK=str(mark), **extra),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+        start_new_session=True, preexec_fn=_default_signals,
     )
     try:
         deadline = time.monotonic() + 60
-        while not box.cli_calls():
+        while not mark.exists():
             assert proc.poll() is None and time.monotonic() < deadline
             time.sleep(0.05)
-        # The ring command is running: certificate, devices.map line and bundle directory exist.
-        assert (box.pki("new") / "devices" / "test1.crt").exists()
-        assert len(box.map_lines("new")) == 1 and len(box.tmp_entries()) == 1
-        os.killpg(proc.pid, signal.SIGTERM)
-        _, err = proc.communicate(timeout=60)
+        if in_rollback:
+            # The rollback is at its last step: certificate and line are gone, the token is not yet revoked.
+            assert not (box.pki("new") / "devices" / "test1.crt").exists() and box.map_lines("new") == []
+            assert box.token("test1")["revoked_at"] is None
+        else:
+            # Mid-way: the certificate exists and its line is on the list.
+            assert (box.pki("new") / "devices" / "test1.crt").exists()
+            assert len(box.map_lines("new")) == 1
+        if whole_group:
+            os.killpg(proc.pid, sig)
+        else:
+            os.kill(proc.pid, sig)
+        out, err = proc.communicate(timeout=60)
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
-    assert proc.returncode == 143
-    assert "add-app did not finish" in err
+    return proc.returncode, out, err
+
+
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_killed_before_the_ring_command_leaves_nothing_behind(box, sig, code):
+    # mktemp is the step between the devices.map line and the ring command: here it never returns.
+    before = _state(box)
+    path = box.stub_path("mktemp", 'touch "$FAKE_CLI_MARK"\nexec sleep 60\n')
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=True, PATH=path)
+    assert rc == code
+    assert "add-app did not finish" in err and "warning" not in err and out == ""
     assert _state(box) == before
+    assert box.cli_calls() == []
+
+
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_rollback_is_not_stopped_by_a_second_signal(box, sig, code):
+    # The ring command made a token and no bundle; while the rollback revokes it, the signal arrives
+    # at the whole process group. The rollback still ends its work and the exit code stays.
+    box.set_role("live")
+    before = _state(box)
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=True, in_rollback=True, FAKE_CLI_MODE="no-bundle")
+    assert rc == 1
+    assert "The ring token made for 'test1' was revoked again." in err
+    assert _state(box) == before
+    assert box.token("test1")["revoked_at"] is not None
+
+
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_killed_midway_leaves_nothing_behind(box, sig, code):
+    # The signal reaches the script and the ring command (Ctrl-C, a closed terminal), and the ring
+    # command dies of it before it made a token.
+    before = _state(box)
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=True, FAKE_CLI_MODE="hang")
+    assert rc == code
+    assert "add-app did not finish" in err and "App device" not in out
+    assert _state(box) == before
+    assert not box.has_tokens()
+    assert [c["argv"][3] for c in box.cli_calls()] == ["add-device"]
+
+
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_signalled_while_the_ring_command_finishes_revokes_its_token(box, sig, code):
+    # The signal reaches only the script; the ring command runs to its end and reports success, so
+    # the token and the bundle exist when the script gets to act on the signal.
+    box.set_role("live")
+    before = _state(box)
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=False, FAKE_CLI_MODE="slow")
+    assert rc == code
+    assert "add-app did not finish" in err and "App device" not in out
+    assert "The ring token made for 'test1' was revoked again." in err
+    assert "cor1_" not in out + err
+    assert _state(box) == before
+    assert box.token("test1")["revoked_at"] is not None
+    assert [c["argv"][3:5] for c in box.cli_calls()] == [["add-device", "test1"], ["revoke-device", "test1"]]
+
+
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_killed_after_the_token_was_made_warns_about_it(box, sig, code):
+    # The ring command dies of the signal after it made the token and before any bundle: the script
+    # cannot know whether the token is of this run, so it revokes nothing and tells the owner.
+    box.set_role("live")
+    before = _state(box)
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=True, FAKE_CLI_MODE="create-then-hang")
+    assert rc == code and _state(box) == before
+    assert box.token("test1")["revoked_at"] is None
+    assert [c["argv"][3] for c in box.cli_calls()] == ["add-device"]
+    warnings = [line for line in err.splitlines() if line.startswith("warning: ")]
+    assert warnings == [
+        "warning: 'ring add-device test1' was cut short and may have made a ring token.",
+        f"warning: if 'ring list-devices' shows a NEW device 'test1', revoke it: (cd {box.tree('new')} && "
+        "backend/venv/bin/python -m backend.src.cli ring revoke-device test1)",
+    ]
 
 
 # --- revoke-device and the ring token -------------------------------------------------------------
@@ -655,26 +873,92 @@ def test_revoke_device_revokes_the_ring_token_of_an_app(box):
     assert box.cli_calls()[-1]["cwd"] == str(box.tree("new"))
 
 
-def test_revoke_device_removes_the_certificate_even_when_the_ring_command_fails(box):
+def _revoke_warnings(box: Sandbox, name: str, reason: str) -> str:
+    return (
+        f"warning: a ring token of '{name}' (if it has one) was NOT revoked: {reason}\n"
+        f"warning: if it has one, revoke it as your own user: (cd {box.tree('new')} && "
+        f"backend/venv/bin/python -m backend.src.cli ring revoke-device {name})\n"
+    )
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("fail", "stand-in: deliberate failure"),
+    ("no-ring", "python -m backend.src.cli: error: argument command: invalid choice: 'ring'"),
+    ("silent", "the ring command ended with exit code 7"),
+    ("no-interpreter", "backend interpreter not found: <TREE>/backend/venv/bin/python"),
+])
+def test_revoke_device_is_as_before_when_the_ring_command_cannot_run(both, case, reason):
+    # The backend has no `ring` group yet, or no interpreter, or the command fails: the certificate
+    # side is exactly the old script (stdout, exit code 0), plus two warning lines on stderr.
+    extra = {"fail": {"FAKE_CLI_MODE": "fail"}, "no-ring": {"FAKE_CLI_MODE": "no-ring"},
+             "silent": {"FAKE_CLI_REVOKE_RC": "7", "FAKE_CLI_REVOKE_SAYS": ""}, "no-interpreter": {}}[case]
+    if case == "no-interpreter":
+        (both.tree("new") / "backend" / "venv" / "bin" / "python").unlink()
+    for name in ("mac", "iphone"):
+        assert _same(both, "add-device", name)[0] == 0
+    old = both.result("old", "revoke-device", "mac", **extra)
+    new = both.run("new", "revoke-device", "mac", **extra)
+    assert old[0] == 0 and old[2] == ""
+    assert (new.returncode, both.normalised("new", new.stdout)) == old[:2]
+    assert new.stdout == f"Device 'mac' revoked. Apply it with: sudo {both.script('new')} install\n"
+    assert new.stderr == _revoke_warnings(both, "mac", reason.replace("<TREE>", str(both.tree("new"))))
+    assert both.pki_listing("new") == both.pki_listing("old")
+    assert both.map_lines("new") == [line for line in both.map_lines("new") if line.endswith("# iphone")]
+    assert len(both.map_lines("new")) == 1 and not (both.pki("new") / "devices" / "mac.crt").exists()
+    # An unknown name is the old error, after the same kind of warning.
+    old = both.result("old", "revoke-device", "nobody", **extra)
+    new = both.run("new", "revoke-device", "nobody", **extra)
+    assert old == (1, "", "error: no device named 'nobody'\n")
+    assert new.returncode == 1 and new.stdout == ""
+    lines = new.stderr.splitlines()
+    assert len(lines) == 3 and lines[2] == "error: no device named 'nobody'"
+    assert lines[0].startswith("warning: could not check whether 'nobody' has a ring token: ")
+    assert lines[1].startswith("warning: if it has one, revoke it as your own user: (cd ")
+
+
+@pytest.mark.skipif(
+    "add-device" in (REPO / "backend" / "src" / "cli.py").read_text(),
+    reason="the backend CLI has the `ring` group; this is about a backend without it",
+)
+def test_revoke_device_with_the_real_cli_that_has_no_ring_group(both):
+    assert _same(both, "add-device", "mac")[0] == 0
+    old = both.result("old", "revoke-device", "mac")
+    new = both.run("new", "revoke-device", "mac", FAKE_CLI_MODE="real")
+    assert old[0] == 0 and (new.returncode, both.normalised("new", new.stdout)) == old[:2]
+    lines = new.stderr.splitlines()
+    assert len(lines) == 2 and all(line.startswith("warning: ") for line in lines)
+    assert "invalid choice: 'ring'" in lines[0]
+    assert both.map_lines("new") == []
+
+
+def test_revoke_device_is_silent_when_the_ring_command_talks_on_exit_0_or_3(box):
+    box.set_role("live")
     assert box.run("new", "add-device", "mac").returncode == 0
-    done = box.run("new", "revoke-device", "mac", FAKE_CLI_MODE="fail")
-    assert done.returncode == 1
-    assert "stand-in: deliberate failure" in done.stderr
-    assert "the certificate of 'mac' is revoked, but revoking its ring token failed" in done.stderr
-    assert "Device 'mac' revoked." not in done.stdout
-    assert box.map_lines("new") == []
-    assert not (box.pki("new") / "devices" / "mac.crt").exists()
+    assert box.run("new", "add-app", "test1").returncode == 0
+    for name in ("mac", "test1"):   # mac: exit code 3 (no token); test1: exit code 0
+        done = box.run("new", "revoke-device", name, FAKE_CLI_STDERR="No device named like that.\nTraceback: noise")
+        assert done.returncode == 0 and done.stderr == ""
+        assert done.stdout == f"Device '{name}' revoked. Apply it with: sudo {box.script('new')} install\n"
+    assert box.token("test1")["revoked_at"] is not None
+    # Without a certificate on the list: exit code 3 is the plain old error, nothing else.
+    done = box.run("new", "revoke-device", "nobody", FAKE_CLI_STDERR="No device named like that.")
+    assert (done.returncode, done.stdout, done.stderr) == (1, "", "error: no device named 'nobody'\n")
+    assert [c["argv"][3:] for c in box.cli_calls()][-3:] == [
+        ["revoke-device", "mac"], ["revoke-device", "test1"], ["revoke-device", "nobody"],
+    ]
 
 
 def test_revoke_device_finishes_a_revocation_that_was_cut_short(box):
     box.set_role("live")
     assert box.run("new", "add-app", "test1").returncode == 0
-    assert box.run("new", "revoke-device", "test1", FAKE_CLI_MODE="fail").returncode == 1
+    cut_short = box.run("new", "revoke-device", "test1", FAKE_CLI_MODE="fail")
+    assert cut_short.returncode == 0
+    assert cut_short.stderr == _revoke_warnings(box, "test1", "stand-in: deliberate failure")
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is None and box.map_lines("new") == []
     done = box.run("new", "revoke-device", "test1")
-    assert done.returncode == 0, done.stderr
-    assert "its ring token is revoked" in done.stdout
+    assert done.returncode == 0 and done.stderr == ""
+    assert done.stdout == "Device 'test1' had no certificate on the list; its ring token is revoked.\n"
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is not None
     # With neither a certificate nor a failing check, an unknown name is still an error.
@@ -688,7 +972,11 @@ def test_revoke_device_as_root_skips_the_ring_command_and_says_so(box):
     done = box.run("new", "revoke-device", "mac", PATH=path)
     assert done.returncode == 0
     assert done.stdout == f"Device 'mac' revoked. Apply it with: sudo {box.script('new')} install\n"
-    assert "was NOT revoked" in done.stderr and "ring revoke-device mac" in done.stderr
+    assert done.stderr == (
+        "warning: run as root, so a ring token of 'mac' (if it has one) was NOT revoked.\n"
+        f"warning: run this as your own user: (cd {box.tree('new')} && backend/venv/bin/python -m backend.src.cli "
+        "ring revoke-device mac)\n"
+    )
     assert box.map_lines("new") == []
     unknown = box.run("new", "revoke-device", "nobody", PATH=path)
     assert unknown.returncode == 1 and unknown.stderr == "error: no device named 'nobody'\n"
@@ -726,6 +1014,198 @@ def test_add_app_and_revoke_with_the_real_cli(box):
     assert entry["revoked_at"] is not None
 
 
+def test_revoke_device_takes_the_name_as_plain_text_never_as_a_pattern(both):
+    for name in ("mac", "my-mac", "iphone"):
+        assert _same(both, "add-device", name)[0] == 0
+    before = {which: (both.pki(which) / "devices.map").read_bytes() for which in ("old", "new")}
+    listing = both.pki_listing("new")
+    # Each of these is a regular expression that matches one or all of the lines.
+    for name in (".*", "ma.", "m.c", "[a-z]*", "mac$", ".", "iphon[e]", "mac\\|iphone", "# mac", "1; # mac"):
+        done = both.run("new", "revoke-device", name)
+        assert (done.returncode, done.stdout, done.stderr) == (1, "", f"error: no device named '{name}'\n")
+        assert (both.pki("new") / "devices.map").read_bytes() == before["new"]
+        assert both.pki_listing("new") == listing
+    assert both.cli_calls() == []
+    # The old script did take them as patterns: this one emptied its list.
+    assert both.run("old", "revoke-device", ".*").returncode == 0 and both.map_lines("old") == []
+    # A name that is the end of another name removes only its own line.
+    done = both.run("new", "revoke-device", "mac")
+    assert done.returncode == 0
+    assert [line.split("# ")[1] for line in both.map_lines("new")] == ["my-mac", "iphone"]
+    assert (both.pki("new") / "devices" / "my-mac.crt").exists()
+    assert not (both.pki("new") / "devices" / "mac.crt").exists()
+
+
+def test_revoke_device_tells_names_apart_that_are_equal_as_numbers(box):
+    names = ["7", "007", "7e0", "1000", "1e3", "0x10", "16"]
+    for name in names:
+        assert box.run("new", "add-device", name).returncode == 0
+    for name in ("7", "1e3", "16"):
+        assert box.run("new", "revoke-device", name).returncode == 0
+        names.remove(name)
+        assert [line.split("# ")[1] for line in box.map_lines("new")] == names
+        assert not (box.pki("new") / "devices" / f"{name}.crt").exists()
+    assert sorted(p.name for p in (box.pki("new") / "devices").glob("*.crt")) == sorted(f"{n}.crt" for n in names)
+
+
+# --- State files are replaced only by a complete new file -----------------------------------------
+
+GREP_FAILURES = ["devfull", "error", "lying", "empty", "late-error"]
+
+
+def _three_devices(box: Sandbox) -> bytes:
+    for name in ("mac", "iphone", "ipad"):
+        assert box.run("new", "add-device", name).returncode == 0
+    return (box.pki("new") / "devices.map").read_bytes()
+
+
+def test_dev_full_really_fails_a_write():
+    with open("/dev/full", "w") as full:
+        done = subprocess.run([GREP, "-c", ""], stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE)
+    assert done.returncode == 2 and b"No space left on device" in done.stderr
+
+
+@pytest.mark.parametrize("failure", GREP_FAILURES)
+def test_revoke_device_keeps_the_list_when_the_new_one_is_not_written_completely(box, failure):
+    original = _three_devices(box)
+    listing = box.pki_listing("new")
+    done = box.run("new", "revoke-device", "iphone", PATH=box.broken_grep(), GREP_STUB_MODE=failure)
+    assert done.returncode == 1 and done.stdout == ""
+    assert done.stderr == (
+        f"error: could not rewrite {box.pki('new')}/devices.map; it was left as it was and 'iphone' is NOT revoked\n"
+    )
+    # Not one byte of the list changed, nothing was moved away, no temporary file stayed.
+    assert (box.pki("new") / "devices.map").read_bytes() == original
+    assert box.pki_listing("new") == listing and "devices.map.tmp" not in listing
+    assert box.cli_calls() == []
+    # With a working grep the same command then does its work.
+    assert box.run("new", "revoke-device", "iphone").returncode == 0
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["mac", "ipad"]
+
+
+@pytest.mark.parametrize("failure", GREP_FAILURES)
+def test_add_app_rollback_keeps_the_list_when_the_new_one_is_not_written_completely(box, failure):
+    original = _three_devices(box)
+    done = box.run("new", "add-app", "test1", FAKE_CLI_MODE="fail", PATH=box.broken_grep(), GREP_STUB_MODE=failure)
+    assert done.returncode == 1 and "add-app did not finish" in done.stderr
+    # Every other device is still on the list, byte for byte; only the line of test1 is extra.
+    now = (box.pki("new") / "devices.map").read_bytes()
+    assert now.startswith(original) and now[len(original):].endswith(b" 1; # test1\n")
+    assert len(now.splitlines()) == 4
+    assert not (box.pki("new") / "devices.map.tmp").exists()
+    # The key behind that line is gone, and the owner is told what is left and how to remove it.
+    assert not list((box.pki("new") / "devices").glob("test1.*"))
+    warnings = [line for line in done.stderr.splitlines() if line.startswith("warning: ")]
+    assert warnings == [
+        f"warning: could not rewrite {box.pki('new')}/devices.map, so it was left as it was, "
+        "with the line of 'test1' still in it.",
+        "warning: its key is deleted, so the line lets nobody in; remove it with 'revoke-device test1' "
+        "once the disk has room.",
+    ]
+    assert box.run("new", "revoke-device", "test1").returncode == 0
+    assert (box.pki("new") / "devices.map").read_bytes() == original
+
+
+def test_the_one_writing_grep_is_the_one_the_stub_breaks(box):
+    # The four failure tests mean something only if the stub leaves every other grep call alone.
+    _three_devices(box)
+    path = box.broken_grep()
+    assert box.run("new", "list", PATH=path, GREP_STUB_MODE="devfull").returncode == 0
+    done = box.run("new", "revoke-device", "nobody", PATH=path, GREP_STUB_MODE="devfull")
+    assert done.stderr == "error: no device named 'nobody'\n"
+
+
+@pytest.mark.parametrize("command", ["add-device", "add-app"])
+@pytest.mark.parametrize("failure", ["devfull", "truncated", "late-error"])
+def test_adding_a_device_keeps_the_list_when_the_new_one_is_not_written_completely(box, command, failure):
+    original = _three_devices(box)
+    # cat is used once in these commands with the list as its argument: to copy it into the new file.
+    body = 'case "$*" in *devices.map) ;; *) exec "%(cat)s" "$@" ;; esac\n' % {"cat": CAT}
+    body += {
+        "devfull": 'exec "%(cat)s" "$@" > /dev/full\n',
+        "truncated": '"%(cat)s" "$@" | head -n 1\nexit 0\n',
+        "late-error": '"%(cat)s" "$@"\nexit 1\n',
+    }[failure] % {"cat": CAT}
+    done = box.run("new", command, "test1", PATH=box.stub_path("cat", body))
+    assert done.returncode == 1 and "could not add 'test1' to" in done.stderr and "left as it was" in done.stderr
+    assert (box.pki("new") / "devices.map").read_bytes() == original
+    assert not (box.pki("new") / "devices.map.tmp").exists()
+    assert box.cli_calls() == []
+    if command == "add-app":
+        assert not list((box.pki("new") / "devices").glob("test1.*")) and box.tmp_entries() == []
+        assert "warning" not in done.stderr
+
+
+def test_a_failing_flush_to_disk_keeps_every_state_file(box):
+    original = _three_devices(box)
+    settings = (box.pki("new") / "access.env").read_bytes()
+    path = box.stub_path("sync", "exit 1\n")
+    for args in (("revoke-device", "mac"), ("add-device", "watch"), ("init", HOST, "47444")):
+        done = box.run("new", *args, PATH=path)
+        assert done.returncode == 1 and "left as it was" in done.stderr, args
+        assert (box.pki("new") / "devices.map").read_bytes() == original
+        assert (box.pki("new") / "access.env").read_bytes() == settings
+        assert not list(box.pki("new").glob("*.tmp"))
+    assert box.run("new", "init", HOST, "47444").returncode == 0
+    assert (box.pki("new") / "access.env").read_text() == f"HOST={HOST}\nPORT=47444\nBACKEND_PORT=27419\n"
+
+
+@pytest.mark.parametrize("value", ["1; touch PWNED", "$(touch PWNED)", "27419\nBASH_ENV=x", "0", "65536", "abc"])
+def test_init_refuses_a_backend_port_that_is_not_a_port(tmp_path, value):
+    # The first init takes BACKEND_PORT from the environment and writes it into access.env, which
+    # every later command sources, install (as root) among them.
+    fresh = Sandbox(tmp_path)
+    fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
+    done = fresh.run("new", "init", HOST, PORT, BACKEND_PORT=value)
+    assert done.returncode == 1 and done.stderr.startswith("error: invalid BACKEND_PORT: ")
+    assert not (fresh.pki("new") / "access.env").exists()
+    listed = fresh.run("new", "list")
+    assert listed.returncode == 1 and "run 'oura-access.sh init <hostname>' first" in listed.stderr
+    assert not (fresh.root / "PWNED").exists()
+    ok = fresh.run("new", "init", HOST, PORT, BACKEND_PORT="47419")
+    assert ok.returncode == 0
+    assert (fresh.pki("new") / "access.env").read_text() == f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT=47419\n"
+
+
+# --- Paths with shell characters ------------------------------------------------------------------
+
+ODD = "it's a; touch PWNED; 'dir"
+
+
+def test_add_app_and_revoke_hints_quote_their_paths(tmp_path, initialised):
+    odd = Sandbox(tmp_path)
+    odd.add_tree(ODD, SCRIPT.read_bytes(), TEMPLATE.read_bytes())
+    shutil.copytree(initialised, odd.pki(ODD), symlinks=True)
+    odd.set_role("live")
+    tmpdir = odd.root / f"{ODD} tmp"
+    tmpdir.mkdir()
+    done = odd.run(ODD, "add-app", "test1", TMPDIR=str(tmpdir))
+    assert done.returncode == 0, done.stderr
+    bundle_dir = next(tmpdir.iterdir())
+    hint = next(line for line in done.stdout.splitlines() if line.startswith("Delete the bundle"))
+    command = hint.split(": ", 1)[1]
+    # Pasted into a shell, the hint is `rm -r` with the one directory as its one argument.
+    assert shlex.split(command) == ["rm", "-r", str(bundle_dir)]
+    echoed = subprocess.run(
+        [BASH, "-c", f"rm() {{ printf '%s\\n' \"$@\"; }}; {command}"],
+        capture_output=True, text=True, cwd=str(odd.root),
+    )
+    assert echoed.stdout.splitlines() == ["-r", str(bundle_dir)] and echoed.stderr == ""
+
+    for extra in ({"PATH": odd.fake_root()}, {"FAKE_CLI_MODE": "fail"}):
+        assert odd.run(ODD, "add-device", "mac").returncode == 0
+        done = odd.run(ODD, "revoke-device", "mac", **extra)
+        assert done.returncode == 0
+        line = done.stderr.splitlines()[1]
+        hint = line[line.index("(cd "):]
+        assert hint.startswith("(cd ") and hint.endswith(")")
+        assert shlex.split(hint[1:-1]) == [
+            "cd", str(odd.tree(ODD)), "&&", "backend/venv/bin/python", "-m", "backend.src.cli", "ring", "revoke-device",
+            "mac",
+        ]
+    assert not (odd.root / "PWNED").exists() and not (odd.tree(ODD) / "PWNED").exists()
+
+
 # --- install: only its temporary file, with every system command replaced by a recorder -----------
 
 @pytest.mark.parametrize("fail_on", ["", "1", "4", "5"])
@@ -743,3 +1223,21 @@ def test_install_removes_its_temporary_file_on_every_exit(box, fail_on):
     # The first three calls copy into the sandbox nginx directory; none of them was the real command.
     assert str(box.nginx_dir) in log[0]
     assert box.tmp_entries() == []
+
+
+def test_install_does_not_run_text_from_the_temporary_directory_name(box):
+    # install runs as root: a quote in TMPDIR must stay part of a file name.
+    assert box.run("new", "add-device", "mac").returncode == 0
+    tmpdir = box.root / ODD
+    tmpdir.mkdir()
+    path = box.fake_root()
+    for fail_on in ("", "4", "5"):
+        (box.root / "root-commands.log").unlink(missing_ok=True)
+        done = box.run("new", "install", PATH=path, TMPDIR=str(tmpdir), STUB_FAIL_ON=fail_on)
+        assert (done.returncode == 0) == (fail_on == ""), done.stderr
+        assert "unexpected EOF" not in done.stderr and "syntax error" not in done.stderr
+        # The temporary file was made in that directory (the fourth call installs it) and is gone.
+        log = (box.root / "root-commands.log").read_text().splitlines()
+        assert f"{tmpdir}/tmp." in log[3]
+        assert list(tmpdir.iterdir()) == []
+        assert not (box.root / "PWNED").exists() and not (box.tree("new") / "PWNED").exists()
