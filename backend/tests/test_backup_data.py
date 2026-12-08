@@ -32,6 +32,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "deploy" / "backup-data.sh"
+SERVICE_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.service"
+TIMER_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.timer"
 
 DB_NAME = "oura_database.db"
 LISTED_FILES = ("ring_keys.json", "ring_devices.json", "auth.json", "instance_role")
@@ -558,3 +560,28 @@ def test_failure_exits_non_zero_and_leaves_the_status_untouched(scratch, case):
     assert _tree(scratch.data) == data_before  # no private directory, no status temp file
     assert not scratch.dest.exists() or list(scratch.dest.iterdir()) == []  # no archive, no partial file
     assert list(scratch.tmpdir.iterdir()) == []
+
+
+# --- Unit files (written to the repository, never installed by tests) ---------------------------
+
+
+def _unit(path: Path) -> Dict[str, List[str]]:
+    entries: Dict[str, List[str]] = {}
+    for line in path.read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith(("#", ";")):
+            key, _, value = line.partition("=")
+            entries.setdefault(key.strip(), []).append(value.strip())
+    return entries
+
+
+def test_unit_files_run_the_script_daily():
+    service = _unit(SERVICE_UNIT)
+    assert service["Type"] == ["oneshot"]
+    assert service["ExecStart"] == ["@REPO@/deploy/backup-data.sh"]
+    assert service["UMask"] == ["0077"]
+    assert "CRACKED_OURA_DATA_DIR" not in " ".join(service.get("Environment", []))  # same default as the server
+    timer = _unit(TIMER_UNIT)
+    assert timer["OnCalendar"] and timer["Persistent"] == ["true"]
+    assert timer["Unit"] == ["cracked-oura-backup.service"]
+    assert timer["WantedBy"] == ["timers.target"]
+    assert os.access(SCRIPT, os.X_OK)
