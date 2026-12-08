@@ -558,6 +558,28 @@ def test_two_pairs_in_one_bin_are_both_in_the_series_and_one_in_heart_rate():
     assert rows.heart_rate == [(L(2026, 6, 1, 22, 0), 65, "rest")]
 
 
+def test_two_pairs_in_one_second_are_both_in_the_series():
+    # Amendment 10, F-1: no de-duplication, also within one second. Pairs at 22:30:00.100 (58, 38) and 22:30:00.600
+    # (62, 42), one record each: both are in hr_data and hrv_data, in UTC order, with the same local timestamp;
+    # heart_rate keeps the later one for bin 22:30, and its local timestamp once.
+    rows = run([
+        window_sample(W0, W0 + 2 * HOUR),
+        Sample(W0 + 30 * MIN + 600, 1, HrvWindows(((62, 42),))),
+        Sample(W0 + 30 * MIN + 100, 2, HrvWindows(((58, 38),))),
+    ])
+    session = only_session(rows)
+    assert session["hr_data"] == [
+        {"timestamp": "2026-06-01T22:30:00", "value": 58},
+        {"timestamp": "2026-06-01T22:30:00", "value": 62},
+    ]
+    assert session["hrv_data"] == [
+        {"timestamp": "2026-06-01T22:30:00", "value": 38},
+        {"timestamp": "2026-06-01T22:30:00", "value": 42},
+    ]
+    assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (60.0, 40, 58)
+    assert rows.heart_rate == [(L(2026, 6, 1, 22, 30), 62, "rest")]
+
+
 def test_session_pairs_skip_zero_values():
     session = only_session(run([
         window_sample(W0, W0 + 2 * HOUR),
