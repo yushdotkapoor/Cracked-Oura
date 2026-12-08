@@ -336,6 +336,10 @@ class RingDecodeState(Base):
     # its values, both written in the chunk's transaction (amendment 3 C3-D1, C3-F2)
     collided_by_chunk: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default="{}")
     zone_data_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # amendment 3 C3-F2
+    # 0x76 bedtime records whose window bounds could not be dated (amendment 10 F-4) / that lie far from their
+    # window (amendment 10 section P item 2, approved by the Project Agent): record counters like undated_records
+    undated_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    far_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     ambiguous_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     lock_stops: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 

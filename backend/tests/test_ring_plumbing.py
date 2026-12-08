@@ -109,7 +109,8 @@ _MAIN_ROWS = (
 )
 
 
-# D1, amendment 1 D1-1 and amendment 3 C3-D1, written out from the design (not from models.py):
+# D1 and the columns added since (a1 D1-1, C3-D1, amendment 10 F-4 and section P item 2), written out from
+# the design (not from models.py):
 # column -> (type, NOT NULL, default, pk),
 # and every index as (unique, columns in order).
 _N, _NN = 0, 1
@@ -158,7 +159,8 @@ D1_COLUMNS = {
         "outside_interval_records": ("INTEGER", _NN, "'0'", 0), "approx_dated_records": ("INTEGER", _NN, "'0'", 0),
         "collided_rows": ("INTEGER", _NN, "'0'", 0), "ambiguous_records": ("INTEGER", _NN, "'0'", 0),
         "lock_stops": ("INTEGER", _NN, "'0'", 0), "collided_by_chunk": ("JSON", _NN, "'{}'", 0),
-        "zone_data_version": ("VARCHAR", _N, None, 0),
+        "zone_data_version": ("VARCHAR", _N, None, 0), "undated_windows": ("INTEGER", _NN, "'0'", 0),
+        "far_windows": ("INTEGER", _NN, "'0'", 0),
     },
     "ring_decode_error": {
         "record_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
@@ -274,6 +276,10 @@ def test_main_database_gains_the_ring_tables_and_columns_without_loss(tmp_path):
 
     # The new tables are as D1 says, and as the models declare them.
     _assert_d1_schema(engine)
+    with engine.begin() as conn:  # a raw insert on the upgraded database gets the defaults
+        conn.execute(text("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (1, 0, 1)"))
+        row = conn.execute(text("SELECT undated_windows, far_windows, collided_by_chunk FROM ring_decode_state")).one()
+    assert tuple(row) == (0, 0, "{}")
     for table in RING_TABLES:
         assert [c[1] for c in _table_info(engine, table)] == [c.name for c in Base.metadata.tables[table].columns]
     indexes = {ix["name"] for t in RING_TABLES for ix in inspect(engine).get_indexes(t)}
@@ -293,12 +299,131 @@ def test_main_database_gains_the_ring_tables_and_columns_without_loss(tmp_path):
     assert _dump(engine, old_tables) == new_rows
 
 
+# The ring tables as the first WP1a build (401bfc8) made them, before amendment 3 C3-D1 and amendment 10 added
+# columns. Generated from `git show 401bfc8:backend/src/models.py`. WP1a was never merged, so only scratch and test
+# databases of its builds have them.
+OLDER_WP1A_RING_SCHEMA = (
+    'CREATE TABLE ring_device ( id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, serial VARCHAR NOT NULL, '
+    'hardware_id VARCHAR, firmware_version VARCHAR, bootloader_version VARCHAR, api_version VARCHAR, '
+    'created_at_ms BIGINT NOT NULL, registered_at_ms BIGINT, cutover_utc_ms BIGINT, cutover_at DATETIME, '
+    'end_utc_ms BIGINT, end_at DATETIME, battery_percent INTEGER, battery_at_ms BIGINT )',
+    'CREATE UNIQUE INDEX ix_ring_device_serial ON ring_device (serial)',
+    'CREATE TABLE ring_upload_batch ( id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, batch_id VARCHAR(36) NOT'
+    ' NULL, device_id VARCHAR NOT NULL, ring_id INTEGER NOT NULL, session_id VARCHAR(36) NOT NULL, '
+    'session_seq INTEGER NOT NULL, final BOOLEAN NOT NULL, captured_at_ms BIGINT NOT NULL, received_at_ms '
+    'BIGINT NOT NULL, record_count INTEGER NOT NULL, new_count INTEGER NOT NULL, max_ring_ms BIGINT, '
+    'body_sha256 VARCHAR(64) NOT NULL, cursor_start_ms BIGINT NOT NULL, cursor_end_ms BIGINT NOT NULL, header'
+    ' JSON NOT NULL )',
+    'CREATE INDEX ix_ring_batch_ring ON ring_upload_batch (ring_id, id)',
+    'CREATE INDEX ix_ring_batch_session ON ring_upload_batch (session_id, session_seq)',
+    'CREATE UNIQUE INDEX ix_ring_upload_batch_batch_id ON ring_upload_batch (batch_id)',
+    'CREATE TABLE ring_record ( id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, ring_id INTEGER NOT NULL, tag '
+    'INTEGER NOT NULL, ring_ms BIGINT NOT NULL, body BLOB NOT NULL, ctl INTEGER NOT NULL, flags INTEGER NOT '
+    'NULL, batch_pk INTEGER NOT NULL, seq INTEGER NOT NULL, CONSTRAINT uq_ring_record_identity UNIQUE '
+    '(ring_id, tag, ring_ms, body) )',
+    'CREATE INDEX ix_ring_record_batch ON ring_record (batch_pk, seq)',
+    'CREATE TABLE ring_phone_anchor ( id INTEGER NOT NULL, ring_id INTEGER NOT NULL, batch_pk INTEGER NOT '
+    'NULL, ring_ms BIGINT NOT NULL, unix_ms BIGINT NOT NULL, PRIMARY KEY (id), CONSTRAINT '
+    'uq_ring_phone_anchor_identity UNIQUE (ring_id, ring_ms, unix_ms) )',
+    'CREATE TABLE ring_timezone ( id INTEGER NOT NULL, ring_id INTEGER NOT NULL, at_ms BIGINT NOT NULL, '
+    'tz_name VARCHAR NOT NULL, utc_offset_s INTEGER NOT NULL, device_id VARCHAR NOT NULL, batch_pk INTEGER, '
+    'PRIMARY KEY (id), CONSTRAINT uq_ring_timezone_at UNIQUE (ring_id, at_ms) )',
+    'CREATE TABLE ring_decode_state ( ring_id INTEGER NOT NULL, decoder_version INTEGER NOT NULL, pending '
+    "BOOLEAN NOT NULL, last_batch_pk INTEGER DEFAULT '0' NOT NULL, redecode_from_ms BIGINT, fail_count "
+    "INTEGER DEFAULT '0' NOT NULL, next_try_at_ms BIGINT, failed_chunks JSON DEFAULT '{}' NOT NULL, "
+    "last_run_at_ms BIGINT, last_ok_at_ms BIGINT, last_error TEXT, undated_records INTEGER DEFAULT '0' NOT "
+    "NULL, outside_interval_records INTEGER DEFAULT '0' NOT NULL, approx_dated_records INTEGER DEFAULT '0' "
+    "NOT NULL, collided_rows INTEGER DEFAULT '0' NOT NULL, ambiguous_records INTEGER DEFAULT '0' NOT NULL, "
+    "lock_stops INTEGER DEFAULT '0' NOT NULL, PRIMARY KEY (ring_id) )",
+    'CREATE TABLE ring_decode_error ( record_id INTEGER NOT NULL, decoder_version INTEGER NOT NULL, error '
+    'VARCHAR NOT NULL, PRIMARY KEY (record_id) )',
+)
+OLDER_WP1A_ROWS = (
+    "INSERT INTO ring_device (serial, created_at_ms, cutover_utc_ms, cutover_at) "
+    "VALUES ('AAA1', 1, 1000, '2027-01-15 21:30:00.000000')",
+    "INSERT INTO ring_upload_batch (batch_id, device_id, ring_id, session_id, session_seq, final, captured_at_ms, "
+    "received_at_ms, record_count, new_count, body_sha256, cursor_start_ms, cursor_end_ms, header) VALUES "
+    "('b1', 'd1', 1, 's1', 0, 1, 1, 2, 2, 2, 'h', 0, 0, '{\"v\": 1}')",
+    "INSERT INTO ring_record (ring_id, tag, ring_ms, body, ctl, flags, batch_pk, seq) VALUES "
+    "(1, 128, 10, x'01', 0, 0, 1, 0), (1, 128, 20, x'02', 0, 0, 1, 1)",
+    "DELETE FROM ring_record WHERE id = 2",  # sqlite_sequence stays at 2
+    "INSERT INTO ring_decode_state (ring_id, decoder_version, pending, collided_rows, ambiguous_records, lock_stops) "
+    "VALUES (1, 3, 0, 2, 1, 4)",
+    "INSERT INTO ring_decode_error VALUES (1, 3, 'ValueError')",
+    "UPDATE heart_rate SET ring_id = 1 WHERE timestamp = '2026-03-02 12:00:00.000000'",
+)
+
+
+def _older_wp1a_database(path):
+    """A database as the 401bfc8 build left it: main's tables and rows, the ring_id columns its run_migrations
+    added, its ring tables, and ring rows."""
+    engine = _main_database(path)
+    with engine.begin() as conn:
+        for table in ("heart_rate", "temperature", "ring_battery"):
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN ring_id INTEGER"))
+        for sql in OLDER_WP1A_RING_SCHEMA + OLDER_WP1A_ROWS:
+            conn.execute(text(sql))
+    return engine
+
+
+def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
+    """
+    WP1a adds no migration of its own: its tables are made whole by create_all, which is what happens to every
+    database made by main (the test above). A database from an older WP1a build already has the ring tables, so
+    run_migrations adds the columns they lack by its general rule: nullable, without a default. Such a database
+    upgrades without error and loses nothing, but there the NOT NULL columns added since are nullable and read
+    NULL in its existing rows.
+    """
+    engine = _older_wp1a_database(tmp_path / "older.db")
+    tables = set(inspect(engine).get_table_names())
+    old_info = {t: _table_info(engine, t) for t in tables}
+    old_rows = _dump(engine, tables)
+    with engine.connect() as conn:
+        old_sequence = sorted(tuple(r) for r in conn.execute(text("SELECT name, seq FROM sqlite_sequence")))
+    assert ("ring_record", 2) in old_sequence
+
+    # Exactly what database.init_db() does on start.
+    Base.metadata.create_all(bind=engine)
+    result = run_migrations(engine)
+
+    assert result["errors"] == [] and result["created_tables"] == []
+    assert set(result["added_columns"]) == {
+        "ring_device.cutover_clamped_from_ms", "ring_decode_state.collided_by_chunk",
+        "ring_decode_state.zone_data_version", "ring_decode_state.undated_windows", "ring_decode_state.far_windows"}
+    assert set(inspect(engine).get_table_names()) == tables
+    new_rows = _dump(engine, tables)
+    for table in tables:
+        width = len(old_info[table])
+        assert _table_info(engine, table)[:width] == old_info[table], table  # existing columns unchanged
+        # every row kept, every old column's value and storage class (the dump has two entries per column)
+        assert [r[:2 * width] for r in new_rows[table]] == old_rows[table], table
+    with engine.connect() as conn:
+        assert sorted(tuple(r) for r in conn.execute(text("SELECT name, seq FROM sqlite_sequence"))) == old_sequence
+
+    # The added columns, by run_migrations' rule: nullable, no default, NULL in the existing row.
+    added = _table_info(engine, "ring_decode_state")[len(old_info["ring_decode_state"]):]
+    assert [(c[1], c[2], c[3], c[4]) for c in added] == [
+        ("collided_by_chunk", "JSON", 0, None), ("zone_data_version", "VARCHAR", 0, None),
+        ("undated_windows", "INTEGER", 0, None), ("far_windows", "INTEGER", 0, None)]
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT collided_rows, lock_stops, collided_by_chunk, undated_windows, far_windows "
+                                "FROM ring_decode_state WHERE ring_id = 1")).one()
+    assert tuple(row) == (2, 4, None, None, None)
+
+    # A second start changes nothing.
+    again = run_migrations(engine)
+    for key in ("created_tables", "added_columns", "created_indexes", "steps", "errors"):
+        assert again[key] == [], key
+    assert _dump(engine, tables) == new_rows
+
+
 def test_ring_decode_state_columns(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
     run_migrations(engine)
     info = {c[1]: c for c in _table_info(engine, "ring_decode_state")}
     for name in ("ambiguous_records", "lock_stops", "last_batch_pk", "fail_count", "undated_records",
-                 "outside_interval_records", "approx_dated_records", "collided_rows"):
+                 "outside_interval_records", "approx_dated_records", "collided_rows", "undated_windows",
+                 "far_windows"):
         assert info[name][2:5] == ("INTEGER", 1, "'0'"), name  # Integer NOT NULL, server default 0
     assert info["failed_chunks"][2:5] == ("JSON", 1, "'{}'")
     assert info["collided_by_chunk"][2:5] == ("JSON", 1, "'{}'")  # amendment 3 C3-D1
@@ -318,11 +443,11 @@ def test_raw_insert_gets_the_defaults(ring_env):
         conn.execute("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (7, 0, 1)")
         conn.execute("COMMIT")
         row = conn.execute("SELECT lock_stops, typeof(lock_stops), ambiguous_records, collided_rows, last_batch_pk, "
-                           "fail_count, failed_chunks, collided_by_chunk, zone_data_version "
-                           "FROM ring_decode_state WHERE ring_id = 7").fetchone()
+                           "fail_count, failed_chunks, collided_by_chunk, zone_data_version, undated_windows, "
+                           "far_windows FROM ring_decode_state WHERE ring_id = 7").fetchone()
     finally:
         conn.close()
-    assert row == (0, "integer", 0, 0, 0, 0, "{}", "{}", None)
+    assert row == (0, "integer", 0, 0, 0, 0, "{}", "{}", None, 0, 0)
     with Session(engine) as session:
         state = session.get(RingDecodeState, 7)
         assert state.failed_chunks == {} and state.lock_stops == 0 and state.pending is True
@@ -333,6 +458,7 @@ def test_raw_insert_gets_the_defaults(ring_env):
         other = session.get(RingDecodeState, 8)
         assert (other.failed_chunks, other.ambiguous_records, other.lock_stops) == ({}, 0, 0)
         assert (other.collided_by_chunk, other.collided_rows, other.zone_data_version) == ({}, 0, None)
+        assert (other.undated_windows, other.far_windows) == (0, 0)
 
 
 def _batch(**header):
