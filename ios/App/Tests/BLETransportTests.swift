@@ -238,36 +238,89 @@ final class BLETransportTests: XCTestCase {
         try await value(of: first)
     }
 
+    /// Writes on `transport` and plays the ring's answer.
+    private func writeAnswered(_ transport: BLETransport, _ driver: FakeDriver, _ answer: BLEError?,
+                               file: StaticString = #filePath, line: UInt = #line) async -> Result<Void, Error> {
+        let before = driver.writes.count
+        let task = Task { try await transport.write([0x08, 0x03, 0x00, 0x00, 0x00]) }
+        await waitUntil("write", file: file, line: line) { driver.writes.count == before + 1 }
+        driver.emit(.wrote(answer))
+        return await result(of: task, "the write's answer", file: file, line: line)
+    }
+
     func testWriteErrorsAndTheSecurityFlag() async throws {
-        let driver = FakeDriver()
-        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
-        try await connected(transport, driver)
-
-        func writeAnswered(_ answer: BLEError?) async -> Result<Void, Error> {
-            let before = driver.writes.count
-            let task = Task { try await transport.write([0x08, 0x03, 0x00, 0x00, 0x00]) }
-            await waitUntil("write") { driver.writes.count == before + 1 }
-            driver.emit(.wrote(answer))
-            return await result(of: task)
-        }
-
         for code in [0x05, 0x0f] {
-            let result = await writeAnswered(.writeFailed(att: code))
-            XCTAssertEqual(result.failure as? BLEError, .writeFailed(att: code))
+            let driver = FakeDriver()
+            let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+            try await connected(transport, driver)
+            // An error that is not an ATT error says nothing about security either way.
+            let plain = await writeAnswered(transport, driver, .writeFailed(att: nil))
+            XCTAssertEqual(plain.failure as? BLEError, .writeFailed(att: nil))
+            XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+            let refused = await writeAnswered(transport, driver, .writeFailed(att: code))
+            XCTAssertEqual(refused.failure as? BLEError, .writeFailed(att: code))
             XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity, "ATT \(code)")
-            // A success afterwards does not erase what the last error was.
-            let ok = await writeAnswered(nil)
+            // The write then succeeds: that does not erase how the first write was answered ...
+            let ok = await writeAnswered(transport, driver, nil)
             XCTAssertNil(ok.failure)
             XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
-            // Nor does another kind of ATT error: the record is latched (design v3 G1, the bond proof).
-            let other = await writeAnswered(.writeFailed(att: 0x03))
+            // ... and neither does an ATT error of another kind after it.
+            let other = await writeAnswered(transport, driver, .writeFailed(att: 0x03))
             XCTAssertEqual(other.failure as? BLEError, .writeFailed(att: 0x03))
             XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
         }
-        // An error that is not an ATT error says nothing about security either way.
-        _ = await writeAnswered(.writeFailed(att: 0x0f))
-        let plain = await writeAnswered(.writeFailed(att: nil))
-        XCTAssertEqual(plain.failure as? BLEError, .writeFailed(att: nil))
+    }
+
+    func testTheFirstAttErrorDecides() async throws {
+        // Design v3 G1: whether the FIRST write or subscription was refused for security. 0x0e
+        // ("unlikely error") stands for any ATT error that is not about security.
+        for (codes, expected) in [([0x0f, 0x0e], true), ([0x05, 0x0e, 0x0e], true), ([0x0e, 0x0f], false),
+                                  ([0x0e, 0x05, 0x0f], false), ([0x0e], false), ([0x0f], true)] {
+            // During the connect, before it is ready.
+            let driver = FakeDriver()
+            let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+            let task = Task { try await transport.connect() }
+            await waitUntil("start") { driver.starts.count == 1 }
+            for code in codes { driver.emit(.attError(code: code)) }
+            driver.emit(.ready(peripheralId: Self.ringId))
+            try await value(of: task)
+            XCTAssertEqual(transport.lastAttErrorWasInsufficientSecurity, expected, "\(codes) during the connect")
+
+            // On the first writes of a connection that was ready without any error.
+            let writerDriver = FakeDriver()
+            let fresh = BLECentral(driver: writerDriver).transport(peripheralId: Self.ringId)
+            try await connected(fresh, writerDriver)
+            for code in codes { _ = await writeAnswered(fresh, writerDriver, .writeFailed(att: code)) }
+            XCTAssertEqual(fresh.lastAttErrorWasInsufficientSecurity, expected, "\(codes) on the writes")
+        }
+    }
+
+    func testNothingAfterTheFirstSuccessfulWriteIsEvidence() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        // An answer nobody waited for is not a successful write.
+        driver.emit(.wrote(nil))
+        let ok = await writeAnswered(transport, driver, nil)
+        XCTAssertNil(ok.failure)
+        // The first write succeeded without an error: what comes later is not the bond proof's.
+        let refused = await writeAnswered(transport, driver, .writeFailed(att: 0x0f))
+        XCTAssertEqual(refused.failure as? BLEError, .writeFailed(att: 0x0f))
+        driver.emit(.attError(code: 0x05))
+        XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+        // The next connection starts a new record, which a refusal does count in.
+        await transport.disconnect()
+        try await connected(transport, driver)
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x05))
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+    }
+
+    func testAnAnswerNobodyWaitedForDoesNotCloseTheRecord() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        driver.emit(.wrote(nil))
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x0f))
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
     }
 
@@ -284,7 +337,7 @@ final class BLETransportTests: XCTestCase {
         // The owner approves the pairing prompt; the next attempt works, and the record is still there.
         try await connected(transport, driver)
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
-        // An unrelated ATT error afterwards does not lose the evidence.
+        // A later ATT error of another kind does not lose the evidence.
         driver.emit(.attError(code: 0x0e))
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
         // The record belongs to this connection and the attempts that led to it: the next connection
@@ -295,18 +348,6 @@ final class BLETransportTests: XCTestCase {
         XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
         // An ATT error on a notification counts as well.
         driver.emit(.attError(code: 0x05))
-        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
-    }
-
-    func testSecurityErrorFollowedByAnotherAttErrorDuringOneConnectStaysOnRecord() async throws {
-        let driver = FakeDriver()
-        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
-        let task = Task { try await transport.connect() }
-        await waitUntil("start") { driver.starts.count == 1 }
-        driver.emit(.attError(code: 0x0f))
-        driver.emit(.attError(code: 0x0e))
-        driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task)
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
     }
 

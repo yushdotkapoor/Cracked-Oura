@@ -247,8 +247,12 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     private var stream: AsyncStream<[UInt8]>?
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var pendingWrite: CheckedContinuation<Void, Error>?
-    private var insufficientSecurity = false
-    /// True once a connection of this transport has become ready since the security record was started.
+    // The bond proof's record (see `lastAttErrorWasInsufficientSecurity`).
+    /// The first ATT error reported since the record started.
+    private var firstAttError: Int?
+    /// True once a write has succeeded on the record's connection: nothing after that is evidence.
+    private var recordClosed = false
+    /// True once a connection of this transport has become ready since the record was started.
     private var recordHasConnection = false
     /// Why an attempt ended before `connect()` had started waiting for it.
     private var earlyFailure: Error?
@@ -270,13 +274,20 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     /// by the scan once `connect()` has returned. The wizard stores it as `peripheral_id`.
     public var peripheralId: String? { lock.withLock { knownPeripheralId } }
 
-    /// True when an ATT error "insufficient authentication" or "insufficient encryption" was reported on
-    /// the way to the current (or most recent) connection or during it: what the bond proof records
-    /// (design v3 G1, "whether the first write or subscription returned" that error "before it
-    /// succeeded"). It is latched: a later ATT error of another kind does not clear it, and it survives
-    /// failed attempts, so a pairing prompt seen on one attempt is still on record when the next attempt
-    /// succeeds. The record starts afresh with the first `connect()` after a connection that was ready.
-    public var lastAttErrorWasInsufficientSecurity: Bool { lock.withLock { insufficientSecurity } }
+    /// What the bond proof records (design v3 G1): "whether the first write or subscription returned"
+    /// the ATT error "insufficient authentication" (0x05) or "insufficient encryption" (0x0f) "before it
+    /// succeeded".
+    ///
+    /// The record covers the attempts that lead to a connection, and that connection up to its first
+    /// successful write. Within it the first ATT error decides, whether it came from a refused
+    /// subscription, a refused write or a notification: no later error changes the answer, whatever its
+    /// kind, and nothing after the first successful write counts. Failed attempts do not end the record,
+    /// so a pairing prompt seen on one attempt is still on record when the next attempt succeeds. The
+    /// record starts afresh with the first `connect()` after a connection that was ready. False while no
+    /// ATT error is on record.
+    public var lastAttErrorWasInsufficientSecurity: Bool {
+        lock.withLock { firstAttError.map { RingGATT.isInsufficientSecurity(attCode: $0) } ?? false }
+    }
 
     public func connect() async throws {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
@@ -285,7 +296,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             phase = .connecting(nil)
             if recordHasConnection {
                 recordHasConnection = false
-                insufficientSecurity = false
+                firstAttError = nil
+                recordClosed = false
             }
             earlyFailure = nil
             // The stream exists before anything can arrive, so the first notification after the
@@ -385,6 +397,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
                 guard eventAttempt == attempt else { return nil }
                 defer { pendingWrite = nil }
+                if error == nil, pendingWrite != nil { recordClosed = true }
                 return pendingWrite
             }
             if let error { waiter?.resume(throwing: error) } else { waiter?.resume() }
@@ -395,8 +408,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 
     private func noteAtt(code: Int, attempt eventAttempt: UInt64) {
         lock.withLock {
-            guard eventAttempt == attempt else { return }
-            if RingGATT.isInsufficientSecurity(attCode: code) { insufficientSecurity = true }
+            guard eventAttempt == attempt, !recordClosed, firstAttError == nil else { return }
+            firstAttError = code
         }
         log?.note("ble", "att error \(code)")
     }
