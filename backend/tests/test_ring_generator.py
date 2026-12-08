@@ -20,7 +20,7 @@ import statistics
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -472,13 +472,13 @@ def test_night_truth_matches_the_records(options):
         slots = math.ceil((end - start) / 30_000)
         covered = {(t - start) // 30_000 for t, _ in motion if start <= t < end}
         assert len(covered) >= 0.8 * slots
+        # The plateau is the 0.95 quantile of each stream, and neither its median nor its maximum (M23).
         night_skin = [c for t, c in skin if start <= t <= end]
-        assert max(night_skin) == truth.skin_plateau_c
-        assert quantile(night_skin, 0.95) == truth.skin_plateau_c
+        assert statistics.median(night_skin) < quantile(night_skin, 0.95) == truth.skin_plateau_c < max(night_skin)
         assert min(night_skin) >= 30.0
-        night46 = [c for t, c in skin46 if start <= t < end]
-        assert max(night46) == truth.skin_plateau_c
-        assert quantile(night46, 0.95) == truth.skin_plateau_c
+        night46 = [c for t, c in skin46 if start <= t <= end]
+        assert statistics.median(night46) < quantile(night46, 0.95) == truth.skin_plateau_c < max(night46)
+        assert min(night46) >= 30.0
 
 
 @pytest.mark.parametrize("options", CONFIGS)
@@ -492,6 +492,32 @@ def test_hr_bins_match_the_records(options):
         assert key.tzinfo is not None and utc_ms(key) % BIN == 0
     night_bins = sum(1 for r in records if r.tag == 0x5D) * 6
     assert len(truth) > night_bins  # day bins too
+
+
+@pytest.mark.parametrize("options", CONFIGS)
+def test_0x75_samples_fall_on_the_night_0x47_times(options):
+    """M03: dated as F2 dates them (stamped at the last sample, 30 s apart), the 0x75 samples are exactly at the
+    instants of the night's 0x47 records, one each."""
+    syn = series(**options)
+    true_ms = syn.truth.true_unix_ms
+    records = unique_records(syn, read(syn))
+    motion = sorted(true_ms[r.identity] for r in records if r.tag == 0x47)
+    samples = sorted(t for r in records if r.tag == 0x75
+                     for t in stamped(true_ms[r.identity], len(decode_record(0x75, r.body).celsius), 30_000))
+    night_motion = [t for n in syn.truth.nights for t in motion if utc_ms(n.start_utc) <= t < utc_ms(n.end_utc)]
+    assert len(night_motion) > 700 * len(syn.truth.nights)
+    assert samples == night_motion
+
+
+@pytest.mark.parametrize("options", [c for c in CONFIGS if c.get("write_clock_records", True)])
+def test_every_0x42_carries_tz_byte_0(options):
+    """M16: the app sends `12 09 <u64 LE seconds> <tz byte>` with tz byte 0 (v3 E1, "Ring clock"); the 0x42 is that."""
+    syn = series(**options)
+    clocks = [r for r in unique_records(syn, read(syn)) if r.tag == 0x42]
+    assert len(clocks) == len(syn.truth.nights)
+    for r in clocks:
+        assert len(r.body) == 9 and r.body[8] == 0
+        assert decode_record(0x42, r.body).tz_byte == 0
 
 
 def test_derive_over_the_decoded_records_gives_the_truth():
@@ -525,7 +551,8 @@ def test_derive_over_the_decoded_records_gives_the_truth():
     assert heart_rate == {tz.to_local(k): v for k, v in syn.truth.hr_bins.items()}
     for night in syn.truth.nights:
         lo, hi = tz.to_local(night.start_utc), tz.to_local(night.end_utc)
-        assert max(c for ts, c in rows.temperature if lo <= ts <= hi) == night.skin_plateau_c
+        skin = [c for ts, c in rows.temperature if lo <= ts <= hi]
+        assert statistics.median(skin) < quantile(skin, 0.95) == night.skin_plateau_c < max(skin)
 
 
 # --- Options -----------------------------------------------------------------------------------------
@@ -627,6 +654,29 @@ def test_a_large_offset_change():
     assert days == sorted(days)
     starts = [n.start_utc for n in syn.truth.nights]
     assert all(b - a > timedelta(hours=8) for a, b in zip(starts, starts[1:]))
+
+
+@pytest.mark.parametrize("options, wrong_reading", [
+    # Lisbon is at +1 h at the start and at 0 by the first sync: the first entry's offset is not the batch's.
+    (dict(start_utc=datetime(2026, 10, 24, tzinfo=timezone.utc), nights=2, dst_fallback=True), "at capture"),
+    # Session 0 waits for session 2, so its Lisbon entry also travels in session 1, which is in Tokyo.
+    (dict(upload_delay=(0, 3), tz_changes=((1, "Asia/Tokyo"),), nights=4), "phone's zone"),
+])
+def test_a_tz_log_offset_is_its_zone_at_its_own_instant(options, wrong_reading):
+    """M35: utc_offset_s of a tz_log entry is the offset of the entry's zone at the entry's at_ms."""
+    rd = read(series(**options))
+    told_apart = set()
+    for _, _, batch in rd.batches:
+        header = batch.header
+        for e in header.tz_log:
+            zone = ZoneInfo(e.tz)
+            assert e.utc_offset_s == zone.utcoffset(EPOCH + timedelta(milliseconds=e.at_ms)).total_seconds()
+            captured = EPOCH + timedelta(milliseconds=header.session.captured_at_ms)
+            if e.utc_offset_s != zone.utcoffset(captured).total_seconds():
+                told_apart.add("at capture")
+            if e.utc_offset_s != header.phone.utc_offset_s:
+                told_apart.add("phone's zone")
+    assert wrong_reading in told_apart  # the series has an entry that the wrong reading would get wrong
 
 
 def test_dst_fallback_needs_a_night_across_the_transition():
@@ -800,6 +850,38 @@ def test_upload_plan_gives_a_server_clock_that_never_goes_back():
     # The delayed sessions are received after session 3 was captured.
     last_of_3 = wire.parse_batch(syn.sessions[3].batches[-1]).header.session.captured_at_ms
     assert all(p.received_at_ms > last_of_3 for p in plan if p.session in (1, 2))
+
+
+def with_upload_after(upload_after: list) -> sr.Synthetic:
+    base = series(nights=len(upload_after))
+    return sr.Synthetic([replace(s, upload_after=a) for s, a in zip(base.sessions, upload_after)], base.truth)
+
+
+@pytest.mark.parametrize("upload_after, error, match", [
+    ([0, 0, 2], ValueError, "listed before it"),   # a step back: session 1 used to be left out ([0, 2])
+    ([1, 0], ValueError, "listed before it"),      # a cycle of two: both used to be left out ([])
+    ([1, 2, 0], ValueError, "listed before it"),   # a cycle of three
+    ([0, 5], ValueError, "no such session"),       # out of range: session 1 used to be left out ([0])
+    ([0, 2], ValueError, "no such session"),       # one past the end
+    ([0, -1], ValueError, "no such session"),
+    ([0, True], TypeError, "must be an int"),
+])
+def test_upload_order_refuses_an_upload_after_that_would_leave_a_session_out(upload_after, error, match):
+    syn = with_upload_after(upload_after)
+    with pytest.raises(error, match=match):
+        sr.upload_order(syn)
+    with pytest.raises(error, match=match):
+        sr.upload_plan(syn)
+
+
+@pytest.mark.parametrize("upload_after, order", [
+    ([0, 1, 2], [0, 1, 2]),
+    ([1, 2, 2], [2, 1, 0]),                         # a chain of waits, all forward
+    ([2, 2, 2], [2, 0, 1]),
+    ([2, 1, 2], [1, 2, 0]),
+])
+def test_upload_order_of_valid_waits(upload_after, order):
+    assert sr.upload_order(with_upload_after(upload_after)) == order
 
 
 @pytest.mark.parametrize("options, error", [
