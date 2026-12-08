@@ -41,6 +41,19 @@ looking for curl headers, the fix is:
 
 Build products go to `ios/RingCore/.build/`, which must stay untracked.
 
+`CodecWireCrossCheckTests` feeds Swift-encoded batches to the server's own
+parser (`backend/src/ring/wire.py`) through
+`ios/RingCore/Tests/CrossCheck/wire_crosscheck.py`. It needs the backend's
+Python environment (pydantic) and is skipped without one. Point it at the
+backend virtualenv:
+
+    RINGCORE_PYTHON=/path/to/backend/venv/bin/python swift test
+
+Without `RINGCORE_PYTHON` it uses `backend/venv/bin/python` of the same
+checkout when that exists. Python runs with `-I -B`, so it writes nothing
+next to `wire.py`. The script itself follows the backend's black and flake8
+settings (`backend/pyproject.toml`, `backend/.flake8`).
+
 On the Mac the same `swift test` works with the Xcode toolchain. The app
 target is built there only:
 

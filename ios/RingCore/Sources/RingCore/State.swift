@@ -1,0 +1,355 @@
+// The data of state.json (amendment 3 C3-G3, with amendment 14 G-3). Data only: StateStore (WP5b) reads
+// and writes it. Every struct maps to the snake_case keys of C3-G3 through explicit CodingKeys, and its
+// hand-written `encode(to:)` writes every key, a nil value as null.
+
+/// The last record of the last accepted fetch (G2, the marker rule).
+public struct Marker: Codable, Equatable, Sendable {
+    public var tag: UInt8
+    public var ringMs: UInt64
+    public var bodySha256: String
+
+    public init(tag: UInt8, ringMs: UInt64, bodySha256: String) {
+        self.tag = tag
+        self.ringMs = ringMs
+        self.bodySha256 = bodySha256
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tag, ringMs = "ring_ms", bodySha256 = "body_sha256"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(tag, forKey: .tag)
+        try c.encode(ringMs, forKey: .ringMs)
+        try c.encode(bodySha256, forKey: .bodySha256)
+    }
+}
+
+/// `sync_latch`, `upload_pause` and `drain_pause`.
+public struct Pause: Codable, Equatable, Sendable {
+    public var reason: String
+    public var atMs: UInt64
+
+    public init(reason: String, atMs: UInt64) {
+        self.reason = reason
+        self.atMs = atMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case reason, atMs = "at_ms"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(atMs, forKey: .atMs)
+    }
+}
+
+/// One entry of the phone's time-zone history, in state.json and in a batch header.
+public struct TzEntry: Codable, Equatable, Sendable {
+    public var atMs: UInt64
+    public var tz: String
+    public var utcOffsetS: Int
+
+    public init(atMs: UInt64, tz: String, utcOffsetS: Int) {
+        self.atMs = atMs
+        self.tz = tz
+        self.utcOffsetS = utcOffsetS
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case atMs = "at_ms", tz, utcOffsetS = "utc_offset_s"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(atMs, forKey: .atMs)
+        try c.encode(tz, forKey: .tz)
+        try c.encode(utcOffsetS, forKey: .utcOffsetS)
+    }
+}
+
+/// The per-ring fields of state.json.
+public struct RingState: Codable, Equatable, Sendable {
+    public var peripheralId: String
+    public var hardwareId: String?
+    public var firmware: String?
+    public var bootloader: String?
+    public var api: String?
+    public var cursorMs: UInt64
+    public var marker: Marker?
+    public var fetchBackMs: UInt64
+    public var ffAtTop: Bool
+    public var clockRecordKnown: Bool
+    public var ownClockMissed: Bool
+    public var replaying: Bool
+    public var unreachableSuspected: Bool
+    public var lastEvidenceMs: UInt64
+    public var lastNewDataMs: UInt64
+    public var lastDrainMs: UInt64
+    public var nextAttemptMs: UInt64
+    public var retryStep: Int
+    public var damagedStreak: Int
+    public var authFailStreak: Int
+    public var registrationPending: Bool
+    public var verificationPending: Bool
+
+    public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
+                cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
+                clockRecordKnown: Bool, ownClockMissed: Bool, replaying: Bool, unreachableSuspected: Bool,
+                lastEvidenceMs: UInt64, lastNewDataMs: UInt64, lastDrainMs: UInt64, nextAttemptMs: UInt64,
+                retryStep: Int, damagedStreak: Int, authFailStreak: Int,
+                registrationPending: Bool, verificationPending: Bool) {
+        self.peripheralId = peripheralId
+        self.hardwareId = hardwareId
+        self.firmware = firmware
+        self.bootloader = bootloader
+        self.api = api
+        self.cursorMs = cursorMs
+        self.marker = marker
+        self.fetchBackMs = fetchBackMs
+        self.ffAtTop = ffAtTop
+        self.clockRecordKnown = clockRecordKnown
+        self.ownClockMissed = ownClockMissed
+        self.replaying = replaying
+        self.unreachableSuspected = unreachableSuspected
+        self.lastEvidenceMs = lastEvidenceMs
+        self.lastNewDataMs = lastNewDataMs
+        self.lastDrainMs = lastDrainMs
+        self.nextAttemptMs = nextAttemptMs
+        self.retryStep = retryStep
+        self.damagedStreak = damagedStreak
+        self.authFailStreak = authFailStreak
+        self.registrationPending = registrationPending
+        self.verificationPending = verificationPending
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case peripheralId = "peripheral_id", hardwareId = "hardware_id", firmware, bootloader, api
+        case cursorMs = "cursor_ms", marker, fetchBackMs = "fetch_back_ms", ffAtTop = "ff_at_top"
+        case clockRecordKnown = "clock_record_known", ownClockMissed = "own_clock_missed"
+        case replaying, unreachableSuspected = "unreachable_suspected"
+        case lastEvidenceMs = "last_evidence_ms", lastNewDataMs = "last_new_data_ms"
+        case lastDrainMs = "last_drain_ms", nextAttemptMs = "next_attempt_ms", retryStep = "retry_step"
+        case damagedStreak = "damaged_streak", authFailStreak = "auth_fail_streak"
+        case registrationPending = "registration_pending", verificationPending = "verification_pending"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(peripheralId, forKey: .peripheralId)
+        try c.encode(hardwareId, forKey: .hardwareId)
+        try c.encode(firmware, forKey: .firmware)
+        try c.encode(bootloader, forKey: .bootloader)
+        try c.encode(api, forKey: .api)
+        try c.encode(cursorMs, forKey: .cursorMs)
+        try c.encode(marker, forKey: .marker)
+        try c.encode(fetchBackMs, forKey: .fetchBackMs)
+        try c.encode(ffAtTop, forKey: .ffAtTop)
+        try c.encode(clockRecordKnown, forKey: .clockRecordKnown)
+        try c.encode(ownClockMissed, forKey: .ownClockMissed)
+        try c.encode(replaying, forKey: .replaying)
+        try c.encode(unreachableSuspected, forKey: .unreachableSuspected)
+        try c.encode(lastEvidenceMs, forKey: .lastEvidenceMs)
+        try c.encode(lastNewDataMs, forKey: .lastNewDataMs)
+        try c.encode(lastDrainMs, forKey: .lastDrainMs)
+        try c.encode(nextAttemptMs, forKey: .nextAttemptMs)
+        try c.encode(retryStep, forKey: .retryStep)
+        try c.encode(damagedStreak, forKey: .damagedStreak)
+        try c.encode(authFailStreak, forKey: .authFailStreak)
+        try c.encode(registrationPending, forKey: .registrationPending)
+        try c.encode(verificationPending, forKey: .verificationPending)
+    }
+}
+
+/// One sealed batch waiting for a 200.
+public struct OutboxEntry: Codable, Equatable, Sendable {
+    public var batchId: String
+    public var serial: String
+    public var file: String
+    public var attempts: Int
+    public var nextTryMs: UInt64
+    public var fetchedAtMs: UInt64
+    public var ownClockRecords: Int
+    /// The `at_ms` of every `tz_log` entry this batch's header carried (amendment 14 G-3); `[]` for an
+    /// orphan file's entry. Use `BatchHeader.carriedTzAtMs` to fill it.
+    public var tzAtMs: [UInt64]
+
+    public init(batchId: String, serial: String, file: String, attempts: Int, nextTryMs: UInt64,
+                fetchedAtMs: UInt64, ownClockRecords: Int, tzAtMs: [UInt64]) {
+        self.batchId = batchId
+        self.serial = serial
+        self.file = file
+        self.attempts = attempts
+        self.nextTryMs = nextTryMs
+        self.fetchedAtMs = fetchedAtMs
+        self.ownClockRecords = ownClockRecords
+        self.tzAtMs = tzAtMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case batchId = "batch_id", serial, file, attempts, nextTryMs = "next_try_ms"
+        case fetchedAtMs = "fetched_at_ms", ownClockRecords = "own_clock_records", tzAtMs = "tz_at_ms"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(batchId, forKey: .batchId)
+        try c.encode(serial, forKey: .serial)
+        try c.encode(file, forKey: .file)
+        try c.encode(attempts, forKey: .attempts)
+        try c.encode(nextTryMs, forKey: .nextTryMs)
+        try c.encode(fetchedAtMs, forKey: .fetchedAtMs)
+        try c.encode(ownClockRecords, forKey: .ownClockRecords)
+        try c.encode(tzAtMs, forKey: .tzAtMs)
+    }
+}
+
+public enum InstallState: String, Codable, Sendable {
+    case none, sent, acked, refused, unknown
+}
+
+/// The pairing wizard's persisted progress.
+public struct WizardState: Codable, Equatable, Sendable {
+    public var serial: String
+    /// "prepare" or "reset".
+    public var part: String
+    public var keySha256: String?
+    public var escrowConfirmed: Bool
+    public var offlineCopyConfirmed: Bool
+    public var ownerResetConfirmed: Bool
+    public var peripheralId: String?
+    public var hardwareId: String?
+    public var firmware: String?
+    public var bootloader: String?
+    public var api: String?
+    public var promptSeen: Bool
+    public var probeClass: String?
+    public var bondProven: Bool
+    /// "A", "B" or nil (amendment 1 G1-1: there is no evidence C).
+    public var resetEvidence: String?
+    public var installState: InstallState
+    public var installAttempts: Int
+    public var installAckInferred: Bool
+    public var authOk: Bool
+    public var verifiedReported: Bool
+    public var reconnectOk: Bool
+    public var bundlingApproved: Bool
+
+    public init(serial: String, part: String, keySha256: String?,
+                escrowConfirmed: Bool, offlineCopyConfirmed: Bool, ownerResetConfirmed: Bool,
+                peripheralId: String?, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
+                promptSeen: Bool, probeClass: String?, bondProven: Bool, resetEvidence: String?,
+                installState: InstallState, installAttempts: Int, installAckInferred: Bool,
+                authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool) {
+        self.serial = serial
+        self.part = part
+        self.keySha256 = keySha256
+        self.escrowConfirmed = escrowConfirmed
+        self.offlineCopyConfirmed = offlineCopyConfirmed
+        self.ownerResetConfirmed = ownerResetConfirmed
+        self.peripheralId = peripheralId
+        self.hardwareId = hardwareId
+        self.firmware = firmware
+        self.bootloader = bootloader
+        self.api = api
+        self.promptSeen = promptSeen
+        self.probeClass = probeClass
+        self.bondProven = bondProven
+        self.resetEvidence = resetEvidence
+        self.installState = installState
+        self.installAttempts = installAttempts
+        self.installAckInferred = installAckInferred
+        self.authOk = authOk
+        self.verifiedReported = verifiedReported
+        self.reconnectOk = reconnectOk
+        self.bundlingApproved = bundlingApproved
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case serial, part, keySha256 = "key_sha256"
+        case escrowConfirmed = "escrow_confirmed", offlineCopyConfirmed = "offline_copy_confirmed"
+        case ownerResetConfirmed = "owner_reset_confirmed", peripheralId = "peripheral_id"
+        case hardwareId = "hardware_id", firmware, bootloader, api
+        case promptSeen = "prompt_seen", probeClass = "probe_class", bondProven = "bond_proven"
+        case resetEvidence = "reset_evidence", installState = "install_state", installAttempts = "install_attempts"
+        case installAckInferred = "install_ack_inferred", authOk = "auth_ok", verifiedReported = "verified_reported"
+        case reconnectOk = "reconnect_ok", bundlingApproved = "bundling_approved"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(serial, forKey: .serial)
+        try c.encode(part, forKey: .part)
+        try c.encode(keySha256, forKey: .keySha256)
+        try c.encode(escrowConfirmed, forKey: .escrowConfirmed)
+        try c.encode(offlineCopyConfirmed, forKey: .offlineCopyConfirmed)
+        try c.encode(ownerResetConfirmed, forKey: .ownerResetConfirmed)
+        try c.encode(peripheralId, forKey: .peripheralId)
+        try c.encode(hardwareId, forKey: .hardwareId)
+        try c.encode(firmware, forKey: .firmware)
+        try c.encode(bootloader, forKey: .bootloader)
+        try c.encode(api, forKey: .api)
+        try c.encode(promptSeen, forKey: .promptSeen)
+        try c.encode(probeClass, forKey: .probeClass)
+        try c.encode(bondProven, forKey: .bondProven)
+        try c.encode(resetEvidence, forKey: .resetEvidence)
+        try c.encode(installState, forKey: .installState)
+        try c.encode(installAttempts, forKey: .installAttempts)
+        try c.encode(installAckInferred, forKey: .installAckInferred)
+        try c.encode(authOk, forKey: .authOk)
+        try c.encode(verifiedReported, forKey: .verifiedReported)
+        try c.encode(reconnectOk, forKey: .reconnectOk)
+        try c.encode(bundlingApproved, forKey: .bundlingApproved)
+    }
+}
+
+/// The whole of state.json.
+public struct AppState: Codable, Equatable, Sendable {
+    public var v: Int
+    public var rings: [String: RingState]
+    public var outbox: [OutboxEntry]
+    public var tzLog: [TzEntry]
+    public var lastTz: String?
+    public var rejectionsInARow: Int
+    public var syncLatch: Pause?
+    public var uploadPause: Pause?
+    public var drainPause: Pause?
+    public var wizard: WizardState?
+
+    public init(v: Int, rings: [String: RingState], outbox: [OutboxEntry], tzLog: [TzEntry], lastTz: String?,
+                rejectionsInARow: Int, syncLatch: Pause?, uploadPause: Pause?, drainPause: Pause?,
+                wizard: WizardState?) {
+        self.v = v
+        self.rings = rings
+        self.outbox = outbox
+        self.tzLog = tzLog
+        self.lastTz = lastTz
+        self.rejectionsInARow = rejectionsInARow
+        self.syncLatch = syncLatch
+        self.uploadPause = uploadPause
+        self.drainPause = drainPause
+        self.wizard = wizard
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v, rings, outbox, tzLog = "tz_log", lastTz = "last_tz", rejectionsInARow = "rejections_in_a_row"
+        case syncLatch = "sync_latch", uploadPause = "upload_pause", drainPause = "drain_pause", wizard
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(v, forKey: .v)
+        try c.encode(rings, forKey: .rings)
+        try c.encode(outbox, forKey: .outbox)
+        try c.encode(tzLog, forKey: .tzLog)
+        try c.encode(lastTz, forKey: .lastTz)
+        try c.encode(rejectionsInARow, forKey: .rejectionsInARow)
+        try c.encode(syncLatch, forKey: .syncLatch)
+        try c.encode(uploadPause, forKey: .uploadPause)
+        try c.encode(drainPause, forKey: .drainPause)
+        try c.encode(wizard, forKey: .wizard)
+    }
+}

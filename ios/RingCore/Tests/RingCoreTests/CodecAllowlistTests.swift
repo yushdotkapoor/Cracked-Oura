@@ -1,0 +1,260 @@
+// The guard's allowlist (design v3 G3; amendment 1 G3-1 for the authentication row).
+
+import RingCore
+import XCTest
+
+final class CodecAllowlistTests: XCTestCase {
+    static let digest = TestSHA256()
+    static let key = hex("4431967d8bacc2659743142b68391d9a")
+    static let keySha256 = "bdf60c75ce75c838145176c02d80c213148a23fbea90f47c30a5404497f16a3f"
+
+    /// A wizard state in which every condition of the install row holds for `key`.
+    static func readyWizard() -> WizardState {
+        WizardState(serial: "SYNTHETIC0001", part: "reset", keySha256: keySha256, escrowConfirmed: true,
+                    offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: "P", hardwareId: nil,
+                    firmware: nil, bootloader: nil, api: nil, promptSeen: true, probeClass: "r02", bondProven: true,
+                    resetEvidence: "A", installState: .sent, installAttempts: 1, installAckInferred: false,
+                    authOk: false, verifiedReported: false, reconnectOk: false, bundlingApproved: true)
+    }
+
+    static let sync = SendContext(inPairing: false, wizard: nil)
+    static func pairing(_ wizard: WizardState? = readyWizard()) -> SendContext {
+        SendContext(inPairing: true, wizard: wizard)
+    }
+
+    /// One example of every row of the table, with a context in which its condition holds.
+    static func rows() -> [(bytes: [UInt8], context: SendContext)] {
+        var acked = readyWizard()
+        acked.installState = .acked
+        return [
+            (hex("0803000000"), sync),
+            (hex("1803080010"), sync),
+            (hex("1803180010"), sync),
+            (hex("0c00"), sync),
+            (hex("2f012b"), sync),
+            (hex("2f112d") + [UInt8](repeating: 0x5a, count: 16), sync),
+            (hex("2f112d") + [UInt8](repeating: 0x5a, count: 16), pairing(acked)),
+            (hex("2410") + key, pairing()),
+            (hex("2f03220201"), sync),
+            (hex("1209") + [UInt8](repeating: 0x33, count: 9), sync),
+            (hex("280100"), sync),
+            (hex("2f0c4100") + [UInt8](repeating: 0x44, count: 8) + hex("0010"), sync),
+            (hex("2f022005"), sync),
+            (hex("2f022002"), sync),
+            (hex("2f020100"), sync),
+            (hex("2f020101"), sync),
+            (hex("2f020301"), pairing()),
+        ]
+    }
+
+    /// The first two bytes of every row.
+    static let rowPrefixes: Set<[UInt8]> = Set(rows().map { Array($0.bytes.prefix(2)) })
+    static let rowFirstBytes: Set<UInt8> = Set(rows().map { $0.bytes[0] })
+
+    private func allowed(_ bytes: [UInt8], _ context: SendContext) -> Bool {
+        do {
+            try Allowlist.check(bytes, context: context, digest: Self.digest)
+            return true
+        } catch GuardError.notAllowed {
+            return false
+        } catch {
+            XCTFail("unexpected error \(error)")
+            return false
+        }
+    }
+
+    private func assertRefused(_ bytes: [UInt8], _ context: SendContext = sync, _ message: String = "",
+                               file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertFalse(allowed(bytes, context), "\(hexString(bytes)) must be refused \(message)", file: file, line: line)
+    }
+
+    func testEveryRowIsAccepted() {
+        for row in Self.rows() {
+            XCTAssertTrue(allowed(row.bytes, row.context), "\(hexString(row.bytes)) must be allowed")
+        }
+    }
+
+    func testRowsWithoutAConditionAreAcceptedInTheWizardToo() {
+        var wizard = Self.readyWizard()
+        wizard.installState = .none
+        wizard.bundlingApproved = false
+        for row in Self.rows() where !(row.bytes.starts(with: [0x2f, 0x11, 0x2d]) || row.bytes.starts(with: [0x24, 0x10])
+                                           || row.bytes == hex("2f020301")) {
+            XCTAssertTrue(allowed(row.bytes, Self.pairing(wizard)), hexString(row.bytes))
+        }
+    }
+
+    func testEveryCommandEncodingIsAcceptedWhereItIsUsed() {
+        var acked = Self.readyWizard()
+        acked.installState = .acked
+        let block = [UInt8](repeating: 0x5a, count: 16)
+        let syncCommands: [Command] = [
+            .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto,
+            .authenticate(block: block), .setClock(unixSeconds: 1798761600, tzByte: 0), .fetch(startMs: 1221517694),
+            .featureStatus(feature: 5), .featureStatus(feature: 2), .capabilities(page: 0), .capabilities(page: 1),
+        ]
+        for command in syncCommands {
+            XCTAssertTrue(allowed(command.encoded(), Self.sync), "\(command)")
+        }
+        XCTAssertTrue(allowed(Command.authenticate(block: block).encoded(), Self.pairing(acked)))
+        XCTAssertTrue(allowed(Command.installKey(Self.key).encoded(), Self.pairing()))
+        XCTAssertTrue(allowed(Command.setBundlingOn.encoded(), Self.pairing()))
+        // Encodable but not allowed: other features and pages, a short block or key.
+        assertRefused(Command.featureStatus(feature: 4).encoded())
+        assertRefused(Command.capabilities(page: 2).encoded())
+        assertRefused(Command.authenticate(block: [UInt8](repeating: 0, count: 15)).encoded())
+        assertRefused(Command.installKey([UInt8](repeating: 0, count: 17)).encoded(), Self.pairing())
+        assertRefused(Command.setBundlingOn.encoded())
+        assertRefused(Command.installKey(Self.key).encoded())
+    }
+
+    func testEveryOneAndTwoByteFrameIsRefusedExceptTheProbe() {
+        var accepted: [String] = []
+        for a in 0 ... 255 {
+            for context in [Self.sync, Self.pairing()] {
+                if allowed([UInt8(a)], context) { accepted.append(hexString([UInt8(a)])) }
+                for b in 0 ... 255 where allowed([UInt8(a), UInt8(b)], context) {
+                    accepted.append(hexString([UInt8(a), UInt8(b)]))
+                }
+            }
+        }
+        XCTAssertEqual(accepted, ["0c00", "0c00"])
+        assertRefused([])
+    }
+
+    /// A frame whose first byte, or first two bytes, begin no row is refused at every row's length and
+    /// with every row's remaining bytes.
+    func testEveryOneAndTwoBytePrefixNotInTheTableIsRefused() {
+        let rows = Self.rows()
+        var accepted: [String] = []
+        var checked = 0
+        for a in 0 ... 255 {
+            let first = UInt8(a)
+            if !Self.rowFirstBytes.contains(first) {
+                for row in rows {
+                    let bytes = [first] + row.bytes.dropFirst()
+                    checked += 1
+                    if allowed(bytes, row.context) { accepted.append(hexString(bytes)) }
+                }
+            }
+            for b in 0 ... 255 where !Self.rowPrefixes.contains([first, UInt8(b)]) {
+                for row in rows {
+                    let bytes = [first, UInt8(b)] + row.bytes.dropFirst(2)
+                    checked += 1
+                    if allowed(bytes, row.context) { accepted.append(hexString(bytes)) }
+                }
+            }
+        }
+        XCTAssertEqual(accepted, [])
+        XCTAssertEqual(Self.rowPrefixes.count, 11)
+        XCTAssertEqual(checked, (256 - Self.rowFirstBytes.count) * rows.count + (65536 - 11) * rows.count)
+    }
+
+    func testNearMissesWrongLength() {
+        for row in Self.rows() {
+            assertRefused(row.bytes + [0x00], row.context, "with one byte added")
+            assertRefused(Array(row.bytes.dropLast()), row.context, "with one byte removed")
+        }
+        // The length byte changed to match a longer frame.
+        assertRefused(hex("2f022005") + [0x00])
+        assertRefused(hex("2f0c4100") + [UInt8](repeating: 0, count: 8) + hex("001000"))
+    }
+
+    func testNearMissesOfTheFetch() {
+        let start = [UInt8](repeating: 0x44, count: 8)
+        assertRefused(hex("2f0c4100") + start + hex("0020"), Self.sync, "(8192 events)")   // the `00 20` maximum
+        assertRefused(hex("2f0c4100") + start + hex("ffff"))
+        assertRefused(hex("2f0c4100") + start + hex("1000"))
+        assertRefused(hex("2f0c4101") + start + hex("0010"), Self.sync, "(buffer 1)")
+        assertRefused(hex("2f0c4200") + start + hex("0010"))
+        assertRefused(hex("10090000000008ffffffff"), Self.sync, "(the legacy fetch)")
+    }
+
+    func testNearMissesOfFixedFrames() {
+        assertRefused(hex("2f03220401"), Self.sync, "(SpO2)")
+        assertRefused(hex("2f03220401"), Self.pairing())
+        assertRefused(hex("2f03220202"))
+        assertRefused(hex("2f03220200"))
+        assertRefused(hex("2f03260202"))
+        assertRefused(hex("2f022003"))
+        assertRefused(hex("2f020102"))
+        assertRefused(hex("2f020300"))
+        assertRefused(hex("2f020302"), Self.pairing())
+        assertRefused(hex("0803000001"))
+        assertRefused(hex("1803280009"), Self.sync, "(product code read)")
+        assertRefused(hex("1803140010"), Self.sync, "(event subscription)")
+        assertRefused(hex("160102"), Self.sync, "(deep sleep)")
+        assertRefused(hex("1c0100"))
+        assertRefused(hex("0c01"))
+        assertRefused(hex("2f012c"))
+        assertRefused(hex("280101"))
+        assertRefused(hex("2f112e") + [UInt8](repeating: 0, count: 16))
+        assertRefused(hex("2410") + [UInt8](repeating: 0, count: 15) + [0, 0], Self.pairing())
+    }
+
+    func testInstallRefusedWithoutEachWizardConditionInTurn() {
+        let frame = hex("2410") + Self.key
+        XCTAssertTrue(allowed(frame, Self.pairing()))
+        let breakers: [(String, (inout WizardState) -> Void)] = [
+            ("escrow_confirmed", { $0.escrowConfirmed = false }),
+            ("offline_copy_confirmed", { $0.offlineCopyConfirmed = false }),
+            ("bond_proven", { $0.bondProven = false }),
+            ("reset_evidence nil", { $0.resetEvidence = nil }),
+            ("reset_evidence C", { $0.resetEvidence = "C" }),
+            ("reset_evidence empty", { $0.resetEvidence = "" }),
+            ("install_attempts 3", { $0.installAttempts = 3 }),
+            ("install_attempts -1", { $0.installAttempts = -1 }),
+            ("key_sha256 nil", { $0.keySha256 = nil }),
+            ("key_sha256 of another key", { $0.keySha256 = String(repeating: "0", count: 64) }),
+            ("key_sha256 upper case", { $0.keySha256 = Self.keySha256.uppercased() }),
+            ("key_sha256 fingerprint only", { $0.keySha256 = String(Self.keySha256.prefix(16)) }),
+        ]
+        for (name, breakIt) in breakers {
+            var wizard = Self.readyWizard()
+            breakIt(&wizard)
+            assertRefused(frame, Self.pairing(wizard), "without \(name)")
+        }
+        // Not from PairingFlow, or with no wizard state.
+        assertRefused(frame, SendContext(inPairing: false, wizard: Self.readyWizard()), "outside PairingFlow")
+        assertRefused(frame, Self.pairing(nil), "with no wizard state")
+        assertRefused(frame, Self.sync, "in a sync")
+        // A different key than the one hashed.
+        assertRefused(hex("2410") + [UInt8](repeating: 0x11, count: 16), Self.pairing())
+    }
+
+    func testInstallAcceptedForEveryAllowedAttemptAndEvidence() {
+        for attempts in 0 ... 2 {
+            for evidence in ["A", "B"] {
+                var wizard = Self.readyWizard()
+                wizard.installAttempts = attempts
+                wizard.resetEvidence = evidence
+                XCTAssertTrue(allowed(hex("2410") + Self.key, Self.pairing(wizard)), "\(attempts) \(evidence)")
+            }
+        }
+    }
+
+    /// The row of amendment 1 G3-1 for each install_state.
+    func testAuthenticationRowForEachInstallState() {
+        let frame = hex("2f112d") + [UInt8](repeating: 0x5a, count: 16)
+        for state in [InstallState.none, .sent, .acked, .refused, .unknown] {
+            var wizard = Self.readyWizard()
+            wizard.installState = state
+            XCTAssertEqual(allowed(frame, Self.pairing(wizard)), state == .acked, "in the wizard, \(state)")
+            XCTAssertEqual(allowed(frame, SendContext(inPairing: false, wizard: wizard)), state == .acked,
+                           "wizard state without inPairing, \(state)")
+        }
+        XCTAssertTrue(allowed(frame, Self.sync), "in a sync: always")
+        assertRefused(frame, Self.pairing(nil), "in the wizard with no wizard state")
+    }
+
+    func testBundlingOnlyFromPairingFlowWhenApproved() {
+        let frame = hex("2f020301")
+        XCTAssertTrue(allowed(frame, Self.pairing()))
+        var wizard = Self.readyWizard()
+        wizard.bundlingApproved = false
+        assertRefused(frame, Self.pairing(wizard), "without bundling_approved")
+        assertRefused(frame, SendContext(inPairing: false, wizard: Self.readyWizard()), "outside PairingFlow")
+        assertRefused(frame, Self.pairing(nil), "with no wizard state")
+        assertRefused(frame, Self.sync, "in a sync")
+    }
+}
