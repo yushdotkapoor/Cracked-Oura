@@ -501,6 +501,68 @@ final class BLETransportTests: XCTestCase {
         try await value(of: task)
     }
 
+    func testTheEndOfAnOldAttemptDoesNotEndANewerOne() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        // While the next attempt is still connecting: its connect is not failed.
+        let task = Task { try await transport.connect() }
+        await waitUntil("start") { driver.starts.count == 2 }
+        transport.handle(attempt: old, event: .disconnected)
+        transport.handle(attempt: old, event: .failed(.connectFailed))
+        driver.emit(.ready(peripheralId: Self.ringId))
+        try await value(of: task, "the new connect, which the old attempt's end must not fail")
+        // Once it is ready: the connection, its stream and the link stay.
+        let reader = collect(transport.notifications())
+        transport.handle(attempt: old, event: .disconnected)
+        transport.handle(attempt: old, event: .failed(.profileMismatch))
+        XCTAssertEqual(driver.cancels, 1, "only the deliberate disconnect let go of the link")
+        driver.emit(.value([1]))
+        try await written(transport, driver)
+        await transport.disconnect()
+        let received = try await value(of: reader)
+        XCTAssertEqual(received, [[1]])
+    }
+
+    func testANotificationOfAnOldAttemptDoesNotReachTheNewStream() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        try await connected(transport, driver)
+        let reader = collect(transport.notifications())
+        transport.handle(attempt: old, event: .value([0xee]))
+        driver.emit(.value([1]))
+        await transport.disconnect()
+        let received = try await value(of: reader)
+        XCTAssertEqual(received, [[1]])
+    }
+
+    func testAnAnswerOfAnOldAttemptDoesNotAnswerTheNewWrite() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        try await connected(transport, driver)
+        let done = Flag()
+        let write = Task {
+            try await transport.write([0x0c, 0x00])
+            done.set()
+        }
+        await waitUntil("write") { driver.writes.count == 1 }
+        transport.handle(attempt: old, event: .wrote(.writeFailed(att: 0x0e)))
+        transport.handle(attempt: old, event: .wrote(nil))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(done.isSet, "the old attempt's answer was taken for the new write's")
+        driver.emit(.wrote(nil))
+        try await value(of: write, "the write, answered by its own attempt")
+    }
+
+    /// Also what makes end() forget the attempt: without that, the ended attempt's late error would count.
     func testALateAttErrorOfAnEndedAttemptLeavesNoRecord() async throws {
         let driver = FakeDriver()
         let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
