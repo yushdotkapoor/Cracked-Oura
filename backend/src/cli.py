@@ -138,6 +138,17 @@ def _ask(prompt: str) -> str:
     return line.rstrip("\r\n")
 
 
+def _on_a_terminal() -> bool:
+    """True when stdin and stdout are both terminals."""
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            if stream is None or not stream.isatty():
+                return False
+        except (AttributeError, ValueError, OSError):  # no isatty, or a closed stream
+            return False
+    return True
+
+
 def _ask_key(prompt: str) -> str:
     """A key the owner types at a no-echo prompt."""
     return getpass.getpass(prompt)
@@ -352,6 +363,10 @@ def _key_summary_or_error(serial: str):
 def _cmd_ring_show_key(args: argparse.Namespace) -> int:
     if _refuse_root("show-key"):
         return 1
+    if not _on_a_terminal():
+        return _error("`ring show-key` runs only in a terminal: its confirmation must be typed there and the "
+                      "keys are printed only there. Run it with neither its input nor its output redirected "
+                      "or piped.")
     serial = args.serial
     summary, failed = _key_summary_or_error(serial)
     if summary is None:
