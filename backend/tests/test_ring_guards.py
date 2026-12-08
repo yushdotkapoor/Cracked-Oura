@@ -436,6 +436,29 @@ def test_i_rows_outside_the_exports_range_are_kept_and_the_margin_is_14_hours(gu
     }
 
 
+def test_i_stale_rows_at_every_slice_edge_are_removed(guard_env, tmp_path, monkeypatch):
+    """
+    Phase 2 works in slices of consecutive stamps. With slices of three, a stale row lies before the first
+    stamp, between every two stamps (so also between the last stamp of one slice and the first of the next)
+    and after the last: all go, every kept row and a ring row at a slice edge stay.
+    """
+    from backend.src.ingestion.base import IngestionBase
+
+    monkeypatch.setattr(IngestionBase, "_DELETE_SLICE", 3)
+    kept = {T0 + timedelta(minutes=10 * i): (60 + i, "kept") for i in range(10)}
+    stale = {T0 + timedelta(minutes=10 * i + 5): (99, "stale") for i in range(-1, 10)}
+    run_import(tmp_path, Export(hr={**kept, **stale}))
+    assert len(dump("heart_rate")) == 21
+    ring_id = add_ring("AAA1", cutover_ms=1000, collided=1)
+    newer = Export(hr=kept)
+    edges = [T0 + timedelta(minutes=10 * i + 7) for i in (2, 5, 8)]  # after the last stamp of each slice
+    planted = plant_ring_rows(ring_id, newer, edges, [], [])
+
+    run_import(tmp_path, newer)
+    assert dump("heart_rate") == {**newer.expected()["heart_rate"], **planted["heart_rate"]}
+    assert decode_state(ring_id) == (1, 1000, 4)  # four slices, each removed a row: four requests
+
+
 # --- (g1), (g2): a failed import ---
 
 class FailAt:
