@@ -182,12 +182,12 @@ DEST_DIR=$(realpath -m -- "$dest_raw") || refuse "cannot resolve DEST $dest_raw.
 if is_within "$DEST_DIR" "$DATA_DIR"; then
     refuse "DEST ($DEST_DIR) is inside the data directory; choose a directory outside it."
 fi
-# Outside this repository, and outside every working tree of it (the development tree, the live
-# checkout of deploy/update-live.sh, other worktrees).
 # The script's real path: run through a symbolic link (say ~/bin/backup-data.sh), the link's directory
 # is not the repository.
 SCRIPT_PATH=$(realpath -e -- "${BASH_SOURCE[0]}") || refuse "cannot resolve the script's own path."
 REPO_DIR=$(realpath -e -- "$(dirname -- "$SCRIPT_PATH")/..") || refuse "cannot resolve the repository."
+# DEST lies outside this repository, and outside every working tree of it (the development tree, the
+# live checkout of deploy/update-live.sh, other worktrees).
 repo_trees=("$REPO_DIR")
 if command -v git >/dev/null 2>&1; then
     while IFS= read -r tree_line; do
