@@ -55,6 +55,61 @@ final class OSLogTests: XCTestCase {
         XCTAssertFalse(LogScrubber.scrub("wrote [47, 17, 45, 99]").contains("47, 17"))
     }
 
+    func testTheKeyIsRedactedInTheSpellingsItIsShownAndPrintedIn() {
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        let pairs = key.map { String(format: "%02x", $0) }
+        let fours = stride(from: 0, to: 16, by: 2).map { pairs[$0] + pairs[$0 + 1] }
+        let eights = stride(from: 0, to: 8, by: 2).map { fours[$0] + fours[$0 + 1] }
+        let cases = [
+            "key " + fours.joined(separator: " "),          // the eight groups of four shown to the owner
+            "key " + fours.joined(separator: "-"),
+            "key " + fours.joined(separator: "\t"),
+            "key " + fours.joined(separator: "  "),
+            "key " + pairs.joined(separator: "-"),
+            "key " + pairs.joined(separator: "."),
+            "key <" + eights.joined(separator: " ") + ">",  // Data's description
+            "key \(key)",                                   // [68, 49, 150, ...]
+            "key " + Data(key).base64EncodedString(),
+            "key=" + fours.joined(separator: "_") + ";",
+        ]
+        for line in cases {
+            let out = LogScrubber.scrub(line)
+            XCTAssertTrue(out.contains("<redacted>"), out)
+            for part in ["4431", "967d", "8bac", "68, 49", "150", "RDGW", "ZXQx"] {
+                XCTAssertFalse(out.contains(part), "\(part) left in: \(out)")
+            }
+            XCTAssertFalse(out.contains(where: { $0.isNumber }), "digits left in: \(out)")
+        }
+        XCTAssertEqual(LogScrubber.scrub("frame 2f112d0102 sent"), "frame <redacted> sent")
+        XCTAssertEqual(LogScrubber.scrub("wrote [47, 17, 45, 150]"), "wrote [<redacted>]")
+    }
+
+    func testWordsAndNumbersThatOnlyResembleBytesPass() {
+        for line in [
+            "x2f 11 2d",                    // the first group starts inside a word: two groups are left
+            "11 2d 2fold",                  // the third group runs on into a word
+            "wrote 20 of 40 frames in 1500 ms",
+            "batch 12 records 3400 bytes 17 ms",
+            "peripheralIdentifierChanged",  // long, but no digit
+            "http status 404 after 2500 ms",
+            "decoded 12345678 ticks",       // eight digits and no letter: a number
+            "state fadedcab",               // seven hex letters: a word
+            "id 6F1C2A34-9B7E-4C1D-8A2F-0123456789AB done",
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testTheCutComesAfterTheScrubbing() {
+        // 490 characters, then the key: a cut made first would leave ten of its digits standing.
+        let line = String(repeating: "x", count: 490) + "4431967d8bacc2659743142b68391d9a"
+        let out = LogScrubber.scrub(line)
+        XCTAssertFalse(out.contains("4431"), out)
+        XCTAssertEqual(out, String(repeating: "x", count: 490) + "<redacted>")
+        let padded = String(repeating: "y ", count: 248) + "4431 967d 8bac c265 9743 142b 6839 1d9a"
+        XCTAssertFalse(LogScrubber.scrub(padded).contains("4431"))
+    }
+
     func testLineBreaksAndLength() {
         XCTAssertEqual(LogScrubber.scrub("a\nb\r\nc"), "a b  c")
         let long = String(repeating: "x", count: 5000)
