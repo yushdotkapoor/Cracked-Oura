@@ -321,8 +321,9 @@ def import_retry_status(now_ms: int) -> dict:
 
 def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
     """
-    Removes every unfinished `.part` file and every copy made more than 30 days ago, except `keep` (the
-    file an import was asked to read). Runs at service start and at the start of every import.
+    Removes every unfinished `.part` file, every copy made more than 30 days ago and every copy made before
+    the last completed import (its removal failed or was cut short when that import completed), except
+    `keep` (the file an import was asked to read). Runs at service start and at the start of every import.
     """
     directory = _import_retry_dir()
     try:
@@ -330,7 +331,11 @@ def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
     except OSError:
         return
     keep_real = os.path.realpath(keep) if keep else None
-    old = {c[2].name for c in _retry_copies() if now_ms - c[0] > IMPORT_RETRY_MAX_AGE_MS}
+    last = import_retry_last_completed_ms()
+    old = {
+        c[2].name for c in _retry_copies()
+        if now_ms - c[0] > IMPORT_RETRY_MAX_AGE_MS or (last is not None and c[0] < last)
+    }
     for entry in entries:
         if not (entry.name.endswith(_PART_SUFFIX) or entry.name in old):
             continue
@@ -366,9 +371,12 @@ def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
 
 
 def _import_completed(now_ms: int) -> None:
-    """A completed import holds the full history: every kept copy goes, and the time is recorded."""
-    directory = _import_retry_dir()
-    _clear_dir(directory)
+    """
+    A completed import holds the full history: first the time is recorded, then every kept copy goes
+    (amendment 16 D-1 point 3). A removal that fails is logged and ignored, and one cut short by a killed
+    process leaves copies made before the recorded time: they are refused as older than the last import and
+    the next expiry pass removes them.
+    """
     path = _import_state_path()
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -382,6 +390,10 @@ def _import_completed(now_ms: int) -> None:
     except OSError as e:
         # The import itself is complete and committed; only the second guard against an old copy is weaker.
         logger.error("Could not record the completed import in %s: %s", path.name, e)
+    try:
+        _clear_dir(_import_retry_dir())  # logs and skips an entry it cannot remove
+    except OSError as e:  # the directory itself cannot be listed: the import is still complete
+        logger.warning("Could not remove the kept import copies: %s", e)
 
 
 def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure: bool = True) -> None:
