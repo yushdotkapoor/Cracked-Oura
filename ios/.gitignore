@@ -1,0 +1,6 @@
+# SwiftPM build products of the app package, and what XcodeGen writes (ios/project.yml).
+App/.build/
+App/.swiftpm/
+App/Package.resolved
+App/Info.plist
+*.xcodeproj/
