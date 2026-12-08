@@ -1,0 +1,428 @@
+"""
+Device tokens for the ring upload API (design B1).
+
+A token is `cor1_` + id + `_` + secret: the id is 8 random lowercase hex characters, the secret is
+`secrets.token_urlsafe(32)` (43 base64url characters, which may themselves contain `_` and `-`). The
+clear token exists only in the return value of `create_device`; the file keeps its SHA-256.
+
+`<data_dir>/ring_devices.json`, mode 0600, separate from auth.json:
+
+    {"version": 1, "devices": {"<id>": {"name", "scope": "ring", "token_sha256", "cert_sha1",
+                                        "created_at", "first_used_at", "revoked_at"}}}
+
+Every write is a read-modify-write under an exclusive `flock` on `<file>.lock` (and a module lock for
+threads of this process): temporary file, fsync, chmod 0600, `os.replace`, directory fsync. Reads are
+cached by the file's stat and need no lock, because a write replaces the file in one step.
+
+`verify` runs on the server's event loop, so it never waits for a lock: recording a first use gives up
+when another thread or process is writing, and is tried again on the next request.
+
+A file that has an unexpected shape fails closed: no token verifies, and no write replaces it (the
+owner repairs or removes it by hand). A read that fails (for example too many open files) refuses
+that request only; it is not remembered.
+
+The data directory is the one holding the database this process opened (`database.BASE_DIR`), like
+the role marker (ring/role.py).
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
+
+from . import role
+
+logger = logging.getLogger("RingDevices")
+
+FILE_NAME = "ring_devices.json"
+TOKEN_PREFIX = "cor1_"
+SCOPE = "ring"
+VERSION = 1
+
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_ID_RE = re.compile(r"[0-9a-f]{8}")
+_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_CERT_SHA1_RE = re.compile(r"[0-9A-Fa-f]{40}")
+_TOKEN_LENGTH = len(TOKEN_PREFIX) + 8 + 1 + 43
+_ENTRY_KEYS = frozenset({"name", "scope", "token_sha256", "cert_sha1", "created_at", "first_used_at", "revoked_at"})
+
+_T = TypeVar("_T")
+
+# Serialises the read-modify-writes of this process; the flock serialises them across processes.
+_write_lock = threading.Lock()
+# Guards _cache only, so a reader never waits for a write in progress.
+_cache_lock = threading.Lock()
+_cache: Dict[str, Any] = {"key": None, "data": None}
+
+
+class DeviceError(ValueError):
+    """A device cannot be created or changed. The message is safe to show and holds no secret."""
+
+
+class DeviceFileError(DeviceError):
+    """ring_devices.json cannot be read or has an unexpected shape; it is left as it is."""
+
+
+class _Busy(Exception):
+    """Another thread or process holds the write lock, and the caller chose not to wait."""
+
+
+# --- Paths and time ------------------------------------------------------------------------------
+
+def _data_dir() -> Path:
+    from .. import database  # late import: the data dir is resolved when the database module loads
+
+    return Path(database.BASE_DIR)
+
+
+def _path() -> Path:
+    return _data_dir() / FILE_NAME
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _sha256_hex(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# --- Reading -------------------------------------------------------------------------------------
+
+def _empty_state() -> Dict[str, Any]:
+    return {"version": VERSION, "devices": {}}
+
+
+def _valid_state(data: Any) -> bool:
+    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("devices"), dict):
+        return False
+    for device_id, entry in data["devices"].items():
+        if not isinstance(device_id, str) or not isinstance(entry, dict) or not _ENTRY_KEYS <= entry.keys():
+            return False
+    return True
+
+
+def _stat_key(path: Path, st: os.stat_result) -> tuple:
+    return (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
+    """The state in `raw`; DeviceFileError when it is not UTF-8 JSON of the expected shape."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
+    if not _valid_state(data):
+        raise DeviceFileError(f"{path} does not have the expected structure.")
+    return data
+
+
+def _parse_file(path: Path) -> Dict[str, Any]:
+    """The state in `path`; DeviceFileError when it cannot be read or has an unexpected shape."""
+    try:
+        raw = _read_bytes(path)
+    except OSError as e:
+        raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
+    return _parse_bytes(raw, path)
+
+
+def _load() -> Optional[Dict[str, Any]]:
+    """
+    The state, re-read only when the file's stat changed; None when the file is unreadable or
+    malformed (nothing verifies then). A missing file is an empty state. Do not mutate the result.
+
+    A malformed file is remembered under its stat (its content cannot change without the stat
+    changing). A failed read is not: the next call tries again.
+    """
+    path = _path()
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return _empty_state()
+    except OSError as e:
+        logger.error("%s cannot be read (%s); this request is refused.", path, e.__class__.__name__)
+        return None
+    key = _stat_key(path, st)
+    with _cache_lock:
+        if _cache["key"] == key:
+            return _cache["data"]
+    try:
+        raw = _read_bytes(path)
+    except OSError as e:
+        logger.error("%s cannot be read (%s); this request is refused.", path, e.__class__.__name__)
+        return None
+    try:
+        data: Optional[Dict[str, Any]] = _parse_bytes(raw, path)
+    except DeviceFileError as e:
+        logger.error("%s No device token is accepted until it is repaired.", e)
+        data = None
+    with _cache_lock:
+        _cache["key"], _cache["data"] = key, data
+    return data
+
+
+# --- Writing -------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
+    """
+    An exclusive lock on `<path>.lock`, held until the block ends. With `wait` it blocks while another
+    holds it; without, it raises _Busy at once.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if wait:
+                raise
+            raise _Busy() from None
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Temporary file, fsync, chmod 0600, os.replace, directory fsync."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    if hasattr(os, "O_DIRECTORY"):
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+
+def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) -> _T:
+    """
+    Read-modify-write under both locks. `fn` changes the state it is given in place and returns
+    (result, changed); the file is written only when it changed. A missing file starts empty; an
+    unreadable or malformed one raises DeviceFileError and is not touched. Without `wait`, raises
+    _Busy instead of waiting for either lock.
+    """
+    path = _path()
+    if not _write_lock.acquire(blocking=wait):
+        raise _Busy()
+    try:
+        with _file_lock(path, wait):
+            data = _parse_file(path) if path.exists() else _empty_state()
+            result, changed = fn(data)
+            if changed:
+                _write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                key = _stat_key(path, path.stat())
+                with _cache_lock:
+                    _cache["key"], _cache["data"] = key, data
+            return result
+    finally:
+        _write_lock.release()
+
+
+# --- Public helpers ------------------------------------------------------------------------------
+
+def _check_name(name: Any) -> str:
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        raise DeviceError("A device name is 1 to 32 characters: a-z, 0-9 and '-', not starting with '-'.")
+    return name
+
+
+def _check_cert_sha1(cert_sha1: Any) -> Optional[str]:
+    if cert_sha1 is None:
+        return None
+    if not isinstance(cert_sha1, str) or not _CERT_SHA1_RE.fullmatch(cert_sha1):
+        raise DeviceError("cert_sha1 is the certificate's SHA-1 fingerprint: 40 hex characters, no colons.")
+    return cert_sha1.lower()
+
+
+def create_device(name: str, cert_sha1: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Adds a device and returns (id, token). This is the only time the token exists in clear.
+
+    The name must be unique among all devices, revoked ones included, so `revoke_device(name)` is
+    never ambiguous. The instance role decides (A5): no marker refuses, "live" requires `cert_sha1`.
+    Raises DeviceError (DeviceFileError when the file is unreadable) and then changes nothing.
+    """
+    name = _check_name(name)
+    cert = _check_cert_sha1(cert_sha1)
+    current_role = role.read_role()
+    if current_role is None:
+        raise DeviceError("The instance role is not set; run `cli ring init-role` first.")
+    if current_role == "live" and cert is None:
+        raise DeviceError("On a live instance a device needs its certificate's SHA-1 fingerprint.")
+
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[str, str], bool]:
+        devices = data["devices"]
+        if any(entry.get("name") == name for entry in devices.values()):
+            raise DeviceError(f"A device named {name!r} already exists.")
+        device_id = secrets.token_hex(4)
+        while device_id in devices:
+            device_id = secrets.token_hex(4)
+        token = f"{TOKEN_PREFIX}{device_id}_{secrets.token_urlsafe(32)}"
+        devices[device_id] = {
+            "name": name,
+            "scope": SCOPE,
+            "token_sha256": _sha256_hex(token),
+            "cert_sha1": cert,
+            "created_at": _utc_now_iso(),
+            "first_used_at": None,
+            "revoked_at": None,
+        }
+        return (device_id, token), True
+
+    return _mutate(apply)
+
+
+def list_devices() -> List[Dict[str, Any]]:
+    """
+    Every device, sorted by name: id, name, scope, cert_sha1, created_at, first_used_at, revoked_at and
+    revoked (bool). Never the token hash. Read through the stat cache. Raises DeviceFileError when the
+    file cannot be read or is malformed.
+    """
+    data = _load()
+    if data is None:
+        raise DeviceFileError(f"{_path()} cannot be read or does not have the expected structure.")
+    out = []
+    for device_id, entry in data["devices"].items():
+        out.append({
+            "id": device_id,
+            "name": entry["name"],
+            "scope": entry["scope"],
+            "cert_sha1": entry["cert_sha1"],
+            "created_at": entry["created_at"],
+            "first_used_at": entry["first_used_at"],
+            "revoked_at": entry["revoked_at"],
+            "revoked": entry["revoked_at"] is not None,
+        })
+    out.sort(key=lambda d: d["name"])
+    return out
+
+
+def revoke_device(name: str) -> bool:
+    """
+    Revokes the device with this name: True when it is revoked (also when it already was; the first
+    revocation time is kept), False when no device has that name. The entry stays in the file.
+    """
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        return False
+
+    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+        for entry in data["devices"].values():
+            if entry.get("name") == name:
+                if entry.get("revoked_at") is None:
+                    entry["revoked_at"] = _utc_now_iso()
+                    return True, True
+                return True, False
+        return False, False
+
+    return _mutate(apply)
+
+
+def _parse_token(token: Any) -> Optional[str]:
+    """The device id of a well-formed token, else None."""
+    if not isinstance(token, str) or len(token) != _TOKEN_LENGTH or not token.startswith(TOKEN_PREFIX):
+        return None
+    device_id, sep, secret = token[len(TOKEN_PREFIX):].partition("_")
+    if sep != "_" or not _ID_RE.fullmatch(device_id) or not _SECRET_RE.fullmatch(secret):
+        return None
+    return device_id
+
+
+def _entry_accepts(entry: Any, token: str, fingerprint_header: Optional[str]) -> bool:
+    if not isinstance(entry, dict) or entry.get("scope") != SCOPE or entry.get("revoked_at") is not None:
+        return False
+    expected = entry.get("token_sha256")
+    if not isinstance(expected, str):
+        return False
+    if not hmac.compare_digest(_sha256_hex(token).encode("ascii"), expected.encode("utf-8")):
+        return False
+    cert = entry.get("cert_sha1")
+    if cert is None:
+        return True
+    if not isinstance(cert, str) or not _CERT_SHA1_RE.fullmatch(cert) or not isinstance(fingerprint_header, str):
+        return False  # a malformed stored fingerprint binds the token to nothing, so nothing matches
+    return hmac.compare_digest(fingerprint_header.strip().lower().encode("utf-8"), cert.lower().encode("utf-8"))
+
+
+def verify(token: str, fingerprint_header: Optional[str]) -> Optional[str]:
+    """
+    The device id when `token` is a valid, unrevoked device token and, if the device is bound to a
+    certificate, `fingerprint_header` (X-Client-Fingerprint) names that certificate (case-insensitive).
+    None otherwise. The first success records `first_used_at`.
+    """
+    device_id = _parse_token(token)
+    if device_id is None:
+        return None
+    data = _load()
+    if data is None:
+        return None
+    entry = data["devices"].get(device_id)
+    if not _entry_accepts(entry, token, fingerprint_header):
+        return None
+    if entry.get("first_used_at") is None:
+        return _record_first_use(device_id, token, fingerprint_header)
+    return device_id
+
+
+def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[str]) -> Optional[str]:
+    """Sets first_used_at under the locks, after checking the token again against the file as it is now."""
+    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+        entry = data["devices"].get(device_id)
+        if not _entry_accepts(entry, token, fingerprint_header):
+            return False, False  # revoked (or changed) since the cached read
+        if entry.get("first_used_at") is not None:
+            return True, False
+        entry["first_used_at"] = _utc_now_iso()
+        return True, True
+
+    try:
+        accepted = _mutate(apply, wait=False)
+    except _Busy:
+        # Someone is writing the file. The cached read accepted the token, as it would have a moment
+        # earlier; the first use is recorded on a later request.
+        return device_id
+    except DeviceFileError:
+        return None
+    except OSError as e:
+        # The token is valid; only the bookkeeping failed. It is tried again on the next request.
+        logger.error("Could not record the first use of device %s (%s).", device_id, e.__class__.__name__)
+        return device_id
+    return device_id if accepted else None
+
+
+def _reset_for_tests() -> None:
+    """Forgets the cached state (the conftest removes the file itself)."""
+    with _cache_lock:
+        _cache["key"], _cache["data"] = None, None
