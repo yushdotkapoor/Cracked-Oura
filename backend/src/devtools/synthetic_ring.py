@@ -41,11 +41,17 @@ Options (integer options are night indexes; reading of the design, where it leav
   uploaded by the next sync, in storage order.
 - `stalls`: the counter stops for 45 to 90 minutes during the day before that night and then continues from where it
   stopped [no record is written while it is stopped, so every record keeps a unique identity].
-  KNOWN LIMIT: the design's clock rule cannot date the records written before a stall to their true_unix_ms. Those
-  written after the last 0x85 or 0x42 before the stall (up to ten minutes of them) bind forward to the first anchor
-  after it (amendment 1, E1-2: the counter barely moved, so nothing fails the "between" test) and are dated late by
-  the stall's length. The truth stays the simulated instant. Pipeline tests must not compare the dated records of a
-  series with `stalls` to the truth.
+  KNOWN LIMIT (amendment 15, "G-1 (generator)"): the design's clock rule (amendment 3, C3-E1) cannot date the
+  records written shortly before a stall to their true_unix_ms. The anchors after the stall form a new segment,
+  later by the stall's length; the counter is continuous across the stall, so the batch's run of anchors touches
+  both segments, and a bound record takes the later segment wherever rule 3 allows it: back to 30 minutes before
+  the last anchor written before the stall, on the later segment's clock. So the records of the stall's length plus
+  30 to 40 minutes before the stall are dated late by the stall's length. Measured with ring/clock.py as built:
+  seed 7 from 2026-01-05T12:00Z, 6 nights, `stalls=(2,)`: 308 of 27,626 records, those of the last 92.8 minutes,
+  are 53.7 minutes late and every other record is exact; `stalls=(1, 4)`: 275 and 367 records (82.5 and 110.7
+  minutes), late by 46.7 and 77.2 minutes; over 80 stalls of 40 other seeds: 255 to 422 records over 76 to 127
+  minutes, always the stall's length plus 29.8 to 39.6 minutes. The truth stays the simulated instant. Pipeline
+  tests must not compare the dated records of a series with `stalls` to the truth.
 - `tz_changes`: (night, zone): the wearer is in that zone from that night on. The phone records the tz_log entry 5 to
   25 minutes after the previous sync [the first time the app runs after landing]; the night is 23:00 in the new zone.
 - `dst_fallback`: [a check, not a change: some night must span a fall-back transition of its zone, both copies of the
@@ -83,8 +89,10 @@ Truth
   more (awake epochs sum to at least 30, the others to at most 15); `skin_plateau_c`, the night's plateau: the
   linear 0.95 quantile (as raw_metrics takes it) of the night's 0x75 values, and also of its 0x46 skin values (the
   largest value of each 0x46). In each stream the median is below it and the maximum above it: a ramp from 1.2 to
-  2.5 C below over the first 30 to 70 minutes, then dips and a few peaks of up to 0.3 C, with 55 to 75 % of the
-  values below the plateau and 1 to n // 100 above it. The repeated-local-time rule of D3 is not applied.
+  2.5 C below over the first 30 to 70 minutes, then dips and a few peaks of up to 0.3 C. Of a stream's n values,
+  n * 55 // 100 to n * 75 // 100 are below the plateau (measured over 384 streams: 54.8 % to 75.0 %; the floor
+  takes the lower end just under 55 %) and 1 to n // 100 above it. The repeated-local-time rule of D3 is not
+  applied.
 - `hr_bins`: the heart rate F2 puts in each 5-minute UTC bin (key: the bin start, aware UTC): the 0x5d HR by night
   (one pair per bin) and half_up(60000 / median kept interval) by day, where the kept intervals of each 0x80 record have
   an exact median by construction. The repeated-local-time rule of D3 is not applied.
@@ -630,9 +638,10 @@ def _skin_values(curve: tuple[int, int, int, int], times: Sequence[int], rng: ra
     """
     One stream's skin values at `times` (sorted, all in the night): the ramp, then the plateau with dips below it and
     a few peaks above it. The counts are fixed so that the linear 0.95 quantile is the plateau exactly while the
-    median is below it and the maximum above it: with n values, `below` (ramp and dips) is 55 to 75 % of n, more than
-    half and at most the quantile's lower index, and `above` is 1 to n // 100, fewer than the values past its upper
-    index. That holds for n >= 27; a night has at least 390 values in each stream.
+    median is below it and the maximum above it: with n values, `below` (ramp and dips) is n * 55 // 100 to
+    n * 75 // 100 (so 54.8 % to 75.0 % of n as measured, not a full 55 % at the low end), more than half and at most
+    the quantile's lower index, and `above` is 1 to n // 100, fewer than the values past its upper index. That holds
+    for n >= 27; a night has at least 390 values in each stream.
     """
     plateau, drop, ramp_end, bed = curve
     n = len(times)
@@ -933,17 +942,17 @@ def _order(upload_after: Sequence[int]) -> list[int]:
                              "only wait for a later one (a step back is how a cycle or a lost session arises)")
     order: list[int] = []
     waiting: dict[int, list[int]] = {}
-
-    def emit(j: int) -> None:
-        order.append(j)
-        for w in waiting.pop(j, []):
-            emit(w)
-
     for j, after in enumerate(upload_after):
-        if after == j:
-            emit(j)
-        else:
+        if after != j:
             waiting.setdefault(after, []).append(j)
+            continue
+        # j, then the sessions waiting for it in list order, each followed at once by those waiting for it.
+        # A stack and not recursion: a chain of waits can be as long as the list.
+        stack = [j]
+        while stack:
+            k = stack.pop()
+            order.append(k)
+            stack.extend(reversed(waiting.pop(k, [])))
     return order
 
 
