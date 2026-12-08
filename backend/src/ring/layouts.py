@@ -332,7 +332,11 @@ def encode_time_anchor(unix_s: int, tz_byte: Optional[int] = 0, tag: int = TAG_T
 
 def encode_temperatures(values: Iterable[float], tag: int = TAG_TEMPERATURE) -> bytes:
     """
-    The body of a 0x46 or 0x75 record: each value in degrees Celsius, rounded to the nearest 0.01, as i16 LE.
+    The body of a 0x46 or 0x75 record: each value in degrees Celsius as i16 LE centi-degrees.
+
+    Each value becomes round(value * 100): the nearest centi-degree, ties to even, and the float error of the
+    multiplication is kept (36.125 gives 36.12 by the tie rule; 0.285 gives 0.28 because 0.285 * 100 is
+    28.4999...). Pass values on the 0.01 grid for an exact round trip through decode_record.
 
     Any value that fits an i16 of centi-degrees (-327.68 to 327.67) is accepted, including values the
     decoder rejects as implausible.

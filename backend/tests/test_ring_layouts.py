@@ -268,7 +268,10 @@ def test_temperature_open_oura_seven_value_vector(tag, cls):
 
 @pytest.mark.parametrize("tag, cls", TEMPERATURE_TAGS)
 def test_temperature_open_oura_single_value_vector(tag, cls):
-    # open_oura events.rs:1305-1309
+    # open_oura events.rs:1305-1309. The reference labels this body temp_period (events.rs:1306), which is tag
+    # 0x69 (events.rs:938) and is left undecoded by design v3; the design's I2 lists the vector under 0x46. The
+    # layout is identical for 0x46, 0x69 and 0x75 (one dispatch arm at events.rs:85), so the body is used here as
+    # a 0x46 and a 0x75 vector.
     assert decode_record(tag, H("6c0d")) == cls(celsius=(34.36,))
 
 
