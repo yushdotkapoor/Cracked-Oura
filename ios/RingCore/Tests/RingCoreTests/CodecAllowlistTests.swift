@@ -222,6 +222,36 @@ final class CodecAllowlistTests: XCTestCase {
         assertRefused(hex("2410") + [UInt8](repeating: 0x11, count: 16), Self.pairing())
     }
 
+    /// Second line of defence (Project Agent ruling on the WP5a review): the install frame is refused when
+    /// `install_state` is "refused", in every context, even with every other condition of the row met; every
+    /// other install state leaves the row as it was.
+    func testInstallRefusedAfterARefusalInEveryContext() {
+        let frame = hex("2410") + Self.key
+        for state in [InstallState.none, .sent, .acked, .refused, .unknown] {
+            for attempts in 0 ... 2 {
+                for evidence in ["A", "B"] {
+                    var wizard = Self.readyWizard()
+                    wizard.installState = state
+                    wizard.installAttempts = attempts
+                    wizard.resetEvidence = evidence
+                    let label = "\(state), attempts \(attempts), evidence \(evidence)"
+                    XCTAssertEqual(allowed(frame, Self.pairing(wizard)), state != .refused, "from PairingFlow, \(label)")
+                    // The other contexts refuse the install whatever the state, so also when refused.
+                    assertRefused(frame, SendContext(inPairing: false, wizard: wizard), "wizard without inPairing, \(label)")
+                }
+            }
+        }
+        assertRefused(frame, Self.sync, "in a sync")
+        assertRefused(frame, Self.pairing(nil), "in the wizard with no wizard state")
+        // The refusal does not leak into the other rows: the probe and the read-only frames stay allowed
+        // with a refused wizard, and the authentication frame stays refused there (G3-1).
+        var refused = Self.readyWizard()
+        refused.installState = .refused
+        XCTAssertTrue(allowed(hex("0c00"), Self.pairing(refused)))
+        XCTAssertTrue(allowed(hex("0803000000"), Self.pairing(refused)))
+        assertRefused(hex("2f112d") + [UInt8](repeating: 0x5a, count: 16), Self.pairing(refused), "authenticate after a refusal")
+    }
+
     func testInstallAcceptedForEveryAllowedAttemptAndEvidence() {
         for attempts in 0 ... 2 {
             for evidence in ["A", "B"] {

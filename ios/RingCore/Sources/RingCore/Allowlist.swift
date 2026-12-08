@@ -38,10 +38,14 @@ public enum Allowlist {
             guard inWizard else { return true }
             return context.wizard?.installState == .acked
         case 18 where bytes.starts(with: [0x24, 0x10]):
-            // Install the key: only from PairingFlow, with every condition of the row.
+            // Install the key: only from PairingFlow, with every condition of the row. A second line of
+            // defence (Project Agent ruling on the WP5a review): never after the ring refused an install
+            // (`install_state` "refused"), because G1 allows no further install or authentication then; only
+            // "Start over" clears that state.
             guard context.inPairing, let w = context.wizard else { return false }
             let key = Array(bytes[2...])
-            return w.escrowConfirmed
+            return w.installState != .refused
+                && w.escrowConfirmed
                 && w.offlineCopyConfirmed
                 && w.bondProven
                 && (w.resetEvidence == "A" || w.resetEvidence == "B")
