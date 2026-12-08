@@ -103,11 +103,24 @@ def _empty_state() -> Dict[str, Any]:
     return {"version": VERSION, "devices": {}}
 
 
+_STRING_FIELDS = ("name", "scope", "token_sha256", "created_at")
+_NULLABLE_STRING_FIELDS = ("cert_sha1", "first_used_at", "revoked_at")
+
+
 def _valid_state(data: Any) -> bool:
+    """
+    True when `data` has the shape of the file and every field of every entry has its type: a string,
+    or for cert_sha1, first_used_at and revoked_at a string or null. Anything else is a malformed file
+    (fail closed), so no reader ever meets, say, a name that is a number.
+    """
     if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("devices"), dict):
         return False
     for device_id, entry in data["devices"].items():
         if not isinstance(device_id, str) or not isinstance(entry, dict) or not _ENTRY_KEYS <= entry.keys():
+            return False
+        if not all(isinstance(entry[field], str) for field in _STRING_FIELDS):
+            return False
+        if not all(entry[field] is None or isinstance(entry[field], str) for field in _NULLABLE_STRING_FIELDS):
             return False
     return True
 
@@ -178,13 +191,17 @@ def _load() -> Optional[Dict[str, Any]]:
 # --- Writing -------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
+def file_lock(path: Path, wait: bool = True) -> Iterator[None]:
     """
     An exclusive lock on `<path>.lock`, held until the block ends. With `wait` it blocks while another
-    holds it; without, it raises _Busy at once.
+    holds it; without, it raises _Busy at once. Each file has its own lock file; ring/keys.py uses this
+    for ring_keys.json.
+
+    The lock file is opened with O_NOFOLLOW: a symbolic link in its place raises OSError (ELOOP), and
+    whatever it points to is neither created nor opened.
     """
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         try:
             if os.name == "nt":
@@ -204,8 +221,8 @@ def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
         os.close(fd)  # closing the descriptor releases the lock
 
 
-def _write_private(path: Path, text: str) -> None:
-    """Temporary file, fsync, chmod 0600, os.replace, directory fsync."""
+def write_private(path: Path, text: str) -> None:
+    """Temporary file, fsync, chmod 0600, os.replace, directory fsync. Used by ring/keys.py as well."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -227,6 +244,11 @@ def _write_private(path: Path, text: str) -> None:
                 os.close(dir_fd)
 
 
+# The names these helpers had before ring/keys.py shared them.
+_file_lock = file_lock
+_write_private = write_private
+
+
 def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) -> _T:
     """
     Read-modify-write under both locks. `fn` changes the state it is given in place and returns
@@ -238,11 +260,11 @@ def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) 
     if not _write_lock.acquire(blocking=wait):
         raise _Busy()
     try:
-        with _file_lock(path, wait):
+        with file_lock(path, wait):
             data = _parse_file(path) if path.exists() else _empty_state()
             result, changed = fn(data)
             if changed:
-                _write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
                 key = _stat_key(path, path.stat())
                 with _cache_lock:
                     _cache["key"], _cache["data"] = key, data

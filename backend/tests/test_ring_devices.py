@@ -323,6 +323,93 @@ def test_an_unreadable_file_fails_closed_and_is_not_overwritten(scratch, content
     assert _file(scratch).read_bytes() == content
 
 
+def _valid_entry(**changes) -> dict:
+    entry = {
+        "name": "phone", "scope": "ring", "token_sha256": "0" * 64, "cert_sha1": None,
+        "created_at": "2027-01-01T00:00:00+00:00", "first_used_at": None, "revoked_at": None,
+    }
+    entry.update(changes)
+    return entry
+
+
+@pytest.mark.parametrize("field, value", [
+    ("name", 7), ("name", None), ("name", ["phone"]),
+    ("scope", None), ("token_sha256", 0), ("created_at", None),
+    ("cert_sha1", 5), ("first_used_at", 1), ("revoked_at", False), ("revoked_at", {}),
+])
+def test_a_wrongly_typed_entry_is_a_malformed_file(scratch, field, value):
+    """A hand-edited file: every reader and writer refuses it with DeviceFileError, never another error."""
+    device_id, token = devices.create_device("phone")
+    data = _read(scratch)
+    data["devices"]["abcd1234"] = _valid_entry(**{"name": "other", field: value})
+    content = json.dumps(data).encode()
+    _file(scratch).write_bytes(content)
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
+    assert devices.verify(token, None) is None
+    with pytest.raises(devices.DeviceFileError):
+        devices.create_device("third")
+    with pytest.raises(devices.DeviceFileError):
+        devices.revoke_device("phone")
+    assert _file(scratch).read_bytes() == content
+
+
+def test_a_name_that_is_a_number_does_not_break_list_devices(scratch):
+    """
+    Two entries, one with an integer name: sorting by name used to raise TypeError, which
+    auth.request_device (it catches DeviceFileError only) would have let through.
+    """
+    devices.create_device("phone")
+    data = _read(scratch)
+    data["devices"]["abcd1234"] = _valid_entry(name=7)
+    _file(scratch).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
+
+
+def test_the_valid_entry_used_above_is_accepted(scratch):
+    """The entry the malformed-file tests start from is itself valid, so each of them tests one field."""
+    _file(scratch).write_text(json.dumps({"version": 1, "devices": {"abcd1234": _valid_entry()}}), encoding="utf-8")
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
+
+
+# --- the lock file ---------------------------------------------------------------------------------
+
+def test_a_symlink_in_place_of_the_lock_file_is_not_followed(scratch, tmp_path):
+    device_id, token = devices.create_device("phone")
+    lock = Path(str(_file(scratch)) + ".lock")
+    assert lock.is_file() and not lock.is_symlink()
+    target = tmp_path / "elsewhere" / "planted"
+    target.parent.mkdir()
+    lock.unlink()
+    lock.symlink_to(target)
+    try:
+        before = _file(scratch).read_bytes()
+        with pytest.raises(OSError) as raised:
+            devices.revoke_device("phone")
+        assert raised.value.errno == errno.ELOOP
+        with pytest.raises(OSError):
+            devices.create_device("other")
+        # The first use cannot be recorded, but the token is valid: it verifies, and nothing is created.
+        assert devices.verify(token, None) == device_id
+        assert not target.exists() and list(target.parent.iterdir()) == []
+        assert lock.is_symlink()
+        assert _file(scratch).read_bytes() == before
+    finally:
+        lock.unlink()  # the ring_env fixture removes the data files, not the lock files
+
+
+def test_the_old_private_names_still_work(scratch):
+    assert devices._file_lock is devices.file_lock
+    assert devices._write_private is devices.write_private
+    path = Path(scratch.data_dir) / "scratch-file.json"
+    with devices._file_lock(path):
+        devices._write_private(path, "{}\n")
+    assert path.read_text() == "{}\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.unlink()
+    Path(str(path) + ".lock").unlink()
+
+
 # --- list and revoke -------------------------------------------------------------------------------
 
 def test_list_devices_never_shows_the_token_hash(env):
