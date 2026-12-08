@@ -17,13 +17,17 @@ instant with the microseconds dropped (E2), so it is floored to the second. Dura
 
 Readings come back in UTC order. Where two rows of one table have the same local timestamp (a clock going
 back, a westward zone change, two samples in one second), only the first in UTC order is returned (D3 item
-2), so the pipeline's `ON CONFLICT DO NOTHING` meets only rows of other sources.
+2). So derive removes ring-against-ring repeats before the pipeline sees them: its `ON CONFLICT DO NOTHING`
+meets only rows of other sources, and `collided_rows` counts only clashes with export rows or another ring's
+rows (design v3 amendment 4, N7).
 
 Readings of F2 that the text leaves open, and the choice made here (each is one constant or one function):
 
 - UTC order ties: samples are ordered by (unix_ms, record_id, then sample index in the record).
-- time_in_bed = floor((end_ms - start_ms) / 1000): whole seconds of the UTC duration (`_time_in_bed_s`). So the
-  20-minute, 20-hour and 3-hour thresholds agree whether read in milliseconds or in time_in_bed.
+- time_in_bed = floor(end_ms / 1000) - floor(start_ms / 1000): the difference of the stored, floored bounds
+  (`_time_in_bed_s`; amendment 4, N6), so it always equals the stored end minus the stored start. The long_sleep
+  test (3 h) and efficiency use it. Whether a session exists stays on milliseconds: the 20-minute and 20-hour
+  drops and the merge. So a window 1 ms short of 3 h is long_sleep when its bounds floor 10,800 s apart.
 - Session id: `ring-<serial>-<floor(start_ms / 1000)>`.
 - The 20-minute and 20-hour drops of rule 2 apply to each window before merging; a dropped window takes no
   part in rule 3. A window whose bound `convert_ds` cannot date (None) is dropped.
@@ -42,13 +46,15 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
 - The session dict holds every sleep_session column; the ones F2 does not set (and low_battery_alert) are
   None. Datetimes are naive local datetimes and `day` a date; the stored text format is the writer's.
 
-The `interval` argument is specified by design v3 amendment 2, B-F3 and B-I1 (/tmp/ring-design/design-v3-amend2.md):
-`(cutover_utc_ms, end_utc_ms or None)`. A row is kept only when its own UTC instant t has `cutover <= t` and
-(end is None or `t < end`): a session by its start (F2 rule 4), a temperature or battery row by its sample's
-instant, a heart-rate row by the start of its bin, and a 0x5d pair by its stamped instant (a pair that fails
-appears neither in a heart-rate bin nor in a session's hr_data and hrv_data). None filters nothing. The
-record-level guard of E1 runs before derive, in the pipeline. 0x80 beats and 0x47 records have no instant of their
-own in B-F3: a beat counts in its bin and a motion record in its session whatever its own time.
+The `interval` argument is specified by design v3 amendment 2, B-F3 and B-I1, as corrected by amendment 3, C3-F5
+(/tmp/ring-design/design-v3-amend2.md, design-v3-amend3.md): `(cutover_utc_ms, end_utc_ms or None)`. A row is
+kept only when its own UTC instant t has `cutover <= t` and (end is None or `t < end`). A 0x5d pair is judged
+first, by its stamped instant (a pair that fails appears neither in a heart-rate bin nor in a session's hr_data
+and hrv_data); a heart-rate row is then judged by the start of its bin, so a pair that passes while its bin start
+fails stays in the session's series and writes no heart-rate row. A session is judged by its start (F2 rule 4,
+after merging), a temperature or battery row by its sample's instant. None filters nothing. The record-level guard
+of E1 runs before derive, in the pipeline. 0x80 beats and 0x47 records have no instant of their own in B-F3: a
+beat counts in its bin and a motion record in its session whatever its own time.
 """
 from __future__ import annotations
 
@@ -304,8 +310,8 @@ def _merge_windows(windows: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _time_in_bed_s(start_ms: int, end_ms: int) -> int:
-    """Whole seconds of the UTC duration."""
-    return (end_ms - start_ms) // 1000
+    """The stored end minus the stored start, both floored to the second (amendment 4, N6)."""
+    return end_ms // 1000 - start_ms // 1000
 
 
 def _in_window(times: Sequence[int], start_ms: int, end_ms: int) -> slice:

@@ -1,5 +1,6 @@
 # Tests for backend/src/ring/derive.py (design v3, F2 and I1 WP3d; the `interval` argument and its tests are from
-# amendment 2, B-F3 and B-I1, /tmp/ring-design/design-v3-amend2.md). Synthetic data only.
+# amendment 2, B-F3 and B-I1, as corrected by amendment 3, C3-F5; time_in_bed is amendment 4, N6; all in
+# /tmp/ring-design). Synthetic data only.
 #
 # Every expected value is written out by hand (times, bins, slot lists, averages, rounding); none is computed by
 # calling the code under test. Times are UTC milliseconds built with calendar.timegm. The injected convert_ds
@@ -228,6 +229,12 @@ def test_two_temperatures_in_one_second_keep_the_earlier_one():
     assert rows.temperature == [(L(2026, 6, 1, 3, 0, 0), 36.0)]
 
 
+def test_two_temperatures_at_the_same_instant_keep_the_lower_record_id():
+    at = utc_ms(2026, 6, 1, 3, 0, 0)
+    rows = run([Sample(at, 2, SleepTemperatures((36.0,))), Sample(at, 1, SleepTemperatures((36.5,)))])
+    assert rows.temperature == [(L(2026, 6, 1, 3, 0, 0), 36.5)]
+
+
 # --- ring_battery ---
 
 def test_battery_rows_are_floored_to_the_second_and_carry_the_percent():
@@ -238,6 +245,12 @@ def test_battery_rows_are_floored_to_the_second_and_carry_the_percent():
     ])
     assert rows.ring_battery == [(L(2026, 6, 1, 10, 0, 0), 96), (L(2026, 6, 1, 11, 0, 0), 90)]
     assert derive_mod.BATTERY_CHARGING is False and derive_mod.BATTERY_IN_CHARGER is False
+
+
+def test_two_battery_levels_at_the_same_instant_keep_the_lower_record_id():
+    at = utc_ms(2026, 6, 1, 10, 0, 0)
+    rows = run([Sample(at, 2, Battery(50, 3800)), Sample(at, 1, Battery(51, 3810))])
+    assert rows.ring_battery == [(L(2026, 6, 1, 10, 0, 0), 51)]
 
 
 # --- sessions: fields ---
@@ -292,13 +305,26 @@ def test_a_window_with_an_undatable_bound_is_dropped():
 
 def test_sub_second_bounds_floor_the_id_the_local_times_and_time_in_bed():
     start = W0 + 999
-    end = W0 + 3 * HOUR + 998  # 3 h less 1 ms
+    end = W0 + 3 * HOUR + 998  # 10,799,999 ms: 3 h less 1 ms
     session = only_session(run([window_sample(start, end)]))
     assert session["id"] == f"ring-{SERIAL}-{calendar.timegm((2026, 6, 1, 22, 0, 0))}"
     assert session["bedtime_start"] == L(2026, 6, 1, 22, 0, 0)
     assert session["bedtime_end"] == L(2026, 6, 2, 1, 0, 0)
-    assert session["time_in_bed"] == 10_799
-    assert session["type"] == "sleep"
+    # time_in_bed is the stored end minus the stored start (amendment 4, N6): 01:00:00 - 22:00:00 = 10,800 s, so
+    # the session is long_sleep although the window is 1 ms short of 3 h. floor(duration / 1000) would give 10,799.
+    assert session["time_in_bed"] == 10_800
+    assert session["type"] == "long_sleep"
+
+
+def test_efficiency_divides_by_the_floored_bounds_difference():
+    # 22:00:00.999 to 22:20:07.000: 1,206,001 ms, 4 full epochs (all still), 41 slots of which 40 are covered.
+    # time_in_bed = 1,207 - 0 = 1,207 s: efficiency 100 x 1200 / 1207 = 99.42 -> 99.
+    # floor(duration / 1000) would give 1,206 s and 100 x 1200 / 1206 = 99.50 -> 100.
+    start = W0 + 999
+    end = W0 + 1_207 * SEC
+    session = only_session(run([window_sample(start, end)] + motion_samples(start, {k: 0 for k in range(40)})))
+    assert session["time_in_bed"] == 1_207
+    assert estimate(session) == (0, 0, 1_200, 99)
 
 
 def test_long_sleep_threshold_is_three_hours_inclusive():
@@ -321,6 +347,14 @@ def test_the_day_is_the_local_date_not_the_utc_date():
     session = only_session(run([window_sample(utc_ms(2026, 6, 1, 18), utc_ms(2026, 6, 2, 2))], tz=NEW_YORK))
     assert (session["bedtime_start"], session["bedtime_end"]) == (L(2026, 6, 1, 14), L(2026, 6, 1, 22))
     assert session["day"] == date(2026, 6, 1)
+
+
+def test_a_window_ending_exactly_at_local_midnight_belongs_to_the_new_date():
+    # Lisbon in June is UTC+1: 19:00-23:00 UTC is 20:00 to 00:00 local, and 00:00 is on 2026-06-02 (the UTC end
+    # is still 2026-06-01).
+    session = only_session(run([window_sample(utc_ms(2026, 6, 1, 19), utc_ms(2026, 6, 1, 23))], tz=LISBON))
+    assert session["bedtime_end"] == L(2026, 6, 2, 0, 0, 0)
+    assert session["day"] == date(2026, 6, 2)
 
 
 def test_a_clock_change_inside_a_window_keeps_durations_in_utc():
@@ -525,6 +559,15 @@ def test_movement_items_with_gaps_two_records_in_a_slot_and_a_partial_last_slot(
     assert movement["items"] == [1, 2, 2, 3, 3, 4, None, 4, 4] + [None] * 31 + [1]
 
 
+def test_two_records_in_one_slot_the_larger_counts_even_when_it_comes_first():
+    samples = [
+        window_sample(W0, W0 + 20 * MIN),
+        Sample(W0 + 215 * SEC, 7, Motion(20)),   # slot 7, larger and earlier
+        Sample(W0 + 220 * SEC, 8, Motion(3)),    # slot 7, smaller and later
+    ]
+    assert only_session(run(samples))["movement_30_sec"]["items"][6:9] == [None, 4, None]
+
+
 # --- our sleep/wake estimate ---
 
 def test_coverage_of_79_percent_gives_no_estimate():
@@ -537,6 +580,14 @@ def test_coverage_of_80_percent_gives_an_estimate():
     end = W0 + 50 * MIN  # 100 slots, 10 epochs, all still
     session = only_session(run([window_sample(W0, end)] + motion_samples(W0, {k: 0 for k in range(80)})))
     assert estimate(session) == (0, 0, 3_000, 100)
+
+
+def test_coverage_counts_distinct_slots_not_records():
+    # 100 slots, 79 covered, slot 0 holding a second record: 80 records but 79 slots, so still no estimate.
+    end = W0 + 50 * MIN
+    samples = [window_sample(W0, end)] + motion_samples(W0, {k: 0 for k in range(79)})
+    samples.append(Sample(W0 + 5 * SEC, 5000, Motion(0)))
+    assert estimate(only_session(run(samples))) == (None, None, None, None)
 
 
 def test_coverage_counts_the_partial_last_slot():
@@ -687,6 +738,13 @@ def test_bin_bpm_is_the_rounded_60000_over_the_median_of_an_even_count():
     assert rows == [(L(2026, 6, 1, 14, 0), 63, "awake")]
 
 
+def test_an_even_count_median_is_the_mean_of_the_two_middle_values():
+    # 10 x 950 and 10 x 1010: median (950 + 1010) / 2 = 980, 60000 / 980 = 61.2 -> 61. The lower middle value
+    # alone would give 60000 / 950 = 63.2 -> 63, the upper 60000 / 1010 = 59.4 -> 59.
+    rows = day_rows([Sample(BIN, 1, Beats(((950, 1),) * 10 + ((1010, 1),) * 10))])
+    assert rows == [(L(2026, 6, 1, 14, 0), 61, "awake")]
+
+
 def test_hrv_wins_over_beats_in_the_same_bin():
     rows = day_rows([beats_record(BIN, 1, 20), Sample(BIN + 2 * MIN, 2, HrvWindows(((55, 40),)))])
     assert rows == [(L(2026, 6, 1, 14, 0), 55, "rest")]
@@ -728,7 +786,12 @@ def test_heart_rate_rows_are_in_utc_order_across_both_sources():
     ]
 
 
-# --- interval (design v3 amendment 2, B-F3 and the WP3d tests of B-I1) ---
+# --- interval (design v3 amendment 2, B-F3 and the WP3d tests of B-I1, as corrected by amendment 3, C3-F5) ---
+#
+# C3-F5's first test line is test_interval_drops_exactly_the_pairs_stamped_before_the_cutover (cutover side) with
+# test_interval_end_drops_a_pair_from_the_series_of_a_session_that_runs_past_it (end side); its second is
+# test_interval_drops_a_beat_bin_whose_start_is_before_the_cutover with
+# test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series.
 
 CUT = utc_ms(2026, 6, 1, 12, 0)      # on the 5-minute grid
 END = utc_ms(2026, 6, 3, 12, 0)      # on the 5-minute grid
@@ -792,6 +855,60 @@ def test_interval_drops_a_beat_bin_whose_start_is_before_the_cutover():
     assert rows.heart_rate == []
     assert run([beats_record(CUT + MIN, 1, 20)], interval=(CUT, None)).heart_rate == [
         (L(2026, 6, 1, 12, 0), 60, "awake")]
+
+
+def test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series():
+    # Cutover 12:00:30; session 12:00:30-14:00:30; one pair stamped 12:01. The pair passes, its bin (12:00) fails:
+    # no heart_rate row, and the pair is in hr_data and hrv_data.
+    cut = CUT + 30 * SEC
+    rows = run([window_sample(cut, cut + 2 * HOUR), Sample(CUT + MIN, 1, HrvWindows(((58, 38),)))],
+               interval=(cut, None))
+    assert rows.heart_rate == []
+    session = only_session(rows)
+    assert session["hr_data"] == [{"timestamp": "2026-06-01T12:01:00", "value": 58}]
+    assert session["hrv_data"] == [{"timestamp": "2026-06-01T12:01:00", "value": 38}]
+    assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (58.0, 38, 58)
+
+
+def test_a_session_merged_across_the_cutover_is_dropped_whole():
+    # 10:00-11:50 and 12:20-15:00 are 30 min apart and merge into 10:00-15:00, which starts before the cutover:
+    # no session at all, not the part after the cutover.
+    samples = [window_sample(CUT - 2 * HOUR, CUT - 10 * MIN, 1), window_sample(CUT + 20 * MIN, CUT + 3 * HOUR, 2)]
+    assert run(samples, interval=(CUT, None)).sessions == []
+    assert bounds(run(samples)) == [(L(2026, 6, 1, 10, 0), L(2026, 6, 1, 15, 0))]
+
+
+def test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant():
+    # End 12:02. Pairs 12:01 (60) and 12:03 (90) share the 12:00 bin, which starts before the end. The 12:03 pair
+    # is after the end and feeds nothing, so the bin is 60 (unfiltered the later pair, 90, would win), and a
+    # session running past 12:02 has only the 12:01 pair.
+    samples = [
+        window_sample(END - HOUR, END + HOUR),
+        Sample(END + MIN, 1, HrvWindows(((60, 40),))),
+        Sample(END + 3 * MIN, 2, HrvWindows(((90, 50),))),
+    ]
+    rows = run(samples, interval=(CUT, END + 2 * MIN))
+    assert rows.heart_rate == [(L(2026, 6, 3, 12, 0), 60, "rest")]
+    session = only_session(rows)
+    assert session["hr_data"] == [{"timestamp": "2026-06-03T12:01:00", "value": 60}]
+    assert session["hrv_data"] == [{"timestamp": "2026-06-03T12:01:00", "value": 40}]
+    assert run(samples).heart_rate == [(L(2026, 6, 3, 12, 0), 90, "rest")]
+
+
+def test_interval_judges_batched_temperatures_and_sub_second_instants_exactly():
+    # A 0x75 record dated END + 30 s holds samples stamped END - 30 s, END and END + 30 s: only the first is kept.
+    rows = run([Sample(END + 30 * SEC, 1, SleepTemperatures((36.0, 36.1, 36.2)))], interval=(CUT, END))
+    assert rows.temperature == [(L(2026, 6, 3, 11, 59, 30), 36.0)]
+    # Cutover at CUT + 500 ms: a reading at CUT + 300 ms is dropped and one at CUT + 700 ms is kept, though both
+    # are stored as 12:00:00.
+    rows = run([
+        Sample(CUT + 300, 1, SleepTemperatures((35.0,))),
+        Sample(CUT + 700, 2, SleepTemperatures((35.5,))),
+        Sample(CUT + 300, 3, Battery(20, 3600)),
+        Sample(CUT + 700, 4, Battery(21, 3610)),
+    ], interval=(CUT + 500, None))
+    assert rows.temperature == [(L(2026, 6, 1, 12, 0, 0), 35.5)]
+    assert rows.ring_battery == [(L(2026, 6, 1, 12, 0, 0), 21)]
 
 
 def test_interval_drops_rows_at_and_after_the_end_and_keeps_the_one_1_ms_before():
