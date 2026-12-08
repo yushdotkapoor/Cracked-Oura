@@ -393,7 +393,7 @@ final class BLETransportTests: XCTestCase {
     func testTheLogSaysNothingAboutBytes() async throws {
         let driver = FakeDriver()
         let sink = RecordingSink()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId, log: OSLog(sink: sink))
+        let transport = BLETransport(driver: driver, peripheralId: Self.ringId, log: SystemLog(sink: sink))
         try await connected(transport, driver)
         driver.emit(.value(hex("2f112da38a8772d3acb6db5c2b516dd56987c8")))
         let write = Task { try await transport.write(hex("24104431967d8bacc2659743142b68391d9a")) }

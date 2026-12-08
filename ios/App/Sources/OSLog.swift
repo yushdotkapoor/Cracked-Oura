@@ -90,8 +90,9 @@ public protocol LogSink: Sendable {
     func write(category: String, message: String)
 }
 
-/// `Log` for RingCore and the app: scrubs, then writes to the sink.
-public struct OSLog: Log {
+/// `Log` for RingCore and the app: scrubs, then writes to the sink. Not called `OSLog`, which is a class of
+/// the `os` module this file imports.
+public struct SystemLog: Log {
     public static let subsystem = "org.crackedoura.ring"
     private let sink: LogSink
 
@@ -112,7 +113,7 @@ public struct SystemLogSink: LogSink {
         #if canImport(os)
         // The message is already scrubbed and holds no personal data by the rule above, so it is public:
         // a private message would show as "<private>" in a sysdiagnose and be useless for [M] measurements.
-        Logger(subsystem: OSLog.subsystem, category: category).notice("\(message, privacy: .public)")
+        Logger(subsystem: SystemLog.subsystem, category: category).notice("\(message, privacy: .public)")
         #else
         FileHandle.standardError.write(Data("[\(category)] \(message)\n".utf8))
         #endif

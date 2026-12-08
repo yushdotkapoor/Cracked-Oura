@@ -73,12 +73,12 @@ final class OSLogTests: XCTestCase {
 
     func testTheLogScrubsBeforeItWrites() {
         let sink = RecordingSink()
-        let log: Log = OSLog(sink: sink)
+        let log: Log = SystemLog(sink: sink)
         log.note("drain", "auth block a38a8772d3acb6db5c2b516dd56987c8 sent")
         log.note("nonsense", "hello")
         XCTAssertEqual(sink.lines.map(\.category), ["drain", "other"])
         XCTAssertEqual(sink.lines.map(\.message), ["auth block <redacted> sent", "hello"])
-        XCTAssertEqual(OSLog.subsystem, "org.crackedoura.ring")
+        XCTAssertEqual(SystemLog.subsystem, "org.crackedoura.ring")
     }
 }
 
