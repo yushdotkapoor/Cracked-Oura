@@ -54,6 +54,9 @@ public final class DrainEngine: @unchecked Sendable {
     static let flushBoundMs: UInt64 = 60_000
     static let collectBoundMs: UInt64 = 60_000
     static let maxPasses = 200
+    /// a14 G-2: a fetch whose chunk payloads exceed this is discarded (also the parser's memory bound,
+    /// Project Agent ruling on the WP5a review).
+    static let maxFetchBytes = 16_777_216
     static let restartQuietMs: UInt64 = 21_600_000   // the 6-hour rule
     /// a14 G-2: the authentication weights.
     static let authSilenceWeight = 3
@@ -385,6 +388,7 @@ public final class DrainEngine: @unchecked Sendable {
         let start = s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs
         if s.firstFetchStart == nil { s.firstFetchStart = start }
         var parser = EnvelopeParser()
+        var chunkBytes = 0
         var damaged = false
         link.dropNotifications()
         if let end = await send(.fetch(startMs: start), s) { return end }
@@ -410,6 +414,10 @@ public final class DrainEngine: @unchecked Sendable {
                 }
                 for frame in frames {
                     if frame.tag == 0x2f, frame.payload.first == 0x43 {
+                        chunkBytes += frame.payload.count
+                        if chunkBytes > Self.maxFetchBytes {
+                            return .end(.error(reason: "fetch too large"))   // the parser is dropped with the fetch
+                        }
                         if !damaged { parser.push(chunkPayload: frame.payload) }
                         link.disarm(bound)
                         bound = link.arm(afterMs: Self.collectBoundMs)

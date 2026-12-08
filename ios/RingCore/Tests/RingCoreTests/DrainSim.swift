@@ -195,7 +195,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case notifications([[UInt8]])
         /// The normal answer with `bytes_left` set.
         case bytesLeft(UInt32)
-        /// Chunks of empty envelopes, without end.
+        /// Chunks of empty envelopes, without end (up to four times the fetch bound).
         case endless
         /// The link drops after `n` chunks.
         case dropAfterChunks(Int)
@@ -205,6 +205,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case chunksThenChatter(chunks: Int, forMs: UInt64)
         /// The normal answer, one notification every `ms`.
         case slow(ms: UInt64)
+        /// The normal answer with chunks of empty envelopes added, so that the chunk payloads of the fetch
+        /// (each with its 0x43) add up to exactly `total` bytes.
+        case padded(total: Int)
     }
     enum Order { case filter, storageOrder }
 
@@ -548,13 +551,19 @@ final class SimRing: RingTransport, @unchecked Sendable {
             chatter(generation)
         case .slow(let ms):
             deliver(Self.chunks(records, size: chunkBytes) + [summary(0x00, count: records.count)], spacingMs: ms)
+        case .padded(let total):
+            let chunks = Self.chunks(records, size: chunkBytes)
+            let padding = total - chunks.reduce(0) { $0 + $1.count - 2 }
+            deliver(chunks + Self.emptyEnvelopeChunks(payloadBytes: padding) + [summary(0x00, count: records.count)])
         }
     }
 
     /// 64 chunk frames of empty envelopes every millisecond, until the link ends.
+    /// Chunks of empty envelopes, 64 a millisecond. It gives up at four times the fetch bound, so that an
+    /// engine that does not stop at the bound fails its test rather than reading forever.
     private func endless(_ gen: Int) {
         clock.schedule(afterMs: 1) { [self] in
-            guard gen == generation else { return }
+            guard gen == generation, endlessBytes <= 4 * 16_777_216 else { return }
             let payload: [UInt8] = [0x43] + [UInt8](repeating: 0x00, count: 252)   // 126 empty envelopes
             for _ in 0 ..< 64 {
                 continuation?.yield([0x2f, UInt8(payload.count)] + payload)
@@ -562,6 +571,21 @@ final class SimRing: RingTransport, @unchecked Sendable {
             }
             endless(gen)
         }
+    }
+
+    /// Chunk frames of empty envelopes (pairs of zero bytes) whose payloads add up to `payloadBytes`.
+    static func emptyEnvelopeChunks(payloadBytes: Int) -> [[UInt8]] {
+        var n = (payloadBytes + 252) / 253
+        if (payloadBytes - n) % 2 != 0 { n += 1 }   // the zeros must pair up into whole envelopes
+        var zeros = payloadBytes - n
+        var out: [[UInt8]] = []
+        for _ in 0 ..< n {
+            let m = min(252, zeros)
+            zeros -= m
+            out.append([0x2f, UInt8(m + 1), 0x43] + [UInt8](repeating: 0, count: m))
+        }
+        precondition(zeros == 0)
+        return out
     }
 
     /// The chunk frames of a fetch holding `records`: envelopes of bundled records (a delta from the
