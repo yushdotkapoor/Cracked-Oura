@@ -33,7 +33,6 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional
 
-from backend.src import database
 from backend.src.api import auth
 from backend.src.ring import devices as ring_devices
 from backend.src.ring import keys as ring_keys
@@ -104,6 +103,16 @@ _CA_FORM = "--ca is the CA certificate in PEM form (ca.crt): exactly one CERTIFI
 _URL_FORM = "--url is the address the app connects to, https://host:port, with no path, query or user name."
 
 
+def _data_dir() -> Path:
+    """
+    The data directory of the database. Imported late: loading `database` creates oura_database.db, which
+    must not happen for `-h`, an argument error, the older commands, or before the root check.
+    """
+    from backend.src import database
+
+    return Path(database.BASE_DIR)
+
+
 def _error(message: str) -> int:
     print(f"Error: {message}", file=sys.stderr)
     return 1
@@ -161,7 +170,7 @@ def _cmd_ring_init_role(args: argparse.Namespace) -> int:
         return _error(str(e))
     except OSError as e:
         return _error(f"The role marker could not be written ({e.__class__.__name__}).")
-    print(f"The data directory {database.BASE_DIR} has the role {args.role}.")
+    print(f"The data directory {_data_dir()} has the role {args.role}.")
     return 0
 
 
@@ -407,7 +416,7 @@ def _cmd_ring_set_key(args: argparse.Namespace) -> int:
     except OSError as e:
         return _error(f"{ring_keys.FILE_NAME} could not be written ({e.__class__.__name__}); nothing was stored.")
     print(f"The key with fingerprint {ring_keys.fingerprint(key)} is stored for ring {serial} "
-          f"in {Path(database.BASE_DIR) / ring_keys.FILE_NAME}.")
+          f"in {_data_dir() / ring_keys.FILE_NAME}.")
     if args.replace and current.escrowed:
         print(f"A key it replaced is kept as a previous key; `ring show-key {serial}` lists it.")
     return 0

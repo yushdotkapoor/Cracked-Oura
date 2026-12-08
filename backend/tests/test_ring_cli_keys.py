@@ -599,3 +599,51 @@ def test_the_commands_run_as_a_module_against_the_given_data_directory(tmp_path)
     assert run("revoke-device", "rehearsal").returncode == 0
     assert (data_dir / "instance_role").read_text().strip() == "scratch"
     assert stat.S_IMODE((data_dir / "ring_devices.json").stat().st_mode) == 0o600
+
+
+def _child_env(data_dir) -> dict:
+    return dict(os.environ, CRACKED_OURA_DATA_DIR=str(data_dir), PYTHONPATH=str(REPO_ROOT))
+
+
+# Runs the CLI as root would: geteuid is 0 before any backend module is imported. Exit 99 means the
+# database module was imported (it creates oura_database.db when it loads).
+_AS_ROOT = r"""
+import os, sys
+os.geteuid = lambda: 0
+from backend.src import cli
+code = cli.main(sys.argv[1:])
+sys.exit(99 if "backend.src.database" in sys.modules else code)
+"""
+
+
+@pytest.mark.parametrize("argv", [
+    ("show-key", SERIAL), ("set-key", SERIAL), ("set-key", SERIAL, "--replace"), ("confirm-key", SERIAL),
+    ("init-role", "scratch"), ("add-device", "phone", "--cert-sha1", CERT), ("revoke-device", "phone"),
+])
+def test_a_command_refused_to_root_leaves_the_data_directory_empty(tmp_path, argv):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    done = subprocess.run([sys.executable, "-c", _AS_ROOT, "ring", *argv], cwd=REPO_ROOT, env=_child_env(data_dir),
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1, done.stderr
+    assert "root" in done.stderr
+    assert list(data_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("argv, stdin, files", [
+    (("status",), "", set()),
+    (("revoke-sessions",), "", {"auth.json"}),
+    (("set-password", "--stdin"), "made-up-Passphrase-for-tests-4471\n", {"auth.json"}),
+    (("-h",), "", None),           # None: the data directory is not even created
+    (("ring", "-h"), "", None),
+    (("ring", "init-role"), "", None),   # an argument error
+])
+def test_the_older_commands_leave_the_files_they_left_before_wp2k(tmp_path, argv, stdin, files):
+    """At b034830 these created no database file; importing cli must not create one either."""
+    data_dir = tmp_path / "fresh"
+    subprocess.run([sys.executable, "-m", "backend.src.cli", *argv], cwd=REPO_ROOT, env=_child_env(data_dir),
+                   input=stdin, capture_output=True, text=True, timeout=120)
+    if files is None:
+        assert not data_dir.exists()
+    else:
+        assert {p.name for p in data_dir.iterdir()} == files
