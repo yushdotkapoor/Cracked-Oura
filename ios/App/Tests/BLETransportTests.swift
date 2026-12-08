@@ -8,6 +8,7 @@ import XCTest
 
 final class BLETransportTests: XCTestCase {
     static let ringId = "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f1"
+    static let otherRingId = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 
     /// Starts `connect()` and plays the driver's answer once the transport has asked for the connection.
     private func connected(_ transport: BLETransport, _ driver: FakeDriver, as id: String = ringId) async throws {
@@ -41,7 +42,7 @@ final class BLETransportTests: XCTestCase {
 
     func testConnectWithTheStoredPeripheral() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         XCTAssertEqual(transport.peripheralId, Self.ringId)
         try await connected(transport, driver)
         XCTAssertEqual(driver.starts.count, 1)
@@ -51,7 +52,7 @@ final class BLETransportTests: XCTestCase {
 
     func testConnectByScanLearnsThePeripheral() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: nil)
+        let transport = BLECentral(driver: driver).transport(peripheralId: nil)
         XCTAssertNil(transport.peripheralId)
         try await connected(transport, driver)
         XCTAssertNil(driver.starts[0].peripheralId, "no identifier: the driver scans for the service")
@@ -64,7 +65,7 @@ final class BLETransportTests: XCTestCase {
 
     func testConnectDoesNotReturnBeforeReady() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         let done = Flag()
         let task = Task {
             try await transport.connect()
@@ -80,7 +81,7 @@ final class BLETransportTests: XCTestCase {
 
     func testNothingIsDroppedWhileNobodyReads() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
         // 5,000 notifications arrive before the consumer even asks for the stream.
         let sent = (0 ..< 5000).map { [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8), 0x2f] }
@@ -94,7 +95,7 @@ final class BLETransportTests: XCTestCase {
 
     func testNotificationThatArrivesDuringConnectIsKept() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         let task = Task { try await transport.connect() }
         await waitUntil("start") { driver.starts.count == 1 }
         driver.emit(.value([1]))   // subscribed to one characteristic, another still pending
@@ -109,7 +110,7 @@ final class BLETransportTests: XCTestCase {
 
     func testStreamFinishesOnlyOnLinkLossOrDisconnect() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
         let finished = Flag()
         let stream = transport.notifications()
@@ -134,7 +135,7 @@ final class BLETransportTests: XCTestCase {
 
     func testOneStreamPerConnection() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         // Before any connection: a stream that is already over.
         let none = await collect(transport.notifications()).value
         XCTAssertEqual(none, [])
@@ -159,7 +160,7 @@ final class BLETransportTests: XCTestCase {
 
     func testEventsOfAnOldConnectionAreIgnored() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
         let old = driver.lastAttempt
         await transport.disconnect()
@@ -185,7 +186,7 @@ final class BLETransportTests: XCTestCase {
 
     func testWriteWaitsForTheResponse() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
         let done = Flag()
         let task = Task {
@@ -209,7 +210,7 @@ final class BLETransportTests: XCTestCase {
 
     func testWriteWithoutAConnectionSendsNothing() async {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         await assertThrows(BLEError.notConnected) { try await transport.write([0x0c, 0x00]) }
         // Also while still connecting.
         let connecting = Task { try await transport.connect() }
@@ -224,7 +225,7 @@ final class BLETransportTests: XCTestCase {
 
     func testASecondWriteWhileOneWaitsIsRefused() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
         let first = Task { try await transport.write([1]) }
         await waitUntil("write") { driver.writes.count == 1 }
@@ -236,7 +237,7 @@ final class BLETransportTests: XCTestCase {
 
     func testWriteErrorsAndTheSecurityFlag() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         try await connected(transport, driver)
 
         func writeAnswered(_ answer: BLEError?) async -> Result<Void, Error> {
@@ -255,10 +256,10 @@ final class BLETransportTests: XCTestCase {
             let ok = await writeAnswered(nil)
             XCTAssertNil(ok.failure)
             XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
-            // Another kind of ATT error does.
+            // Nor does another kind of ATT error: the record is latched (design v3 G1, the bond proof).
             let other = await writeAnswered(.writeFailed(att: 0x03))
             XCTAssertEqual(other.failure as? BLEError, .writeFailed(att: 0x03))
-            XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+            XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
         }
         // An error that is not an ATT error says nothing about security either way.
         _ = await writeAnswered(.writeFailed(att: 0x0f))
@@ -269,7 +270,7 @@ final class BLETransportTests: XCTestCase {
 
     func testSubscriptionRefusedForSecurityIsRememberedAcrossTheReconnect() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: nil)
+        let transport = BLECentral(driver: driver).transport(peripheralId: nil)
         let first = Task { try await transport.connect() }
         await waitUntil("start") { driver.starts.count == 1 }
         driver.emit(.failed(.subscribeFailed(att: 0x0f)))
@@ -280,18 +281,214 @@ final class BLETransportTests: XCTestCase {
         // The owner approves the pairing prompt; the next attempt works, and the record is still there.
         try await connected(transport, driver)
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
-        // An ATT error on a notification counts as well.
+        // An unrelated ATT error afterwards does not lose the evidence.
         driver.emit(.attError(code: 0x0e))
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+        // The record belongs to this connection and the attempts that led to it: the next connection
+        // starts a new one.
+        await transport.disconnect()
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+        try await connected(transport, driver)
         XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+        // An ATT error on a notification counts as well.
         driver.emit(.attError(code: 0x05))
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+    }
+
+    func testSecurityErrorFollowedByAnotherAttErrorDuringOneConnectStaysOnRecord() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        let task = Task { try await transport.connect() }
+        await waitUntil("start") { driver.starts.count == 1 }
+        driver.emit(.attError(code: 0x0f))
+        driver.emit(.attError(code: 0x0e))
+        driver.emit(.ready(peripheralId: Self.ringId))
+        try await task.value
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+    }
+
+    // MARK: One transport per ring, one central (amendment 14 G-4)
+
+    func testARingHasOneTransport() {
+        let central = BLECentral(driver: FakeDriver())
+        let first = central.transport(peripheralId: Self.ringId)
+        XCTAssertTrue(central.transport(peripheralId: Self.ringId) === first)
+        XCTAssertTrue(central.transport(peripheralId: Self.ringId.uppercased()) === first)
+        XCTAssertFalse(central.transport(peripheralId: Self.otherRingId) === first)
+        // Before a ring has been seen there is one scanning transport, not one per caller.
+        let scanner = central.transport(peripheralId: nil)
+        XCTAssertTrue(central.transport(peripheralId: nil) === scanner)
+        XCTAssertFalse(scanner === first)
+    }
+
+    func testOnlyOneTransportHoldsTheLink() async throws {
+        let driver = FakeDriver()
+        let central = BLECentral(driver: driver)
+        let first = central.transport(peripheralId: Self.ringId)
+        let second = central.transport(peripheralId: Self.otherRingId)
+        try await connected(first, driver)
+        await assertThrows(.busy) { try await second.connect() }
+        XCTAssertEqual(driver.starts.count, 1, "the driver was not asked for a second connection")
+        XCTAssertEqual(driver.cancels, 0, "and the first one was not disturbed")
+        // The refused transport is not left half connected.
+        await assertThrows(.notConnected) { try await second.write([0x0c]) }
+        await first.disconnect()
+        try await connected(second, driver, as: Self.otherRingId)
+        XCTAssertEqual(driver.starts[1].peripheralId, Self.otherRingId)
+        await assertThrows(.busy) { try await first.connect() }
+    }
+
+    func testTheScanningTransportBecomesTheRingsTransport() async throws {
+        let driver = FakeDriver()
+        let central = BLECentral(driver: driver)
+        let wizard = central.transport(peripheralId: nil)
+        try await connected(wizard, driver)
+        // The drain asks for the transport of the stored peripheral_id and gets the wizard's.
+        XCTAssertTrue(central.transport(peripheralId: Self.ringId) === wizard)
+        // A later wizard run for another ring gets a scanning transport of its own.
+        XCTAssertFalse(central.transport(peripheralId: nil) === wizard)
+    }
+
+    func testAScanThatFindsARingWithATransportDoesNotMakeASecondOne() async throws {
+        let driver = FakeDriver()
+        let central = BLECentral(driver: driver)
+        let drain = central.transport(peripheralId: Self.ringId)
+        let wizard = central.transport(peripheralId: nil)
+        let task = Task { try await wizard.connect() }
+        await waitUntil("start") { driver.starts.count == 1 }
+        driver.emit(.ready(peripheralId: Self.ringId.uppercased()))
+        let result = await task.result
+        XCTAssertEqual(result.failure as? BLEError, .ringHasTransport)
+        XCTAssertEqual(driver.cancels, 1, "the link the scan made is dropped")
+        XCTAssertNil(wizard.peripheralId)
+        await assertThrows(.notConnected) { try await wizard.write([0x0c]) }
+        XCTAssertTrue(central.transport(peripheralId: Self.ringId) === drain)
+        try await connected(drain, driver)
+    }
+
+    func testADroppedTransportGivesTheLinkBack() async throws {
+        let driver = FakeDriver()
+        let central = BLECentral(driver: driver)
+        var first: BLETransport? = central.transport(peripheralId: Self.ringId)
+        try await connected(first!, driver)
+        first = nil
+        XCTAssertEqual(driver.cancels, 1)
+        let again = central.transport(peripheralId: Self.ringId)
+        try await connected(again, driver)
+    }
+
+    func testTheCentralStartsNothingForAnAttemptThatIsOver() async throws {
+        let driver = FakeDriver()
+        let central = BLECentral(driver: driver)
+        let transport = central.transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        XCTAssertEqual(driver.cancels, 1)
+        // A start, a write or a second cancel that lost the race against the end of its attempt.
+        central.start(attempt: old, peripheralId: Self.ringId)
+        central.write(attempt: old, bytes: [0x0c])
+        central.finish(attempt: old)
+        XCTAssertEqual(driver.starts.count, 1)
+        XCTAssertEqual(driver.writes.count, 0)
+        XCTAssertEqual(driver.cancels, 1)
+        // And the cancel of an old attempt cannot land on a newer one.
+        try await connected(transport, driver)
+        central.finish(attempt: old)
+        XCTAssertEqual(driver.cancels, 1)
+        try await written(transport, driver)
+    }
+
+    private func written(_ transport: BLETransport, _ driver: FakeDriver) async throws {
+        let before = driver.writes.count
+        let write = Task { try await transport.write([0x0c, 0x00]) }
+        await waitUntil("write") { driver.writes.count == before + 1 }
+        driver.emit(.wrote(nil))
+        try await write.value
+    }
+
+    // MARK: Stale events handed straight to the transport (the central drops most; these are the races)
+
+    func testAStaleReadyDoesNotCompleteANewConnect() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        let done = Flag()
+        let task = Task {
+            try await transport.connect()
+            done.set()
+        }
+        await waitUntil("start") { driver.starts.count == 2 }
+        transport.handle(attempt: old, event: .ready(peripheralId: Self.ringId))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(done.isSet, "the ready of the old attempt completed the new connect")
+        await assertThrows(.notConnected) { try await transport.write([0x0c]) }
+        driver.emit(.ready(peripheralId: Self.ringId))
+        try await task.value
+    }
+
+    func testALateAttErrorOfAnEndedAttemptLeavesNoRecord() async throws {
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        let old = driver.lastAttempt
+        await transport.disconnect()
+        transport.handle(attempt: old, event: .attError(code: 0x0f))
+        transport.handle(attempt: old, event: .wrote(.writeFailed(att: 0x05)))
+        transport.handle(attempt: old, event: .failed(.subscribeFailed(att: 0x0f)))
+        XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+    }
+
+    // MARK: The driver's record of its own cancels
+
+    func testADisconnectFollowedAtOnceByAConnectWaitsForTheOldCallback() {
+        var cancels = PendingCancels()
+        // disconnect(): the driver cancels the connected ring. connect() straight after gets the same
+        // peripheral back, still linked as far as the system is concerned.
+        cancels.cancelled("ring", linkExisted: true)
+        XCTAssertTrue(cancels.mustWait(for: "ring", nowDisconnected: false), "the new attempt must not take it yet")
+        XCTAssertTrue(cancels.mustWait(for: "ring", nowDisconnected: false), "asking twice changes nothing")
+        // The old connection's callback: it is the driver's own, so nothing is reported for it ...
+        XCTAssertTrue(cancels.disconnectArrived("ring"))
+        // ... and the waiting attempt goes on.
+        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: true))
+        // From here on a disconnect of that ring is a real one.
+        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertEqual(cancels, PendingCancels())
+    }
+
+    func testPendingCancelsAreKeptPerPeripheralAndCannotHoldAnAttemptForEver() {
+        var cancels = PendingCancels()
+        // Nothing cancelled: a disconnect is a real one, and nothing waits.
+        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        // Cancelling what the system already has as disconnected brings no callback: nothing to wait for.
+        cancels.cancelled("ring", linkExisted: false)
+        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        // Another ring is not held up by this one's cancel.
+        cancels.cancelled("ring", linkExisted: true)
+        XCTAssertFalse(cancels.mustWait(for: "other", nowDisconnected: false))
+        XCTAssertFalse(cancels.disconnectArrived("other"))
+        // A callback that never came: once the system has the ring as disconnected the attempt goes on,
+        // and a disconnect after that is taken as real.
+        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: true))
+        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        // Bluetooth switched off: no callbacks are owed.
+        cancels.cancelled("ring", linkExisted: true)
+        cancels.cancelled("other", linkExisted: true)
+        cancels.forgetAll()
+        XCTAssertFalse(cancels.mustWait(for: "ring", nowDisconnected: false))
+        XCTAssertFalse(cancels.disconnectArrived("other"))
     }
 
     func testConnectFailures() async throws {
         for error in [BLEError.bluetoothUnavailable, .unknownPeripheral, .connectFailed, .profileMismatch,
                       .subscribeFailed(att: nil)] {
             let driver = FakeDriver()
-            let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+            let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
             let task = Task { try await transport.connect() }
             await waitUntil("start") { driver.starts.count == 1 }
             driver.emit(.failed(error))
@@ -307,7 +504,7 @@ final class BLETransportTests: XCTestCase {
 
     func testLinkLossFailsWhoeverWaits() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         // While connecting.
         let connecting = Task { try await transport.connect() }
         await waitUntil("start") { driver.starts.count == 1 }
@@ -328,7 +525,7 @@ final class BLETransportTests: XCTestCase {
 
     func testDisconnectIsSafeAtAnyTime() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         await transport.disconnect()
         await transport.disconnect()
         XCTAssertEqual(driver.cancels, 0, "never connected: nothing to let go of")
@@ -355,7 +552,7 @@ final class BLETransportTests: XCTestCase {
 
     func testOneConnectionAtATime() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         let connecting = Task { try await transport.connect() }
         await waitUntil("start") { driver.starts.count == 1 }
         await assertThrows(BLEError.busy) { try await transport.connect() }
@@ -372,7 +569,7 @@ final class BLETransportTests: XCTestCase {
 
     func testCancellingTheTaskAbandonsTheConnect() async throws {
         let driver = FakeDriver()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId)
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         let connecting = Task { try await transport.connect() }
         await waitUntil("start") { driver.starts.count == 1 }
         connecting.cancel()
@@ -393,7 +590,7 @@ final class BLETransportTests: XCTestCase {
     func testTheLogSaysNothingAboutBytes() async throws {
         let driver = FakeDriver()
         let sink = RecordingSink()
-        let transport = BLETransport(driver: driver, peripheralId: Self.ringId, log: SystemLog(sink: sink))
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId, log: SystemLog(sink: sink))
         try await connected(transport, driver)
         driver.emit(.value(hex("2f112da38a8772d3acb6db5c2b516dd56987c8")))
         let write = Task { try await transport.write(hex("24104431967d8bacc2659743142b68391d9a")) }

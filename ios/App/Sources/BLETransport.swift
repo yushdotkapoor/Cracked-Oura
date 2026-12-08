@@ -4,6 +4,9 @@
 // Two layers, so that everything except the CoreBluetooth calls themselves is built and tested without
 // a phone:
 //
+//   BLECentral            the one owner of the driver, and so of the app's one central manager and its
+//                         restore identifier. It hands out the transports, one per ring, and lets one of
+//                         them hold the link at a time.
 //   BLETransport          the transport's rules: one connection at a time, one notification stream per
 //                         connection with unbounded buffering, one write at a time, what a lost link does
 //                         to whoever is waiting, which ATT errors count as "insufficient security".
@@ -11,6 +14,8 @@
 //   CoreBluetoothDriver   the thin real driver (only where CoreBluetooth exists): scan or retrieve,
 //                         connect, discover, subscribe, write with response, and turn each delegate
 //                         callback into one event. Callbacks hand bytes over and return (G5).
+//   PendingCancels        the driver's record of the connections it cancelled itself, so that the late
+//                         "disconnected" callback of an old connection is not taken for the new one's.
 
 import Foundation
 import RingCore
@@ -41,8 +46,11 @@ public enum RingGATT {
 }
 
 public enum BLEError: Error, Equatable {
-    /// `connect()` while this transport is connecting or connected, or `write` while another write waits.
+    /// `connect()` while this transport, or another transport of the same central, is connecting or
+    /// connected; or `write` while another write waits.
     case busy
+    /// The scan found a ring that another transport is already for (amendment 14 G-4).
+    case ringHasTransport
     /// `write` with no connection.
     case notConnected
     /// The link dropped, or `disconnect()` was called, while a connect or a write was waiting.
@@ -78,7 +86,8 @@ public enum BLEEvent: Equatable, Sendable {
     case disconnected
 }
 
-/// The Bluetooth calls, without any policy. `events` is set once, before any other call.
+/// The Bluetooth calls, without any policy. The handler is set once, before any other call. A driver
+/// never calls the handler from inside one of its own methods (`BLECentral` calls them under its lock).
 public protocol BLEDriver: AnyObject, Sendable {
     func setHandler(_ handler: @escaping @Sendable (_ attempt: UInt64, _ event: BLEEvent) -> Void)
     /// Starts attempt `attempt`: with an identifier, connect to that known peripheral; without, scan for
@@ -91,6 +100,112 @@ public protocol BLEDriver: AnyObject, Sendable {
     func cancel()
 }
 
+/// The owner of the driver. There is one per process for CoreBluetooth (`shared`), so one central manager
+/// holds the restore identifier, and it is the only way to get a transport, so a ring has one transport
+/// (amendment 14 G-4). One transport holds the link at a time; `connect()` on another throws `busy`.
+public final class BLECentral: @unchecked Sendable {
+    private struct Weak {
+        weak var transport: BLETransport?
+    }
+
+    private let driver: BLEDriver
+    private let lock = NSLock()
+    // All below is guarded by `lock`. Lock order: a transport's lock, then this one; never the reverse.
+    private var lastAttempt: UInt64 = 0
+    private var link: (attempt: UInt64, owner: Weak)?
+    private var byRing: [String: Weak] = [:]
+    private var scanner = Weak()
+
+    init(driver: BLEDriver) {
+        self.driver = driver
+        driver.setHandler { [weak self] attempt, event in self?.route(attempt: attempt, event: event) }
+    }
+
+    #if canImport(CoreBluetooth)
+    /// The central over CoreBluetooth: the only central manager of the app.
+    public static let shared = BLECentral(driver: CoreBluetoothDriver())
+    #endif
+
+    /// The transport for one ring: the same object for the same identifier (compared without regard to
+    /// case) for as long as someone holds it. `peripheralId` is the ring's stored `peripheral_id`; nil only
+    /// in the wizard before the ring has been seen, when `connect()` scans for the ring's service. Once
+    /// the scan has found the ring, that transport is the ring's transport. `log` is used only when the
+    /// transport is made here.
+    public func transport(peripheralId: String?, log: Log? = nil) -> BLETransport {
+        lock.withLock {
+            byRing = byRing.filter { $0.value.transport != nil }
+            guard let peripheralId else {
+                if let existing = scanner.transport { return existing }
+                let made = BLETransport(central: self, peripheralId: nil, log: log)
+                scanner = Weak(transport: made)
+                return made
+            }
+            let key = peripheralId.lowercased()
+            if let existing = byRing[key]?.transport { return existing }
+            let made = BLETransport(central: self, peripheralId: peripheralId, log: log)
+            byRing[key] = Weak(transport: made)
+            return made
+        }
+    }
+
+    /// Gives the link to `owner` and returns the number of its new attempt, unique in this central and
+    /// never 0. Throws `busy` while another transport holds the link.
+    func claim(_ owner: BLETransport) throws -> UInt64 {
+        try lock.withLock {
+            if let link, let holder = link.owner.transport, holder !== owner { throw BLEError.busy }
+            // A holder that no longer exists left its attempt behind; the driver's `start` resets it.
+            lastAttempt += 1
+            link = (lastAttempt, Weak(transport: owner))
+            return lastAttempt
+        }
+    }
+
+    /// Starts the driver for `attempt` unless that attempt is already over.
+    func start(attempt: UInt64, peripheralId: String?) {
+        lock.withLock {
+            guard link?.attempt == attempt else { return }
+            driver.start(attempt: attempt, peripheralId: peripheralId)
+        }
+    }
+
+    func write(attempt: UInt64, bytes: [UInt8]) {
+        lock.withLock {
+            guard link?.attempt == attempt else { return }
+            driver.write(attempt: attempt, bytes: bytes)
+        }
+    }
+
+    /// Ends `attempt` if it still holds the link: the link is free and the driver lets go. Done under one
+    /// lock with `start`, so the cancel of an old attempt can never land on a newer one.
+    func finish(attempt: UInt64) {
+        lock.withLock {
+            guard link?.attempt == attempt else { return }
+            link = nil
+            driver.cancel()
+        }
+    }
+
+    /// Records that the scanning transport `transport` is now the transport of ring `peripheralId`.
+    /// False if another transport is already for that ring.
+    func adopt(_ transport: BLETransport, peripheralId: String) -> Bool {
+        lock.withLock {
+            let key = peripheralId.lowercased()
+            if let other = byRing[key]?.transport, other !== transport { return false }
+            byRing[key] = Weak(transport: transport)
+            if scanner.transport === transport { scanner = Weak() }
+            return true
+        }
+    }
+
+    private func route(attempt: UInt64, event: BLEEvent) {
+        let owner: BLETransport? = lock.withLock {
+            guard let link, link.attempt == attempt else { return nil }
+            return link.owner.transport
+        }
+        owner?.handle(attempt: attempt, event: event)
+    }
+}
+
 public final class BLETransport: RingTransport, @unchecked Sendable {
     private enum Phase {
         case idle
@@ -98,50 +213,57 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
         case ready
     }
 
-    private let driver: BLEDriver
+    private let central: BLECentral
     private let log: Log?
     private let lock = NSLock()
     // All below is guarded by `lock`.
     private var phase: Phase = .idle
+    /// The attempt this transport holds the link with; 0 when it holds none.
     private var attempt: UInt64 = 0
     private var knownPeripheralId: String?
     private var stream: AsyncStream<[UInt8]>?
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var pendingWrite: CheckedContinuation<Void, Error>?
     private var insufficientSecurity = false
+    /// True once a connection of this transport has become ready since the security record was started.
+    private var recordHasConnection = false
     /// Why an attempt ended before `connect()` had started waiting for it.
     private var earlyFailure: Error?
 
-    /// One transport for one ring (amendment 14 G-4). `peripheralId` is the ring's stored `peripheral_id`;
-    /// nil only in the wizard before the ring has been seen, when `connect()` scans for the ring's service.
-    public init(driver: BLEDriver, peripheralId: String?, log: Log? = nil) {
-        self.driver = driver
+    /// Made only by `BLECentral.transport(peripheralId:log:)`, which keeps it to one per ring.
+    fileprivate init(central: BLECentral, peripheralId: String?, log: Log?) {
+        self.central = central
         self.knownPeripheralId = peripheralId
         self.log = log
-        driver.setHandler { [weak self] attempt, event in self?.handle(attempt: attempt, event: event) }
     }
 
-    #if canImport(CoreBluetooth)
-    /// The transport over CoreBluetooth.
-    public convenience init(peripheralId: String?, log: Log? = nil) {
-        self.init(driver: CoreBluetoothDriver(), peripheralId: peripheralId, log: log)
+    deinit {
+        // Nobody can be waiting (a waiter holds the transport); a link still held is given back.
+        if attempt != 0 { central.finish(attempt: attempt) }
+        continuation?.finish()
     }
-    #endif
 
     /// The identifier of the peripheral this transport is for: the one given at creation, or the one found
     /// by the scan once `connect()` has returned. The wizard stores it as `peripheral_id`.
     public var peripheralId: String? { lock.withLock { knownPeripheralId } }
 
-    /// True when the most recent ATT error of this transport was "insufficient authentication" or
-    /// "insufficient encryption". It keeps its value across connections, so that a pairing prompt seen on
-    /// one attempt is still on record when the next attempt succeeds.
+    /// True when an ATT error "insufficient authentication" or "insufficient encryption" was reported on
+    /// the way to the current (or most recent) connection or during it: what the bond proof records
+    /// (design v3 G1, "whether the first write or subscription returned" that error "before it
+    /// succeeded"). It is latched: a later ATT error of another kind does not clear it, and it survives
+    /// failed attempts, so a pairing prompt seen on one attempt is still on record when the next attempt
+    /// succeeds. The record starts afresh with the first `connect()` after a connection that was ready.
     public var lastAttErrorWasInsufficientSecurity: Bool { lock.withLock { insufficientSecurity } }
 
     public func connect() async throws {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
             guard case .idle = phase else { throw BLEError.busy }
-            attempt += 1
+            attempt = try central.claim(self)
             phase = .connecting(nil)
+            if recordHasConnection {
+                recordHasConnection = false
+                insufficientSecurity = false
+            }
             earlyFailure = nil
             // The stream exists before anything can arrive, so the first notification after the
             // subscription is buffered even if nobody has asked for the stream yet.
@@ -165,7 +287,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
                 if let early {
                     waiter.resume(with: early)
                 } else {
-                    driver.start(attempt: started.attempt, peripheralId: started.peripheralId)
+                    central.start(attempt: started.attempt, peripheralId: started.peripheralId)
                 }
             }
         } onCancel: {
@@ -188,7 +310,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             }
             switch decision {
             case .failure(let refusal): waiter.resume(throwing: refusal)
-            case .success(let current): driver.write(attempt: current, bytes: bytes)
+            case .success(let current): central.write(attempt: current, bytes: bytes)
             }
         }
     }
@@ -202,16 +324,28 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 
     // MARK: Events
 
-    private func handle(attempt eventAttempt: UInt64, event: BLEEvent) {
+    /// One event of the driver, from `BLECentral`. An event of an attempt that is no longer this
+    /// transport's current one does nothing.
+    func handle(attempt eventAttempt: UInt64, event: BLEEvent) {
         switch event {
         case .ready(let peripheralId):
-            let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
+            let outcome: (waiter: CheckedContinuation<Void, Error>?, taken: Bool)? = lock.withLock {
                 guard eventAttempt == attempt, case .connecting(let waiter) = phase else { return nil }
+                if knownPeripheralId == nil {
+                    // Found by the scan. If the ring already has its transport, this one must not become
+                    // a second one for it.
+                    guard central.adopt(self, peripheralId: peripheralId) else { return (nil, true) }
+                    knownPeripheralId = peripheralId
+                }
                 phase = .ready
-                knownPeripheralId = peripheralId
-                return waiter
+                recordHasConnection = true
+                return (waiter, false)
             }
-            waiter?.resume()
+            if outcome?.taken == true {
+                end(attempt: eventAttempt, error: BLEError.ringHasTransport)
+            } else {
+                outcome?.waiter?.resume()
+            }
         case .failed(let error):
             if case .subscribeFailed(let att?) = error { noteAtt(code: att, attempt: eventAttempt) }
             end(attempt: eventAttempt, error: error)
@@ -239,7 +373,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     private func noteAtt(code: Int, attempt eventAttempt: UInt64) {
         lock.withLock {
             guard eventAttempt == attempt else { return }
-            insufficientSecurity = RingGATT.isInsufficientSecurity(attCode: code)
+            if RingGATT.isInsufficientSecurity(attCode: code) { insufficientSecurity = true }
         }
         log?.note("ble", "att error \(code)")
     }
@@ -247,7 +381,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     /// Ends the current connection or attempt: finishes the stream, fails whoever waits, tells the driver
     /// to let go. With an attempt number it does nothing unless that attempt is still the current one.
     private func end(attempt only: UInt64?, error: Error) {
-        let ended: (waiters: [CheckedContinuation<Void, Error>], stream: AsyncStream<[UInt8]>.Continuation?)? =
+        let ended: (waiters: [CheckedContinuation<Void, Error>], stream: AsyncStream<[UInt8]>.Continuation?,
+                    attempt: UInt64)? =
             lock.withLock {
                 if let only, only != attempt { return nil }
                 var waiters: [CheckedContinuation<Void, Error>] = []
@@ -261,16 +396,59 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
                 pendingWrite = nil
                 phase = .idle
                 // A later event of this attempt must find nothing to act on.
-                attempt += 1
+                let over = attempt
+                attempt = 0
                 let finished = continuation
                 continuation = nil
-                return (waiters, finished)
+                return (waiters, finished, over)
             }
         guard let ended else { return }
-        driver.cancel()
+        central.finish(attempt: ended.attempt)
         ended.stream?.finish()
         for waiter in ended.waiters { waiter.resume(throwing: error) }
         log?.note("ble", "link ended")
+    }
+}
+
+/// The connections a driver cancelled itself and whose "disconnected" callback has not arrived yet.
+///
+/// CoreBluetooth answers `cancelPeripheralConnection` later, with `didDisconnectPeripheral`, and hands out
+/// the same peripheral object for the same ring every time. Without this record a disconnect followed at
+/// once by a connect goes wrong: the old connection's callback arrives after the new attempt has taken
+/// the same peripheral, and looks like the new attempt failing. With it the driver (1) does not start on
+/// a peripheral until the callback of its own cancel has arrived, and (2) knows that callback for what it
+/// is and reports nothing for it.
+public struct PendingCancels: Equatable, Sendable {
+    private var waiting: Set<String> = []
+
+    public init() {}
+
+    /// The driver cancelled the connection (or pending connect) to `peripheral`. `linkExisted` is false
+    /// when the system already had it as disconnected: then no callback will come and nothing is recorded.
+    public mutating func cancelled(_ peripheral: String, linkExisted: Bool) {
+        if linkExisted { waiting.insert(peripheral) }
+    }
+
+    /// Whether a new attempt must wait before it connects to `peripheral`. `nowDisconnected` is what the
+    /// system says at this moment: a peripheral it has as disconnected owes no callback any more, so a
+    /// lost callback cannot hold the next attempt up for ever.
+    public mutating func mustWait(for peripheral: String, nowDisconnected: Bool) -> Bool {
+        if nowDisconnected {
+            waiting.remove(peripheral)
+            return false
+        }
+        return waiting.contains(peripheral)
+    }
+
+    /// A "disconnected" callback arrived for `peripheral`. True if it answers the driver's own cancel:
+    /// the driver then reports nothing and lets a waiting attempt go on.
+    public mutating func disconnectArrived(_ peripheral: String) -> Bool {
+        waiting.remove(peripheral) != nil
+    }
+
+    /// Bluetooth went away: the system drops every link and owes no callbacks.
+    public mutating func forgetAll() {
+        waiting = []
     }
 }
 
@@ -294,9 +472,11 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     private var writeCharacteristic: CBCharacteristic?
     private var awaitingSubscription: Set<CBUUID> = []
     private var announcedReady = false
+    private var pendingCancels = PendingCancels()
 
     /// `restoreIdentifier` nil turns state restoration off (unit tests on the Mac, the J test build).
-    public init(restoreIdentifier: String? = RingGATT.restoreIdentifier) {
+    /// Not public: the app's one driver is the one inside `BLECentral.shared`.
+    init(restoreIdentifier: String? = RingGATT.restoreIdentifier) {
         self.restoreIdentifier = restoreIdentifier
         super.init()
     }
@@ -355,7 +535,10 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         writeCharacteristic = nil
         if let central, central.state == .poweredOn {
             if central.isScanning { central.stopScan() }
-            if let peripheral { central.cancelPeripheralConnection(peripheral) }
+            if let peripheral {
+                pendingCancels.cancelled(peripheral.identifier.uuidString, linkExisted: peripheral.state != .disconnected)
+                central.cancelPeripheralConnection(peripheral)
+            }
         }
         peripheral?.delegate = nil
         peripheral = nil
@@ -392,6 +575,12 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     }
 
     private func connect(_ found: CBPeripheral) {
+        if pendingCancels.mustWait(for: found.identifier.uuidString, nowDisconnected: found.state == .disconnected) {
+            // Our own cancel of this peripheral is still on its way. `didDisconnectPeripheral` calls
+            // `proceed()` again; `peripheral` stays nil until then.
+            return
+        }
+        if central?.isScanning == true { central?.stopScan() }
         peripheral = found
         found.delegate = self
         if found.state == .connected {
@@ -410,6 +599,7 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     // MARK: CBCentralManagerDelegate
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state != .poweredOn { pendingCancels.forgetAll() }
         if central.state != .poweredOn, peripheral != nil, active {
             // Bluetooth went away under a connection or a pending connect.
             let wasReady = announcedReady
@@ -429,7 +619,7 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     public func centralManager(_ central: CBCentralManager, didDiscover found: CBPeripheral,
                                advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard active, peripheral == nil else { return }
-        central.stopScan()
+        // `connect` stops the scan once it takes the peripheral.
         connect(found)
     }
 
@@ -445,6 +635,15 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral gone: CBPeripheral,
                                error: Error?) {
+        if pendingCancels.disconnectArrived(gone.identifier.uuidString) {
+            // The answer to our own cancel, not an event of the current attempt. An attempt that waited
+            // for it goes on now (a scan is started again so that the ring is reported again).
+            if active, peripheral == nil {
+                if central.isScanning { central.stopScan() }
+                proceed()
+            }
+            return
+        }
         guard gone === peripheral else { return }
         let wasReady = announcedReady
         let attempt = self.attempt
