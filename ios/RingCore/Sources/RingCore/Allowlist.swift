@@ -1,0 +1,61 @@
+// The guard: an allowlist of exact frames (design v3 G3, with amendment 1 G3-1 for the authentication
+// row). CommandSender is the only caller of RingTransport.write and checks every frame here immediately
+// before the write. A frame that matches no row is a violation.
+
+public enum GuardError: Error {
+    case notAllowed
+}
+
+public enum Allowlist {
+    /// Throws `GuardError.notAllowed` unless `bytes` is exactly a frame of the table and its condition holds.
+    ///
+    /// Contexts: a sync sends with `inPairing` false and `wizard` nil. `PairingFlow` sends with `inPairing`
+    /// true and the wizard state. A context with only one of the two set is read as "in the wizard", so the
+    /// stricter rule applies.
+    public static func check(_ bytes: [UInt8], context: SendContext, digest: RingDigest) throws {
+        guard allows(bytes, context: context, digest: digest) else { throw GuardError.notAllowed }
+    }
+
+    /// Frames allowed exactly as written, with no condition.
+    static let unconditional: [[UInt8]] = [
+        [0x08, 0x03, 0x00, 0x00, 0x00],          // firmware
+        [0x18, 0x03, 0x08, 0x00, 0x10],          // serial
+        [0x18, 0x03, 0x18, 0x00, 0x10],          // hardware id
+        [0x0c, 0x00],                            // battery, the keyless probe
+        [0x2f, 0x01, 0x2b],                      // nonce
+        [0x2f, 0x03, 0x22, 0x02, 0x01],          // daytime heart rate mode automatic
+        [0x28, 0x01, 0x00],                      // flush
+        [0x2f, 0x02, 0x20, 0x05], [0x2f, 0x02, 0x20, 0x02],   // read feature status: bundling, daytime HR
+        [0x2f, 0x02, 0x01, 0x00], [0x2f, 0x02, 0x01, 0x01],   // read capabilities
+    ]
+
+    private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
+        if unconditional.contains(bytes) { return true }
+        let inWizard = context.inPairing || context.wizard != nil
+        switch bytes.count {
+        case 19 where bytes.starts(with: [0x2f, 0x11, 0x2d]):
+            // Authenticate. In the wizard only when install_state is "acked" (a1 G3-1); in a sync always.
+            guard inWizard else { return true }
+            return context.wizard?.installState == .acked
+        case 18 where bytes.starts(with: [0x24, 0x10]):
+            // Install the key: only from PairingFlow, with every condition of the row.
+            guard context.inPairing, let w = context.wizard else { return false }
+            let key = Array(bytes[2...])
+            return w.escrowConfirmed
+                && w.offlineCopyConfirmed
+                && w.bondProven
+                && (w.resetEvidence == "A" || w.resetEvidence == "B")
+                && (0 ... 2).contains(w.installAttempts)
+                && w.keySha256 == KeyHash.sha256Hex(key: key, digest: digest)
+        case 11 where bytes.starts(with: [0x12, 0x09]):
+            return true   // set the ring clock
+        case 14 where bytes.starts(with: [0x2f, 0x0c, 0x41, 0x00]) && bytes[12] == 0x00 && bytes[13] == 0x10:
+            return true   // the extended fetch: buffer 0, at most 4096 events
+        case 4 where bytes == [0x2f, 0x02, 0x03, 0x01]:
+            // Set bundling on: only from PairingFlow with bundling_approved.
+            return context.inPairing && context.wizard?.bundlingApproved == true
+        default:
+            return false
+        }
+    }
+}
