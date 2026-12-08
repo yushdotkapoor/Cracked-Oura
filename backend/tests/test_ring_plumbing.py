@@ -109,8 +109,8 @@ _MAIN_ROWS = (
 )
 
 
-# D1 and the columns added since (a1 D1-1, C3-D1, amendment 10 F-4 and section P item 2), written out from
-# the design (not from models.py):
+# D1 and the columns added since (a1 D1-1, C3-D1, amendment 10 F-4 and section P item 2, and the Project
+# Agent's redecode_requests from finding H1), written out from the design (not from models.py):
 # column -> (type, NOT NULL, default, pk),
 # and every index as (unique, columns in order).
 _N, _NN = 0, 1
@@ -160,7 +160,7 @@ D1_COLUMNS = {
         "collided_rows": ("INTEGER", _NN, "'0'", 0), "ambiguous_records": ("INTEGER", _NN, "'0'", 0),
         "lock_stops": ("INTEGER", _NN, "'0'", 0), "collided_by_chunk": ("JSON", _NN, "'{}'", 0),
         "zone_data_version": ("VARCHAR", _N, None, 0), "undated_windows": ("INTEGER", _NN, "'0'", 0),
-        "far_windows": ("INTEGER", _NN, "'0'", 0),
+        "far_windows": ("INTEGER", _NN, "'0'", 0), "redecode_requests": ("INTEGER", _NN, "'0'", 0),
     },
     "ring_decode_error": {
         "record_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
@@ -278,8 +278,9 @@ def test_main_database_gains_the_ring_tables_and_columns_without_loss(tmp_path):
     _assert_d1_schema(engine)
     with engine.begin() as conn:  # a raw insert on the upgraded database gets the defaults
         conn.execute(text("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (1, 0, 1)"))
-        row = conn.execute(text("SELECT undated_windows, far_windows, collided_by_chunk FROM ring_decode_state")).one()
-    assert tuple(row) == (0, 0, "{}")
+        row = conn.execute(text("SELECT undated_windows, far_windows, redecode_requests, collided_by_chunk "
+                                "FROM ring_decode_state")).one()
+    assert tuple(row) == (0, 0, 0, "{}")
     for table in RING_TABLES:
         assert [c[1] for c in _table_info(engine, table)] == [c.name for c in Base.metadata.tables[table].columns]
     indexes = {ix["name"] for t in RING_TABLES for ix in inspect(engine).get_indexes(t)}
@@ -389,7 +390,8 @@ def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
     assert result["errors"] == [] and result["created_tables"] == []
     assert set(result["added_columns"]) == {
         "ring_device.cutover_clamped_from_ms", "ring_decode_state.collided_by_chunk",
-        "ring_decode_state.zone_data_version", "ring_decode_state.undated_windows", "ring_decode_state.far_windows"}
+        "ring_decode_state.zone_data_version", "ring_decode_state.undated_windows", "ring_decode_state.far_windows",
+        "ring_decode_state.redecode_requests"}
     assert set(inspect(engine).get_table_names()) == tables
     new_rows = _dump(engine, tables)
     for table in tables:
@@ -404,11 +406,12 @@ def test_database_from_an_older_wp1a_build_upgrades_without_loss(tmp_path):
     added = _table_info(engine, "ring_decode_state")[len(old_info["ring_decode_state"]):]
     assert [(c[1], c[2], c[3], c[4]) for c in added] == [
         ("collided_by_chunk", "JSON", 0, None), ("zone_data_version", "VARCHAR", 0, None),
-        ("undated_windows", "INTEGER", 0, None), ("far_windows", "INTEGER", 0, None)]
+        ("undated_windows", "INTEGER", 0, None), ("far_windows", "INTEGER", 0, None),
+        ("redecode_requests", "INTEGER", 0, None)]
     with engine.connect() as conn:
-        row = conn.execute(text("SELECT collided_rows, lock_stops, collided_by_chunk, undated_windows, far_windows "
-                                "FROM ring_decode_state WHERE ring_id = 1")).one()
-    assert tuple(row) == (2, 4, None, None, None)
+        row = conn.execute(text("SELECT collided_rows, lock_stops, collided_by_chunk, undated_windows, far_windows, "
+                                "redecode_requests FROM ring_decode_state WHERE ring_id = 1")).one()
+    assert tuple(row) == (2, 4, None, None, None, None)
 
     # A second start changes nothing.
     again = run_migrations(engine)
@@ -423,7 +426,7 @@ def test_ring_decode_state_columns(tmp_path):
     info = {c[1]: c for c in _table_info(engine, "ring_decode_state")}
     for name in ("ambiguous_records", "lock_stops", "last_batch_pk", "fail_count", "undated_records",
                  "outside_interval_records", "approx_dated_records", "collided_rows", "undated_windows",
-                 "far_windows"):
+                 "far_windows", "redecode_requests"):
         assert info[name][2:5] == ("INTEGER", 1, "'0'"), name  # Integer NOT NULL, server default 0
     assert info["failed_chunks"][2:5] == ("JSON", 1, "'{}'")
     assert info["collided_by_chunk"][2:5] == ("JSON", 1, "'{}'")  # amendment 3 C3-D1
@@ -444,10 +447,10 @@ def test_raw_insert_gets_the_defaults(ring_env):
         conn.execute("COMMIT")
         row = conn.execute("SELECT lock_stops, typeof(lock_stops), ambiguous_records, collided_rows, last_batch_pk, "
                            "fail_count, failed_chunks, collided_by_chunk, zone_data_version, undated_windows, "
-                           "far_windows FROM ring_decode_state WHERE ring_id = 7").fetchone()
+                           "far_windows, redecode_requests FROM ring_decode_state WHERE ring_id = 7").fetchone()
     finally:
         conn.close()
-    assert row == (0, "integer", 0, 0, 0, 0, "{}", "{}", None, 0, 0)
+    assert row == (0, "integer", 0, 0, 0, 0, "{}", "{}", None, 0, 0, 0)
     with Session(engine) as session:
         state = session.get(RingDecodeState, 7)
         assert state.failed_chunks == {} and state.lock_stops == 0 and state.pending is True
@@ -458,7 +461,7 @@ def test_raw_insert_gets_the_defaults(ring_env):
         other = session.get(RingDecodeState, 8)
         assert (other.failed_chunks, other.ambiguous_records, other.lock_stops) == ({}, 0, 0)
         assert (other.collided_by_chunk, other.collided_rows, other.zone_data_version) == ({}, 0, None)
-        assert (other.undated_windows, other.far_windows) == (0, 0)
+        assert (other.undated_windows, other.far_windows, other.redecode_requests) == (0, 0, 0)
 
 
 def _batch(**header):

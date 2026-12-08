@@ -340,6 +340,10 @@ class RingDecodeState(Base):
     # window (amendment 10 section P item 2, approved by the Project Agent): record counters like undated_records
     undated_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     far_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Re-decode requests made for this ring; it only grows, so a request that writes the value already being
+    # served is not lost (decided by the Project Agent from the amendment 3 check, finding H1; amendment 14).
+    # WP1a adds the column only: WP1, WP4 and WP3p write it.
+    redecode_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     ambiguous_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     lock_stops: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
