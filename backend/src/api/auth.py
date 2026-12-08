@@ -1,9 +1,12 @@
 """
 Authentication for the Cracked Oura API.
 
-Two ways to authenticate:
+Three ways to authenticate, tried in this order:
 - Desktop: Electron generates a random launch token on every start and passes it to the
   backend as CRACKED_OURA_API_TOKEN. Its requests carry `Authorization: Bearer <token>`.
+- Ring upload app: a device token `Authorization: Bearer cor1_...` (backend/src/ring/devices.py,
+  design B1). It is valid only under /api/ring/v1/. A `cor1_` bearer that does not verify is
+  refused with 401 `bad_token` and never falls through to the session cookie.
 - Browser/phone: a password (scrypt) is set once, either with the one-time setup code printed
   at startup or with `python -m backend.src.cli set-password`. Logging in issues an HttpOnly
   `co_session` cookie; the server keeps only a SHA-256 of each session token.
@@ -28,6 +31,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -49,6 +53,8 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.src.paths import get_user_data_dir
+from backend.src.ring import devices as ring_devices
+from backend.src.ring.errors import ring_error
 
 logger = logging.getLogger("Auth")
 
@@ -416,8 +422,9 @@ _limiter = _RateLimiter(RATE_LIMIT_MAX_FAILURES, RATE_LIMIT_WINDOW_SECONDS)
 
 @dataclass(frozen=True)
 class AuthInfo:
-    method: Optional[str] = None  # "token" | "session" | None
+    method: Optional[str] = None  # "token" | "device" | "session" | None
     session_hash: Optional[str] = None
+    device_id: Optional[str] = None  # set when method == "device"
 
     @property
     def authenticated(self) -> bool:
@@ -434,9 +441,59 @@ def _bearer_matches(headers: Headers) -> bool:
     return hmac.compare_digest(value.strip().encode("utf-8"), expected.encode("utf-8"))
 
 
+# --- Ring device tokens (design B1) ---
+
+RING_PREFIX = "/api/ring/v1/"
+FINGERPRINT_HEADER = "x-client-fingerprint"  # set by nginx from $ssl_client_fingerprint
+# Endpoints 1, 3, 4 and 5 of design A1, which accept a device token only. `{serial}` is matched as any
+# one path segment, so no serial (valid or not) lets another credential reach these handlers.
+_DEVICE_ONLY_ENDPOINTS = (
+    ("POST", re.compile(r"/api/ring/v1/batches/?")),
+    ("PUT", re.compile(r"/api/ring/v1/rings/[^/]+/?")),
+    ("PUT", re.compile(r"/api/ring/v1/rings/[^/]+/key/?")),
+    ("PUT", re.compile(r"/api/ring/v1/rings/[^/]+/key/verified/?")),
+)
+
+
+def _is_ring_path(path: str) -> bool:
+    return path.startswith(RING_PREFIX)
+
+
+def _is_device_only(method: str, path: str) -> bool:
+    return any(method == m and pattern.fullmatch(path) for m, pattern in _DEVICE_ONLY_ENDPOINTS)
+
+
+def _device_bearer(headers: Headers) -> Optional[str]:
+    """The Bearer value when it starts with `cor1_` (a device token, valid or not), else None."""
+    scheme, _, value = headers.get("authorization", "").partition(" ")
+    value = value.strip()
+    if scheme.lower() == "bearer" and value.startswith(ring_devices.TOKEN_PREFIX):
+        return value
+    return None
+
+
+def _device_from_bearer(headers: Headers) -> Optional[str]:
+    """The device id when the Bearer is a valid device token for this request's certificate, else None."""
+    token = _device_bearer(headers)
+    if token is None:
+        return None
+    # Repeated headers are joined, so they can never equal one fingerprint.
+    fingerprints = headers.getlist(FINGERPRINT_HEADER)
+    fingerprint = ", ".join(fingerprints) if fingerprints else None
+    try:
+        return ring_devices.verify(token, fingerprint)
+    except Exception as e:  # fail closed; never log the token
+        logger.error("Device token check failed (%s); the request is refused.", type(e).__name__)
+        return None
+
+
 def _authenticate(conn: HTTPConnection) -> AuthInfo:
     if _bearer_matches(conn.headers):
         return AuthInfo("token")
+    if _device_bearer(conn.headers) is not None:
+        device_id = _device_from_bearer(conn.headers)
+        # A failing device token never falls through to the session cookie.
+        return AuthInfo("device", device_id=device_id) if device_id else AuthInfo()
     session_hash = _valid_session_hash(conn.cookies.get(SESSION_COOKIE))
     if session_hash:
         return AuthInfo("session", session_hash)
@@ -446,6 +503,24 @@ def _authenticate(conn: HTTPConnection) -> AuthInfo:
 def _request_auth(request: Request) -> AuthInfo:
     info = request.scope.get(_SCOPE_KEY)
     return info if isinstance(info, AuthInfo) else _authenticate(request)
+
+
+def _scope_refusal(info: AuthInfo, headers: Headers, path: str, method: str) -> Optional[tuple[int, str]]:
+    """
+    (status, ring error code) when the credential may not be used on this path (design B1), else None.
+    Paths outside /api/ring/v1/ keep the existing rules unless a device token is involved.
+    """
+    if not info.authenticated:
+        if _device_bearer(headers) is not None:
+            return 401, "bad_token"
+        if _is_ring_path(path) and method != "OPTIONS":  # preflights carry no credentials
+            return 401, "no_credentials"
+        return None
+    if info.method == "device":
+        return None if _is_ring_path(path) else (403, "scope")
+    if _is_device_only(method, path):
+        return 403, "scope"
+    return None
 
 
 def _host_port(host: str, scheme: str) -> Optional[tuple[str, int]]:
@@ -525,6 +600,15 @@ class AuthMiddleware:
         info = _authenticate(conn)
         scope[_SCOPE_KEY] = info
         method = scope.get("method", "GET")
+
+        refusal = _scope_refusal(info, conn.headers, path, method)
+        if refusal is not None:
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await ring_error(*refusal)(scope, receive, send)
+            return
+
         # CORS preflights carry no credentials; let them reach CORSMiddleware (or a 405).
         if method == "OPTIONS":
             await self.app(scope, receive, send)
@@ -537,9 +621,10 @@ class AuthMiddleware:
             await _json_response(401, "Not authenticated")(scope, receive, send)
             return
 
-        # Browsers attach cookies automatically, so anything not using the bearer token must
+        # Browsers attach cookies automatically, so anything not using a bearer token must
         # come from our own origin when it changes state.
-        if method not in _SAFE_METHODS and info.method != "token" and not _origin_matches_host(conn.headers):
+        bearer = info.method in ("token", "device")
+        if method not in _SAFE_METHODS and not bearer and not _origin_matches_host(conn.headers):
             await _json_response(403, "Cross-origin request rejected")(scope, receive, send)
             return
 
@@ -751,6 +836,21 @@ def install_auth(app: FastAPI) -> None:
 def is_password_set() -> bool:
     """True if a web/remote access password has been configured."""
     return _load_state().get("password") is not None
+
+
+def request_device(request: Request) -> Optional[tuple[str, str]]:
+    """(id, name) of the device whose token authenticated this request; None for any other credential."""
+    info = _request_auth(request)
+    if info.method != "device" or not info.device_id:
+        return None
+    try:
+        listed = ring_devices.list_devices()
+    except ring_devices.DeviceFileError:
+        return None
+    for device in listed:
+        if device["id"] == info.device_id:
+            return device["id"], device["name"]
+    return None
 
 
 # --- Administration (used by backend.src.cli) ----------------------------------------------

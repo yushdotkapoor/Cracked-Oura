@@ -6,6 +6,9 @@ plain reads: `mode=ro` alone is not enough, because ATTACH can re-open the same 
 (and VACUUM INTO / ATTACH can create files anywhere). On top of that only one SELECT/WITH
 statement is accepted, results are capped at MAX_ROWS rows and queries are interrupted after
 QUERY_TIMEOUT_S seconds.
+
+The raw ring store (the seven ring_* tables of the upload path) is never readable here, not even its
+row counts; the decoded readings (heart_rate, temperature, ring_battery, sleep_session) are.
 """
 from __future__ import annotations
 
@@ -44,6 +47,21 @@ _INTROSPECTION_PRAGMAS = {
 # Settings that may be read (`PRAGMA name`) but never assigned (`PRAGMA name = x`).
 _READABLE_PRAGMAS = {"read_uncommitted", "encoding", "user_version", "schema_version"}
 
+# The raw ring store (design D1). Reads of these are denied. SQLite reports a query that reads no
+# column of a table (`SELECT count(*) FROM t`) as one SQLITE_READ of `t` with an empty column name, and
+# then passes the table name as the query spelled it, so the match is case-insensitive.
+RING_RAW_TABLES = frozenset({
+    "ring_device", "ring_upload_batch", "ring_record", "ring_phone_anchor", "ring_timezone",
+    "ring_decode_state", "ring_decode_error",
+})
+# Tables that would give the ring tables' row counts or contents another way: dbstat (pages and cells
+# of every table); sqlite_sequence (the highest id of each AUTOINCREMENT table, and only ring tables
+# use AUTOINCREMENT); sqlite_stat1/3/4 (row estimates, should ANALYZE ever run); sqlite_dbpage (raw
+# pages, where a build has it).
+_DENIED_READ_TABLES = RING_RAW_TABLES | {
+    "dbstat", "sqlite_sequence", "sqlite_stat1", "sqlite_stat3", "sqlite_stat4", "sqlite_dbpage",
+}
+
 # Tables worth showing the model when it guesses a wrong name (the rest are internal).
 HINT_TABLES = (
     "sleep", "readiness", "activity", "sleep_session", "tag", "workout", "resilience",
@@ -58,6 +76,8 @@ class SqlError(ValueError):
 
 
 def read_only_authorizer(action, arg1, arg2, db_name, trigger_name):
+    if action == sqlite3.SQLITE_READ and (arg1 or "").lower() in _DENIED_READ_TABLES:
+        return sqlite3.SQLITE_DENY
     if action in _ALLOWED_ACTIONS:
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_PRAGMA:
