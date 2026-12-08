@@ -670,3 +670,62 @@ def test_two_processes_lose_no_update(env, tmp_path):
     assert rings["Q7"]["key_hex"] == (bytes([7]) * 16).hex()
     assert stat.S_IMODE(_file(env).stat().st_mode) == 0o600
     assert not [p for p in Path(env.data_dir).iterdir() if p.name.endswith(".tmp")]
+
+
+# --- a writer killed in the middle of a write ----------------------------------------------------
+
+# Escrows a key, but stops between writing the temporary file and replacing ring_keys.json, and says
+# where the temporary file is; the test then kills it with SIGKILL.
+_STALLED_WRITER = r"""
+import os, sys, time
+from pathlib import Path
+from backend.src.ring import keys
+
+ready = Path(sys.argv[1])
+
+def stall(src, dst):
+    ready.write_text(str(src))
+    time.sleep(600)
+
+os.replace = stall
+keys.escrow("KILLED", bytes.fromhex(sys.argv[2]), "abcd1234")
+"""
+
+
+def _kill_a_writer_mid_write(env, tmp_path, script, *args) -> Path:
+    """Runs `script` in a child, kills it with SIGKILL once its temporary file exists; returns that file."""
+    import signal
+
+    ready = tmp_path / "ready"
+    child = subprocess.Popen([sys.executable, "-c", script, str(ready), *args], cwd=REPO_ROOT,
+                             env=_child_env(env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert child.poll() is None, child.communicate()
+            assert time.monotonic() < deadline, "the writer did not reach os.replace"
+            time.sleep(0.01)
+        temp = Path(ready.read_text())
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == -signal.SIGKILL
+    return temp
+
+
+def test_a_temporary_file_left_by_a_killed_writer_is_removed_by_the_next_write(env, tmp_path):
+    temp = _kill_a_writer_mid_write(env, tmp_path, _STALLED_WRITER, KEY_C.hex())
+    assert temp.parent == Path(env.data_dir) and temp.exists()
+    assert KEY_C.hex() in temp.read_text()  # the leftover holds the key
+    assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+    assert not _file(env).exists()
+
+    keys.escrow(SERIAL, KEY_A, DEVICE)  # the next write, under the lock the dead writer no longer holds
+    assert not temp.exists()
+    leftovers = [p.name for p in Path(env.data_dir).iterdir() if p.name.startswith(".ring_keys.json.")]
+    assert leftovers == []
+    for p in Path(env.data_dir).iterdir():
+        if p.is_file():
+            assert KEY_C.hex() not in p.read_text(errors="replace")

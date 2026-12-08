@@ -34,7 +34,6 @@ import logging
 import os
 import re
 import secrets
-import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -221,15 +220,74 @@ def file_lock(path: Path, wait: bool = True) -> Iterator[None]:
         os.close(fd)  # closing the descriptor releases the lock
 
 
-def write_private(path: Path, text: str) -> None:
-    """Temporary file, fsync, chmod 0600, os.replace, directory fsync. Used by ring/keys.py as well."""
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+_TEMP_SUFFIX = ".tmp"
+
+
+def _temp_name_re(path: Path) -> "re.Pattern[str]":
+    """
+    The names of `path`'s temporary files: `.<name>.<16 hex>.tmp` as write_private makes them, and
+    `.<name>.<8 of a-z, 0-9, _>.tmp` as it made them with tempfile.mkstemp before.
+    """
+    return re.compile(re.escape(f".{path.name}.") + r"(?:[0-9a-f]{16}|[a-z0-9_]{8})" + re.escape(_TEMP_SUFFIX))
+
+
+def remove_stale_temp_files(path: Path) -> int:
+    """
+    Removes the temporary files of `path` that a writer killed mid-write left in its directory (they
+    may hold every secret of the file). Only regular files whose name is `path`'s own temporary-file
+    pattern are removed; symbolic links (never followed), directories and every other name are left
+    as they are. The caller holds `file_lock(path)`, so no live writer's file is among them. Returns
+    the number removed. Never raises for a file it cannot remove; that is logged by class name.
+    """
+    pattern = _temp_name_re(path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        entries = list(os.scandir(path.parent))
+    except OSError as e:
+        logger.warning("The directory of %s cannot be listed (%s); stale temporary files are not removed.",
+                       path.name, e.__class__.__name__)
+        return 0
+    removed = 0
+    for entry in entries:
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            os.unlink(entry.path)  # unlink never follows a symbolic link
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning("A stale temporary file of %s could not be removed (%s).", path.name, e.__class__.__name__)
+            continue
+        removed += 1
+    if removed:
+        logger.warning("Removed %d temporary file(s) of %s left by an interrupted write.", removed, path.name)
+    return removed
+
+
+def write_private(path: Path, text: str) -> None:
+    """
+    Replaces `path` with `text`: first removes the temporary files an interrupted write left
+    (remove_stale_temp_files), then a new temporary file `.<name>.<16 hex>.tmp` (created exclusively,
+    never through a symbolic link, mode 0600), fsync, os.replace, directory fsync. A write that fails
+    removes its temporary file. The caller holds `file_lock(path)`. Used by ring/keys.py as well.
+    """
+    remove_stale_temp_files(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}{_TEMP_SUFFIX}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):

@@ -511,3 +511,82 @@ def test_two_processes_lose_no_update(scratch, tmp_path):
     assert names == sorted([f"p-{i}" for i in range(50)] + [f"q-{i}" for i in range(50)])
     assert stat.S_IMODE(_file(scratch).stat().st_mode) == 0o600
     assert not [p for p in Path(scratch.data_dir).iterdir() if p.name.endswith(".tmp")]
+
+
+# --- temporary files left by a killed writer -------------------------------------------------------
+
+_STALLED_WRITER = r"""
+import os, sys, time
+from pathlib import Path
+from backend.src.ring import devices
+
+ready = Path(sys.argv[1])
+
+def stall(src, dst):
+    ready.write_text(str(src))
+    time.sleep(600)
+
+os.replace = stall
+devices.create_device("killed")
+"""
+
+
+def test_a_temporary_file_left_by_a_killed_writer_is_removed_by_the_next_write(scratch, tmp_path):
+    import signal
+
+    ready = tmp_path / "ready"
+    child = subprocess.Popen([sys.executable, "-c", _STALLED_WRITER, str(ready)], cwd=REPO_ROOT,
+                             env=_child_env(scratch), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert child.poll() is None, child.communicate()
+            assert time.monotonic() < deadline, "the writer did not reach os.replace"
+            time.sleep(0.01)
+        temp = Path(ready.read_text())
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == -signal.SIGKILL
+    assert temp.parent == Path(scratch.data_dir) and temp.exists() and "killed" in temp.read_text()
+
+    devices.create_device("phone")
+    assert not temp.exists()
+    assert [p.name for p in Path(scratch.data_dir).iterdir() if p.name.startswith(".ring_devices.json.")] == []
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
+
+
+def test_the_sweep_removes_only_regular_files_named_like_that_files_temporary_files(scratch, tmp_path):
+    data = Path(scratch.data_dir)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not ours")
+    swept = [".ring_devices.json.abcd_123.tmp", ".ring_devices.json.0123456789abcdef.tmp"]
+    kept_files = [
+        ".ring_keys.json.abcd_123.tmp",            # another file's temporary file
+        ".ring_devices.json.abc.tmp",               # not the pattern
+        ".ring_devices.json.ABCD1234.tmp",
+        ".ring_devices.json.abcd1234.tmp.bak",
+        "ring_devices.json.abcd1234.tmp",
+        ".ring_devices.json.abcd1234",
+    ]
+    for name in swept + kept_files:
+        (data / name).write_text("x")
+    link = data / ".ring_devices.json.link0000.tmp"
+    link.symlink_to(outside)
+    directory = data / ".ring_devices.json.dir00000.tmp"
+    directory.mkdir()
+    try:
+        with devices.file_lock(data / "ring_devices.json"):
+            removed = devices.remove_stale_temp_files(data / "ring_devices.json")
+        assert removed == 2
+        assert [n for n in swept if (data / n).exists()] == []
+        assert [n for n in kept_files if not (data / n).exists()] == []
+        assert link.is_symlink() and outside.read_text() == "not ours"   # neither removed nor followed
+        assert directory.is_dir()
+    finally:
+        for name in kept_files:
+            (data / name).unlink(missing_ok=True)
+        link.unlink(missing_ok=True)
+        directory.rmdir()
