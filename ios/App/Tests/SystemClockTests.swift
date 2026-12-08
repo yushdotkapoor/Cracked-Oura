@@ -33,6 +33,21 @@ final class SystemClockTests: XCTestCase {
         XCTAssertLessThan(clock.nowMs() - start, 2000)
     }
 
+    func testAVeryLongSleepDoesNotWrapIntoAShortOne() async {
+        // 18,446,744,073,710 ms in nanoseconds is 448,384 more than UInt64 holds: unclamped, the sleep
+        // would be over in half a millisecond.
+        let clock = SystemClock()
+        let done = Flag()
+        let task = Task {
+            await clock.sleep(ms: 18_446_744_073_710)
+            done.set()
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(done.isSet, "the sleep returned early")
+        task.cancel()
+        await task.value
+    }
+
     func testZoneNameAndOffsetAtTheGivenMoment() throws {
         let lisbon = try XCTUnwrap(TimeZone(identifier: "Europe/Lisbon"))
         let winter = Date(timeIntervalSince1970: 1_768_000_000)  // January 2026

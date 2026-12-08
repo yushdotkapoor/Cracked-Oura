@@ -9,6 +9,10 @@ final class ProjectSettingsTests: XCTestCase {
         // ios/App/Tests/ProjectSettingsTests.swift -> ios/project.yml
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("project.yml")
+        // Inside a test bundle on a phone the source tree is not there; the check belongs to the build host.
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            throw XCTSkip("project.yml is not readable here: \(url.path)")
+        }
         let text = try String(contentsOf: url, encoding: .utf8)
         return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.hasPrefix("#") && !$0.isEmpty }
