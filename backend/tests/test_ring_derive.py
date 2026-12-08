@@ -406,6 +406,20 @@ def test_twenty_hour_drop_boundary():
     assert run([window_sample(W0, W0 + 20 * HOUR + 1)]).sessions == []
 
 
+def test_the_twenty_minute_drop_is_on_milliseconds_not_floored_seconds():
+    # From 22:00:00.999, 1,199,999 ms: the bounds floor 1,200 s apart (22:00:00 to 22:20:00), but the window is 1 ms
+    # short of 20 min, so it is dropped. 1 ms longer it is kept, with time_in_bed 1,200.
+    assert run([window_sample(W0 + 999, W0 + 999 + 20 * MIN - 1)]).sessions == []
+    assert only_session(run([window_sample(W0 + 999, W0 + 999 + 20 * MIN)]))["time_in_bed"] == 1_200
+
+
+def test_the_merge_gap_is_on_milliseconds_not_floored_seconds():
+    # 22:00:00.000-00:00:00.999 and 01:00:00.500-03:00:00.000: the gap is 59 min 59.501 s, so they merge. On floored
+    # seconds (00:00:00 to 01:00:00) the gap would be exactly 60 min and they would not.
+    rows = run([window_sample(W0, W0 + 2 * HOUR + 999, 1), window_sample(W0 + 3 * HOUR + 500, W0 + 5 * HOUR, 2)])
+    assert bounds(rows) == [(L(2026, 6, 1, 22, 0), L(2026, 6, 2, 3, 0))]
+
+
 def test_gap_just_under_sixty_minutes_merges():
     rows = run([window_sample(W0, W0 + 2 * HOUR, 1), window_sample(W0 + 3 * HOUR - 1, W0 + 4 * HOUR, 2)])
     assert bounds(rows) == [(L(2026, 6, 1, 22), L(2026, 6, 2, 2))]
@@ -927,6 +941,10 @@ def test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant():
     unfiltered = run(samples)
     assert unfiltered.heart_rate == [(L(2026, 6, 3, 12, 0), 90, "rest")]
     assert [p["value"] for p in only_session(unfiltered)["hr_data"]] == [60, 90]
+    # A session ending exactly at the end, 11:02-12:02, is written and its series holds the 12:01 pair only.
+    at_end = run([window_sample(END + 2 * MIN - HOUR, END + 2 * MIN)] + samples[1:], interval=(CUT, END + 2 * MIN))
+    assert only_session(at_end)["hr_data"] == [{"timestamp": "2026-06-03T12:01:00", "value": 60}]
+    assert at_end.heart_rate == [(L(2026, 6, 3, 12, 0), 60, "rest")]
 
 
 def test_interval_writes_a_session_only_when_its_whole_window_is_inside():
@@ -964,6 +982,23 @@ def test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_
     samples = [Sample(cut - 50 * SEC, 1, Beats(((1000, 1),) * 50 + ((800, 1),) * 19))]
     assert run(samples, interval=(cut, None)).heart_rate == [(L(2026, 6, 1, 12, 5), 75, "awake")]
     assert run(samples).heart_rate == [(L(2026, 6, 1, 12, 0), 60, "awake"), (L(2026, 6, 1, 12, 5), 75, "awake")]
+
+
+def test_a_record_straddling_the_cutover_counts_its_outside_beats_in_time_and_median():
+    # F-5 rule 2 as clarified (#180443e6). Cutover 12:05:00 (on the grid). One record dated 12:04:41.5, quality 1:
+    # 30 x 600 ms (12:04:42.1 to 12:04:59.5, before the cutover), 20 x 700 ms (12:05:00.2 to 12:05:13.5) and
+    # 21 x 1000 ms (12:05:14.5 to 12:05:34.5), all in bin 12:05.
+    # As built: m over all 71 plausible beats is 700 (the 36th); 1000 is 300 > 210 away and dropped; bin 12:05
+    # holds the 20 beats of 700 ms: 60000 / 700 = 85.7 -> 86 bpm.
+    # Outside beats left out of the median: m of the 41 inside beats is 1000; 700 is 300 <= 300 away and kept; 41
+    # beats, median 1000 -> 60 bpm. Outside beats not advancing the running time: every beat is placed from the
+    # record time, before the cutover, and nothing is kept.
+    # (Amendment 11's vector, with the cutover on a bin start so that rule 3 keeps the bin.)
+    cut = CUT + 5 * MIN
+    samples = [Sample(cut - 18_500, 1, Beats(((600, 1),) * 30 + ((700, 1),) * 20 + ((1000, 1),) * 21))]
+    assert run(samples, interval=(cut, None)).heart_rate == [(L(2026, 6, 1, 12, 5), 86, "awake")]
+    # Unfiltered, the 30 beats of 600 ms (within 210 of 700) make bin 12:00: 60000 / 600 = 100.
+    assert run(samples).heart_rate == [(L(2026, 6, 1, 12, 0), 100, "awake"), (L(2026, 6, 1, 12, 5), 86, "awake")]
 
 
 def test_interval_never_drops_or_splits_a_0x47_record():
@@ -1035,9 +1070,15 @@ def test_interval_drops_rows_at_and_after_the_end_and_keeps_the_one_1_ms_before(
     assert rows.ring_battery == [(L(2026, 6, 3, 11, 59, 59), 12)]
     assert rows.temperature == [(L(2026, 6, 3, 11, 59, 59), 36.0)]
     assert rows.heart_rate == [(L(2026, 6, 3, 11, 55), 60, "awake")]
-    # A bin starting 1 ms before the end is kept (a pair stamped at its start, so the pair is inside too).
+    # A bin starting 1 ms before the end is kept (a pair stamped at its start, so the pair is inside too). Beats
+    # cannot show this: at most one beat fits in that 1 ms, and a bin needs 20.
     assert run([Sample(END, 8, HrvWindows(((64, 40),)))], interval=(CUT, END + 1)).heart_rate == [
         (L(2026, 6, 3, 12, 0), 64, "rest")]
+    # Beats inside a bin that starts before the end: record 8's 20 beats land at 12:00:01 .. 12:00:20. With the end
+    # 1 ms after the last beat all 20 count; with the end at the last beat it is outside, 19 remain, and no row.
+    assert run([beats_record(END, 8, 20)], interval=(CUT, END + 20 * SEC + 1)).heart_rate == [
+        (L(2026, 6, 3, 12, 0), 60, "awake")]
+    assert run([beats_record(END, 8, 20)], interval=(CUT, END + 20 * SEC)).heart_rate == []
     # Sessions starting at or after the end are not written (rule 7 drops them by their end as well).
     assert run([window_sample(END, END + HOUR)], interval=(CUT, END)).sessions == []
     assert run([window_sample(END + 1, END + HOUR)], interval=(CUT, END)).sessions == []
