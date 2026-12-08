@@ -321,11 +321,24 @@ def test_the_advisor_cannot_select_from_a_ring_table(ring_env, table, template):
         run_select(template.format(t=table, T=table.upper()))
 
 
-def test_the_advisor_cannot_count_rows_through_dbstat(ring_env):
-    from backend.src.advisor.sql import SqlError, run_select
+@pytest.mark.parametrize("query", [
+    "SELECT name, sum(ncell) FROM dbstat WHERE name = 'ring_record' GROUP BY name",
+    "SELECT * FROM sqlite_sequence",
+    "SELECT seq FROM SQLITE_SEQUENCE WHERE name = 'ring_record'",
+    "SELECT count(*) FROM sqlite_sequence",
+])
+def test_the_advisor_cannot_count_ring_rows_another_way(ring_env, query):
+    """AUTOINCREMENT keeps each ring table's highest id in sqlite_sequence: in effect its row count."""
+    from sqlalchemy import text
 
+    from backend.src.advisor.sql import SqlError, run_select
+    from backend.src.database import engine
+
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('SYNTHETIC1', 1)"))
+        assert conn.execute(text("SELECT count(*) FROM sqlite_sequence WHERE name = 'ring_device'")).scalar() == 1
     with pytest.raises(SqlError):
-        run_select("SELECT name, sum(ncell) FROM dbstat WHERE name = 'ring_record' GROUP BY name")
+        run_select(query)
 
 
 def test_the_advisor_still_reads_the_decoded_tables(ring_env):

@@ -54,9 +54,13 @@ RING_RAW_TABLES = frozenset({
     "ring_device", "ring_upload_batch", "ring_record", "ring_phone_anchor", "ring_timezone",
     "ring_decode_state", "ring_decode_error",
 })
-# dbstat reports the pages and cells of every table (so the row count of each ring table), and
-# sqlite_dbpage, where a build has it, returns raw pages.
-_DENIED_READ_TABLES = RING_RAW_TABLES | {"dbstat", "sqlite_dbpage"}
+# Tables that would give the ring tables' row counts or contents another way: dbstat (pages and cells
+# of every table); sqlite_sequence (the highest id of each AUTOINCREMENT table, and only ring tables
+# use AUTOINCREMENT); sqlite_stat1/3/4 (row estimates, should ANALYZE ever run); sqlite_dbpage (raw
+# pages, where a build has it).
+_DENIED_READ_TABLES = RING_RAW_TABLES | {
+    "dbstat", "sqlite_sequence", "sqlite_stat1", "sqlite_stat3", "sqlite_stat4", "sqlite_dbpage",
+}
 
 # Tables worth showing the model when it guesses a wrong name (the rest are internal).
 HINT_TABLES = (
