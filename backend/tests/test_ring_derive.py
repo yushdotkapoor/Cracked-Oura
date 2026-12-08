@@ -1,6 +1,7 @@
-# Tests for backend/src/ring/derive.py (design v3, F2 and I1 WP3d; the `interval` argument and its tests are from
-# amendment 2, B-F3 and B-I1, as corrected by amendment 3, C3-F5; time_in_bed is amendment 4, N6; all in
-# /tmp/ring-design). Synthetic data only.
+# Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3 and 7 (/tmp/ring-design;
+# amendment 7, SHA-256 8faa00d2...f343, replaces 4, 5 and 6). The `interval` keyword is amendment 2, B-F3; the
+# guard and its test lines are amendment 7, F-5, with the Project Agent's clarification of rule 2 (#180443e6);
+# time_in_bed and the series are amendment 7, F-1. Synthetic data only.
 #
 # Every expected value is written out by hand (times, bins, slot lists, averages, rounding); none is computed by
 # calling the code under test. Times are UTC milliseconds built with calendar.timegm. The injected convert_ds
@@ -310,10 +311,13 @@ def test_sub_second_bounds_floor_the_id_the_local_times_and_time_in_bed():
     assert session["id"] == f"ring-{SERIAL}-{calendar.timegm((2026, 6, 1, 22, 0, 0))}"
     assert session["bedtime_start"] == L(2026, 6, 1, 22, 0, 0)
     assert session["bedtime_end"] == L(2026, 6, 2, 1, 0, 0)
-    # time_in_bed is the stored end minus the stored start (amendment 4, N6): 01:00:00 - 22:00:00 = 10,800 s, so
+    # time_in_bed is the stored end minus the stored start (amendment 7, F-1): 01:00:00 - 22:00:00 = 10,800 s, so
     # the session is long_sleep although the window is 1 ms short of 3 h. floor(duration / 1000) would give 10,799.
     assert session["time_in_bed"] == 10_800
     assert session["type"] == "long_sleep"
+    # Amendment 7, F-1's test line: 10,799,600 ms (22:00:00.400 to 01:00:00.000) floors to bounds 10,800 s apart.
+    short = only_session(run([window_sample(W0 + 400, W0 + 3 * HOUR)]))
+    assert (short["time_in_bed"], short["type"]) == (10_800, "long_sleep")
 
 
 def test_efficiency_divides_by_the_floored_bounds_difference():
@@ -518,6 +522,24 @@ def test_session_averages_round_half_up():
     assert session["average_heart_rate"] == 60.3
     assert session["average_hrv"] == 40
     assert session["lowest_heart_rate"] == 60
+
+
+def test_two_pairs_in_one_bin_are_both_in_the_series_and_one_in_heart_rate():
+    # Amendment 7, F-1: the series has no de-duplication. Pairs at 22:01 (55, 35) and 22:03 (65, 45), one record
+    # each, share bin 22:00; heart_rate keeps the later one.
+    rows = run([
+        window_sample(W0, W0 + 2 * HOUR),
+        Sample(W0 + MIN, 1, HrvWindows(((55, 35),))),
+        Sample(W0 + 3 * MIN, 2, HrvWindows(((65, 45),))),
+    ])
+    session = only_session(rows)
+    assert session["hr_data"] == [
+        {"timestamp": "2026-06-01T22:01:00", "value": 55},
+        {"timestamp": "2026-06-01T22:03:00", "value": 65},
+    ]
+    assert [p["value"] for p in session["hrv_data"]] == [35, 45]
+    assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (60.0, 40, 55)
+    assert rows.heart_rate == [(L(2026, 6, 1, 22, 0), 65, "rest")]
 
 
 def test_session_pairs_skip_zero_values():
@@ -786,13 +808,24 @@ def test_heart_rate_rows_are_in_utc_order_across_both_sources():
     ]
 
 
-# --- interval (design v3 amendment 2, B-F3 and the WP3d tests of B-I1, as corrected by amendment 3, C3-F5, and
-# by the Project Agent's B1 (whole session inside) and B2 (each 0x80 beat judged by its own instant)) ---
+# --- interval (amendment 7, F-5, the one authoritative guard; the `interval` keyword is amendment 2, B-F3) ---
 #
-# C3-F5's first test line is test_interval_drops_exactly_the_pairs_stamped_before_the_cutover (cutover side) with
-# test_interval_drops_a_session_that_runs_past_the_end_and_a_pair_at_the_end_appears_nowhere (end side; under B1
-# that session is not written); its second is test_interval_drops_a_beat_bin_whose_start_is_before_the_cutover
-# with test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series.
+# F-5's WP3d test lines and the tests that carry them:
+# 1. Pairs stamped before the cutover are lost from heart_rate and the series; a pair at or after the end appears
+#    nowhere: test_interval_drops_exactly_the_pairs_stamped_before_the_cutover and
+#    test_interval_drops_a_session_that_runs_past_the_end_and_a_pair_at_the_end_appears_nowhere.
+# 2. Cutover 12:02:00, pair 12:03:00: in the series, no heart_rate row:
+#    test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series.
+# 3. A 0x80 beat before the cutover counts in no bin and the bin's value comes from the remaining beats:
+#    test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_counts. A beat before the cutover
+#    lies in a bin that starts before it, which rule 3 drops whole, so "the bin" is the first one at or after the
+#    cutover; the beat guard shows on this side only for a beat exactly at the cutover.
+# 4. Session whole-window rule and an awake bin in an unwritten session:
+#    test_interval_writes_a_session_only_when_its_whole_window_is_inside and
+#    test_interval_drops_a_session_starting_1_s_before_the_cutover_and_keeps_one_starting_at_it.
+# 5. A 0x47 record is never dropped or split: test_interval_never_drops_or_splits_a_0x47_record.
+# Rule 2 as clarified by the Project Agent (#180443e6):
+#    test_beats_after_the_end_still_set_the_median_and_change_the_bpm.
 
 CUT = utc_ms(2026, 6, 1, 12, 0)      # on the 5-minute grid
 END = utc_ms(2026, 6, 3, 12, 0)      # on the 5-minute grid
@@ -859,15 +892,15 @@ def test_interval_drops_a_beat_bin_whose_start_is_before_the_cutover():
 
 
 def test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series():
-    # Cutover 12:00:30; session 12:00:30-14:00:30; one pair stamped 12:01. The pair passes, its bin (12:00) fails:
-    # no heart_rate row, and the pair is in hr_data and hrv_data.
-    cut = CUT + 30 * SEC
-    rows = run([window_sample(cut, cut + 2 * HOUR), Sample(CUT + MIN, 1, HrvWindows(((58, 38),)))],
+    # F-5's line: cutover 12:02:00; session 12:02:00-14:02:00; one pair stamped 12:03:00. The pair passes, its bin
+    # (12:00) fails: no heart_rate row, and the pair is in hr_data and hrv_data.
+    cut = CUT + 2 * MIN
+    rows = run([window_sample(cut, cut + 2 * HOUR), Sample(CUT + 3 * MIN, 1, HrvWindows(((58, 38),)))],
                interval=(cut, None))
     assert rows.heart_rate == []
     session = only_session(rows)
-    assert session["hr_data"] == [{"timestamp": "2026-06-01T12:01:00", "value": 58}]
-    assert session["hrv_data"] == [{"timestamp": "2026-06-01T12:01:00", "value": 38}]
+    assert session["hr_data"] == [{"timestamp": "2026-06-01T12:03:00", "value": 58}]
+    assert session["hrv_data"] == [{"timestamp": "2026-06-01T12:03:00", "value": 38}]
     assert (session["average_heart_rate"], session["average_hrv"], session["lowest_heart_rate"]) == (58.0, 38, 58)
 
 
@@ -882,7 +915,7 @@ def test_a_session_merged_across_the_cutover_is_dropped_whole():
 def test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant():
     # End 12:02. Pairs 12:01 (60) and 12:03 (90) share the 12:00 bin, which starts before the end. The 12:03 pair
     # is after the end and feeds nothing, so the bin is 60 (unfiltered the later pair, 90, would win). The session
-    # 11:00-13:00 runs past 12:02 and is not written (B1).
+    # 11:00-13:00 runs past 12:02 and is not written (F-5 rule 7).
     samples = [
         window_sample(END - HOUR, END + HOUR),
         Sample(END + MIN, 1, HrvWindows(((60, 40),))),
@@ -897,7 +930,7 @@ def test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant():
 
 
 def test_interval_writes_a_session_only_when_its_whole_window_is_inside():
-    # B1: cutover <= start and session end <= end_utc_ms.
+    # F-5 rule 7: cutover <= start and session end <= end_utc_ms.
     assert bounds(run([window_sample(END - HOUR, END)], interval=(CUT, END))) == [
         (L(2026, 6, 3, 11, 0), L(2026, 6, 3, 12, 0))]
     assert run([window_sample(END - HOUR, END + 1)], interval=(CUT, END)).sessions == []
@@ -913,7 +946,7 @@ def test_interval_writes_a_session_only_when_its_whole_window_is_inside():
 
 
 def test_interval_end_drops_each_beat_after_it_from_a_bin_that_starts_before_it():
-    # B2. End 12:02; a 0x80 record dated 12:01 with 50 beats of 1000 ms (12:01:01 to 12:01:50) and 50 of 800 ms
+    # F-5 rule 2. End 12:02; a 0x80 record dated 12:01 with 50 beats of 1000 ms (12:01:01 to 12:01:50) and 50 of 800 ms
     # (12:01:50.8 to 12:02:30). Inside: the 50 of 1000 ms and the first 12 of 800 ms (up to 12:01:59.6); median of
     # those 62 is 1000 -> 60 bpm. Unfiltered, 50 and 50 give median 900 -> 66.7 -> 67.
     samples = [Sample(END + MIN, 1, Beats(((1000, 1),) * 50 + ((800, 1),) * 50))]
@@ -921,14 +954,31 @@ def test_interval_end_drops_each_beat_after_it_from_a_bin_that_starts_before_it(
     assert run(samples).heart_rate == [(L(2026, 6, 3, 12, 0), 67, "awake")]
 
 
-def test_interval_cutover_counts_a_beat_exactly_at_it():
-    # B2, the cutover side. Cutover 12:05 (on the grid); a record dated 12:04:10 with 50 beats of 1000 ms, the last
-    # exactly at 12:05:00, then 19 of 800 ms. Bin 12:05 holds the beat at the cutover and the 19: 20 beats, median
-    # 800 -> 75 bpm. The 49 beats before the cutover lie in bin 12:00, which starts before it and is not written.
+def test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_counts():
+    # F-5 rule 2, the cutover side. Cutover 12:05 (on the grid); a record dated 12:04:10 with 50 beats of 1000 ms,
+    # the last exactly at 12:05:00, then 19 of 800 ms. The 49 beats before the cutover count in no bin (they lie in
+    # bin 12:00, which starts before the cutover). Bin 12:05's value comes from the remaining beats: the one at the
+    # cutover and the 19, so 20 beats, median 800 -> 75 bpm. The 49 earlier beats still advance the running time:
+    # without them the 50th beat would not land on the cutover.
     cut = CUT + 5 * MIN
     samples = [Sample(cut - 50 * SEC, 1, Beats(((1000, 1),) * 50 + ((800, 1),) * 19))]
     assert run(samples, interval=(cut, None)).heart_rate == [(L(2026, 6, 1, 12, 5), 75, "awake")]
     assert run(samples).heart_rate == [(L(2026, 6, 1, 12, 0), 60, "awake"), (L(2026, 6, 1, 12, 5), 75, "awake")]
+
+
+def test_interval_never_drops_or_splits_a_0x47_record():
+    # F-5 rule 6. The interval is exactly the session, 11:40-12:00 on 2026-06-03: 40 slots, 4 epochs. One 0x47
+    # record exactly at the cutover (slot 0, 16 s) and one 1 ms before the end (slot 39, 31 s); slots 1-38 still.
+    # Both count whole: items 4 and 4. Epoch 0 sums 16 (still), epoch 3 sums 31 (awake): latency 0, awake 300 s,
+    # total 900 s, efficiency 100 x 900 / 1200 = 75. The guard changes nothing in the session.
+    start = END - 20 * MIN
+    samples = [window_sample(start, END), Sample(start, 1, Motion(16)), Sample(END - 1, 2, Motion(31))]
+    samples += motion_samples(start, {k: 0 for k in range(1, 39)})
+    rows = run(samples, interval=(start, END))
+    session = only_session(rows)
+    assert session["movement_30_sec"]["items"] == [4] + [1] * 38 + [4]
+    assert estimate(session) == (0, 300, 900, 75)
+    assert rows.sessions == run(samples).sessions
 
 
 def test_the_beat_filter_median_is_the_whole_records_even_across_the_end():
@@ -988,15 +1038,15 @@ def test_interval_drops_rows_at_and_after_the_end_and_keeps_the_one_1_ms_before(
     # A bin starting 1 ms before the end is kept (a pair stamped at its start, so the pair is inside too).
     assert run([Sample(END, 8, HrvWindows(((64, 40),)))], interval=(CUT, END + 1)).heart_rate == [
         (L(2026, 6, 3, 12, 0), 64, "rest")]
-    # Sessions starting at or after the end are not written (B1 drops them by their end as well).
+    # Sessions starting at or after the end are not written (rule 7 drops them by their end as well).
     assert run([window_sample(END, END + HOUR)], interval=(CUT, END)).sessions == []
     assert run([window_sample(END + 1, END + HOUR)], interval=(CUT, END)).sessions == []
 
 
 def test_interval_drops_a_session_that_runs_past_the_end_and_a_pair_at_the_end_appears_nowhere():
-    # Session 11:00-13:00 starts inside the interval but ends after it, so it is not written (B1). Pairs: 11:55 (50)
-    # and 12:00 (52) from a record dated 12:00, 11:59:59.999 (51) from a record dated then. The 12:00 pair is at
-    # the end: no heart_rate row and no session series has it.
+    # Session 11:00-13:00 starts inside the interval but ends after it, so it is not written (F-5 rule 7).
+    # Pairs: 11:55 (50) and 12:00 (52) from a record dated 12:00, 11:59:59.999 (51) from a record dated then. The
+    # 12:00 pair is at the end: no heart_rate row and no session series has it.
     samples = [
         window_sample(END - HOUR, END + HOUR),
         Sample(END, 1, HrvWindows(((50, 30), (52, 32)))),
