@@ -1,0 +1,360 @@
+// The FETCH, COLLECT and EVAL rows of the drain table (C3-G2 with amendment 14 G-2).
+
+import XCTest
+@testable import RingCore
+
+final class DrainFetchTests: XCTestCase {
+    private let day: UInt64 = 86_400_000
+
+    private func fetchWriteTime(_ w: DrainWorld, _ n: Int = 0) -> UInt64 {
+        let indices = w.ring.writes.indices.filter { w.ring.writes[$0].starts(with: [0x2f, 0x0c, 0x41]) }
+        return w.ring.writeTimes[indices[n]]
+    }
+
+    // MARK: FETCH
+
+    func testWithoutAMarkerTheFetchStartsAtTheCursor() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        w.setRing { $0.cursorMs = 5000; $0.fetchBackMs = 100 }
+        w.session()
+        XCTAssertEqual(w.ring.fetchStarts.first, 5000)
+    }
+
+    func testWithAMarkerTheFetchStartsFetchBackBeforeTheCursor() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        let m = w.marker(of: w.ring.store[4])
+        w.setRing { $0.cursorMs = 5000; $0.marker = m; $0.fetchBackMs = 100 }
+        w.session()
+        XCTAssertEqual(w.ring.fetchStarts.first, 4900)
+        let v = DrainWorld()
+        v.ring.add(10, step: 100)
+        let n = v.marker(of: v.ring.store[4])
+        v.setRing { $0.cursorMs = 500; $0.marker = n; $0.fetchBackMs = 1000 }
+        v.session()
+        XCTAssertEqual(v.ring.fetchStarts.first, 0, "not below 0")
+    }
+
+    func testNotificationsBeforeTheFetchAreDropped() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        // A summary with result 05 that arrives with 0x29, before the fetch is written.
+        w.ring.flushMode = .replyWith([[0x2f, 0x0a, 0x42, 0, 0, 100, 0, 0, 0, 0, 0, 0x05]])
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.sealedRecords().count, 4)
+    }
+
+    // MARK: COLLECT
+
+    func testExtendedFetchRefused() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.fetchMode = { _, _ in .notifications([[0x2f, 0x02, 0x00, 0x41]]) }
+        XCTAssertEqual(w.session(), .error(reason: "extended fetch refused"))
+        XCTAssertEqual(w.state.outbox.count, 0)
+    }
+
+    func testARefusalDuringCollectLatches() {
+        let w = DrainWorld()
+        w.ring.fetchMode = { _, _ in .notifications([[0x2f, 0x02, 0x2f, 0x01]]) }
+        XCTAssertEqual(w.session(), .latched(reason: "the ring refused a command (2f 02 2f 01)"))
+        XCTAssertEqual(w.state.syncLatch?.reason, "the ring refused a command (2f 02 2f 01)")
+        XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
+    }
+
+    func testResult2f022f00EndsInError() {
+        let w = DrainWorld()
+        w.ring.fetchMode = { _, _ in .notifications([[0x2f, 0x02, 0x2f, 0x00]]) }
+        XCTAssertEqual(w.session(), .error(reason: "ring answered 2f 02 2f 00"))
+        XCTAssertNil(w.state.syncLatch)
+    }
+
+    func testSixSecondsWithoutAFrame() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.fetchMode = { _, _ in .silence }
+        XCTAssertEqual(w.session(), .error(reason: "fetch timed out"))
+        XCTAssertEqual(w.now - fetchWriteTime(w), 6000)
+        XCTAssertEqual(w.ringState.cursorMs, 0)
+    }
+
+    func testSixtySecondsWithoutAChunkOrSummary() {
+        let w = DrainWorld()
+        w.ring.fetchMode = { _, _ in .chatter }
+        XCTAssertEqual(w.session(), .error(reason: "fetch timed out"))
+        XCTAssertEqual(w.now - fetchWriteTime(w), 60_000)
+        XCTAssertEqual(w.log.lines.filter { $0.hasSuffix(" frames ignored") }.count, 1, "unnamed frames are counted in the log")
+    }
+
+    /// The 60-second bound restarts with every chunk: two chunks, then other frames every second for 90 s,
+    /// end COLLECT 60 s after the chunks (the other frames keep the 6-second quiet from firing).
+    func testTheSixtySecondBoundRestartsWithEveryChunk() {
+        let w = DrainWorld()
+        w.ring.add(100)
+        w.ring.fetchMode = { _, _ in .chunksThenChatter(chunks: 2, forMs: 90_000) }
+        XCTAssertEqual(w.session(), .error(reason: "fetch timed out"))
+        XCTAssertEqual(w.now - fetchWriteTime(w), 20 + 60_000, "the chunks arrived at 20 ms")
+        XCTAssertEqual(w.state.outbox.count, 0)
+    }
+
+    func testChunksEveryFiveSecondsKeepTheFetchAlive() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 5000) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertGreaterThan(fetchWriteTime(w, 1) - fetchWriteTime(w), 60_000, "the fetch took longer than the bound")
+        XCTAssertEqual(w.sealedRecords().count, 401)
+    }
+
+    func testStallMidFetchDiscardsIt() {
+        let w = DrainWorld()
+        w.ring.add(100)
+        w.ring.fetchMode = { _, _ in .stall(afterChunks: 2) }
+        XCTAssertEqual(w.session(), .error(reason: "fetch timed out"))
+        XCTAssertEqual(w.now - fetchWriteTime(w), 20 + 6000, "6 s after the last chunk, at 20 ms")
+        XCTAssertEqual(w.state.outbox.count, 0)
+        XCTAssertEqual(w.ringState.cursorMs, 0)
+        XCTAssertNil(w.ringState.marker)
+    }
+
+    func testLinkLostMidFetchDiscardsItAndSealsNoFinalBatch() {
+        let w = DrainWorld()
+        w.ring.add(100)
+        w.ring.fetchMode = { _, _ in .dropAfterChunks(2) }
+        XCTAssertEqual(w.session(), .error(reason: "link lost"))
+        XCTAssertEqual(w.state.outbox.count, 0)
+        XCTAssertEqual(w.ringState.cursorMs, 0)
+    }
+
+    // MARK: EVAL
+
+    func testDamagedFetchTwiceSetsTheDrainPause() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        w.ring.fetchMode = { _, _ in .damaged }
+        XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+        XCTAssertEqual(w.ringState.damagedStreak, 1)
+        XCTAssertEqual(w.state.outbox.count, 0, "a damaged fetch is discarded whole")
+        XCTAssertEqual(w.ringState.cursorMs, 0)
+        XCTAssertNil(w.state.drainPause)
+        XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+        XCTAssertEqual(w.ringState.damagedStreak, 2)
+        XCTAssertEqual(w.state.drainPause?.reason, "damaged")
+        XCTAssertEqual(w.notifier.kinds, ["drain_pause"])
+        XCTAssertEqual(w.notifier.texts, ["Ring sync is paused: the ring sent data this app cannot read."])
+        let calls = w.ring.totalCalls
+        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.ring.totalCalls, calls)
+    }
+
+    func testABadEnvelopeAndA180DayJumpAreDamage() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.fetchMode = { _, _ in .badEnvelope }
+        XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+        let v = DrainWorld()
+        v.ring.add(1)
+        v.ring.add(1, step: 181 * day)
+        XCTAssertEqual(v.session(), .error(reason: "damaged fetch"))
+        XCTAssertEqual(v.ringState.damagedStreak, 1)
+    }
+
+    func testACleanFetchEndsTheRowOfDamagedFetches() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        var damaged = true
+        w.ring.fetchMode = { _, _ in damaged ? .damaged : .normal }
+        w.session()
+        damaged = false
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        damaged = true
+        w.session()
+        XCTAssertNil(w.state.drainPause, "two damaged fetches, not in a row")
+        // Also a clean fetch that ACCEPT does not reach (result ff on an empty buffer).
+        damaged = false
+        let v = DrainWorld()
+        v.ring.emptyIsFF = true
+        v.ring.logsClock = { _ in false }
+        v.setRing { $0.damagedStreak = 1 }
+        XCTAssertEqual(v.session(), .ok)
+        XCTAssertEqual(v.ringState.damagedStreak, 0)
+    }
+
+    func testResult00WithoutAMarkerAcceptsEveryRecord() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        XCTAssertEqual(w.session(), .ok)
+        let uids = w.sealedRecords().map { SimRing.uid(ofBody: $0.body) }
+        XCTAssertEqual(uids, w.ring.store.map(\.uid))
+        XCTAssertEqual(w.ringState.marker, w.marker(of: w.ring.store.last!))
+        XCTAssertEqual(w.ringState.cursorMs, w.ring.store.last!.ringMs)
+    }
+
+    func testAFoundMarkerAcceptsOnlyTheRecordsAfterIt() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        let m = w.marker(of: w.ring.store[4])
+        w.setRing { $0.cursorMs = 5000; $0.marker = m }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.sealedRecords().map { SimRing.uid(ofBody: $0.body) }, Array(6 ... 11))
+    }
+
+    func testMarkerMissingAt0FoundAt100IsPersistedAndReused() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        let m = w.marker(of: w.ring.store[4])   // ring_ms 5000; the cursor says 5050
+        w.setRing { $0.cursorMs = 5050; $0.marker = m }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.prefix(2)), [5050, 4950])
+        XCTAssertEqual(w.sealedRecords().map { SimRing.uid(ofBody: $0.body) }, Array(6 ... 11))
+        XCTAssertEqual(w.ringState.fetchBackMs, 100)
+        let cursor = w.ringState.cursorMs
+        let before = w.ring.fetchStarts.count
+        w.ring.add(2)
+        w.session()
+        XCTAssertEqual(w.ring.fetchStarts[before], cursor - 100, "the next session starts 100 ms back")
+    }
+
+    func testFFAtEveryBackOffAfterAnAcceptedFetchIsTheTopOfTheBuffer() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.ring.logsClock = { _ in false }   // so that FRESH's clock rows do not apply
+        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        let c = w.ringState.cursorMs
+        guard c >= 1000 else { return XCTFail("cursor \(c)") }
+        XCTAssertEqual(w.ring.fetchStarts, [0, c, c - 100, c - 1000])
+        XCTAssertTrue(w.ringState.ffAtTop)
+        XCTAssertEqual(w.ringState.fetchBackMs, 0, "the previous back-off is restored")
+        XCTAssertEqual(w.log.count(containing: "rebase"), 0)
+        // Learned: the next session takes ff at 1000 as the top too, without an accepted fetch first.
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.suffix(3)), [c, c - 100, c - 1000])
+        XCTAssertEqual(w.log.count(containing: "rebase"), 0)
+    }
+
+    /// ff at the top of the buffer is an empty fetch at the top: FINAL ends a replay (C3-G2: "fresh_after_empty
+    /// = true").
+    func testFFAtTheTopEndsAReplay() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.ring.logsClock = { _ in false }
+        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertTrue(w.ringState.ffAtTop)
+        let c = w.ringState.cursorMs
+        guard c >= 1000 else { return XCTFail("cursor \(c)") }
+        w.setRing { $0.replaying = true }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.suffix(3)), [c, c - 100, c - 1000])
+        XCTAssertFalse(w.ringState.replaying, "ended at FINAL")
+        XCTAssertNil(w.batches().last!.anchor)
+    }
+
+    func testFFAt1000WithNothingLearnedRebases() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        let m = w.marker(of: w.ring.store[4])
+        w.setRing { $0.cursorMs = 5000; $0.marker = m }
+        w.ring.fetchMode = { n, _ in n <= 3 ? .ff : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.prefix(4)), [5000, 4900, 4000, 0])
+        XCTAssertEqual(w.log.count(containing: "rebase: marker lost"), 1)
+        XCTAssertFalse(w.ringState.ffAtTop)
+    }
+
+    func testMarkerAbsentAt1000RebasesAndReReadsEverything() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        let m = Marker(tag: 0x60, ringMs: 5000, bodySha256: String(repeating: "0", count: 64))
+        w.setRing { $0.cursorMs = 5000; $0.marker = m; $0.lastEvidenceMs = DrainWorld.start }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.prefix(4)), [5000, 4900, 4000, 0])
+        XCTAssertEqual(w.sealedRecords().count, 6, "the full re-read")
+        XCTAssertNil(w.batches().last!.anchor, "a replayed session sends no anchor")
+        XCTAssertFalse(w.ringState.replaying, "cleared at FINAL after an empty fetch")
+        XCTAssertFalse(w.ringState.unreachableSuspected, "a marker rebase is not a restart signal")
+        XCTAssertEqual(w.ringState.lastNewDataMs, 0, "replayed records are not evidence")
+    }
+
+    func testASecondMarkerLossInOneSessionEndsIt() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        let m = Marker(tag: 0x60, ringMs: 5000, bodySha256: String(repeating: "0", count: 64))
+        w.setRing { $0.cursorMs = 5000; $0.marker = m }
+        w.ring.fetchMode = { n, _ in n >= 5 ? .result(0x00) : .normal }   // 00 without the marker
+        XCTAssertEqual(w.session(), .error(reason: "marker lost"))
+        XCTAssertEqual(w.ring.fetchStarts.count, 7)
+        XCTAssertTrue(w.ringState.replaying, "replaying survives the error")
+    }
+
+    func testFFWithoutAMarkerResetsTheCursor() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.setRing { $0.cursorMs = 4000 }
+        w.ring.fetchMode = { n, _ in n == 1 ? .ff : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.fetchStarts.prefix(2)), [4000, 0])
+        XCTAssertEqual(w.sealedRecords().count, 6)
+        XCTAssertNil(w.batches().last!.anchor, "replayed")
+        XCTAssertEqual(w.log.count(containing: "rebase"), 0, "not a rebase")
+        XCTAssertFalse(w.ringState.replaying)
+    }
+
+    func testFFOnAnEmptyRingAtCursor0() {
+        let w = DrainWorld()
+        w.ring.emptyIsFF = true
+        w.ring.logsClock = { _ in false }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts, [0])
+        XCTAssertEqual(w.batches().count, 1)
+        XCTAssertTrue(w.batches()[0].isFinal)
+        XCTAssertNil(w.batches()[0].anchor)
+    }
+
+    /// Found by the model test: a re-read after a rebase whose fetch at 0 is refused once (ff). C3-G2's
+    /// "empty buffer" row would clear `replaying` at FINAL with the cursor at 0, and the next session would take
+    /// the whole buffer as new data. The engine keeps `replaying` while a replay is in progress.
+    func testFFAt0DuringAReplayDoesNotEndIt() {
+        let w = DrainWorld()
+        w.ring.logsClock = { _ in false }
+        w.ring.add(5)
+        w.session()
+        w.upload()
+        w.pass(7 * 3_600_000)
+        var refuse = true
+        w.ring.fetchMode = { _, start in
+            if start == 0 && refuse {
+                refuse = false
+                return .ff
+            }
+            return .normal
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "rebase: nothing for 6 hours"), 1)
+        XCTAssertEqual(w.ringState.cursorMs, 0)
+        XCTAssertTrue(w.ringState.replaying, "kept (deviation)")
+        w.pass(3_600_000)
+        let evidence = w.ringState.lastNewDataMs
+        let sealed = w.sealOrder.count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.sealedRecords(since: sealed).count, 5, "the re-read, as a replay")
+        XCTAssertNil(w.batches().last!.anchor)
+        XCTAssertEqual(w.ringState.lastNewDataMs, evidence, "no local evidence")
+        XCTAssertFalse(w.ringState.replaying, "cleared at the top")
+    }
+
+    func testAnyOtherResultEndsInError() {
+        let w = DrainWorld()
+        w.ring.fetchMode = { _, _ in .result(0x05) }
+        XCTAssertEqual(w.session(), .error(reason: "fetch result 05"))
+        let v = DrainWorld()
+        v.ring.add(2)
+        let m = v.marker(of: v.ring.store[1])
+        v.setRing { $0.cursorMs = 2000; $0.marker = m }
+        v.ring.fetchMode = { _, _ in .result(0x01) }
+        XCTAssertEqual(v.session(), .error(reason: "fetch result 01"), "also with a marker held")
+    }
+}

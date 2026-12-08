@@ -1,0 +1,794 @@
+// The drain engine: one sync session over one connection (design v3 G2; the state table of amendment 3 C3-G2
+// as changed by amendment 14 G-2 and amendment 15 G-5; the evidence rules of C3-G1 as changed by amendment 14
+// G-1 and amendment 15 G-1; batches split by amendment 1 G2-4).
+//
+// Each state of the table is one method below, named after it. Rows are tried top to bottom and the first
+// that matches wins; a frame no row names is ignored and counted. "Persist" is one `StateStore.update`; when
+// it throws the session ends END(error) and nothing later in the row happens. A write that throws is a lost
+// link. Every END disconnects when the session called `connect()`, then applies `Schedule.afterSession` once.
+
+import Foundation
+
+public struct DrainDependencies: Sendable {
+    public var transport: RingTransport
+    public var cipher: BlockCipher
+    public var digest: RingDigest
+    public var clock: RingClock
+    public var zone: TimeZoneProvider
+    public var ids: IDSource
+    public var state: StateStore
+    public var keys: KeyStore
+    public var sink: BatchSink
+    public var notifier: Notifier
+    public var log: Log
+    public var appInfo: (app: String, os: String, model: String)
+    /// Shared with the app's `PairingFlow` (amendment 14 G-5).
+    public var gate: SessionGate
+
+    public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock,
+                zone: TimeZoneProvider, ids: IDSource, state: StateStore, keys: KeyStore, sink: BatchSink,
+                notifier: Notifier, log: Log, appInfo: (app: String, os: String, model: String), gate: SessionGate) {
+        self.transport = transport
+        self.cipher = cipher
+        self.digest = digest
+        self.clock = clock
+        self.zone = zone
+        self.ids = ids
+        self.state = state
+        self.keys = keys
+        self.sink = sink
+        self.notifier = notifier
+        self.log = log
+        self.appInfo = appInfo
+        self.gate = gate
+    }
+}
+
+public final class DrainEngine: @unchecked Sendable {
+    // The bounds of the table.
+    static let connectTimeoutMs: UInt64 = 30_000
+    static let authTimeoutMs: UInt64 = 5_000
+    static let clockSettleMs: UInt64 = 1_000
+    static let batteryTimeoutMs: UInt64 = 5_000
+    static let quietMs: UInt64 = 6_000
+    static let flushBoundMs: UInt64 = 60_000
+    static let collectBoundMs: UInt64 = 60_000
+    static let maxPasses = 200
+    static let restartQuietMs: UInt64 = 21_600_000   // the 6-hour rule
+    /// a14 G-2: the authentication weights.
+    static let authSilenceWeight = 3
+    static let authLostWeight = 2
+    static let authLatchWeight = 6
+    static let backOffSteps: [UInt64] = [0, 100, 1000]
+
+    let deps: DrainDependencies
+    /// Internal so that tests can replace its encoder to show a guard refusal.
+    let sender: CommandSender
+    private let lock = NSLock()
+    private var running = false
+    /// Every command of a session is sent outside the wizard (amendment 14 G-6).
+    private let context = SendContext(inPairing: false, wizard: nil)
+
+    public init(_ deps: DrainDependencies) {
+        self.deps = deps
+        sender = CommandSender(transport: deps.transport, clock: deps.clock, digest: deps.digest, log: deps.log)
+    }
+
+    /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
+    /// runs while the wizard holds the gate. One session at a time: a call while one runs returns `.skipped`
+    /// without touching the transport.
+    public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
+        let started: Bool = lock.withLock {
+            if running { return false }
+            running = true
+            return true
+        }
+        guard started else {
+            deps.log.note("drain", "skipped: a session is already running")
+            return .skipped
+        }
+        defer { lock.withLock { running = false } }
+
+        // START. The three rows that end END(skipped) make no transport call (amendment 15 G-5).
+        let key: [UInt8]
+        do {
+            let state = try deps.state.read()
+            guard state.rings[serial] != nil else {
+                deps.log.note("drain", "skipped: no ring entry")
+                return .skipped
+            }
+            guard let k = try deps.keys.key(serial: serial), k.count == 16 else {
+                deps.log.note("drain", "skipped: no ring key")
+                return .skipped
+            }
+            key = k
+        } catch {
+            deps.log.note("drain", "skipped: state or key unreadable")
+            return .skipped
+        }
+        if deps.gate.pairingActive && !fromPairing {
+            deps.log.note("drain", "skipped: the wizard holds the gate")
+            return .skipped
+        }
+        do {
+            let state = try deps.state.refreshOutboxPause(nowMs: deps.clock.nowMs())
+            if state.syncLatch != nil || state.drainPause != nil {
+                deps.log.note("drain", "skipped: latch or drain pause")
+                return .skipped
+            }
+        } catch {
+            deps.log.note("drain", "skipped: state unreadable")
+            return .skipped
+        }
+
+        let outcome: SessionOutcome
+        do {
+            let zone = deps.zone.current()
+            let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
+            guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
+            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring)
+            let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
+                                                       connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
+                await self.drain(session, link)
+            }
+            switch opened {
+            case .ran(let result): outcome = result
+            case .connectFailed: outcome = .error(reason: "connect failed")
+            case .connectTimedOut: outcome = .error(reason: "connect timed out")
+            }
+        } catch {
+            outcome = .error(reason: "state commit failed")
+        }
+
+        // END: the disconnect happened in withConnection; now Schedule.afterSession, once.
+        let now = deps.clock.nowMs()
+        do {
+            try deps.state.update { state in
+                guard var ring = state.rings[serial] else { return }
+                Schedule.afterSession(&ring, outcome: outcome, nowMs: now)
+                state.rings[serial] = ring
+            }
+        } catch {
+            deps.log.note("drain", "schedule not persisted")
+        }
+        deps.log.note("drain", "session ended: \(Self.describe(outcome))")
+        return outcome
+    }
+
+    // MARK: Session
+
+    /// The session variables of C3-G2, and what the session carries into its batches.
+    final class Session {
+        let serial: String
+        let key: [UInt8]
+        let id: String
+        /// The latest committed state of the ring, refreshed after every persist and before every decision
+        /// that reads it, so that a concurrent upload result is never undone.
+        var ring: RingState
+        var rebaseUsed = false
+        var acceptedAny = false
+        var ownClockSeen = false
+        var hadOkFetch = false
+        var replayed: Bool
+        var freshAfterEmpty = false
+        var passes = 0
+        /// Frames no row names: ignored, and counted in the log at the end of the session.
+        var ignored = 0
+        var sentClockS: UInt64 = 0
+        var fetchBackMs: UInt64
+        var battery: BatchHeader.Battery?
+        var clockSet: BatchHeader.ClockSet?
+        var seq = 0
+        var accepted = Set<RecordKey>()
+        /// The last accepted record's ring_ms and the phone time at its fetch's summary: the anchor.
+        var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
+        var firstFetchStart: UInt64?
+
+        init(serial: String, key: [UInt8], id: String, ring: RingState) {
+            self.serial = serial
+            self.key = key
+            self.id = id
+            self.ring = ring
+            replayed = ring.replaying
+            fetchBackMs = ring.fetchBackMs
+        }
+    }
+
+    /// A record's identity, (tag, ring_ms, body); `ctl` is not part of it (v3 A1).
+    struct RecordKey: Hashable {
+        let tag: UInt8
+        let ringMs: UInt64
+        let body: [UInt8]
+        init(_ r: RingRecord) {
+            tag = r.tag
+            ringMs = r.ringMs
+            body = r.body
+        }
+    }
+
+    private enum Next {
+        case prep, flush, fetch, fresh
+        case final(atPassLimit: Bool)
+        case end(SessionOutcome)
+    }
+
+    private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
+        var next = await auth(s, link)
+        while true {
+            switch next {
+            case .prep: next = await prep(s, link)
+            case .flush: next = await flush(s, link)
+            case .fetch: next = await fetchAndCollect(s, link)
+            case .fresh: next = fresh(s)
+            case .final(let atLimit): next = final(s, atPassLimit: atLimit)
+            case .end(let outcome):
+                if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
+                return outcome
+            }
+        }
+    }
+
+    // MARK: AUTH, AUTH_NONCE, AUTH_RESULT
+
+    private func auth(_ s: Session, _ link: RingLink) async -> Next {
+        if let end = await send(.nonce, s) { return end }
+        let timer = link.arm(afterMs: Self.authTimeoutMs)
+        var nonce: [UInt8]?
+        while nonce == nil {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = Self.replyFrames(bytes)
+                guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.first == 0x2c }) else {
+                    s.ignored += max(frames.count, 1)
+                    continue
+                }
+                guard frame.payload.count == 16 else { return .end(.error(reason: "nonce of another length")) }
+                nonce = Array(frame.payload.dropFirst())
+            case .timeout(let id) where id == timer: return .end(.error(reason: "no nonce"))
+            case .lost: return .end(.error(reason: "link lost"))
+            default: continue
+            }
+        }
+        link.disarm(timer)
+        let block: [UInt8]
+        do {
+            block = try Auth.block(nonce: nonce!, key: s.key, cipher: deps.cipher)
+        } catch {
+            return .end(.error(reason: "cipher failed"))
+        }
+        do {
+            try await sender.send(.authenticate(block: block), context: context)
+        } catch is GuardError {
+            return latch(s, reason: "guard refused a frame")
+        } catch {
+            return authFailed(s, weight: Self.authLostWeight)   // the link was lost while the block was sent
+        }
+        let resultTimer = link.arm(afterMs: Self.authTimeoutMs)
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = Self.replyFrames(bytes)
+                guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2e }) else {
+                    s.ignored += max(frames.count, 1)
+                    continue
+                }
+                let result = frame.payload[1]
+                guard result == 0x00 else {
+                    return latch(s, reason: "authentication refused (result \(Self.hexByte(result)))")
+                }
+                link.disarm(resultTimer)
+                if let end = persist(s, { $0.authFailStreak = 0 }) { return end }
+                return .prep
+            case .timeout(let id) where id == resultTimer: return authFailed(s, weight: Self.authSilenceWeight)
+            case .lost: return authFailed(s, weight: Self.authLostWeight)
+            default: continue
+            }
+        }
+    }
+
+    /// AUTH_RESULT without a result: the weight is added to `auth_fail_streak`; at 6 or more the latch is set
+    /// in the same commit (amendment 14 G-2).
+    private func authFailed(_ s: Session, weight: Int) -> Next {
+        let now = deps.clock.nowMs()
+        var latched = false
+        let reason = "authentication failed repeatedly"
+        if let end = persist(s, { ring in
+            ring.authFailStreak = ring.authFailStreak > Int.max - weight ? Int.max : max(ring.authFailStreak, 0) + weight
+            latched = ring.authFailStreak >= Self.authLatchWeight
+        }, alsoState: { state in
+            if latched { state.syncLatch = Pause(reason: reason, atMs: now) }
+        }) { return end }
+        if latched {
+            deps.notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(reason). Open the app to see why.")
+            return .end(.latched(reason: reason))
+        }
+        return .end(.error(reason: weight == Self.authSilenceWeight ? "no authentication result" : "link lost"))
+    }
+
+    // MARK: PREP
+
+    private func prep(_ s: Session, _ link: RingLink) async -> Next {
+        let now = deps.clock.nowMs()
+        s.sentClockS = now / 1000
+        if let end = await send(.setClock(unixSeconds: s.sentClockS, tzByte: 0), s) { return end }
+        s.clockSet = BatchHeader.ClockSet(unixS: s.sentClockS, tzByte: 0, atMs: now)
+        let settle = link.arm(afterMs: Self.clockSettleMs)
+        settling: while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
+                s.ignored += max(frames.count, 1)
+            case .timeout(let id) where id == settle: break settling
+            case .lost: return .end(.error(reason: "link lost"))
+            default: continue
+            }
+        }
+        if let end = await send(.battery, s) { return end }
+        let wait = link.arm(afterMs: Self.batteryTimeoutMs)
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
+                for frame in frames {
+                    if let battery = Replies.battery(frame, atMs: deps.clock.nowMs()) {
+                        s.battery = battery
+                        link.disarm(wait)
+                        return .flush
+                    }
+                }
+                s.ignored += max(frames.count, 1)
+            case .timeout(let id) where id == wait: return .flush   // battery null
+            case .lost: return .end(.error(reason: "link lost"))
+            default: continue
+            }
+        }
+    }
+
+    // MARK: FLUSH, FLUSH_WAIT
+
+    private func flush(_ s: Session, _ link: RingLink) async -> Next {
+        if let end = await send(.flush, s) { return end }
+        var quiet = link.arm(afterMs: Self.quietMs)
+        let bound = link.arm(afterMs: Self.flushBoundMs)
+        var counted = 0
+        defer {
+            link.disarm(bound)
+            if counted > 0 { deps.log.note("drain", "flush: \(counted) records counted, not stored") }
+        }
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                link.disarm(quiet)
+                quiet = link.arm(afterMs: Self.quietMs)
+                let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
+                for frame in frames {
+                    if frame.tag == 0x29 {
+                        link.disarm(quiet)
+                        return .fetch
+                    }
+                    if frame.tag >= 0x41 { counted += 1 } else { s.ignored += 1 }   // [M 9]
+                }
+                if frames.isEmpty { s.ignored += 1 }
+            case .timeout(let id) where id == quiet || id == bound: return .end(.error(reason: "flush timed out"))
+            case .lost: return .end(.error(reason: "link lost"))
+            default: continue
+            }
+        }
+    }
+
+    // MARK: FETCH, COLLECT
+
+    private func fetchAndCollect(_ s: Session, _ link: RingLink) async -> Next {
+        let start = s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs
+        if s.firstFetchStart == nil { s.firstFetchStart = start }
+        var parser = EnvelopeParser()
+        var damaged = false
+        link.dropNotifications()
+        if let end = await send(.fetch(startMs: start), s) { return end }
+        var quiet = link.arm(afterMs: Self.quietMs)
+        var bound = link.arm(afterMs: Self.collectBoundMs)
+        defer {
+            link.disarm(quiet)
+            link.disarm(bound)
+        }
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                link.disarm(quiet)
+                quiet = link.arm(afterMs: Self.quietMs)
+                let (frames, leftover, leftoverIs2f) = Self.split(bytes)
+                if leftover {
+                    if bytes.first == 0x2f || leftoverIs2f || frames.contains(where: { $0.tag == 0x2f }) {
+                        damaged = true   // v3 G2 "Frames": leftover bytes in a notification with a 0x2f frame
+                    } else {
+                        s.ignored += 1   // not a fetch notification
+                        continue
+                    }
+                }
+                for frame in frames {
+                    if frame.tag == 0x2f, frame.payload.first == 0x43 {
+                        if !damaged { parser.push(chunkPayload: frame.payload) }
+                        link.disarm(bound)
+                        bound = link.arm(afterMs: Self.collectBoundMs)
+                    } else if let summary = FetchSummary.parse(frame) {
+                        let parse = parser.finish()
+                        return evaluate(s, summary: summary, parse: parse, damaged: damaged || parse.damaged, start: start,
+                                        summaryAtMs: deps.clock.nowMs())
+                    } else if frame == Frame(tag: 0x2f, payload: [0x00, 0x41]) {
+                        return .end(.error(reason: "extended fetch refused"))
+                    } else if let end = refusal(s, in: [frame]) {
+                        return end
+                    } else if frame.tag == 0x2f, frame.payload == [0x2f, 0x00] {
+                        return .end(.error(reason: "ring answered 2f 02 2f 00"))
+                    } else {
+                        s.ignored += 1
+                    }
+                }
+            case .timeout(let id) where id == quiet || id == bound:
+                return .end(.error(reason: "fetch timed out"))
+            case .lost:
+                return .end(.error(reason: "link lost"))
+            default:
+                continue
+            }
+        }
+    }
+
+    // MARK: EVAL
+
+    private func evaluate(_ s: Session, summary: FetchSummary, parse: FetchParse, damaged: Bool, start: UInt64,
+                          summaryAtMs: UInt64) -> Next {
+        if damaged {
+            let now = deps.clock.nowMs()
+            var pause = false
+            if let end = persist(s, { ring in
+                ring.damagedStreak = ring.damagedStreak < Int.max ? max(ring.damagedStreak, 0) + 1 : Int.max
+                pause = ring.damagedStreak >= 2
+            }, alsoState: { state in
+                if pause && state.drainPause == nil { state.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: now) }
+            }) { return end }
+            return .end(.error(reason: "damaged fetch"))
+        }
+        if let end = refreshRing(s) { return end }
+        // v3 G2 "Frames" 7: a drain pause needs two damaged fetches *in a row*; every clean fetch ends the row,
+        // also one that ACCEPT does not reach (C3-G2 names only ACCEPT's reset).
+        if s.ring.damagedStreak != 0, let end = persist(s, { $0.damagedStreak = 0 }) { return end }
+        let records = parse.records
+        let marker = s.ring.marker
+        let result = summary.result
+        if result == 0x00, marker == nil {
+            return accept(s, new: records.filter { !s.accepted.contains(RecordKey($0)) }, fetched: records,
+                          markerFound: false, reachedTop: records.isEmpty, summary: summary, start: start,
+                          summaryAtMs: summaryAtMs)
+        }
+        if result == 0x00, let marker, let position = position(of: marker, in: records) {
+            return accept(s, new: records[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) },
+                          fetched: records, markerFound: true, reachedTop: position == records.count - 1, summary: summary,
+                          start: start, summaryAtMs: summaryAtMs)
+        }
+        if marker != nil, result == 0x00 || result == 0xff {
+            if s.fetchBackMs < 1000 {
+                s.fetchBackMs = s.fetchBackMs < 100 ? 100 : 1000   // in memory until a fetch is accepted
+                return .fetch
+            }
+            if result == 0xff, s.hadOkFetch || s.ring.ffAtTop {
+                // [M 7]: the ring answers ff at the top of its buffer.
+                if let end = persist(s, { $0.ffAtTop = true }) { return end }
+                s.fetchBackMs = s.ring.fetchBackMs
+                s.freshAfterEmpty = true
+                return .fresh
+            }
+            if !s.rebaseUsed {
+                deps.log.note("drain", "rebase: marker lost")
+                return rebase(s, restartSignal: false)
+            }
+            return .end(.error(reason: "marker lost"))
+        }
+        if result == 0xff, marker == nil {
+            if s.ring.cursorMs > 0 {
+                deps.log.note("drain", "cursor reset: ff without a marker")
+                if let end = persist(s, { ring in
+                    ring.cursorMs = 0
+                    ring.replaying = true
+                }) { return end }
+                s.replayed = true
+                return .fetch
+            }
+            s.hadOkFetch = true   // an empty buffer
+            // Deviation (conservative; reported): not `fresh_after_empty` while a replay is in progress. After a
+            // rebase or a cursor reset the ring held records, so ff at 0 does not show that the re-read is done;
+            // clearing `replaying` would let the next session take the whole buffer as new data (found by the
+            // model test with one refused start during a re-read). A ring that is really empty clears it later,
+            // at the first empty fetch at the top.
+            s.freshAfterEmpty = !s.ring.replaying
+            return .fresh
+        }
+        return .end(.error(reason: "fetch result \(Self.hexByte(result))"))
+    }
+
+    /// REBASE: cursor 0, no marker, no back-off, `replaying`; on a restart signal also `unreachable_suspected`
+    /// and `last_evidence_ms` = now (and, for the clock signal, `own_clock_missed`, set by the caller).
+    private func rebase(_ s: Session, restartSignal: Bool, setOwnClockMissed: Bool = false) -> Next {
+        let now = deps.clock.nowMs()
+        if let end = persist(s, { ring in
+            ring.cursorMs = 0
+            ring.marker = nil
+            ring.fetchBackMs = 0
+            ring.replaying = true
+            if setOwnClockMissed { ring.ownClockMissed = true }
+            if restartSignal {
+                ring.unreachableSuspected = true
+                ring.lastEvidenceMs = now
+            }
+        }) { return end }
+        s.rebaseUsed = true
+        s.replayed = true
+        s.fetchBackMs = 0
+        return .fetch
+    }
+
+    // MARK: ACCEPT
+
+    /// `reachedTop`: the fetch delivered nothing beyond the marker (or nothing at all).
+    private func accept(_ s: Session, new: [RingRecord], fetched: [RingRecord], markerFound: Bool, reachedTop: Bool,
+                        summary: FetchSummary,
+                        start: UInt64, summaryAtMs: UInt64) -> Next {
+        let now = deps.clock.nowMs()
+        guard let last = fetched.last, !new.isEmpty else {
+            // New is empty: when the fetch held records, the marker moves to its last record (a14 G-2).
+            if let last = fetched.last {
+                let marker = Marker(tag: last.tag, ringMs: last.ringMs, bodySha256: KeyHash.sha256Hex(key: last.body, digest: deps.digest))
+                if let end = persist(s, { ring in
+                    ring.marker = marker
+                    ring.cursorMs = last.ringMs
+                    ring.fetchBackMs = s.fetchBackMs
+                }) { return end }
+            }
+            s.hadOkFetch = true
+            // Deviation (conservative; reported): `fresh_after_empty` only when the fetch reached the top, i.e.
+            // it delivered nothing beyond the marker. A fetch whose later records were all accepted earlier in
+            // this session is a re-read after a rebase that has not reached the top; clearing `replaying` at
+            // FINAL then would let the next session deliver the records this session accepted after that
+            // fetch's last record again as new data, with an anchor on an old record (found by the model test
+            // with a ring that delivers in storage order after a counter restart). `replaying` stays set until
+            // an empty fetch at the top.
+            s.freshAfterEmpty = reachedTop
+            if summary.bytesLeft > 0 { deps.log.note("drain", "bytes left with nothing delivered") }
+            return .fresh
+        }
+        let own = new.filter { isOwnClock($0, s) }
+        let marker = Marker(tag: last.tag, ringMs: last.ringMs, bodySha256: KeyHash.sha256Hex(key: last.body, digest: deps.digest))
+        let snapshot: AppState
+        do { snapshot = try deps.state.read() } catch { return .end(.error(reason: "state unreadable")) }
+        var batches: [(id: String, body: [UInt8])] = []
+        var entries: [OutboxEntry] = []
+        for part in BatchSplit.parts(new) {
+            let id = deps.ids.uuid()
+            let header = makeHeader(s, batchId: id, final: false, cursorStartMs: start, cursorEndMs: part.last!.ringMs,
+                                    capturedAtMs: summaryAtMs, anchor: nil, state: snapshot)
+            batches.append((id, BatchFile.encode(headerJSON: header.json(), records: part)))
+            entries.append(OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0,
+                                       fetchedAtMs: now, ownClockRecords: part.filter { isOwnClock($0, s) }.count,
+                                       tzAtMs: header.carriedTzAtMs))
+            s.seq += 1
+        }
+        let newData = new.count > own.count
+        do {
+            let state = try deps.state.update(sealing: batches) { state in
+                guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                ring.marker = marker
+                ring.cursorMs = last.ringMs
+                ring.fetchBackMs = s.fetchBackMs
+                ring.damagedStreak = 0
+                if !own.isEmpty {
+                    ring.clockRecordKnown = true
+                    ring.unreachableSuspected = false
+                }
+                // Evidence rule 2 (C3-G1, Y G-1): only a found marker, outside a replay, with a record other
+                // than the session's own 0x42; the own 0x42 alone moves neither time.
+                if !ring.replaying, markerFound, newData {
+                    ring.lastNewDataMs = now
+                    ring.lastEvidenceMs = now
+                    ring.unreachableSuspected = false
+                }
+                state.rings[s.serial] = ring
+                state.outbox.append(contentsOf: entries)
+            }
+            s.ring = state.rings[s.serial]!
+        } catch {
+            return .end(.error(reason: "state commit failed"))
+        }
+        if !own.isEmpty { s.ownClockSeen = true }
+        s.acceptedAny = true
+        s.hadOkFetch = true
+        s.freshAfterEmpty = false
+        for record in new { s.accepted.insert(RecordKey(record)) }
+        s.lastAccepted = (new.last!.ringMs, summaryAtMs)
+        for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
+        s.passes += 1
+        return s.passes >= Self.maxPasses ? .final(atPassLimit: true) : .flush
+    }
+
+    // MARK: FRESH
+
+    private func fresh(_ s: Session) -> Next {
+        if let end = refreshRing(s) { return end }
+        let r = s.ring
+        if s.ownClockSeen { return .final(atPassLimit: false) }
+        if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
+            deps.log.note("drain", "rebase: own clock record missing")
+            return rebase(s, restartSignal: true, setOwnClockMissed: true)
+        }
+        if r.clockRecordKnown, !r.ownClockMissed {
+            if let end = persist(s, { $0.ownClockMissed = true }) { return end }
+            return .final(atPassLimit: false)
+        }
+        let now = deps.clock.nowMs()
+        if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
+           !r.unreachableSuspected {
+            deps.log.note("drain", "rebase: nothing for 6 hours")
+            return rebase(s, restartSignal: true)
+        }
+        return .final(atPassLimit: false)
+    }
+
+    // MARK: FINAL
+
+    private func final(_ s: Session, atPassLimit: Bool) -> Next {
+        let now = deps.clock.nowMs()
+        let snapshot: AppState
+        do { snapshot = try deps.state.read() } catch { return .end(.error(reason: "state unreadable")) }
+        guard let ring = snapshot.rings[s.serial] else { return .end(.error(reason: "state unreadable")) }
+        var anchor: BatchHeader.Anchor?
+        if s.acceptedAny, !s.replayed, !atPassLimit, let last = s.lastAccepted {
+            anchor = BatchHeader.Anchor(ringMs: last.ringMs, unixMs: last.summaryAtMs)
+        }
+        let id = deps.ids.uuid()
+        let header = makeHeader(s, batchId: id, final: true, cursorStartMs: s.firstFetchStart ?? ring.cursorMs,
+                                cursorEndMs: ring.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
+        let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
+                                ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
+        let clearReplaying = s.freshAfterEmpty
+        do {
+            try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
+                guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                if clearReplaying { ring.replaying = false }
+                ring.lastDrainMs = now
+                state.rings[s.serial] = ring
+                state.outbox.append(entry)
+            }
+        } catch {
+            return .end(.error(reason: "state commit failed"))
+        }
+        s.seq += 1
+        deps.sink.sealed(batchId: id)
+        return .end(.ok)
+    }
+
+    // MARK: Helpers
+
+    /// Sends one command. A guard refusal latches; a write that throws is a lost link.
+    private func send(_ command: Command, _ s: Session) async -> Next? {
+        do {
+            try await sender.send(command, context: context)
+            return nil
+        } catch is GuardError {
+            return latch(s, reason: "guard refused a frame")
+        } catch {
+            return .end(.error(reason: "link lost"))
+        }
+    }
+
+    /// `2f 02 2f xx` with xx not 00, in any state after authentication, is a latch cause (v3 G3).
+    private func refusal(_ s: Session, in frames: [Frame]) -> Next? {
+        for frame in frames where frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2f && frame.payload[1] != 0x00 {
+            return latch(s, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
+        }
+        return nil
+    }
+
+    private func latch(_ s: Session, reason: String) -> Next {
+        let now = deps.clock.nowMs()
+        do {
+            try deps.state.update { $0.syncLatch = Pause(reason: reason, atMs: now) }
+        } catch {
+            return .end(.error(reason: "state commit failed"))
+        }
+        deps.notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(reason). Open the app to see why.")
+        return .end(.latched(reason: reason))
+    }
+
+    /// One persist of ring fields (and optionally other state). Returns END(error) when it throws.
+    private func persist(_ s: Session, _ change: (inout RingState) -> Void,
+                         alsoState: ((inout AppState) -> Void)? = nil) -> Next? {
+        do {
+            let state = try deps.state.update { state in
+                guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                change(&ring)
+                state.rings[s.serial] = ring
+                alsoState?(&state)
+            }
+            s.ring = state.rings[s.serial]!
+            return nil
+        } catch {
+            return .end(.error(reason: "state commit failed"))
+        }
+    }
+
+    private func refreshRing(_ s: Session) -> Next? {
+        do {
+            guard let ring = try deps.state.read().rings[s.serial] else { return .end(.error(reason: "state unreadable")) }
+            s.ring = ring
+            return nil
+        } catch {
+            return .end(.error(reason: "state unreadable"))
+        }
+    }
+
+    /// The first record of the fetch that is the marker: same tag, ring_ms and body hash.
+    private func position(of marker: Marker, in records: [RingRecord]) -> Int? {
+        records.firstIndex { r in
+            r.tag == marker.tag && r.ringMs == marker.ringMs
+                && KeyHash.sha256Hex(key: r.body, digest: deps.digest) == marker.bodySha256
+        }
+    }
+
+    /// The session's own clock record: tag 0x42 whose first four body bytes are the seconds it sent.
+    private func isOwnClock(_ r: RingRecord, _ s: Session) -> Bool {
+        guard r.tag == 0x42, r.body.count >= 4 else { return false }
+        let seconds = UInt64(r.body[0]) | UInt64(r.body[1]) << 8 | UInt64(r.body[2]) << 16 | UInt64(r.body[3]) << 24
+        return seconds == s.sentClockS
+    }
+
+    private func makeHeader(_ s: Session, batchId: String, final: Bool, cursorStartMs: UInt64, cursorEndMs: UInt64,
+                            capturedAtMs: UInt64, anchor: BatchHeader.Anchor?, state: AppState) -> BatchHeader {
+        let zone = deps.zone.current()
+        let ring = state.rings[s.serial] ?? s.ring
+        return BatchHeader(
+            batchId: batchId,
+            ring: .init(serial: s.serial, hardwareId: ring.hardwareId, firmware: ring.firmware, bootloader: ring.bootloader,
+                        api: ring.api),
+            session: .init(id: s.id, seq: s.seq, final: final, cursorStartMs: cursorStartMs, cursorEndMs: cursorEndMs,
+                           capturedAtMs: capturedAtMs),
+            phone: .init(timeMs: deps.clock.nowMs(), tz: zone.name, utcOffsetS: zone.utcOffsetSeconds,
+                         app: deps.appInfo.app, os: deps.appInfo.os, model: deps.appInfo.model),
+            battery: s.battery, clockSet: s.clockSet, anchor: anchor, tzLog: state.tzLog)
+    }
+
+    /// The frames of a single reply, split leniently (never lenient for a 0x2f notification); none when the
+    /// notification cannot be split.
+    static func replyFrames(_ bytes: [UInt8]) -> [Frame] {
+        (try? FrameParser.parse(bytes, lenient: true)) ?? []
+    }
+
+    /// The whole frames at the start of a notification, whether bytes were left over, and whether those bytes
+    /// begin a 0x2f frame.
+    static func split(_ n: [UInt8]) -> (frames: [Frame], leftover: Bool, leftoverIs2f: Bool) {
+        var frames: [Frame] = []
+        var i = 0
+        while i < n.count {
+            guard n.count - i >= 2, n.count - i - 2 >= Int(n[i + 1]) else { return (frames, true, n[i] == 0x2f) }
+            let length = Int(n[i + 1])
+            frames.append(Frame(tag: n[i], payload: Array(n[(i + 2) ..< (i + 2 + length)])))
+            i += 2 + length
+        }
+        return (frames, false, false)
+    }
+
+    static func hexByte(_ b: UInt8) -> String {
+        let digits = Array("0123456789abcdef")
+        return String([digits[Int(b >> 4)], digits[Int(b & 0x0f)]])
+    }
+
+    static func describe(_ outcome: SessionOutcome) -> String {
+        switch outcome {
+        case .ok: return "ok"
+        case .skipped: return "skipped"
+        case .latched(let reason): return "latched (\(reason))"
+        case .error(let reason): return "error (\(reason))"
+        }
+    }
+}

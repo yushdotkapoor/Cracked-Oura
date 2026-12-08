@@ -1,0 +1,201 @@
+// A model-based test of the drain engine and the outbox: random rings (reboots, empty rings, stalls, damaged
+// fetches, refusals, a lost link or a failing write at every step, connects that fail or hang, wrong or
+// silent authentication) and a server that answers from the A3 table in random order, with the owner
+// sometimes clearing a pause or retrying rejected batches. After every session and at the end:
+//
+// - the outbox is consistent: every entry has its file and every file its entry, no temporary file;
+// - no record is sealed twice, except in a session that replays (`replaying` at its start, a rebase or a
+//   cursor reset in it); no record is sealed twice within one session;
+// - the cursor never passes unsealed data: every record below the cursor has been sealed (until the ring's
+//   counter restarts, after which the known limit [M 8] applies);
+// - at most one rebase per session;
+// - nothing the Allowlist refuses is written, every connection is disconnected and read by one consumer
+//   (checked by DrainWorld.session);
+// - a skipped session makes no transport call; a session that is not `ok` seals no final batch, an `ok`
+//   one exactly one;
+// - at the end, after a quiet period: every sealed batch reached the server exactly once, and (without a
+//   reboot) every record the ring wrote did.
+
+import XCTest
+@testable import RingCore
+
+struct SplitMix64: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9e37_79b9_7f4a_7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+        return z ^ (z >> 31)
+    }
+    mutating func int(_ range: ClosedRange<Int>) -> Int { Int.random(in: range, using: &self) }
+    mutating func chance(_ percent: Int) -> Bool { int(1 ... 100) <= percent }
+}
+
+final class DrainModelTests: XCTestCase {
+    private let hour: UInt64 = 3_600_000
+
+    func testRandomRingsAndServersKeepTheInvariants() {
+        // WP5B_SEEDS=n runs seeds 1...n (default 40); WP5B_TRACE=seed runs one seed and prints each session.
+        let env = ProcessInfo.processInfo.environment
+        let only = env["WP5B_TRACE"].flatMap(UInt64.init)
+        let seeds = env["WP5B_SEEDS"].flatMap(UInt64.init) ?? 40
+        for seed in UInt64(1) ... seeds where only == nil || only == seed {
+            runModel(seed: seed, sessions: 50)
+        }
+    }
+
+    private func runModel(seed: UInt64, sessions: Int) {
+        var rng = SplitMix64(seed: seed)
+        let label = "seed \(seed)"
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.perFetch = [8, 32, 128, 4096][rng.int(0 ... 3)]   // 2 per fetch and the 200-pass limit: DrainAcceptTests
+        ring.order = rng.chance(80) ? .filter : .storageOrder
+        ring.emptyIsFF = rng.chance(30)
+        let logs: [@Sendable (Int) -> Bool] = [{ _ in true }, { $0 % 2 == 1 }, { $0 == 1 }, { _ in false }, { $0 % 3 == 0 }]
+        ring.logsClock = logs[rng.int(0 ... logs.count - 1)]
+        ring.add(rng.chance(20) ? 0 : rng.int(1 ... 200))
+
+        var sealedTimes: [UInt32: Int] = [:]
+        var rebooted = false
+        var sessionNumber = 0
+
+        for _ in 0 ..< sessions {
+            sessionNumber += 1
+            let thisSession = sessionNumber
+            // The ring between sessions.
+            if rng.chance(5) {
+                ring.reboot()
+                rebooted = true
+            }
+            if !rng.chance(30) { ring.add(rng.int(1 ... 40)) }
+
+            // One fault for this session, or none.
+            var fault = "none"
+            let fetchesSoFar = ring.fetchStarts.count
+            switch rng.int(0 ... 19) {
+            case 0: fault = "drop after a write"; ring.dropAfterWrite = ring.writeCalls + rng.int(1 ... 12)
+            case 1: fault = "write throws"; ring.failWrite = ring.writeCalls + rng.int(1 ... 12)
+            case 2:
+                let at = UInt64(rng.int(0 ... 4000))
+                fault = "drop at \(at) ms"
+                w.sim.clock.schedule(afterMs: at) { if sessionNumber == thisSession { ring.dropLink() } }
+            case 3, 4:
+                let modes: [SimRing.FetchMode] = [
+                    .damaged, .badEnvelope, .silence, .stall(afterChunks: 1), .dropAfterChunks(1), .ff, .result(0x05),
+                    .notifications([[0x2f, 0x02, 0x00, 0x41]]), .notifications([[0x2f, 0x02, 0x2f, 0x00]]),
+                    .notifications([[0x2f, 0x02, 0x2f, 0x01]]), .bytesLeft(50), .chatter,
+                ]
+                let mode = modes[rng.int(0 ... modes.count - 1)]
+                let n = fetchesSoFar + rng.int(1 ... 4)
+                fault = "fetch \(n - fetchesSoFar): \(mode)"
+                ring.fetchMode = { k, _ in k == n ? mode : .normal }
+            case 5: fault = "auth silence"; ring.authMode = .silence
+            case 6: fault = "auth drop"; ring.authMode = .drop
+            case 7: fault = "nonce"; ring.nonceMode = rng.chance(50) ? .silence : .length(3)
+            case 8: fault = "flush"; ring.flushMode = [.silence, .chatter, .refuse(0x01)][rng.int(0 ... 2)]
+            case 9: fault = "battery"; ring.batteryMode = .silence
+            case 10: fault = "connect"; ring.connectMode = [.fail, .hang, .late(ms: 40_000)][rng.int(0 ... 2)]
+            case 11 where rng.chance(20): fault = "wrong key"; ring.authMode = .result(0x01)
+            case 12 where rng.chance(30): fault = "gate"; w.gate.enterPairing()
+            default: break
+            }
+
+            let replayingBefore = w.ringState.replaying
+            let logBefore = w.log.lines.count
+            let sealedBefore = w.sealOrder.count
+            let callsBefore = ring.totalCalls
+            let cursorBefore = w.ringState.cursorMs
+            let fetchBefore = ring.fetchStarts.count
+            let outcome = w.session()
+            if ProcessInfo.processInfo.environment["WP5B_TRACE"] == "\(seed)" {
+                let sealedNow = w.batches(since: sealedBefore).flatMap(\.records).map { SimRing.uid(ofBody: $0.body) }
+                print("TRACE s\(thisSession) fault=\(fault) out=\(outcome) cursor \(cursorBefore)->\(w.ringState.cursorMs) fetches=\(Array(ring.fetchStarts[fetchBefore...])) sealed=\(sealedNow.first.map { "\($0)" } ?? "-")...\(sealedNow.last.map { "\($0)" } ?? "-") n=\(sealedNow.count) replaying \(replayingBefore)->\(w.ringState.replaying) rebooted=\(rebooted) order=\(ring.order) per=\(ring.perFetch) store=\(ring.store.count) log=\(Array(w.log.lines[logBefore...]).filter { !$0.contains("flush:") })")
+            }
+            let context = "\(label), session \(thisSession), fault \(fault), outcome \(outcome)"
+
+            // Faults end with the session.
+            ring.dropAfterWrite = nil
+            ring.failWrite = nil
+            ring.fetchMode = { _, _ in .normal }
+            ring.authMode = .ok
+            ring.nonceMode = .ok
+            ring.flushMode = .reply(live: 2)
+            ring.batteryMode = .reply
+            ring.connectMode = .ok
+            w.gate.leavePairing()
+
+            // Invariants of the session.
+            w.assertOutboxConsistent()
+            let lines = Array(w.log.lines[logBefore...])
+            XCTAssertLessThanOrEqual(w.rebases(in: lines), 1, context)
+            let replayed = replayingBefore || lines.contains { $0.contains("drain: rebase:") || $0.contains("cursor reset") }
+            let batches = w.batches(since: sealedBefore)
+            var inSession = Set<UInt32>()
+            for record in batches.flatMap(\.records) {
+                let uid = SimRing.uid(ofBody: record.body)
+                XCTAssertTrue(inSession.insert(uid).inserted, "a record sealed twice in one session: \(context)")
+                if sealedTimes[uid] != nil && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
+                sealedTimes[uid, default: 0] += 1
+            }
+            if outcome == .skipped { XCTAssertEqual(ring.totalCalls, callsBefore, context) }
+            XCTAssertEqual(batches.filter(\.isFinal).count, outcome == .ok ? 1 : 0, context)
+            if !rebooted, let state = try? w.store.read(), let r = state.rings[w.serial] {
+                let passed = ring.store.filter { $0.ringMs < r.cursorMs && sealedTimes[$0.uid] == nil }
+                XCTAssertEqual(passed.map(\.uid), [], "the cursor passed unsealed records: \(context)")
+            }
+
+            // The server, from the A3 table in random order.
+            let answers: [UploadAction] = [
+                .done, .done, .done, .done, .reject(code: "bad_header"), .pauseUploads(code: "ring_not_authorised"),
+                .stopAuth(code: "401"), .retryAfter(seconds: 30), .retryAfter(seconds: Int.max), .backoff,
+                .showBug(code: "not_found"),
+            ]
+            w.upload { _ in answers[rng.int(0 ... answers.count - 1)] }
+            w.assertOutboxConsistent()
+
+            // The owner.
+            if rng.chance(50) { try? w.store.clearUploadPause() }
+            if rng.chance(30) { try? w.store.retryRejected() }
+            if rng.chance(50) { try? w.store.clearDrainPause() }
+            if rng.chance(50) { try? w.store.clearLatch() }
+            w.assertOutboxConsistent()
+            w.pass(UInt64(rng.int(1 ... 8)) * hour)
+        }
+
+        // A quiet end: the owner clears everything, the ring behaves, the server answers 200.
+        try? w.store.clearUploadPause()
+        try? w.store.clearDrainPause()
+        try? w.store.clearLatch()
+        try? w.store.retryRejected()
+        // Sessions an hour apart (no six-hour rebase) until one ends at the newest record; a ring whose counter
+        // restarted may lose its marker for ever when it delivers in storage order, so only `ok` is required
+        // only without a reboot.
+        for _ in 0 ..< 40 {
+            sessionNumber += 1
+            let outcome = w.session()
+            if !rebooted { XCTAssertEqual(outcome, .ok, "\(label): quiet session") }
+            w.upload()
+            w.pass(hour)
+            if !rebooted, outcome == .ok, w.ringState.cursorMs == ring.store.last?.ringMs ?? 0, !w.ringState.replaying { break }
+        }
+        for _ in 0 ..< 10 where !w.state.outbox.isEmpty {
+            w.upload()
+            w.pass(7 * hour)
+        }
+        XCTAssertEqual(w.state.outbox.count, 0, "\(label): the outbox drains")
+        XCTAssertEqual(((try? w.files.list(w.store.rejectedDirectory)) ?? []).count, 0, label)
+        for id in w.sealOrder {
+            XCTAssertEqual(w.serverBatches[id], 1, "\(label): batch \(id) reached the server \(w.serverBatches[id] ?? 0) times")
+        }
+        if !rebooted {
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], "\(label): records lost")
+            if ProcessInfo.processInfo.environment["WP5B_TRACE"] == "\(seed)" {
+                for r in w.neverUploaded { print("TRACE lost uid \(r.uid) ms \(r.ringMs) tag \(r.tag) sealed \(sealedTimes[r.uid] ?? 0)") }
+                print("TRACE end cursor \(w.ringState.cursorMs) marker \(String(describing: w.ringState.marker)) store tail \(ring.store.suffix(3).map { ($0.uid, $0.ringMs, $0.tag) }) outbox \(w.state.outbox.count)")
+            }
+        }
+    }
+}

@@ -1,0 +1,246 @@
+// The drain engine's test world, part 2: the engine wired to a SimRing, a StateStore on a MemoryFileStore,
+// and a server that takes the outbox's batches and answers from the A3 table.
+
+import Foundation
+import XCTest
+@testable import RingCore
+
+final class MemoryKeyStore: KeyStore, @unchecked Sendable {
+    struct Locked: Error {}
+    private let lock = NSLock()
+    private var keys: [String: [UInt8]] = [:]
+    var locked = false
+
+    func key(serial: String) throws -> [UInt8]? {
+        try lock.withLock {
+            if locked { throw Locked() }
+            return keys[serial]
+        }
+    }
+
+    func store(key: [UInt8], serial: String) throws { lock.withLock { keys[serial] = key } }
+    func randomKey() throws -> [UInt8] { [UInt8](repeating: 0x5a, count: 16) }
+    func remove(serial: String) { lock.withLock { keys[serial] = nil } }
+}
+
+final class RecordingSink: BatchSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ids: [String] = []
+    var ids: [String] { lock.withLock { _ids } }
+    /// Called after each id is recorded, as the uploader would start an upload.
+    var onSealed: ((String) -> Void)?
+    func sealed(batchId: String) {
+        lock.withLock { _ids.append(batchId) }
+        onSealed?(batchId)
+    }
+}
+
+final class CountingIDs: IDSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var n: UInt64 = 0
+    func uuid() -> String {
+        lock.withLock {
+            n += 1
+            let hex = String(n, radix: 16)
+            return "00000000-0000-4000-8000-" + String(repeating: "0", count: 12 - hex.count) + hex
+        }
+    }
+}
+
+final class SimZone: TimeZoneProvider, @unchecked Sendable {
+    var zone: (name: String, utcOffsetSeconds: Int) = ("Europe/Lisbon", 0)
+    func current() -> (name: String, utcOffsetSeconds: Int) { zone }
+}
+
+/// One decoded batch file.
+struct DecodedBatch {
+    let header: [String: Any]
+    let records: [RingRecord]
+
+    var session: [String: Any] { header["session"] as! [String: Any] }
+    var isFinal: Bool { session["final"] as! Bool }
+    var anchor: [String: Any]? { header["anchor"] as? [String: Any] }
+    var uids: [UInt32] { records.map { SimRing.uid(ofBody: $0.body) } }
+
+    /// The ORB1 container of BatchFile.encode.
+    init(_ body: [UInt8]) {
+        func u32(_ i: Int) -> Int { Int(body[i]) | Int(body[i + 1]) << 8 | Int(body[i + 2]) << 16 | Int(body[i + 3]) << 24 }
+        precondition(Array(body[0 ..< 4]) == Array("ORB1".utf8))
+        let headerLength = u32(4)
+        header = try! JSONSerialization.jsonObject(with: Data(body[8 ..< 8 + headerLength])) as! [String: Any]
+        var i = 8 + headerLength
+        let count = u32(i)
+        i += 4
+        var records: [RingRecord] = []
+        for _ in 0 ..< count {
+            let ringMs = body[i ..< i + 8].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            let tag = body[i + 8], ctl = body[i + 9], length = Int(body[i + 11])
+            records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(body[i + 12 ..< i + 12 + length])))
+            i += 12 + length
+        }
+        self.records = records
+    }
+}
+
+/// A FileStore that refuses the writes a test names, and otherwise is the MemoryFileStore it wraps.
+final class FaultyFiles: FileStore, @unchecked Sendable {
+    struct Refused: Error {}
+    let base: MemoryFileStore
+    private let lock = NSLock()
+    private var _refuse: ((String) -> Bool)?
+    /// A write or rename to a path for which this is true throws, and changes nothing.
+    var refuse: ((String) -> Bool)? {
+        get { lock.withLock { _refuse } }
+        set { lock.withLock { _refuse = newValue } }
+    }
+
+    init(_ base: MemoryFileStore) { self.base = base }
+
+    func read(_ path: String) throws -> [UInt8]? { try base.read(path) }
+    func writeDurably(_ path: String, _ data: [UInt8]) throws {
+        if refuse?(path) == true { throw Refused() }
+        try base.writeDurably(path, data)
+    }
+    func rename(_ from: String, _ to: String) throws {
+        if refuse?(to) == true { throw Refused() }
+        try base.rename(from, to)
+    }
+    func remove(_ path: String) throws { try base.remove(path) }
+    func list(_ directory: String) throws -> [String] { try base.list(directory) }
+    func syncDirectory(_ directory: String) throws { try base.syncDirectory(directory) }
+    func size(_ path: String) throws -> Int { try base.size(path) }
+}
+
+final class DrainWorld {
+    static let start: UInt64 = 1_800_000_000_000
+    let serial = "RING0001"
+    let sim: Sim
+    let files = MemoryFileStore()
+    let faulty: FaultyFiles
+    let notifier = RecordingNotifier()
+    let log = RecordingLog()
+    let keys = MemoryKeyStore()
+    let sink = RecordingSink()
+    let ids = CountingIDs()
+    let zone = SimZone()
+    let gate = SessionGate()
+    let store: StateStore
+    let ring: SimRing
+    let engine: DrainEngine
+    let ringKey: [UInt8] = Array(1 ... 16)
+
+    // The server.
+    private(set) var serverUids: [UInt32: Int] = [:]      // record id -> times received in a 200
+    private(set) var serverBatches: [String: Int] = [:]   // batch id -> times answered 200
+    private(set) var serverAnchors: [[String: Any]] = []
+    /// Every batch ever sealed, by id, decoded at the moment it was first seen in the outbox.
+    private(set) var sealed: [String: DecodedBatch] = [:]
+    private(set) var sealOrder: [String] = []
+
+    init(now: UInt64 = DrainWorld.start, lastEvidenceMs: UInt64? = nil) {
+        sim = Sim(nowMs: now)
+        faulty = FaultyFiles(files)
+        store = StateStore(files: faulty, directory: "/app", notifier: notifier)
+        ring = SimRing(clock: sim.clock, key: ringKey)
+        try! keys.store(key: ringKey, serial: serial)
+        engine = DrainEngine(DrainDependencies(
+            transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
+            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
+            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+        let evidence = lastEvidenceMs ?? now
+        try! store.update { $0.rings[self.serial] = newRingState(lastEvidenceMs: evidence) }
+    }
+
+    var now: UInt64 { sim.clock.nowMs() }
+    var state: AppState { try! store.read() }
+    var ringState: RingState { state.rings[serial]! }
+
+    func setRing(_ change: (inout RingState) -> Void) {
+        try! store.update { state in
+            var ring = state.rings[self.serial]!
+            change(&ring)
+            state.rings[self.serial] = ring
+        }
+    }
+
+    /// Runs one session to its end. Fails the test on a deadlock.
+    @discardableResult
+    func session(fromPairing: Bool = false, file: StaticString = #filePath, line: UInt = #line) -> SessionOutcome {
+        let engine = self.engine
+        let serial = self.serial
+        let connectsBefore = ring.connectCalls
+        guard let outcome = sim.run({ await engine.runSession(serial: serial, fromPairing: fromPairing) }) else {
+            XCTFail("the session never ended", file: file, line: line)
+            return .error(reason: "deadlock")
+        }
+        noteSealed()
+        XCTAssertFalse(ring.connected, "the session left the link open", file: file, line: line)
+        XCTAssertEqual(ring.refusedWrites.count, 0, "a write the Allowlist refuses reached the transport", file: file, line: line)
+        XCTAssertTrue(ring.consumersPerConnection.allSatisfy { $0 <= 1 }, "more than one reader of a stream", file: file, line: line)
+        if ring.connectCalls > connectsBefore {
+            XCTAssertEqual(ring.events.last, "disconnect", "a session that connected must disconnect", file: file, line: line)
+        }
+        XCTAssertEqual(sim.clock.sleeping, 0, "a task still sleeps after the session", file: file, line: line)
+        return outcome
+    }
+
+    /// Decodes every batch file in the outbox not seen before.
+    func noteSealed() {
+        guard let state = try? store.read() else { return }
+        for entry in state.outbox where sealed[entry.batchId] == nil {
+            guard let body = files.contents(store.path(of: entry)) else { continue }
+            sealed[entry.batchId] = DecodedBatch(body)
+            sealOrder.append(entry.batchId)
+        }
+    }
+
+    /// Batches sealed since `count` batches had been sealed, in seal order.
+    func batches(since count: Int = 0) -> [DecodedBatch] {
+        sealOrder.dropFirst(count).map { sealed[$0]! }
+    }
+
+    /// Records in the sealed batches since `count`, in order.
+    func sealedRecords(since count: Int = 0) -> [RingRecord] {
+        batches(since: count).flatMap(\.records)
+    }
+
+    /// Uploads every uploadable batch, oldest first, with the answer `answer` gives; a 200 counts as
+    /// `new` the records the server had not seen.
+    func upload(_ answer: (OutboxEntry) -> UploadAction = { _ in .done }) {
+        noteSealed()
+        let entries = (try? store.uploadable(nowMs: now)) ?? []
+        for entry in entries {
+            let action = answer(entry)
+            var newCount: Int?
+            if action == .done {
+                let batch = sealed[entry.batchId]!
+                XCTAssertNotNil(files.contents(store.path(of: entry)), "an entry without its file")
+                newCount = batch.uids.filter { serverUids[$0] == nil }.count
+                for uid in batch.uids { serverUids[uid, default: 0] += 1 }
+                serverBatches[entry.batchId, default: 0] += 1
+                if let anchor = batch.anchor { serverAnchors.append(anchor) }
+            }
+            _ = try? store.recordUploadResult(batchId: entry.batchId, action: action, newCount: newCount, nowMs: now)
+        }
+    }
+
+    /// Ring records the server has not received.
+    var neverUploaded: [SimRing.Stored] {
+        ring.store.filter { serverUids[$0.uid] == nil }
+    }
+
+    /// Outbox consistency: every entry has its file and every file its entry, ids are unique, no `.tmp`.
+    func assertOutboxConsistent(file: StaticString = #filePath, line: UInt = #line) {
+        let state = self.state
+        let entryFiles = Set(state.outbox.map(\.file))
+        XCTAssertEqual(entryFiles.count, state.outbox.count, "duplicate outbox entries", file: file, line: line)
+        let onDisk = Set(((try? files.list(store.outboxDirectory)) ?? []).filter { $0.hasSuffix(".orb") })
+        XCTAssertEqual(onDisk, entryFiles, "outbox entries and files differ", file: file, line: line)
+        let tmp = files.paths.filter { $0.hasSuffix(".tmp") }
+        XCTAssertEqual(tmp, [], "temporary files left", file: file, line: line)
+    }
+
+    func rebases(in lines: [String]) -> Int {
+        lines.filter { $0.contains("drain: rebase:") }.count
+    }
+}

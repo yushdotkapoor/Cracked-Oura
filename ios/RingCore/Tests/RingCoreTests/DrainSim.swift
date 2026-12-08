@@ -175,6 +175,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case reply(live: Int), silence, chatter, refuse(UInt8)
         /// 0x29 and these notifications in the same moment (they arrive before the fetch is written).
         case replyWith([[UInt8]])
+        /// `live` frames, one every `everyMs`, and never 0x29.
+        case trickle(live: Int, everyMs: UInt64)
     }
     enum FetchMode: Equatable {
         case normal
@@ -199,6 +201,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case dropAfterChunks(Int)
         /// A frame other than a chunk every second, and nothing else.
         case chatter
+        /// The first `chunks` chunks, then a frame other than a chunk every second for `forMs`, then nothing.
+        case chunksThenChatter(chunks: Int, forMs: UInt64)
         /// The normal answer, one notification every `ms`.
         case slow(ms: UInt64)
     }
@@ -239,6 +243,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var dropAfterWrite: Int?
     /// When true the ring answers `2f 02 2f 01` to the clock command (a refusal after authentication).
     var refuseClock = false
+    /// A frame that no row names, delivered half the latency after every write, so before any answer.
+    var stray: [UInt8]?
 
     // The ring's data.
     private(set) var store: [Stored] = []
@@ -342,6 +348,13 @@ final class SimRing: RingTransport, @unchecked Sendable {
             throw Gone()
         }
         guard connected else { throw Gone() }
+        if let stray {
+            let gen = generation
+            clock.schedule(afterMs: latencyMs / 2) { [self] in
+                guard gen == generation else { return }
+                continuation?.yield(stray)
+            }
+        }
         respond(to: bytes)
         if dropAfterWrite == writeCalls { dropLink() }
     }
@@ -385,12 +398,20 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private func deliver(_ notifications: [[UInt8]], spacingMs: UInt64 = 0, then: (() -> Void)? = nil) {
         let gen = generation
         var delay = latencyMs
-        for n in notifications {
+        if spacingMs == 0 {
+            // All in the same moment: one event, in order.
             clock.schedule(afterMs: delay) { [self] in
                 guard gen == generation else { return }
-                continuation?.yield(n)
+                for n in notifications { continuation?.yield(n) }
             }
-            delay += spacingMs
+        } else {
+            for n in notifications {
+                clock.schedule(afterMs: delay) { [self] in
+                    guard gen == generation else { return }
+                    continuation?.yield(n)
+                }
+                delay += spacingMs
+            }
         }
         if let then {
             clock.schedule(afterMs: delay) { [self] in
@@ -446,6 +467,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 chatter(generation)
             case .refuse(let x):
                 deliver([[0x2f, 0x02, 0x2f, x]])
+            case .trickle(let live, let everyMs):
+                deliver([[UInt8]](repeating: [0x46, 0x02, 0x01, 0x02], count: live), spacingMs: everyMs)
             case .replyWith(let extra):
                 let gen = generation
                 clock.schedule(afterMs: latencyMs) { [self] in
@@ -460,11 +483,12 @@ final class SimRing: RingTransport, @unchecked Sendable {
         }
     }
 
-    private func chatter(_ gen: Int) {
+    private func chatter(_ gen: Int, untilMs: UInt64 = .max) {
+        guard clock.nowMs() + 1000 <= untilMs else { return }
         clock.schedule(afterMs: 1000) { [self] in
             guard gen == generation else { return }
             continuation?.yield([0x46, 0x02, 0x01, 0x02])
-            chatter(gen)
+            chatter(gen, untilMs: untilMs)
         }
     }
 
@@ -509,6 +533,11 @@ final class SimRing: RingTransport, @unchecked Sendable {
             break
         case .stall(let n):
             deliver(Array(Self.chunks(records, size: chunkBytes).prefix(n)))
+        case .chunksThenChatter(let n, let forMs):
+            let gen = generation
+            deliver(Array(Self.chunks(records, size: chunkBytes).prefix(n)), then: { [self] in
+                chatter(gen, untilMs: clock.nowMs() + forMs)
+            })
         case .notifications(let list):
             deliver(list)
         case .endless:

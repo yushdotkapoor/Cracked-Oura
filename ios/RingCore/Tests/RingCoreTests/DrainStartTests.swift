@@ -1,0 +1,165 @@
+// The START and END rows of the drain table (C3-G2; amendment 14 G-2 and G-5; amendment 15 G-5): skipped
+// sessions never touch the transport, the connect bound, the gate, the schedule applied once.
+
+import XCTest
+@testable import RingCore
+
+extension DrainWorld {
+    func marker(of r: SimRing.Stored) -> Marker {
+        Marker(tag: r.tag, ringMs: r.ringMs, bodySha256: KeyHash.sha256Hex(key: r.body, digest: TestSHA256()))
+    }
+}
+
+final class DrainStartTests: XCTestCase {
+    private let minute: UInt64 = 60_000
+
+    /// A skipped session: no call of any transport method (Y G-5), and the schedule unchanged.
+    private func assertSkippedUntouched(_ w: DrainWorld, file: StaticString = #filePath, line: UInt = #line) {
+        let before = try? w.store.read().rings[w.serial]
+        XCTAssertEqual(w.session(file: file, line: line), .skipped, file: file, line: line)
+        XCTAssertEqual(w.ring.connectCalls, 0, "connect", file: file, line: line)
+        XCTAssertEqual(w.ring.disconnectCalls, 0, "disconnect", file: file, line: line)
+        XCTAssertEqual(w.ring.writeCalls, 0, "write", file: file, line: line)
+        XCTAssertEqual(w.ring.notificationCalls, 0, "notifications", file: file, line: line)
+        XCTAssertEqual(try? w.store.read().rings[w.serial], before, "the schedule changed", file: file, line: line)
+    }
+
+    func testUnreadableStateIsSkipped() {
+        let w = DrainWorld()
+        w.files.seed("/app/state.json", Array("{\"v\":2}".utf8))
+        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.ring.totalCalls, 0)
+        XCTAssertEqual(w.files.contents("/app/state.json"), Array("{\"v\":2}".utf8), "nothing written")
+    }
+
+    func testUnreadableKeyIsSkipped() {
+        let w = DrainWorld()
+        w.keys.locked = true
+        w.files.clearOperations()
+        assertSkippedUntouched(w)
+        XCTAssertEqual(w.files.operations, [], "a key that cannot be read changes nothing")
+    }
+
+    func testMissingKeyOrRingEntryIsSkipped() {
+        let w = DrainWorld()
+        w.keys.remove(serial: w.serial)
+        assertSkippedUntouched(w)
+        let v = DrainWorld()
+        try! v.store.update { $0.rings = [:] }
+        XCTAssertEqual(v.session(), .skipped)
+        XCTAssertEqual(v.ring.totalCalls, 0)
+    }
+
+    func testLatchIsSkipped() {
+        let w = DrainWorld()
+        try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) }
+        assertSkippedUntouched(w)
+    }
+
+    func testDrainPauseIsSkipped() {
+        let w = DrainWorld()
+        try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
+        assertSkippedUntouched(w)
+    }
+
+    func testFullOutboxSetsTheDrainPauseAtStartAndSkips() {
+        let w = DrainWorld()
+        w.files.seed("/app/Outbox/x.orb", size: Int(StateStore.outboxLimitBytes))
+        assertSkippedUntouched(w)
+        XCTAssertEqual(w.state.drainPause?.reason, StateStore.pauseOutboxFull)
+        XCTAssertEqual(w.notifier.kinds, ["drain_pause"])
+        try! w.files.remove("/app/Outbox/x.orb")
+        XCTAssertEqual(w.session(), .ok, "refreshOutboxPause clears the outbox pause at the next START")
+        XCTAssertNil(w.state.drainPause)
+    }
+
+    func testGateSkipsAndTheWizardsOwnSessionRuns() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.gate.enterPairing()
+        assertSkippedUntouched(w)
+        XCTAssertEqual(w.session(fromPairing: true), .ok)
+        XCTAssertEqual(w.ring.connectCalls, 1)
+        w.gate.leavePairing()
+        XCTAssertEqual(w.session(), .ok)
+    }
+
+    func testConnectThatThrowsEndsInErrorAndStepsTheScheduleBackOnce() {
+        let w = DrainWorld()
+        w.ring.connectMode = .fail
+        XCTAssertEqual(w.session(), .error(reason: "connect failed"))
+        XCTAssertEqual(w.ring.events, ["connect", "disconnect"])
+        XCTAssertEqual(w.ringState.retryStep, 1)
+        XCTAssertEqual(w.ringState.nextAttemptMs, w.now + minute)
+    }
+
+    func testConnectBoundIs30Seconds() {
+        let w = DrainWorld()
+        w.ring.connectMode = .hang
+        let start = w.now
+        XCTAssertEqual(w.session(), .error(reason: "connect timed out"))
+        XCTAssertEqual(w.now - start, 30_000)
+        XCTAssertEqual(w.ring.events, ["connect", "disconnect"])
+        XCTAssertEqual(w.ring.writeCalls, 0)
+    }
+
+    func testEverySessionHasANewIdAndTheFinalBatch() {
+        let w = DrainWorld()
+        w.ring.add(2)
+        w.session()
+        w.ring.add(2)
+        w.session()
+        let ids = Set(w.batches().map { $0.session["id"] as! String })
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(w.batches().filter(\.isFinal).count, 2)
+    }
+
+    func testOneSessionAtATime() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        let engine = w.engine, serial = w.serial
+        let outcomes = w.sim.run { () -> [SessionOutcome] in
+            async let a = engine.runSession(serial: serial)
+            async let b = engine.runSession(serial: serial)
+            return await [a, b]
+        }
+        XCTAssertEqual(outcomes?.filter { $0 == .skipped }.count, 1)
+        XCTAssertEqual(outcomes?.filter { $0 == .ok }.count, 1)
+        XCTAssertEqual(w.ring.connectCalls, 1)
+    }
+
+    func testTheZoneIsRecordedAndCarriedByEveryBatch() {
+        let w = DrainWorld()
+        w.zone.zone = ("America/St_Johns", -12600)
+        w.ring.add(3)
+        w.session()
+        let tz = w.state.tzLog
+        XCTAssertEqual(tz.map(\.tz), ["America/St_Johns"])
+        for batch in w.batches() {
+            XCTAssertEqual((batch.header["tz_log"] as! [[String: Any]]).count, 1)
+            XCTAssertEqual((batch.header["phone"] as! [String: Any])["tz"] as? String, "America/St_Johns")
+        }
+        XCTAssertEqual(w.state.outbox.map(\.tzAtMs), [[tz[0].atMs], [tz[0].atMs]])
+        w.session()
+        XCTAssertEqual(w.state.tzLog.count, 1, "an unchanged zone adds no entry")
+    }
+
+    func testEndAppliesTheScheduleOnce() {
+        let w = DrainWorld()
+        w.ring.add(1)
+        w.setRing { $0.retryStep = 3 }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.retryStep, 0)
+        XCTAssertEqual(w.ringState.nextAttemptMs, w.now + 3 * 60 * minute)
+        w.ring.nonceMode = .silence
+        XCTAssertEqual(w.session(), .error(reason: "no nonce"))
+        XCTAssertEqual(w.ringState.retryStep, 1, "one error is one step")
+        XCTAssertEqual(w.ringState.nextAttemptMs, w.now + minute)
+        w.ring.authMode = .result(0x01)
+        w.ring.nonceMode = .ok
+        let before = w.ringState
+        XCTAssertEqual(w.session(), .latched(reason: "authentication refused (result 01)"))
+        XCTAssertEqual(w.ringState.retryStep, before.retryStep, "a latch leaves the schedule")
+        XCTAssertEqual(w.ringState.nextAttemptMs, before.nextAttemptMs)
+    }
+}

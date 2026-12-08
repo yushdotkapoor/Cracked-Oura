@@ -54,6 +54,33 @@ checkout when that exists. Python runs with `-I -B`, so it writes nothing
 next to `wire.py`. The script itself follows the backend's black and flake8
 settings (`backend/pyproject.toml`, `backend/.flake8`).
 
+### The drain engine's tests
+
+The drain tests (`Drain*Tests`) run every task of a sync session on a test
+executor with a virtual clock (`Tests/RingCoreTests/DrainSim.swift`) against
+a simulated ring that answers the protocol and checks every write against the
+Allowlist, so they are deterministic and take no real time. This works because
+RingCore starts only structured child tasks (task groups), which inherit the
+session task's executor; an unstructured `Task {}` in RingCore would escape it.
+
+- `DrainOracleTests` compares the engine with the design check's Python model
+  of the drain table (`drain14.py` / `g12.py`); the expected numbers, and the
+  sizes they were produced at, are in the file's header.
+- `DrainModelTests` runs random rings and server answers and checks the
+  invariants listed in its header. `WP5B_SEEDS=500 swift test --filter
+  DrainModelTests` runs more seeds than the default 40; `WP5B_TRACE=<seed>`
+  runs one seed and prints every session.
+
+What the app's implementations (WP6a) must do for RingCore:
+
+- `RingClock.sleep(ms:)` returns early when its task is cancelled
+  (`Task.sleep` does); the session's timers rely on it.
+- `RingTransport.connect()` returns or throws soon after `disconnect()` is
+  called while it is pending (cancelling a CoreBluetooth connection does).
+- `FileStore.list` returns `[]` for a directory that does not exist yet, and
+  `writeDurably` creates missing parent directories; a rename between
+  `Outbox/` and `Outbox/rejected/` is atomic (one APFS volume).
+
 On the Mac the same `swift test` works with the Xcode toolchain. The app
 target is built there only:
 
