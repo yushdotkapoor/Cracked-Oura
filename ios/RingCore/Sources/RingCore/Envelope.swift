@@ -1,0 +1,147 @@
+// The envelope algorithm of design v3 G2: chunk frames of one extended fetch, joined and cut into
+// length-prefixed envelopes, each holding bundled records with millisecond timestamps.
+
+/// One record as the ring delivered it. Identity is (tag, ringMs, body); `ctl` is kept as delivered.
+public struct RingRecord: Equatable, Sendable {
+    public var ringMs: UInt64
+    public var tag: UInt8
+    public var ctl: UInt8
+    public var body: [UInt8]
+
+    public init(ringMs: UInt64, tag: UInt8, ctl: UInt8, body: [UInt8]) {
+        self.ringMs = ringMs
+        self.tag = tag
+        self.ctl = ctl
+        self.body = body
+    }
+}
+
+/// The result of one fetch. A damaged fetch is discarded whole (G2 rule 7), so when `damaged` is true
+/// `records` is empty.
+public struct FetchParse: Sendable {
+    public var records: [RingRecord]
+    public var damaged: Bool
+
+    public init(records: [RingRecord], damaged: Bool) {
+        self.records = records
+        self.damaged = damaged
+    }
+}
+
+/// Joins the chunk frames of one fetch. Make one per fetch, `push` the payload of every chunk frame in
+/// arrival order, then call `finish` when the summary arrives.
+///
+/// `chunkPayload` is the payload of a chunk frame (tag 0x2f), which begins with the sub-tag 0x43; the
+/// parser drops that byte and joins what follows (G2 rule 1). A payload that does not begin with 0x43 makes
+/// the fetch damaged.
+public struct EnvelopeParser {
+    /// A varint below this is a delta from the previous record of the same envelope (G2 rule 4).
+    static let deltaLimit: UInt64 = 100_000_000
+    /// No `ringMs`, and no sum, may reach 2^53 (G2 rule 6).
+    static let ringMsLimit: UInt64 = 1 << 53
+    /// A record more than 180 days above the one delivered before it in the same fetch is damage (G2 rule 6).
+    static let maxForwardJumpMs: UInt64 = 15_552_000_000
+    static let chunkSubTag: UInt8 = 0x43
+    static let minTag: UInt8 = 0x41
+
+    private var lengthBytes: [UInt8] = []      // a partial u16 length prefix
+    private var expected: Int?                 // the length of the envelope being filled
+    private var envelope: [UInt8] = []
+    private var records: [RingRecord] = []
+    private var damaged = false
+
+    public init() {}
+
+    public mutating func push(chunkPayload: [UInt8]) {
+        guard !damaged else { return }
+        guard chunkPayload.first == Self.chunkSubTag else {
+            damaged = true
+            return
+        }
+        var index = 1
+        let count = chunkPayload.count
+        while index < count && !damaged {
+            if expected == nil {
+                lengthBytes.append(chunkPayload[index])
+                index += 1
+                if lengthBytes.count == 2 {
+                    let length = Int(lengthBytes[0]) | Int(lengthBytes[1]) << 8
+                    lengthBytes.removeAll()
+                    envelope.removeAll(keepingCapacity: true)
+                    if length > 0 { expected = length }   // L = 0 is an empty envelope
+                }
+                continue
+            }
+            let need = expected! - envelope.count
+            let take = min(need, count - index)
+            envelope.append(contentsOf: chunkPayload[index ..< index + take])
+            index += take
+            if envelope.count == expected! {
+                parseEnvelope()
+                expected = nil
+                envelope.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    /// Ends the fetch. A partial length prefix or a partial envelope left in the joiner makes it damaged.
+    public mutating func finish() -> FetchParse {
+        if !lengthBytes.isEmpty || expected != nil { damaged = true }
+        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false)
+    }
+
+    /// Records follow each other as `ctl | tag | ext_len | ext bytes`; the ext bytes are a LEB128 varint of
+    /// at most 10 bytes, then the body. Parsing ends when fewer than 3 bytes remain (rule 5).
+    private mutating func parseEnvelope() {
+        var index = 0
+        var previousInEnvelope: UInt64?
+        while envelope.count - index >= 3 {
+            let ctl = envelope[index]
+            let tag = envelope[index + 1]
+            let extLength = Int(envelope[index + 2])
+            let extStart = index + 3
+            let extEnd = extStart + extLength
+            guard tag >= Self.minTag, extEnd <= envelope.count,
+                  let (value, used) = Self.varint(envelope[extStart ..< extEnd])
+            else {
+                damaged = true
+                return
+            }
+            var ringMs = value
+            if let previous = previousInEnvelope, value < Self.deltaLimit {
+                ringMs = previous + value   // both below 2^53, so this cannot overflow
+                guard ringMs < Self.ringMsLimit else {
+                    damaged = true
+                    return
+                }
+            }
+            if let last = records.last, ringMs > last.ringMs, ringMs - last.ringMs > Self.maxForwardJumpMs {
+                damaged = true
+                return
+            }
+            records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl,
+                                      body: Array(envelope[(extStart + used) ..< extEnd])))
+            previousInEnvelope = ringMs
+            index = extEnd
+        }
+    }
+
+    /// A LEB128 varint at the start of `bytes`: its value and the number of bytes it used. Nil when it does
+    /// not end within `bytes` or within 10 bytes, or when its value is 2^53 or more.
+    static func varint(_ bytes: ArraySlice<UInt8>) -> (UInt64, Int)? {
+        var value: UInt64 = 0
+        var used = 0
+        for byte in bytes.prefix(10) {
+            let shift = 7 * used
+            let bits = UInt64(byte & 0x7f)
+            used += 1
+            if bits != 0 {
+                // Bits at or above position 53 would make the value 2^53 or more.
+                guard shift < 53, bits >> UInt64(53 - shift) == 0 else { return nil }
+                value |= bits << UInt64(shift)
+            }
+            if byte & 0x80 == 0 { return (value, used) }
+        }
+        return nil
+    }
+}
