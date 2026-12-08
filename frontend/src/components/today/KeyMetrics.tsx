@@ -9,9 +9,9 @@ import { diffParts, formatMetric, formatRange } from '@/components/drilldown/for
 import { accentFor, shortLabel } from '@/components/drilldown/metrics';
 import type { MetricInfo } from '@/lib/data-api';
 import type { BaselineMetric } from '@/lib/insights-api';
-import { TODAY_TILES, useSparkline } from './data';
+import { TODAY_TILES, tileSource, useSparkline } from './data';
 
-export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverride, showDelta = true, showSparkline = true, label }: {
+export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverride, showDelta = true, showSparkline = true, label, source, note }: {
     id: string;
     info: MetricInfo | undefined;
     value: number | null | undefined;
@@ -24,10 +24,14 @@ export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverri
     showSparkline?: boolean;
     /** Overrides the short metric label. */
     label?: string;
+    /** The metric `value` really comes from when it stands in for `id`; its sparkline and drill-down are used. */
+    source?: string;
+    /** A short line above the sparkline (e.g. where the value comes from). */
+    note?: string;
 }) {
     const meta = info ?? fallbackInfo(id);
     const color = accentFor(id);
-    const { spark } = useSparkline(id, showSparkline ? day : null);
+    const { spark } = useSparkline(source ?? id, showSparkline ? day : null);
     const name = label ?? shortLabel(id, meta);
     const shown = formatMetric(meta, value ?? null);
     const raw = showDelta && value != null && baseline?.baseline != null ? diffParts(meta, value - baseline.baseline) : null;
@@ -43,8 +47,9 @@ export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverri
             accent={color}
             delta={diff ? { value: diff.value, suffix: diff.suffix, decimals: diff.decimals, good: baseline?.good ?? null, label: 'vs usual' } : null}
             sparkline={
-                !showSparkline && !usualRange ? undefined : (
+                !showSparkline && !usualRange && !note ? undefined : (
                     <>
+                        {note && <div className="mb-1 truncate px-1 text-xs text-glow-faint">{note}</div>}
                         {usualRange && showDelta && (
                             <div className="mb-1 truncate px-1 text-xs text-glow-faint">
                                 Usual <span className="tabular-nums text-glow-muted">{usualRange}</span>
@@ -64,7 +69,7 @@ export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverri
                     </>
                 )
             }
-            onClick={() => onOpen(id)}
+            onClick={() => onOpen(source ?? id)}
             className="h-full p-3.5 sm:p-4"
         />
     );
@@ -83,21 +88,25 @@ export function KeyMetrics({ day, metrics, baselines, byId, onOpen }: {
                 Key metrics
             </h2>
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-5 lg:gap-4">
-                {TODAY_TILES.map(id =>
-                    metrics ? (
+                {TODAY_TILES.map(id => {
+                    if (!metrics) return <Skeleton key={id} className="h-[150px] rounded-card" />;
+                    // The tile keeps its own label, colour and format; a stand-in only supplies the numbers.
+                    const source = tileSource(id, metrics);
+                    const standIn = source !== id;
+                    return (
                         <MetricTile
                             key={id}
                             id={id}
                             info={byId?.get(id)}
-                            value={metrics[id]}
-                            baseline={baselines?.find(b => b.id === id)}
+                            value={metrics[source]}
+                            baseline={baselines?.find(b => b.id === source)}
                             day={day}
                             onOpen={onOpen}
+                            source={standIn ? source : undefined}
+                            note={standIn ? 'From raw readings' : undefined}
                         />
-                    ) : (
-                        <Skeleton key={id} className="h-[150px] rounded-card" />
-                    ),
-                )}
+                    );
+                })}
             </div>
         </section>
     );
