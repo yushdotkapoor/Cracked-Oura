@@ -46,6 +46,12 @@ DEFAULT_KEEP=30
 CONF_NAME=backup.conf
 STATUS_NAME=backup_status.json
 TMP_PREFIX=.backup-tmp.
+# Exact names of what a run killed by SIGKILL can leave behind (mktemp's XXXXXX is 6 letters or digits).
+STALE_TMP_RE='^\.backup-tmp\.[A-Za-z0-9]{6}$'
+STALE_STATUS_RE='^\.backup_status\.json\.[A-Za-z0-9]{6}$'
+STALE_PARTIAL_RE='^\.cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg\.partial\.[A-Za-z0-9]{6}$'
+# How long a run waits for another run (of another data directory) to finish writing to the same DEST.
+DEST_LOCK_WAIT_S=1200
 # How long the snapshot waits for the server's write transactions to finish (SQLite busy timeout).
 SQLITE_TIMEOUT_MS=300000
 
@@ -255,9 +261,15 @@ trap 'exit 143' TERM
 exec 9<"$DATA_DIR"
 flock -n 9 || die "another backup of $DATA_DIR is running."
 
-# A run killed by SIGKILL cannot clean up; its private directory is removed by the next run.
-for stale in "$DATA_DIR/$TMP_PREFIX"*; do
-    if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf -- "$stale"; fi
+# A run killed by SIGKILL cannot clean up. What it left is removed here, under the locks, matched by
+# exact name: its private directory and status temp file now, its partial archive once DEST is locked.
+for stale in "$DATA_DIR/$TMP_PREFIX"* "$DATA_DIR/.$STATUS_NAME".*; do
+    name=${stale##*/}
+    if [[ $name =~ $STALE_TMP_RE ]] && [ -d "$stale" ] && [ ! -L "$stale" ]; then
+        rm -rf -- "$stale"
+    elif [[ $name =~ $STALE_STATUS_RE ]] && [ -f "$stale" ] && [ ! -L "$stale" ]; then
+        rm -f -- "$stale"
+    fi
 done
 
 if [ ! -d "$DEST_DIR" ]; then
@@ -265,6 +277,16 @@ if [ ! -d "$DEST_DIR" ]; then
     mkdir -p -- "$DEST_DIR" || die "cannot create DEST $DEST_DIR."
     chmod 0700 -- "$DEST_DIR"
 fi
+
+# One writer in DEST at a time: other data directories may back up to the same DEST (the default DEST
+# is the same for all of them). A second run waits here for the first to finish.
+exec 8<"$DEST_DIR"
+flock -w "$DEST_LOCK_WAIT_S" 8 ||
+    die "another backup has been writing to $DEST_DIR for $((DEST_LOCK_WAIT_S / 60)) minutes; giving up."
+for stale in "$DEST_DIR"/.cracked-oura-*; do
+    name=${stale##*/}
+    if [[ $name =~ $STALE_PARTIAL_RE ]] && [ -f "$stale" ] && [ ! -L "$stale" ]; then rm -f -- "$stale"; fi
+done
 
 WORK=$(mktemp -d -- "$DATA_DIR/${TMP_PREFIX}XXXXXX") || die "cannot create a private directory in $DATA_DIR."
 chmod 0700 -- "$WORK"
@@ -292,26 +314,34 @@ done
 
 # --- 4. Encrypt and store -------------------------------------------------------------------------
 
-# Named by the UTC second. Under the lock, a name can only be taken by a run in the same second.
+# Named by the UTC second. Under the DEST lock, a name is taken only by a run in the same second, so
+# a clash waits for the next second; an existing archive is never replaced.
 for _ in 1 2 3; do
     ARCHIVE_NAME="cracked-oura-$(date -u +%Y%m%dT%H%M%SZ).tar.gpg"
     ARCHIVE=$DEST_DIR/$ARCHIVE_NAME
     [ -e "$ARCHIVE" ] || break
     sleep 1
 done
-[ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists."
+[ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists; nothing was overwritten."
 PARTIAL=$(mktemp -- "$DEST_DIR/.$ARCHIVE_NAME.partial.XXXXXX") || die "cannot write to DEST $DEST_DIR."
 # --trust-model always: the key is chosen by its full fingerprint in a file only the owner can write;
 # that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf is added.
-# 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the lock.
+# 8<&- 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the locks.
 tar --create --file=- --directory="$WORK" "${members[@]}" |
     gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --encrypt --recipient "$FPR" --output - \
-        >"$PARTIAL" 9<&- ||
+        >"$PARTIAL" 8<&- 9<&- ||
     die "tar or gpg failed; no archive was written."
 [ -s "$PARTIAL" ] || die "gpg wrote an empty archive."
 sync -- "$PARTIAL" || die "cannot flush $PARTIAL to disk."
-mv -f -- "$PARTIAL" "$ARCHIVE" || die "cannot move the archive into place."
+# No-clobber rename (GNU mv -n renames with RENAME_NOREPLACE). Some coreutils versions exit 0 when they
+# skip, so what counts is whether the partial file is still there.
+mv -n -- "$PARTIAL" "$ARCHIVE" 2>/dev/null || true
+if [ -e "$PARTIAL" ]; then
+    [ ! -e "$ARCHIVE" ] || die "$ARCHIVE appeared while this backup was written; nothing was overwritten."
+    die "cannot move the archive into place."
+fi
 PARTIAL=""
+[ -f "$ARCHIVE" ] || die "the archive $ARCHIVE is missing after the rename."
 sync -- "$DEST_DIR" || die "cannot flush $DEST_DIR to disk."
 rm -rf -- "$WORK"
 WORK=""

@@ -412,13 +412,125 @@ def _restore_db(keys: Keys, archive: Path, into: Path) -> Path:
     return into / DB_NAME
 
 
-def test_a_private_directory_left_by_a_killed_run_is_removed(scratch, keys):
-    stale = scratch.data / ".backup-tmp.AbC123"
-    _write(stale / DB_NAME, b"plaintext left by a killed run")
+def test_files_left_by_a_killed_run_are_removed_by_exact_name(scratch, keys):
+    """A run killed by SIGKILL leaves its private directory, its status temp file and its partial archive."""
+    scratch.dest.mkdir(mode=0o700)
+    stale = [scratch.data / ".backup-tmp.AbC123", scratch.data / ".backup_status.json.XyZ789",
+             scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.Qw3rTy"]
+    _write(stale[0] / DB_NAME, b"plaintext left by a killed run")
+    _write(stale[1], b'{"last_ok_at_ms": 5')
+    _write(stale[2], b"half an archive")
+    kept = [scratch.data / ".backup-tmp.not-ours" / "file", scratch.data / ".backup-tmp.AbC1234" / "file",
+            scratch.data / ".backup_status.json.keep",
+            scratch.data / ".backup_status.json.AbC1234", scratch.dest / ".cracked-oura-notes.partial.AbC123",
+            scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.AbC1234",
+            scratch.dest / "cracked-oura-20261201T000000Z.tar.gpg.partial.AbC123"]
+    for path in kept:
+        _write(path, b"not left by this script")
     scratch.good_conf()
     result = scratch.run()
     assert result.returncode == 0, result.stderr
-    assert not stale.exists()
+    for path in stale:
+        assert not os.path.lexists(path), path
+    for path in kept:
+        assert path.read_bytes() == b"not left by this script", path
+
+
+# A `date` stub body: the archive name's stamp is always 20261208T120000Z; every other use of date is real.
+FROZEN_ARCHIVE_STAMP = 'if [ "$1" = -u ] && [ "$2" = +%Y%m%dT%H%M%SZ ]; then echo 20261208T120000Z; exit 0; fi\n'
+
+
+def _second_data_dir(s: Scratch) -> Path:
+    """Another data directory backing up to the same DEST, told apart by one row."""
+    data2 = s.root / "data2"
+    _make_data_dir(data2)
+    con = sqlite3.connect(data2 / DB_NAME)
+    con.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-05T00:00:00', 65, 'DATA-DIR-2')")
+    con.commit()
+    con.close()
+    _write(data2 / "backup_status.json", OLD_STATUS)
+    _write(data2 / "backup.conf", f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n".encode())
+    return data2
+
+
+def _is_second(keys: Keys, archive: Path, into: Path) -> bool:
+    _restore(keys, archive, into)
+    return len(_rows(into / DB_NAME, "note = 'DATA-DIR-2'")) == 1
+
+
+def _run_both(s: Scratch, data2: Path, **changes: str):
+    env1 = s.env(**changes)
+    env2 = s.env(CRACKED_OURA_DATA_DIR=str(data2), **changes)
+    procs = [subprocess.Popen([str(SCRIPT)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              cwd=s.root) for env in (env1, env2)]
+    outputs = [proc.communicate(timeout=600) for proc in procs]
+    return [(proc.returncode, out, err) for proc, (out, err) in zip(procs, outputs)]
+
+
+def test_two_data_directories_sharing_dest_in_the_same_second_never_overwrite(scratch, keys):
+    """
+    The clock is frozen, so both runs name their archive alike, and encryption is slowed, so both would
+    check the name before either renames. One run stores its archive; the other must fail, not replace it.
+    """
+    data2 = _second_data_dir(scratch)
+    scratch.good_conf()
+    _stub(scratch, "date", FROZEN_ARCHIVE_STAMP)
+    slow = _stub(scratch, "gpg", 'for arg in "$@"; do if [ "$arg" = --encrypt ]; then sleep 1.5; fi; done\n')
+    results = _run_both(scratch, data2, **slow)
+    assert sorted(code for code, _, _ in results) == [0, 1], results
+    archives = scratch.archives()
+    assert [p.name for p in archives] == ["cracked-oura-20261208T120000Z.tar.gpg"]
+    winner = 0 if results[0][0] == 0 else 1
+    assert "already exists" in results[1 - winner][2]
+    statuses = [json.loads((d / "backup_status.json").read_text()) for d in (scratch.data, data2)]
+    assert statuses[winner]["archive"] == archives[0].name
+    assert (scratch.data, data2)[1 - winner].joinpath("backup_status.json").read_bytes() == OLD_STATUS
+    assert _is_second(keys, archives[0], scratch.root / "restore") == (winner == 1)
+    assert [p for p in scratch.dest.iterdir() if p.name.startswith(".")] == []
+
+
+def test_an_archive_name_taken_while_encrypting_is_not_replaced(scratch, keys):
+    """Something outside the DEST lock creates the archive's name while gpg runs: it is left as it is."""
+    scratch.good_conf()
+    taken = scratch.dest / "cracked-oura-20261208T120000Z.tar.gpg"
+    _stub(scratch, "date", FROZEN_ARCHIVE_STAMP)
+    env = _stub(scratch, "gpg", f'for a in "$@"; do if [ "$a" = --encrypt ]; then echo theirs > "{taken}"; fi; done\n')
+    result = scratch.run(env=scratch.env(**env))
+    assert result.returncode == 1, result.stderr
+    assert "nothing was overwritten" in result.stderr
+    assert taken.read_text() == "theirs\n"
+    assert [p.name for p in scratch.dest.iterdir()] == [taken.name]  # no partial file left
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+def test_two_data_directories_sharing_dest_both_store_their_own_archive(scratch, keys):
+    data2 = _second_data_dir(scratch)
+    scratch.good_conf()
+    results = _run_both(scratch, data2)
+    assert [code for code, _, _ in results] == [0, 0], results
+    assert len(scratch.archives()) == 2
+    for index, data in enumerate((scratch.data, data2)):
+        archive = scratch.dest / json.loads((data / "backup_status.json").read_text())["archive"]
+        assert _is_second(keys, archive, scratch.root / f"restore-{index}") == (data == data2)
+
+
+def test_a_run_waits_for_the_lock_on_dest(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    scratch.good_conf()
+    fd = os.open(scratch.dest, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.Popen([str(SCRIPT)], env=scratch.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=scratch.root)
+        time.sleep(2)
+        waiting = proc.poll() is None
+        written = list(scratch.dest.iterdir())
+    finally:
+        os.close(fd)
+    out, err = proc.communicate(timeout=600)
+    assert waiting and written == [], (out, err)
+    assert proc.returncode == 0, err
+    assert len(scratch.archives()) == 1
 
 
 # --- Retention (amendment 16 B) -------------------------------------------------------------------

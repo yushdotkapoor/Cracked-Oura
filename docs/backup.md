@@ -30,8 +30,14 @@ has mode 0600. After each successful run the script keeps the newest `KEEP` arch
 
 **Plaintext.** The database snapshot and the file copies exist only in a private directory
 (mode 0700) inside the data directory. That directory is removed when the script exits. A run killed
-with SIGKILL can't clean up after itself, so the next run removes what it left. `tar` streams straight
+with SIGKILL can't clean up after itself, so the next run removes what it left: its private directory,
+its status temp file and its partial archive, each matched by its exact name. `tar` streams straight
 into `gpg`, so the only file written outside the data directory is ciphertext.
+
+**One writer at a time.** A run locks its data directory (a second run of the same data directory
+fails at once) and then `DEST`. Data directories that share a `DEST` wait for each other for up to 20
+minutes. An existing archive is never replaced: on a name clash the run waits for the next second,
+and if the name is still taken it fails.
 
 **Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
 `backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
