@@ -9,7 +9,8 @@ so the environment is configured here, before any test module imports `backend`.
 """
 import os
 import tempfile
-from typing import Optional
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
 import pytest
 
@@ -26,13 +27,34 @@ def data_dir() -> str:
     return _DATA_DIR
 
 
+def _test_data_dir_in_use() -> str:
+    """
+    The data directory of the open database, after checking that it is this session's temp dir. Every
+    fixture that writes to or empties the database calls it first and raises rather than touch another one
+    (for example when the database module was imported against another directory before this file).
+    """
+    from backend.src import database
+
+    data_dir = os.path.realpath(str(database.BASE_DIR))
+    if data_dir != os.path.realpath(_DATA_DIR) or os.path.dirname(os.path.realpath(database.DB_PATH)) != data_dir:
+        raise RuntimeError("Refusing to touch the database: it is not in the test data directory.")
+    return data_dir
+
+
+def _init_test_database() -> None:
+    """Creates and migrates the schema, in the test data directory only."""
+    from backend.src.database import init_db
+
+    _test_data_dir_in_use()
+    init_db()
+
+
 @pytest.fixture(scope="session")
 def app():
     """The FastAPI app with the database schema created (lifespan is not run)."""
     from backend.src.api.main import app as fastapi_app
-    from backend.src.database import init_db
 
-    init_db()
+    _init_test_database()
     return fastapi_app
 
 
@@ -65,28 +87,41 @@ _DATA_TABLES = (
 ) + RING_TABLES
 
 
+def _empty_data_tables() -> None:
+    """Deletes every row of the data tables, in the test data directory only."""
+    from sqlalchemy import text
+
+    from backend.src.database import engine
+
+    _test_data_dir_in_use()
+    with engine.begin() as conn:
+        for table in _DATA_TABLES:
+            conn.execute(text(f"DELETE FROM {table}"))
+
+
+def _seed_test_database(zip_dir) -> dict:
+    """Imports the synthetic export, in the test data directory only; returns its first and last day."""
+    from datetime import date
+
+    from backend.src.devtools.synthetic_export import write_zip
+    from backend.src.sync import ingest_export
+
+    _test_data_dir_in_use()
+    zip_path = zip_dir / "export.zip"
+    write_zip(str(zip_path), days=SYNTHETIC_DAYS, end=date.fromisoformat(SYNTHETIC_END), seed=7)
+    ingest_export(str(zip_path))
+    end = date.fromisoformat(SYNTHETIC_END)
+    return {"start": date.fromordinal(end.toordinal() - SYNTHETIC_DAYS + 1), "end": end}
+
+
 @pytest.fixture(scope="module")
 def seeded_db(app, tmp_path_factory):
     """
     Fills the test database with the synthetic export (see backend/src/devtools/synthetic_export.py,
     KNOWN_EFFECTS lists the planted effects) for one test module, then empties the data tables again.
     """
-    from datetime import date
-
-    from sqlalchemy import text
-
-    from backend.src.database import engine
-    from backend.src.devtools.synthetic_export import write_zip
-    from backend.src.sync import ingest_export
-
-    zip_path = tmp_path_factory.mktemp("synthetic") / "export.zip"
-    write_zip(str(zip_path), days=SYNTHETIC_DAYS, end=date.fromisoformat(SYNTHETIC_END), seed=7)
-    ingest_export(str(zip_path))
-    end = date.fromisoformat(SYNTHETIC_END)
-    yield {"start": date.fromordinal(end.toordinal() - SYNTHETIC_DAYS + 1), "end": end}
-    with engine.begin() as conn:
-        for table in _DATA_TABLES:
-            conn.execute(text(f"DELETE FROM {table}"))
+    yield _seed_test_database(tmp_path_factory.mktemp("synthetic"))
+    _empty_data_tables()
 
 
 # --- Ring upload (WP1a) ---
@@ -94,16 +129,6 @@ def seeded_db(app, tmp_path_factory):
 RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery")
 RING_FILES = ("ring_keys.json", "ring_devices.json", "backup_status.json", "instance_role")
 RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys")
-
-
-def _test_data_dir_in_use() -> str:
-    """The data directory of the open database, after checking that it is this session's temp dir."""
-    from backend.src import database
-
-    data_dir = os.path.realpath(str(database.BASE_DIR))
-    if data_dir != os.path.realpath(_DATA_DIR) or os.path.dirname(os.path.realpath(database.DB_PATH)) != data_dir:
-        raise RuntimeError("Refusing to clear ring state: the database is not in the test data directory.")
-    return data_dir
 
 
 def _clear_ring_state() -> None:
@@ -159,12 +184,9 @@ class RingEnv:
             f.write(f"{role}\n")
 
 
-@pytest.fixture
-def ring_env(app):
-    """
-    For every ring test that touches the database, a file in the data directory, or the role: clean
-    ring state before and after the test, with the role "live" unless the test sets another.
-    """
+@contextmanager
+def _ring_env_context() -> Iterator[RingEnv]:
+    """Clean ring state, role "live"; on leaving, also after an error, clean ring state again."""
     _clear_ring_state()
     env = RingEnv(_test_data_dir_in_use())
     env.set_role("live")
@@ -172,3 +194,13 @@ def ring_env(app):
         yield env
     finally:
         _clear_ring_state()
+
+
+@pytest.fixture
+def ring_env(app):
+    """
+    For every ring test that touches the database, a file in the data directory, or the role: clean
+    ring state before and after the test, with the role "live" unless the test sets another.
+    """
+    with _ring_env_context() as env:
+        yield env

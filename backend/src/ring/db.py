@@ -37,20 +37,25 @@ def sql_datetime(dt: datetime) -> str:
         raise TypeError("sql_datetime takes a datetime")
     if dt.tzinfo is not None:
         raise ValueError("DateTime columns hold naive local time; convert before formatting")
+    if dt.year < 1000:
+        # strftime does not pad the year to four digits there, but SQLAlchemy does.
+        raise ValueError("years before 1000 have no single text form")
     return dt.strftime(DATETIME_FORMAT)
 
 
 def is_lock_error(exc: BaseException) -> bool:
     """
     True for sqlite3's "database is locked" / busy errors (SQLITE_BUSY, SQLITE_LOCKED), also when
-    SQLAlchemy has wrapped one (its `.orig`).
+    SQLAlchemy has wrapped one (its `.orig`). The result code decides when the error carries one, so a
+    real failure whose text happens to say "busy" (e.g. "no such column: busy") is not a lock error;
+    the text is consulted only when there is no code.
     """
     if isinstance(exc, DBAPIError):
         exc = exc.orig
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED):
-        return True
+    if isinstance(code, int):
+        return (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
     message = str(exc).lower()
     return "locked" in message or "busy" in message

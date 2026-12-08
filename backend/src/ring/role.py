@@ -10,6 +10,7 @@ the role, the lock and the database can never refer to different directories.
 import errno
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -40,7 +41,12 @@ def _marker_path() -> Path:
 
 
 def read_role() -> Optional[str]:
-    """"live", "scratch", or None when there is no valid marker. Reads the file on every call."""
+    """
+    "live", "scratch", or None when there is no valid marker. Reads the file on every call.
+
+    The marker is valid when, after stripping ASCII whitespace, it is exactly one of the two words (case
+    included). A file of more than 64 bytes is malformed even when stripping would leave a valid word.
+    """
     path = _marker_path()
     try:
         with open(path, "rb") as f:
@@ -69,10 +75,13 @@ def write_role(role: str) -> None:
         raise ValueError("role must be 'live' or 'scratch'")
     path = _marker_path()
     data = (role + "\n").encode("ascii")
-    tmp = path.with_name(f".{MARKER_NAME}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # A temp file of its own (unique name, O_EXCL), so concurrent writers never share one.
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{MARKER_NAME}.", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
         try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             os.write(fd, data)
             os.fsync(fd)
         finally:

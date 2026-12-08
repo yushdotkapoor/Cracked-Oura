@@ -109,7 +109,8 @@ _MAIN_ROWS = (
 )
 
 
-# D1 and D1-1, written out from the design (not from models.py): column -> (type, NOT NULL, default, pk),
+# D1, amendment 1 D1-1 and amendment 3 C3-D1, written out from the design (not from models.py):
+# column -> (type, NOT NULL, default, pk),
 # and every index as (unique, columns in order).
 _N, _NN = 0, 1
 D1_COLUMNS = {
@@ -119,6 +120,7 @@ D1_COLUMNS = {
         "bootloader_version": ("VARCHAR", _N, None, 0), "api_version": ("VARCHAR", _N, None, 0),
         "created_at_ms": ("BIGINT", _NN, None, 0), "registered_at_ms": ("BIGINT", _N, None, 0),
         "cutover_utc_ms": ("BIGINT", _N, None, 0), "cutover_at": ("DATETIME", _N, None, 0),
+        "cutover_clamped_from_ms": ("BIGINT", _N, None, 0),
         "end_utc_ms": ("BIGINT", _N, None, 0), "end_at": ("DATETIME", _N, None, 0),
         "battery_percent": ("INTEGER", _N, None, 0), "battery_at_ms": ("BIGINT", _N, None, 0),
     },
@@ -155,7 +157,8 @@ D1_COLUMNS = {
         "last_error": ("TEXT", _N, None, 0), "undated_records": ("INTEGER", _NN, "'0'", 0),
         "outside_interval_records": ("INTEGER", _NN, "'0'", 0), "approx_dated_records": ("INTEGER", _NN, "'0'", 0),
         "collided_rows": ("INTEGER", _NN, "'0'", 0), "ambiguous_records": ("INTEGER", _NN, "'0'", 0),
-        "lock_stops": ("INTEGER", _NN, "'0'", 0),
+        "lock_stops": ("INTEGER", _NN, "'0'", 0), "collided_by_chunk": ("JSON", _NN, "'{}'", 0),
+        "zone_data_version": ("VARCHAR", _N, None, 0),
     },
     "ring_decode_error": {
         "record_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
@@ -298,6 +301,8 @@ def test_ring_decode_state_columns(tmp_path):
                  "outside_interval_records", "approx_dated_records", "collided_rows"):
         assert info[name][2:5] == ("INTEGER", 1, "'0'"), name  # Integer NOT NULL, server default 0
     assert info["failed_chunks"][2:5] == ("JSON", 1, "'{}'")
+    assert info["collided_by_chunk"][2:5] == ("JSON", 1, "'{}'")  # amendment 3 C3-D1
+    assert info["zone_data_version"][2:5] == ("VARCHAR", 0, None)
     assert info["ring_id"][5] == 1
 
 
@@ -313,21 +318,52 @@ def test_raw_insert_gets_the_defaults(ring_env):
         conn.execute("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (7, 0, 1)")
         conn.execute("COMMIT")
         row = conn.execute("SELECT lock_stops, typeof(lock_stops), ambiguous_records, collided_rows, last_batch_pk, "
-                           "fail_count, failed_chunks FROM ring_decode_state WHERE ring_id = 7").fetchone()
+                           "fail_count, failed_chunks, collided_by_chunk, zone_data_version "
+                           "FROM ring_decode_state WHERE ring_id = 7").fetchone()
     finally:
         conn.close()
-    assert row == (0, "integer", 0, 0, 0, 0, "{}")
+    assert row == (0, "integer", 0, 0, 0, 0, "{}", "{}", None)
     with Session(engine) as session:
         state = session.get(RingDecodeState, 7)
         assert state.failed_chunks == {} and state.lock_stops == 0 and state.pending is True
+        # collided_rows is the sum of collided_by_chunk's values (C3-D1), from the first row on
+        assert state.collided_by_chunk == {} and state.collided_rows == sum(state.collided_by_chunk.values())
         session.add(RingDecodeState(ring_id=8, decoder_version=0, pending=True))
-        session.add(RingUploadBatch(batch_id="b" * 36, device_id="d1", ring_id=1, session_id="s" * 36, session_seq=0,
-                                    final=True, captured_at_ms=1, received_at_ms=2, record_count=0, new_count=0,
-                                    body_sha256="0" * 64, cursor_start_ms=0, cursor_end_ms=0))
         session.commit()
         other = session.get(RingDecodeState, 8)
         assert (other.failed_chunks, other.ambiguous_records, other.lock_stops) == ({}, 0, 0)
-        assert session.query(RingUploadBatch).one().header == {}
+        assert (other.collided_by_chunk, other.collided_rows, other.zone_data_version) == ({}, 0, None)
+
+
+def _batch(**header):
+    return RingUploadBatch(batch_id="b" * 36, device_id="d1", ring_id=1, session_id="s" * 36, session_seq=0,
+                           final=True, captured_at_ms=1, received_at_ms=2, record_count=0, new_count=0,
+                           body_sha256="0" * 64, cursor_start_ms=0, cursor_end_ms=0, **header)
+
+
+def test_batch_header_has_no_default(ring_env):
+    from backend.src.database import engine
+    from backend.src.ring import db
+
+    for kwargs in ({}, {"header": None}):  # unset, and None (plain JSON would store the text 'null')
+        with Session(engine) as session:
+            session.add(_batch(**kwargs))
+            with pytest.raises(IntegrityError, match="NOT NULL"):
+                session.commit()
+    conn = db.connect()
+    try:
+        import sqlite3
+
+        with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+            conn.execute("INSERT INTO ring_upload_batch (batch_id, device_id, ring_id, session_id, session_seq, final, "
+                         "captured_at_ms, received_at_ms, record_count, new_count, body_sha256, cursor_start_ms, "
+                         "cursor_end_ms) VALUES ('b', 'd', 1, 's', 0, 1, 0, 0, 0, 0, 'h', 0, 0)")
+    finally:
+        conn.close()
+    with Session(engine) as session:
+        session.add(_batch(header={"v": 1}))
+        session.commit()
+        assert session.query(RingUploadBatch).one().header == {"v": 1}
 
 
 def test_raw_store_identity_and_insert_or_ignore(ring_env):
@@ -404,6 +440,10 @@ def test_sql_datetime_refuses_what_is_not_naive_local():
     assert sql_datetime(datetime(2027, 1, 15, 21, 30)) == "2027-01-15 21:30:00.000000"
     with pytest.raises(ValueError):
         sql_datetime(datetime(2027, 1, 15, 21, 30, tzinfo=timezone.utc))
+    for year in (999, 1):  # strftime gives '999-…', SQLAlchemy stores '0999-…'
+        with pytest.raises(ValueError):
+            sql_datetime(datetime(year, 1, 2, 3, 4, 5))
+    assert sql_datetime(datetime(1000, 1, 2, 3, 4, 5)) == "1000-01-02 03:04:05.000000"
     with pytest.raises(TypeError):
         sql_datetime(date(2027, 1, 15))
     with pytest.raises(TypeError):
@@ -506,6 +546,19 @@ def test_is_lock_error(ring_env):
     assert not db.is_lock_error(sqlite3.IntegrityError("database is locked"))
     assert not db.is_lock_error(ValueError("database is locked"))
     assert not db.is_lock_error(sqlite3.OperationalError("disk I/O error"))
+    # A real error carries its result code, and the code decides, not words in the message.
+    conn = db.connect()
+    try:
+        with pytest.raises(sqlite3.OperationalError) as no_column:
+            conn.execute("SELECT busy FROM ring_device")
+    finally:
+        conn.close()
+    assert "busy" in str(no_column.value) and no_column.value.sqlite_errorcode == 1
+    assert not db.is_lock_error(no_column.value)
+    coded = sqlite3.OperationalError("database is locked")
+    coded.sqlite_errorcode = 1  # SQLITE_ERROR
+    assert not db.is_lock_error(coded)
+    assert locked.value.sqlite_errorcode == 5  # the real lock error above was decided by its code
 
     import sqlalchemy.exc
 
@@ -544,7 +597,7 @@ def test_read_role_valid_and_padded(ring_env, content, expected):
 
 @pytest.mark.parametrize("content", [
     b"", b"\n", b"LIVE", b"Live", b"liv", b"lives", b"live scratch", b"live\nscratch", b"\x00live", b"l\xc3\xafve",
-    b"\xef\xbb\xbflive", b" " * 70 + b"live",
+    b"\xef\xbb\xbflive", b" " * 70 + b"live", b"live" + b" " * 70,  # over 64 bytes: malformed, even if it strips
 ])
 def test_read_role_malformed_is_no_marker_and_logged(ring_env, caplog, content):
     from backend.src.ring.role import read_role
@@ -611,6 +664,34 @@ def test_write_role_refuses_over_a_malformed_marker(ring_env):
         with pytest.raises(RoleError):
             write_role(role)
     assert _marker(ring_env).read_bytes() == b"LIVE"
+
+
+def test_write_role_two_threads_exactly_one_wins(ring_env):
+    from backend.src.ring.role import RoleError, read_role, write_role
+
+    for attempt in range(100):
+        ring_env.set_role(None)
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def write(role):
+            barrier.wait()
+            try:
+                write_role(role)
+                outcomes[role] = "ok"
+            except RoleError:
+                outcomes[role] = "refused"
+
+        threads = [threading.Thread(target=write, args=(role,)) for role in ("live", "scratch")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        winners = [role for role, outcome in outcomes.items() if outcome == "ok"]
+        assert len(outcomes) == 2 and len(winners) == 1, (attempt, outcomes)
+        assert read_role() == winners[0], (attempt, outcomes)
+        assert _marker(ring_env).read_bytes() == f"{winners[0]}\n".encode(), attempt
+    assert [p.name for p in Path(ring_env.data_dir).iterdir() if p.name.endswith(".tmp")] == []
 
 
 @pytest.mark.parametrize("role", ["LIVE", "", "live\n", "test", None])
@@ -743,6 +824,52 @@ def test_intervals(ring_env):
     with Session(engine) as session:  # a Session works as well as a Connection
         assert intervals.intervals(session) == found
         assert session.query(RingDevice).count() == 3
+
+
+def test_ring_interval(ring_env):
+    from backend.src.database import engine
+    from backend.src.ring import db, intervals
+
+    _add_rings(ring_env)  # ring 1 BBB2 open, ring 2 AAA1 closed, ring 3 CCC3 without a cutover
+    conn = db.connect()
+    try:
+        assert intervals.ring_interval(conn, 99) is None  # no row
+        assert intervals.ring_interval(conn, 3) is None  # no cutover
+        assert intervals.ring_interval(conn, 1) == (6000, None)  # open
+        assert intervals.ring_interval(conn, 2) == (1000, 5000)  # closed
+        assert not conn.in_transaction
+        # The same definition as intervals(), through the other kind of connection.
+        with engine.connect() as sa_conn:
+            for found in intervals.intervals(sa_conn):
+                assert intervals.ring_interval(conn, found.ring_id) == (found.start_utc_ms, found.end_utc_ms)
+    finally:
+        conn.close()
+
+
+def test_ring_interval_inside_begin_immediate(ring_env):
+    import sqlite3
+
+    from backend.src import database
+    from backend.src.ring import db, intervals
+
+    _add_rings(ring_env)
+    conn = db.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE ring_device SET end_utc_ms = 7000 WHERE id = 1")
+        assert intervals.ring_interval(conn, 1) == (6000, 7000)  # the transaction's own view
+        assert conn.in_transaction  # not committed or rolled back by the call
+        conn.execute("ROLLBACK")
+        assert intervals.ring_interval(conn, 1) == (6000, None)
+    finally:
+        conn.close()
+    # Also on a connection with Python's default transaction handling: the call opens no transaction.
+    plain = sqlite3.connect(database.DB_PATH)
+    try:
+        assert intervals.ring_interval(plain, 2) == (1000, 5000)
+        assert not plain.in_transaction
+    finally:
+        plain.close()
 
 
 def test_era_boundaries_keep_every_date(ring_env):
@@ -900,6 +1027,85 @@ def test_ring_env_clears_ring_state_and_keeps_export_rows(ring_env, monkeypatch)
             for table in ("heart_rate", "temperature", "ring_battery"):
                 conn.execute(text(f"DELETE FROM {table} WHERE timestamp >= '2031'"))
             conn.execute(text("DELETE FROM sleep_session WHERE day = '2031-01-01'"))
+
+
+def test_ring_env_cleans_up_on_leaving_and_after_an_error(ring_env):
+    import conftest
+
+    from backend.src.database import engine
+    from backend.src.ring.role import read_role
+
+    def plant(env):
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('AAA1', 1)"))
+        Path(env.data_dir, "ring_keys.json").write_text("{}")
+        env.set_role("scratch")
+
+    def is_clean():
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT COUNT(*) FROM ring_device")).scalar()
+        return rows == 0 and not Path(ring_env.data_dir, "ring_keys.json").exists() and read_role() is None
+
+    with conftest._ring_env_context() as env:
+        assert read_role() == "live"
+        plant(env)
+    assert is_clean()
+    with pytest.raises(ZeroDivisionError):
+        with conftest._ring_env_context() as env:
+            plant(env)
+            1 / 0
+    assert is_clean()
+
+
+def _stand_in_database(monkeypatch, directory):
+    """Points the database module at a populated database in `directory` (a temporary stand-in)."""
+    from backend.src import database
+
+    directory.mkdir()
+    path = directory / "oura_database.db"
+    engine = create_engine(f"sqlite:///{path}")
+    run_migrations(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO heart_rate VALUES ('2026-01-01 00:00:00.000000', 60, 'awake', NULL)"))
+        conn.execute(text("INSERT INTO sleep (id, day) VALUES ('s1', '2026-01-01')"))
+        conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('AAA1', 1)"))
+    monkeypatch.setattr(database, "BASE_DIR", directory)
+    monkeypatch.setattr(database, "DB_PATH", str(path))
+    monkeypatch.setattr(database, "engine", engine)
+    return engine
+
+
+def _counts(engine):
+    with engine.connect() as conn:
+        return [conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar()
+                for table in ("heart_rate", "sleep", "ring_device")]
+
+
+def test_fixtures_refuse_a_database_outside_the_test_directory(ring_env, monkeypatch, tmp_path):
+    import conftest
+
+    engine = _stand_in_database(monkeypatch, tmp_path / "stand-in")
+    with pytest.raises(RuntimeError):
+        conftest._seed_test_database(tmp_path)  # seeded_db's set-up, before the import writes anything
+    assert not (tmp_path / "export.zip").exists()
+    with pytest.raises(RuntimeError):
+        conftest._empty_data_tables()  # seeded_db's teardown
+    with pytest.raises(RuntimeError):
+        conftest._clear_ring_state()  # ring_env
+    assert _counts(engine) == [1, 1, 1]
+
+    # app: no schema work on another database (init_db would create and migrate tables).
+    from backend.src import database
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    empty_engine = create_engine(f"sqlite:///{empty / 'oura_database.db'}")
+    monkeypatch.setattr(database, "BASE_DIR", empty)
+    monkeypatch.setattr(database, "DB_PATH", str(empty / "oura_database.db"))
+    monkeypatch.setattr(database, "engine", empty_engine)
+    with pytest.raises(RuntimeError):
+        conftest._init_test_database()
+    assert inspect(empty_engine).get_table_names() == []
 
 
 def test_ring_env_refuses_a_database_outside_the_test_directory(ring_env, monkeypatch, tmp_path):

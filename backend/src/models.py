@@ -231,6 +231,9 @@ class RingDevice(Base):
     registered_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     cutover_utc_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # start of the interval
     cutover_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # same instant, local
+    # The cutover registration computed before the bound of the newest export reading moved it later
+    # (amendment 3 C3-A4); null when the bound did not move it.
+    cutover_clamped_from_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     end_utc_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # null = open interval
     end_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # same instant, local
     battery_percent: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -260,7 +263,9 @@ class RingUploadBatch(Base):
     body_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     cursor_start_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # diagnosis only
     cursor_end_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)  # diagnosis only
-    header: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)  # the whole header
+    # The whole header. No default: a missing header fails, and none_as_null makes an explicit None fail
+    # too (plain JSON would store the text 'null', which NOT NULL accepts).
+    header: Mapped[dict] = mapped_column(JSON(none_as_null=True), nullable=False)
 
 
 class RingRecord(Base):
@@ -327,6 +332,10 @@ class RingDecodeState(Base):
     outside_interval_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     approx_dated_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     collided_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # chunk start date -> rows that chunk's last emission did not insert; collided_rows is always the sum of
+    # its values, both written in the chunk's transaction (amendment 3 C3-D1, C3-F2)
+    collided_by_chunk: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default="{}")
+    zone_data_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # amendment 3 C3-F2
     ambiguous_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     lock_stops: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 

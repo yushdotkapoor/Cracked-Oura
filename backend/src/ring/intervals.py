@@ -3,8 +3,11 @@ Ring intervals, read-only (design D2 "Ring intervals", D4 item 4, F2 "Era").
 
 A ring's interval is [cutover_utc_ms, end_utc_ms), end null = open. The local columns `cutover_at`
 and `end_at` hold the same instants as naive local time; they serve display and era dates only.
-Every function takes a SQLAlchemy Connection (a Session works too) and writes nothing.
+Every function takes a SQLAlchemy Connection (a Session works too) and writes nothing, except
+`ring_interval`, which takes the raw sqlite3 connection of ring.db for use inside a ring write
+transaction.
 """
+import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import List, Optional, Sequence
@@ -34,6 +37,18 @@ def intervals(conn: Connection) -> List[Interval]:
     ).all()
     return [Interval(ring_id=r[0], serial=r[1], start_utc_ms=r[2], end_utc_ms=r[3], start_local=r[4],
                      end_local=r[5]) for r in rows]
+
+
+def ring_interval(conn: sqlite3.Connection, ring_id: int) -> Optional[tuple[int, Optional[int]]]:
+    """
+    (cutover_utc_ms, end_utc_ms or None) of one ring, or None when the ring is unknown or has no cutover:
+    the shape `derive` takes as `interval`. One SELECT on the caller's connection; it never begins,
+    commits or rolls back, so inside an open transaction it reads that transaction's view.
+    """
+    row = conn.execute("SELECT cutover_utc_ms, end_utc_ms FROM ring_device WHERE id = ?", (ring_id,)).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return (row[0], row[1])
 
 
 def first_cutover_local(conn: Connection) -> Optional[datetime]:
