@@ -12,9 +12,11 @@ so the parser is never checked only against its own encoder.
 import ast
 import hashlib
 import json
+import os
 import pickle
 import random
 import struct
+import subprocess
 import sys
 import traceback
 import tracemalloc
@@ -26,6 +28,7 @@ from pydantic import ValidationError
 from backend.src.ring import wire
 from backend.src.ring.wire import Batch, BatchHeader, WireError, WireRecord
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 U32 = struct.Struct("<I")
 RECORD = struct.Struct("<QBBBB")
 MESSAGES = {
@@ -490,9 +493,57 @@ def test_serials_matching_the_pattern_are_accepted(value):
 
 @pytest.mark.parametrize("path", ZONES)
 @pytest.mark.parametrize("value", ["Mars/Olympus_Mons", "europe/lisbon", "Europe/Lisbon ", "", "../etc/passwd",
-                                   "/etc/localtime", "localtime", "posixrules", "UTC+1", "+01:00", 0])
+                                   "/etc/localtime", "localtime", "posixrules", "build/etc/localtime", "UTC+1",
+                                   "+01:00", 0])
 def test_unknown_zones_are_rejected(path, value):
     header_rejected(with_change(path, value))
+
+
+def run_python(code, *args, **env):
+    """Run `code` in a fresh interpreter from the repository root; it inherits the test data directory."""
+    return subprocess.run([sys.executable, "-c", code, *args], cwd=REPO_ROOT, env={**os.environ, **env},
+                          capture_output=True, text=True, timeout=120)
+
+
+ZONE_PROBE = """
+import json, sys, zoneinfo
+from backend.src.ring import wire
+header, names = json.loads(sys.argv[1]), sys.argv[2:]
+results = {}
+for name in names:
+    header["phone"]["tz"] = name
+    try:
+        wire.parse_header(json.dumps(header).encode())
+        results[name] = "accepted"
+    except wire.WireError as error:
+        results[name] = error.reason
+print(json.dumps({"listed": sorted(set(names) & zoneinfo.available_timezones()), "results": results}))
+"""
+HOST_ALIASES = ["localtime", "posixrules", "build/etc/localtime"]
+
+
+@pytest.mark.parametrize("zone_path", ["planted", "/usr/share/zoneinfo"])
+def test_host_zone_aliases_are_rejected_whatever_the_zone_path(zone_path, tmp_path):
+    # With the system's zone path zoneinfo lists "localtime" (the server's own zone, not an IANA name);
+    # Anaconda's lists "build/etc/localtime". The planted path holds every alias, so the filter is always
+    # exercised, wherever the tests run.
+    if zone_path == "planted":
+        tzdata = pytest.importorskip("tzdata")
+        tzif = (Path(tzdata.__file__).parent / "zoneinfo" / "Europe" / "Lisbon").read_bytes()
+        for name in HOST_ALIASES + ["Europe/Lisbon"]:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(tzif)
+        zone_path = str(tmp_path)
+    elif not Path(zone_path).is_dir():
+        pytest.skip("no system zone database")
+    result = run_python(ZONE_PROBE, json.dumps(valid_header()), *HOST_ALIASES, "Europe/Lisbon", "UTC",
+                        PYTHONTZPATH=zone_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    if zone_path == str(tmp_path):
+        assert {"localtime", "build/etc/localtime"} <= set(report["listed"])
+    assert report["results"] == {**{name: "schema" for name in HOST_ALIASES},
+                                 "Europe/Lisbon": "accepted", "UTC": "accepted"}
 
 
 @pytest.mark.parametrize("path", ZONES)
@@ -557,7 +608,7 @@ def test_nested_objects_must_be_objects(path, value):
     (b"{}x", "json"),
     (b"{}{}", "json"),
     (b"{'v': 1}", "json"),
-    (b"[" * 16384, "json"),                   # unclosed, however deep the parser gets
+    (b"[" * 16384, "depth"),
     (b'{"a":' * 500 + b"1" + b"}" * 500, "schema"),
     (b"  ", "json"),
 ])
@@ -566,15 +617,62 @@ def test_header_bytes_that_are_not_one_json_value_are_rejected(data, reason):
     expect("bad_header", reason, wire.parse_batch, raw(data))
 
 
-@pytest.mark.parametrize("data", [b"[" * 8192 + b"]" * 8192, b'{"a":' * 2730 + b"1" + b"}" * 2730])
-def test_deeply_nested_headers_are_rejected_without_escaping_errors(data):
-    # Whether the JSON parser gives up on the depth ("json") or parses it and the schema rejects it
-    # ("schema") depends on the interpreter's recursion limit; either way it is a bad_header.
+DEEP_ARRAY = b"[" * 8191 + b"]" * 8191
+DEEP_OBJECT = b'{"a":' * 2730 + b"1" + b"}" * 2730
+
+
+@pytest.mark.parametrize("data", [DEEP_ARRAY, DEEP_OBJECT])
+def test_deeply_nested_headers_are_rejected_before_json_parsing(data):
     assert len(data) <= 16384
-    for parse in (wire.parse_header, lambda d: wire.parse_batch(raw(d))):
+    expect("bad_header", "depth", wire.parse_header, data)
+    expect("bad_header", "depth", wire.parse_batch, raw(data))
+
+
+def test_bracket_bound_counts_every_bracket_byte_even_inside_strings():
+    expect("bad_header", "depth", wire.parse_header, b"[" * 1025 + b"]" * 1025)
+    expect("bad_header", "depth", wire.parse_header, b'{"v":"' + b"{" * 1024 + b'"}')
+    for data in (b"[" * 1024 + b"]" * 1024, b'{"v":"' + b"{[" * 511 + b"{" + b'"}'):
         with pytest.raises(WireError) as info:
-            parse(data)
+            wire.parse_header(data)
         assert info.value.code == "bad_header" and info.value.reason in ("json", "schema")
+
+
+def test_largest_valid_header_is_within_the_bracket_bound():
+    header = valid_header()
+    for index, path in enumerate(TEXT):
+        with_change_get(header, path[:-1])[path[-1]] = "[{"[index % 2] * 64
+    header["tz_log"] = valid_header()["tz_log"] * 64
+    data = encode_json(header)
+    assert data.count(b"[") + data.count(b"{") == 520 and len(data) <= 16384
+    assert wire.parse_header(data).model_dump() == header
+
+
+STACK_PROBE = """
+import sys, threading
+threading.stack_size(256 * 1024)
+from backend.src.ring import wire
+results = []
+def run():
+    for data in (b"[" * 8191 + b"]" * 8191, b'{"a":' * 2730 + b"1" + b"}" * 2730, b"[" * 1024 + b"]" * 1024):
+        try:
+            wire.parse_header(data)
+            results.append("returned")
+        except wire.WireError as error:
+            results.append(error.code + ":" + error.reason)
+thread = threading.Thread(target=run)
+thread.start()
+thread.join()
+print(",".join(results))
+"""
+
+
+def test_deep_headers_cannot_crash_a_thread_with_a_small_stack():
+    # Without the bracket bound, json.loads on the first header kills CPython 3.12 with a segfault here.
+    result = run_python(STACK_PROBE)
+    assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
+    deep_array, deep_object, at_bound = result.stdout.strip().split(",")
+    assert deep_array == deep_object == "bad_header:depth"
+    assert at_bound in ("bad_header:json", "bad_header:schema")
 
 
 @pytest.mark.parametrize("path", OBJECT_PATHS)
@@ -667,8 +765,21 @@ def test_error_codes_and_reasons_are_a_closed_set():
         WireError("bad_record", "magic")
     with pytest.raises(ValueError):
         WireError("bad_thing", "magic")
+    with pytest.raises(ValueError):
+        WireError("bad_thing")
+    with pytest.raises(ValueError):
+        WireError("bad_header", "record")
     error = pickle.loads(pickle.dumps(WireError("bad_record", "tag")))
     assert (error.code, error.reason, str(error)) == ("bad_record", "tag", MESSAGES["bad_record"])
+
+
+@pytest.mark.parametrize("code, reason", [("bad_container", "container"), ("bad_header", "header"),
+                                          ("bad_record", "record")])
+def test_wire_error_can_be_made_from_its_code_alone(code, reason):
+    error = WireError(code)
+    assert (error.code, error.reason, error.args) == (code, reason, (MESSAGES[code],))
+    copied = pickle.loads(pickle.dumps(error))
+    assert (copied.code, copied.reason) == (code, reason)
 
 
 # --- Property tests --------------------------------------------------------------------------------

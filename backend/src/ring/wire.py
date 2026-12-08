@@ -63,6 +63,12 @@ INT_LIMIT = 2 ** 53                 # integers are 0 <= x < 2^53 unless a range 
 MAX_STRING = 64
 MAX_TZ_LOG = 64
 UTC_OFFSET_LIMIT_S = 50400
+# "[" and "{" bytes allowed in a header. Nesting can be no deeper, which keeps json.loads, a recursive C
+# parser, far from the end of a small thread stack (8,191 levels crash CPython 3.12 on a 256 KiB stack).
+# The largest valid header holds 520: 7 strings of 64 brackets, 8 objects and the list, 64 tz_log entries.
+MAX_HEADER_BRACKETS = 1024
+# Host aliases that zoneinfo can list but that are not IANA names: localtime is the server's own zone.
+_NOT_ZONES = frozenset({"localtime", "posixrules"})
 
 # --- Errors ----------------------------------------------------------------------------------------
 
@@ -88,11 +94,16 @@ _REASONS = {
     "body": "bad_record",                 # encoding only: a body that is not bytes or longer than 255
     "trailing": "bad_record",             # bytes after the last record
     "header_size": "bad_header",          # parse_header given a header outside 2..16384 bytes
+    "depth": "bad_header",                # more than MAX_HEADER_BRACKETS "[" and "{" bytes
     "utf8": "bad_header",                 # the header is not UTF-8
     "json": "bad_header",                 # not JSON, a NaN or Infinity, or nested too deeply
     "duplicate_key": "bad_header",        # an object names one key twice
     "schema": "bad_header",               # not the object of A2
+    "container": "bad_container",         # the defaults when a WireError is made from its code alone
+    "header": "bad_header",
+    "record": "bad_record",
 }
+_DEFAULT_REASONS = {"bad_container": "container", "bad_header": "header", "bad_record": "record"}
 
 
 class WireError(Exception):
@@ -102,7 +113,9 @@ class WireError(Exception):
     part of the input, and the error is never chained to an exception that could.
     """
 
-    def __init__(self, code: str, reason: str) -> None:
+    def __init__(self, code: str, reason: Optional[str] = None) -> None:
+        if reason is None:
+            reason = _DEFAULT_REASONS.get(code, "")
         if _REASONS.get(reason) != code:
             raise ValueError("unknown wire error code or reason")
         super().__init__(_MESSAGES[code])
@@ -134,8 +147,12 @@ _SERIAL = re.compile(r"[A-Za-z0-9]{1,32}")
 
 @lru_cache(maxsize=1)
 def _known_zones() -> frozenset:
-    """The IANA names this server can load. A set lookup: a name from a client never touches the disk."""
-    return frozenset(zoneinfo.available_timezones())
+    """
+    The IANA names this server can load, without host aliases (with the system's zone path
+    available_timezones() lists localtime; Anaconda's lists build/etc/localtime). A set lookup: a name
+    from a client never touches the disk.
+    """
+    return frozenset(name for name in zoneinfo.available_timezones() if name.rsplit("/", 1)[-1] not in _NOT_ZONES)
 
 
 def _utf8_text(value: str) -> str:
@@ -370,6 +387,8 @@ def parse_header(header_json: bytes) -> BatchHeader:
     _require_bytes(header_json, "header_json")
     if not HEADER_LEN_MIN <= len(header_json) <= HEADER_LEN_MAX:
         raise WireError("bad_header", "header_size")
+    if header_json.count(b"[") + header_json.count(b"{") > MAX_HEADER_BRACKETS:
+        raise WireError("bad_header", "depth")
     value, reason = _load_json(bytes(header_json))
     if reason is None:
         header, reason = _validate_header(value)
