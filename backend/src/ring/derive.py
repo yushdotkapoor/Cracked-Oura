@@ -11,8 +11,9 @@ Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3
 (design-v3-amend10.md, SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9; design-v3-amend11.md,
 12b248ae...1506, which replaces rule 2 of amendment 10's F-5): F2 as changed by amendment 4 N6 (time in bed) and N7
 (repeats removed), and by amendment 10 F-1 (the series) and F-5 (the interval guard, seven rules, rule 2 as
-amendment 11 writes it). Plus one decision of the Project Agent that F-5 does not yet state: rule 8 below (labels
-only from written sessions; amendment 10, section P item 1, approved).
+amendment 11 writes it). Amendment 11 is read as corrected by the Project Agent's ruling; see amendment 14: its
+test vector places the cutover exactly on a 5-minute bin start. Plus one decision of the Project Agent that F-5
+does not yet state: rule 8 below (labels only from written sessions; amendment 10, section P item 1, approved).
 
 These are our own simple rules (binning, plausibility filters, merging bedtime windows, a motion-threshold
 sleep estimate). Nothing here comes from Oura's models, scoring or calibration.
