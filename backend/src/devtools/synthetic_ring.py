@@ -18,7 +18,8 @@ carrying the true Unix seconds, unless `write_clock_records` is false, which lea
 minute (three values, the largest about 32 C by day and following the night's skin curve at night); 0x47 every 30 s;
 0x5d every 30 minutes at night (six pairs, 5 minutes apart, stamped at the last); 0x75 at night (ten 30-second
 samples per record, stamped at the last; a shorter last record); 0x80 once per 5-minute UTC bin by day (beats starting
-1 to 2 minutes into the bin, about 10 % of them quality 0 or out of range); 0x76 once per night, a few minutes after
+1 to 2 minutes into the bin, about 10 % of them quality 0 or out of range, and in half the records a pair of plausible
+outliers, half and double the typical interval, that F2's 30 % test removes); 0x76 once per night, a few minutes after
 waking; 0x61 every hour; three records of ignored tags a day; and one malformed 0x46, in the first half hour.
 
 Nights. Bedtime is 23:00 local time (+-45 minutes) in the zone of that night, at least 8 hours after the previous sync
@@ -62,6 +63,10 @@ upload options changes a record: they only change how the sessions are packed an
 tz_log. Every batch of a phone session carries the entries the phone has recorded by the session's sync and that no
 earlier upload has delivered: an upload delivers when its first batch is received (see `upload_plan`), which is after
 the session ends. The first entry is the starting zone at the start.
+
+Uploading. `upload_order(synthetic)` lists the sessions in the order `upload_after` gives; `upload_plan(synthetic)`
+lists every batch in that order with a server clock for it (`received_at_ms`), which the decoder takes as the records'
+seen time. Neither is in the design's signature; they only apply `upload_after`.
 
 Truth
 -----

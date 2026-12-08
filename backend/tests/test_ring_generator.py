@@ -11,6 +11,7 @@ The generator touches no database and no file, so this module does not use the r
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -677,6 +678,35 @@ def test_the_phone_anchor_is_the_last_record_and_late():
                     final.clock_set.unix_s)
             assert all(h.anchor is None for h in headers[:-1])
             assert [h.session.cursor_start_ms for h in headers[1:]] == [h.session.cursor_end_ms for h in headers[:-1]]
+
+
+def _binds(records, x, a):
+    """Amendment 1, E1-2: x (index) binds to anchor a (index) in delivery order, forward or backward."""
+    lo, hi = sorted((x, a))
+    early, late = records[lo].ring_ms, records[hi].ring_ms
+    if not 0 <= late - early <= HOUR:
+        return False
+    return all(early - 60_000 <= r.ring_ms <= late + 60_000 for r in records[lo + 1:hi])
+
+
+@pytest.mark.parametrize("options", [dict(reboots=(1,), stalls=(2,), nights=4, second_device=True), ALL_OPTIONS])
+def test_with_clock_records_every_record_binds_to_an_anchor_of_its_own_boot(options):
+    """What WP3p's upload-delay test needs (amendment 1, F3-4): no record is left unbound, in any batch."""
+    syn = series(**options)
+    boot_of = syn.truth.boot_of
+    earliest = utc_ms(datetime(2025, 1, 1, tzinfo=timezone.utc)) // 1000
+    for _, _, batch in read(syn).batches:
+        records = batch.records
+        anchors = [i for i, r in enumerate(records)
+                   if r.tag in (0x42, 0x85) and decode_record(r.tag, r.body).unix_s >= earliest]
+        for x, r in enumerate(records):
+            after = bisect.bisect_left(anchors, x)
+            forward = anchors[after:after + 1]
+            backward = anchors[max(bisect.bisect_right(anchors, x) - 1, 0):bisect.bisect_right(anchors, x)]
+            bound = next((a for a in forward + backward if _binds(records, x, a)), None)
+            assert bound is not None, (r.tag, r.ring_ms)
+            a = records[bound]
+            assert boot_of[(a.tag, a.ring_ms, a.body)] == boot_of[(r.tag, r.ring_ms, r.body)]
 
 
 def test_without_clock_records_only_the_anchors_are_missing():
