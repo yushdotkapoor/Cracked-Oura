@@ -1,4 +1,7 @@
-/** How the night split into stages: a glowing proportion bar and a row per stage vs your usual. */
+/**
+ * How the night split into stages: a glowing proportion bar and a row per stage vs your usual.
+ * A night without stages (recorded by the ring alone) shows the totals it has instead.
+ */
 import { ChevronRight } from 'lucide-react';
 import { motion } from 'motion/react';
 import { STAGE_COLOR, STAGE_LABEL, type Stage } from '@/components/charts';
@@ -13,6 +16,13 @@ const ROWS: { stage: Stage; key: 'deep_s' | 'rem_s' | 'light_s' | 'awake_s'; id:
     { stage: 'awake', key: 'awake_s', id: 'night.awake_time', toSeconds: 60 },
 ];
 
+/** What a night without stages still has. */
+const TOTALS: { label: string; key: 'total_sleep_s' | 'awake_s' | 'time_in_bed_s'; id: string; toSeconds: number }[] = [
+    { label: 'Total sleep', key: 'total_sleep_s', id: 'night.total_sleep', toSeconds: 3600 },
+    { label: 'Awake', key: 'awake_s', id: 'night.awake_time', toSeconds: 60 },
+    { label: 'Time in bed', key: 'time_in_bed_s', id: 'night.time_in_bed', toSeconds: 3600 },
+];
+
 export function StageBreakdown({ session, baselines, showUsual, onOpen }: {
     session: NightSession;
     baselines: BaselineMetric[] | undefined;
@@ -21,6 +31,9 @@ export function StageBreakdown({ session, baselines, showUsual, onOpen }: {
     onOpen: (id: string) => void;
 }) {
     const s = session.summary;
+    if (s.deep_s == null && s.rem_s == null && s.light_s == null) {
+        return <NoStages summary={s} baselines={baselines} showUsual={showUsual} onOpen={onOpen} />;
+    }
     const values = ROWS.map(r => s[r.key] ?? 0);
     const inBed = values.reduce((a, b) => a + b, 0);
     const asleep = (s.deep_s ?? 0) + (s.rem_s ?? 0) + (s.light_s ?? 0);
@@ -69,6 +82,48 @@ export function StageBreakdown({ session, baselines, showUsual, onOpen }: {
                     );
                 })}
             </ul>
+        </div>
+    );
+}
+
+/** Deep, REM and light are all missing: say so, and list the totals that exist (no bar, no shares). */
+function NoStages({ summary, baselines, showUsual, onOpen }: {
+    summary: NightSession['summary'];
+    baselines: BaselineMetric[] | undefined;
+    showUsual: boolean;
+    onOpen: (id: string) => void;
+}) {
+    const rows = TOTALS.flatMap(r => {
+        const v = summary[r.key];
+        return v == null ? [] : [{ ...r, v }];
+    });
+    return (
+        <div>
+            <p className="text-sm text-glow-muted">Stages are not available from the ring.</p>
+            {rows.length > 0 && (
+                <ul className="mt-3 -mx-2">
+                    {rows.map(r => {
+                        const b = baselines?.find(m => m.id === r.id);
+                        const usual = showUsual && b?.baseline != null ? formatSeconds(b.baseline * r.toSeconds) : null;
+                        return (
+                            <li key={r.key}>
+                                <button
+                                    type="button"
+                                    onClick={() => onOpen(r.id)}
+                                    className="flex min-h-11 w-full items-center gap-3 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-glow-accent/70"
+                                >
+                                    <span className="min-w-0 flex-1">
+                                        <span className="block text-[15px] text-glow-text">{r.label}</span>
+                                        {usual && <span className="block text-xs text-glow-faint">Usual {usual}</span>}
+                                    </span>
+                                    <span className="text-[15px] font-semibold tabular-nums text-glow-text">{formatSeconds(r.v)}</span>
+                                    <ChevronRight className="h-4 w-4 shrink-0 text-glow-faint" aria-hidden="true" />
+                                </button>
+                            </li>
+                        );
+                    })}
+                </ul>
+            )}
         </div>
     );
 }
