@@ -36,7 +36,10 @@ SERVICE_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.service"
 TIMER_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.timer"
 
 DB_NAME = "oura_database.db"
-LISTED_FILES = ("ring_keys.json", "ring_devices.json", "auth.json", "instance_role")
+# v3:1411, with the owner's settings and dashboards added by amendment 16 B.
+LISTED_FILES = (
+    "ring_keys.json", "ring_devices.json", "auth.json", "instance_role", "oura_config.json", "oura_dashboard.json",
+)
 ARCHIVE_RE = re.compile(r"^cracked-oura-\d{8}T\d{6}Z\.tar\.gpg$")
 MARKER = "WPB-PLAINTEXT-MARKER-5f3a9c"
 # The shared key vector of design v3 C: this key's fingerprint is bdf60c75ce75c838.
@@ -46,8 +49,6 @@ OLD_STATUS = b'{"last_ok_at_ms": 1000, "archive": "cracked-oura-19700101T000001Z
 # Files of a data directory that are not in the backup list (v3:1411) and must stay out of the archive.
 EXCLUDED_FILES = {
     "import_retry/" + "ab" * 32 + ".zip": b"PK kept export",
-    "oura_config.json": b"{}",
-    "oura_dashboard.json": b"{}",
     "oura_session.json": b"{}",
     "backend_debug.log": b"log line",
     "server.lock": b"",
@@ -135,6 +136,8 @@ def _make_data_dir(data: Path) -> None:
     _write(data / "ring_devices.json", b'{"version": 1, "devices": {}}')
     _write(data / "auth.json", b'{"password_hash": "made-up", "sessions": {}}')
     _write(data / "instance_role", b"scratch\n")
+    _write(data / "oura_config.json", b'{"schedule_time": "11:00"}')
+    _write(data / "oura_dashboard.json", b'{"dashboard": {"dashboards": [{"id": "mine"}]}}')
     for name, content in EXCLUDED_FILES.items():
         _write(data / name, content)
 
@@ -418,6 +421,114 @@ def test_a_private_directory_left_by_a_killed_run_is_removed(scratch, keys):
     assert not stale.exists()
 
 
+# --- Retention (amendment 16 B) -------------------------------------------------------------------
+
+
+def _old_archive(dest: Path, stamp: str) -> Path:
+    """A stand-in for an older archive: pruning goes by name only, never by content."""
+    path = dest / f"cracked-oura-{stamp}.tar.gpg"
+    _write(path, f"old archive {stamp}".encode())
+    return path
+
+
+OLD_STAMPS = ("20260101T000000Z", "20260102T000000Z", "20260103T000000Z", "20260104T000000Z")
+
+
+def test_keep_3_with_five_archives_removes_the_two_oldest(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    names = [p.name for p in scratch.archives()]
+    new = json.loads((scratch.data / "backup_status.json").read_text())["archive"]
+    assert names == sorted([old[2].name, old[3].name, new])
+    assert "pruned 2 old archives" in result.stdout
+
+
+def test_keep_3_with_two_archives_removes_nothing(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert old.exists() and len(scratch.archives()) == 2
+    assert "pruned" not in result.stdout
+
+
+def test_keep_defaults_to_30(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, f"202601{day:02d}T000000Z") for day in range(1, 31)]
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert not old[0].exists() and all(p.exists() for p in old[1:])
+    assert len(scratch.archives()) == 30
+
+
+def test_pruning_touches_only_regular_files_with_the_exact_archive_name(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    outside = scratch.root / "outside-target"
+    _write(outside, b"must survive")
+    others = {
+        "cracked-oura-notes.txt": "file",
+        "cracked-oura-20200101T000000Z.tar.gpg.partial": "file",
+        "cracked-oura-2020010T000000Z.tar.gpg": "file",  # 7 digits
+        "cracked-oura-20200101T000000Z.tar.gpg.bak": "file",
+        "Cracked-Oura-20200101T000000Z.tar.gpg": "file",
+        "x-cracked-oura-20200101T000000Z.tar.gpg": "file",
+        "cracked-oura-19990101T000000Z.tar.gpg": "symlink",  # the oldest name, but a symlink
+        "cracked-oura-19990102T000000Z.tar.gpg": "directory",
+    }
+    for name, kind in others.items():
+        if kind == "file":
+            _write(scratch.dest / name, b"not an archive")
+        elif kind == "symlink":
+            (scratch.dest / name).symlink_to(outside)
+        else:
+            (scratch.dest / name).mkdir(mode=0o700)
+    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert not old.exists()
+    for name in others:
+        assert os.path.lexists(scratch.dest / name), name
+    assert outside.read_bytes() == b"must survive"
+
+
+def test_a_failed_run_prunes_nothing(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run(env=scratch.env(**_failing_gpg(scratch)))
+    assert result.returncode == 1, result.stderr
+    assert scratch.archives() == old
+
+
+def test_never_prunes_the_new_archive_or_a_later_named_one(scratch, keys):
+    """A clock that was once ahead left a later-named archive: both it and the new one stay."""
+    scratch.dest.mkdir(mode=0o700)
+    future = _old_archive(scratch.dest, "20991231T000000Z")
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    new = json.loads((scratch.data / "backup_status.json").read_text())["archive"]
+    assert [p.name for p in scratch.archives()] == sorted([new, future.name])
+
+
+def test_a_pruning_error_is_reported_and_the_run_still_succeeds(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    failing_rm = _stub(scratch, "rm", 'case "$*" in *cracked-oura-2026*.tar.gpg) exit 1 ;; esac\n')
+    result = scratch.run(env=scratch.env(**failing_rm))
+    assert result.returncode == 0, result.stderr
+    assert "could not delete" in result.stderr
+    assert old.exists()
+    status = json.loads((scratch.data / "backup_status.json").read_text())
+    assert status["archive"] != old.name and (scratch.dest / status["archive"]).exists()
+
 # --- Refusals: nothing is written anywhere -------------------------------------------------------
 
 
@@ -431,7 +542,12 @@ def _refusal_cases():
         "key not in keyring": (lambda s: s.conf(f"RECIPIENT={'A1' * 20}\nDEST={s.dest}\n"), "not in the GnuPG keyring"),
         "key cannot encrypt": (
             lambda s: s.conf(f"RECIPIENT={s.keys.sign_only}\nDEST={s.dest}\n"), "no usable encryption"),
-        "unknown setting": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=7\n"), "unknown setting KEEP"),
+        "unknown setting": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRETAIN=7\n"), "unknown setting RETAIN"),
+        "KEEP zero": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=0\n"), "KEEP"),
+        "KEEP negative": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=-1\n"), "KEEP"),
+        "KEEP not a number": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=ten\n"), "KEEP"),
+        "KEEP fraction": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1.5\n"), "KEEP"),
+        "KEEP too large": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=10000000\n"), "KEEP"),
         "setting twice": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRECIPIENT={s.keys.fpr}\n"), "set twice"),
         "not NAME=value": (lambda s: s.conf(f"RECIPIENT {s.keys.fpr}\n"), "expected NAME=value"),
         "conf writable by others": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\n", 0o620), "writable by other users"),
@@ -503,18 +619,25 @@ def _hold_lock(s: Scratch) -> int:
     return fd
 
 
+def _stub(s: Scratch, tool: str, body: str) -> Dict[str, str]:
+    """
+    Puts a shell script named `tool` first on PATH: it runs `body` (which may exit), then the real tool
+    with the same arguments. Returns the environment change.
+    """
+    stub_dir = s.root / "stub-bin"
+    stub_dir.mkdir(mode=0o700, exist_ok=True)
+    real = shutil.which(tool)
+    assert real and not real.startswith(str(stub_dir))
+    (stub_dir / tool).write_text(f"#!/bin/sh\n{body}exec \"{real}\" \"$@\"\n")
+    (stub_dir / tool).chmod(0o700)
+    return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+
 def _failing_gpg(s: Scratch) -> Dict[str, str]:
     """A gpg that behaves normally except that encryption writes half an archive and fails."""
-    stub_dir = s.root / "stub-bin"
-    stub_dir.mkdir(mode=0o700)
-    real_gpg = shutil.which("gpg")
-    (stub_dir / "gpg").write_text(
-        "#!/bin/sh\n"
-        'for arg in "$@"; do if [ "$arg" = --encrypt ]; then printf "half an archive"; exit 2; fi; done\n'
-        f'exec "{real_gpg}" "$@"\n'
+    return _stub(
+        s, "gpg", 'for arg in "$@"; do if [ "$arg" = --encrypt ]; then printf "half an archive"; exit 2; fi; done\n'
     )
-    (stub_dir / "gpg").chmod(0o700)
-    return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
 
 
 def _corrupt_database(s: Scratch) -> None:
@@ -585,3 +708,17 @@ def test_unit_files_run_the_script_daily():
     assert timer["Unit"] == ["cracked-oura-backup.service"]
     assert timer["WantedBy"] == ["timers.target"]
     assert os.access(SCRIPT, os.X_OK)
+
+
+# --- docs/backup.md -------------------------------------------------------------------------------
+
+DOCS = REPO / "docs" / "backup.md"
+
+
+def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_prune():
+    text = DOCS.read_text()
+    table = text[text.index("## What goes into an archive"):text.index("Nothing else from the data directory")]
+    for name in (DB_NAME, *LISTED_FILES):
+        assert f"| `{name}` |" in table, name
+    assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
+    assert "`KEEP` is optional and defaults to 30" in text

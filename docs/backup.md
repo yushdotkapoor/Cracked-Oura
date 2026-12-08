@@ -14,27 +14,29 @@ WP-B and decision K 10.)
 | `ring_devices.json` | the phone device tokens, when present |
 | `auth.json` | the dashboard password hash and sessions |
 | `instance_role` | the `live`/`scratch` marker, when present |
+| `oura_config.json` | your settings (sync schedule and the rest) |
+| `oura_dashboard.json` | your custom dashboards |
 
 Nothing else from the data directory is archived. In particular these are **not** in it:
 
 - `import_retry/`, the copies of failed Oura exports, which you can request from Oura again;
-- `oura_config.json` and `oura_dashboard.json` (settings and dashboards);
 - `oura_session.json` and `browsers/` (the Oura sign-in);
 - logs, lock files, `backup.conf` and `backup_status.json`.
 
 Each archive is `DEST/cracked-oura-<UTC time>.tar.gpg`: a `tar` of the files above, compressed and
 encrypted by `gpg`. The default `DEST` is `~/backups/cracked-oura`, created with mode 0700; each archive
-has mode 0600. The script never deletes old archives (see "Disk use" below).
+has mode 0600. After each successful run the script keeps the newest `KEEP` archives (30 unless
+`backup.conf` says otherwise) and deletes older ones; see "Old archives" below.
 
 **Plaintext.** The database snapshot and the file copies exist only in a private directory
 (mode 0700) inside the data directory. That directory is removed when the script exits. A run killed
 with SIGKILL can't clean up after itself, so the next run removes what it left. `tar` streams straight
 into `gpg`, so the only file written outside the data directory is ciphertext.
 
-**Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases: `backup.conf`
-is missing; `RECIPIENT` is unset or is not a full fingerprint; the key is not in this account's keyring,
-is revoked or expired, or cannot encrypt; `DEST` lies inside the data directory or inside the
-repository.
+**Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
+`backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
+number from 1; the key is not in this account's keyring, is revoked or expired, or cannot encrypt;
+`DEST` lies inside the data directory or inside the repository.
 
 **Failures.** If any later step fails (exit code 1), the script removes its plaintext copies and the
 partial archive, and leaves `backup_status.json` untouched.
@@ -108,11 +110,13 @@ cd ~/Oura-live                       # the checkout the service runs from (deplo
 deploy/backup-data.sh --check
 ```
 
-`backup.conf` holds two settings, one per line:
+`backup.conf` holds up to three settings, one per line:
 
 - `RECIPIENT` is required. It must be the full fingerprint; spaces as gpg prints them are fine.
 - `DEST` is optional and defaults to `~/backups/cracked-oura`. It must be an absolute path or start
   with `~/`, and must lie outside the data directory and outside the repository.
+- `KEEP` is optional and defaults to 30: how many archives to keep (a whole number, 1 or more). See
+  "Old archives".
 
 The file is never run as shell code, so `$HOME` in it is not expanded. It must be owned by you and not
 writable by others.
@@ -195,17 +199,28 @@ systemctl --user start cracked-oura
 ```
 
 Write `backup.conf` again (step 4). Sign in to Oura again in the dashboard. Settings and dashboards
-start from their defaults, because they are not in the backup.
+come back from the archive with everything else.
 
-## Disk use
+## Old archives
 
-The script never deletes archives. Each one is roughly the compressed size of the database, written
-once a day. Prune by hand, and only after the off-machine copy (step 6) is confirmed. For example, to
-delete archives older than 90 days:
+After each **successful** run, the script deletes the oldest archives in `DEST` until `KEEP` remain
+(default 30, so about a month of daily backups). Each archive is roughly the compressed size of the
+database. The rules:
 
-```sh
-find ~/backups/cracked-oura -name 'cracked-oura-*.tar.gpg' -mtime +90 -print -delete
-```
+- Only regular files named exactly `cracked-oura-<8 digits>T<6 digits>Z.tar.gpg` are counted or
+  deleted. Anything else in `DEST` (your own files, symbolic links, directories, partial files) is left
+  alone.
+- Order is by name, which is the UTC time of the backup. The archive just written is never deleted, and
+  neither is an archive named later than it (one left by a clock that was once ahead), so in that case
+  more than `KEEP` can remain.
+- A failed run deletes nothing, so failing backups never eat into the archives you have.
+- If a deletion fails, the script prints a warning and stops pruning. The backup still counts as
+  successful.
+- Two data directories that share one `DEST` share its `KEEP` too. Give each its own `DEST` to keep
+  `KEEP` archives of each.
+
+To keep more history, raise `KEEP` in `backup.conf`. Your off-machine copy (step 6) has its own
+retention: `rsync --ignore-existing` there never deletes anything.
 
 ## Verify
 
@@ -220,7 +235,8 @@ temporary `GNUPGHOME`: the "server" keyring holds only the public half, the "own
 private half. They check that:
 
 - each archive decrypts with the owner key only;
-- it holds exactly the five listed files, with `import_retry/`, settings and logs left out;
+- it holds exactly the seven files listed above, with `import_retry/`, the Oura sign-in and logs left
+  out;
 - the database passes `integrity_check` and its rows equal the source;
 - the snapshot includes transactions committed to a WAL that a raw file copy would lose, and leaves out
   uncommitted ones;
@@ -265,6 +281,7 @@ Run these on the server after setup, from the live checkout, with
 | Message | Fix |
 |---|---|
 | `no …/backup.conf` or `RECIPIENT is not set` | step 4 |
+| `KEEP … must be a whole number` | write `KEEP=` followed by a number from 1 to 999999, or remove the line for 30 |
 | `must be the full fingerprint` | use the 40 characters from `gpg --fingerprint`, not a short key id or e-mail address |
 | `not in the GnuPG keyring` | step 3, as the user the service runs as |
 | `revoked` / `has expired` / `no usable encryption key` | make a new key (step 1) and update `RECIPIENT` |

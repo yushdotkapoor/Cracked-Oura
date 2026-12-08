@@ -8,20 +8,26 @@
 #   1. reads <data_dir>/backup.conf (written by the owner, see docs/backup.md):
 #        RECIPIENT=<full fingerprint of the owner's backup public key>   (required)
 #        DEST=<directory for the archives>                  (optional, default ~/backups/cracked-oura)
+#        KEEP=<how many archives to keep, 1 or more>                    (optional, default 30)
 #   2. refuses, before writing anything at all, unless that public key is in this account's GnuPG
 #      keyring and can encrypt. Only the public half belongs on this server, so the server cannot
 #      decrypt its own backups;
 #   3. snapshots oura_database.db with SQLite's online backup API (`sqlite3 .backup`, never a raw
 #      copy of the live file) into a private 0700 directory inside the data directory, and copies
-#      ring_keys.json, ring_devices.json, auth.json and instance_role next to it (those present);
+#      ring_keys.json, ring_devices.json, auth.json, instance_role, oura_config.json and
+#      oura_dashboard.json next to it (those present);
 #   4. streams `tar` of exactly those files into `gpg --encrypt` for the one recipient, so the only
 #      file written outside the data directory is ciphertext, and moves the finished archive to
 #      DEST/cracked-oura-<UTC time>.tar.gpg (DEST is created 0700 and must lie outside the data
 #      directory and outside this repository);
 #   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>"}
-#      atomically.
+#      atomically;
+#   6. then deletes the oldest archives in DEST until KEEP remain (amendment 16 B). Only regular files
+#      named exactly cracked-oura-<8 digits>T<6 digits>Z.tar.gpg are counted or deleted, never the new
+#      archive or one named later than it. A pruning error is reported and changes neither the exit
+#      code nor backup_status.json. A failed run prunes nothing.
 # Nothing else from the data directory is archived; in particular not the import retry directory
-# (amendment 14 D-1, item 9). Old archives are never deleted by this script.
+# (amendment 14 D-1, item 9).
 #
 # The data directory is $CRACKED_OURA_DATA_DIR, else ~/.local/share/CrackedOura (as backend/src/paths.py
 # on Linux). The keyring is $GNUPGHOME, else ~/.gnupg. Run daily by deploy/systemd/cracked-oura-backup.timer.
@@ -32,8 +38,11 @@ unset TAR_OPTIONS
 
 PROG=backup-data
 DB_NAME=oura_database.db
-# The files copied next to the database snapshot (v3:1411). Nothing else is archived.
-LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role)
+# The files copied next to the database snapshot (v3:1411; the last two from amendment 16 B).
+# Nothing else is archived.
+LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role oura_config.json oura_dashboard.json)
+ARCHIVE_RE='^cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg$'
+DEFAULT_KEEP=30
 CONF_NAME=backup.conf
 STATUS_NAME=backup_status.json
 TMP_PREFIX=.backup-tmp.
@@ -118,6 +127,7 @@ re_blank='^[[:space:]]*(#.*)?$'
 re_entry='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
 RECIPIENT=""
 DEST=""
+KEEP=""
 seen=" "
 line_no=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -136,7 +146,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     case $name in
         RECIPIENT) RECIPIENT=$value ;;
         DEST) DEST=$value ;;
-        *) refuse "$CONF line $line_no: unknown setting $name (only RECIPIENT and DEST are read)." ;;
+        KEEP) KEEP=$value ;;
+        *) refuse "$CONF line $line_no: unknown setting $name (only RECIPIENT, DEST and KEEP are read)." ;;
     esac
 done <"$CONF"
 
@@ -148,6 +159,10 @@ FPR=${FPR^^}
 [ -n "$FPR" ] || refuse "RECIPIENT is not set in $CONF. $setup_hint"
 [[ $FPR =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] ||
     refuse "RECIPIENT in $CONF must be the full fingerprint of the backup public key (40 hex characters, as gpg --fingerprint prints it), not a key id, name or e-mail address. $setup_hint"
+
+[[ ${KEEP:-$DEFAULT_KEEP} =~ ^[0-9]{1,6}$ ]] && ((10#${KEEP:-$DEFAULT_KEEP} >= 1)) ||
+    refuse "KEEP in $CONF must be a whole number from 1 to 999999 (it is '$KEEP')."
+KEEP=$((10#${KEEP:-$DEFAULT_KEEP}))
 
 dest_raw=$(expand_home "${DEST:-~/backups/cracked-oura}")
 case $dest_raw in
@@ -212,6 +227,7 @@ if [ "$CHECK_ONLY" = 1 ]; then
     printf '%s: ok: data directory %s\n' "$PROG" "$DATA_DIR"
     printf '%s: ok: recipient %s (%s)\n' "$PROG" "$FPR" "$key_uid"
     printf '%s: ok: destination %s (%s)\n' "$PROG" "$DEST_DIR" "$dest_note"
+    printf '%s: ok: keeps the newest %s archives\n' "$PROG" "$KEEP"
     exit 0
 fi
 
@@ -314,3 +330,36 @@ sync -- "$DATA_DIR" || warn "cannot flush $DATA_DIR to disk."
 
 size=$(stat -c %s -- "$ARCHIVE")
 printf '%s: wrote %s (%s bytes: %s)\n' "$PROG" "$ARCHIVE" "$size" "${members[*]}"
+
+# --- 6. Retention ----------------------------------------------------------------------------------
+# Runs only after a successful run. Errors are reported and change neither the exit code nor the status.
+
+# Deletes the oldest archives, by name, until KEEP remain. Stops at the new archive (an archive named
+# later than it survives a clock that was once ahead) and at the first deletion that fails, so it never
+# deletes a newer archive in place of an older one.
+prune_archives() {
+    local path name pruned=0
+    local -a found=() sorted=()
+    while IFS= read -r -d '' path; do
+        name=${path##*/}
+        if [[ $name =~ $ARCHIVE_RE ]]; then found+=("$name"); fi
+    done < <(find "$DEST_DIR" -mindepth 1 -maxdepth 1 -type f -name 'cracked-oura-*.tar.gpg' -print0)
+    local count=${#found[@]}
+    if ((count <= KEEP)); then return 0; fi
+    mapfile -t sorted < <(printf '%s\n' "${found[@]}" | sort)
+    for name in "${sorted[@]}"; do
+        if ((count <= KEEP)) || [[ ! $name < $ARCHIVE_NAME ]]; then break; fi
+        path=$DEST_DIR/$name
+        if [ -L "$path" ] || [ ! -f "$path" ] || ! rm -f -- "$path"; then
+            warn "could not delete the old archive $path; pruning stopped."
+            return 1
+        fi
+        count=$((count - 1))
+        pruned=$((pruned + 1))
+    done
+    if ((pruned > 0)); then
+        printf '%s: pruned %s old archive%s; %s kept\n' "$PROG" "$pruned" "$([ "$pruned" = 1 ] || echo s)" "$count"
+    fi
+    return 0
+}
+prune_archives || warn "pruning old archives failed; the backup itself succeeded."
