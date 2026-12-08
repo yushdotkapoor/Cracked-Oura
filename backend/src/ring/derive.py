@@ -47,14 +47,24 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
   None. Datetimes are naive local datetimes and `day` a date; the stored text format is the writer's.
 
 The `interval` argument is specified by design v3 amendment 2, B-F3 and B-I1, as corrected by amendment 3, C3-F5
-(/tmp/ring-design/design-v3-amend2.md, design-v3-amend3.md): `(cutover_utc_ms, end_utc_ms or None)`. A row is
-kept only when its own UTC instant t has `cutover <= t` and (end is None or `t < end`). A 0x5d pair is judged
-first, by its stamped instant (a pair that fails appears neither in a heart-rate bin nor in a session's hr_data
-and hrv_data); a heart-rate row is then judged by the start of its bin, so a pair that passes while its bin start
-fails stays in the session's series and writes no heart-rate row. A session is judged by its start (F2 rule 4,
-after merging), a temperature or battery row by its sample's instant. None filters nothing. The record-level guard
-of E1 runs before derive, in the pipeline. 0x80 beats and 0x47 records have no instant of their own in B-F3: a
-beat counts in its bin and a motion record in its session whatever its own time.
+(/tmp/ring-design/design-v3-amend2.md, design-v3-amend3.md), and by the Project Agent's decisions B1 and B2
+(message #73d3c56d), which change that text: `(cutover_utc_ms, end_utc_ms or None)`. An instant t is inside when
+`cutover <= t` and (end is None or `t < end`). None filters nothing. The record-level guard of E1 runs before
+derive, in the pipeline.
+
+- A 0x5d pair is judged first, by its stamped instant, and a 0x80 beat by its own instant (B2: record time plus
+  the running sum of intervals). One that is outside counts in no heart-rate bin, and a pair that is outside is in
+  no session's hr_data or hrv_data. The beat filter itself is a property of the record: its median m is that of
+  all the record's plausible beats, inside the interval or not, and an outside beat still adds to the running time.
+- A heart-rate row is then judged by the start of its bin, so a pair or beat that is inside while its bin start
+  is not writes no heart-rate row; such a pair stays in its session's series.
+- A session is written only when its whole merged window is inside (B1): `cutover <= start` and (end is None or
+  `session end <= end`). It is judged after merging (F2 rule 4), so windows that merge across a bound are dropped
+  together.
+- A temperature or battery row is judged by its sample's instant.
+- 0x47 motion records have no instant of their own here (the pipeline's record-level guard covers them): one
+  counts in its session whatever its time. Under B1 every motion record and every pair inside a written session's
+  window is inside the interval anyway, so the pair guard shows only in heart-rate bins.
 """
 from __future__ import annotations
 
@@ -221,6 +231,14 @@ def _admits(interval: Optional[IntervalBounds], unix_ms: int) -> bool:
         return True
     cutover_ms, end_ms = interval
     return cutover_ms <= unix_ms and (end_ms is None or unix_ms < end_ms)
+
+
+def _admits_session(interval: Optional[IntervalBounds], start_ms: int, end_ms: int) -> bool:
+    """The whole merged window inside the interval: cutover <= start and (no end or session end <= end) (B1)."""
+    if interval is None:
+        return True
+    cutover_ms, interval_end_ms = interval
+    return cutover_ms <= start_ms and (interval_end_ms is None or end_ms <= interval_end_ms)
 
 
 def _median(values: Sequence[int]) -> Fraction:
@@ -397,21 +415,22 @@ def _session_row(start_ms: int, end_ms: int, serial: str, tz: TimezoneMap, pairs
 
 # --- heart_rate ---
 
-def _beat_bins(samples: Sequence[Sample]) -> dict[int, list[int]]:
-    """Kept 0x80 beat intervals by 5-minute bin."""
+def _beat_bins(samples: Sequence[Sample], interval: Optional[IntervalBounds]) -> dict[int, list[int]]:
+    """Kept 0x80 beat intervals by 5-minute bin; a beat outside the interval counts in no bin (B2)."""
     bins: dict[int, list[int]] = {}
     for sample in samples:
         if not isinstance(sample.decoded, Beats):
             continue
         beats = sample.decoded.beats
-        plausible = [ibi for ibi, quality in beats if _plausible_beat(ibi, quality)]
+        plausible = [ibi for ibi, quality in beats if _plausible_beat(ibi, quality)]  # the whole record's
         if not plausible:
             continue
         median = _median(plausible)
         at = sample.unix_ms
         for ibi, quality in beats:
             at += ibi  # every beat of the record counts in the running sum, kept or not
-            if _plausible_beat(ibi, quality) and abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median:
+            if (_plausible_beat(ibi, quality) and abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median
+                    and _admits(interval, at)):
                 bins.setdefault(at // HR_BIN_MS, []).append(ibi)
     return bins
 
@@ -428,7 +447,7 @@ def _heart_rate_rows(samples: Sequence[Sample], pairs: Sequence[_Pair], sessions
         night[pair.unix_ms // HR_BIN_MS] = pair.hr_bpm
     day = {
         bin_index: half_up(MS_PER_MINUTE / _median(ibis))
-        for bin_index, ibis in _beat_bins(samples).items()
+        for bin_index, ibis in _beat_bins(samples, interval).items()
         if len(ibis) >= HR_BIN_MIN_BEATS
     }
     rows = []
@@ -494,7 +513,8 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
         raise ValueError("interval must be (cutover_utc_ms, end_utc_ms or None)")
     ordered = sorted(samples, key=_sample_key)
 
-    windows = [window for window in _session_windows(ordered, convert_ds) if _admits(interval, window[0])]
+    windows = [(start_ms, end_ms) for start_ms, end_ms in _session_windows(ordered, convert_ds)
+               if _admits_session(interval, start_ms, end_ms)]
     # A 0x5d pair is judged by its stamped instant; one outside the interval feeds neither a heart-rate bin nor a
     # session's hr_data and hrv_data (amendment 2, B-F3).
     pairs = [pair for pair in _hrv_pairs(ordered) if _admits(interval, pair.unix_ms)]
