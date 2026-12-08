@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Encrypted backup of the Cracked Oura data directory (ring design v3, I1 WP-B and decision K 10).
+#
+#   deploy/backup-data.sh            take one backup now
+#   deploy/backup-data.sh --check    check the configuration and the key, write nothing
+#
+# What it does, in order. Any failing step exits non-zero and leaves backup_status.json untouched:
+#   1. reads <data_dir>/backup.conf (written by the owner, see docs/backup.md):
+#        RECIPIENT=<full fingerprint of the owner's backup public key>   (required)
+#        DEST=<directory for the archives>                  (optional, default ~/backups/cracked-oura)
+#   2. refuses, before writing anything at all, unless that public key is in this account's GnuPG
+#      keyring and can encrypt. Only the public half belongs on this server, so the server cannot
+#      decrypt its own backups;
+#   3. snapshots oura_database.db with SQLite's online backup API (`sqlite3 .backup`, never a raw
+#      copy of the live file) into a private 0700 directory inside the data directory, and copies
+#      ring_keys.json, ring_devices.json, auth.json and instance_role next to it (those present);
+#   4. streams `tar` of exactly those files into `gpg --encrypt` for the one recipient, so the only
+#      file written outside the data directory is ciphertext, and moves the finished archive to
+#      DEST/cracked-oura-<UTC time>.tar.gpg (DEST is created 0700 and must lie outside the data
+#      directory and outside this repository);
+#   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>"}
+#      atomically.
+# Nothing else from the data directory is archived; in particular not the import retry directory
+# (amendment 14 D-1, item 9). Old archives are never deleted by this script.
+#
+# The data directory is $CRACKED_OURA_DATA_DIR, else ~/.local/share/CrackedOura (as backend/src/paths.py
+# on Linux). The keyring is $GNUPGHOME, else ~/.gnupg. Run daily by deploy/systemd/cracked-oura-backup.timer.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+unset TAR_OPTIONS
+
+PROG=backup-data
+DB_NAME=oura_database.db
+# The files copied next to the database snapshot (v3:1411). Nothing else is archived.
+LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role)
+CONF_NAME=backup.conf
+STATUS_NAME=backup_status.json
+TMP_PREFIX=.backup-tmp.
+# How long the snapshot waits for the server's write transactions to finish (SQLite busy timeout).
+SQLITE_TIMEOUT_MS=300000
+
+# A refusal happens before anything has been written; an error may happen later (see cleanup).
+refuse() { printf '%s: refused: %s\n' "$PROG" "$*" >&2; exit 2; }
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+
+usage() {
+    cat <<'EOF'
+Usage: deploy/backup-data.sh [--check]
+
+Takes one encrypted backup of the Cracked Oura data directory. With --check it only validates
+backup.conf, the destination and the GnuPG key, and writes nothing. See docs/backup.md.
+EOF
+}
+
+CHECK_ONLY=0
+if [ $# -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+case "${1-}" in
+    "") ;;
+    --check) CHECK_ONLY=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+for tool in sqlite3 gpg tar realpath stat flock mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed; the backup needs it."
+done
+[ -n "${HOME-}" ] || refuse "HOME is not set."
+
+# ~ and ~/... become $HOME, like Python's expanduser for the current user.
+expand_home() {
+    case $1 in
+        "~") printf '%s\n' "$HOME" ;;
+        "~/"*) printf '%s\n' "$HOME/${1:2}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# True when path $1 is $2 or lies below it (both canonical).
+is_within() {
+    [ "$1" = "$2" ] || [ "$2" = / ] || case $1 in "$2"/*) true ;; *) false ;; esac
+}
+
+owner_and_mode() { stat -c '%u %a' -- "$1"; }
+
+# --- 1. Data directory and configuration -------------------------------------------------------
+
+data_dir_raw=$(expand_home "${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}")
+[ -d "$data_dir_raw" ] || refuse "the data directory $data_dir_raw does not exist (set CRACKED_OURA_DATA_DIR)."
+DATA_DIR=$(realpath -e -- "$data_dir_raw") || refuse "cannot resolve the data directory $data_dir_raw."
+DB=$DATA_DIR/$DB_NAME
+if [ -L "$DB" ] || [ ! -f "$DB" ]; then
+    refuse "no database file at $DB."
+fi
+
+CONF=$DATA_DIR/$CONF_NAME
+setup_hint="See docs/backup.md, \"One-time setup\". Nothing was written."
+[ -e "$CONF" ] || refuse "no $CONF. Write RECIPIENT=<full fingerprint of the backup public key> into it. $setup_hint"
+if [ -L "$CONF" ] || [ ! -f "$CONF" ]; then
+    refuse "$CONF is not a regular file."
+fi
+conf_stat=$(owner_and_mode "$CONF") || refuse "cannot stat $CONF."
+[ "${conf_stat%% *}" = "$(id -u)" ] || refuse "$CONF is not owned by $(id -un)."
+(((8#${conf_stat##* } & 8#022) == 0)) || refuse "$CONF is writable by other users; run: chmod 600 '$CONF'"
+[ -r "$CONF" ] || refuse "cannot read $CONF."
+
+re_blank='^[[:space:]]*(#.*)?$'
+re_entry='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
+RECIPIENT=""
+DEST=""
+seen=" "
+line_no=0
+while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no + 1))
+    line=${line%$'\r'}
+    [[ $line =~ $re_blank ]] && continue
+    [[ $line =~ $re_entry ]] || refuse "$CONF line $line_no: expected NAME=value."
+    name=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[2]}
+    # One pair of surrounding quotes is allowed; nothing is expanded (the file is never sourced).
+    if [[ $value =~ ^\"(.*)\"$ ]] || [[ $value =~ ^\'(.*)\'$ ]]; then
+        value=${BASH_REMATCH[1]}
+    fi
+    case $seen in *" $name "*) refuse "$CONF line $line_no: $name is set twice." ;; esac
+    seen="$seen$name "
+    case $name in
+        RECIPIENT) RECIPIENT=$value ;;
+        DEST) DEST=$value ;;
+        *) refuse "$CONF line $line_no: unknown setting $name (only RECIPIENT and DEST are read)." ;;
+    esac
+done <"$CONF"
+
+# The recipient is pinned by its full fingerprint. Spaces (as gpg --fingerprint prints it), a 0x
+# prefix and lower case are accepted; short key ids, names and e-mail addresses are not.
+FPR=${RECIPIENT//[[:space:]]/}
+FPR=${FPR#0[xX]}
+FPR=${FPR^^}
+[ -n "$FPR" ] || refuse "RECIPIENT is not set in $CONF. $setup_hint"
+[[ $FPR =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] ||
+    refuse "RECIPIENT in $CONF must be the full fingerprint of the backup public key (40 hex characters, as gpg --fingerprint prints it), not a key id, name or e-mail address. $setup_hint"
+
+dest_raw=$(expand_home "${DEST:-~/backups/cracked-oura}")
+case $dest_raw in
+    /*) ;;
+    *) refuse "DEST in $CONF must be an absolute path or start with ~/ (it is '$DEST')." ;;
+esac
+DEST_DIR=$(realpath -m -- "$dest_raw") || refuse "cannot resolve DEST $dest_raw."
+[ "$DEST_DIR" != / ] || refuse "DEST cannot be /."
+if is_within "$DEST_DIR" "$DATA_DIR"; then
+    refuse "DEST ($DEST_DIR) is inside the data directory; choose a directory outside it."
+fi
+# Outside this repository, and outside every working tree of it (the development tree, the live
+# checkout of deploy/update-live.sh, other worktrees).
+REPO_DIR=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")/..")
+repo_trees=("$REPO_DIR")
+if command -v git >/dev/null 2>&1; then
+    while IFS= read -r tree_line; do
+        case $tree_line in "worktree "*) repo_trees+=("$(realpath -m -- "${tree_line#worktree }")") ;; esac
+    done < <(git -C "$REPO_DIR" worktree list --porcelain 2>/dev/null || true)
+fi
+for tree in "${repo_trees[@]}"; do
+    if is_within "$DEST_DIR" "$tree"; then
+        refuse "DEST ($DEST_DIR) is inside the repository working tree $tree; choose a directory outside it."
+    fi
+done
+if [ -e "$DEST_DIR" ] || [ -L "$DEST_DIR" ]; then
+    [ -d "$DEST_DIR" ] || refuse "DEST ($DEST_DIR) exists and is not a directory."
+    dest_stat=$(owner_and_mode "$DEST_DIR") || refuse "cannot stat $DEST_DIR."
+    [ "${dest_stat%% *}" = "$(id -u)" ] || refuse "DEST ($DEST_DIR) is not owned by $(id -un)."
+    (((8#${dest_stat##* } & 8#022) == 0)) || refuse "DEST ($DEST_DIR) is writable by other users; run: chmod 700 '$DEST_DIR'"
+fi
+
+# --- 2. The public key ---------------------------------------------------------------------------
+
+keyring="${GNUPGHOME:-$HOME/.gnupg}"
+key_listing=$(gpg --batch --no-tty --with-colons --fixed-list-mode --list-keys -- "$FPR" 2>/dev/null) ||
+    refuse "the public key $FPR is not in the GnuPG keyring of $(id -un) ($keyring). Import the owner's backup public key first. $setup_hint"
+pub_lines=$(printf '%s\n' "$key_listing" | grep -c '^pub:' || true)
+[ "$pub_lines" = 1 ] || refuse "gpg lists $pub_lines keys for $FPR; expected exactly one."
+printf '%s\n' "$key_listing" | awk -F: -v want="$FPR" '$1 == "fpr" && toupper($10) == want { found = 1 } END { exit !found }' ||
+    refuse "gpg listed a key whose fingerprint is not $FPR."
+pub_line=$(printf '%s\n' "$key_listing" | grep '^pub:')
+key_validity=$(printf '%s\n' "$pub_line" | cut -d: -f2)
+key_caps=$(printf '%s\n' "$pub_line" | cut -d: -f12)
+case $key_validity in
+    r) refuse "the key $FPR is revoked." ;;
+    e) refuse "the key $FPR has expired." ;;
+    i | d) refuse "the key $FPR is invalid or disabled (validity '$key_validity')." ;;
+esac
+case $key_caps in
+    *E*) ;;
+    *) refuse "the key $FPR has no usable encryption key (capabilities '$key_caps'); it cannot receive backups." ;;
+esac
+key_uid=$(printf '%s\n' "$key_listing" | awk -F: '$1 == "uid" { print $10; exit }')
+
+if [ "$CHECK_ONLY" = 1 ]; then
+    if gpg --batch --no-tty --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
+        warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
+    fi
+    dest_note="exists"
+    [ -e "$DEST_DIR" ] || dest_note="will be created with mode 0700"
+    printf '%s: ok: data directory %s\n' "$PROG" "$DATA_DIR"
+    printf '%s: ok: recipient %s (%s)\n' "$PROG" "$FPR" "$key_uid"
+    printf '%s: ok: destination %s (%s)\n' "$PROG" "$DEST_DIR" "$dest_note"
+    exit 0
+fi
+
+# --- 3. Snapshot ---------------------------------------------------------------------------------
+# From here on files are written; everything plaintext stays in WORK (0700, inside the data
+# directory) and is removed on every exit path.
+
+WORK=""
+PARTIAL=""
+STATUS_TMP=""
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ -n "$WORK" ]; then rm -rf -- "$WORK"; fi
+    if [ -n "$PARTIAL" ]; then rm -f -- "$PARTIAL"; fi
+    if [ -n "$STATUS_TMP" ]; then rm -f -- "$STATUS_TMP"; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# One backup of a data directory at a time. The lock is on the directory itself, so no file is added.
+exec 9<"$DATA_DIR"
+flock -n 9 || die "another backup of $DATA_DIR is running."
+
+# A run killed by SIGKILL cannot clean up; its private directory is removed by the next run.
+for stale in "$DATA_DIR/$TMP_PREFIX"*; do
+    if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf -- "$stale"; fi
+done
+
+if [ ! -d "$DEST_DIR" ]; then
+    # umask 077 gives every directory created here mode 0700; chmod states it for the last one.
+    mkdir -p -- "$DEST_DIR" || die "cannot create DEST $DEST_DIR."
+    chmod 0700 -- "$DEST_DIR"
+fi
+
+WORK=$(mktemp -d -- "$DATA_DIR/${TMP_PREFIX}XXXXXX") || die "cannot create a private directory in $DATA_DIR."
+chmod 0700 -- "$WORK"
+
+# The online backup API copies a consistent snapshot while the server keeps running: committed
+# transactions only, including those still in a WAL file. -init /dev/null skips ~/.sqliterc.
+(cd -- "$WORK" && sqlite3 -init /dev/null -batch -bail "$DB" ".timeout $SQLITE_TIMEOUT_MS" ".backup $DB_NAME") ||
+    die "the SQLite online backup of $DB failed; no archive was written."
+check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) ||
+    die "cannot open the database snapshot; no archive was written."
+[ "$check" = ok ] || die "the database snapshot failed SQLite's quick_check (${check%%$'\n'*}); no archive was written."
+
+members=("$DB_NAME")
+for name in "${LISTED_FILES[@]}"; do
+    src=$DATA_DIR/$name
+    if [ -L "$src" ]; then
+        die "$src is a symbolic link; refusing to follow it."
+    elif [ -f "$src" ]; then
+        cp -p -- "$src" "$WORK/$name" || die "cannot copy $src."
+        members+=("$name")
+    elif [ -e "$src" ]; then
+        die "$src is not a regular file."
+    fi
+done
+
+# --- 4. Encrypt and store -------------------------------------------------------------------------
+
+# Named by the UTC second. Under the lock, a name can only be taken by a run in the same second.
+for _ in 1 2 3; do
+    ARCHIVE_NAME="cracked-oura-$(date -u +%Y%m%dT%H%M%SZ).tar.gpg"
+    ARCHIVE=$DEST_DIR/$ARCHIVE_NAME
+    [ -e "$ARCHIVE" ] || break
+    sleep 1
+done
+[ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists."
+PARTIAL=$(mktemp -- "$DEST_DIR/.$ARCHIVE_NAME.partial.XXXXXX") || die "cannot write to DEST $DEST_DIR."
+# --trust-model always: the key is chosen by its full fingerprint in a file only the owner can write;
+# that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf is added.
+# 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the lock.
+tar --create --file=- --directory="$WORK" "${members[@]}" |
+    gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --encrypt --recipient "$FPR" --output - \
+        >"$PARTIAL" 9<&- ||
+    die "tar or gpg failed; no archive was written."
+[ -s "$PARTIAL" ] || die "gpg wrote an empty archive."
+sync -- "$PARTIAL" || die "cannot flush $PARTIAL to disk."
+mv -f -- "$PARTIAL" "$ARCHIVE" || die "cannot move the archive into place."
+PARTIAL=""
+sync -- "$DEST_DIR" || die "cannot flush $DEST_DIR to disk."
+rm -rf -- "$WORK"
+WORK=""
+
+# --- 5. Status -------------------------------------------------------------------------------------
+
+now_ms=$(date +%s%3N)
+[[ $now_ms =~ ^[0-9]{13}$ ]] || die "cannot read the clock in milliseconds."
+STATUS_TMP=$(mktemp -- "$DATA_DIR/.$STATUS_NAME.XXXXXX") || die "cannot write the status file."
+printf '{"last_ok_at_ms": %s, "archive": "%s"}\n' "$now_ms" "$ARCHIVE_NAME" >"$STATUS_TMP"
+chmod 0600 -- "$STATUS_TMP"
+sync -- "$STATUS_TMP" || die "cannot flush the status file to disk."
+mv -f -- "$STATUS_TMP" "$DATA_DIR/$STATUS_NAME" || die "cannot move the status file into place."
+STATUS_TMP=""
+sync -- "$DATA_DIR" || warn "cannot flush $DATA_DIR to disk."
+
+size=$(stat -c %s -- "$ARCHIVE")
+printf '%s: wrote %s (%s bytes: %s)\n' "$PROG" "$ARCHIVE" "$size" "${members[*]}"

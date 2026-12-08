@@ -1,0 +1,587 @@
+"""
+WP-B: deploy/backup-data.sh end to end (ring design v3 I1 WP-B and K 10; amendment 14 D-1 item 9).
+
+Each test runs the script on a scratch data directory and a scratch HOME under pytest's tmp_path, with two
+throwaway GnuPG homes under /tmp: "owner" holds a made-up key pair (standing in for the owner's Mac) and
+"server" holds only its public half (standing in for this server). The script's environment is built here
+from scratch, never inherited, and `_env` checks that HOME, GNUPGHOME and the data directory are all scratch
+paths, so the real ~/.gnupg, ~/backups and data directory are never used.
+
+The restore check decrypts each archive with the owner's throwaway private key and compares what comes out
+with the scratch data directory.
+"""
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "deploy" / "backup-data.sh"
+SERVICE_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.service"
+TIMER_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.timer"
+
+DB_NAME = "oura_database.db"
+LISTED_FILES = ("ring_keys.json", "ring_devices.json", "auth.json", "instance_role")
+ARCHIVE_RE = re.compile(r"^cracked-oura-\d{8}T\d{6}Z\.tar\.gpg$")
+MARKER = "WPB-PLAINTEXT-MARKER-5f3a9c"
+# The shared key vector of design v3 C: this key's fingerprint is bdf60c75ce75c838.
+TEST_KEY_HEX = "4431967d8bacc2659743142b68391d9a"
+TEST_KEY_FINGERPRINT = "bdf60c75ce75c838"
+OLD_STATUS = b'{"last_ok_at_ms": 1000, "archive": "cracked-oura-19700101T000001Z.tar.gpg"}\n'
+# Files of a data directory that are not in the backup list (v3:1411) and must stay out of the archive.
+EXCLUDED_FILES = {
+    "import_retry/" + "ab" * 32 + ".zip": b"PK kept export",
+    "oura_config.json": b"{}",
+    "oura_dashboard.json": b"{}",
+    "oura_session.json": b"{}",
+    "backend_debug.log": b"log line",
+    "server.lock": b"",
+    "ring_keys.json.lock": b"",
+    "import_state.json": b"{}",
+}
+
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("bash", "gpg", "gpgconf", "sqlite3", "tar", "flock")),
+    reason="needs bash, gpg, sqlite3, tar and flock",
+)
+
+
+# --- Throwaway keys ------------------------------------------------------------------------------
+
+
+@dataclass
+class Keys:
+    base: Path
+    owner: Path  # GNUPGHOME with the private keys (the owner's Mac)
+    server: Path  # GNUPGHOME with the public keys only (this server)
+    fpr: str  # an encryption-capable key
+    sign_only: str  # a key that cannot encrypt
+
+
+def _gpg(home: Path, *args: str, stdin: Optional[bytes] = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--no-tty", *args],
+        input=stdin,
+        capture_output=True,
+        check=check,
+        timeout=120,
+    )
+
+
+def _new_key(home: Path, uid: str, algo: str, usage: str) -> str:
+    _gpg(home, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", uid, algo, usage, "never")
+    listing = _gpg(home, "--with-colons", "--list-secret-keys", uid).stdout.decode().splitlines()
+    for index, line in enumerate(listing):
+        if line.startswith("sec:"):
+            return next(row.split(":")[9] for row in listing[index:] if row.startswith("fpr:"))
+    raise AssertionError(f"no key generated for {uid}")
+
+
+@pytest.fixture(scope="module")
+def keys():
+    base = Path(tempfile.mkdtemp(prefix="wpb-test-gpg-", dir="/tmp"))
+    owner, server = base / "owner", base / "server"
+    owner.mkdir(mode=0o700)
+    server.mkdir(mode=0o700)
+    try:
+        fpr = _new_key(owner, "WP-B throwaway test key <wpb-test@example.invalid>", "default", "default")
+        sign_only = _new_key(owner, "WP-B throwaway sign-only key <wpb-sign@example.invalid>", "ed25519", "sign")
+        _gpg(server, "--import", stdin=_gpg(owner, "--export", fpr, sign_only).stdout)
+        assert _gpg(server, "--list-secret-keys", fpr, check=False).returncode != 0, "server must hold no secret key"
+        yield Keys(base=base, owner=owner, server=server, fpr=fpr, sign_only=sign_only)
+    finally:
+        for home in (owner, server):
+            subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=60)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# --- Scratch data directory ----------------------------------------------------------------------
+
+
+def _write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def _make_data_dir(data: Path) -> None:
+    data.mkdir(mode=0o700, parents=True)
+    con = sqlite3.connect(data / DB_NAME)
+    con.execute("CREATE TABLE heart_rate (id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, bpm INTEGER, note TEXT)")
+    con.executemany(
+        "INSERT INTO heart_rate (timestamp, bpm, note) VALUES (?, ?, ?)",
+        [(f"2026-11-{1 + i % 28:02d}T{i % 24:02d}:00:00", 50 + i % 40, f"{MARKER}-{i}") for i in range(3000)],
+    )
+    con.commit()
+    con.close()
+    os.chmod(data / DB_NAME, 0o600)
+    ring_keys = {"version": 1, "rings": {"TESTSERIAL1": {"key_hex": TEST_KEY_HEX, "set_at": "2026-12-01T00:00:00Z"}}}
+    _write(data / "ring_keys.json", json.dumps(ring_keys).encode())
+    _write(data / "ring_devices.json", b'{"version": 1, "devices": {}}')
+    _write(data / "auth.json", b'{"password_hash": "made-up", "sessions": {}}')
+    _write(data / "instance_role", b"scratch\n")
+    for name, content in EXCLUDED_FILES.items():
+        _write(data / name, content)
+
+
+def _tree(root: Path) -> Dict[str, object]:
+    """Every path under root with its type, mode and content, to show that a run changed nothing."""
+    found: Dict[str, object] = {}
+    if not root.exists():
+        return found
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+        found[str(path.relative_to(root))] = (stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), content)
+    return found
+
+
+class Scratch:
+    def __init__(self, root: Path, keys: Keys) -> None:
+        self.root = root
+        self.keys = keys
+        self.home = root / "home"
+        self.data = root / "data"
+        self.dest = root / "dest"
+        self.tmpdir = root / "tmp"
+        self.home.mkdir(mode=0o700)
+        self.tmpdir.mkdir(mode=0o700)
+        _make_data_dir(self.data)
+        _write(self.data / "backup_status.json", OLD_STATUS)
+
+    def conf(self, text: str, mode: int = 0o600) -> None:
+        _write(self.data / "backup.conf", text.encode(), mode)
+
+    def good_conf(self) -> None:
+        self.conf(f"RECIPIENT={self.keys.fpr}\nDEST={self.dest}\n")
+
+    def env(self, **changes: Optional[str]) -> Dict[str, str]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "GNUPGHOME": str(self.keys.server),
+            "CRACKED_OURA_DATA_DIR": str(self.data),
+            "TMPDIR": str(self.tmpdir),
+            "LANG": "C",
+        }
+        for name, value in changes.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
+        for name in ("HOME", "GNUPGHOME", "CRACKED_OURA_DATA_DIR"):
+            if name in env:
+                resolved = Path(env[name]).resolve()
+                assert resolved.is_relative_to(self.root) or resolved.is_relative_to(self.keys.base), (name, resolved)
+        return env
+
+    def run(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(SCRIPT), *args], env=env or self.env(), capture_output=True, text=True, timeout=600, cwd=self.root
+        )
+
+    def archives(self, dest: Optional[Path] = None) -> List[Path]:
+        return sorted((dest or self.dest).iterdir())
+
+
+@pytest.fixture
+def scratch(tmp_path, keys) -> Scratch:
+    return Scratch(tmp_path, keys)
+
+
+def _restore(keys: Keys, archive: Path, into: Path) -> List[str]:
+    """Decrypts with the owner's private key and unpacks into `into`; returns the member names."""
+    plain = _gpg(keys.owner, "--pinentry-mode", "loopback", "--passphrase", "", "--quiet", "--decrypt", str(archive))
+    into.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(plain.stdout), mode="r:") as tar:
+        members = tar.getmembers()
+        assert all(member.isfile() for member in members)
+        tar.extractall(into, filter="data")
+    return [member.name for member in members]
+
+
+def _rows(db: Path, where: str = "1") -> list:
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(f"SELECT id, timestamp, bpm, note FROM heart_rate WHERE {where} ORDER BY id").fetchall()
+    finally:
+        con.close()
+
+
+def _integrity(db: Path) -> str:
+    result = subprocess.run(["sqlite3", str(db), "pragma integrity_check"], capture_output=True, text=True, timeout=60)
+    return result.stdout.strip()
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+# --- A successful run ----------------------------------------------------------------------------
+
+
+def test_round_trip_restores_the_database_and_the_listed_files_only(scratch, keys):
+    scratch.good_conf()
+    data_before = sorted(p.name for p in scratch.data.iterdir())
+    before_ms = int(time.time() * 1000)
+    result = scratch.run()
+    after_ms = int(time.time() * 1000)
+    assert result.returncode == 0, result.stderr
+
+    archives = scratch.archives()
+    assert len(archives) == 1 and ARCHIVE_RE.match(archives[0].name), archives
+    archive = archives[0]
+    assert _mode(scratch.dest) == 0o700
+    assert _mode(archive) == 0o600
+
+    status_path = scratch.data / "backup_status.json"
+    status = json.loads(status_path.read_text())
+    assert set(status) == {"last_ok_at_ms", "archive"}
+    assert status["archive"] == archive.name
+    assert isinstance(status["last_ok_at_ms"], int) and before_ms <= status["last_ok_at_ms"] <= after_ms
+    assert _mode(status_path) == 0o600
+
+    # Only ciphertext left the data directory, and the server cannot read it back.
+    raw = archive.read_bytes()
+    assert MARKER.encode() not in raw and b"SQLite format 3" not in raw and TEST_KEY_HEX.encode() not in raw
+    assert _gpg(keys.server, "--decrypt", str(archive), check=False).returncode != 0
+
+    restored = scratch.root / "restore"
+    names = _restore(keys, archive, restored)
+    assert sorted(names) == sorted([DB_NAME, *LISTED_FILES])
+    assert _integrity(restored / DB_NAME) == "ok"
+    assert _rows(restored / DB_NAME) == _rows(scratch.data / DB_NAME)
+    assert len(_rows(restored / DB_NAME)) == 3000
+    for name in LISTED_FILES:
+        assert (restored / name).read_bytes() == (scratch.data / name).read_bytes(), name
+    key_hex = json.loads((restored / "ring_keys.json").read_text())["rings"]["TESTSERIAL1"]["key_hex"]
+    assert hashlib.sha256(bytes.fromhex(key_hex)).hexdigest()[:16] == TEST_KEY_FINGERPRINT
+
+    # Nothing else was written: the data directory holds the same names (the status file was there
+    # before), no private directory is left, DEST holds no partial file, TMPDIR was not used.
+    assert sorted(p.name for p in scratch.data.iterdir()) == data_before
+    assert [p.name for p in scratch.dest.iterdir()] == [archive.name]
+    assert list(scratch.tmpdir.iterdir()) == []
+    assert archive.name in result.stdout
+
+
+def test_snapshot_holds_committed_wal_transactions_and_no_uncommitted_ones(scratch, keys):
+    db = scratch.data / DB_NAME
+    writer = sqlite3.connect(db, isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("BEGIN")
+    writer.executemany(
+        "INSERT INTO heart_rate (timestamp, bpm, note) VALUES (?, ?, ?)",
+        [("2026-12-01T00:00:00", 61, "committed-in-wal")] * 50,
+    )
+    writer.execute("COMMIT")
+    # The committed rows are only in the WAL file: a raw copy of the database file would lose them.
+    raw_copy = scratch.root / "raw-copy" / DB_NAME
+    raw_copy.parent.mkdir(mode=0o700)
+    shutil.copyfile(db, raw_copy)
+    assert _rows(raw_copy, "note = 'committed-in-wal'") == []
+
+    other = sqlite3.connect(db, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-02T00:00:00', 62, 'uncommitted')")
+    scratch.good_conf()
+    try:
+        result = scratch.run()  # while the server's connections are open, one inside a write transaction
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+        writer.close()
+    assert result.returncode == 0, result.stderr
+
+    restored = scratch.root / "restore"
+    _restore(keys, scratch.archives()[0], restored)
+    assert _integrity(restored / DB_NAME) == "ok"
+    assert len(_rows(restored / DB_NAME, "note = 'committed-in-wal'")) == 50
+    assert _rows(restored / DB_NAME, "note = 'uncommitted'") == []
+
+
+def test_snapshot_waits_for_a_write_lock_instead_of_failing(scratch, keys):
+    """Rollback-journal mode (the server's mode today): an exclusive lock held at the start is waited out."""
+    db = scratch.data / DB_NAME
+    locked = threading.Event()
+    committed_at: List[float] = []
+
+    def hold_lock() -> None:
+        con = sqlite3.connect(db, isolation_level=None)
+        con.execute("BEGIN EXCLUSIVE")
+        con.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-03T00:00:00', 63, 'held')")
+        locked.set()
+        time.sleep(3)
+        con.execute("COMMIT")
+        committed_at.append(time.monotonic())
+        con.close()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert locked.wait(30)
+    scratch.good_conf()
+    try:
+        result = scratch.run()
+        finished = time.monotonic()
+    finally:
+        holder.join(30)
+    assert result.returncode == 0, result.stderr
+    assert committed_at and finished >= committed_at[0]
+    restored = scratch.root / "restore"
+    _restore(keys, scratch.archives()[0], restored)
+    assert len(_rows(restored / DB_NAME, "note = 'held'")) == 1
+
+
+def test_default_destination_is_created_0700_under_home(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    dest = scratch.home / "backups" / "cracked-oura"
+    assert _mode(scratch.home / "backups") == 0o700 and _mode(dest) == 0o700
+    archives = scratch.archives(dest)
+    assert len(archives) == 1 and ARCHIVE_RE.match(archives[0].name)
+    assert json.loads((scratch.data / "backup_status.json").read_text())["archive"] == archives[0].name
+
+
+def test_default_data_directory_is_the_linux_one_under_home(scratch, keys):
+    data = scratch.home / ".local" / "share" / "CrackedOura"
+    _make_data_dir(data)
+    _write(data / "backup.conf", f"RECIPIENT={keys.fpr}\nDEST=~/elsewhere\n".encode())
+    result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=None))
+    assert result.returncode == 0, result.stderr
+    assert len(scratch.archives(scratch.home / "elsewhere")) == 1
+    assert (data / "backup_status.json").exists()
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    ["spaced lower case", "quoted with 0x"],
+)
+def test_fingerprint_may_be_written_as_gpg_prints_it(scratch, keys, recipient):
+    spaced = " ".join(keys.fpr[i:i + 4] for i in range(0, 40, 4))
+    value = spaced.lower() if recipient == "spaced lower case" else f'"0x{keys.fpr}"'
+    scratch.conf(f"# the owner's backup key\nRECIPIENT = {value}\n\nDEST='{scratch.dest}'\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert len(scratch.archives()) == 1
+
+
+def test_missing_listed_files_are_skipped(scratch, keys):
+    for name in LISTED_FILES:
+        (scratch.data / name).unlink()
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert _restore(keys, scratch.archives()[0], scratch.root / "restore") == [DB_NAME]
+
+
+def test_two_runs_in_a_row_keep_both_archives(scratch, keys):
+    scratch.good_conf()
+    first = scratch.run()
+    second = scratch.run()
+    assert first.returncode == 0 and second.returncode == 0, (first.stderr, second.stderr)
+    archives = scratch.archives()
+    assert len(archives) == 2
+    assert json.loads((scratch.data / "backup_status.json").read_text())["archive"] == archives[-1].name
+    for index, archive in enumerate(archives):
+        assert _integrity(_restore_db(keys, archive, scratch.root / f"restore-{index}")) == "ok"
+
+
+def _restore_db(keys: Keys, archive: Path, into: Path) -> Path:
+    _restore(keys, archive, into)
+    return into / DB_NAME
+
+
+def test_a_private_directory_left_by_a_killed_run_is_removed(scratch, keys):
+    stale = scratch.data / ".backup-tmp.AbC123"
+    _write(stale / DB_NAME, b"plaintext left by a killed run")
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+
+
+# --- Refusals: nothing is written anywhere -------------------------------------------------------
+
+
+def _refusal_cases():
+    return {
+        "no backup.conf": (lambda s: None, "backup.conf"),
+        "RECIPIENT empty": (lambda s: s.conf(f"RECIPIENT=\nDEST={s.dest}\n"), "RECIPIENT is not set"),
+        "RECIPIENT missing": (lambda s: s.conf(f"DEST={s.dest}\n"), "RECIPIENT is not set"),
+        "short key id": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr[-16:]}\n"), "full fingerprint"),
+        "e-mail": (lambda s: s.conf("RECIPIENT=wpb-test@example.invalid\n"), "full fingerprint"),
+        "key not in keyring": (lambda s: s.conf(f"RECIPIENT={'A1' * 20}\nDEST={s.dest}\n"), "not in the GnuPG keyring"),
+        "key cannot encrypt": (
+            lambda s: s.conf(f"RECIPIENT={s.keys.sign_only}\nDEST={s.dest}\n"), "no usable encryption"),
+        "unknown setting": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=7\n"), "unknown setting KEEP"),
+        "setting twice": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRECIPIENT={s.keys.fpr}\n"), "set twice"),
+        "not NAME=value": (lambda s: s.conf(f"RECIPIENT {s.keys.fpr}\n"), "expected NAME=value"),
+        "conf writable by others": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\n", 0o620), "writable by other users"),
+        "DEST inside the data directory": (
+            lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.data}/backups\n"), "inside the data directory"),
+        "DEST is the data directory": (
+            lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.data}\n"), "inside the data directory"),
+        "DEST relative": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nDEST=backups\n"), "absolute path"),
+        "DEST is a file": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.root}/afile\n"), _write(s.root / "afile", b"x")),
+            "not a directory"),
+        "DEST writable by others": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
+                       s.dest.chmod(0o777)),
+            "writable by other users"),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_refusal_cases()))
+def test_refusal_writes_nothing_and_keeps_the_old_status(scratch, case):
+    setup, message = _refusal_cases()[case]
+    setup(scratch)
+    before = _tree(scratch.root)
+    result = scratch.run()
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert message in result.stderr
+    assert "refused" in result.stderr and result.stdout == ""
+    assert _tree(scratch.root) == before
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+def test_refuses_a_destination_inside_the_repository(scratch, keys):
+    inside = REPO / "wpb-test-destination-must-not-be-created"
+    assert not inside.exists()
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={inside}\n")
+    before = _tree(scratch.root)
+    try:
+        result = scratch.run()
+        created = inside.exists()
+    finally:
+        shutil.rmtree(inside, ignore_errors=True)
+    assert result.returncode == 2 and "inside the repository" in result.stderr, result.stderr
+    assert not created
+    assert _tree(scratch.root) == before
+
+
+def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, keys):
+    scratch.good_conf()
+    before = _tree(scratch.root)
+    result = scratch.run("--check")
+    assert result.returncode == 0, result.stderr
+    assert keys.fpr in result.stdout and "will be created with mode 0700" in result.stdout
+    assert "private key" not in result.stderr
+    assert _tree(scratch.root) == before
+
+    result = scratch.run("--check", env=scratch.env(GNUPGHOME=str(keys.owner)))
+    assert result.returncode == 0, result.stderr
+    assert "private key" in result.stderr
+    assert _tree(scratch.root) == before
+
+
+# --- Failures after the checks: exit non-zero, status untouched, nothing plaintext left ----------
+
+
+def _hold_lock(s: Scratch) -> int:
+    """Another backup holds the lock on the data directory."""
+    fd = os.open(s.data, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def _failing_gpg(s: Scratch) -> Dict[str, str]:
+    """A gpg that behaves normally except that encryption writes half an archive and fails."""
+    stub_dir = s.root / "stub-bin"
+    stub_dir.mkdir(mode=0o700)
+    real_gpg = shutil.which("gpg")
+    (stub_dir / "gpg").write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do if [ "$arg" = --encrypt ]; then printf "half an archive"; exit 2; fi; done\n'
+        f'exec "{real_gpg}" "$@"\n'
+    )
+    (stub_dir / "gpg").chmod(0o700)
+    return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+
+def _corrupt_database(s: Scratch) -> None:
+    _write(s.data / DB_NAME, b"not a database " * 1000)
+
+
+def _read_only_destination(s: Scratch) -> None:
+    s.dest.mkdir(mode=0o700)
+    s.dest.chmod(0o500)
+
+
+def _symlinked_listed_file(s: Scratch) -> None:
+    (s.data / "auth.json").unlink()
+    (s.data / "auth.json").symlink_to(s.data / "oura_config.json")
+
+
+FAILURE_CASES = {
+    "database is not SQLite": (_corrupt_database, "SQLite online backup"),
+    "encryption fails": (_failing_gpg, "tar or gpg failed"),
+    "DEST not writable": (_read_only_destination, "cannot write to DEST"),
+    "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
+    "another backup is running": (_hold_lock, "another backup"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FAILURE_CASES))
+def test_failure_exits_non_zero_and_leaves_the_status_untouched(scratch, case):
+    scratch.good_conf()
+    setup, message = FAILURE_CASES[case]
+    extra = setup(scratch)
+    env = scratch.env(**extra) if isinstance(extra, dict) else scratch.env()
+    data_before = _tree(scratch.data)
+    try:
+        result = scratch.run(env=env)
+    finally:
+        if isinstance(extra, int):
+            os.close(extra)
+        if scratch.dest.exists():
+            scratch.dest.chmod(0o700)
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert message in result.stderr
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+    assert _tree(scratch.data) == data_before  # no private directory, no status temp file
+    assert not scratch.dest.exists() or list(scratch.dest.iterdir()) == []  # no archive, no partial file
+    assert list(scratch.tmpdir.iterdir()) == []
+
+
+# --- Unit files (written to the repository, never installed by tests) ---------------------------
+
+
+def _unit(path: Path) -> Dict[str, List[str]]:
+    entries: Dict[str, List[str]] = {}
+    for line in path.read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith(("#", ";")):
+            key, _, value = line.partition("=")
+            entries.setdefault(key.strip(), []).append(value.strip())
+    return entries
+
+
+def test_unit_files_run_the_script_daily():
+    service = _unit(SERVICE_UNIT)
+    assert service["Type"] == ["oneshot"]
+    assert service["ExecStart"] == ["@REPO@/deploy/backup-data.sh"]
+    assert service["UMask"] == ["0077"]
+    assert "CRACKED_OURA_DATA_DIR" not in " ".join(service.get("Environment", []))  # same default as the server
+    timer = _unit(TIMER_UNIT)
+    assert timer["OnCalendar"] and timer["Persistent"] == ["true"]
+    assert timer["Unit"] == ["cracked-oura-backup.service"]
+    assert timer["WantedBy"] == ["timers.target"]
+    assert os.access(SCRIPT, os.X_OK)
