@@ -1,0 +1,360 @@
+"""Device tokens (design B1): backend/src/ring/devices.py."""
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from backend.src.ring import devices
+
+CERT = "0123456789abcdef0123456789abcdef01234567"
+TOKEN_RE = re.compile(r"cor1_([0-9a-f]{8})_([A-Za-z0-9_-]{43})")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def env(ring_env):
+    return ring_env
+
+
+@pytest.fixture
+def scratch(ring_env):
+    ring_env.set_role("scratch")
+    return ring_env
+
+
+def _file(env) -> Path:
+    return Path(env.data_dir) / "ring_devices.json"
+
+
+def _read(env) -> dict:
+    return json.loads(_file(env).read_text(encoding="utf-8"))
+
+
+# --- create_device ---------------------------------------------------------------------------------
+
+def test_token_format_and_what_the_file_keeps(env):
+    device_id, token = devices.create_device("iphone", cert_sha1=CERT)
+    match = TOKEN_RE.fullmatch(token)
+    assert match is not None and match.group(1) == device_id
+    assert len(token) == 5 + 8 + 1 + 43
+
+    path = _file(env)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    data = _read(env)
+    assert data["version"] == 1 and list(data["devices"]) == [device_id]
+    entry = data["devices"][device_id]
+    assert set(entry) == {"name", "scope", "token_sha256", "cert_sha1", "created_at", "first_used_at", "revoked_at"}
+    assert entry["name"] == "iphone" and entry["scope"] == "ring" and entry["cert_sha1"] == CERT
+    assert entry["token_sha256"] == hashlib.sha256(token.encode("utf-8")).hexdigest()
+    assert entry["first_used_at"] is None and entry["revoked_at"] is None
+    assert entry["created_at"].endswith("+00:00")
+    # The clear token and its secret are nowhere in the file.
+    text = path.read_text(encoding="utf-8")
+    assert token not in text and match.group(2) not in text
+
+
+def test_tokens_and_ids_are_random(scratch):
+    made = [devices.create_device(f"d{i}") for i in range(20)]
+    assert len({device_id for device_id, _ in made}) == 20
+    assert len({token for _, token in made}) == 20
+
+
+@pytest.mark.parametrize("name", ["a", "0", "a" * 32, "my-phone-2", "0-"])
+def test_valid_names(scratch, name):
+    device_id, _ = devices.create_device(name)
+    assert _read(scratch)["devices"][device_id]["name"] == name
+
+
+@pytest.mark.parametrize("name", ["", "-a", "A", "iPhone", "a" * 33, "a_b", "a b", "a.b", "abc\n", "é", None, 7])
+def test_invalid_names_are_refused_and_nothing_is_written(scratch, name):
+    with pytest.raises(devices.DeviceError):
+        devices.create_device(name)
+    assert not _file(scratch).exists()
+
+
+def test_name_is_unique_among_all_devices_revoked_included(scratch):
+    devices.create_device("phone")
+    before = _file(scratch).read_bytes()
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("phone")
+    assert _file(scratch).read_bytes() == before
+    assert devices.revoke_device("phone") is True
+    before = _file(scratch).read_bytes()
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("phone")
+    assert _file(scratch).read_bytes() == before
+
+
+@pytest.mark.parametrize("cert", [
+    CERT[:-1], CERT + "0", ":".join(CERT[i:i + 2] for i in range(0, 40, 2)), "g" * 40, " " + CERT, CERT + "\n", 5,
+])
+def test_malformed_cert_sha1_is_refused(env, cert):
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("phone", cert_sha1=cert)
+    assert not _file(env).exists()
+
+
+def test_cert_sha1_is_stored_lowercase(env):
+    device_id, _ = devices.create_device("phone", cert_sha1=CERT.upper())
+    assert _read(env)["devices"][device_id]["cert_sha1"] == CERT
+
+
+def test_role_rules_for_creating_a_device(env):
+    env.set_role(None)
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("a", cert_sha1=CERT)
+    env.set_role("garbage")
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("a", cert_sha1=CERT)
+    env.set_role("live")
+    with pytest.raises(devices.DeviceError):
+        devices.create_device("a")
+    assert not _file(env).exists()
+    devices.create_device("a", cert_sha1=CERT)
+    env.set_role("scratch")
+    devices.create_device("b")
+    assert [d["name"] for d in devices.list_devices()] == ["a", "b"]
+
+
+# --- verify --------------------------------------------------------------------------------------
+
+def test_verify_accepts_the_token_and_nothing_near_it(scratch):
+    device_id, token = devices.create_device("phone")
+    other_id, other_token = devices.create_device("other")
+    assert devices.verify(token, None) == device_id
+    assert devices.verify(other_token, None) == other_id
+
+    secret = token[14:]
+    flipped = secret[:-1] + ("A" if secret[-1] != "A" else "B")
+    for bad in [
+        f"cor1_{device_id}_{flipped}",          # wrong secret
+        f"cor1_{other_id}_{secret}",            # this secret under another device's id
+        f"cor1_{'0' * 8}_{secret}",             # unknown id
+        f"cor1_{device_id.upper()}_{secret}" if device_id.upper() != device_id else "cor1_x",
+        token[:-1],                            # too short
+        token + "A",                           # too long
+        "cor2" + token[4:],                    # wrong prefix
+        f"cor1_{device_id}-{secret}",           # no separator after the id
+        " " + token,
+        "",
+        None,
+        token.encode(),
+    ]:
+        assert devices.verify(bad, None) is None, bad
+
+
+def test_a_revoked_token_is_refused(scratch):
+    device_id, token = devices.create_device("phone")
+    assert devices.verify(token, None) == device_id
+    assert devices.revoke_device("phone") is True
+    assert devices.verify(token, None) is None
+
+
+def test_fingerprint_binding(env):
+    device_id, token = devices.create_device("phone", cert_sha1=CERT)
+    assert devices.verify(token, CERT) == device_id
+    assert devices.verify(token, CERT.upper()) == device_id   # case-insensitive
+    assert devices.verify(token, None) is None                # header missing
+    assert devices.verify(token, "") is None
+    assert devices.verify(token, CERT[:-1] + "8") is None      # another certificate
+    assert devices.verify(token, f"{CERT}, {CERT}") is None    # two headers joined
+
+
+def test_a_device_without_cert_sha1_skips_the_fingerprint_check(scratch):
+    device_id, token = devices.create_device("rehearsal")
+    for header in (None, "", CERT, "anything"):
+        assert devices.verify(token, header) == device_id
+
+
+def test_first_used_at_is_set_once(scratch, monkeypatch):
+    device_id, token = devices.create_device("phone")
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-01-01T00:00:00+00:00")
+    assert devices.verify(token, None) == device_id
+    assert _read(scratch)["devices"][device_id]["first_used_at"] == "2027-01-01T00:00:00+00:00"
+    written = _file(scratch).stat().st_ino
+
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-06-01T00:00:00+00:00")
+    assert devices.verify(token, None) == device_id
+    assert _read(scratch)["devices"][device_id]["first_used_at"] == "2027-01-01T00:00:00+00:00"
+    assert _file(scratch).stat().st_ino == written  # not rewritten
+
+
+def test_first_used_at_is_not_overwritten_when_the_cache_is_behind(scratch, monkeypatch):
+    """Another process recorded the first use after this one cached "never used": the time is kept."""
+    device_id, token = devices.create_device("phone")
+    stale = json.loads(json.dumps(devices._load()))
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-01-01T00:00:00+00:00")
+    assert devices.verify(token, None) == device_id
+    monkeypatch.setattr(devices, "_load", lambda: stale)
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-06-01T00:00:00+00:00")
+    assert devices.verify(token, None) == device_id
+    assert _read(scratch)["devices"][device_id]["first_used_at"] == "2027-01-01T00:00:00+00:00"
+
+
+def test_a_used_token_verifies_without_taking_the_write_lock(scratch, monkeypatch):
+    device_id, token = devices.create_device("phone")
+    assert devices.verify(token, None) == device_id
+
+    def no_write(fn):
+        raise AssertionError("verify wrote although first_used_at is set")
+
+    monkeypatch.setattr(devices, "_mutate", no_write)
+    assert devices.verify(token, None) == device_id
+
+
+def test_a_failed_verify_does_not_set_first_used_at(env):
+    device_id, token = devices.create_device("phone", cert_sha1=CERT)
+    assert devices.verify(token, None) is None
+    assert devices.verify(token[:-1] + "-", CERT) is None
+    assert _read(env)["devices"][device_id]["first_used_at"] is None
+
+
+def test_first_use_rechecks_the_file_under_the_lock(scratch, monkeypatch):
+    """A cached read says "valid, never used" but the file says revoked: the write re-checks and refuses."""
+    device_id, token = devices.create_device("phone")
+    stale = json.loads(json.dumps(devices._load()))
+    assert devices.revoke_device("phone") is True
+    monkeypatch.setattr(devices, "_load", lambda: stale)
+    assert devices.verify(token, None) is None
+    assert _read(scratch)["devices"][device_id]["first_used_at"] is None
+
+
+def test_verify_sees_a_revocation_written_by_another_process(scratch):
+    device_id, token = devices.create_device("phone")
+    assert devices.verify(token, None) == device_id  # cached now
+    code = (
+        "import sys; from backend.src.ring import devices; "
+        "sys.exit(0 if devices.revoke_device('phone') else 1)"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, env=_child_env(scratch), check=True, timeout=60)
+    assert devices.verify(token, None) is None
+
+
+# --- a file that cannot be read --------------------------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    b"", b"{", b"\xff\xfe", b"[]", b'{"version": 2, "devices": {}}', b'{"version": 1, "devices": []}',
+    b'{"version": 1, "devices": {"abcd1234": {"name": "x"}}}',
+])
+def test_an_unreadable_file_fails_closed_and_is_not_overwritten(scratch, content):
+    device_id, token = devices.create_device("phone")
+    assert devices.verify(token, None) == device_id
+    _file(scratch).write_bytes(content)
+    assert devices.verify(token, None) is None
+    with pytest.raises(devices.DeviceFileError):
+        devices.create_device("other")
+    with pytest.raises(devices.DeviceFileError):
+        devices.revoke_device("phone")
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
+    assert _file(scratch).read_bytes() == content
+
+
+# --- list and revoke -------------------------------------------------------------------------------
+
+def test_list_devices_never_shows_the_token_hash(env):
+    first, token = devices.create_device("a", cert_sha1=CERT)
+    env.set_role("scratch")
+    second, _ = devices.create_device("b")
+    devices.revoke_device("b")
+    listed = devices.list_devices()
+    assert [d["id"] for d in listed] == [first, second]
+    for d in listed:
+        assert set(d) == {"id", "name", "scope", "cert_sha1", "created_at", "first_used_at", "revoked_at", "revoked"}
+    assert listed[0]["revoked"] is False and listed[0]["cert_sha1"] == CERT
+    assert listed[1]["revoked"] is True and listed[1]["revoked_at"] is not None
+    text = json.dumps(listed)
+    assert hashlib.sha256(token.encode()).hexdigest() not in text and token[14:] not in text
+
+
+def test_list_devices_with_no_file_is_empty(env):
+    assert devices.list_devices() == []
+    assert devices.verify("cor1_" + "0" * 8 + "_" + "A" * 43, None) is None
+
+
+def test_revoke_device(scratch, monkeypatch):
+    devices.create_device("phone")
+    assert devices.revoke_device("nobody") is False
+    assert devices.revoke_device("PHONE") is False
+    assert devices.revoke_device("") is False
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-01-01T00:00:00+00:00")
+    assert devices.revoke_device("phone") is True
+    monkeypatch.setattr(devices, "_utc_now_iso", lambda: "2027-06-01T00:00:00+00:00")
+    assert devices.revoke_device("phone") is True  # already revoked: still True, time kept
+    assert devices.list_devices()[0]["revoked_at"] == "2027-01-01T00:00:00+00:00"
+
+
+def test_reset_for_tests_forgets_the_cache(scratch):
+    devices.create_device("phone")
+    assert devices._cache["key"] is not None
+    devices._reset_for_tests()
+    assert devices._cache == {"key": None, "data": None}
+
+
+# --- two processes ---------------------------------------------------------------------------------
+
+def _child_env(env) -> dict:
+    child = dict(os.environ)
+    child["CRACKED_OURA_DATA_DIR"] = env.data_dir
+    child["PYTHONPATH"] = str(REPO_ROOT)
+    return child
+
+
+_WORKER = r"""
+import os, sys, time
+from pathlib import Path
+from backend.src import database
+from backend.src.ring import devices
+
+expected, prefix, ready, go = sys.argv[1:5]
+assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(expected), "wrong data dir"
+Path(ready).touch()
+deadline = time.monotonic() + 60
+while not os.path.exists(go):
+    if time.monotonic() > deadline:
+        sys.exit("no go signal")
+    time.sleep(0.001)
+for i in range(50):
+    devices.create_device(f"{prefix}-{i}")
+"""
+
+
+def test_two_processes_lose_no_update(scratch, tmp_path):
+    """
+    Each process does 50 read-modify-writes (create_device) at the same time. Threads of one process
+    would be serialised by the module lock; only separate processes show that the flock holds.
+    """
+    go = tmp_path / "go"
+    procs, readies = [], []
+    for prefix in ("p", "q"):
+        ready = tmp_path / f"ready-{prefix}"
+        readies.append(ready)
+        procs.append(subprocess.Popen(
+            [sys.executable, "-c", _WORKER, scratch.data_dir, prefix, str(ready), str(go)],
+            cwd=REPO_ROOT, env=_child_env(scratch), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ))
+    try:
+        deadline = time.monotonic() + 60
+        while not all(r.exists() for r in readies):
+            assert all(p.poll() is None for p in procs), [p.communicate() for p in procs]
+            assert time.monotonic() < deadline, "workers did not start"
+            time.sleep(0.01)
+        go.touch()
+        for p in procs:
+            out, err = p.communicate(timeout=120)
+            assert p.returncode == 0, err.decode(errors="replace")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+    names = sorted(d["name"] for d in devices.list_devices())
+    assert names == sorted([f"p-{i}" for i in range(50)] + [f"q-{i}" for i in range(50)])
+    assert stat.S_IMODE(_file(scratch).stat().st_mode) == 0o600
+    assert not [p for p in Path(scratch.data_dir).iterdir() if p.name.endswith(".tmp")]
