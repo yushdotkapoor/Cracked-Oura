@@ -729,3 +729,55 @@ def test_a_temporary_file_left_by_a_killed_writer_is_removed_by_the_next_write(e
     for p in Path(env.data_dir).iterdir():
         if p.is_file():
             assert KEY_C.hex() not in p.read_text(errors="replace")
+
+
+# --- a key file that exists but cannot be read (review mutant K17) ----------------------------------
+
+def _permission_denied(path):
+    raise PermissionError(errno.EACCES, "Permission denied")
+
+
+def test_a_key_file_that_cannot_be_read_is_never_treated_as_empty(env, monkeypatch):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    before = _file(env).read_bytes()
+    monkeypatch.setattr(keys, "_read_bytes", _permission_denied)
+    for call in (
+        lambda: keys.escrow("OTHER", KEY_B, DEVICE),     # would write a file holding OTHER only
+        lambda: keys.replace(SERIAL, KEY_B),
+        lambda: keys.mark_offline_confirmed(SERIAL),
+        lambda: keys.all_keys(SERIAL),
+        lambda: keys.summary(SERIAL),
+    ):
+        with pytest.raises(keys.KeyFileError):
+            call()
+    monkeypatch.undo()
+    assert _file(env).read_bytes() == before
+    assert keys.summary(SERIAL).fingerprint == keys.fingerprint(KEY_A)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a file of mode 000")
+def test_a_key_file_of_mode_000_is_refused_and_kept(env):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    os.chmod(_file(env), 0)
+    try:
+        with pytest.raises(keys.KeyFileError):
+            keys.escrow("OTHER", KEY_B, DEVICE)
+        with pytest.raises(keys.KeyFileError):
+            keys.summary(SERIAL)
+    finally:
+        os.chmod(_file(env), 0o600)
+    assert list(_read(env)["rings"]) == [SERIAL]
+
+
+def test_a_directory_in_place_of_the_key_file_is_refused(env):
+    _file(env).mkdir()
+    try:
+        with pytest.raises(keys.KeyFileError):
+            keys.escrow(SERIAL, KEY_A, DEVICE)
+        with pytest.raises(keys.KeyFileError):
+            keys.all_keys(SERIAL)
+        assert _file(env).is_dir()
+    finally:
+        _file(env).rmdir()

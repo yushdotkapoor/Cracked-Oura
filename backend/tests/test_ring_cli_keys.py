@@ -698,3 +698,20 @@ def test_show_key_with_piped_input_and_output_prints_no_key(tmp_path):
                           env=_child_env(data_dir), input=SERIAL + "\n", capture_output=True, text=True, timeout=120)
     assert done.returncode == 1 and "terminal" in done.stderr
     _assert_no_material(done.stdout + done.stderr, KEY_A)
+
+
+def test_set_key_when_another_key_was_stored_while_the_owner_typed(env, prompts, capsys, monkeypatch):
+    """Review mutant C12: the check before asking saw no key; the escrow after it raises KeyExists."""
+    answers = [KEY_A.hex(), KEY_A.hex()]
+
+    def escrowed_meanwhile(prompt="", stream=None):
+        _assert_no_lock_held(env.data_dir)
+        if not keys.summary(SERIAL).escrowed:
+            keys.escrow(SERIAL, KEY_B, "abcd1234")  # the app escrows its key while the owner types
+        return answers.pop(0)
+
+    monkeypatch.setattr(getpass, "getpass", escrowed_meanwhile)
+    code, out, err = _run(capsys, "set-key", SERIAL)
+    assert code == 1 and "meantime" in err and "--replace" in err
+    assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex()]
+    _assert_no_material(out + err, KEY_A, KEY_B)

@@ -590,3 +590,21 @@ def test_the_sweep_removes_only_regular_files_named_like_that_files_temporary_fi
             (data / name).unlink(missing_ok=True)
         link.unlink(missing_ok=True)
         directory.rmdir()
+
+
+# --- a failed write (review mutant D03) -------------------------------------------------------------
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_a_failed_write_removes_its_temporary_file_and_keeps_the_file(scratch, monkeypatch, failing):
+    devices.create_device("phone")
+    before = _file(scratch).read_bytes()
+
+    def broken(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, failing, broken)
+    with pytest.raises(OSError):
+        devices.create_device("other")
+    monkeypatch.undo()
+    assert [p.name for p in Path(scratch.data_dir).iterdir() if p.name.startswith(".ring_devices.json.")] == []
+    assert _file(scratch).read_bytes() == before
