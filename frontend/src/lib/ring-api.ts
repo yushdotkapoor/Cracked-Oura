@@ -8,7 +8,7 @@
  * The shapes follow the ring design: the ring object and status response of v3 A4, with the fields
  * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2) and 15 (D-1 point 7).
  */
-import { ApiError, request } from '@/lib/api';
+import { ApiError, errorMessage, isAbortError, request } from '@/lib/api';
 
 export const RING_STATUS_PATH = '/api/ring/v1/status';
 
@@ -513,4 +513,30 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
         backupFact,
         devices,
     };
+}
+
+// -----------------------------------------------------------------------------
+// The card's state
+// -----------------------------------------------------------------------------
+
+/** What the card is showing. `absent`: this server has no ring routes. */
+export type RingCardState =
+    | { phase: 'loading' }
+    | { phase: 'absent' }
+    | { phase: 'error'; message: string }
+    | { phase: 'ready'; model: RingCardModel };
+
+/**
+ * Fetches the status and settles on a state for the card. Never rejects: a failure, also one in
+ * reading the response, becomes the `error` state. Resolves to null when the call was aborted.
+ */
+export async function loadRingCardState(signal?: AbortSignal): Promise<RingCardState | null> {
+    try {
+        const result = await fetchRingStatus(signal);
+        if (result.kind === 'absent') return { phase: 'absent' };
+        return { phase: 'ready', model: describeRingStatus(result.status) };
+    } catch (err) {
+        if (isAbortError(err)) return null;
+        return { phase: 'error', message: errorMessage(err, "Couldn't load the ring status.") };
+    }
 }

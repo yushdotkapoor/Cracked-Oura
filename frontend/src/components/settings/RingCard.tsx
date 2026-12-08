@@ -3,24 +3,15 @@ import { AlertCircle, AlertTriangle, CircleDot, Info, RefreshCw } from 'lucide-r
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { GlassCard, Skeleton } from '@/components/glow';
 import { Button } from '@/components/ui/button';
-import { errorMessage, isAbortError } from '@/lib/api';
 import {
-    describeRingStatus,
-    fetchRingStatus,
-    type RingCardModel,
+    loadRingCardState,
+    type RingCardState,
     type RingFact,
     type RingNotice,
     type RingNoticeTone,
     type RingView,
 } from '@/lib/ring-api';
 import { cn } from '@/lib/utils';
-
-/** What the card is showing. `absent`: this server has no ring routes. */
-export type RingCardState =
-    | { phase: 'loading' }
-    | { phase: 'absent' }
-    | { phase: 'error'; message: string }
-    | { phase: 'ready'; model: RingCardModel };
 
 const NOTICE_STYLE: Record<RingNoticeTone, { icon: typeof Info; box: string; iconColor: string; label: string }> = {
     problem: { icon: AlertCircle, box: 'border-glow-bad/30 bg-glow-bad/[0.08]', iconColor: 'text-glow-bad', label: 'Problem' },
@@ -182,16 +173,9 @@ function RingCardLoader() {
 
     useEffect(() => {
         const controller = new AbortController();
-        fetchRingStatus(controller.signal)
-            .then(result => {
-                setState(result.kind === 'absent'
-                    ? { phase: 'absent' }
-                    : { phase: 'ready', model: describeRingStatus(result.status) });
-            })
-            .catch(err => {
-                if (isAbortError(err)) return;
-                setState({ phase: 'error', message: errorMessage(err, "Couldn't load the ring status.") });
-            });
+        void loadRingCardState(controller.signal).then(next => {
+            if (next && !controller.signal.aborted) setState(next);
+        });
         return () => controller.abort();
     }, [attempt]);
 

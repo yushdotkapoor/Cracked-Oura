@@ -27,7 +27,7 @@ type Format = typeof import('@/components/drilldown/format');
 type Settings = typeof import('@/pages/SettingsPage');
 type RingObject = import('@/lib/ring-api').RingObject;
 type RingStatus = import('@/lib/ring-api').RingStatus;
-type RingCardState = import('@/components/settings/RingCard').RingCardState;
+type RingCardState = import('@/lib/ring-api').RingCardState;
 
 const HOUR = 3_600_000;
 
@@ -163,6 +163,45 @@ describe('fetchRingStatus', () => {
     test('an unreachable server is thrown with status 0', async () => {
         await withFetch(() => Promise.reject(new TypeError('fetch failed')), async () => {
             await assert.rejects(ringApi.fetchRingStatus(), (err: unknown) => err instanceof api.ApiError && err.status === 0);
+        });
+    });
+});
+
+describe('loadRingCardState', () => {
+    test('200 settles on the described status', async () => {
+        await withFetch(() => json(200, fx.STATUS_TROUBLED), async () => {
+            assert.deepEqual(await ringApi.loadRingCardState(), { phase: 'ready', model: ringApi.describeRingStatus(fx.STATUS_TROUBLED) });
+        });
+    });
+
+    test('404 settles on the empty state', async () => {
+        await withFetch(() => json(404, { detail: 'Not Found' }), async () => {
+            assert.deepEqual(await ringApi.loadRingCardState(), { phase: 'absent' });
+        });
+    });
+
+    test('a server error and an unreachable server settle on the error state, with the reason', async () => {
+        await withFetch(() => json(500, { detail: 'boom' }), async () => {
+            assert.deepEqual(await ringApi.loadRingCardState(), { phase: 'error', message: 'boom' });
+        });
+        await withFetch(() => Promise.reject(new TypeError('fetch failed')), async () => {
+            assert.deepEqual(await ringApi.loadRingCardState(), { phase: 'error', message: 'Cannot reach the Cracked Oura server.' });
+        });
+    });
+
+    test('a sparse response still draws, and one without a ring list settles on the error state', async () => {
+        await withFetch(() => json(200, { rings: [{ serial: 'X', decode: null, key: null }], backup: null }), async () => {
+            const state = await ringApi.loadRingCardState();
+            assert.equal(state?.phase, 'ready');
+        });
+        await withFetch(() => json(200, { rings: 'none' }), async () => {
+            assert.equal((await ringApi.loadRingCardState())?.phase, 'error');
+        });
+    });
+
+    test('an aborted call settles on nothing', async () => {
+        await withFetch(() => Promise.reject(new DOMException('aborted', 'AbortError')), async () => {
+            assert.equal(await ringApi.loadRingCardState(), null);
         });
     });
 });
