@@ -117,7 +117,12 @@ enum LinkEvent: Equatable {
 final class RingLink: @unchecked Sendable {
     private let clock: RingClock
     private let lock = NSLock()
+    /// Events not yet taken: `queue[head...]`. Taking one moves `head`, so that a long burst of notifications
+    /// costs linear time; the array is emptied whenever everything in it has been taken.
     private var queue: [LinkEvent] = []
+    private var head = 0
+    /// Timers whose `.timeout` is in the queue, so that `disarm` only searches it when there is something to drop.
+    private var queuedTimeouts: Set<Int> = []
     private var waiter: CheckedContinuation<LinkEvent, Never>?
     private var deadlines: [Int: UInt64] = [:]
     private var nextTimer = 0
@@ -202,7 +207,7 @@ final class RingLink: @unchecked Sendable {
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<LinkEvent, Never>) in
                 let ready: LinkEvent? = lock.withLock {
-                    if !queue.isEmpty { return queue.removeFirst() }
+                    if let event = takeQueued() { return event }
                     if streamFinished || Task.isCancelled { return .lost }
                     waiter = continuation
                     return nil
@@ -225,9 +230,23 @@ final class RingLink: @unchecked Sendable {
                 return waiter
             }
             queue.append(event)
+            if case .timeout(let id) = event { queuedTimeouts.insert(id) }
             return nil
         }
         waiting?.resume(returning: event)
+    }
+
+    /// Under the lock: the oldest queued event, if any.
+    private func takeQueued() -> LinkEvent? {
+        guard head < queue.count else { return nil }
+        let event = queue[head]
+        head += 1
+        if head == queue.count {
+            queue.removeAll(keepingCapacity: true)
+            head = 0
+        }
+        if case .timeout(let id) = event { queuedTimeouts.remove(id) }
+        return event
     }
 
     /// Arms a timer; its `.timeout(id)` is posted once the clock reaches now + `afterMs`.
@@ -257,14 +276,17 @@ final class RingLink: @unchecked Sendable {
     func disarm(_ id: Int) {
         lock.withLock {
             deadlines[id] = nil
-            queue.removeAll { $0 == .timeout(id) }
+            guard queuedTimeouts.remove(id) != nil else { return }
+            queue = Array(queue[head...].filter { $0 != .timeout(id) })
+            head = 0
         }
     }
 
     /// Drops the notifications received so far ("drop notifications received before the write", G2).
     func dropNotifications() {
         lock.withLock {
-            queue.removeAll { if case .notification = $0 { return true } else { return false } }
+            queue = Array(queue[head...].filter { if case .notification = $0 { return false } else { return true } })
+            head = 0
         }
     }
 

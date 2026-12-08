@@ -198,4 +198,44 @@ final class DrainLinkTests: XCTestCase {
         guard case .ran(let seen)? = outcome else { return XCTFail() }
         XCTAssertEqual(seen, ["a at 2000", "b at 3000", "e"])
     }
+
+    /// The queue keeps arrival order through takes, drops and disarms (it is indexed, not shifted, so that a
+    /// burst of 66,000 notifications from a 16 MiB fetch is taken in linear time).
+    func testTheQueueKeepsOrderThroughDropsAndDisarms() {
+        let (sim, ring, sender, _) = world()
+        let outcome = open(sim, ring, sender) { link -> [LinkEvent] in
+            var seen: [LinkEvent] = []
+            link.post(.timeout(50))
+            link.post(.notification([1]))
+            link.post(.notification([2]))
+            seen.append(await link.next())                  // timeout 50
+            link.post(.timeout(99))
+            link.post(.notification([3]))
+            seen.append(await link.next())                  // [1]
+            link.dropNotifications()                        // drops [2] and [3], keeps timeout 99
+            link.post(.notification([4]))
+            seen.append(await link.next())                  // timeout 99
+            seen.append(await link.next())                  // [4]
+            link.post(.notification([0]))
+            link.post(.timeout(7))
+            link.post(.notification([5]))
+            link.post(.timeout(8))
+            seen.append(await link.next())                  // [0]
+            link.disarm(7)                                  // drops only timeout 7
+            link.disarm(99)                                 // already taken: nothing to drop
+            seen.append(await link.next())                  // [5]
+            seen.append(await link.next())                  // timeout 8
+            for byte in UInt8(10) ..< 30 { link.post(.notification([byte])) }
+            for _ in 0 ..< 10 { seen.append(await link.next()) }
+            link.disarm(8)
+            link.post(.timeout(9))
+            for _ in 0 ..< 11 { seen.append(await link.next()) }
+            return seen
+        }
+        guard case .ran(let seen)? = outcome else { return XCTFail() }
+        let expected: [LinkEvent] = [.timeout(50), .notification([1]), .timeout(99), .notification([4]), .notification([0]),
+                                     .notification([5]), .timeout(8)]
+            + (UInt8(10) ..< 30).map { .notification([$0]) } + [.timeout(9)]
+        XCTAssertEqual(seen, expected)
+    }
 }
