@@ -5,12 +5,13 @@ ring_battery and sleep_session that one decode chunk writes.
 Pure: no I/O, no database, no wall clock. `derive` is a function of exactly its arguments (the samples in
 any order, the time-zone map, the serial, `convert_ds` and `interval`) and the named constants below. It is
 meant to run outside the write transaction; the pipeline (F3) reads the interval once per run, calls derive with
-it, and stops the run if the interval it re-reads inside a chunk's transaction differs (amendment 7, F-5 step 5d).
+it, and stops the run if the interval it re-reads inside a chunk's transaction differs (amendment 10, F-5 step 5d).
 
-Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3 and 7 (design-v3-amend7.md,
-SHA-256 8faa00d2...f343, which replaces amendments 4, 5 and 6): F2, as changed by amendment 7 F-1 (time in bed,
-the series), F-5 (the interval guard) and F-6 (repeats removed); plus the Project Agent's clarification of F-5
-rule 2 (message #180443e6), not yet in a file.
+Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3, 4 and 10 (design-v3-amend10.md,
+SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9): F2 as changed by amendment 4 N6 (time in bed) and N7
+(repeats removed), and by amendment 10 F-1 (the series) and F-5 (the interval guard, seven rules). Plus two
+decisions of the Project Agent that F-5 does not yet state: rule 8 below (labels only from written sessions;
+amendment 10, section P item 1, approved) and the reading of rule 2 (message #180443e6).
 
 These are our own simple rules (binning, plausibility filters, merging bedtime windows, a motion-threshold
 sleep estimate). Nothing here comes from Oura's models, scoring or calibration.
@@ -24,13 +25,13 @@ Readings come back in UTC order. Where two rows of one table have the same local
 back, a westward zone change, two samples in one second), only the first in UTC order is returned (D3 item
 2). So derive removes ring-against-ring repeats before the pipeline sees them: its `ON CONFLICT DO NOTHING`
 meets only rows of other sources, and `collided_rows` counts only clashes with export rows or another ring's
-rows (amendment 7, F-6).
+rows (amendment 4, N7).
 
 Readings of F2 that the text leaves open, and the choice made here (each is one constant or one function):
 
 - UTC order ties: samples are ordered by (unix_ms, record_id, then sample index in the record).
 - time_in_bed = floor(end_ms / 1000) - floor(start_ms / 1000): the difference of the stored, floored bounds
-  (`_time_in_bed_s`; amendment 7, F-1), so it always equals the stored end minus the stored start. The long_sleep
+  (`_time_in_bed_s`; amendment 4, N6), so it always equals the stored end minus the stored start. The long_sleep
   test (3 h) and efficiency use it. Whether a session exists stays on milliseconds: the 20-minute and 20-hour
   drops and the merge. So a window 1 ms short of 3 h is long_sleep when its bounds floor 10,800 s apart.
 - Session id: `ring-<serial>-<floor(start_ms / 1000)>`.
@@ -47,16 +48,16 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
   `[start, end)` session test decides only the source of 0x80 bins, against the sessions this call returns
   (so a session the interval drops makes no bin `rest`).
 - hr_data and hrv_data list every pair that passed the guard with start <= t < end, in UTC order, with no
-  de-duplication (amendment 7, F-1): two pairs in one 5-minute bin are both in the series though heart_rate keeps
+  de-duplication (amendment 10, F-1): two pairs in one 5-minute bin are both in the series though heart_rate keeps
   one. `[]` when there is none; average_heart_rate, average_hrv and lowest_heart_rate are then null.
   movement_30_sec is always written.
 - The session dict holds every sleep_session column; the ones F2 does not set (and low_battery_alert) are
   None. Datetimes are naive local datetimes and `day` a date; the stored text format is the writer's.
 
 The `interval` argument (the keyword of amendment 2, B-F3) is `(cutover_utc_ms, end_utc_ms or None)`; None
-filters nothing. Its guard is amendment 7, F-5, the one authoritative copy. An instant t passes when
-`cutover <= t` and (end is None or `t < end`). The record-level guard (step 5c) runs before derive, in the
-pipeline. Inside derive, in F-5's order:
+filters nothing. Its guard is amendment 10, F-5, the one authoritative copy (rules 1 to 7), plus rule 8, the
+Project Agent's decision. An instant t passes when `cutover <= t` and (end is None or `t < end`). The record-level
+guard (step 5c) runs before derive, in the pipeline. Inside derive, in F-5's order:
 
 1. A 0x5d pair is judged by its stamped instant. A pair that fails feeds nothing: no heart-rate row and no entry
    in a session's hr_data or hrv_data.
@@ -73,7 +74,8 @@ pipeline. Inside derive, in F-5's order:
 7. A session is written only when its whole merged window is inside: `cutover <= start` and (end is None or
    `session end <= end`). It is judged after merging (F2 rule 4), so windows that merge across a bound are dropped
    together.
-8. The rest and awake labels of 0x80 bins use only the sessions rule 7 keeps.
+8. The rest and awake labels of 0x80 bins use only the sessions rule 7 keeps (amendment 10, section P item 1,
+   approved by the Project Agent; not yet in F-5).
 
 Under rule 7 every 0x47 record and every pair inside a written session's window is inside the interval anyway, so
 the pair guard shows only in heart-rate bins, and only at an end off the 5-minute grid. On the cutover side the
@@ -342,7 +344,7 @@ def _merge_windows(windows: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _time_in_bed_s(start_ms: int, end_ms: int) -> int:
-    """The stored end minus the stored start, both floored to the second (amendment 7, F-1)."""
+    """The stored end minus the stored start, both floored to the second (amendment 4, N6)."""
     return end_ms // 1000 - start_ms // 1000
 
 
@@ -531,7 +533,7 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
     windows = [(start_ms, end_ms) for start_ms, end_ms in _session_windows(ordered, convert_ds)
                if _admits_session(interval, start_ms, end_ms)]
     # A 0x5d pair is judged by its stamped instant; one outside the interval feeds neither a heart-rate bin nor a
-    # session's hr_data and hrv_data (amendment 7, F-5 rule 1).
+    # session's hr_data and hrv_data (amendment 10, F-5 rule 1).
     pairs = [pair for pair in _hrv_pairs(ordered) if _admits(interval, pair.unix_ms)]
     pair_times = [p.unix_ms for p in pairs]
     motions = sorted(

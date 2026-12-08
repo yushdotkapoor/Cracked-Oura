@@ -1,7 +1,8 @@
-# Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3 and 7 (/tmp/ring-design;
-# amendment 7, SHA-256 8faa00d2...f343, replaces 4, 5 and 6). The `interval` keyword is amendment 2, B-F3; the
-# guard and its test lines are amendment 7, F-5, with the Project Agent's clarification of rule 2 (#180443e6);
-# time_in_bed and the series are amendment 7, F-1. Synthetic data only.
+# Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3, 4 and 10
+# (/tmp/ring-design; amendment 10, SHA-256 c3c5e1f6...18ee, replaces 5 to 9). The `interval` keyword is amendment 2,
+# B-F3; the guard and its test lines are amendment 10, F-5, plus two decisions of the Project Agent (rule 8, labels
+# only from written sessions, and the reading of rule 2, #180443e6); time_in_bed is amendment 4, N6, and the series
+# amendment 10, F-1. Synthetic data only.
 #
 # Every expected value is written out by hand (times, bins, slot lists, averages, rounding); none is computed by
 # calling the code under test. Times are UTC milliseconds built with calendar.timegm. The injected convert_ds
@@ -311,11 +312,11 @@ def test_sub_second_bounds_floor_the_id_the_local_times_and_time_in_bed():
     assert session["id"] == f"ring-{SERIAL}-{calendar.timegm((2026, 6, 1, 22, 0, 0))}"
     assert session["bedtime_start"] == L(2026, 6, 1, 22, 0, 0)
     assert session["bedtime_end"] == L(2026, 6, 2, 1, 0, 0)
-    # time_in_bed is the stored end minus the stored start (amendment 7, F-1): 01:00:00 - 22:00:00 = 10,800 s, so
+    # time_in_bed is the stored end minus the stored start (amendment 4, N6): 01:00:00 - 22:00:00 = 10,800 s, so
     # the session is long_sleep although the window is 1 ms short of 3 h. floor(duration / 1000) would give 10,799.
     assert session["time_in_bed"] == 10_800
     assert session["type"] == "long_sleep"
-    # Amendment 7, F-1's test line: 10,799,600 ms (22:00:00.400 to 01:00:00.000) floors to bounds 10,800 s apart.
+    # Amendment 4, N6's example: 10,799,600 ms (22:00:00.400 to 01:00:00.000) floors to bounds 10,800 s apart.
     short = only_session(run([window_sample(W0 + 400, W0 + 3 * HOUR)]))
     assert (short["time_in_bed"], short["type"]) == (10_800, "long_sleep")
 
@@ -539,8 +540,8 @@ def test_session_averages_round_half_up():
 
 
 def test_two_pairs_in_one_bin_are_both_in_the_series_and_one_in_heart_rate():
-    # Amendment 7, F-1: the series has no de-duplication. Pairs at 22:01 (55, 35) and 22:03 (65, 45), one record
-    # each, share bin 22:00; heart_rate keeps the later one.
+    # Amendment 10, F-1 (its WP3d test line): the series has no de-duplication. Pairs at 22:01 (55, 35) and
+    # 22:03 (65, 45), one record each, share bin 22:00; heart_rate keeps the later one.
     rows = run([
         window_sample(W0, W0 + 2 * HOUR),
         Sample(W0 + MIN, 1, HrvWindows(((55, 35),))),
@@ -822,24 +823,30 @@ def test_heart_rate_rows_are_in_utc_order_across_both_sources():
     ]
 
 
-# --- interval (amendment 7, F-5, the one authoritative guard; the `interval` keyword is amendment 2, B-F3) ---
+# --- interval (amendment 10, F-5, the one authoritative guard; the `interval` keyword is amendment 2, B-F3) ---
 #
-# F-5's WP3d test lines and the tests that carry them:
-# 1. Pairs stamped before the cutover are lost from heart_rate and the series; a pair at or after the end appears
-#    nowhere: test_interval_drops_exactly_the_pairs_stamped_before_the_cutover and
-#    test_interval_drops_a_session_that_runs_past_the_end_and_a_pair_at_the_end_appears_nowhere.
+# F-5's five WP3d test lines and the tests that carry them:
+# 1. A 0x5d record dated after the cutover loses exactly the pairs stamped before it, from heart_rate and from the
+#    series; a pair stamped at or after end_utc_ms appears nowhere:
+#    test_interval_drops_exactly_the_pairs_stamped_before_the_cutover,
+#    test_interval_drops_a_session_that_runs_past_the_end_and_a_pair_at_the_end_appears_nowhere and
+#    test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant (pairs exactly at and after an off-grid end).
+#    Under rule 7 no written session's window reaches before the cutover or past the end, so the "series" half of
+#    this line holds for every input; only the heart_rate half can be made to fail.
 # 2. Cutover 12:02:00, pair 12:03:00: in the series, no heart_rate row:
 #    test_a_pair_after_the_cutover_in_a_bin_starting_before_it_stays_in_the_session_series.
-# 3. A 0x80 beat before the cutover counts in no bin and the bin's value comes from the remaining beats:
-#    test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_counts. A beat before the cutover
+# 3. A 0x80 beat before the cutover counts in no bin, and the bin's value comes from the remaining beats:
+#    test_interval_cutover_beats_before_it_count_in_no_bin_and_one_exactly_at_it_counts and
+#    test_a_record_straddling_the_cutover_counts_its_outside_beats_in_time_and_median. A beat before the cutover
 #    lies in a bin that starts before it, which rule 3 drops whole, so "the bin" is the first one at or after the
-#    cutover; the beat guard shows on this side only for a beat exactly at the cutover.
-# 4. Session whole-window rule and an awake bin in an unwritten session:
-#    test_interval_writes_a_session_only_when_its_whole_window_is_inside and
+#    cutover.
+# 4. A session starting before the end and ending after it is not written; one ending exactly at the end is; one
+#    starting before the cutover is not: test_interval_writes_a_session_only_when_its_whole_window_is_inside and
 #    test_interval_drops_a_session_starting_1_s_before_the_cutover_and_keeps_one_starting_at_it.
 # 5. A 0x47 record is never dropped or split: test_interval_never_drops_or_splits_a_0x47_record.
-# Rule 2 as clarified by the Project Agent (#180443e6):
-#    test_beats_after_the_end_still_set_the_median_and_change_the_bpm.
+# The Project Agent's two decisions: rule 8 (an awake bin inside an unwritten session) in both tests of line 4; the
+# reading of rule 2 in test_beats_after_the_end_still_set_the_median_and_change_the_bpm, the straddling test and
+# test_the_beat_filter_median_is_the_whole_records_even_across_the_end.
 
 CUT = utc_ms(2026, 6, 1, 12, 0)      # on the 5-minute grid
 END = utc_ms(2026, 6, 3, 12, 0)      # on the 5-minute grid
@@ -945,6 +952,10 @@ def test_an_end_off_the_bin_grid_judges_each_pair_by_its_own_instant():
     at_end = run([window_sample(END + 2 * MIN - HOUR, END + 2 * MIN)] + samples[1:], interval=(CUT, END + 2 * MIN))
     assert only_session(at_end)["hr_data"] == [{"timestamp": "2026-06-03T12:01:00", "value": 60}]
     assert at_end.heart_rate == [(L(2026, 6, 3, 12, 0), 60, "rest")]
+    # A pair stamped exactly at the end (12:02:00, 75) also feeds nothing: the bin stays 60 (75 would win if it
+    # passed, being later than 12:01).
+    exactly = run(samples[1:] + [Sample(END + 2 * MIN, 3, HrvWindows(((75, 45),)))], interval=(CUT, END + 2 * MIN))
+    assert exactly.heart_rate == [(L(2026, 6, 3, 12, 0), 60, "rest")]
 
 
 def test_interval_writes_a_session_only_when_its_whole_window_is_inside():
@@ -993,7 +1004,7 @@ def test_a_record_straddling_the_cutover_counts_its_outside_beats_in_time_and_me
     # Outside beats left out of the median: m of the 41 inside beats is 1000; 700 is 300 <= 300 away and kept; 41
     # beats, median 1000 -> 60 bpm. Outside beats not advancing the running time: every beat is placed from the
     # record time, before the cutover, and nothing is kept.
-    # (Amendment 11's vector, with the cutover on a bin start so that rule 3 keeps the bin.)
+    # (The vector of design-v3-amend11.md, not in force, with the cutover on a bin start so rule 3 keeps the bin.)
     cut = CUT + 5 * MIN
     samples = [Sample(cut - 18_500, 1, Beats(((600, 1),) * 30 + ((700, 1),) * 20 + ((1000, 1),) * 21))]
     assert run(samples, interval=(cut, None)).heart_rate == [(L(2026, 6, 1, 12, 5), 86, "awake")]
