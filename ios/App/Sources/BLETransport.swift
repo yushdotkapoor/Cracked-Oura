@@ -104,8 +104,20 @@ public protocol BLEDriver: AnyObject, Sendable {
 /// holds the restore identifier, and it is the only way to get a transport, so a ring has one transport
 /// (amendment 14 G-4). One transport holds the link at a time; `connect()` on another throws `busy`.
 public final class BLECentral: @unchecked Sendable {
+    /// A weak reference to a transport. It can only be read through `load(keeping:)`, so that the
+    /// transport it yields cannot die while the central's lock is held (see `locked`).
     private struct Weak {
-        weak var transport: BLETransport?
+        private weak var object: BLETransport?
+
+        init(_ transport: BLETransport? = nil) {
+            object = transport
+        }
+
+        func load(keeping alive: inout [BLETransport]) -> BLETransport? {
+            guard let transport = object else { return nil }
+            alive.append(transport)
+            return transport
+        }
     }
 
     private let driver: BLEDriver
@@ -126,24 +138,35 @@ public final class BLECentral: @unchecked Sendable {
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif
 
+    /// Runs `body` under the lock. A transport that holds the link gives it back in its deinit, which
+    /// takes this lock; so no transport may die while it is held. Reading a weak reference makes a strong
+    /// one, and if another thread drops the last outside reference meanwhile, the release of that strong
+    /// one runs the deinit. Every transport `body` reads is therefore kept in `alive`, which is let go
+    /// only here, after the lock has been given up.
+    private func locked<T>(_ body: (inout [BLETransport]) throws -> T) rethrows -> T {
+        var alive: [BLETransport] = []
+        defer { withExtendedLifetime(alive) {} }
+        return try lock.withLock { try body(&alive) }
+    }
+
     /// The transport for one ring: the same object for the same identifier (compared without regard to
     /// case) for as long as someone holds it. `peripheralId` is the ring's stored `peripheral_id`; nil only
     /// in the wizard before the ring has been seen, when `connect()` scans for the ring's service. Once
     /// the scan has found the ring, that transport is the ring's transport. `log` is used only when the
     /// transport is made here.
     public func transport(peripheralId: String?, log: Log? = nil) -> BLETransport {
-        lock.withLock {
-            byRing = byRing.filter { $0.value.transport != nil }
+        locked { alive in
+            byRing = byRing.filter { $0.value.load(keeping: &alive) != nil }
             guard let peripheralId else {
-                if let existing = scanner.transport { return existing }
+                if let existing = scanner.load(keeping: &alive) { return existing }
                 let made = BLETransport(central: self, peripheralId: nil, log: log)
-                scanner = Weak(transport: made)
+                scanner = Weak(made)
                 return made
             }
             let key = peripheralId.lowercased()
-            if let existing = byRing[key]?.transport { return existing }
+            if let existing = byRing[key]?.load(keeping: &alive) { return existing }
             let made = BLETransport(central: self, peripheralId: peripheralId, log: log)
-            byRing[key] = Weak(transport: made)
+            byRing[key] = Weak(made)
             return made
         }
     }
@@ -151,11 +174,11 @@ public final class BLECentral: @unchecked Sendable {
     /// Gives the link to `owner` and returns the number of its new attempt, unique in this central and
     /// never 0. Throws `busy` while another transport holds the link.
     func claim(_ owner: BLETransport) throws -> UInt64 {
-        try lock.withLock {
-            if let link, let holder = link.owner.transport, holder !== owner { throw BLEError.busy }
+        try locked { alive in
+            if let link, let holder = link.owner.load(keeping: &alive), holder !== owner { throw BLEError.busy }
             // A holder that no longer exists left its attempt behind; the driver's `start` resets it.
             lastAttempt += 1
-            link = (lastAttempt, Weak(transport: owner))
+            link = (lastAttempt, Weak(owner))
             return lastAttempt
         }
     }
@@ -188,19 +211,19 @@ public final class BLECentral: @unchecked Sendable {
     /// Records that the scanning transport `transport` is now the transport of ring `peripheralId`.
     /// False if another transport is already for that ring.
     func adopt(_ transport: BLETransport, peripheralId: String) -> Bool {
-        lock.withLock {
+        locked { alive in
             let key = peripheralId.lowercased()
-            if let other = byRing[key]?.transport, other !== transport { return false }
-            byRing[key] = Weak(transport: transport)
-            if scanner.transport === transport { scanner = Weak() }
+            if let other = byRing[key]?.load(keeping: &alive), other !== transport { return false }
+            byRing[key] = Weak(transport)
+            if scanner.load(keeping: &alive) === transport { scanner = Weak() }
             return true
         }
     }
 
     private func route(attempt: UInt64, event: BLEEvent) {
-        let owner: BLETransport? = lock.withLock {
+        let owner: BLETransport? = locked { alive in
             guard let link, link.attempt == attempt else { return nil }
-            return link.owner.transport
+            return link.owner.load(keeping: &alive)
         }
         owner?.handle(attempt: attempt, event: event)
     }

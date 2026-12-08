@@ -377,6 +377,75 @@ final class BLETransportTests: XCTestCase {
         try await connected(again, driver)
     }
 
+    /// A transport that holds the link gives it back in its deinit, which takes the central's lock. So no
+    /// transport may die while that lock is held: a lookup that keeps a transport alive for a moment under
+    /// the lock, and whose reference turns out to be the last one, would run that deinit there and wait for
+    /// itself for ever. Transports that hold the link are dropped on several threads while other threads
+    /// look transports up and try to connect through the same central; everything must come to an end.
+    /// Plain threads, not tasks: a deadlock must not take the test's own executor down with it.
+    func testDroppingTransportsWhileOthersUseTheCentralDoesNotDeadlock() {
+        let central = BLECentral(driver: FakeDriver(answersStart: true))
+        // Few rings, so that a lookup is often holding the very transport that is being dropped.
+        let rings = [Self.ringId, Self.otherRingId]
+        let probe = central.transport(peripheralId: "2b3c4d5e-6f70-4a8b-9cad-1e2f3a4b5c6d")
+        let stop = Flag()
+        let droppersDone = Counter()
+        let othersDone = Counter()
+        let connects = Counter()
+
+        /// connect() from a plain thread; gives up after a while so that a deadlock elsewhere cannot hold
+        /// this thread for ever.
+        @Sendable func connectBlocking(_ transport: BLETransport) -> Bool {
+            let done = DispatchSemaphore(value: 0)
+            let succeeded = Flag()
+            Task {
+                if (try? await transport.connect()) != nil { succeeded.set() }
+                done.signal()
+            }
+            return done.wait(timeout: .now() + 5) == .success && succeeded.isSet
+        }
+
+        let droppers = 3
+        for dropper in 0 ..< droppers {
+            Thread {
+                for round in 0 ..< 1000 {
+                    var transport: BLETransport? = central.transport(peripheralId: rings[(dropper + round) % rings.count])
+                    if connectBlocking(transport!) { connects.add() }
+                    transport = nil  // perhaps the last reference: the link is given back here
+                }
+                droppersDone.add()
+            }.start()
+        }
+        let others = 4
+        for other in 0 ..< others {
+            Thread {
+                while !stop.isSet {
+                    // Looks the rings up, perhaps while their transports are being dropped.
+                    for ring in rings { _ = central.transport(peripheralId: ring) }
+                    _ = central.transport(peripheralId: nil)
+                    // Asks the central who holds the link, perhaps while the holder is being dropped.
+                    if other == 0, connectBlocking(probe) {
+                        let done = DispatchSemaphore(value: 0)
+                        Task {
+                            await probe.disconnect()
+                            done.signal()
+                        }
+                        _ = done.wait(timeout: .now() + 5)
+                    }
+                }
+                othersDone.add()
+            }.start()
+        }
+
+        let deadline = Date() + 10
+        while droppersDone.value < droppers, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        stop.set()
+        while othersDone.value < others, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(droppersDone.value, droppers, "deadlock: a transport died under the central's lock")
+        XCTAssertEqual(othersDone.value, others, "deadlock: a transport died under the central's lock")
+        XCTAssertGreaterThan(connects.value, 0, "no transport ever held the link: the test tested nothing")
+    }
+
     func testTheCentralStartsNothingForAnAttemptThatIsOver() async throws {
         let driver = FakeDriver()
         let central = BLECentral(driver: driver)
@@ -610,6 +679,13 @@ final class Flag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func add() { lock.withLock { count += 1 } }
+}
+
 extension Result {
     var failure: Failure? {
         if case .failure(let error) = self { return error }
@@ -627,13 +703,19 @@ func assertThrows(_ expected: BLEError, file: StaticString = #filePath, line: UI
     }
 }
 
-/// A Bluetooth driver that does nothing by itself: the test plays the ring.
+/// A Bluetooth driver that does nothing by itself: the test plays the ring. With `answersStart` it
+/// answers every start by itself, later and on another thread, with `.ready` for the ring it was asked for.
 final class FakeDriver: BLEDriver, @unchecked Sendable {
     private let lock = NSLock()
+    private let answersStart: Bool
     private var handler: (@Sendable (UInt64, BLEEvent) -> Void)?
     private var _starts: [(attempt: UInt64, peripheralId: String?)] = []
     private var _writes: [(attempt: UInt64, bytes: [UInt8])] = []
     private var _cancels = 0
+
+    init(answersStart: Bool = false) {
+        self.answersStart = answersStart
+    }
 
     var starts: [(attempt: UInt64, peripheralId: String?)] { lock.withLock { _starts } }
     var writes: [(attempt: UInt64, bytes: [UInt8])] { lock.withLock { _writes } }
@@ -644,7 +726,18 @@ final class FakeDriver: BLEDriver, @unchecked Sendable {
         lock.withLock { self.handler = handler }
     }
 
-    func start(attempt: UInt64, peripheralId: String?) { lock.withLock { _starts.append((attempt, peripheralId)) } }
+    func start(attempt: UInt64, peripheralId: String?) {
+        let handler: (@Sendable (UInt64, BLEEvent) -> Void)? = lock.withLock {
+            _starts.append((attempt, peripheralId))
+            return answersStart ? self.handler : nil
+        }
+        // Never from inside this method: the central calls it under its lock.
+        if let handler {
+            let ring = peripheralId ?? BLETransportTests.ringId
+            DispatchQueue.global().async { handler(attempt, .ready(peripheralId: ring)) }
+        }
+    }
+
     func write(attempt: UInt64, bytes: [UInt8]) { lock.withLock { _writes.append((attempt, bytes)) } }
     func cancel() { lock.withLock { _cancels += 1 } }
 
