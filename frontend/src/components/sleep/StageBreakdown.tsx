@@ -1,6 +1,6 @@
 /**
  * How the night split into stages: a glowing proportion bar and a row per stage vs your usual.
- * A night without stages (recorded by the ring alone) shows the totals it has instead.
+ * A night without stages (such as one recorded by the ring alone) shows the totals it has instead.
  */
 import { ChevronRight } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -99,7 +99,7 @@ function NoStages({ summary, baselines, showUsual, onOpen }: {
     });
     return (
         <div>
-            <p className="text-sm text-glow-muted">Stages are not available from the ring.</p>
+            <p className="text-sm text-glow-muted">Stages are not available for this night.</p>
             {rows.length > 0 && (
                 <ul className="mt-3 -mx-2">
                     {rows.map(r => {
