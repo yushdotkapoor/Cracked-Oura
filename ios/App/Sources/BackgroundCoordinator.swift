@@ -84,7 +84,6 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let lock = NSLock()
     // All below is guarded by `lock`.
     private var inFlight: [String: Int] = [:]
-    private var timers: [String: Int] = [:]
     private var observer: Int?
     private var counters = DebugCounters(pendingConnects: 0, connectedPeripherals: 0, sessionsInFlight: 0, armed: 0,
                                          connections: 0, failedConnects: 0, sessionsOk: 0, sessionsSkipped: 0,
@@ -131,13 +130,9 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// The launch moment: registers with the gate (once) and re-checks rule 3 for every ring. A force-quit
     /// app re-arms here according to `due`.
     public func start() {
-        let token = gate.addObserver { [weak self] active in self?.gateChanged(active) }
-        let duplicate: Bool = lock.withLock {
-            guard observer == nil else { return true }
-            observer = token
-            return false
+        lock.withLock {
+            if observer == nil { observer = gate.addObserver { [weak self] active in self?.gateChanged(active) } }
         }
-        if duplicate { gate.removeObserver(token) }
         recheckArming()
     }
 
@@ -253,18 +248,16 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 
     /// Under the lock: once at the ring's `next_attempt_ms`, if that is still to come, re-check rule 3 for
-    /// it (a1 G5-1). A later timer for the same ring replaces an earlier one.
+    /// it (a1 G5-1). An older timer that fires later finds the ring not due, pending or connected.
     private func setTimer(_ serial: String) {
         let now = clock.nowMs()
         guard let next = (try? state.read())?.rings[serial]?.nextAttemptMs, next > now else { return }
-        timers[serial, default: 0] += 1
-        let generation = timers[serial]!
-        wake(next - now) { [weak self] in self?.timerFired(serial, generation) }
+        wake(next - now) { [weak self] in self?.timerFired(serial) }
     }
 
-    private func timerFired(_ serial: String, _ generation: Int) {
+    private func timerFired(_ serial: String) {
         lock.withLock {
-            guard timers[serial] == generation, let state = try? state.read() else { return }
+            guard let state = try? state.read() else { return }
             arm(serial, state)
         }
     }

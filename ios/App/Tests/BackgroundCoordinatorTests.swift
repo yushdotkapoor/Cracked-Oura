@@ -94,6 +94,26 @@ final class BackgroundCoordinatorTests: XCTestCase {
         await w.coordinator.idle()
     }
 
+    /// a1 G5-1: while the app runs, the timer alone arms the next attempt at `next_attempt_ms`, after a
+    /// completed sync (3 hours) and after a failed one (1 minute), with no other arming moment.
+    func testTheTimerAloneArmsTheNextAttempt() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB", ok: false)
+        w.links.dropsEveryLink = true   // B's session ends in error; A's ok session does not connect
+        w.coordinator.start()
+        w.links.seen("RINGA")
+        w.links.seen("RINGB")
+        await w.coordinator.idle()
+        XCTAssertEqual(w.links.pending, [])
+        w.timers.advance(to: W.start + W.minute)
+        XCTAssertEqual(w.links.pending, ["RINGB"])
+        w.timers.advance(to: W.start + 3 * W.hour - 1)
+        XCTAssertEqual(w.links.pending, ["RINGB"])
+        w.timers.advance(to: W.start + 3 * W.hour)
+        XCTAssertEqual(w.links.pending, ["RINGA", "RINGB"])
+    }
+
     // MARK: At most one connection per 3 hours when idle; no pending connection after a completed sync
 
     func testIdleNightAtMostOneConnectionPerThreeHours() async throws {
@@ -365,6 +385,45 @@ final class BackgroundCoordinatorTests: XCTestCase {
         }
     }
 
+    /// Rule 4's "unless a session for that serial is running": the wizard's R16 session, which the app did
+    /// not start, keeps its link when a raced background session of the same ring is skipped.
+    func testASkipLeavesTheLinkOfARunningSessionTheAppDidNotStart() async throws {
+        let w = try W()
+        try w.addRing("RINGA", nextAttemptMs: W.start + W.hour, ok: false)
+        _ = await w.gate.enterPairing()
+        w.links.transport("RINGA").hold()
+        let r16 = Task { await w.session("RINGA").runSession(serial: "RINGA", fromPairing: true) }
+        await waitUntil("R16's session to run") { w.links.transport("RINGA").isHeld }
+        w.links.raceConnect("RINGA")
+        await waitUntil("the raced session to be skipped") { w.counters.sessionsSkipped == 1 }
+        XCTAssertEqual(w.links.events, [], "nothing cancelled")
+        XCTAssertEqual(w.links.connected, ["RINGA"])
+        w.links.transport("RINGA").release()
+        _ = await r16.value
+        await w.coordinator.idle()
+        w.gate.leavePairing()
+    }
+
+    /// Rule 4 as built here: a ring with another `runSession` call in flight (not yet past `beginSession`)
+    /// keeps its link when one of its sessions is skipped.
+    func testASkipLeavesTheLinkWhileAnotherCallForTheRingIsInFlight() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let session = HoldFirstSession()
+        let coordinator = BackgroundCoordinator(state: w.store, gate: w.gate, links: w.links, clock: w.clock,
+                                                log: w.log, sessions: { _ in session }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await waitUntil("the first call to hold") { session.isHeld }
+        w.links.raceConnect("RINGA")
+        await waitUntil("the second call to be skipped") { coordinator.debugCounters.sessionsSkipped == 1 }
+        XCTAssertEqual(w.links.events, ["arm RINGA"], "nothing cancelled")
+        XCTAssertEqual(w.links.connected, ["RINGA"])
+        session.release()
+        await coordinator.idle()
+    }
+
     /// V G-5's acceptance: a second didConnect during a session leaves that session's link up.
     func testASecondDidConnectDuringASessionLeavesItsLinkUp() async throws {
         let w = try W()
@@ -489,5 +548,35 @@ final class OrderedSession: RingSession, @unchecked Sendable {
     func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
         order.add("session \(serial)")
         return skip ? .skipped(.gateHeld) : .ok
+    }
+}
+
+/// The first call holds until `release()` (in flight, not registered with the gate); later calls are
+/// skipped at once.
+final class HoldFirstSession: RingSession, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var held: CheckedContinuation<Void, Never>?
+
+    var isHeld: Bool { lock.withLock { held != nil } }
+
+    func release() {
+        let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
+            defer { held = nil }
+            return held
+        }
+        waiting?.resume()
+    }
+
+    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+        let first: Bool = lock.withLock {
+            calls += 1
+            return calls == 1
+        }
+        guard first else { return .skipped(.alreadyRunning) }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.withLock { held = continuation }
+        }
+        return .ok
     }
 }
