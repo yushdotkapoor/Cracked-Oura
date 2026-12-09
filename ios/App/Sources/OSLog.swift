@@ -109,12 +109,13 @@
 // (`TXJBA...`); a key written as a UUID that reads as version 4, kept as the app's ids are; in a URL, a
 // key written as its host (an IPv6 address) or parted by a `/` in its path (standard base64, which a
 // working path holds as `%2F`); octal or `\u{}` escapes; and any encoding not listed.
-// Measured on 1,000,000 uniformly random 16-byte keys per form, each in a log line (a line that passed
-// left the whole key):
-//   - glued as `v2key<key>` or `deviceKey<key>`: none passed, in standard base64 with or without padding
-//     and in URL-safe base64; as `auth<key>`: 1 unpadded and 1 URL-safe, none padded; as `<key>done`: 151
-//     unpadded and 151 URL-safe, none padded;
-//   - written as a UUID, half of them in capitals: 15,558 passed, as version 4.
+// Measured (a line that passed left the whole key):
+//   - on 1,000,000 uniformly random 16-byte keys per form, each in a log line: glued as `v2key<key>` or
+//     `deviceKey<key>`, none passed, in standard base64 with or without padding and in URL-safe base64;
+//     as `auth<key>`, 1 unpadded and 1 URL-safe, none padded; as `<key>done`, 151 unpadded and 151
+//     URL-safe, none padded; written as a UUID, half of them in capitals, 15,558 passed, as version 4;
+//   - on keys of small letters only (the review's script, 2,000 per context over seven contexts): after
+//     `auth`, 14,000 of 14,000 lines passed, and with `done` glued after them, 14,000 of 14,000.
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
