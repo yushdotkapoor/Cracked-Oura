@@ -246,7 +246,7 @@ public final class DrainEngine: @unchecked Sendable {
         case yield
     }
 
-    /// The yield (amendment 17 addendum 3 G-5 (b), the Project Agent's final ruling on ORDER 3): for a session
+    /// The yield (G-5 rule 7 as amendment 20 section 2 states it; the Project Agent's final ruling): for a session
     /// that is not `fromPairing`, once an `enterPairing()` call waits, every row whose Next is FLUSH or FETCH
     /// takes FINAL instead and its action is not performed: no REBASE, no cursor reset, no back-off step. The
     /// one exception, the ACCEPT row "new is not empty", seals first. So no fetch is sent after the call
@@ -723,8 +723,8 @@ public final class DrainEngine: @unchecked Sendable {
                                 cursorEndMs: ring.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
         let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
                                 ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
-        // A yielding FINAL never clears `replaying` (the Project Agent's final ruling; review of amendment 17,
-        // C-1): the re-read it would end may have been started by a REBASE of this session and not be done.
+        // A yielding FINAL never clears `replaying` (amendment 20 section 2, with its known cost; review of
+        // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done.
         let clearReplaying = s.freshAfterEmpty && entered != .yield
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in

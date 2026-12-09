@@ -6,9 +6,8 @@
 // - sessions of one ring are exclusive; `enterPairing()` (and a retry of R16) waits for the running
 //   sessions of every ring and sets the gate only then; the observers are told before it returns (rule 2);
 // - while `enterPairing()` waits, every row of a background session whose Next is FLUSH or FETCH takes
-//   FINAL instead with no action, except a non-empty ACCEPT, which seals first (amendment 17 addendum 3
-//   G-5 (b), which replaces rule 7, and the Project Agent's final ruling: no REBASE, no cursor reset, and
-//   a yielding FINAL never clears `replaying`);
+//   FINAL instead with no action, except a non-empty ACCEPT, which seals first (G-5 rule 7 as amendment 20
+//   section 2 states it: no REBASE, no cursor reset, and a yielding FINAL never clears `replaying`);
 // - the gate decides before the engine's own lock (Project Agent addendum 3 to ORDER 3).
 // The last test runs random interleavings of an app around the engine (WP6d's rules 3 to 6, modelled here)
 // and checks: no transport call by a background session while the gate is set, nothing armed while the
@@ -266,7 +265,7 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(w.gate.pairingActive)
     }
 
-    // MARK: The yield (amendment 17 addendum 3 G-5 (b), which replaces V G-5 rule 7)
+    // MARK: The yield (G-5 rule 7, amendment 20 section 2, and its six WP5b tests)
 
     /// Runs the sim a millisecond at a time until `condition` holds (at most `limitMs`).
     private func step(_ w: DrainWorld, limitMs: Int = 600_000, until condition: () -> Bool,
@@ -299,7 +298,7 @@ final class DrainGateTests: XCTestCase {
         return outcome
     }
 
-    /// add3's first WP5b test, and FLUSH_WAIT's row to FETCH. 400 records, 8 a fetch, slow fetches; the
+    /// Amendment 20 section 2 test 1, and FLUSH_WAIT's row to FETCH. 400 records, 8 a fetch, slow fetches; the
     /// wizard asks about 5 s in, once inside a fetch (COLLECT) and once inside a FLUSH. Asked in a fetch:
     /// that fetch completes, its records are sealed, and no FLUSH or fetch is written after the ask. Asked in
     /// a FLUSH: no fetch is written after the ask. FINAL carries no anchor; the gate is set at the end.
@@ -368,7 +367,7 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
-    /// add3's second WP5b test: `pairingWaits` set before FLUSH: during AUTH, and during PREP with the
+    /// Amendment 20 section 2 test 2: `pairingWaits` set before FLUSH: during AUTH, and during PREP with the
     /// battery answering or silent (both of PREP's rows lead to FLUSH). No `28 01 00` and no fetch is
     /// written at all. Asked during AUTH, PREP's row is not performed either: no clock and no battery
     /// command. The session ends ok with a FINAL batch without an anchor and the table state unchanged.
@@ -405,10 +404,11 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
-    /// add3: EVAL's rows that lead to FETCH take FINAL once `pairingWaits` is true, and their action is not
-    /// performed: the `fetch_back_ms` step (the marker is missing from the fetch), the REBASE "marker lost"
-    /// (after both steps) and the cursor reset (ff without a marker). The wizard asks while the fetch whose
-    /// EVAL takes that row is in flight: no fetch is written after it, and the ring's table state is as
+    /// Amendment 20 section 2 test 6 (the cursor reset), and EVAL's other two rows that lead to FETCH: once
+    /// `pairingWaits` is true they take FINAL and their action is not performed: the `fetch_back_ms` step
+    /// (the marker is missing from the fetch), the REBASE "marker lost" (after both steps) and the cursor
+    /// reset (ff without a marker). The wizard asks while the fetch whose EVAL takes that row is in flight:
+    /// no fetch is written after it, and the ring's table state (`cursor_ms` and `replaying` among it) is as
     /// before the session.
     func testEvalRowsToFetchYieldWithNoStateChange() {
         let lost = Marker(tag: 0x42, ringMs: 4500, bodySha256: String(repeating: "0", count: 64))
@@ -441,11 +441,11 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
-    /// add3's third WP5b test: an empty ACCEPT with `pairingWaits` set and a REBASE row's conditions true
-    /// takes FINAL, and the skipped row changes nothing: `own_clock_missed`, `unreachable_suspected`,
-    /// `cursor_ms`, `last_evidence_ms` and `replaying` are as before. Both REBASE rows of FRESH; the first
-    /// also with `replaying` set from an earlier session, which the yielding FINAL must not clear although
-    /// the fetch reached the top (review of amendment 17, C-1).
+    /// Amendment 20 section 2 tests 3 and 4: an empty ACCEPT with `pairingWaits` set and a REBASE row's
+    /// conditions true takes FINAL, and the skipped row changes nothing: `cursor_ms`, the marker,
+    /// `own_clock_missed`, `unreachable_suspected`, `last_evidence_ms` and `replaying` are as before. Both
+    /// REBASE rows of FRESH; the first also with `replaying` set from an earlier session (test 4), which the
+    /// yielding FINAL must not clear although the fetch reached the top (review of amendment 17, C-1).
     func testAnEmptyAcceptWithARebaseRowDueYieldsWithNoStateChange() {
         for (row, replaying) in [("own clock record missing", false), ("own clock record missing", true),
                                  ("nothing for 6 hours", false)] {
@@ -574,7 +574,7 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(entered.value, true)
     }
 
-    /// Amendment 17 G-5 rule 6: `PairingFlow.run` sets `pairingSerial` when it takes the connection and
+    /// T G-5 rule 6: `PairingFlow.run` sets `pairingSerial` when it takes the connection and
     /// clears it at the hand-over; `enterPairing()` leaves it alone and `leavePairing()` clears it.
     func testPairingSerialIsTheWizardsToSet() {
         let w = DrainWorld()
@@ -1024,7 +1024,7 @@ private final class GateRun: @unchecked Sendable {
         rings[r].dropLinkIfUp()
     }
 
-    /// The release step (rule 5, as the Project Agent answered it): when the gate is cleared, the app
+    /// The release step (amendment 21 section 1, adding to rule 5): when the gate is cleared, the app
     /// cancels every connected ring with no running session.
     func release() {
         for r in 0 ..< 2 where rings[r].connected && !w.gate.sessionRunning(serial: serials[r]) {

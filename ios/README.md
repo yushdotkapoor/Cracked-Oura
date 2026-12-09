@@ -98,7 +98,7 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   `setPairingSerial(nil)` at the hand-over before R16 and at every exit
   (rule 6). `leavePairing()` also clears it.
 - While `enterPairing` waits (`gate.pairingWaits`), a running background
-  session yields (amendment 17 addendum 3, as the Project Agent ruled): every
+  session yields (G-5 rule 7 as amendment 20 section 2 states it): every
   row that would go to FLUSH or FETCH takes FINAL instead, without its action
   (no REBASE, cursor reset or back-off step), except a non-empty ACCEPT, which
   seals its records first. No fetch is sent after the call beyond the one in
@@ -118,8 +118,8 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
 - `gate.addObserver` is called with `true` when the gate is set and `false`
   when it is cleared, before `enterPairing` or `leavePairing` returns.
 
-What the app (WP6d) does with it (rules 3 to 5, as the Project Agent
-answered them):
+What the app (WP6d) does with it (rules 3 to 5, as amendment 21 section 1
+gathers them):
 
 - Arming: no pending connect while `gate.pairingActive` or
   `gate.pairingWaits` is true; otherwise one for a ring only when `due` is

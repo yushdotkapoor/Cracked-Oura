@@ -113,7 +113,7 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
 /// runs. The gate is set only once none runs, so a background session never uses the transport while the
 /// gate is set.
 ///
-/// What the app (WP6d) does with it (amendment 17 G-5 rules 3 to 5, as the Project Agent answered them):
+/// What the app (WP6d) does with it (G-5 rules 3 to 5 as amendment 21 section 1 gathers them; T rule 3):
 /// - Arming: no pending connect while `pairingActive` or `pairingWaits` is true; otherwise one for a ring
 ///   only when `due` is true and `sessionRunning(serial:)` is false.
 /// - After `.skipped` (whatever the reason) it cancels that peripheral's connection, unless a session for
@@ -149,7 +149,7 @@ public final class SessionGate: @unchecked Sendable {
     /// True while the gate is set.
     public var pairingActive: Bool { lock.withLock { active } }
 
-    /// The ring whose connection `PairingFlow.run` holds (amendment 17 G-5 rule 6), and only that: nil when
+    /// The ring whose connection `PairingFlow.run` holds (T G-5 rule 6), and only that: nil when
     /// it holds none. The app leaves this ring's link up after a skip (rule 4).
     public var pairingSerial: String? { lock.withLock { serialInPairing } }
 
@@ -160,7 +160,7 @@ public final class SessionGate: @unchecked Sendable {
     }
 
     /// True while an `enterPairing()` call is waiting for the running sessions to end. A background session
-    /// then yields (amendment 17 addendum 3 G-5 (b)), and the app arms no connect.
+    /// then yields (G-5 rule 7, amendment 20 section 2), and the app arms no connect (T rule 3).
     public var pairingWaits: Bool { lock.withLock { requests > 0 } }
 
     /// True while a session for `serial` runs.
@@ -224,10 +224,10 @@ public final class SessionGate: @unchecked Sendable {
         lock.withLock { observers[token] = nil }
     }
 
-    /// START's first step (amendment 17 G-5 rule 1): registers a session for `serial`, or says why it does not
+    /// START's first step (G-5 rule 1, V and T): registers a session for `serial`, or says why it does not
     /// start. One decision under the lock, so a session either registers before `enterPairing()` looks or
     /// sees its request. `DrainEngine.runSession` calls it first and, for `.started`, `endSession` on every
-    /// path; nothing else does (internal, as amendment 17 addendum 3 declares it).
+    /// path; nothing else does, so it is internal.
     func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
             // The built order, which amendment 20 section 3 accepts: this ring's running session, the gate, a
