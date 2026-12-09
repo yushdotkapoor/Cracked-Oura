@@ -84,6 +84,9 @@ public enum BLEEvent: Equatable, Sendable {
     case wrote(BLEError?)
     /// The link is gone.
     case disconnected
+    /// Bluetooth reached poweredOn. Not an event of an attempt: the driver reports it with attempt 0, and
+    /// the central passes it to `onPoweredOn` (an arming moment of the app, amendment 1 G5-1; WP6d).
+    case poweredOn
 }
 
 /// The Bluetooth calls, without any policy. The handler is set once, before any other call. A driver
@@ -127,6 +130,7 @@ public final class BLECentral: @unchecked Sendable {
     private var link: (attempt: UInt64, owner: Weak)?
     private var byRing: [String: Weak] = [:]
     private var scanner = Weak()
+    private var poweredOn: (@Sendable () -> Void)?
 
     init(driver: BLEDriver) {
         self.driver = driver
@@ -220,7 +224,16 @@ public final class BLECentral: @unchecked Sendable {
         }
     }
 
+    /// `handler` is called each time Bluetooth reaches poweredOn (WP6d's arming moment).
+    public func onPoweredOn(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { poweredOn = handler }
+    }
+
     private func route(attempt: UInt64, event: BLEEvent) {
+        if event == .poweredOn {
+            lock.withLock { poweredOn }?()
+            return
+        }
         let owner: BLETransport? = locked { alive in
             guard let link, link.attempt == attempt else { return nil }
             return link.owner.load(keeping: &alive)
@@ -403,6 +416,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             if let error { waiter?.resume(throwing: error) } else { waiter?.resume() }
         case .disconnected:
             end(attempt: eventAttempt, error: BLEError.linkLost)
+        case .poweredOn:
+            break   // the central's, never routed to a transport
         }
     }
 
@@ -687,6 +702,7 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     // MARK: CBCentralManagerDelegate
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn { handler?(0, .poweredOn) }
         if central.state != .poweredOn { pendingCancels.forgetAll() }
         if central.state != .poweredOn, peripheral != nil, active {
             // Bluetooth went away under a connection or a pending connect.

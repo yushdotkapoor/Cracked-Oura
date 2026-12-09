@@ -1,0 +1,493 @@
+// The background sync's rules (WP6d), on fakes: a fake clock and timers, fake links, the real StateStore,
+// the real SessionGate and, where a session's own behaviour matters, the real DrainEngine. Each test names
+// the acceptance item or rule it proves (design v3 WP6d; a1 I1-1 WP6d as replaced by C3-G5's list; X, Y, Z
+// and V G-5; T G-5 rules 3 and 10 with T:57 as A23 section 4 point 6 words it; A21 section 1 with A23
+// section 4 point 8; A23 section 3 with A28 section 7 point 11).
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class BackgroundCoordinatorTests: XCTestCase {
+    typealias W = BackgroundWorld
+
+    /// Waits until the gate has a waiting `enterPairing()`.
+    private func waitForWaiting(_ gate: SessionGate) async { await waitUntil("enterPairing to wait") { gate.pairingWaits } }
+
+    // MARK: Arming only when due (a1 G5-1)
+
+    func testArmsOnlyRingsThatAreDue() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB", nextAttemptMs: W.start + W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.events, ["arm RINGA"], "only the ring whose next_attempt_ms has come")
+
+        // Arming moments before B is due arm nothing more; A is already pending and is not armed twice.
+        for _ in 0 ..< 3 { w.coordinator.recheckArming() }
+        XCTAssertEqual(w.links.events, ["arm RINGA"])
+
+        w.timers.advance(to: W.start + W.hour)
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB"])
+    }
+
+    func testALatchOrADrainPauseArmsNothing() async throws {
+        for pause in ["latch", "drain"] {
+            let w = try W()
+            try w.addRing("RINGA")
+            try w.store.update { state in
+                if pause == "latch" { state.syncLatch = Pause(reason: "auth", atMs: 1) }
+                else { state.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
+            }
+            w.coordinator.start()
+            w.coordinator.recheckArming()
+            XCTAssertEqual(w.links.events, [], pause)
+            XCTAssertEqual(w.counters.armed, 0, pause)
+        }
+    }
+
+    /// `didConnect` and `didFailToConnect` never arm directly; the next connect waits for the back-off timer.
+    func testAFailedConnectDoesNotArmAgainAtOnce() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        w.coordinator.start()
+        w.links.refuse("RINGA")
+        XCTAssertEqual(w.links.pending, [])
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.events, ["arm RINGA"], "not due again until one minute later")
+        XCTAssertEqual(try w.ring("RINGA").retryStep, 1)
+        XCTAssertEqual(try w.ring("RINGA").nextAttemptMs, W.start + W.minute)
+        w.timers.advance(to: W.start + W.minute)
+        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGA"], "the timer at next_attempt_ms arms it")
+    }
+
+    /// Rule 3: no connect for a ring whose `runSession` call is in flight, or whose session runs (here the
+    /// wizard's R16 session, which the app did not start), even once its link is gone.
+    func testNoConnectIsArmedForARingWhoseSessionIsInFlightOrRunning() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB", ok: false)
+        w.coordinator.start()
+        w.ok("RINGA").hold()
+        w.links.seen("RINGA")
+        await waitUntil("A's session to run") { w.ok("RINGA").isHeld }
+        w.links.cancel(serial: "RINGB")
+        w.links.transport("RINGB").hold()
+        let r16 = Task { await w.session("RINGB").runSession(serial: "RINGB", fromPairing: true) }
+        await waitUntil("B's session to run") { w.links.transport("RINGB").isHeld }
+        w.links.dropped("RINGA")
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.pending, [])
+        XCTAssertEqual(w.counters.sessionsInFlight, 1)
+
+        // A failed connect that arrives while a session of that ring runs is not counted (C3-G5).
+        w.coordinator.didFailToConnect(serial: "RINGA")
+        w.coordinator.didFailToConnect(serial: "RINGB")
+        XCTAssertEqual(try w.ring("RINGA").retryStep, 0)
+        XCTAssertEqual(try w.ring("RINGB").retryStep, 0)
+
+        w.ok("RINGA").release()
+        w.links.transport("RINGB").release()
+        _ = await r16.value
+        await w.coordinator.idle()
+    }
+
+    // MARK: At most one connection per 3 hours when idle; no pending connection after a completed sync
+
+    func testIdleNightAtMostOneConnectionPerThreeHours() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        w.coordinator.start()
+        var connects: [UInt64] = []
+        // 24 hours with the ring always in range and an arming moment every 5 minutes (foreground, the
+        // refresh task and Bluetooth all re-check rule 3), plus the coordinator's own timers.
+        for step in UInt64(0) ... 24 * 12 {
+            w.timers.advance(to: W.start + step * 5 * W.minute)
+            w.coordinator.recheckArming()
+            guard w.links.pending.contains("RINGA") else { continue }
+            connects.append(w.now - W.start)
+            w.links.seen("RINGA")
+            await w.coordinator.idle()
+            // After a completed sync no pending connection exists, and nothing stays connected.
+            XCTAssertEqual(w.counters.pendingConnects, 0)
+            XCTAssertEqual(w.counters.connectedPeripherals, 0)
+        }
+        XCTAssertEqual(connects, (0 ... 8).map { UInt64($0) * 3 * W.hour })
+        XCTAssertEqual(w.ok("RINGA").runs.count, 9, "one session per connection")
+        XCTAssertEqual(w.counters.sessionsOk, 9)
+        XCTAssertEqual(w.counters.connections, 9)
+    }
+
+    // MARK: The back-off: at most four attempts in the first 81 minutes, then one per 3 hours
+
+    func testBackOffWhenTheRingRefusesOrDropsEveryConnection() async throws {
+        for kind in ["refuses", "drops"] {
+            let w = try W()
+            try w.addRing("RINGA", ok: false)   // the real engine: a dropped link ends its session in error
+            w.links.dropsEveryLink = kind == "drops"
+            w.coordinator.start()
+            // 12 hours, an arming moment every minute, and the timers.
+            for minute in UInt64(0) ... 12 * 60 {
+                w.timers.advance(to: W.start + minute * W.minute)
+                w.coordinator.recheckArming()
+                guard w.links.pending.contains("RINGA") else { continue }
+                if kind == "refuses" {
+                    w.links.refuse("RINGA")
+                } else {
+                    w.links.seen("RINGA")
+                    await w.coordinator.idle()
+                }
+            }
+            let minutes = w.links.arms.map { ($0.atMs - W.start) / W.minute }
+            XCTAssertEqual(minutes, [0, 1, 6, 21, 81, 261, 441, 621], kind)
+            XCTAssertEqual(minutes.filter { $0 < 81 }.count, 4, "\(kind): four attempts in the first 81 minutes")
+            XCTAssertEqual(try w.ring("RINGA").retryStep, 5, "\(kind): the back-off is persisted and stops growing")
+            if kind == "drops" {
+                XCTAssertEqual(w.counters.sessionsFailed, 8)
+                XCTAssertEqual(w.counters.failedConnects, 0, "a failure is counted once: by the session")
+            } else {
+                XCTAssertEqual(w.counters.failedConnects, 8)
+            }
+        }
+    }
+
+    /// A ring out of range keeps its one pending connect: further arming moments cost nothing.
+    func testAPendingConnectForARingOutOfRangeIsNotArmedAgain() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        w.coordinator.start()
+        for hour in UInt64(1) ... 12 {
+            w.timers.advance(to: W.start + hour * W.hour)
+            w.coordinator.recheckArming()
+        }
+        XCTAssertEqual(w.links.events, ["arm RINGA"])
+        XCTAssertEqual(w.counters.pendingConnects, 1)
+    }
+
+    // MARK: Registration pending: sessions run, batches wait (a1 I1-1 WP6d)
+
+    func testRegistrationPendingSessionsRunAndBatchesWait() async throws {
+        let w = try W()
+        try w.addRing("RINGA", registrationPending: true)
+        let server = CountingUploads()
+        let uploader = Uploader(outbox: StateOutbox(state: w.store, files: w.files), server: server, clock: w.clock,
+                                log: w.log)
+        let store = w.store, clock = w.clock
+        w.ok("RINGA").during = { serial in
+            let id = "b\(clock.nowMs())"
+            _ = try? store.update(sealing: [(id: id, body: sealedBatch(id, serial: serial))]) { state in
+                state.outbox.append(OutboxEntry(batchId: id, serial: serial, file: id + ".orb", attempts: 0, nextTryMs: 0,
+                                                fetchedAtMs: clock.nowMs(), ownClockRecords: 0, tzAtMs: []))
+            }
+            uploader.sealed(batchId: id)
+        }
+        w.coordinator.start()
+        for hour: UInt64 in [0, 3] {
+            w.timers.advance(to: W.start + hour * W.hour)
+            w.coordinator.recheckArming()
+            w.links.seen("RINGA")
+            await w.coordinator.idle()
+            _ = await uploader.uploadPass()
+        }
+        XCTAssertEqual(w.ok("RINGA").runs.count, 2, "sessions run while registration is pending")
+        XCTAssertEqual(server.count, 0, "no request leaves the phone")
+        let outbox = try w.store.read().outbox
+        XCTAssertEqual(outbox.count, 2)
+        for entry in outbox { XCTAssertNotNil(try w.files.read(w.store.path(of: entry)), "the batch waits") }
+
+        // Control: once registered, the same outbox is sent.
+        try w.store.update { $0.rings["RINGA"]?.registrationPending = false }
+        _ = await uploader.uploadPass()
+        XCTAssertEqual(server.count, 1, "sent once registered (the first answer, none, stops the pass)")
+    }
+
+    // MARK: The gate: nothing pending while the wizard holds it; setting it cancels; releasing arms (rule 3, 5)
+
+    func testSettingTheGateCancelsEveryPendingConnectAndReleasingArmsWhereDue() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB")
+        try w.addRing("RINGC", nextAttemptMs: W.start + W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.counters.pendingConnects, 2)
+
+        let entry = await w.gate.enterPairing()
+        XCTAssertEqual(entry, .entered)
+        XCTAssertEqual(w.counters.pendingConnects, 0, "no pending connect once enterPairing() has returned")
+        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB", "cancel RINGA", "cancel RINGB"])
+
+        // While the wizard holds the gate no arming moment arms anything, the timers included.
+        w.timers.advance(to: W.start + 2 * W.hour)
+        for _ in 0 ..< 3 { w.coordinator.recheckArming() }
+        XCTAssertEqual(w.counters.pendingConnects, 0)
+
+        w.gate.leavePairing()
+        XCTAssertEqual(w.links.pending, ["RINGA", "RINGB", "RINGC"], "releasing arms every ring that is due")
+
+        // A ring that is not due is not armed by the release.
+        try w.setNextAttempt("RINGA", w.now + W.hour)
+        w.links.cancel(serial: "RINGA")
+        _ = await w.gate.enterPairing()
+        w.gate.leavePairing()
+        XCTAssertEqual(w.links.pending, ["RINGB", "RINGC"])
+    }
+
+    /// T:57 as A23 section 4 point 6: while an `enterPairing()` call waits, no connect is newly armed for any
+    /// ring; one armed before the call stays until the observer's `true` cancels it.
+    func testNoConnectIsNewlyArmedWhileEnterPairingWaits() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB", nextAttemptMs: W.start + W.hour)
+        try w.addRing("RINGC", ok: false)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.pending, ["RINGA", "RINGC"])
+
+        // C's session runs (its connect is held), so the wizard's enterPairing() waits.
+        w.links.transport("RINGC").hold()
+        w.links.seen("RINGC")
+        await waitUntil("C's session to run") { w.links.transport("RINGC").isHeld }
+        let wizard = Task { await w.gate.enterPairing() }
+        await waitForWaiting(w.gate)
+
+        try w.setNextAttempt("RINGB", w.now)
+        for _ in 0 ..< 3 { w.coordinator.recheckArming() }
+        XCTAssertEqual(w.links.pending, ["RINGA"], "B is due but not newly armed; A's earlier arm stays")
+
+        w.links.transport("RINGC").release()
+        let entry = await wizard.value
+        XCTAssertEqual(entry, .entered)
+        XCTAssertEqual(w.counters.pendingConnects, 0, "the observer's true cancelled A")
+        await w.coordinator.idle()
+        w.gate.leavePairing()
+        XCTAssertEqual(w.links.pending, ["RINGA", "RINGB"], "C's failed session put it in back-off")
+    }
+
+    // MARK: A withdrawn wait, then the one re-check call (A23 section 3; A28 section 7 point 11)
+
+    func testTheRecheckCallArmsEachRingAfterAWithdrawnWait() async throws {
+        let w = try W()
+        try w.addRing("RINGA", nextAttemptMs: W.start + W.hour)
+        try w.addRing("RINGB", nextAttemptMs: W.start + W.hour)
+        try w.addRing("RINGC", ok: false)
+        let observed = ObserverCount()
+        w.gate.addObserver { observed.add($0) }
+        w.coordinator.start()
+        XCTAssertEqual(w.links.pending, ["RINGC"])
+        w.links.transport("RINGC").hold()
+        w.links.seen("RINGC")
+        await waitUntil("C's session to run") { w.links.transport("RINGC").isHeld }
+
+        let wizard = Task { await w.gate.enterPairing() }
+        await waitForWaiting(w.gate)
+        try w.setNextAttempt("RINGA", w.now)
+        try w.setNextAttempt("RINGB", w.now)
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.pending, [], "nothing is armed while the wait lasts")
+
+        wizard.cancel()   // the owner leaves the waiting page
+        let entry = await wizard.value
+        XCTAssertEqual(entry, .withdrawn)
+        XCTAssertEqual(observed.calls, [], "a withdrawal calls no observer")
+        XCTAssertEqual(w.links.pending, [], "so nothing re-arms by itself")
+
+        // WP6c calls this when PairingFlow.run returns .stopped(at: .syncWait, …).
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.pending, ["RINGA", "RINGB"], "a connect is armed for each of the two rings")
+        XCTAssertEqual(observed.calls, [])
+
+        w.links.transport("RINGC").release()
+        await w.coordinator.idle()
+    }
+
+    // MARK: The release step (A21 section 1 with A23 section 4 point 8)
+
+    func testTheReleaseStepCancelsAConnectedRingWithNoSessionBeforeArming() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB")
+        _ = await w.gate.enterPairing()
+        w.coordinator.start()   // with the gate set: registers the observer, arms nothing
+        XCTAssertEqual(w.links.events, [])
+        // A was connected by a connect that raced the gate; its didConnect has not been handled. B's
+        // runSession call is in flight (the session is held), so B is not released.
+        w.links.plantConnected("RINGA")
+        w.ok("RINGB").hold()
+        w.links.raceConnect("RINGB")
+        await waitUntil("B's session to run") { w.ok("RINGB").isHeld }
+
+        w.gate.leavePairing()
+        XCTAssertEqual(w.links.events, ["cancel RINGA", "arm RINGA"], "cancelled before any connect is armed; B left")
+        XCTAssertEqual(w.links.connected, ["RINGB"])
+
+        w.ok("RINGB").release()
+        await w.coordinator.idle()
+        XCTAssertEqual(w.counters.connectedPeripherals, 0)
+    }
+
+    // MARK: A skipped session leaves no connected peripheral (Z G-5, V rule 4, A21)
+
+    func testAGateSkipLeavesNoConnectedPeripheralUnlessTheWizardHoldsThatRing() async throws {
+        let w = try W()
+        try w.addRing("RINGA", ok: false)
+        try w.addRing("RINGB", ok: false)
+        _ = await w.gate.enterPairing()
+        w.gate.setPairingSerial("RINGB")
+        // didConnects that raced the gate's cancel: the engine skips with no transport call.
+        w.links.raceConnect("RINGA")
+        w.links.raceConnect("RINGB")
+        await w.coordinator.idle()
+        XCTAssertEqual(w.links.transport("RINGA").calls, [], "a gate skip makes no transport call")
+        XCTAssertEqual(w.links.connected, ["RINGB"], "A cancelled; B is the wizard's link and stays")
+        XCTAssertEqual(w.counters.sessionsSkipped, 2)
+        w.gate.setPairingSerial(nil)
+        w.gate.leavePairing()
+    }
+
+    func testASkipWithADrainPauseOrUnreadableKeysLeavesNothingConnectedAndDoesNotLoop() async throws {
+        for cause in ["drain pause", "keys unreadable (restart before first unlock)"] {
+            let w = try W()
+            try w.addRing("RINGA", ok: false)
+            w.coordinator.start()
+            XCTAssertEqual(w.links.pending, ["RINGA"])
+            if cause == "drain pause" {
+                try w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
+            } else {
+                w.keys.unreadable = true
+            }
+            w.links.seen("RINGA")
+            await w.coordinator.idle()
+            XCTAssertEqual(w.counters.connectedPeripherals, 0, cause)
+            XCTAssertEqual(w.counters.sessionsSkipped, 1, cause)
+            XCTAssertEqual(w.links.events, ["arm RINGA", "cancel RINGA"], "\(cause): cancelled and not re-armed at once")
+            XCTAssertEqual(w.links.transport("RINGA").calls, ["disconnect"], "\(cause): the START row's one disconnect")
+        }
+    }
+
+    /// V G-5's acceptance: a second didConnect during a session leaves that session's link up.
+    func testASecondDidConnectDuringASessionLeavesItsLinkUp() async throws {
+        let w = try W()
+        try w.addRing("RINGA", ok: false)
+        w.coordinator.start()
+        w.links.transport("RINGA").hold()
+        w.links.seen("RINGA")
+        await waitUntil("A's session to run") { w.links.transport("RINGA").isHeld }
+        w.links.raceConnect("RINGA")
+        await waitUntil("the second session to be skipped") { w.counters.sessionsSkipped == 1 }
+        XCTAssertEqual(w.links.connected, ["RINGA"])
+        XCTAssertFalse(w.links.events.contains("cancel RINGA"))
+        XCTAssertEqual(w.links.transport("RINGA").calls, ["connect"], "the skipped session made no transport call")
+        w.links.transport("RINGA").release()
+        await w.coordinator.idle()
+    }
+
+    // MARK: Force-quit and reopen re-arms by due
+
+    func testForceQuitAndReopenRearmsAccordingToDue() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB")
+        w.coordinator.start()
+        w.links.seen("RINGA")   // a completed sync: next in 3 hours
+        w.links.refuse("RINGB")
+        w.timers.advance(to: W.start + W.minute)
+        w.links.refuse("RINGB")   // two failures in a row: the next attempt 5 minutes later
+        await w.coordinator.idle()
+
+        // Killed; opened again 2 minutes later: nothing is due, nothing is armed.
+        w.makeCoordinator()
+        w.clock.set(W.start + 3 * W.minute)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.events, [])
+        XCTAssertEqual(try w.ring("RINGB").retryStep, 2, "the back-off survived")
+
+        w.makeCoordinator()
+        w.clock.set(W.start + 6 * W.minute)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.events, ["arm RINGB"])
+
+        w.makeCoordinator()
+        w.clock.set(W.start + 3 * W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB"])
+    }
+
+    // MARK: didConnect: the session first, then retryPending (C3-G5), inside a background task
+
+    func testRetryPendingRunsAfterTheSessionAndInsideTheRunTime() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let order = CallList()
+        let session = OrderedSession(order: order)
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
+            runTime: { order.add("begin"); return { order.add("end") } },
+            retryPending: { serial in order.add("retry \(serial)") }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin", "session RINGA", "retry RINGA", "end"])
+
+        // Not after a skipped session.
+        session.skip = true
+        w.links.raceConnect("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(order.all.suffix(3), ["begin", "session RINGA", "end"])
+    }
+
+    func testStartRegistersOneObserver() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        w.coordinator.start()
+        w.coordinator.start()
+        _ = await w.gate.enterPairing()
+        XCTAssertEqual(w.links.events.filter { $0.hasPrefix("cancel") }.count, 1)
+        w.gate.leavePairing()
+        XCTAssertEqual(w.links.events.filter { $0.hasPrefix("arm") }.count, 2, "one re-arm per release")
+    }
+
+    func testNextWakeIsTheEarliestNextAttempt() async throws {
+        let w = try W()
+        XCTAssertNil(w.coordinator.nextWakeMs())
+        try w.addRing("RINGA", nextAttemptMs: 50)
+        try w.addRing("RINGB", nextAttemptMs: 40)
+        XCTAssertEqual(w.coordinator.nextWakeMs(), 40)
+    }
+}
+
+final class CountingUploads: BatchUploading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    var count: Int { lock.withLock { calls } }
+
+    func upload(batch body: [UInt8]) async -> UploadOutcome {
+        lock.withLock { calls += 1 }
+        return .noAnswer(.network)
+    }
+}
+
+final class CallList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func add(_ item: String) { lock.withLock { items.append(item) } }
+    var all: [String] { lock.withLock { items } }
+}
+
+final class OrderedSession: RingSession, @unchecked Sendable {
+    let order: CallList
+    private let lock = NSLock()
+    private var _skip = false
+    var skip: Bool {
+        get { lock.withLock { _skip } }
+        set { lock.withLock { _skip = newValue } }
+    }
+
+    init(order: CallList) { self.order = order }
+
+    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+        order.add("session \(serial)")
+        return skip ? .skipped(.gateHeld) : .ok
+    }
+}
