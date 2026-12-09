@@ -1080,7 +1080,7 @@ def test_each_writer_raises_redecode_requests_by_exactly_one(env):
 RING_OBJECT_KEYS = {
     "serial", "hardware_id", "firmware", "state", "registered_at_ms", "cutover_at", "cutover_utc_ms",
     "cutover_clamped_from_ms", "end_at", "end_utc_ms", "battery", "records_total", "resume_cursor_ms",
-    "last_upload", "last_record_local", "last_record_utc_ms", "records_24h", "volume_warning",
+    "last_upload", "last_new_records_received_ms", "last_record_local", "records_24h", "volume_warning",
     "export_rows_after_cutover", "decode",
 }
 DECODE_KEYS = {
@@ -1100,7 +1100,7 @@ def test_ring_object_of_an_authorised_ring(env):
         "serial": SERIAL, "hardware_id": None, "firmware": None, "state": "authorised", "registered_at_ms": None,
         "cutover_at": None, "cutover_utc_ms": None, "cutover_clamped_from_ms": None, "end_at": None,
         "end_utc_ms": None, "battery": None, "records_total": 0, "resume_cursor_ms": 0, "last_upload": None,
-        "last_record_local": None, "last_record_utc_ms": None, "records_24h": 0, "volume_warning": False,
+        "last_new_records_received_ms": None, "last_record_local": None, "records_24h": 0, "volume_warning": False,
         "export_rows_after_cutover": 0,
         "decode": {"version": 0, "pending": False, "last_ok_at_ms": None, "last_error": None, "undated_records": 0,
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,
@@ -1201,49 +1201,22 @@ def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env
 
 def test_last_record_is_the_newest_heart_rate_row_of_this_ring(env):
     ring_id = register(tz=NEW_YORK, now=ms(2027, 2, 10, 12), offset=-18000, created=ms(2027, 2, 1))
-    assert (ring_object()["last_record_local"], ring_object()["last_record_utc_ms"]) == (None, None)
+    assert ring_object()["last_record_local"] is None
     add_reading("heart_rate", datetime(2027, 2, 11, 8, 0, 0), ring_id=ring_id)
     add_reading("heart_rate", datetime(2027, 2, 11, 9, 5, 0), ring_id=ring_id)
     add_reading("heart_rate", datetime(2027, 2, 12, 9, 5, 0))                 # an export row
     add_reading("heart_rate", datetime(2027, 2, 13, 9, 5, 0), ring_id=ring_id + 1)   # another ring's row
     add_reading("temperature", datetime(2027, 2, 14, 9, 5, 0), ring_id=ring_id)      # not heart_rate
+    assert ring_object()["last_record_local"] == "2027-02-11T09:05:00"
+
+
+def test_last_record_utc_ms_is_not_served(env):
+    """Amendment 17 section S: `last_record_utc_ms` is withdrawn; the 36-hour warning has its own field."""
+    ring_id = register()
+    assert "last_record_utc_ms" not in ring_object()
+    add_reading("heart_rate", datetime(2027, 1, 2, 3, 4, 5), ring_id=ring_id)
     obj = ring_object()
-    assert obj["last_record_local"] == "2027-02-11T09:05:00"
-    assert obj["last_record_utc_ms"] == ms(2027, 2, 11, 14, 5, 0)             # New York is UTC-5 in February
-
-
-def test_last_record_utc_follows_the_zone_history(env):
-    ring_id = register(tz=NEW_YORK, now=ms(2027, 2, 10, 12), offset=-18000, created=ms(2027, 2, 1))
-    ingest([], tz_log=[{"at_ms": ms(2027, 2, 12), "tz": "Asia/Tokyo", "utc_offset_s": 32400}], now=ms(2027, 2, 20))
-    add_reading("heart_rate", datetime(2027, 2, 13, 21, 0, 0), ring_id=ring_id)   # written in Tokyo
-    assert ring_object()["last_record_utc_ms"] == ms(2027, 2, 13, 12)
-    # A local time that the history skips (the flight east at 14:30Z jumps from 09:30 New York time to
-    # 23:30 Tokyo time) still has an instant (a16 S: null only when there is no row): the first one after
-    # the gap, the switch to Tokyo.
-    add_reading("heart_rate", datetime(2027, 2, 13, 23, 0, 0), ring_id=ring_id)
-    with tx() as conn:
-        conn.execute("UPDATE ring_timezone SET at_ms = ? WHERE tz_name = 'Asia/Tokyo'", (ms(2027, 2, 13, 14, 30),))
-    obj = ring_object()
-    assert obj["last_record_local"] == "2027-02-13T23:00:00"
-    assert obj["last_record_utc_ms"] == ms(2027, 2, 13, 14, 30)
-
-
-def test_a_local_time_skipped_by_daylight_saving_maps_to_the_instant_after_the_gap(env):
-    """2027-03-14 02:30 does not exist in New York: like the cutover rule (a14 A-4), 03:30 EDT."""
-    ring_id = register(tz=NEW_YORK, now=ms(2027, 3, 1, 12), offset=-18000, created=ms(2027, 2, 20))
-    add_reading("heart_rate", datetime(2027, 3, 14, 2, 30, 0), ring_id=ring_id)
-    obj = ring_object()
-    assert obj["last_record_local"] == "2027-03-14T02:30:00"
-    assert obj["last_record_utc_ms"] == ms(2027, 3, 14, 7, 30)
-    # 03:00 exists again (03:00 EDT, the first instant after the gap) and is newer, so it is the last record.
-    add_reading("heart_rate", datetime(2027, 3, 14, 3, 0, 0), ring_id=ring_id)
-    assert ring_object()["last_record_utc_ms"] == ms(2027, 3, 14, 7, 0)
-
-
-def test_a_repeated_local_time_maps_to_its_later_occurrence(env):
-    ring_id = register(tz=NEW_YORK, now=ms(2026, 10, 20), offset=-14400, created=ms(2026, 10, 1))
-    add_reading("heart_rate", datetime(2026, 11, 1, 1, 30, 0), ring_id=ring_id)
-    assert ring_object()["last_record_utc_ms"] == ms(2026, 11, 1, 6, 30)       # 01:30 EST
+    assert obj["last_record_local"] == "2027-01-02T03:04:05" and "last_record_utc_ms" not in obj
 
 
 def test_the_ring_object_holds_no_reading_value(env):

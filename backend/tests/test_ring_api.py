@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import struct
 import sys
 import threading
@@ -422,7 +423,9 @@ def test_body_caps_on_endpoints_3_to_5(api):
     assert keys.summary(REAL).escrowed is False
 
 
-def test_a_body_that_does_not_match_its_declared_length_is_refused():
+def test_a_body_that_does_not_match_its_declared_length_is_refused(monkeypatch):
+    monkeypatch.setattr(ring_routes, "limits", ring_routes.Limits())
+
     def request_with(chunks):
         pending = list(chunks)
 
@@ -432,10 +435,14 @@ def test_a_body_that_does_not_match_its_declared_length_is_refused():
 
         return Request({"type": "http", "method": "POST", "headers": [], "path": "/"}, receive)
 
-    assert asyncio.run(ring_routes._read_body(request_with([b"abc", b"de"]), 5, "bad_body")) == b"abcde"
-    for chunks, length in (([b"abc", b"def"], 5), ([b"abc"], 5), ([b""], 1)):
+    assert asyncio.run(ring_routes._read_body(request_with([b"abc", b"de"]), "dev", 5, "bad_body")) == b"abcde"
+    assert ring_routes.limits.bytes_used("dev") == 5
+    # Too long is charged the declared length (reading stops there); too short only what arrived.
+    for chunks, length, charged in (([b"abc", b"def"], 5, 5), ([b"abc"], 5, 3), ([b""], 1, 0)):
+        ring_routes.limits.reset()
         with pytest.raises(RingError, match="bad_container"):
-            asyncio.run(ring_routes._read_body(request_with(chunks), length, "bad_container"))
+            asyncio.run(ring_routes._read_body(request_with(chunks), "dev", length, "bad_container"))
+        assert ring_routes.limits.bytes_used("dev") == charged
 
 
 @pytest.mark.parametrize("body", [
@@ -995,27 +1002,69 @@ def test_status_shows_the_backup_time(api, data_dir):
         assert backup(malformed) == {"last_ok_at_ms": None}
 
 
-def test_status_has_no_reading_values(api):
-    """Readings are planted in every table the decoder writes; none of their values reaches a response."""
+# Values planted as readings by the no-reading-values test, as they would show in a response. None of them
+# can occur by chance in what a status holds that changes from run to run: a device id is 8 hex digits and
+# a stored time ("2026-12-08T21:44:56+00:00") has runs of at most 4 digits, so neither can hold a number of
+# 9 digits or more, a '.', a '+', a 'q' or a word; the 10-hex-digit body is longer than an id. (The
+# earlier 3-digit values were found in a random id in about 0.3% of runs.)
+RING_BPM, EXPORT_BPM, SKIN_TEMP = 173173173, 181181181, 36.66
+RECORD_BODY = b"\xde\xad\xbe\xef\x17"
+READING_TEXTS = ("173173173", "181181181", "36.66", "deadbeef17", "3q2+7xc", "bpm", "skin_temp")
+
+
+def reading_values_in(text: str) -> list:
+    return [value for value in READING_TEXTS if value in text]
+
+
+def plant_readings(api):
+    """The ring, one upload whose record body is RECORD_BODY, and readings in every table the decoder writes."""
     _, client = api.ready()
-    upload(client, batch(records=[rec(1, body=b"\xde\xad\xbe\xef\x17")]))
+    upload(client, batch(records=[rec(1, body=RECORD_BODY)]))
     ring_id = one("SELECT id FROM ring_device")[0]
     with tx() as conn:
-        conn.execute("INSERT INTO heart_rate (timestamp, bpm, source, ring_id) VALUES (?, 173, 'ring', ?)",
-                     (db.sql_datetime(datetime(2027, 1, 16, 3, 4, 5)), ring_id))
-        conn.execute("INSERT INTO temperature (timestamp, skin_temp, ring_id) VALUES (?, 36.66, ?)",
-                     (db.sql_datetime(datetime(2027, 1, 16, 3, 4, 5)), ring_id))
-        conn.execute("INSERT INTO heart_rate (timestamp, bpm, source) VALUES (?, 181, 'export')",
-                     (db.sql_datetime(datetime(2027, 1, 16, 4, 4, 5)),))
+        conn.execute("INSERT INTO heart_rate (timestamp, bpm, source, ring_id) VALUES (?, ?, 'ring', ?)",
+                     (db.sql_datetime(datetime(2027, 1, 16, 3, 4, 5)), RING_BPM, ring_id))
+        conn.execute("INSERT INTO temperature (timestamp, skin_temp, ring_id) VALUES (?, ?, ?)",
+                     (db.sql_datetime(datetime(2027, 1, 16, 3, 4, 5)), SKIN_TEMP, ring_id))
+        conn.execute("INSERT INTO heart_rate (timestamp, bpm, source) VALUES (?, ?, 'export')",
+                     (db.sql_datetime(datetime(2027, 1, 16, 4, 4, 5)), EXPORT_BPM))
+    return client
+
+
+def test_status_has_no_reading_values(api):
+    """Readings are planted in every table the decoder writes; none of their values reaches a response."""
+    client = plant_readings(api)
     texts = [api.owner().get(f"{BASE}/status").text, client.get(f"{BASE}/status").text,
              client.get(f"{BASE}/rings/{REAL}").text]
     for text in texts:
-        for value in ("173", "181", "36.66", "deadbeef", "3q2+7xc", "bpm", "skin_temp"):
-            assert value not in text
+        assert reading_values_in(text) == []
     # What it does say about them: when the newest one was, and how many export rows lie after the start.
     ring = json.loads(texts[0])["rings"][0]
     assert ring["last_record_local"] == "2027-01-16T03:04:05" and ring["export_rows_after_cutover"] == 1
-    assert ring["last_record_utc_ms"] == ms(2027, 1, 16, 3, 4, 5)
+    assert "last_record_utc_ms" not in ring                       # withdrawn (amendment 17 section S)
+
+
+def test_the_reading_check_cannot_meet_a_planted_value_by_chance(api):
+    """
+    The check above over 10,000 generated device ids and stored times, each put in place of the real ones
+    in the real responses: no planted value ever occurs. The 3-digit values used before occur in some ids.
+    """
+    client = plant_readings(api)
+    texts = [api.owner().get(f"{BASE}/status").text, client.get(f"{BASE}/status").text,
+             client.get(f"{BASE}/rings/{REAL}").text]
+    device_id = devices.list_devices()[0]["id"]
+    stored_time = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")      # devices._utc_now_iso's form
+    assert device_id in texts[0] and len(stored_time.findall(texts[0])) == 2   # created_at, first_used_at
+    rng = random.Random(20261208)
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp()
+    old_hits = 0
+    for _ in range(10_000):
+        new_id = f"{rng.getrandbits(32):08x}"                                  # secrets.token_hex(4)'s form
+        when = datetime.fromtimestamp(start + rng.randrange(20 * 365 * 86400), timezone.utc).isoformat()
+        for text in texts:
+            assert reading_values_in(stored_time.sub(when, text.replace(device_id, new_id))) == [], (new_id, when)
+        old_hits += any(old in new_id or old in when for old in ("173", "181"))
+    assert 0 < old_hits < 100                                                  # about 0.3% of ids
 
 
 def test_status_decode_object_keys(api):

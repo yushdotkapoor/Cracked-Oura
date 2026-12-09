@@ -36,6 +36,14 @@ SYNTHETIC_PREFIX = "SYNTHETIC"
 BACKUP_STATUS_NAME = "backup_status.json"
 MAX_SMALL_BODY_BRACKETS = 64            # endpoints 3 to 5 take flat objects; this bounds JSON nesting
 KEY_WARNING = "Fewer than two confirmed copies of this ring's key exist."
+# The key block of every ring while ring_keys.json cannot be read (a ruling of the project lead; the design
+# has no shape for it): the same keys, the copies unknown. Uploads do not read the file.
+KEY_FILE_WARNING = ("The ring-key file cannot be read, so the key's copies are unknown. "
+                    "Check ring_keys.json in the data folder; uploads still work.")
+UNKNOWN_KEY_BLOCK: Dict[str, Any] = {
+    "escrowed": None, "fingerprint": None, "verified": None, "offline_copy_confirmed": None,
+    "confirmed_copies": 0, "warning": KEY_FILE_WARNING,
+}
 
 _KEY_HEX_RE = re.compile(r"[0-9a-f]{32}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -143,14 +151,44 @@ def _exact_keys(value: Dict[str, Any], names: tuple) -> None:
         raise RingError(400, "bad_body")
 
 
+# --- Files a read can do without -------------------------------------------------------------------
+
+class _Unreadable:
+    """
+    The ring files one call could not read and answered without (ring_keys.json for the key blocks,
+    ring_devices.json for the device list). `warn` logs them once per call, on one WARNING line that
+    names the files and never holds any of their content.
+    """
+
+    def __init__(self) -> None:
+        self.names: List[str] = []
+
+    def add(self, name: str) -> None:
+        if name not in self.names:
+            self.names.append(name)
+
+    def warn(self) -> None:
+        if self.names:
+            logger.warning("Cannot read %s in %s; answering with what depends on %s shown as unknown.",
+                           " and ".join(self.names), _data_dir(), "it" if len(self.names) == 1 else "them")
+
+
 # --- Key block -------------------------------------------------------------------------------------
 
-def _key_block(serial: str) -> Dict[str, Any]:
+def _key_block(serial: str, unreadable: _Unreadable) -> Dict[str, Any]:
     """
     The `key` block of the ring object (A4; amendment 1 C-1): the confirmed copies are {server copy
-    escrowed, offline copy confirmed}; `verified` is separate. Never the key.
+    escrowed, offline copy confirmed}; `verified` is separate. Never the key. While ring_keys.json cannot
+    be read, `UNKNOWN_KEY_BLOCK`, and the file is noted in `unreadable` (it is then not read again for
+    the other rings of the same call).
     """
-    summary = keys.summary(serial)
+    if keys.FILE_NAME in unreadable.names:
+        return dict(UNKNOWN_KEY_BLOCK)
+    try:
+        summary = keys.summary(serial)
+    except keys.KeyFileError:
+        unreadable.add(keys.FILE_NAME)
+        return dict(UNKNOWN_KEY_BLOCK)
     confirmed = int(summary.escrowed) + int(summary.offline_copy_confirmed)
     return {
         "escrowed": summary.escrowed,
@@ -162,10 +200,11 @@ def _key_block(serial: str) -> Dict[str, Any]:
     }
 
 
-def _ring_with_key(conn: sqlite3.Connection, serial: str, now_ms: int) -> Optional[Dict[str, Any]]:
+def _ring_with_key(conn: sqlite3.Connection, serial: str, now_ms: int,
+                   unreadable: _Unreadable) -> Optional[Dict[str, Any]]:
     ring = store.ring_object(conn, serial, now_ms=now_ms)
     if ring is not None:
-        ring["key"] = _key_block(serial)
+        ring["key"] = _key_block(serial, unreadable)
     return ring
 
 
@@ -213,10 +252,15 @@ def upload(device_id: str, headers: Mapping, body: bytes) -> dict:
 # --- Endpoints 2 and 3: the ring object and registration --------------------------------------------
 
 def get_ring(serial: str) -> dict:
-    """The ring object with its `key` block; RingError 404 `unknown_ring` for a serial not authorised here."""
+    """
+    The ring object with its `key` block; RingError 404 `unknown_ring` for a serial not authorised here.
+    An unreadable ring_keys.json gives the unknown key block and one WARNING line, not an error.
+    """
     _require_role()
+    unreadable = _Unreadable()
     with _transaction(write=False) as conn:
-        ring = _ring_with_key(conn, serial, store.clock_ms())
+        ring = _ring_with_key(conn, serial, store.clock_ms(), unreadable)
+    unreadable.warn()
     if ring is None:
         raise RingError(404, "unknown_ring")
     return ring
@@ -249,10 +293,12 @@ def register(device_id: str, serial: str, body: bytes) -> dict:
     # A scratch instance holds no keys, so its cutover is the server clock.
     verified_at_ms = keys.summary(serial).verified_at_ms if current_role == "live" else None
     now_ms = store.clock_ms()
+    unreadable = _Unreadable()
     with _transaction(write=True) as conn:
         store.register_ring(conn, serial, parsed["attrs"], parsed["tz"], now_ms, verified_at_ms,
                             utc_offset_s=parsed["utc_offset_s"], device_id=device_id)
-        ring = _ring_with_key(conn, serial, now_ms)
+        ring = _ring_with_key(conn, serial, now_ms, unreadable)
+    unreadable.warn()
     logger.info("Ring %s registered or updated by device %s.", serial, device_id)
     return ring
 
@@ -335,20 +381,31 @@ def _import_retry_status(now_ms: int) -> Dict[str, Any]:
     return dict(sync.import_retry_status(now_ms))
 
 
-def _device_rows() -> List[Dict[str, Any]]:
+def _device_rows(unreadable: _Unreadable) -> Optional[List[Dict[str, Any]]]:
+    """The device list of the status; None, noted in `unreadable`, while ring_devices.json cannot be read."""
+    try:
+        listed = devices.list_devices()
+    except devices.DeviceFileError:
+        unreadable.add(devices.FILE_NAME)
+        return None
     return [{"id": d["id"], "name": d["name"], "created_at": d["created_at"], "first_used_at": d["first_used_at"],
-             "revoked": d["revoked"]} for d in devices.list_devices()]
+             "revoked": d["revoked"]} for d in listed]
 
 
 def status(include_devices: bool) -> dict:
     """
     `GET status` (A4): every ring object, the backup's last success and the failed imports kept for
     retry; the device list only when asked (session and launch-token callers). No reading value.
+
+    A damaged ring file does not fail the status: while ring_keys.json cannot be read every key block
+    is `UNKNOWN_KEY_BLOCK`; while ring_devices.json cannot be read `devices` is null (and stays absent
+    when it was not asked for). One WARNING line per call names the files.
     """
     current_role = _require_role()
     now_ms = store.clock_ms()
+    unreadable = _Unreadable()
     with _transaction(write=False) as conn:
-        rings = [_ring_with_key(conn, serial, now_ms) for serial in store.serials(conn)]
+        rings = [_ring_with_key(conn, serial, now_ms, unreadable) for serial in store.serials(conn)]
     out = {
         "contract": CONTRACT,
         "role": current_role,
@@ -358,5 +415,6 @@ def status(include_devices: bool) -> dict:
         "import_retry": _import_retry_status(now_ms),
     }
     if include_devices:
-        out["devices"] = _device_rows()
+        out["devices"] = _device_rows(unreadable)
+    unreadable.warn()
     return out
