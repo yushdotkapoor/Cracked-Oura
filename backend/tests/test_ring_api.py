@@ -1005,11 +1005,13 @@ def test_status_shows_the_backup_time(api, data_dir):
 # Values planted as readings by the no-reading-values test, as they would show in a response. None of them
 # can occur by chance in what a status holds that changes from run to run: a device id is 8 hex digits and
 # a stored time ("2026-12-08T21:44:56+00:00") has runs of at most 4 digits, so neither can hold a number of
-# 9 digits or more, a '.', a '+', a 'q' or a word; the 10-hex-digit body is longer than an id. (The
-# earlier 3-digit values were found in a random id in about 0.3% of runs.)
+# 9 digits or more, a '.', a '+', a 'q' or a word. The record body is looked for by its first 4 bytes, in
+# hex and in base64 (of 4 or 5 bytes), so a dump of only its start is caught too; a random 8-hex id is
+# "deadbeef" with a chance of 2**-32. (The earlier 3-digit values were found in a random id in about 0.3%
+# of runs.)
 RING_BPM, EXPORT_BPM, SKIN_TEMP = 173173173, 181181181, 36.66
 RECORD_BODY = b"\xde\xad\xbe\xef\x17"
-READING_TEXTS = ("173173173", "181181181", "36.66", "deadbeef17", "3q2+7xc", "bpm", "skin_temp")
+READING_TEXTS = ("173173173", "181181181", "36.66", "deadbeef", "3q2+7", "bpm", "skin_temp")
 
 
 def reading_values_in(text: str) -> list:
