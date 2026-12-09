@@ -1,0 +1,1238 @@
+// The pairing wizard's logic (design v3 G1 with amendment 1 G1-1, G1-2; amendment 3 C3-G4 (the WP5c block),
+// C3-G6, C3-A2; amendment 14 G-3, G-4, G-5, G-6; amendment 15 G-5; amendment 16 G-5; the Project Agent's
+// rulings S1 and S2 on amendment 15).
+//
+// `PairingFlow` runs the steps P1 to P5 and R1 to R17 behind injected protocols; the app supplies the pages
+// (`OwnerPrompt`). Every step persists what it learned through `StateStore.update` before it moves on, and
+// `run` resumes from that state as G1's interruption table says:
+//
+//   P1-P5   the first step whose flag is not set
+//   R1-R4   R1 while `owner_reset_confirmed` is not set, else R5
+//   R5-R8   R5, with `bond_proven`, `probe_class` and `reset_evidence` cleared (a `KEYED` probe is kept: the
+//           wizard then stops without touching the ring until "Start over")
+//   R9      `install_state` "sent" is "unknown": reconnect, probe, decide (a1 G1-2)
+//   R10     R10 (the install was acknowledged); R11 is also retried by `retryPending`
+//   R12     R12
+//   R13-R15 R13 (nothing persisted tells R13, R14 and R15 apart; all three are safe to repeat)
+//   R16     R16 when this flow saw R16 fail since it was made (the owner's "Retry"), else R13
+//
+// The wizard sends every command through its own `CommandSender` with `SendContext(inPairing: true, wizard:)`
+// carrying the wizard state as last committed, so the Allowlist checks each install and authentication frame
+// against the persisted conditions. It reads each connection's notification stream from one task (`RingLink`)
+// and holds no connection between the scopes below; each scope ends with `transport.disconnect()` and the end
+// of its reader:
+//
+//   R5-R6            first connection after "Forget This Device"
+//   R7-R10           the bond proof's reconnect (twice at most), then R8, R9 and R10 on the same link
+//   R9 (unknown)     reconnect after a lost install, probe, then R8-R10 on that link
+//   R12-R15          the reconnect test, then R13, R14 and R15 on the same link; it ends before R16 (a14 G-6)
+//
+// The session gate (amendment 14 G-5, amendment 16 G-5, ruling S2): `run` awaits `gate.enterPairing()` at
+// its start, so the wizard touches no ring while a session runs, and calls `gate.leavePairing()` on every
+// exit, and at once after R16's session, before R17's page or the "Retry" page (amendment 15 G-5). A "Retry"
+// of R16 is a new call of `run`, which again awaits `enterPairing()` first and then runs only R16.
+//
+// Logging follows G2 "Logging": tags, counts, lengths, status codes, never a key, nonce, block or serial.
+
+import Foundation
+
+/// How a call of `PairingFlow.run` ended (C3-G4).
+public enum PairingOutcome: Equatable, Sendable {
+    case finished
+    /// The wizard stopped before `at` was complete. `reason` is the page text; the next `run` resumes.
+    case stopped(at: PairingStep, reason: String)
+    /// The sync latch was set (G3); only the owner clears it.
+    case latched(reason: String)
+}
+
+public final class PairingFlow: @unchecked Sendable {
+    // The bounds the design gives, and two it does not (marked).
+    /// Not in the design: a connect of the wizard, which at R5 may include the owner tapping "Pair".
+    static let connectTimeoutMs: UInt64 = 60_000
+    /// A reply to a read, the probe, the nonce and the authentication result (G2: 5 s).
+    static let replyTimeoutMs: UInt64 = 5_000
+    /// R9: "send `24 10 <key>` and wait 5 s".
+    static let installTimeoutMs: UInt64 = 5_000
+    /// Not in the design: each of R7's read-only probes.
+    static let readOnlyProbeTimeoutMs: UInt64 = 2_000
+    /// R7 and R12: "disconnect, wait 5 s, connect".
+    static let reconnectPauseMs: UInt64 = 5_000
+    /// R12: "hold the link 30 s".
+    static let holdMs: UInt64 = 30_000
+    /// R14: the quiet window after `12 09` (v3 G "Replies used below").
+    static let clockSettleMs: UInt64 = 1_000
+    /// P1 and R1: `backup.last_ok_at_ms` under 48 hours old.
+    static let backupMaxAgeMs: UInt64 = 48 * 3_600_000
+    /// `retryPending` gives up after 10 s (C3-G4).
+    static let retryPendingBoundMs: UInt64 = 10_000
+    /// R9 never sends a third install without "Start over" (a1 G1-2; the Allowlist's `install_attempts <= 2`).
+    static let maxInstalls = 2
+    /// R7: "if step 2 fails twice, the wizard stops before the install".
+    static let bondProofAttempts = 2
+    /// R10, R12, R13: "a second authentication with no 00 latches" (v3 G1, G3).
+    static let authFailuresToLatch = 2
+
+    static let partPrepare = "prepare"
+    static let partReset = "reset"
+
+    /// R12's failure page (v3:1000).
+    public static let reconnectFailureText = "The key is installed and saved on this phone, on the server and in your written copy. The phone could not reconnect to the ring. Do not use Forget This Device. Put the ring on its charger next to the phone and tap Retry. If this keeps failing, the ring may no longer accept this phone, and no way to reset a Ring 5 without a working connection is known."
+    static let startOverToR2Text = "Tap Start over. Turn the Oura app's Bluetooth access back on, reset the ring in the Oura app again, then repeat the steps."
+    static let keyedText = "The ring answered that it holds a key, so it is not reset. Nothing more was sent to the ring. " + startOverToR2Text
+    static let refusedText = "The ring refused the key; it probably holds another one. No authentication is attempted. " + startOverToR2Text
+    static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
+    static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
+    static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
+    static let notResetBeforeInstallText = "Nothing has been changed on the ring."
+
+    private let transport: RingTransport
+    private let cipher: BlockCipher
+    private let digest: RingDigest
+    private let clock: RingClock
+    private let zone: TimeZoneProvider
+    private let server: ServerAPI
+    private let keys: KeyStore
+    private let owner: OwnerPrompt
+    private let state: StateStore
+    private let drain: DrainEngine
+    private let notifier: Notifier
+    private let log: Log
+    private let gate: SessionGate
+    private let keyedProbeReply: KeyedProbeReply
+    /// Internal so that tests can replace its encoder to show a guard refusal.
+    let sender: CommandSender
+
+    private let lock = NSLock()
+    private var running = false
+    /// Authentications that ended with no result (silence or a lost link), per serial, since the last 00. In
+    /// memory: the wizard has no persisted counter before R12 creates the ring's entry.
+    private var authFailures: [String: Int] = [:]
+    /// Serials whose R16 session did not end ok in a run of this flow: the next `run` is the owner's "Retry"
+    /// and runs only R16.
+    private var r16Retry: Set<String> = []
+
+    public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock, zone: TimeZoneProvider,
+                server: ServerAPI, keys: KeyStore, owner: OwnerPrompt, state: StateStore, drain: DrainEngine,
+                notifier: Notifier, log: Log, gate: SessionGate, keyedProbeReply: KeyedProbeReply = KEYED_PROBE_REPLY) {
+        self.transport = transport
+        self.cipher = cipher
+        self.digest = digest
+        self.clock = clock
+        self.zone = zone
+        self.server = server
+        self.keys = keys
+        self.owner = owner
+        self.state = state
+        self.drain = drain
+        self.notifier = notifier
+        self.log = log
+        self.gate = gate
+        self.keyedProbeReply = keyedProbeReply
+        sender = CommandSender(transport: transport, clock: clock, digest: digest, log: log)
+    }
+
+    // MARK: Public API
+
+    /// Runs the wizard for `serial` from its persisted state until it finishes, stops or latches. Awaits the
+    /// session gate first and releases it on every exit. A second call while one runs returns at once.
+    public func run(serial: String) async -> PairingOutcome {
+        let started: Bool = lock.withLock {
+            if running { return false }
+            running = true
+            return true
+        }
+        guard started else { return .stopped(at: .p1, reason: "The pairing wizard is already running.") }
+        defer { lock.withLock { running = false } }
+        // One wizard at a time (state.json holds one). Checked before the gate, so that a refused call leaves
+        // the gate as it found it.
+        if let open = try? state.read().wizard, open.serial != serial {
+            return .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first.")
+        }
+        await gate.enterPairing()
+        defer { gate.leavePairing() }
+        do {
+            return try await flow(serial)
+        } catch let halt as Halt {
+            log.note("pairing", "ended: \(Self.describe(halt.outcome))")
+            return halt.outcome
+        } catch {
+            return .stopped(at: .p1, reason: Self.saveFailedText)
+        }
+    }
+
+    /// "Start over" (a1 G1-2): back to R2 after a refusal (`install_state` "refused", which a failed R10 also
+    /// sets) or a `KEYED` probe at R6 or R8, clearing every flag from `owner_reset_confirmed` on; otherwise
+    /// back to R5, clearing the bond and probe flags and the install counters. The next `run` resumes there
+    /// (R2 by way of R1's read-only server checks). Refused (`GuardError.notAllowed`) while `run` is active and
+    /// once the ring has acknowledged our key (`install_state` "acked"): from then on the Oura app can no
+    /// longer reset the ring, so the wizard only goes forward. No change without an open wizard in part
+    /// "reset".
+    public func startOver() throws {
+        guard !lock.withLock({ running }) else { throw GuardError.notAllowed }
+        try state.update { s in
+            guard var w = s.wizard, w.part == Self.partReset else { return }
+            guard w.installState != .acked, !w.authOk else { throw GuardError.notAllowed }
+            if w.installState == .refused || w.probeClass == ProbeClass.keyed.rawValue {
+                w.ownerResetConfirmed = false
+                w.peripheralId = nil
+                w.hardwareId = nil
+                w.firmware = nil
+                w.bootloader = nil
+                w.api = nil
+                w.verifiedReported = false
+                w.reconnectOk = false
+                w.bundlingApproved = false
+            }
+            w.promptSeen = false
+            w.probeClass = nil
+            w.bondProven = false
+            w.resetEvidence = nil
+            w.installState = .none
+            w.installAttempts = 0
+            w.installAckInferred = false
+            w.authOk = false
+            s.wizard = w
+        }
+        lock.withLock { r16Retry.removeAll() }
+        log.note("pairing", "start over")
+    }
+
+    /// The retries of R11 (`PUT key/verified`) and R15 (`PUT rings/{serial}`) for `serial`, at launch and after
+    /// every sync session (a1 G1-2, C3-G5, a14 G-1). No ring traffic. Gives up after 10 s: the server call in
+    /// flight is cancelled, so the app's `ServerAPI` must end promptly when its task is cancelled (URLSession's
+    /// async calls do).
+    public func retryPending(serial: String) async {
+        let finished = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            group.addTask {
+                await self.retryPendingNow(serial)
+                return true
+            }
+            group.addTask {
+                await self.clock.sleep(ms: Self.retryPendingBoundMs)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if !finished { log.note("pairing", "pending retries gave up after 10 s") }
+    }
+
+    // MARK: The flow
+
+    /// An early end of the flow, carrying its outcome.
+    struct Halt: Error {
+        let outcome: PairingOutcome
+        init(_ outcome: PairingOutcome) { self.outcome = outcome }
+    }
+
+    /// Where the reset part of the wizard continues.
+    enum Phase: Equatable, Sendable {
+        case r1, r5, unknownInstall, r10, r11, r12, r13, r16, r17
+    }
+
+    /// One reply to a command, or why none came.
+    enum Reply: Sendable {
+        case frame(Frame)
+        case timeout
+        case lost
+    }
+
+    /// The end of one bond-proof attempt (R7) or of one connection scope.
+    enum LinkEnd: Sendable {
+        case next(Phase)
+        case retry
+    }
+
+    /// What R9's reply led to.
+    enum InstallReply {
+        case acked
+        /// No reply in 5 s and the link is still up.
+        case silent
+        /// The link was lost.
+        case lost
+    }
+
+    private func flow(_ serial: String) async throws -> PairingOutcome {
+        var wizard = try openWizard(serial, at: .p1)
+        if wizard == nil { wizard = try await p1(serial) }
+        guard var w = wizard else { throw stop(.p1, Self.saveFailedText) }
+        if w.part == Self.partPrepare {
+            if w.keySha256 == nil { w = try await p2(serial) }
+            if !w.escrowConfirmed { w = try await p3(serial) }
+            if !w.offlineCopyConfirmed { w = try await p4(serial) }
+            w = try await p5(serial)
+        }
+        guard w.part == Self.partReset else { throw stop(.p1, "The saved pairing state cannot be read. " + Self.notResetBeforeInstallText) }
+        var phase = try resumePhase(serial, w)
+        log.note("pairing", "reset part from \(phase)")
+        while true {
+            switch phase {
+            case .r1: phase = try await r1to4(serial)
+            case .r5: phase = try await r5to10(serial)
+            case .unknownInstall: phase = try await unknownInstall(serial)
+            case .r10: phase = try await r10Again(serial)
+            case .r11: phase = try await r11(serial)
+            case .r12: phase = try await r12to15(serial)
+            case .r13: phase = try await r13to15Again(serial)
+            case .r16: phase = try await r16(serial)
+            case .r17: return try await r17(serial)
+            }
+        }
+    }
+
+    /// G1's interruption table, read from the persisted wizard (part "reset").
+    private func resumePhase(_ serial: String, _ w: WizardState) throws -> Phase {
+        guard w.ownerResetConfirmed else { return .r1 }
+        switch w.installState {
+        case .refused:
+            throw stop(.r9, Self.refusedText)
+        case .sent, .unknown:
+            return .unknownInstall
+        case .acked:
+            if !w.authOk { return .r10 }
+            if !w.verifiedReported { return .r11 }
+            if !w.reconnectOk { return .r12 }
+            return lock.withLock({ r16Retry.contains(serial) }) ? .r16 : .r13
+        case .none:
+            if w.probeClass == ProbeClass.keyed.rawValue { throw stop(.r6, Self.keyedText) }
+            return .r5
+        }
+    }
+
+    // MARK: Part 1 (P1-P5): the phone and the server only
+
+    private func p1(_ serial: String) async throws -> WizardState {
+        await owner.show(step: .p1, message: "Checking your server.")
+        try await serverChecks(serial, at: .p1, backup: true, fingerprint: nil)
+        let fresh = WizardState(serial: serial, part: Self.partPrepare, keySha256: nil, escrowConfirmed: false,
+                                offlineCopyConfirmed: false, ownerResetConfirmed: false, peripheralId: nil,
+                                hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                installAttempts: 0, installAckInferred: false, authOk: false, verifiedReported: false,
+                                reconnectOk: false, bundlingApproved: false)
+        let s = try commit(at: .p1) { s in
+            if let open = s.wizard {
+                guard open.serial == serial else { throw self.stop(.p1, "A pairing for another ring is open. Finish it first.") }
+                return
+            }
+            s.wizard = fresh
+        }
+        guard let w = s.wizard else { throw stop(.p1, Self.saveFailedText) }
+        return w
+    }
+
+    /// P2: the key by the rule of v3 C "Which key the app uses", stored in the Keychain.
+    private func p2(_ serial: String) async throws -> WizardState {
+        await owner.show(step: .p2, message: "Choosing the ring's key.")
+        let info: RingInfo?
+        do {
+            info = try await server.ring(serial: serial)
+        } catch {
+            throw stop(.p2, Self.serverText(error))
+        }
+        guard let info else { throw stop(.p2, Self.unknownRingText) }
+        let stored: [UInt8]?
+        do {
+            stored = try keys.key(serial: serial)
+        } catch {
+            throw stop(.p2, "The key store on this phone cannot be read now. Unlock the phone and try again.")
+        }
+        if let stored, stored.count != 16 { throw stop(.p2, "The key stored on this phone for this ring is not 16 bytes.") }
+        let key: [UInt8]
+        if info.keyEscrowed {
+            // The app never mints. The Keychain's key if its fingerprint is the server's, else the owner's copy.
+            guard let fingerprint = info.keyFingerprint else { throw stop(.p2, "Your server holds a key for this ring but reports no fingerprint.") }
+            if let stored, KeyHash.fingerprint(key: stored, digest: digest) == fingerprint {
+                key = stored
+            } else {
+                let answer = await owner.ask(.enterExistingKey(fingerprint: fingerprint))
+                guard case .text(let text) = answer else { throw stop(.p2, "No key was entered.") }
+                guard let entered = Self.parseKey(text) else { throw stop(.p2, "That is not a key: it must be 32 hex characters.") }
+                guard KeyHash.fingerprint(key: entered, digest: digest) == fingerprint else {
+                    throw stop(.p2, "That key is not the one your server holds (its fingerprint differs).")
+                }
+                key = entered
+            }
+        } else if let stored {
+            key = stored   // escrowed at P3
+        } else {
+            do {
+                key = try keys.randomKey()
+            } catch {
+                throw stop(.p2, "The phone could not make a key.")
+            }
+            guard key.count == 16 else { throw stop(.p2, "The phone made a key of the wrong length.") }
+        }
+        do {
+            try keys.store(key: key, serial: serial)
+        } catch {
+            throw stop(.p2, "The key could not be stored on this phone.")
+        }
+        let hash = KeyHash.sha256Hex(key: key, digest: digest)
+        return try updateWizard(serial, at: .p2) { $0.keySha256 = hash }
+    }
+
+    /// P3: escrow. `PUT key` must answer 204; 409 `key_exists` stops.
+    private func p3(_ serial: String) async throws -> WizardState {
+        await owner.show(step: .p3, message: "Saving the key on your server.")
+        let key = try ringKey(serial, at: .p3)
+        do {
+            try await server.escrowKey(serial: serial, keyHex: lowercaseHex(key))
+        } catch let error as ServerError where error.status == 409 && error.code == "key_exists" {
+            throw stop(.p3, "Your server holds a different key for this ring. Nothing was sent to the ring.")
+        } catch {
+            throw stop(.p3, Self.serverText(error))
+        }
+        return try updateWizard(serial, at: .p3) { $0.escrowConfirmed = true }
+    }
+
+    /// P4: the offline copy. The key is shown as eight groups of four hex characters; the owner then types
+    /// all 32 back and they must match. A mismatch stops; the next run shows the key again.
+    private func p4(_ serial: String) async throws -> WizardState {
+        await owner.show(step: .p4, message: "Write the key down, or keep it in your password manager. You will type it back on the next page.")
+        let key = try ringKey(serial, at: .p4)
+        let hex = Array(lowercaseHex(key))
+        let groups = stride(from: 0, to: hex.count, by: 4).map { String(hex[$0 ..< $0 + 4]) }
+        guard case .yes = await owner.ask(.showKey(groups: groups)) else { throw stop(.p4, "The key was not written down.") }
+        guard case .text(let text) = await owner.ask(.enterKey) else { throw stop(.p4, "The key was not typed back.") }
+        guard Self.parseKey(text) == key else {
+            throw stop(.p4, "The key you typed does not match. Write it down again from the start of this step.")
+        }
+        return try updateWizard(serial, at: .p4) { $0.offlineCopyConfirmed = true }
+    }
+
+    /// P5: the "Ready" page; part 2 is next.
+    private func p5(_ serial: String) async throws -> WizardState {
+        await owner.show(step: .p5, message: "Ready for reset day. You need: to be at home, the ring's charger, about an hour, and the Oura app on this phone. After the key is installed the phone must reconnect to the ring. If it cannot, no way to reset a Ring 5 without a working connection is known.")
+        return try updateWizard(serial, at: .p5) { $0.part = Self.partReset }
+    }
+
+    // MARK: R1-R4: the server and the owner
+
+    private func r1to4(_ serial: String) async throws -> Phase {
+        await owner.show(step: .r1, message: "Checking your server again before the ring is touched.")
+        let key = try ringKey(serial, at: .r1)
+        try await serverChecks(serial, at: .r1, backup: true, fingerprint: KeyHash.fingerprint(key: key, digest: digest))
+
+        await owner.show(step: .r2, message: "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. From then on the ring accepts any phone in range: finish now, or set the ring up again with the Oura app.")
+        guard case .yes = await owner.ask(.confirmReset) else { throw stop(.r2, "The ring was not reset. Nothing has been changed.") }
+        try updateWizard(serial, at: .r2) { $0.ownerResetConfirmed = true }
+
+        await owner.show(step: .r3, message: "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, so that it cannot set the ring up again with its own key. Finish now, or set the ring up again with the Oura app.")
+        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.r3, "The Oura app still has Bluetooth access. Finish now, or set the ring up again with the Oura app.") }
+
+        await owner.show(step: .r4, message: "In iOS Settings, Bluetooth: tap the ring and choose Forget This Device. Finish now, or set the ring up again with the Oura app.")
+        guard case .yes = await owner.ask(.confirmForgotten) else { throw stop(.r4, "The ring was not forgotten in iOS. Finish now, or set the ring up again with the Oura app.") }
+        return .r5
+    }
+
+    // MARK: R5-R10
+
+    /// R5 and R6 on the first connection; R7's reconnect (twice at most); R8, R9 and R10 on that link.
+    private func r5to10(_ serial: String) async throws -> Phase {
+        // These flags belong to a connection sequence (G1, "R5-R8: resume at R5").
+        try updateWizard(serial, at: .r5) { w in
+            w.bondProven = false
+            w.probeClass = nil
+            w.resetEvidence = nil
+        }
+        await owner.show(step: .r5, message: "Connecting to the ring. If iOS asks to pair, tap Pair.")
+        guard let first = try await onLink(.r5, { link in try await self.r5r6(serial) }) else {
+            throw stop(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.notResetBeforeInstallText)
+        }
+        guard case .retry = first else { throw stop(.r5, Self.saveFailedText) }
+
+        // R7: the deliberate disconnect was the end of that connection.
+        await owner.show(step: .r7, message: "Checking that the phone and the ring stay paired.")
+        for attempt in 1 ... Self.bondProofAttempts {
+            await clock.sleep(ms: Self.reconnectPauseMs)
+            let end = try await onLink(.r7, { link in try await self.r7(serial, link) })
+            switch end {
+            case .next(let phase)?:
+                return phase
+            case .retry?, nil:
+                log.note("pairing", "R7 reconnect attempt \(attempt) failed")
+            }
+        }
+        throw stop(.r7, "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " Try again, or set the ring up again with the Oura app.")
+    }
+
+    /// R5's reads, bond question 1, and R6's keyless probe. `.retry` means "go on to R7".
+    private func r5r6(_ serial: String) async throws -> LinkEnd {
+        guard case .frame(let fwFrame) = try await exchange(.firmware, serial, at: .r5, accept: { $0.tag == 0x09 }),
+              let firmware = Replies.firmware(fwFrame)
+        else { throw stop(.r5, "The ring did not answer the firmware read. " + Self.notResetBeforeInstallText) }
+        guard case .frame(let serialFrame) = try await exchange(.serial, serial, at: .r5, accept: { $0.tag == 0x19 }),
+              let ringSerial = Replies.productText(serialFrame)
+        else { throw stop(.r5, "The ring did not answer the serial read. " + Self.notResetBeforeInstallText) }
+        guard ringSerial == serial else {
+            throw stop(.r5, "This is not the ring this pairing is for (its serial differs). Nothing more was sent to it.")
+        }
+        guard case .frame(let hwFrame) = try await exchange(.hardwareId, serial, at: .r5, accept: { $0.tag == 0x19 }),
+              let hardwareId = Replies.productText(hwFrame)
+        else { throw stop(.r5, "The ring did not answer the hardware read. " + Self.notResetBeforeInstallText) }
+        log.note("pairing", "R5 reads done; insufficient security seen: \(transport.lastAttErrorWasInsufficientSecurity)")
+
+        guard case .yes = await owner.ask(.pairingPromptSeen) else {
+            throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
+        }
+        try updateWizard(serial, at: .r5) { w in
+            w.promptSeen = true
+            w.hardwareId = hardwareId
+            w.firmware = firmware.firmware
+            w.bootloader = firmware.bootloader
+            w.api = firmware.api
+        }
+
+        await owner.show(step: .r6, message: "Checking that the ring is reset.")
+        let reply = try await exchange(.battery, serial, at: .r6, accept: Self.probeReply)
+        guard case .frame(let frame) = reply else {
+            throw stop(.r6, "The ring did not answer the reset check. " + Self.notResetBeforeInstallText)
+        }
+        let probe = ProbeClass.classify(frame)
+        log.note("pairing", "R6 probe: \(probe.rawValue)")
+        try updateWizard(serial, at: .r6) { $0.probeClass = probe.rawValue }
+        switch probe {
+        case .keyed:
+            throw stop(.r6, Self.keyedText)
+        case .other:
+            throw stop(.r6, "The ring answered the reset check with something this app does not know (\(Self.hex(frame.encoded()))). Nothing more was sent to the ring.")
+        case .battery where keyedProbeReply != .refused:
+            throw stop(.r6, Self.ambiguousBatteryText)
+        case .r02, .battery:
+            return .retry
+        }
+    }
+
+    /// One attempt of R7's step 2: the firmware reply within 5 s, then bond question 2. Then R7's read-only
+    /// probes and R8 to R10 on the same link.
+    private func r7(_ serial: String, _ link: RingLink) async throws -> LinkEnd {
+        guard case .frame(let frame) = try await exchange(.firmware, serial, at: .r7, accept: { $0.tag == 0x09 }),
+              Replies.firmware(frame) != nil
+        else { return .retry }
+        switch await owner.ask(.pairingPromptSeenAgain) {
+        case .no:
+            break
+        case .yes:
+            throw stop(.r7, "iOS asked to pair again, so the phone and the ring did not keep their pairing. The pairing stops before the key is installed. " + Self.notResetBeforeInstallText)
+        default:
+            throw stop(.r7, "The question was not answered. " + Self.notResetBeforeInstallText)
+        }
+        try updateWizard(serial, at: .r7) { $0.bondProven = true }
+        for command in [Command.featureStatus(feature: 0x05), .featureStatus(feature: 0x02), .capabilities(page: 0x00), .capabilities(page: 0x01)] {
+            switch try await exchange(command, serial, at: .r7, timeoutMs: Self.readOnlyProbeTimeoutMs, accept: { $0.tag == 0x2f }) {
+            case .frame(let reply): log.note("pairing", "R7 read-only probe: reply of \(reply.payload.count) bytes")
+            case .timeout: log.note("pairing", "R7 read-only probe: no reply")
+            case .lost: throw stop(.r7, "The link to the ring was lost. " + Self.notResetBeforeInstallText + " Try again.")
+            }
+        }
+        return .next(try await installChain(serial, link))
+    }
+
+    /// R8, R9 and what R9's outcome leads to, on one link (a1 G1-2).
+    private func installChain(_ serial: String, _ link: RingLink) async throws -> Phase {
+        while true {
+            try await r8(serial)
+            switch try await r9(serial, link) {
+            case .acked:
+                try await r10(serial)
+                return .r11
+            case .lost:
+                return .unknownInstall   // reconnect, then the probe decides
+            case .silent:
+                if try await unknownProbe(serial) {
+                    try await r10(serial)
+                    return .r11
+                }
+                // The ring is still reset: R8 again, while install_attempts is below 2.
+            }
+        }
+    }
+
+    /// R8: the last checks, immediately before the install.
+    private func r8(_ serial: String) async throws {
+        await owner.show(step: .r8, message: "Last checks before the key is installed. If the phone cannot reconnect to the ring after the install, no way to reset a Ring 5 without a working connection is known.")
+        let w = try wizard(serial, at: .r8)
+        // Not in the design's list: R12 copies `peripheral_id` into the ring's entry and RingCore cannot read
+        // it from the transport, so the app must have recorded it before the ring is changed.
+        guard w.peripheralId != nil else {
+            throw stop(.r8, "This app did not record which Bluetooth device the ring is. Nothing more was sent to the ring.")
+        }
+        guard w.installAttempts < Self.maxInstalls else { throw stop(.r8, Self.twoInstallsText) }
+        let reply = try await exchange(.battery, serial, at: .r8, accept: Self.probeReply)
+        guard case .frame(let frame) = reply else {
+            throw stop(.r8, "The ring did not answer the reset check. " + Self.notResetBeforeInstallText + " Try again.")
+        }
+        let probe = ProbeClass.classify(frame)
+        log.note("pairing", "R8 probe: \(probe.rawValue)")
+        if probe == .keyed {
+            try updateWizard(serial, at: .r8) { $0.probeClass = probe.rawValue }
+            throw stop(.r8, Self.keyedText)
+        }
+        guard let evidence = evidence(probe), probe.rawValue == w.probeClass else {
+            throw stop(.r8, "The ring answered the reset check differently from a moment ago (\(Self.hex(frame.encoded()))). Nothing more was sent to the ring.")
+        }
+        let key = try ringKey(serial, at: .r8)
+        try await serverChecks(serial, at: .r8, backup: false, fingerprint: KeyHash.fingerprint(key: key, digest: digest))
+        try updateWizard(serial, at: .r8) { $0.resetEvidence = evidence }
+    }
+
+    /// R9: persist "sent" and the attempt, then send `24 10 <key>` and wait 5 s.
+    private func r9(_ serial: String, _ link: RingLink) async throws -> InstallReply {
+        await owner.show(step: .r9, message: "Installing the key.")
+        let key = try ringKey(serial, at: .r9)
+        try updateWizard(serial, at: .r9) { w in
+            w.installState = .sent
+            w.installAttempts += 1
+        }
+        let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, accept: { frame in
+            frame.tag == 0x25 || (frame.tag == 0x2f && frame.payload.first == 0x2f)
+        })
+        switch reply {
+        case .frame(let frame) where frame.tag == 0x25 && frame.payload == [0x00]:
+            log.note("pairing", "R9 install acknowledged")
+            try updateWizard(serial, at: .r9) { $0.installState = .acked }
+            return .acked
+        case .frame:
+            log.note("pairing", "R9 install refused")
+            try updateWizard(serial, at: .r9) { $0.installState = .refused }
+            throw stop(.r9, Self.refusedText)
+        case .timeout, .lost:
+            try updateWizard(serial, at: .r9) { $0.installState = .unknown }
+            let lost: Bool
+            if case .lost = reply { lost = true } else { lost = link.isLost }
+            log.note("pairing", "R9 install unknown (\(lost ? "link lost" : "no reply"))")
+            return lost ? .lost : .silent
+        }
+    }
+
+    /// The "unknown" outcome of R9 on a fresh connection: on launch "sent" is "unknown" (G1), and a lost link
+    /// is reconnected. Then the keyless probe decides.
+    private func unknownInstall(_ serial: String) async throws -> Phase {
+        await owner.show(step: .r9, message: "Checking whether the key arrived.")
+        try updateWizard(serial, at: .r9) { w in
+            if w.installState == .sent { w.installState = .unknown }
+        }
+        guard case .next(let phase)? = try await onLink(.r9, { link -> LinkEnd in
+            if try await self.unknownProbe(serial) {
+                try await self.r10(serial)
+                return .next(.r11)
+            }
+            return .next(try await self.installChain(serial, link))
+        }) else {
+            throw stop(.r9, "The phone could not connect to the ring to check whether the key arrived. Put the ring next to the phone and try again.")
+        }
+        return phase
+    }
+
+    /// The keyless probe after a lost install (a1 G1-2). True when the ring now holds a key: `install_state`
+    /// is set to "acked" with `install_ack_inferred`. False when it is still reset and another install may be
+    /// sent. Anything else stops.
+    private func unknownProbe(_ serial: String) async throws -> Bool {
+        let reply = try await exchange(.battery, serial, at: .r9, accept: Self.probeReply)
+        guard case .frame(let frame) = reply else {
+            throw stop(.r9, "The ring did not answer the check whether the key arrived. Put the ring next to the phone and try again.")
+        }
+        let probe = ProbeClass.classify(frame)
+        log.note("pairing", "R9 probe after a lost install: \(probe.rawValue)")
+        if probe == .keyed {
+            try updateWizard(serial, at: .r9) { w in
+                w.installState = .acked
+                w.installAckInferred = true
+            }
+            return true
+        }
+        guard evidence(probe) != nil else {
+            throw stop(.r9, "The ring answered the check whether the key arrived with something this app cannot read (\(Self.hex(frame.encoded()))). Nothing more was sent to the ring.")
+        }
+        guard try wizard(serial, at: .r9).installAttempts < Self.maxInstalls else { throw stop(.r9, Self.twoInstallsText) }
+        return false
+    }
+
+    /// R10 on the install's link: the nonce, the block; result 00 sets `auth_ok`.
+    private func r10(_ serial: String) async throws {
+        await owner.show(step: .r10, message: "Checking the key.")
+        try await authenticate(serial, at: .r10, failureText: "The link to the ring was lost while the key was checked. Put the ring next to the phone and tap Retry.")
+        try updateWizard(serial, at: .r10) { $0.authOk = true }
+    }
+
+    /// R10 resumed: its own connection.
+    private func r10Again(_ serial: String) async throws -> Phase {
+        guard try await onLink(.r10, { _ -> LinkEnd in
+            try await self.r10(serial)
+            return .next(.r11)
+        }) != nil else {
+            throw stop(.r10, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
+        }
+        return .r11
+    }
+
+    // MARK: R11
+
+    /// R11: `PUT key/verified`. Not required for R12; `retryPending` retries it until 204.
+    private func r11(_ serial: String) async throws -> Phase {
+        await owner.show(step: .r11, message: "Telling your server that the ring accepted the key.")
+        let w = try wizard(serial, at: .r11)
+        if !w.verifiedReported, let hash = w.keySha256 {
+            do {
+                try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: w.offlineCopyConfirmed)
+                try commit(at: .r11) { s in Self.markVerified(&s, serial: serial) }
+            } catch let halt as Halt {
+                throw halt
+            } catch {
+                log.note("pairing", "R11 not confirmed (\(Self.describeServer(error))); verification pending")
+            }
+        }
+        return w.reconnectOk ? .r13 : .r12
+    }
+
+    // MARK: R12-R15
+
+    /// R12, the reconnect test, then R13 to R15 on the same link.
+    private func r12to15(_ serial: String) async throws -> Phase {
+        await owner.show(step: .r12, message: "Reconnecting to the ring. This takes about a minute.")
+        guard try wizard(serial, at: .r12).peripheralId != nil else {
+            throw stop(.r12, "This app did not record which Bluetooth device the ring is.")
+        }
+        // "Disconnect, wait 5 s, connect": the install's connection ended before R11.
+        await clock.sleep(ms: Self.reconnectPauseMs)
+        guard case .next(let phase)? = try await onLink(.r12, { link -> LinkEnd in
+            try await self.r12(serial, link)
+            return .next(try await self.r13to15(serial, link))
+        }) else {
+            throw stop(.r12, Self.reconnectFailureText)
+        }
+        return phase
+    }
+
+    /// R12 on its link: authenticate (00), `0c 00` gives a battery reply, hold the link 30 s. On success the
+    /// ring's entry is created and `reconnect_ok` set, in one commit (a1 G1-2, C3-G3, C3-G6).
+    private func r12(_ serial: String, _ link: RingLink) async throws {
+        try await authenticate(serial, at: .r12, failureText: Self.reconnectFailureText)
+        switch try await exchange(.battery, serial, at: .r12, accept: Self.batteryReply) {
+        case .frame(let frame):
+            try latchOnRefusal(frame, serial, at: .r12)
+            guard Replies.battery(frame, atMs: clock.nowMs()) != nil else { throw stop(.r12, Self.reconnectFailureText) }
+        case .timeout, .lost:
+            throw stop(.r12, Self.reconnectFailureText)
+        }
+        guard try await quiet(serial, link, ms: Self.holdMs, at: .r12) else { throw stop(.r12, Self.reconnectFailureText) }
+        let now = clock.nowMs()
+        try commit(at: .r12) { s in
+            guard var w = s.wizard, w.serial == serial, let peripheralId = w.peripheralId else {
+                throw self.stop(.r12, Self.saveFailedText)
+            }
+            s.rings[serial] = RingState(
+                peripheralId: peripheralId, hardwareId: w.hardwareId, firmware: w.firmware, bootloader: w.bootloader,
+                api: w.api, cursorMs: 0, marker: nil, fetchBackMs: 0, ffAtTop: false, clockRecordKnown: false,
+                ownClockMissed: false, replaying: false, unreachableSuspected: false, lastEvidenceMs: now,
+                lastNewDataMs: 0, lastDrainMs: 0, nextAttemptMs: 0, retryStep: 0, damagedStreak: 0,
+                authFailStreak: 0, registrationPending: true, verificationPending: !w.verifiedReported)
+            w.reconnectOk = true
+            s.wizard = w
+        }
+        log.note("pairing", "R12 reconnect test passed; ring entry created")
+    }
+
+    /// R13 resumed: its own connection, authenticated, then R13 to R15.
+    private func r13to15Again(_ serial: String) async throws -> Phase {
+        guard case .next(let phase)? = try await onLink(.r13, { link -> LinkEnd in
+            try await self.authenticate(serial, at: .r13, failureText: "The link to the ring was lost. Put the ring next to the phone and tap Retry.")
+            return .next(try await self.r13to15(serial, link))
+        }) else {
+            throw stop(.r13, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
+        }
+        return phase
+    }
+
+    /// R13 (daytime heart rate automatic; the bundling probe, and `2f 02 03 01` only under G3's rule), R14
+    /// (`12 09`, `0c 00`) and R15 (registration) on an authenticated link.
+    private func r13to15(_ serial: String, _ link: RingLink) async throws -> Phase {
+        let lostText = "The link to the ring was lost. Put the ring next to the phone and tap Retry."
+        await owner.show(step: .r13, message: "Setting up the ring.")
+        switch try await exchange(.daytimeHeartRateAuto, serial, at: .r13, accept: Self.replyTagged(0x23)) {
+        case .frame(let frame):
+            try latchOnRefusal(frame, serial, at: .r13)
+            log.note("pairing", "R13 daytime heart rate: status \(frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none")")
+        case .timeout: log.note("pairing", "R13 daytime heart rate: no reply")
+        case .lost: throw stop(.r13, lostText)
+        }
+        switch try await exchange(.featureStatus(feature: 0x05), serial, at: .r13, accept: Self.replyTagged(0x21)) {
+        case .frame(let frame):
+            try latchOnRefusal(frame, serial, at: .r13)
+            if Self.bundlingShowsOff(frame) { try await offerBundling(serial, lostText: lostText) }
+        case .timeout: log.note("pairing", "R13 bundling probe: no reply")
+        case .lost: throw stop(.r13, lostText)
+        }
+
+        await owner.show(step: .r14, message: "Setting the ring's clock.")
+        link.dropNotifications()
+        do {
+            try await sender.send(.setClock(unixSeconds: clock.nowMs() / 1000, tzByte: 0), context: try context(serial, at: .r14))
+        } catch is GuardError {
+            throw latch(serial, at: .r14, reason: "guard refused a frame")
+        } catch let halt as Halt {
+            throw halt
+        } catch {
+            throw stop(.r14, lostText)
+        }
+        guard try await quiet(serial, link, ms: Self.clockSettleMs, at: .r14) else { throw stop(.r14, lostText) }
+        switch try await exchange(.battery, serial, at: .r14, accept: Self.batteryReply) {
+        case .frame(let frame): try latchOnRefusal(frame, serial, at: .r14)
+        case .timeout: log.note("pairing", "R14 battery: no reply")
+        case .lost: throw stop(.r14, lostText)
+        }
+
+        await owner.show(step: .r15, message: "Registering the ring with your server.")
+        if try await register(serial, at: .r15) {
+            log.note("pairing", "R15 registered")
+        } else {
+            log.note("pairing", "R15 not registered; registration pending")
+        }
+        return .r16   // the link ends here: disconnect and the end of its reader, before R16 (a14 G-6)
+    }
+
+    /// The owner approves `2f 02 03 01` on a page that names it (G3), once; the approval is persisted.
+    private func offerBundling(_ serial: String, lostText: String) async throws {
+        if !(try wizard(serial, at: .r13).bundlingApproved) {
+            guard case .yes = await owner.ask(.approveBundling) else {
+                log.note("pairing", "R13 bundling left off by the owner")
+                return
+            }
+            try updateWizard(serial, at: .r13) { $0.bundlingApproved = true }
+        }
+        switch try await exchange(.setBundlingOn, serial, at: .r13, accept: Self.replyTagged(0x04)) {
+        case .frame(let frame):
+            try latchOnRefusal(frame, serial, at: .r13)
+            log.note("pairing", "R13 bundling set")
+        case .timeout: log.note("pairing", "R13 bundling: no reply")
+        case .lost: throw stop(.r13, lostText)
+        }
+    }
+
+    /// R15 (and its retry): `PUT rings/{serial}` with the ring's attributes and the sanitised zone. A 200
+    /// clears `registration_pending`; any failure leaves it set (a1 G1-2). False when not registered.
+    private func register(_ serial: String, at step: PairingStep) async throws -> Bool {
+        guard let ring = try current(at: step).rings[serial] else { return false }
+        let zone = zone.current()
+        do {
+            _ = try await server.register(serial: serial, hardwareId: ring.hardwareId, firmware: ring.firmware,
+                                          bootloader: ring.bootloader, api: ring.api,
+                                          tz: ZoneName.sanitised(zone.name), utcOffsetSeconds: zone.utcOffsetSeconds)
+        } catch {
+            log.note("pairing", "registration failed (\(Self.describeServer(error)))")
+            return false
+        }
+        try commit(at: step) { s in
+            guard var r = s.rings[serial] else { return }
+            r.registrationPending = false
+            s.rings[serial] = r
+        }
+        return true
+    }
+
+    // MARK: R16, R17
+
+    /// R16: the first drain, run by the engine from START with no connection or reader of the wizard's
+    /// (a14 G-6). The gate is released at once after it (amendment 15 G-5).
+    private func r16(_ serial: String) async throws -> Phase {
+        if let latch = try current(at: .r16).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        await owner.show(step: .r16, message: "Reading the ring for the first time.")
+        let outcome = await drain.runSession(serial: serial, fromPairing: true)
+        gate.leavePairing()
+        log.note("pairing", "R16 session: \(DrainEngine.describe(outcome))")
+        switch outcome {
+        case .ok:
+            lock.withLock { _ = r16Retry.remove(serial) }
+            return .r17
+        case .latched(let reason):
+            lock.withLock { _ = r16Retry.insert(serial) }
+            throw Halt(.latched(reason: reason))
+        case .skipped, .error:
+            lock.withLock { _ = r16Retry.insert(serial) }
+            throw stop(.r16, "The first reading of the ring did not finish. The key is installed; put the ring next to the phone and tap Retry. The phone will also read the ring by itself.")
+        }
+    }
+
+    /// R17: the closing page, then the wizard is cleared.
+    private func r17(_ serial: String) async throws -> PairingOutcome {
+        gate.leavePairing()
+        await owner.show(step: .r17, message: "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access, or it may set the ring up again with its own key.")
+        try commit(at: .r17) { s in
+            if s.wizard?.serial == serial { s.wizard = nil }
+        }
+        log.note("pairing", "finished")
+        return .finished
+    }
+
+    // MARK: Retries without the ring
+
+    private func retryPendingNow(_ serial: String) async {
+        guard let s = try? state.read() else { return }
+        let open = s.wizard?.serial == serial ? s.wizard : nil
+        let wizardWaits = open.map { $0.authOk && !$0.verifiedReported } ?? false
+        if wizardWaits || s.rings[serial]?.verificationPending == true {
+            let hash: String? = open?.keySha256 ?? (try? keys.key(serial: serial)).flatMap { key in
+                key.map { KeyHash.sha256Hex(key: $0, digest: digest) }
+            }
+            if let hash {
+                do {
+                    // The offline copy is confirmed before any install (P4), so a ring entry implies it.
+                    try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: open?.offlineCopyConfirmed ?? true)
+                    _ = try? state.update { s in Self.markVerified(&s, serial: serial) }
+                    log.note("pairing", "verification confirmed")
+                } catch {
+                    log.note("pairing", "verification still pending (\(Self.describeServer(error)))")
+                }
+            }
+        }
+        if (try? state.read().rings[serial]?.registrationPending) == true {
+            _ = try? await register(serial, at: .r15)
+        }
+    }
+
+    /// After a 204 of `PUT key/verified`: the ring no longer waits for it, nor does an open wizard.
+    private static func markVerified(_ s: inout AppState, serial: String) {
+        if var r = s.rings[serial] {
+            r.verificationPending = false
+            s.rings[serial] = r
+        }
+        if var w = s.wizard, w.serial == serial, w.authOk {
+            w.verifiedReported = true
+            s.wizard = w
+        }
+    }
+
+    // MARK: Authentication
+
+    /// The nonce and the block (v3 G "Replies used below"). 00 returns. Another result latches; at R10 it also
+    /// sets `install_state` "refused", so that nothing authenticates again and "Start over" leads to R2
+    /// (a1 G1-2). No result (silence, or the link lost) counts: the second in a row latches, the first stops
+    /// with `failureText`. A nonce that does not come, or comes with another length, stops and is not counted.
+    private func authenticate(_ serial: String, at step: PairingStep, failureText: String) async throws {
+        let key = try ringKey(serial, at: step)
+        guard case .frame(let nonceFrame) = try await exchange(.nonce, serial, at: step, accept: Self.replyTagged(0x2c)) else {
+            throw stop(step, failureText)
+        }
+        guard nonceFrame.payload.count == 16 else { throw stop(step, "The ring sent a reply this app cannot use. Tap Retry.") }
+        let block: [UInt8]
+        do {
+            block = try Auth.block(nonce: Array(nonceFrame.payload.dropFirst()), key: key, cipher: cipher)
+        } catch {
+            throw stop(step, "The phone could not compute the authentication.")
+        }
+        let reply = try await exchange(.authenticate(block: block), serial, at: step, accept: { frame in
+            frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2e
+        })
+        guard case .frame(let frame) = reply else {
+            let failures: Int = lock.withLock {
+                let n = authFailures[serial, default: 0] + 1
+                authFailures[serial] = n >= Self.authFailuresToLatch ? 0 : n
+                return n
+            }
+            log.note("pairing", "\(step.rawValue) authentication: no result (\(failures) in a row)")
+            if failures >= Self.authFailuresToLatch {
+                throw latch(serial, at: step, reason: "authentication failed twice without a result")
+            }
+            throw stop(step, failureText)
+        }
+        let result = frame.payload[1]
+        guard result == 0x00 else {
+            log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
+            throw latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))", refuseInstall: step == .r10)
+        }
+        lock.withLock { authFailures[serial] = 0 }
+    }
+
+    // MARK: Links and replies
+
+    /// Opens one connection, runs `body` on it, then disconnects and ends the reader (`RingLink`). Nil when
+    /// the connect failed or timed out. Refuses to connect while the sync latch is set.
+    private func onLink<T: Sendable>(_ step: PairingStep, _ body: (RingLink) async throws -> T) async throws -> T? {
+        if let latch = try current(at: step).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        let opened = await RingLink.withConnection(transport: transport, clock: clock, connectTimeoutMs: Self.connectTimeoutMs,
+                                                   sender: sender) { link -> Result<T, Halt> in
+            do {
+                return .success(try await body(link))
+            } catch let halt as Halt {
+                return .failure(halt)
+            } catch {
+                return .failure(Halt(.stopped(at: step, reason: Self.saveFailedText)))
+            }
+        }
+        switch opened {
+        case .ran(let result): return try result.get()
+        case .connectFailed, .connectTimedOut:
+            log.note("pairing", "\(step.rawValue) connect failed")
+            return nil
+        }
+    }
+
+    /// Sends `command` in the wizard's context and waits for a reply `accept` takes. A guard refusal latches
+    /// (G3: the sender throws, the latch is set).
+    private func exchange(_ command: Command, _ serial: String, at step: PairingStep, timeoutMs: UInt64 = PairingFlow.replyTimeoutMs,
+                          accept: @escaping @Sendable (Frame) -> Bool) async throws -> Reply {
+        let context = try context(serial, at: step)
+        do {
+            return .frame(try await sender.request(command, context: context, timeoutMs: timeoutMs, accept: accept))
+        } catch is GuardError {
+            throw latch(serial, at: step, reason: "guard refused a frame")
+        } catch LinkError.timeout {
+            return .timeout
+        } catch {
+            return .lost
+        }
+    }
+
+    /// The wizard's send context: in pairing, with the wizard state as last committed.
+    private func context(_ serial: String, at step: PairingStep) throws -> SendContext {
+        SendContext(inPairing: true, wizard: try wizard(serial, at: step))
+    }
+
+    /// Waits `ms` on the link. False when the link is lost. A refusal (`2f 02 2f xx`, xx not 00) latches: it
+    /// can only come after authentication here.
+    private func quiet(_ serial: String, _ link: RingLink, ms: UInt64, at step: PairingStep) async throws -> Bool {
+        let timer = link.arm(afterMs: ms)
+        defer { link.disarm(timer) }
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                for frame in DrainEngine.replyFrames(bytes) { try latchOnRefusal(frame, serial, at: step) }
+            case .timeout(let id) where id == timer:
+                return true
+            case .lost:
+                return false
+            default:
+                continue
+            }
+        }
+    }
+
+    /// After authentication, a `2f 02 2f xx` reply with xx not 00 sets the latch (G3).
+    private func latchOnRefusal(_ frame: Frame, _ serial: String, at step: PairingStep) throws {
+        guard frame.tag == 0x2f, frame.payload.count == 2, frame.payload[0] == 0x2f, frame.payload[1] != 0x00 else { return }
+        throw latch(serial, at: step, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
+    }
+
+    /// Sets the sync latch (and, for a failed R10, `install_state` "refused") in one commit and notifies.
+    private func latch(_ serial: String, at step: PairingStep, reason: String, refuseInstall: Bool = false) -> Halt {
+        let now = clock.nowMs()
+        do {
+            try state.update { s in
+                s.syncLatch = Pause(reason: reason, atMs: now)
+                if refuseInstall, var w = s.wizard, w.serial == serial {
+                    w.installState = .refused
+                    s.wizard = w
+                }
+            }
+        } catch {
+            return stop(step, Self.saveFailedText)
+        }
+        notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(reason). Open the app to see why.")
+        log.note("pairing", "latched at \(step.rawValue)")
+        return Halt(.latched(reason: reason))
+    }
+
+    /// A reply to the keyless probe: a 0x0d frame, a `2f … 2f` status, or a frame of any tag other than 0x2f
+    /// (classified `OTHER`). A 0x2f reply to another 0x2f command is not taken for it.
+    static let probeReply: @Sendable (Frame) -> Bool = { frame in
+        frame.tag == 0x0d || frame.tag != 0x2f || frame.payload.first == 0x2f
+    }
+
+    /// A battery reply, or a refusal.
+    static let batteryReply: @Sendable (Frame) -> Bool = { frame in
+        frame.tag == 0x0d || (frame.tag == 0x2f && frame.payload.first == 0x2f)
+    }
+
+    /// A 0x2f reply whose payload starts with `first`, or a refusal.
+    static func replyTagged(_ first: UInt8) -> @Sendable (Frame) -> Bool {
+        { frame in frame.tag == 0x2f && (frame.payload.first == first || frame.payload.first == 0x2f) }
+    }
+
+    /// The bundling probe's reply shows bundling off. The layout is unmeasured [M 5] (v3: feature [1], mode
+    /// [2], status [3], state [4]); until it is measured only a reply for feature 05 whose mode, status and
+    /// state bytes are all 00 counts as off, so `2f 02 03 01` is offered as rarely as the reply allows.
+    static func bundlingShowsOff(_ frame: Frame) -> Bool {
+        let p = frame.payload
+        return frame.tag == 0x2f && p.count >= 5 && p[0] == 0x21 && p[1] == 0x05 && p[2] == 0 && p[3] == 0 && p[4] == 0
+    }
+
+    /// Evidence A or B for a probe class (a1 G1-1); nil when the class is no evidence of a reset.
+    private func evidence(_ probe: ProbeClass) -> String? {
+        switch probe {
+        case .r02: return "A"
+        case .battery where keyedProbeReply == .refused: return "B"
+        default: return nil
+        }
+    }
+
+    // MARK: State
+
+    /// One commit through `StateStore.update`. A `Halt` thrown by `body` passes; any other error stops.
+    @discardableResult
+    private func commit(at step: PairingStep, _ body: (inout AppState) throws -> Void) throws -> AppState {
+        do {
+            return try state.update(body)
+        } catch let halt as Halt {
+            throw halt
+        } catch {
+            throw stop(step, Self.saveFailedText)
+        }
+    }
+
+    /// One commit of the wizard's own fields; the wizard must be open for `serial`.
+    @discardableResult
+    private func updateWizard(_ serial: String, at step: PairingStep, _ change: (inout WizardState) -> Void) throws -> WizardState {
+        let s = try commit(at: step) { s in
+            guard var w = s.wizard, w.serial == serial else { throw self.stop(step, "The pairing was closed.") }
+            change(&w)
+            s.wizard = w
+        }
+        guard let w = s.wizard else { throw stop(step, "The pairing was closed.") }
+        return w
+    }
+
+    private func current(at step: PairingStep) throws -> AppState {
+        do {
+            return try state.read()
+        } catch {
+            throw stop(step, "The app's state cannot be read now. Unlock the phone and try again.")
+        }
+    }
+
+    /// The open wizard for `serial`, or nil when none is open.
+    private func openWizard(_ serial: String, at step: PairingStep) throws -> WizardState? {
+        guard let w = try current(at: step).wizard else { return nil }
+        guard w.serial == serial else { throw stop(step, "A pairing for another ring is open. Finish it first.") }
+        return w
+    }
+
+    private func wizard(_ serial: String, at step: PairingStep) throws -> WizardState {
+        guard let w = try openWizard(serial, at: step) else { throw stop(step, "The pairing was closed.") }
+        return w
+    }
+
+    /// The key in the Keychain for `serial`: 16 bytes whose SHA-256 is the wizard's `key_sha256`.
+    private func ringKey(_ serial: String, at step: PairingStep) throws -> [UInt8] {
+        let w = try wizard(serial, at: step)
+        let key: [UInt8]?
+        do {
+            key = try keys.key(serial: serial)
+        } catch {
+            throw stop(step, "The key store on this phone cannot be read now. Unlock the phone and try again.")
+        }
+        guard let key, key.count == 16, w.keySha256 == KeyHash.sha256Hex(key: key, digest: digest) else {
+            throw stop(step, "The key on this phone is not the one chosen for this ring.")
+        }
+        return key
+    }
+
+    // MARK: Server checks
+
+    /// P1, R1 and R8: role "live"; no other ring "registered"; this ring "authorised"; with `backup`, a backup
+    /// under 48 hours old by the server's clock; with `fingerprint`, the server holds a key with exactly it.
+    private func serverChecks(_ serial: String, at step: PairingStep, backup: Bool, fingerprint: String?) async throws {
+        let status: ServerStatus
+        do {
+            status = try await server.status()
+        } catch {
+            throw stop(step, Self.serverText(error))
+        }
+        guard status.role == "live" else {
+            throw stop(step, "This server is not your live server (its role is \(status.role)).")
+        }
+        guard !status.rings.contains(where: { $0.serial != serial && $0.state == "registered" }) else {
+            throw stop(step, "Another ring is registered on your server. End its ownership first.")
+        }
+        if backup {
+            guard let ok = status.backupLastOkMs else { throw stop(step, "Your server has no successful backup. Run a backup first.") }
+            guard status.serverTimeMs < saturatingAdd(ok, Self.backupMaxAgeMs) else {
+                throw stop(step, "Your server's last backup is more than 48 hours old. Run a backup first.")
+            }
+        }
+        let ring: RingInfo?
+        do {
+            ring = try await server.ring(serial: serial)
+        } catch {
+            throw stop(step, Self.serverText(error))
+        }
+        guard let ring else { throw stop(step, Self.unknownRingText) }
+        guard ring.state == "authorised" else {
+            throw stop(step, "This ring is \(ring.state) on your server, not authorised for a new pairing.")
+        }
+        if let fingerprint {
+            guard ring.keyEscrowed, ring.keyFingerprint == fingerprint else {
+                throw stop(step, "Your server does not hold this phone's key for the ring (the fingerprints differ).")
+            }
+        }
+    }
+
+    static let unknownRingText = "This ring is not authorised on your server. Run `cli ring authorise` with its serial first."
+
+    /// The page text for a failed server call (v3 A3's table, for the wizard's endpoints).
+    static func serverText(_ error: Error) -> String {
+        guard let e = error as? ServerError, let status = e.status else {
+            return "Your server could not be reached. Nothing was sent to the ring; try again."
+        }
+        switch (status, e.code ?? "") {
+        case (400, "bad_body"): return "The app and the server disagree (bad_body). Nothing was sent to the ring."
+        case (401, _), (403, "scope"): return "Reconnect this phone to your server. Nothing was sent to the ring."
+        case (403, let code): return "Your server refused the pairing (\(code)). Nothing was sent to the ring."
+        case (404, "unknown_ring"): return unknownRingText
+        case (409, let code): return "Your server refused the pairing (\(code)). Nothing was sent to the ring."
+        default: return "Your server answered \(status)\(e.code.map { " (\($0))" } ?? ""). Nothing was sent to the ring; try again."
+        }
+    }
+
+    static func describeServer(_ error: Error) -> String {
+        guard let e = error as? ServerError else { return "no response" }
+        return "\(e.status.map(String.init) ?? "no status") \(e.code ?? "")"
+    }
+
+    // MARK: Helpers
+
+    private func stop(_ step: PairingStep, _ reason: String) -> Halt {
+        Halt(.stopped(at: step, reason: reason))
+    }
+
+    /// 32 hex characters, upper or lower case, with any spaces or dashes between them.
+    static func parseKey(_ text: String) -> [UInt8]? {
+        let digits = text.unicodeScalars.filter { $0 != " " && $0 != "-" }
+        guard digits.count == 32 else { return nil }
+        var out: [UInt8] = []
+        var high: UInt8?
+        for scalar in digits {
+            guard let nibble = hexValue(scalar) else { return nil }
+            if let h = high {
+                out.append(h << 4 | nibble)
+                high = nil
+            } else {
+                high = nibble
+            }
+        }
+        return out
+    }
+
+    private static func hexValue(_ scalar: Unicode.Scalar) -> UInt8? {
+        switch scalar {
+        case "0" ... "9": return UInt8(scalar.value - 48)
+        case "a" ... "f": return UInt8(scalar.value - 87)
+        case "A" ... "F": return UInt8(scalar.value - 55)
+        default: return nil
+        }
+    }
+
+    static func hexByte(_ b: UInt8) -> String { DrainEngine.hexByte(b) }
+
+    /// Bytes as spaced hex pairs, for a page that shows a reply.
+    static func hex(_ bytes: [UInt8]) -> String { bytes.map(hexByte).joined(separator: " ") }
+
+    static func describe(_ outcome: PairingOutcome) -> String {
+        switch outcome {
+        case .finished: return "finished"
+        case .stopped(let step, _): return "stopped at \(step.rawValue)"
+        case .latched: return "latched"
+        }
+    }
+}
