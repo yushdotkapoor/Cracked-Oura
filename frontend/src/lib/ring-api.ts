@@ -7,7 +7,9 @@
  *
  * The shapes follow the ring design: the ring object and status response of v3 A4, with the fields
  * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2), 15 (D-1 point 7), 16 (S),
- * 17 (S) and 19 (S).
+ * 17 (S) and 19 (S). Two shapes come from a ruling of the project lead, for a server that cannot
+ * read one of its files: a key block whose four key fields are null (with a warning), and
+ * `"devices": null`.
  */
 import { ApiError, errorMessage, isAbortError, request } from '@/lib/api';
 
@@ -56,12 +58,16 @@ export interface RingDecode {
     lock_stops?: number;
 }
 
+/**
+ * The four key fields are null when the server cannot read its key file; `confirmed_copies` is then
+ * 0 and `warning` says why. Null means unknown here, never "no".
+ */
 export interface RingKey {
-    escrowed: boolean;
+    escrowed: boolean | null;
     /** 16 hex characters. */
     fingerprint: string | null;
-    verified: boolean;
-    offline_copy_confirmed: boolean;
+    verified: boolean | null;
+    offline_copy_confirmed: boolean | null;
     confirmed_copies: number;
     warning: string | null;
 }
@@ -129,8 +135,11 @@ export interface RingStatus {
     server_time_ms: number;
     rings: RingObject[];
     backup: { last_ok_at_ms: number | null };
-    /** Only for session or launch-token callers. */
-    devices?: RingUploadDevice[];
+    /**
+     * Only for session or launch-token callers: absent for a device token. Null when the server
+     * cannot read its device list.
+     */
+    devices?: RingUploadDevice[] | null;
     /** Kept copies of failed Oura imports. Absent on servers without that package. */
     import_retry?: ImportRetryStatus;
 }
@@ -240,6 +249,11 @@ function finite(value: unknown): number | null {
 function instant(value: unknown): number | null {
     const ms = finite(value);
     return ms !== null && Math.abs(ms) <= MAX_INSTANT_MS ? ms : null;
+}
+
+/** A yes or no from the server, or null (unknown) when it is anything but true or false. */
+function flag(value: unknown): boolean | null {
+    return typeof value === 'boolean' ? value : null;
 }
 
 /** Text from the server, or null when it is missing, empty or not text. */
@@ -501,24 +515,30 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
         });
     }
 
-    // Key copies
+    // Key copies. A key field that is neither true nor false is unknown (the server sends null when
+    // it cannot read its key file) and is shown as unknown, never as a "no".
     const key = fields(ring.key);
-    const copies = count(key.confirmed_copies);
+    const escrowed = flag(key.escrowed);
+    const offline = flag(key.offline_copy_confirmed);
+    const verified = flag(key.verified);
     const fingerprint = text(key.fingerprint);
     facts.push({
         id: 'key',
         label: 'Ring key',
-        value: `${nf.format(copies)} of 2 copies confirmed`,
+        value: escrowed === null || offline === null
+            ? 'Number of copies unknown'
+            : `${nf.format(count(key.confirmed_copies))} of 2 copies confirmed`,
         detail: [
-            key.escrowed === true ? 'Server copy stored' : 'No server copy',
-            key.offline_copy_confirmed === true ? 'offline copy confirmed' : 'offline copy not confirmed',
-            fingerprint ? `fingerprint ${fingerprint}` : null,
+            escrowed === null ? 'Server copy unknown' : escrowed ? 'Server copy stored' : 'No server copy',
+            offline === null ? 'offline copy unknown' : offline ? 'offline copy confirmed' : 'offline copy not confirmed',
+            fingerprint ? `fingerprint ${fingerprint}` : escrowed === null ? 'fingerprint unknown' : null,
+            verified === null ? 'proof on the ring unknown' : null,
         ].filter(Boolean).join(', '),
     });
     // The warning is the server's own sentence.
     const keyWarning = text(key.warning);
     if (keyWarning !== null) notices.push({ id: 'key-warning', tone: 'problem', text: keyWarning, verbatim: true });
-    if (state === 'registered' && key.verified !== true) {
+    if (state === 'registered' && verified === false) {
         notices.push({ id: 'key-unverified', tone: 'warning', text: 'Key not yet proven on the ring.' });
     }
 
@@ -587,12 +607,17 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
         }
     }
 
+    // The phones allowed to upload, for the owner only. No key (a device token's view): no line.
+    // Null, or anything else that is not a list: the server could not read the list, which is not
+    // the same as an empty one.
     let devices: RingFact | null = null;
     if (Array.isArray(status.devices)) {
         const active = status.devices
             .filter(d => typeof d === 'object' && d !== null && !d.revoked && text(d.name) !== null)
             .map(d => d.name);
         devices = { id: 'devices', label: 'Devices allowed to upload', value: active.length ? active.join(', ') : 'None' };
+    } else if (status.devices !== undefined) {
+        devices = { id: 'devices', label: 'Devices allowed to upload', value: 'The device list cannot be read.' };
     }
 
     return {

@@ -34,6 +34,20 @@ export const KEY_SAFE: RingKey = {
     warning: null,
 };
 
+/**
+ * The key block of a server that cannot read its key file (a ruling of the project lead): the four
+ * key fields null, no confirmed copy, and a warning. The warning's words are the server's; these are
+ * invented.
+ */
+export const KEY_UNREADABLE: RingKey = {
+    escrowed: null,
+    fingerprint: null,
+    verified: null,
+    offline_copy_confirmed: null,
+    confirmed_copies: 0,
+    warning: 'The ring key file could not be read, so the key copies cannot be checked.',
+};
+
 /** An authorised serial the app has not registered: every nullable field is null. */
 export const RING_NULLS: RingObject = {
     serial: 'SYNTH0000001',
@@ -156,6 +170,9 @@ export function statusWith(rings: RingObject[], extra: Partial<RingStatus> = {})
 
 /** The route answers and no serial is authorised. */
 export const STATUS_NO_RINGS: RingStatus = statusWith([], { backup: { last_ok_at_ms: null }, devices: [] });
+
+/** A server that can read neither its key file nor its device list. */
+export const STATUS_UNREADABLE: RingStatus = statusWith([{ ...RING_HEALTHY, key: KEY_UNREADABLE }], { devices: null });
 
 /** Every nullable field null, and the optional top-level keys absent (as a device-token caller sees it). */
 export const STATUS_NULLS: RingStatus = {

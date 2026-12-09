@@ -679,6 +679,84 @@ describe('the 36-hour warning', () => {
     });
 });
 
+// -----------------------------------------------------------------------------
+// A server that cannot read one of its files (ruling of the project lead)
+// -----------------------------------------------------------------------------
+
+describe('a key file or device list the server cannot read', () => {
+    const UNKNOWN_DETAIL = 'Server copy unknown, offline copy unknown, fingerprint unknown, proof on the ring unknown';
+    const SAYS_NO = /No server copy|not confirmed|not yet proven|copies confirmed|Key not/;
+
+    test('an unreadable key block: the warning is the server\'s text, and every key field is unknown', () => {
+        for (const ring of [fx.RING_HEALTHY, fx.RING_NULLS, fx.RING_ENDED]) {
+            const { view } = describeOne({ ...ring, key: fx.KEY_UNREADABLE });
+            assert.deepEqual(view.notices.filter(n => n.id.startsWith('key')), [
+                { id: 'key-warning', tone: 'problem', text: fx.KEY_UNREADABLE.warning, verbatim: true },
+            ], ring.serial);
+            assert.deepEqual(fact(view.facts, 'key'), {
+                id: 'key', label: 'Ring key', value: 'Number of copies unknown', detail: UNKNOWN_DETAIL,
+            }, ring.serial);
+        }
+        // On a healthy registered ring the warning is the one line, and nothing reads as "no".
+        assert.deepEqual(ids(describeOne({ ...fx.RING_HEALTHY, key: fx.KEY_UNREADABLE }).view.notices), ['key-warning']);
+        const seen = visibleText(ready(fx.STATUS_UNREADABLE));
+        assert.ok(seen.includes(fx.KEY_UNREADABLE.warning ?? ''), seen);
+        assert.ok(seen.includes('Number of copies unknown'));
+        assert.doesNotMatch(seen, SAYS_NO);
+    });
+
+    test('the warning is drawn as it is, backticks and all', () => {
+        const warning = 'Could not read `ring_keys.json`.';
+        const out = html(ready(fx.statusWith([{ ...fx.RING_HEALTHY, key: { ...fx.KEY_UNREADABLE, warning } }])));
+        assert.ok(out.includes(warning), out);
+        assert.doesNotMatch(out, /<code/);
+    });
+
+    test('each key field that is unknown is unknown on its own; the known ones keep their words', () => {
+        const key = (patch: Record<string, unknown>) => {
+            const { view } = describeOne({ ...fx.RING_HEALTHY, key: { ...fx.KEY_SAFE, ...patch } as RingObject['key'] });
+            const f = fact(view.facts, 'key');
+            return [f.value, f.detail, ids(view.notices).join(' ')];
+        };
+        assert.deepEqual(key({ verified: null }),
+            ['2 of 2 copies confirmed', 'Server copy stored, offline copy confirmed, fingerprint 0123456789abcdef, proof on the ring unknown', '']);
+        assert.deepEqual(key({ verified: false }),
+            ['2 of 2 copies confirmed', 'Server copy stored, offline copy confirmed, fingerprint 0123456789abcdef', 'key-unverified']);
+        assert.deepEqual(key({ escrowed: null, fingerprint: null, confirmed_copies: 1 }),
+            ['Number of copies unknown', 'Server copy unknown, offline copy confirmed, fingerprint unknown', '']);
+        assert.deepEqual(key({ offline_copy_confirmed: null, confirmed_copies: 1 }),
+            ['Number of copies unknown', 'Server copy stored, offline copy unknown, fingerprint 0123456789abcdef', '']);
+        // A known "no" is still a "no".
+        assert.deepEqual(key({ escrowed: false, fingerprint: null, offline_copy_confirmed: false, confirmed_copies: 0 }),
+            ['0 of 2 copies confirmed', 'No server copy, offline copy not confirmed', '']);
+        // Text where a yes or no belongs is not a yes or no.
+        assert.deepEqual(key({ escrowed: 'yes', offline_copy_confirmed: 'true', verified: 0 }),
+            ['Number of copies unknown', 'Server copy unknown, offline copy unknown, fingerprint 0123456789abcdef, proof on the ring unknown', '']);
+    });
+
+    test('"devices": null says the list cannot be read, not that it is empty', () => {
+        const model = ringApi.describeRingStatus(fx.STATUS_UNREADABLE);
+        assert.deepEqual(model.devices, { id: 'devices', label: 'Devices allowed to upload', value: 'The device list cannot be read.' });
+        const seen = visibleText(ready(fx.STATUS_UNREADABLE));
+        assert.match(seen, /Devices allowed to upload\s+The device list cannot be read\./);
+        assert.doesNotMatch(seen, /\bNone\b/);
+        // Any other value that is not a list cannot be read either.
+        for (const devices of ['x', 0, {}, true]) {
+            assert.equal(describeOne(fx.RING_HEALTHY, { devices } as unknown as Partial<RingStatus>).model.devices?.value,
+                'The device list cannot be read.', JSON.stringify(devices));
+        }
+    });
+
+    test('a missing devices key stays as before: no device line', () => {
+        const status = fx.statusWith([fx.RING_HEALTHY]);
+        delete status.devices;
+        assert.equal(ringApi.describeRingStatus(status).devices, null);
+        assert.doesNotMatch(visibleText(ready(status)), /Devices allowed to upload|cannot be read/);
+        // An empty list is an empty list.
+        assert.equal(describeOne(fx.RING_HEALTHY, { devices: [] }).model.devices?.value, 'None');
+    });
+});
+
 describe('time formats', () => {
     test('wall clocks are shown without conversion', () => {
         assert.equal(ringApi.formatWallClock('2026-03-08T02:30:00'), '8 Mar 2026, 02:30');
@@ -917,9 +995,19 @@ describe('a response that breaks the stated shape', () => {
             assert.match(seen, /SYNTH0000000/, label);
             if (typeof replacement !== 'number') {
                 for (const text of ['Nothing uploaded yet', 'No data yet', 'Not reported yet', 'No run has finished yet', 'Not started',
-                    '0 of 2 copies confirmed', 'Never', 'No backup of the server has completed yet.']) {
+                    'Never', 'No backup of the server has completed yet.']) {
                     assert.ok(seen.includes(text), `${label}: missing "${text}"`);
                 }
+            }
+            // Key fields that are not true or false are unknown, not "no".
+            if (typeof replacement === 'boolean') {
+                assert.ok(seen.includes('0 of 2 copies confirmed'), label);
+            } else {
+                assert.ok(seen.includes('Number of copies unknown'), label);
+                assert.doesNotMatch(seen, /No server copy|not confirmed|not yet proven/, label);
+            }
+            if (replacement === null) {
+                assert.ok(seen.includes('Server copy unknown, offline copy unknown, fingerprint unknown, proof on the ring unknown'), label);
             }
             // Null is "no ring data yet"; any other kind is not a time, so no such line.
             assert.equal(seen.includes('No ring data yet'), replacement === null, label);
