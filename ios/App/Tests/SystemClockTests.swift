@@ -24,16 +24,16 @@ final class SystemClockTests: XCTestCase {
         await clock.sleep(ms: 0)
     }
 
-    func testSleepEndsWhenTheTaskIsCancelled() async {
+    func testSleepEndsWhenTheTaskIsCancelled() async throws {
         let clock = SystemClock()
         let start = clock.nowMs()
         let task = Task { await clock.sleep(ms: UInt64.max) }  // also: no overflow trap
         task.cancel()
-        await task.value
+        _ = try await value(of: task)
         XCTAssertLessThan(clock.nowMs() - start, 2000)
     }
 
-    func testAVeryLongSleepDoesNotWrapIntoAShortOne() async {
+    func testAVeryLongSleepDoesNotWrapIntoAShortOne() async throws {
         // 18,446,744,073,710 ms in nanoseconds is 448,384 more than UInt64 holds: unclamped, the sleep
         // would be over in half a millisecond.
         let clock = SystemClock()
@@ -45,7 +45,7 @@ final class SystemClockTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertFalse(done.isSet, "the sleep returned early")
         task.cancel()
-        await task.value
+        _ = try await value(of: task)
     }
 
     func testZoneNameAndOffsetAtTheGivenMoment() throws {

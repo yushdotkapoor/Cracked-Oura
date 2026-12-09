@@ -104,8 +104,20 @@ public protocol BLEDriver: AnyObject, Sendable {
 /// holds the restore identifier, and it is the only way to get a transport, so a ring has one transport
 /// (amendment 14 G-4). One transport holds the link at a time; `connect()` on another throws `busy`.
 public final class BLECentral: @unchecked Sendable {
+    /// A weak reference to a transport. It can only be read through `load(keeping:)`, so that the
+    /// transport it yields cannot die while the central's lock is held (see `locked`).
     private struct Weak {
-        weak var transport: BLETransport?
+        private weak var object: BLETransport?
+
+        init(_ transport: BLETransport? = nil) {
+            object = transport
+        }
+
+        func load(keeping alive: inout [BLETransport]) -> BLETransport? {
+            guard let transport = object else { return nil }
+            alive.append(transport)
+            return transport
+        }
     }
 
     private let driver: BLEDriver
@@ -126,24 +138,35 @@ public final class BLECentral: @unchecked Sendable {
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif
 
+    /// Runs `body` under the lock. A transport that holds the link gives it back in its deinit, which
+    /// takes this lock; so no transport may die while it is held. Reading a weak reference makes a strong
+    /// one, and if another thread drops the last outside reference meanwhile, the release of that strong
+    /// one runs the deinit. Every transport `body` reads is therefore kept in `alive`, which is let go
+    /// only here, after the lock has been given up.
+    private func locked<T>(_ body: (inout [BLETransport]) throws -> T) rethrows -> T {
+        var alive: [BLETransport] = []
+        defer { withExtendedLifetime(alive) {} }
+        return try lock.withLock { try body(&alive) }
+    }
+
     /// The transport for one ring: the same object for the same identifier (compared without regard to
     /// case) for as long as someone holds it. `peripheralId` is the ring's stored `peripheral_id`; nil only
     /// in the wizard before the ring has been seen, when `connect()` scans for the ring's service. Once
     /// the scan has found the ring, that transport is the ring's transport. `log` is used only when the
     /// transport is made here.
     public func transport(peripheralId: String?, log: Log? = nil) -> BLETransport {
-        lock.withLock {
-            byRing = byRing.filter { $0.value.transport != nil }
+        locked { alive in
+            byRing = byRing.filter { $0.value.load(keeping: &alive) != nil }
             guard let peripheralId else {
-                if let existing = scanner.transport { return existing }
+                if let existing = scanner.load(keeping: &alive) { return existing }
                 let made = BLETransport(central: self, peripheralId: nil, log: log)
-                scanner = Weak(transport: made)
+                scanner = Weak(made)
                 return made
             }
             let key = peripheralId.lowercased()
-            if let existing = byRing[key]?.transport { return existing }
+            if let existing = byRing[key]?.load(keeping: &alive) { return existing }
             let made = BLETransport(central: self, peripheralId: peripheralId, log: log)
-            byRing[key] = Weak(transport: made)
+            byRing[key] = Weak(made)
             return made
         }
     }
@@ -151,11 +174,11 @@ public final class BLECentral: @unchecked Sendable {
     /// Gives the link to `owner` and returns the number of its new attempt, unique in this central and
     /// never 0. Throws `busy` while another transport holds the link.
     func claim(_ owner: BLETransport) throws -> UInt64 {
-        try lock.withLock {
-            if let link, let holder = link.owner.transport, holder !== owner { throw BLEError.busy }
+        try locked { alive in
+            if let link, let holder = link.owner.load(keeping: &alive), holder !== owner { throw BLEError.busy }
             // A holder that no longer exists left its attempt behind; the driver's `start` resets it.
             lastAttempt += 1
-            link = (lastAttempt, Weak(transport: owner))
+            link = (lastAttempt, Weak(owner))
             return lastAttempt
         }
     }
@@ -188,19 +211,19 @@ public final class BLECentral: @unchecked Sendable {
     /// Records that the scanning transport `transport` is now the transport of ring `peripheralId`.
     /// False if another transport is already for that ring.
     func adopt(_ transport: BLETransport, peripheralId: String) -> Bool {
-        lock.withLock {
+        locked { alive in
             let key = peripheralId.lowercased()
-            if let other = byRing[key]?.transport, other !== transport { return false }
-            byRing[key] = Weak(transport: transport)
-            if scanner.transport === transport { scanner = Weak() }
+            if let other = byRing[key]?.load(keeping: &alive), other !== transport { return false }
+            byRing[key] = Weak(transport)
+            if scanner.load(keeping: &alive) === transport { scanner = Weak() }
             return true
         }
     }
 
     private func route(attempt: UInt64, event: BLEEvent) {
-        let owner: BLETransport? = lock.withLock {
+        let owner: BLETransport? = locked { alive in
             guard let link, link.attempt == attempt else { return nil }
-            return link.owner.transport
+            return link.owner.load(keeping: &alive)
         }
         owner?.handle(attempt: attempt, event: event)
     }
@@ -224,8 +247,12 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     private var stream: AsyncStream<[UInt8]>?
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var pendingWrite: CheckedContinuation<Void, Error>?
-    private var insufficientSecurity = false
-    /// True once a connection of this transport has become ready since the security record was started.
+    // The bond proof's record (see `lastAttErrorWasInsufficientSecurity`).
+    /// The first ATT error reported since the record started.
+    private var firstAttError: Int?
+    /// True once a write has succeeded on the record's connection: nothing after that is evidence.
+    private var recordClosed = false
+    /// True once a connection of this transport has become ready since the record was started.
     private var recordHasConnection = false
     /// Why an attempt ended before `connect()` had started waiting for it.
     private var earlyFailure: Error?
@@ -247,13 +274,20 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     /// by the scan once `connect()` has returned. The wizard stores it as `peripheral_id`.
     public var peripheralId: String? { lock.withLock { knownPeripheralId } }
 
-    /// True when an ATT error "insufficient authentication" or "insufficient encryption" was reported on
-    /// the way to the current (or most recent) connection or during it: what the bond proof records
-    /// (design v3 G1, "whether the first write or subscription returned" that error "before it
-    /// succeeded"). It is latched: a later ATT error of another kind does not clear it, and it survives
-    /// failed attempts, so a pairing prompt seen on one attempt is still on record when the next attempt
-    /// succeeds. The record starts afresh with the first `connect()` after a connection that was ready.
-    public var lastAttErrorWasInsufficientSecurity: Bool { lock.withLock { insufficientSecurity } }
+    /// What the bond proof records (design v3 G1): "whether the first write or subscription returned"
+    /// the ATT error "insufficient authentication" (0x05) or "insufficient encryption" (0x0f) "before it
+    /// succeeded".
+    ///
+    /// The record covers the attempts that lead to a connection, and that connection up to its first
+    /// successful write. Within it the first ATT error decides, whether it came from a refused
+    /// subscription, a refused write or a notification: no later error changes the answer, whatever its
+    /// kind, and nothing after the first successful write counts. Failed attempts do not end the record,
+    /// so a pairing prompt seen on one attempt is still on record when the next attempt succeeds. The
+    /// record starts afresh with the first `connect()` after a connection that was ready. False while no
+    /// ATT error is on record.
+    public var lastAttErrorWasInsufficientSecurity: Bool {
+        lock.withLock { firstAttError.map { RingGATT.isInsufficientSecurity(attCode: $0) } ?? false }
+    }
 
     public func connect() async throws {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
@@ -262,7 +296,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             phase = .connecting(nil)
             if recordHasConnection {
                 recordHasConnection = false
-                insufficientSecurity = false
+                firstAttError = nil
+                recordClosed = false
             }
             earlyFailure = nil
             // The stream exists before anything can arrive, so the first notification after the
@@ -362,6 +397,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
                 guard eventAttempt == attempt else { return nil }
                 defer { pendingWrite = nil }
+                if error == nil, pendingWrite != nil { recordClosed = true }
                 return pendingWrite
             }
             if let error { waiter?.resume(throwing: error) } else { waiter?.resume() }
@@ -372,8 +408,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 
     private func noteAtt(code: Int, attempt eventAttempt: UInt64) {
         lock.withLock {
-            guard eventAttempt == attempt else { return }
-            if RingGATT.isInsufficientSecurity(attCode: code) { insufficientSecurity = true }
+            guard eventAttempt == attempt, !recordClosed, firstAttError == nil else { return }
+            firstAttError = code
         }
         log?.note("ble", "att error \(code)")
     }
@@ -418,37 +454,62 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 /// the same peripheral, and looks like the new attempt failing. With it the driver (1) does not start on
 /// a peripheral until the callback of its own cancel has arrived, and (2) knows that callback for what it
 /// is and reports nothing for it.
+///
+/// The wait is bounded: a callback that has not come `limit` seconds after the cancel is taken as lost,
+/// the record is dropped and the attempt goes on. Should the callback come after all, it is then taken
+/// for the new attempt's, which fails with an error a caller retries; nothing waits for ever. Times are
+/// seconds of a monotonic clock, given by the caller.
 public struct PendingCancels: Equatable, Sendable {
-    private var waiting: Set<String> = []
-
-    public init() {}
-
-    /// The driver cancelled the connection (or pending connect) to `peripheral`. `linkExisted` is false
-    /// when the system already had it as disconnected: then no callback will come and nothing is recorded.
-    public mutating func cancelled(_ peripheral: String, linkExisted: Bool) {
-        if linkExisted { waiting.insert(peripheral) }
+    /// What a new attempt does about `peripheral`.
+    public enum Wait: Equatable, Sendable {
+        /// Go on: no callback is owed, or the one owed is overdue.
+        case no
+        /// Wait for the callback, and ask again at the given time if it has not come by then.
+        case until(TimeInterval)
     }
 
-    /// Whether a new attempt must wait before it connects to `peripheral`. `nowDisconnected` is what the
-    /// system says at this moment: a peripheral it has as disconnected owes no callback any more, so a
-    /// lost callback cannot hold the next attempt up for ever.
-    public mutating func mustWait(for peripheral: String, nowDisconnected: Bool) -> Bool {
-        if nowDisconnected {
-            waiting.remove(peripheral)
-            return false
+    /// The bound when the driver is not given another. The design sets none; this is a choice that a
+    /// measurement on the phone may change. A cancel is normally answered within a second; ten leave room
+    /// for a link whose teardown waits for the supervision timeout.
+    public static let defaultLimit: TimeInterval = 10
+
+    public let limit: TimeInterval
+    /// The peripherals whose callback is owed, with the time of the cancel.
+    private var waiting: [String: TimeInterval] = [:]
+
+    public init(limit: TimeInterval = PendingCancels.defaultLimit) {
+        self.limit = limit
+    }
+
+    /// The driver cancelled the connection (or pending connect) to `peripheral` at `now`. `linkExisted`
+    /// is false when the system already had it as disconnected: then no callback will come and nothing is
+    /// recorded.
+    public mutating func cancelled(_ peripheral: String, linkExisted: Bool, at now: TimeInterval) {
+        if linkExisted { waiting[peripheral] = now }
+    }
+
+    /// Whether a new attempt must wait, at `now`, before it connects to `peripheral`. `nowDisconnected`
+    /// is what the system says at this moment: a peripheral it has as disconnected owes no callback any
+    /// more. A callback still owed `limit` seconds after the cancel is given up on.
+    public mutating func mustWait(for peripheral: String, nowDisconnected: Bool, at now: TimeInterval) -> Wait {
+        guard let since = waiting[peripheral] else { return .no }
+        let deadline = since + limit
+        if nowDisconnected || now >= deadline {
+            waiting[peripheral] = nil
+            return .no
         }
-        return waiting.contains(peripheral)
+        return .until(deadline)
     }
 
     /// A "disconnected" callback arrived for `peripheral`. True if it answers the driver's own cancel:
     /// the driver then reports nothing and lets a waiting attempt go on.
     public mutating func disconnectArrived(_ peripheral: String) -> Bool {
-        waiting.remove(peripheral) != nil
+        waiting.removeValue(forKey: peripheral) != nil
     }
 
     /// Bluetooth went away: the system drops every link and owes no callbacks.
     public mutating func forgetAll() {
-        waiting = []
+        waiting = [:]
     }
 }
 
@@ -472,13 +533,21 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     private var writeCharacteristic: CBCharacteristic?
     private var awaitingSubscription: Set<CBUUID> = []
     private var announcedReady = false
-    private var pendingCancels = PendingCancels()
+    private var pendingCancels: PendingCancels
 
     /// `restoreIdentifier` nil turns state restoration off (unit tests on the Mac, the J test build).
+    /// `cancelLimit` bounds the wait for the callback of the driver's own cancel (`PendingCancels`).
     /// Not public: the app's one driver is the one inside `BLECentral.shared`.
-    init(restoreIdentifier: String? = RingGATT.restoreIdentifier) {
+    init(restoreIdentifier: String? = RingGATT.restoreIdentifier,
+         cancelLimit: TimeInterval = PendingCancels.defaultLimit) {
         self.restoreIdentifier = restoreIdentifier
+        self.pendingCancels = PendingCancels(limit: cancelLimit)
         super.init()
+    }
+
+    /// Seconds of a monotonic clock, for `PendingCancels`.
+    private static func now() -> TimeInterval {
+        TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
     }
 
     public func setHandler(_ handler: @escaping @Sendable (UInt64, BLEEvent) -> Void) {
@@ -536,7 +605,8 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         if let central, central.state == .poweredOn {
             if central.isScanning { central.stopScan() }
             if let peripheral {
-                pendingCancels.cancelled(peripheral.identifier.uuidString, linkExisted: peripheral.state != .disconnected)
+                pendingCancels.cancelled(peripheral.identifier.uuidString,
+                                         linkExisted: peripheral.state != .disconnected, at: Self.now())
                 central.cancelPeripheralConnection(peripheral)
             }
         }
@@ -575,9 +645,19 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     }
 
     private func connect(_ found: CBPeripheral) {
-        if pendingCancels.mustWait(for: found.identifier.uuidString, nowDisconnected: found.state == .disconnected) {
-            // Our own cancel of this peripheral is still on its way. `didDisconnectPeripheral` calls
-            // `proceed()` again; `peripheral` stays nil until then.
+        let now = Self.now()
+        switch pendingCancels.mustWait(for: found.identifier.uuidString,
+                                       nowDisconnected: found.state == .disconnected, at: now) {
+        case .no:
+            break
+        case .until(let deadline):
+            // Our own cancel of this peripheral is still on its way; `peripheral` stays nil until it has
+            // come. `didDisconnectPeripheral` calls `proceed()` again when it comes; if it has not come by
+            // the deadline, `recheck` does, and the attempt goes on without it.
+            let waiting = attempt
+            queue.asyncAfter(deadline: .now() + max(deadline - now, 0)) { [weak self] in
+                self?.recheck(attempt: waiting)
+            }
             return
         }
         if central?.isScanning == true { central?.stopScan() }
@@ -589,6 +669,14 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
             // Stays pending until the ring is in range; CoreBluetooth has no timeout of its own.
             central?.connect(found, options: nil)
         }
+    }
+
+    /// An attempt that waited for the callback of an earlier cancel, once that callback is overdue.
+    private func recheck(attempt waiting: UInt64) {
+        guard attempt == waiting, active, peripheral == nil else { return }
+        // As when the callback comes: a scan is started again so that the ring is reported again.
+        if central?.isScanning == true { central?.stopScan() }
+        proceed()
     }
 
     private func attCode(_ error: Error?) -> Int? {

@@ -83,6 +83,11 @@ class Prompts:
         self.secret = []
         self.plain = []
         self.asked = []
+        self.tty = False  # whether stdin is a terminal
+        self.stdout_tty = False  # whether stdout is one (applied by _run while the command runs)
+
+    def isatty(self):
+        return self.tty
 
     def getpass(self, prompt="Password: ", stream=None):
         self.asked.append(("secret", prompt))
@@ -111,8 +116,19 @@ def prompts(env, monkeypatch):
     return p
 
 
+@pytest.fixture
+def terminal(prompts):
+    """`prompts`, with stdin and stdout both terminals (show-key needs that)."""
+    prompts.tty = prompts.stdout_tty = True
+    return prompts
+
+
 def _run(capsys, *argv):
-    code = cli.main(["ring", *argv])
+    with pytest.MonkeyPatch.context() as mp:
+        if getattr(sys.stdin, "stdout_tty", False):
+            # Patched here, during the call: capsys's stdout is not yet in place while fixtures are set up.
+            mp.setattr(sys.stdout, "isatty", lambda: True)
+        code = cli.main(["ring", *argv])
     out, err = capsys.readouterr()
     return code, out, err
 
@@ -249,7 +265,8 @@ def test_set_key_stores_nothing_for_a_bad_entry_and_does_not_echo_it(env, prompt
 
 @pytest.mark.parametrize("command", ["set-key", "show-key", "confirm-key"])
 @pytest.mark.parametrize("serial", ["AB-1", "A" * 33, "ring_1"])
-def test_key_commands_refuse_a_bad_serial_before_asking(env, prompts, capsys, command, serial):
+def test_key_commands_refuse_a_bad_serial_before_asking(env, terminal, capsys, command, serial):
+    prompts = terminal
     code, _, err = _run(capsys, command, serial)
     assert code == 1 and "serial" in err
     assert prompts.asked == []
@@ -266,7 +283,8 @@ def test_set_key_reports_a_malformed_key_file_and_leaves_it(env, prompts, capsys
 
 # --- show-key --------------------------------------------------------------------------------------
 
-def test_show_key_prints_every_key_after_the_serial_is_typed(env, prompts, capsys):
+def test_show_key_prints_every_key_after_the_serial_is_typed(env, terminal, capsys):
+    prompts = terminal
     keys.escrow(SERIAL, KEY_A, "abcd1234")
     keys.mark_verified(SERIAL, keys.key_sha256(KEY_A), True)
     keys.replace(SERIAL, KEY_B)
@@ -288,7 +306,8 @@ def test_show_key_prints_every_key_after_the_serial_is_typed(env, prompts, capsy
 
 
 @pytest.mark.parametrize("answer", ["", "ring0001", "RING0002", "yes", "y", None])
-def test_show_key_without_the_typed_serial_shows_nothing(env, prompts, capsys, answer):
+def test_show_key_without_the_typed_serial_shows_nothing(env, terminal, capsys, answer):
+    prompts = terminal
     keys.escrow(SERIAL, KEY_A, "abcd1234")
     prompts.plain = [answer]
     code, out, err = _run(capsys, "show-key", SERIAL)
@@ -296,7 +315,8 @@ def test_show_key_without_the_typed_serial_shows_nothing(env, prompts, capsys, a
     _assert_no_material(out + err, KEY_A)
 
 
-def test_show_key_with_no_key_stored_asks_nothing(env, prompts, capsys):
+def test_show_key_with_no_key_stored_asks_nothing(env, terminal, capsys):
+    prompts = terminal
     keys.escrow("OTHER", KEY_A, "abcd1234")
     code, out, err = _run(capsys, "show-key", SERIAL)
     assert code == 1 and "No key" in err
@@ -304,13 +324,33 @@ def test_show_key_with_no_key_stored_asks_nothing(env, prompts, capsys):
     _assert_no_material(out + err, KEY_A)
 
 
-def test_show_key_with_a_malformed_key_file_shows_nothing(env, prompts, capsys):
+def test_show_key_with_a_malformed_key_file_shows_nothing(env, terminal, capsys):
     content = json.dumps({"version": 1, "rings": {SERIAL: {"key_hex": KEY_A.hex()}}})
     _keys_file(env).write_text(content)
     code, out, err = _run(capsys, "show-key", SERIAL)
     assert code == 1 and "ring_keys.json" in err
     _assert_no_material(out + err, KEY_A)
     assert _keys_file(env).read_text() == content
+
+
+@pytest.mark.parametrize("stdin_tty, stdout_tty", [(False, True), (True, False), (False, False)])
+def test_show_key_refuses_unless_input_and_output_are_a_terminal(env, prompts, capsys, stdin_tty, stdout_tty):
+    """A confirmation from a pipe proves nobody is watching, and keys must not land in a file by accident."""
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    prompts.tty, prompts.stdout_tty = stdin_tty, stdout_tty
+    prompts.plain = [SERIAL]
+    code, out, err = _run(capsys, "show-key", SERIAL)
+    assert code == 1 and "terminal" in err
+    assert prompts.asked == []
+    _assert_no_material(out + err, KEY_A)
+
+
+def test_set_key_and_confirm_key_accept_piped_input(env, prompts, capsys):
+    assert not sys.stdin.isatty()
+    prompts.secret = [KEY_A.hex(), KEY_A.hex(), KEY_A.hex()]
+    assert _run(capsys, "set-key", SERIAL)[0] == 0
+    assert _run(capsys, "confirm-key", SERIAL)[0] == 0
+    assert keys.summary(SERIAL).offline_copy_confirmed
 
 
 # --- confirm-key -----------------------------------------------------------------------------------
@@ -463,10 +503,18 @@ def test_the_bundle_has_exactly_the_six_fields_and_no_passphrase(env, capsys, pk
     assert str(path) in out
 
 
-def test_the_bundle_base_url_drops_a_trailing_slash(env, capsys, pki):
-    assert _run(capsys, *_bundle_args(pki, **{"--url": "https://10.0.0.5:27443/"}))[0] == 0
+@pytest.mark.parametrize("url, base_url", [
+    ("https://10.0.0.5:27443/", "https://10.0.0.5:27443"),
+    ("https://oura.example.net", "https://oura.example.net"),
+    ("HTTPS://Oura.Example.NET:8443", "https://Oura.Example.NET:8443"),
+    ("https://[::1]:8443", "https://[::1]:8443"),
+    ("https://[2001:db8::7]", "https://[2001:db8::7]"),
+    ("https://a-b.c0.example:65535", "https://a-b.c0.example:65535"),
+])
+def test_the_bundle_base_url(env, capsys, pki, url, base_url):
+    assert _run(capsys, *_bundle_args(pki, **{"--url": url}))[0] == 0
     bundle = json.loads((pki / "out" / "phone.ouraring").read_text())
-    assert bundle["base_url"] == "https://10.0.0.5:27443"
+    assert bundle["base_url"] == base_url
 
 
 @pytest.mark.parametrize("changes", [
@@ -480,6 +528,27 @@ def test_the_bundle_base_url_drops_a_trailing_slash(env, capsys, pki):
     {"--url": "oura.example.net:8443"},
     {"--url": "https://oura.exa mple.net"},
     {"--url": "https://oura.example.net\n:8443"},
+    {"--url": "https://oura.example.net:"},          # an empty port
+    {"--url": "https://oura.example.net:08443"},     # a leading zero
+    {"--url": "https://oura.example.net:0"},
+    {"--url": "https://oura.example.net:65536"},
+    {"--url": "https://oura.example.net:84a3"},
+    {"--url": "https://-oura.example.net:8443"},     # a label starting with '-'
+    {"--url": "https://oura.-example.net:8443"},
+    {"--url": "https://oura-.example.net:8443"},
+    {"--url": "https://oura\\x.example.net:8443"},  # a backslash
+    {"--url": "https://oura.example.net\\:8443"},
+    {"--url": "https://oura_x.example.net:8443"},
+    {"--url": "https://oura..example.net:8443"},
+    {"--url": "https://oura.example.net.:8443"},
+    {"--url": "https://:8443"},
+    {"--url": "https://010.0.0.5:8443"},
+    {"--url": "https://256.0.0.1:8443"},
+    {"--url": "https://::1:8443"},
+    {"--url": "https://[::1:8443"},
+    {"--url": "https://[::1]8443"},
+    {"--url": "https://[fe80::1%eth0]:8443"},
+    {"--url": "https://[oura.example.net]:8443"},
     {"--ca": "CA_KEY"},          # the CA's private key instead of its certificate
     {"--ca": "CA_AND_KEY"},      # a certificate followed by a key
     {"--ca": "TWO_CERTS"},
@@ -599,3 +668,98 @@ def test_the_commands_run_as_a_module_against_the_given_data_directory(tmp_path)
     assert run("revoke-device", "rehearsal").returncode == 0
     assert (data_dir / "instance_role").read_text().strip() == "scratch"
     assert stat.S_IMODE((data_dir / "ring_devices.json").stat().st_mode) == 0o600
+
+
+def _child_env(data_dir) -> dict:
+    return dict(os.environ, CRACKED_OURA_DATA_DIR=str(data_dir), PYTHONPATH=str(REPO_ROOT))
+
+
+# Runs the CLI as root would: geteuid is 0 before any backend module is imported. Exit 99 means the
+# database module was imported (it creates oura_database.db when it loads).
+_AS_ROOT = r"""
+import os, sys
+os.geteuid = lambda: 0
+from backend.src import cli
+code = cli.main(sys.argv[1:])
+sys.exit(99 if "backend.src.database" in sys.modules else code)
+"""
+
+
+@pytest.mark.parametrize("argv", [
+    ("show-key", SERIAL), ("set-key", SERIAL), ("set-key", SERIAL, "--replace"), ("confirm-key", SERIAL),
+    ("init-role", "scratch"), ("add-device", "phone", "--cert-sha1", CERT), ("revoke-device", "phone"),
+])
+def test_a_command_refused_to_root_leaves_the_data_directory_empty(tmp_path, argv):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    done = subprocess.run([sys.executable, "-c", _AS_ROOT, "ring", *argv], cwd=REPO_ROOT, env=_child_env(data_dir),
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1, done.stderr
+    assert "root" in done.stderr
+    assert list(data_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("argv, stdin, files", [
+    (("status",), "", set()),
+    (("revoke-sessions",), "", {"auth.json"}),
+    (("set-password", "--stdin"), "made-up-Passphrase-for-tests-4471\n", {"auth.json"}),
+    (("-h",), "", None),           # None: the data directory is not even created
+    (("ring", "-h"), "", None),
+    (("ring", "init-role"), "", None),   # an argument error
+])
+def test_the_older_commands_leave_the_files_they_left_before_wp2k(tmp_path, argv, stdin, files):
+    """At b034830 these created no database file; importing cli must not create one either."""
+    data_dir = tmp_path / "fresh"
+    subprocess.run([sys.executable, "-m", "backend.src.cli", *argv], cwd=REPO_ROOT, env=_child_env(data_dir),
+                   input=stdin, capture_output=True, text=True, timeout=120)
+    if files is None:
+        assert not data_dir.exists()
+    else:
+        assert {p.name for p in data_dir.iterdir()} == files
+
+
+def test_show_key_with_piped_input_and_output_prints_no_key(tmp_path):
+    """The real streams of a separate process: the serial is piped in and stdout is a pipe."""
+    data_dir = tmp_path / "data"
+    store = (f"from backend.src.ring import keys; keys.escrow({SERIAL!r}, bytes.fromhex({KEY_A.hex()!r}), 'cli')")
+    subprocess.run([sys.executable, "-c", store], cwd=REPO_ROOT, env=_child_env(data_dir), check=True, timeout=120)
+    done = subprocess.run([sys.executable, "-m", "backend.src.cli", "ring", "show-key", SERIAL], cwd=REPO_ROOT,
+                          env=_child_env(data_dir), input=SERIAL + "\n", capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1 and "terminal" in done.stderr
+    _assert_no_material(done.stdout + done.stderr, KEY_A)
+
+
+def test_set_key_when_another_key_was_stored_while_the_owner_typed(env, prompts, capsys, monkeypatch):
+    """Review mutant C12: the check before asking saw no key; the escrow after it raises KeyExists."""
+    answers = [KEY_A.hex(), KEY_A.hex()]
+
+    def escrowed_meanwhile(prompt="", stream=None):
+        _assert_no_lock_held(env.data_dir)
+        if not keys.summary(SERIAL).escrowed:
+            keys.escrow(SERIAL, KEY_B, "abcd1234")  # the app escrows its key while the owner types
+        return answers.pop(0)
+
+    monkeypatch.setattr(getpass, "getpass", escrowed_meanwhile)
+    code, out, err = _run(capsys, "set-key", SERIAL)
+    assert code == 1 and "meantime" in err and "--replace" in err
+    assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex()]
+    _assert_no_material(out + err, KEY_A, KEY_B)
+
+
+def test_set_key_replace_with_the_stored_key_replaces_nothing_and_says_so(env, prompts, capsys):
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    before = _keys_file(env).read_bytes()
+    prompts.secret = [KEY_A.hex(), KEY_A.hex()]
+    code, out, err = _run(capsys, "set-key", SERIAL, "--replace")
+    assert code == 0
+    assert "previous" not in out and "replaced" not in out
+    assert _keys_file(env).read_bytes() == before
+    _assert_no_material(out + err, KEY_A)
+
+
+def test_set_key_replace_names_the_key_it_moved(env, prompts, capsys):
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    prompts.secret = [KEY_B.hex(), KEY_B.hex()]
+    code, out, _ = _run(capsys, "set-key", SERIAL, "--replace")
+    assert code == 0
+    assert f"replaced (fingerprint {keys.fingerprint(KEY_A)})" in out

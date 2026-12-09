@@ -7,6 +7,15 @@
 #
 # The team is passed on the command line and is not stored here. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
+#
+# Not buildable yet: the target OuraRing is an application, and none of WP6a's files (design v3
+# I1, WP6a) is its entry point. It builds once the package that adds the `@main` type has merged:
+# WP6d (`AppDelegate.swift`) or WP6c (`UI/**`); the design does not say which of the two.
+#
+# SWIFT_VERSION is the design's value (v3 G5, "Project settings"). It is an open question: swiftc
+# 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`, and
+# Xcode is expected to want "5.0" for the Swift 5 mode that ios/App/Package.swift uses. Not
+# changed here without a check in Xcode.
 
 name: OuraRing
 

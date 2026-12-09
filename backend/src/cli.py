@@ -25,15 +25,14 @@ import binascii
 import contextlib
 import getpass
 import hmac
+import ipaddress
 import json
 import os
 import re
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Optional
 
-from backend.src import database
 from backend.src.api import auth
 from backend.src.ring import devices as ring_devices
 from backend.src.ring import keys as ring_keys
@@ -101,7 +100,19 @@ _TYPED_KEY_RE = re.compile(r"[0-9a-f]{32}")
 _PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----")
 _BUNDLE_INPUT_LIMIT = 1024 * 1024
 _CA_FORM = "--ca is the CA certificate in PEM form (ca.crt): exactly one CERTIFICATE block and nothing else."
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
 _URL_FORM = "--url is the address the app connects to, https://host:port, with no path, query or user name."
+
+
+def _data_dir() -> Path:
+    """
+    The data directory of the database. Imported late: loading `database` creates oura_database.db, which
+    must not happen for `-h`, an argument error, the older commands, or before the root check.
+    """
+    from backend.src import database
+
+    return Path(database.BASE_DIR)
 
 
 def _error(message: str) -> int:
@@ -127,6 +138,17 @@ def _ask(prompt: str) -> str:
     if not line:
         raise EOFError
     return line.rstrip("\r\n")
+
+
+def _on_a_terminal() -> bool:
+    """True when stdin and stdout are both terminals."""
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            if stream is None or not stream.isatty():
+                return False
+        except (AttributeError, ValueError, OSError):  # no isatty, or a closed stream
+            return False
+    return True
 
 
 def _ask_key(prompt: str) -> str:
@@ -161,7 +183,7 @@ def _cmd_ring_init_role(args: argparse.Namespace) -> int:
         return _error(str(e))
     except OSError as e:
         return _error(f"The role marker could not be written ({e.__class__.__name__}).")
-    print(f"The data directory {database.BASE_DIR} has the role {args.role}.")
+    print(f"The data directory {_data_dir()} has the role {args.role}.")
     return 0
 
 
@@ -198,19 +220,55 @@ def _ca_der(pem: bytes) -> bytes:
     return der
 
 
-def _base_url(url: str) -> str:
-    """`https://host[:port]` from --url; _BundleError for anything else."""
-    if not url.isascii() or not url.isprintable() or " " in url:
-        raise _BundleError(_URL_FORM)
+def _host_ok(host: str) -> bool:
+    """A DNS name (labels of letters, digits and inner '-'), a dotted IPv4 address, nothing else."""
+    if host and all(c.isdigit() or c == "." for c in host):
+        try:
+            ipaddress.IPv4Address(host)  # refuses leading zeros and values over 255
+        except ValueError:
+            return False
+        return True
+    return 0 < len(host) <= 253 and all(_HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
+
+
+def _ipv6_ok(host: str) -> bool:
+    """An IPv6 address without a zone id (which means nothing to the phone)."""
+    if "%" in host:
+        return False
     try:
-        parts = urllib.parse.urlsplit(url)
-        parts.port  # ValueError for a port that is not a number in range
+        ipaddress.IPv6Address(host)
     except ValueError:
-        raise _BundleError(_URL_FORM) from None
-    if (parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or parts.path not in ("", "/")
-            or parts.query or parts.fragment or "?" in url or "#" in url):
+        return False
+    return True
+
+
+def _base_url(url: str) -> str:
+    """
+    `https://host[:port]` from --url, a trailing '/' dropped; _BundleError for anything else. The host is
+    a DNS name, an IPv4 address, or an IPv6 address in brackets; after a ':' comes a port from 1 to
+    65535 without leading zeros. No user name, path, query or fragment.
+    """
+    if not url.isascii() or not url.isprintable():
         raise _BundleError(_URL_FORM)
-    return f"https://{parts.netloc}"
+    scheme, sep, rest = url.partition("://")
+    if sep != "://" or scheme.lower() != "https":
+        raise _BundleError(_URL_FORM)
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    if not rest or any(c in rest for c in "/?#@\\ "):
+        raise _BundleError(_URL_FORM)
+    if rest.startswith("["):
+        host, bracket, port_part = rest[1:].partition("]")
+        ok = bool(bracket) and _ipv6_ok(host)
+    else:
+        host, colon, port = rest.partition(":")
+        port_part = colon + port
+        ok = _host_ok(host)
+    if not ok:
+        raise _BundleError(_URL_FORM)
+    if port_part and not (port_part[0] == ":" and _PORT_RE.fullmatch(port_part[1:]) and int(port_part[1:]) <= 65535):
+        raise _BundleError(_URL_FORM)
+    return "https://" + rest
 
 
 def _bundle_inputs(args: argparse.Namespace) -> tuple:
@@ -343,6 +401,10 @@ def _key_summary_or_error(serial: str):
 def _cmd_ring_show_key(args: argparse.Namespace) -> int:
     if _refuse_root("show-key"):
         return 1
+    if not _on_a_terminal():
+        return _error("`ring show-key` runs only in a terminal: its confirmation must be typed there and the "
+                      "keys are printed only there. Run it with neither its input nor its output redirected "
+                      "or piped.")
     serial = args.serial
     summary, failed = _key_summary_or_error(serial)
     if summary is None:
@@ -394,9 +456,10 @@ def _cmd_ring_set_key(args: argparse.Namespace) -> int:
     again = _parse_typed_key(_ask_key("The same key again: "))
     if again is None or not hmac.compare_digest(again, key):
         return _error("The two entries differ; nothing was stored.")
+    replaced = None
     try:
         if args.replace:
-            ring_keys.replace(serial, key)
+            replaced = ring_keys.replace(serial, key)
         else:
             ring_keys.escrow(serial, key, ring_keys.CLI_DEVICE_ID)
     except ring_keys.KeyExists:
@@ -407,9 +470,10 @@ def _cmd_ring_set_key(args: argparse.Namespace) -> int:
     except OSError as e:
         return _error(f"{ring_keys.FILE_NAME} could not be written ({e.__class__.__name__}); nothing was stored.")
     print(f"The key with fingerprint {ring_keys.fingerprint(key)} is stored for ring {serial} "
-          f"in {Path(database.BASE_DIR) / ring_keys.FILE_NAME}.")
-    if args.replace and current.escrowed:
-        print(f"A key it replaced is kept as a previous key; `ring show-key {serial}` lists it.")
+          f"in {_data_dir() / ring_keys.FILE_NAME}.")
+    if replaced is not None:
+        print(f"The key it replaced (fingerprint {replaced}) is kept as a previous key; "
+              f"`ring show-key {serial}` lists it.")
     return 0
 
 
