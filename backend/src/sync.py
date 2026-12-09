@@ -438,6 +438,12 @@ def _import_completed(now_ms: int) -> None:
     When the first write fails no copy is removed: without the recorded time an older copy left behind by a
     failed removal would be the one advised. The import's own copy stays the newest, the one advised, and
     retrying it repeats what was just imported.
+
+    Known limits of that rule (accepted, as amendment 17's known limit 3): the import's own copy is the
+    newest only when the import read the newest kept copy or made a copy. (a) An import that read an older
+    kept copy while a newer one is kept, and (b) an import with keep_on_failure=False while an older copy is
+    kept, leave that other copy advised when the first write fails: retrying it imports that export over
+    this one.
     """
     if not _write_import_state(now_ms, True):
         return
