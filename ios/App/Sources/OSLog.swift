@@ -11,7 +11,8 @@
 // followed by hex digits. Two groups are *linked* when what stands between them has no letter or digit
 // and at most three characters other than spaces, tabs, quotes and backslashes (`,` `:` `-` `.` `|` `[`
 // `]` `->` ..., and any non-ASCII character; so `", "` and `\", \"` link too). An *escape* is `\xHH` or
-// `%HH`. A *base64 run* is a maximal run of `A-Z a-z 0-9 + / - _`, with any `=` padding after it.
+// `%HH`. A *base64 run* is a maximal run of `A-Z a-z 0-9 + / - _`, `/` and `+` also as JSON and URLs
+// write them (`\/`, `%2F`, `%2B`, either case), with up to two `=` of padding after it (`=` or `%3D`).
 //
 // Replaced by `<redacted>`:
 //   1. 16 or more hex digits in a row, anywhere, even inside a word (8 bytes: a nonce, a block, a hash).
@@ -29,10 +30,16 @@
 //      the next (`\x44\x31\x96`, `%44%31%96`, `D1\x96}\x8b`), together with up to three characters
 //      before the first one when they start a word.
 //   5. A word of 8 to 15 hex digits with both a digit and a letter among them (a short frame, `2f112d0102`).
-//   6. A base64 run that starts a word, has a capital and a small letter, and either has 16 or more
-//      characters and a digit, a sign (`+ / - _`, so URL-safe base64 too) or `=` padding, or has 22 or
-//      more characters (16 bytes without padding) and a capital that is followed by something other than
-//      a small letter. So a word like `Strict-Transport-Security` is replaced as well.
+//   6. A base64 run that starts a word, judged by its bytes as they stand (`%2F` is a sign, a digit and
+//      a capital), when
+//      (a) it has a capital and a small letter, and either 16 or more bytes and a digit, a sign (`+ / - _`
+//          `\ %`, so URL-safe base64 too) or padding, or 22 or more bytes (16 bytes without padding) and
+//          a capital followed by something other than a small letter; so a word like
+//          `Strict-Transport-Security` is replaced as well; or
+//      (b) its last 22 bytes could be the base64 of 16 bytes (the last of them `A` `Q` `g` or `w`) and
+//          have `==` after them, a digit among them or three capitals: what (a) leaves of a key, with no
+//          capital, no small letter, or letters that read as camel case. A camel-case word whose last 22
+//          letters end so and hold three capitals (`centralManagerIsScanning`) is replaced as well.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
 //      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
@@ -43,7 +50,9 @@
 //      becomes `<redacted>(b'<redacted>'`.
 // Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few;
 // and when it ends on a letter or digit inside a base64 run, so is the rest of the run with its padding
-// (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). Line breaks become spaces. The scrub takes time linear in the length of the message.
+// (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). So an IP address with a port
+// (a frame, rule 3) takes the path of a URL after it along. Line breaks become spaces. The scrub takes time
+// linear in the length of the message.
 //
 // Kept as they are (a date or time inside a chain of 16 bytes goes with it, rule 2):
 //   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
@@ -62,12 +71,13 @@
 // digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame whose three two-digit bytes read as
 // a time of day (`12:34:56`); outside a bytes literal, two escapes or fewer (`\x24\x10`), and escapes four
 // characters or more apart or on separate lines (`\x2fABCD\x11`); a bytes literal without a `\x` escape
-// (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case
-// word (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take,
-// which leaves a 16-byte key in base64 standing when it has no capital or no small letter, or, without
-// padding, only letters and a small letter after each capital (`AbcDefGhiJklMnoPqrStUw`): about one key
-// in 6,000 without padding, standard or URL-safe, and one in 80,000 with it; octal or `\u{}` escapes; and
-// any encoding not listed.
+// (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case word (`peripheralIdentifierChanged`);
+// base64 that does not start a word or that rule 6 does not take, which leaves a 16-byte key in base64
+// standing when (a) does not take it and more base64 characters follow it, or when it has no padding, no
+// digit, fewer than three capitals and either no capital, no small letter, or only letters with a small
+// letter after each capital (`abcdefGhijklmnopqrStuw`): about one key in 2,000,000, standard or URL-safe;
+// a key written as a UUID that reads as version 4 (one key in 64), kept as the app's ids are; octal or
+// `\u{}` escapes; and any encoding not listed.
 
 import RingCore
 
@@ -162,8 +172,8 @@ public enum LogScrubber {
                 while true {
                     if let next = nextEscape(bytes, from: end) {
                         end = next.end
-                    } else if end < bytes.count, isWordByte(bytes[end - 1]), isBase64Byte(bytes[end]) {
-                        end = paddingEnd(bytes, from: base64BodyEnd(bytes, from: end))
+                    } else if isWordByte(bytes[end - 1]), base64CharacterEnd(bytes, at: end) != nil {
+                        end = padding(bytes, from: base64BodyEnd(bytes, from: end)).end
                     } else {
                         break
                     }
@@ -518,26 +528,32 @@ public enum LogScrubber {
         return run.contains(where: isDigit) && !run.allSatisfy(isDigit) ? runEnd : nil
     }
 
-    /// Rule 6. `weakRunEnd` is where the last run that failed the rule ended. A word start before it lies
-    /// inside that run, and its run is a tail of that run with the same end; a tail fails as well, as every
-    /// condition only gets harder for it (fewer characters, no kind of character the run lacked, the same
-    /// padding, no capital followed by anything new). So it is not scanned again: without this each word
-    /// start in a long run (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
+    /// Rule 6, its bytes as they stand (`\/` and `%2F` are signs, `%2F` holds a digit and a capital).
+    /// `weakRunEnd` is where the last run that failed the rule ended. A word start before it lies inside
+    /// that run, and its run is a tail of that run with the same end; a tail fails as well, as every
+    /// condition only gets harder for it (fewer bytes, no kind of byte the run lacked, the same padding, no
+    /// capital followed by anything new, the same last 22 bytes or fewer than 22). So it is not scanned
+    /// again: without this each word start in a long run (`Gh-Gh-...`) scanned the rest of the run, and
+    /// 40 KB took minutes.
     private static func base64End(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
         guard start >= weakRunEnd else { return nil }
         let bodyEnd = base64BodyEnd(bytes, from: start)
         let run = bytes[start ..< bodyEnd]
-        guard run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) else {
-            weakRunEnd = bodyEnd
-            return nil
+        let (end, pads) = padding(bytes, from: bodyEnd)
+        if run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) {
+            if pads > 0 || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
+            // No digit, sign or padding: a camel-case word has a small letter after each capital.
+            if run.count >= 22, zip(run, run.dropFirst()).contains(where: { isUpper($0.0) && !isLower($0.1) }) {
+                return end
+            }
         }
-        let end = paddingEnd(bytes, from: bodyEnd)
-        let padded = end > bodyEnd
-        if padded || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
-        // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
-        // random bytes seldom do (see the holes in the header).
-        let notCamelCase = zip(run, run.dropFirst()).contains { isUpper($0.0) && !isLower($0.1) }
-        if run.count >= 22 && notCamelCase { return end }
+        // What that leaves of a key (no capital, no small letter, or letters that read as camel case), by
+        // the last 22 characters, which could be 16 bytes: their last is one of the four that can end them.
+        let last = run.suffix(22)
+        if last.count == 22, let final = last.last, [0x41, 0x51, 0x67, 0x77].contains(final),
+           pads == 2 || last.contains(where: isDigit) || last.filter(isUpper).count >= 3 {
+            return end
+        }
         weakRunEnd = bodyEnd
         return nil
     }
@@ -546,17 +562,42 @@ public enum LogScrubber {
     /// is not taken into the run.
     private static func base64BodyEnd(_ bytes: [UInt8], from start: Int) -> Int {
         var end = start
-        while end < bytes.count, isBase64Byte(bytes[end]), end == start || readableEnd(bytes, from: end) == nil {
-            end += 1
+        while let next = base64CharacterEnd(bytes, at: end), end == start || readableEnd(bytes, from: end) == nil {
+            end = next
         }
         return end
     }
 
-    /// The end of up to two `=` of padding at `start`.
-    private static func paddingEnd(_ bytes: [UInt8], from start: Int) -> Int {
+    /// The end of one base64 character at `start`: a base64 byte, or `/` or `+` as JSON (`\/`) or a URL
+    /// (`%2F`, `%2B`, either case) writes it; or nil.
+    private static func base64CharacterEnd(_ bytes: [UInt8], at start: Int) -> Int? {
+        guard start < bytes.count else { return nil }
+        if isBase64Byte(bytes[start]) { return start + 1 }
+        if bytes[start] == 0x5c, start + 1 < bytes.count, bytes[start + 1] == 0x2f { return start + 2 }
+        if start + 2 < bytes.count, bytes[start] == 0x25, bytes[start + 1] == 0x32,
+           [0x42, 0x62, 0x46, 0x66].contains(bytes[start + 2]) {
+            return start + 3
+        }
+        return nil
+    }
+
+    /// The end of up to two `=` of padding at `start`, each as it is or as a URL writes it (`%3D`), and
+    /// how many there are.
+    private static func padding(_ bytes: [UInt8], from start: Int) -> (end: Int, count: Int) {
         var end = start
-        while end < bytes.count, end - start < 2, bytes[end] == 0x3d { end += 1 }
-        return end
+        var count = 0
+        while count < 2 {
+            if end < bytes.count, bytes[end] == 0x3d {
+                end += 1
+            } else if end + 2 < bytes.count, bytes[end] == 0x25, bytes[end + 1] == 0x33,
+                      bytes[end + 2] == 0x44 || bytes[end + 2] == 0x64 {
+                end += 3
+            } else {
+                break
+            }
+            count += 1
+        }
+        return (end, count)
     }
 }
 

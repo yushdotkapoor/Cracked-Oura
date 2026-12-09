@@ -388,19 +388,75 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    // MARK: Base64 as JSON and URLs write it (round 1 finding 2: `\/` and `%2F` cut the run)
+
+    func testABase64KeyEscapedForJSONOrAURLGoesWhole() throws {
+        let signs = Data(hex("fbefbe0f7fff3c4dfbefbe0f7fff3c4d"))
+        let json = String(decoding: try JSONEncoder().encode(["key": signs]), as: UTF8.self)
+        XCTAssertTrue(json.contains(#"\/"#), json)
+        // + and / inside, not at the head, where rule 4 would take them with `k=` as its lead.
+        let mixed = try XCTUnwrap(Data(base64Encoded: "RDGWfYus+wmWX/xQraDkdg=="))
+        XCTAssertEqual(mixed.count, 16)
+        let query = try XCTUnwrap(mixed.base64EncodedString()
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        XCTAssertEqual(query, "RDGWfYus%2BwmWX%2FxQraDkdg%3D%3D")
+        for (line, expected) in [
+            (json, #"{"key":"<redacted>"}"#),
+            (#"{"key":"bfae6fDf\/WXeZqOh\/DovYw=="}"#, #"{"key":"<redacted>"}"#),  // the head goes to rule 5
+            (#"{"key":"bfae6fDf\/WXeZqOh\/DovYw"}"#, #"{"key":"<redacted>"}"#),
+            (#"{"key":"fbe+vg9\/\/zxN++\/+D3\/\/PE0="}"#, #"{"key":"<redacted>"}"#),
+            (#"{"key":"\/WXeZqOh\/DovYwbfae6fDf=="}"#, #"{"key":"<redacted>"}"#),
+            ("GET /x?k=" + query + "&y=1 HTTP/1.1", "GET /x?k=<redacted>&y=1 HTTP/1.1"),
+            ("GET /x?k=" + query.lowercased() + "&y=1", "GET /x?k=<redacted>&y=1"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    // MARK: Rule 6's second part (round 1 finding 3: keys the first part left whole)
+
+    func testWhatRule6sFirstPartLeavesOfAKeyIsRedacted() {
+        let same = ""
+        for (line, expected) in [
+            // The reviewer's: letters that read as camel case, standard and URL-safe, and no capital.
+            ("{oNfSzDjWlvGfjeEbEdKvLg: 1}", "{<redacted>: 1}"),
+            ("key yfoPcAlAdtXwslrjxcbimw batch 3", "key <redacted> batch 3"),
+            ("key axpqmem+abtqp4t765hgpw==", "key <redacted>"),
+            // No small letter; no capital with a digit and no padding; letters only with padding.
+            ("key AXPQMEM+ABTQP4T765HGPQ==", "key <redacted>"),
+            ("key axpqmem-abtqp4t765hgpw end", "key <redacted> end"),
+            ("key axpqmemsabtqpttrrhgpqw== end", "key <redacted> end"),
+            // Three capitals among the last 22 characters, the last of them A, Q, g or w.
+            ("key abcdefGhijklmNopqrStuw end", "key <redacted> end"),
+            ("key xyz_abcdefGhijklmNopqrStuw end", "key <redacted> end"),
+            // Two capitals (the hole), a last character that cannot end 16 bytes, 21 characters, one `=`.
+            ("key abcdefGhijklmnopqrStuw end", same),
+            ("key abcdefGhijklmNopqrStux end", same),
+            ("key bcdefGhijklmNopqrStuw end", same),
+            ("key axpqmemsabtqpttrrhgpqw= end", same),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        for spelling in ["oNfSzDjWlvGfjeEbEdKvLg", "yfoPcAlAdtXwslrjxcbimw", "axpqmem+abtqp4t765hgpw",
+                         "AXPQMEM+ABTQP4T765HGPQ", "axpqmemsabtqpttrrhgpqw", "abcdefGhijklmNopqrStuw"] {
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+        }
+    }
+
     func testRandomKeysInBase64LeaveNoRunOfTwelveOfTheirCharacters() {
-        // Seeded, so that every run checks the same 3,000 keys, each in three spellings and six places.
+        // Seeded, so that every run checks the same 3,000 keys, each in seven spellings and six places.
         var random = SplitMix(state: 0x0f6a_f00b_a5e0_5eed)
         let hexDigits = Array("0123456789abcdefABCDEF")
         func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
-        /// Rule 6's hole (see the header): no capital or no small letter, or only letters and no capital
-        /// followed by anything but a small letter. Such spellings are skipped, though other rules take some
-        /// of them: 2 of the 9,000 here. Run over 200,000 keys, no spelling outside the hole failed.
+        /// Rule 6's hole (see the header): no padding, no digit, fewer than three capitals, and no capital,
+        /// no small letter, or only letters and no capital followed by anything but a small letter. Such
+        /// spellings are skipped: none of the 21,000 here. Run over 1,000,000 keys, none failed.
         func inRule6Hole(_ spelling: String) -> Bool {
-            let body = spelling.filter { $0 != "=" }
-            let pairs = zip(body, body.dropFirst())
-            return !body.contains(where: \.isUppercase) || !body.contains(where: \.isLowercase)
-                || (body == spelling && body.allSatisfy(\.isLetter) && !pairs.contains { $0.0.isUppercase && !$0.1.isLowercase })
+            let pairs = zip(spelling, spelling.dropFirst())
+            let capitals = spelling.filter(\.isUppercase).count
+            return !spelling.contains("=") && !spelling.contains(where: \.isNumber) && capitals < 3
+                && (capitals == 0 || !spelling.contains(where: \.isLowercase)
+                    || (spelling.allSatisfy(\.isLetter) && !pairs.contains { $0.0.isUppercase && !$0.1.isLowercase }))
         }
         var checked = 0
         var inHole = 0
@@ -428,8 +484,15 @@ final class OSLogTests: XCTestCase {
             XCTAssertEqual(Data(base64Encoded: padded)?.count, 16, padded)
             let unpadded = String(padded.dropLast(2))
             let urlSafe = String(unpadded.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
-            for spelling in [padded, unpadded, urlSafe] {
-                if inRule6Hole(spelling) {
+            // As JSON writes `/`, and as a URL query writes `+`, `/` and `=`.
+            let json = { (text: String) in text.replacingOccurrences(of: "/", with: #"\/"#) }
+            let query = { (text: String) in
+                text.replacingOccurrences(of: "+", with: "%2B").replacingOccurrences(of: "/", with: "%2F")
+                    .replacingOccurrences(of: "=", with: "%3D")
+            }
+            for (plain, spelling) in [(padded, padded), (unpadded, unpadded), (urlSafe, urlSafe), (padded, json(padded)),
+                                      (unpadded, json(unpadded)), (padded, query(padded)), (unpadded, query(unpadded))] {
+                if inRule6Hole(plain) {
                     inHole += 1
                     continue
                 }
@@ -439,13 +502,17 @@ final class OSLogTests: XCTestCase {
                     checked += 1
                     let out = LogScrubber.scrub(prefix + spelling + suffix)
                     let left = (0 ... characters.count - 12).contains { out.contains(String(characters[$0 ..< $0 + 12])) }
-                    if left || out != prefix + "<redacted>" + suffix {
+                    // Rule 4 takes up to three characters before a URL escape near the start (`(f2%2B...`), so
+                    // the end of the prefix may go too.
+                    let shapes = (spelling.contains("%") ? 0 ... 3 : 0 ... 0)
+                        .map { String(prefix.dropLast($0)) + "<redacted>" + suffix }
+                    if left || !shapes.contains(out) {
                         failures.append("\(prefix + spelling + suffix) -> \(out)")
                     }
                 }
             }
         }
-        XCTAssertEqual(checked, (9_000 - inHole) * 6)
+        XCTAssertEqual(checked, (21_000 - inHole) * 6)
         XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
     }
 
@@ -506,7 +573,7 @@ final class OSLogTests: XCTestCase {
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
-            "key AbcDefGhiJklMnoPqrStUw",     // 16 bytes whose base64 has only letters and reads as camel case
+            "key abcdefGhijklmnopqrStuw",     // 16 bytes in base64: letters, camel case, two capitals
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
@@ -613,7 +680,8 @@ final class OSLogTests: XCTestCase {
         let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "GH_", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
                      "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
-                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#]
+                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#,
+                     #"gh\/"#, "gh%2f", "abcdefghijklmnopqrstuvw-", "abcdefGhijklmnopqrStuw "]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
