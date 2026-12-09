@@ -442,7 +442,7 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
 
     // Newest ring data: the ring's own wall clock, a displayed fact only.
     const newest = formatWallClock(ring.last_record_local);
-    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
+    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No decoded reading yet' });
 
     // Battery. A level outside 0 to 100 is not a level.
     const battery = fields(ring.battery);

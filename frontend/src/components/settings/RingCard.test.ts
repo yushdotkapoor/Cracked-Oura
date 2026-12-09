@@ -274,7 +274,7 @@ describe('describeRingStatus', () => {
         assert.equal(view.stateLabel, 'Waiting for the app to register it');
         assert.equal(fact(view.facts, 'last-upload').value, 'Nothing uploaded yet');
         assert.equal(fact(view.facts, 'new-data-received').value, 'No ring data yet');
-        assert.equal(fact(view.facts, 'newest-data').value, 'No data yet');
+        assert.equal(fact(view.facts, 'newest-data').value, 'No decoded reading yet');
         assert.equal(fact(view.facts, 'battery').value, 'Not reported yet');
         assert.equal(fact(view.facts, 'decode').detail, 'No run has finished yet');
         assert.equal(fact(view.facts, 'interval').value, 'Not started');
@@ -286,6 +286,15 @@ describe('describeRingStatus', () => {
         assert.deepEqual(view.notices, []);
         assert.equal(model.backupFact.value, 'Never');
         assert.deepEqual(ids(model.backupNotices), ['backup-missing']);
+    });
+
+    test('records stored but none decoded: the newest-reading line does not claim there is no ring data', () => {
+        const ring = { ...fx.RING_HEALTHY, last_record_local: null, last_new_records_received_ms: undefined };
+        assert.equal(fact(describeOne(ring).view.facts, 'newest-data').value, 'No decoded reading yet');
+        const seen = visibleText(ready(fx.statusWith([ring])));
+        assert.match(seen, /Records stored\s+1,204,331/);
+        assert.match(seen, /Newest ring data\s+No decoded reading yet/);
+        assert.doesNotMatch(seen, /no (ring )?data yet/i);
     });
 
     test('an ended ring shows its end and no warning', () => {
@@ -831,7 +840,7 @@ describe('the status captured from the real server', () => {
             // The last batch of a session is its final one, which carries no record.
             { id: 'last-upload', label: 'Last upload', value: '9 Dec 2026, 02:35 (just now)', detail: '0 records from phone' },
             // No decoder runs on main, so there is no heart-rate row of this ring yet.
-            { id: 'newest-data', label: 'Newest ring data', value: 'No data yet' },
+            { id: 'newest-data', label: 'Newest ring data', value: 'No decoded reading yet' },
             // The battery reading is the synthetic phone's, from the generated nights.
             { id: 'battery', label: 'Battery', value: '82%', detail: 'Read 4 days ago' },
             { id: 'decode', label: 'Decoding', value: 'New data waiting to be decoded', detail: 'No run has finished yet' },
@@ -849,6 +858,8 @@ describe('the status captured from the real server', () => {
         assert.doesNotMatch(seen, NONSENSE);
         // Absent: no "No ring data yet" line and no 36-hour warning.
         assert.doesNotMatch(seen, /No ring data yet|New ring data received|No new ring data/);
+        // Records are stored, so no line may read as "no data yet".
+        assert.doesNotMatch(seen, /no (ring )?data yet/i);
         for (const text of ['This is a scratch instance', 'SYNTHETIC0001', 'Active', "Fewer than two confirmed copies of this ring's key exist.",
             '0 records from phone', '13,516', 'New data waiting to be decoded', 'No backup of the server has completed yet.', 'phone']) {
             assert.ok(seen.includes(text), `missing: ${text}`);
@@ -942,7 +953,7 @@ describe('RingCardView', () => {
         assert.match(out, /Waiting for the app to register it/);
         assert.match(out, /Nothing uploaded yet/);
         assert.match(out, /No ring data yet/);
-        assert.match(out, /No data yet/);
+        assert.match(out, /No decoded reading yet/);
         assert.match(out, /Not reported yet/);
         assert.match(out, /This is a scratch instance/);
         assert.match(out, /No backup of the server has completed yet\./);
@@ -1131,7 +1142,7 @@ describe('a response that breaks the stated shape', () => {
             const seen = draw(status as unknown as Json, label);
             assert.match(seen, /SYNTH0000000/, label);
             if (typeof replacement !== 'number') {
-                for (const text of ['Nothing uploaded yet', 'No data yet', 'Not reported yet', 'No run has finished yet', 'Not started',
+                for (const text of ['Nothing uploaded yet', 'No decoded reading yet', 'Not reported yet', 'No run has finished yet', 'Not started',
                     'Never', 'No backup of the server has completed yet.']) {
                     assert.ok(seen.includes(text), `${label}: missing "${text}"`);
                 }
@@ -1173,7 +1184,7 @@ describe('a response that breaks the stated shape', () => {
             assert.equal(ringApi.formatWallClock(bad), null, String(bad));
         }
         const view = describeOne({ ...fx.RING_HEALTHY, last_record_local: '2026-13-01T00:00:00', cutover_at: '2026-12-08T24:00:00' }).view;
-        assert.equal(fact(view.facts, 'newest-data').value, 'No data yet');
+        assert.equal(fact(view.facts, 'newest-data').value, 'No decoded reading yet');
         assert.equal(fact(view.facts, 'interval').value, 'Not started');
     });
 });
