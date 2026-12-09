@@ -59,6 +59,21 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.auths, 1)
     }
 
+    /// A result 01 at R10 (the flag true) with the cancel landing right after it arrived: §4 and §7 point 1
+    /// still latch, set "refused", take the 1 off and clear the flag, and the latch is notified. A latch from a
+    /// real ring reply is never dropped for a cancel (the reviewer's mutant MC6).
+    func testAResult01ThenACancelStillLatches() {
+        let w = PairingWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        _ = runCancelling(w, on: "authentication refused (result 01)")
+        XCTAssertEqual(w.state.syncLatch?.reason, "authentication refused (result 01)")
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.authNoResult, 0)
+        XCTAssertEqual(w.wizard?.installSentBefore, false)
+        XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
+        XCTAssertEqual(w.ring.writes.auths, 1)
+    }
+
     /// The control without a cancel: the same schedule latches at the unusable reply.
     func testAnUnusableNonceReplyWithoutACancelLatches() {
         let w = PairingWorld()
