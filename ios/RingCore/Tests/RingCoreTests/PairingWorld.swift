@@ -66,6 +66,8 @@ final class WizRing: RingTransport, @unchecked Sendable {
     /// The answer to `0c 00` after authentication.
     var batteryAfterAuth = ProbeAnswer.battery
     var bundlingOff = true
+    /// After authentication, a command for which this gives x is refused with `2f 02 2f x`.
+    var refuseAfterAuth: ([UInt8]) -> UInt8? = { _ in nil }
     /// The link drops when the nth fetch (from 1) is written.
     var dropOnFetch: (Int) -> Bool = { _ in false }
     /// The link drops this long after the nth connection (from 1) opens.
@@ -282,6 +284,8 @@ final class WizRing: RingTransport, @unchecked Sendable {
             }
         } else if key != nil && !authenticated {
             deliver([[0x2f, 0x02, 0x2f, 0x01]])   // everything else needs authentication on a keyed ring
+        } else if let x = refuseAfterAuth(b) {
+            deliver([[0x2f, 0x02, 0x2f, x]])
         } else if b == [0x2f, 0x03, 0x22, 0x02, 0x01] {
             deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
         } else if b == [0x2f, 0x02, 0x20, 0x05] {
@@ -493,6 +497,8 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
     var onShow: ((PairingStep) -> Void)?
     /// Each answer takes this long, on `clock` (the interleaving test).
     var thinkMs: (() -> UInt64)?
+    /// The page of this step stays open this long, on `clock`, before `show` returns.
+    var holdMs: [PairingStep: UInt64] = [:]
     var clock: SimClock?
 
     init(trace: Trace) { self.trace = trace }
@@ -514,6 +520,7 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
             frozen = step
             await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }   // never resumed
         }
+        if let ms = holdMs[step], let clock { await clock.sleep(ms: ms) }
     }
 
     func ask(_ question: OwnerQuestion) async -> OwnerAnswer {
@@ -592,19 +599,48 @@ final class PairingWorld {
         ring.add(20)
         wizardTransport = Tagged(ring, tag: "wizard")
         engineTransport = Tagged(ring, tag: "r16")
-        store = StateStore(files: files, directory: "/app", notifier: notifier)
-        engine = DrainEngine(DrainDependencies(
-            transport: engineTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
-            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
-            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+        let store = StateStore(files: files, directory: "/app", notifier: notifier)
+        self.store = store
+        engine = Self.makeEngine(transport: engineTransport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+                                 sink: sink, notifier: notifier, log: log)
         flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
                            log: log, gate: gate, keyedProbeReply: keyedProbeReply)
+        owner.clock = sim.clock
         owner.onShow = { [unowned self] step in
             if step == .r5, appRecordsPeripheral {
                 try! store.update { $0.wizard?.peripheralId = self.peripheralId }
             }
         }
+    }
+
+    private static func makeEngine(transport: RingTransport, sim: Sim, store: StateStore, gate: SessionGate, zone: SimZone,
+                                   ids: CountingIDs, keys: MemoryKeyStore, sink: RecordingSink, notifier: RecordingNotifier,
+                                   log: RecordingLog) -> DrainEngine {
+        DrainEngine(DrainDependencies(
+            transport: transport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
+            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
+            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+    }
+
+    /// One of the app's background engines (WP6d) for `ring`, on its own transport tagged `tag`, sharing this
+    /// process's state, keys and gate.
+    func backgroundEngine(_ ring: WizRing, tag: String) -> (engine: DrainEngine, transport: Tagged) {
+        let transport = Tagged(ring, tag: tag)
+        return (Self.makeEngine(transport: transport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+                                sink: sink, notifier: notifier, log: log), transport)
+    }
+
+    /// Another ring, paired before this wizard: its own WizRing (`name` in the trace) holding its key, the key in
+    /// the Keychain and its entry in the state.
+    func addPairedRing(serial: String, name: String) -> WizRing {
+        let other = WizRing(clock: sim.clock, trace: trace, name: name, serial: serial)
+        let key: [UInt8] = Array(0x30 ..< 0x40)
+        other.key = key
+        other.add(20)
+        try! keys.store(key: key, serial: serial)
+        try! store.update { $0.rings[serial] = newRingState(peripheralId: "PERIPHERAL-\(name)", lastEvidenceMs: self.now) }
+        return other
     }
 
     var now: UInt64 { sim.clock.nowMs() }
@@ -619,16 +655,15 @@ final class PairingWorld {
         sim = Sim(nowMs: sim.clock.nowMs())
         ring.clock = sim.clock
         server.clock = sim.clock
+        owner.clock = sim.clock
         owner.freezeAt = nil
         launches += 1
         gate = SessionGate()
         wizardTransport = Tagged(ring, tag: "wizard")
         engineTransport = Tagged(ring, tag: "r16")
         store = StateStore(files: files, directory: "/app", notifier: notifier)
-        engine = DrainEngine(DrainDependencies(
-            transport: engineTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
-            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
-            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+        engine = Self.makeEngine(transport: engineTransport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+                                 sink: sink, notifier: notifier, log: log)
         flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
                            log: log, gate: gate, keyedProbeReply: keyedProbeReply)
@@ -655,25 +690,44 @@ final class PairingWorld {
 
     /// Runs `flow.run` until `condition` holds after the ready tasks ran, then kills and launches the app.
     func crash(when condition: @escaping () -> Bool, file: StaticString = #filePath, line: UInt = #line) {
-        let flow = self.flow, serial = self.serial
-        let ended = ResultBox<PairingOutcome>()
-        let sim = self.sim
-        sim.spawn { ended.set(await flow.run(serial: serial)) }
-        var steps = 0
-        while !condition() {
-            sim.executor.runUntilIdle()
-            if condition() { break }
-            if let outcome = ended.value {
-                XCTFail("the run ended (\(outcome)) before the crash point", file: file, line: line)
-                break
-            }
-            guard steps < 1_000_000, sim.clock.advance() else {
-                XCTFail("the crash point was never reached", file: file, line: line)
-                break
-            }
-            steps += 1
+        let ended = start()
+        if !advance(until: { condition() || ended.value != nil }) {
+            XCTFail("the crash point was never reached", file: file, line: line)
+        } else if !condition(), let outcome = ended.value {
+            XCTFail("the run ended (\(outcome)) before the crash point", file: file, line: line)
         }
         relaunch()
+    }
+
+    /// Starts `flow.run` without waiting for it; `advance(until:)` drives it.
+    func start() -> ResultBox<PairingOutcome> {
+        let flow = self.flow, serial = self.serial
+        let box = ResultBox<PairingOutcome>()
+        sim.spawn { box.set(await flow.run(serial: serial)) }
+        return box
+    }
+
+    /// Runs ready tasks and moves the clock until `condition` holds. False when nothing is left to run first.
+    @discardableResult
+    func advance(until condition: () -> Bool, maxSteps: Int = 2_000_000) -> Bool {
+        var steps = 0
+        while true {
+            sim.executor.runUntilIdle()
+            if condition() { return true }
+            guard steps < maxSteps, sim.clock.advance() else { return false }
+            steps += 1
+        }
+    }
+
+    /// Runs everything left (sleepers and ring events too) until nothing is pending.
+    func settle(maxSteps: Int = 2_000_000) {
+        _ = advance(until: { false }, maxSteps: maxSteps)
+    }
+
+    /// Starts `body` on the simulation from inside a running task (a page, a transport call): it is queued and
+    /// runs when the current job yields.
+    func detach(_ body: @escaping @Sendable () async -> Void) {
+        Task(executorPreference: sim.executor) { await body() }
     }
 
     /// What holds after every run of the wizard.
@@ -724,4 +778,10 @@ enum Frames {
 extension Array where Element == [UInt8] {
     var installs: Int { filter { $0.count == 18 && $0.starts(with: Frames.installPrefix) }.count }
     var auths: Int { filter { $0.count == 19 && $0.starts(with: Frames.authPrefix) }.count }
+}
+
+/// A value shared by the test thread's tasks (every task runs on that thread).
+final class Box<T>: @unchecked Sendable {
+    var value: T
+    init(_ value: T) { self.value = value }
 }
