@@ -610,6 +610,30 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
+    /// Amendment 20 section 2 test 5: `replaying` set, `pairingWaits` set during COLLECT, an empty ACCEPT at
+    /// the top, and FRESH's row "anything else" (no REBASE row's conditions hold) → FINAL. That FINAL is not
+    /// a yielding one, so it clears `replaying` as a3:339 says, and no fetch follows.
+    func testANonYieldingFinalClearsReplayingWhilePairingWaits() {
+        let w = DrainWorld()
+        w.ring.logsClock = { _ in false }
+        w.ring.add(3)
+        w.setRing { $0.cursorMs = 3000; $0.marker = w.marker(of: w.ring.store[2]); $0.replaying = true }
+        XCTAssertFalse(w.ringState.clockRecordKnown, "FRESH's clock rows do not apply")
+        let outcome = start(w)
+        step(w) { w.ring.fetchStarts.count == 1 }
+        let entered = ask(w)
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(outcome.value, .ok)
+        XCTAssertEqual(w.ring.fetchStarts, [3000], "no fetch after the ask")
+        XCTAssertEqual(w.log.count(containing: "yield"), 0, "no row yielded")
+        XCTAssertEqual(w.log.count(containing: "drain: rebase"), 0)
+        XCTAssertFalse(w.ringState.replaying, "a FINAL that is not a yield clears replaying")
+        w.noteSealed()
+        XCTAssertEqual(w.batches().count, 1)
+        XCTAssertTrue(w.batches()[0].isFinal)
+        XCTAssertNotNil(entered.value)
+    }
+
     /// The review of amendment 17, C-1, as the Project Agent put it: an empty fetch, FRESH's REBASE sets
     /// `replaying`, then an `enterPairing()` call waits; the session ends, and `replaying` is still set. The
     /// REBASE ran before the ask, so the re-read it started (the fetch from 0 in flight at the ask) is
