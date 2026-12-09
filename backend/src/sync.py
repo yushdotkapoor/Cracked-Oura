@@ -448,6 +448,13 @@ def _import_completed(now_ms: int) -> None:
         _write_import_state(now_ms, False)
 
 
+def _inside_retry_dir(zip_path: str) -> bool:
+    """True when the file lies in import_retry/: a kept copy being imported again."""
+    directory = os.path.realpath(_import_retry_dir())
+    real = os.path.realpath(zip_path)
+    return real != directory and os.path.commonpath([directory, real]) == directory
+
+
 def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure: bool = True) -> None:
     """
     Parses an Oura export ZIP into the database using its own session.
@@ -456,15 +463,16 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
     Raises ingestion.InvalidExportError for files that are not an Oura export.
 
     With `keep_on_failure` a private copy of the zip is placed in import_retry/ before anything is parsed,
-    so a failure, or a killed process, leaves the export available for another try. A completed import
-    removes every kept copy; a file that is not an export removes the copy only when this call made it
-    (amendment 17 D-1 rule 1); any other failure removes nothing.
+    so a failure, or a killed process, leaves the export available for another try; a file that lies in
+    import_retry/ (a kept copy) gets no copy (amendment 19 D-1 rule 1). A completed import removes every kept
+    copy; a file that is not an export removes the copy only when this call made it; any other failure removes
+    nothing.
     """
     with data_write_lock:
         expire_import_retry(_now_ms(), keep=str(zip_path))
         sha256 = _sha256_file(str(zip_path))
         made_copy = False
-        if keep_on_failure:
+        if keep_on_failure and not _inside_retry_dir(str(zip_path)):
             try:
                 made_copy = _keep_retry_copy(str(zip_path), sha256, _now_ms())
             except OSError as e:
@@ -474,10 +482,10 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
         try:
             OuraParser(db).parse_zip(str(zip_path), work_dir=work_dir)
         except InvalidExportError:
-            # Only a copy this call made goes (amendment 17 D-1 rule 1): an upload that is not an export leaves
-            # no copy, and a copy kept before (a kept copy retried, or the same bytes uploaded again) stays.
-            # Removing that one could leave an older copy advised, one that would put older readings over
-            # those of an import whose state was never written.
+            # Only a copy this call made goes (amendment 17 D-1 rule 1, amendment 19 D-1): an upload that is not
+            # an export leaves no copy, and a copy kept before (a kept copy retried, or the same bytes uploaded
+            # again) stays. Removing that one could leave an older copy advised, one that would put older
+            # readings over those of an import whose state was never written.
             if made_copy:
                 with suppress(OSError):
                     (_import_retry_dir() / f"{sha256}.zip").unlink()

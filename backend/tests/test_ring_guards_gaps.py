@@ -11,8 +11,9 @@ WP4, the import guard: tests for behaviour that mutants showed the tests in test
   writes that nothing is pending; the expiry pass removes copies made before the last import only while removal
   is pending, and never raises (amendment 16 D-1 as changed by amendment 17 D-1). If the first state write
   fails, no copy is removed.
-- sync.py `ingest_export`: a file that reads as not an export removes the retry copy only when that import
-  made it (amendment 17 D-1 rule 1): a kept copy retried, or the same bytes uploaded again, stay.
+- sync.py `ingest_export`: a file that lies in import_retry/ gets no copy (amendment 19 D-1 rule 1), and a
+  file that reads as not an export removes the retry copy only when that import made it (amendment 17 D-1
+  rule 1): a kept copy retried, or the same bytes uploaded again, stay.
   `import_retry_status` gives `retryable_age_s` (amendment 16 Z S).
 """
 import io
@@ -562,7 +563,8 @@ def test_a_failed_first_state_write_removes_no_copy_so_the_older_copy_is_never_a
         _service_start(retry)
 
 
-# --- Amendment 17 D-1 rule 1: an import that reads as not an export removes only a copy it made ---
+# --- Amendment 17 D-1 rule 1 and amendment 19 D-1 rule 1: a kept copy retried gets no copy; an import that
+# reads as not an export removes only a copy it made ---
 
 _DIES_BEFORE_THE_STATE = """
 import os, sys
@@ -601,12 +603,50 @@ def test_vector_seed_19494_an_invalid_retry_of_a_kept_copy_removes_nothing(retry
     assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
 
 
-def test_a_damaged_kept_copy_that_reads_as_not_an_export_stays(retry, monkeypatch):
+def _files(retry) -> dict:
+    """Every file in import_retry/: name -> (content, mtime in ns)."""
+    if not retry.dir.is_dir():
+        return {}
+    return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(retry.dir.iterdir())}
+
+
+def test_a_kept_copy_that_fails_again_places_no_copy_and_removes_nothing(retry, monkeypatch):
     """
-    Amendment 17 D-1 rule 1, its test: the newest kept copy has its first bytes overwritten, and its retry
-    through the real parser reads as not an export. The damaged copy stays (that import did not make it); the
-    copy of the damaged bytes that the retry made, under their own hash, goes again; and the older copy stays
-    superseded (the rule's cost: until the damaged copy expires).
+    Amendment 19 D-1 rule 1, its first test: the parser (a stub) raises for an unchanged kept copy, as not an
+    export and as any other failure. No copy is placed and nothing is removed: the same files are there while
+    it parses and afterwards, and the copy stays the one advised.
+    """
+    from backend.src.ingestion import OuraParser
+    from backend.src.ingestion.manager import InvalidExportError
+
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(hours=1)
+    retry.fail(retry.make("b.zip", B))
+    before, seen = _files(retry), []
+    retry.clock.advance(hours=1)
+    for error in (InvalidExportError("not an export"), RuntimeError("the import failed")):
+        def parse(parser, zip_path, work_dir=None):
+            seen.append(_files(retry))
+            raise error
+
+        monkeypatch.setattr(OuraParser, "parse_zip", parse)
+        with pytest.raises(type(error)):
+            retry.sync.ingest_export(str(retry.dir / f"{SHA_B}.zip"))
+        assert seen[-1] == before  # no copy placed before the parse
+        assert _files(retry) == before
+    assert len(seen) == 2
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+
+
+def test_a_damaged_kept_copy_retried_leaves_the_same_files(retry, monkeypatch):
+    """
+    Amendment 19 D-1 rule 1, its second test: the newest kept copy has its first bytes overwritten and is
+    retried, through the real parser (it reads as not an export) and then failing otherwise. No copy of the
+    damaged bytes is placed: the same files are there while it parses and afterwards; the damaged copy stays
+    the one advised and the older copy superseded (the rule's cost: until the damaged copy expires). Under
+    amendment 17 each retry placed a third copy, under the damaged bytes' own hash, and the second left it,
+    advised (the design check's d1_attack case 1).
     """
     from backend.src.ingestion import OuraParser
     from backend.src.ingestion.manager import InvalidExportError
@@ -621,14 +661,26 @@ def test_a_damaged_kept_copy_that_reads_as_not_an_export_stays(retry, monkeypatc
     with open(copy, "r+b") as f:
         f.write(b"\0" * 64)
     os.utime(copy, ns=(made, made))  # the copy's age is its mtime: the damage does not make it older than e1's
-    damaged = copy.read_bytes()
+    before, seen = _files(retry), []
+    assert before[f"{sha_e2}.zip"][0] != e2
+
+    def real_parse(parser, zip_path, work_dir=None):
+        seen.append(_files(retry))
+        return retry.real_parse_zip(parser, zip_path, work_dir=work_dir)
+
+    def fail_otherwise(parser, zip_path, work_dir=None):
+        seen.append(_files(retry))
+        raise RuntimeError("the import failed")
 
     retry.clock.advance(hours=1)
-    monkeypatch.setattr(OuraParser, "parse_zip", retry.real_parse_zip)
+    monkeypatch.setattr(OuraParser, "parse_zip", real_parse)
     with pytest.raises(InvalidExportError):
         retry.sync.ingest_export(str(copy), work_dir=str(retry.data))
-    assert retry.names() == sorted([f"{SHA_A}.zip", f"{sha_e2}.zip"])
-    assert copy.read_bytes() == damaged
+    monkeypatch.setattr(OuraParser, "parse_zip", fail_otherwise)
+    with pytest.raises(RuntimeError):
+        retry.sync.ingest_export(str(copy), work_dir=str(retry.data))
+    assert seen == [before, before]  # no copy placed before either parse
+    assert _files(retry) == before
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
     assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == sha_e2
 
