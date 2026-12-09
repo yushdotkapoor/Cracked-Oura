@@ -190,14 +190,25 @@ final class RecordingNotifier: Notifier, @unchecked Sendable {
     private var _notes: [(kind: String, text: String)] = []
     var kinds: [String] { lock.withLock { _notes.map(\.kind) } }
     var texts: [String] { lock.withLock { _notes.map(\.text) } }
-    func notify(kind: String, text: String) { lock.withLock { _notes.append((kind, text)) } }
+    /// Called after each notification, on the notifying task (WP5c's cancel-race tests cancel right after a latch).
+    var onNotify: ((String) -> Void)?
+    func notify(kind: String, text: String) {
+        lock.withLock { _notes.append((kind, text)) }
+        onNotify?(kind)
+    }
 }
 
 final class RecordingLog: Log, @unchecked Sendable {
     private let lock = NSLock()
     private var _lines: [String] = []
     var lines: [String] { lock.withLock { _lines } }
-    func note(_ category: String, _ message: String) { lock.withLock { _lines.append("\(category): \(message)") } }
+    /// Called after each note, on the noting task (WP5c's cancel-race tests cancel there: right after a reply
+    /// the wizard noted, before it acted on it).
+    var onNote: ((String) -> Void)?
+    func note(_ category: String, _ message: String) {
+        lock.withLock { _lines.append("\(category): \(message)") }
+        onNote?(message)
+    }
     func count(containing text: String) -> Int { lines.filter { $0.contains(text) }.count }
     func clear() { lock.withLock { _lines.removeAll() } }
 }

@@ -191,7 +191,8 @@ public final class SessionGate: @unchecked Sendable {
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
 
-    /// Sets the gate once no session runs, and returns `.entered` then. From the call on no new background
+    /// Sets the gate once no session runs and the gate is not set, and returns `.entered` then; a gate
+    /// another call set is waited for until its `leavePairing()`. From the call on no new background
     /// session starts; a session already running is not interrupted and ends by the drain table's own
     /// rules. When the gate is set the observers are told (`true`) before this returns, so the app cancels
     /// every pending connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by
@@ -217,13 +218,14 @@ public final class SessionGate: @unchecked Sendable {
                             requests -= 1
                             return .withdrawn
                         }
-                        guard running.isEmpty else {
+                        // A gate another call set is waited for like a running session: its holder's
+                        // `leavePairing()` must not clear this call's gate (WP5b review minor).
+                        guard running.isEmpty, !active else {
                             waiters[id] = continuation
                             return nil
                         }
                         // The request ends and the gate is set in one step, so no session starts in between.
                         requests -= 1
-                        guard !active else { return .set([]) }
                         active = true
                         return .set(observers.sorted { $0.key < $1.key }.map(\.value))
                     }
@@ -251,15 +253,17 @@ public final class SessionGate: @unchecked Sendable {
     }
 
     /// Clears the gate and `pairingSerial`, and tells the observers (`false`) before it returns: the app
-    /// re-checks the arming rule for every ring.
+    /// re-checks the arming rule for every ring. A waiting `enterPairing()` then looks again.
     public func leavePairing() {
-        let toTell: [@Sendable (Bool) -> Void] = lock.withLock {
+        let (toTell, waiting): ([@Sendable (Bool) -> Void], [CheckedContinuation<Wake, Never>]) = lock.withLock {
             serialInPairing = nil
-            guard active else { return [] }
+            guard active else { return ([], []) }
             active = false
-            return observers.sorted { $0.key < $1.key }.map(\.value)
+            defer { waiters = [:] }
+            return (observers.sorted { $0.key < $1.key }.map(\.value), Array(waiters.values))
         }
         for observer in toTell { observer(false) }
+        for continuation in waiting { continuation.resume(returning: .look) }
     }
 
     /// `handler` is called with the new `pairingActive` each time it changes, on the task that changed it

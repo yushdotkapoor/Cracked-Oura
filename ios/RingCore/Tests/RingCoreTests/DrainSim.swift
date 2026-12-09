@@ -177,8 +177,11 @@ final class Sim: @unchecked Sendable {
 
 /// An AES stand-in: the ring and the engine must only agree. Key XOR block.
 struct XorCipher: BlockCipher {
+    /// Called on each encryption, on the calling task (WP5c's cancel-race tests cancel at the wizard's block).
+    nonisolated(unsafe) static var onEncrypt: (() -> Void)?
     func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8] {
-        zip(key, block).map { $0 ^ $1 }
+        Self.onEncrypt?()
+        return zip(key, block).map { $0 ^ $1 }
     }
 }
 
