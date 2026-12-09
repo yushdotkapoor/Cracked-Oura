@@ -1,0 +1,236 @@
+// The status screen (design v3 G5 (1), a1 G2-1, a1 I1-1's WP6c entry, C3-G1 with X G-1, amendment 28
+// minor 9): each warning of the list shows when its state field is set, and only then; its button calls the
+// matching clear function.
+
+import Foundation
+import XCTest
+import RingCore
+@testable import OuraRing
+
+final class UIStatusTests: XCTestCase {
+    static let now: UInt64 = 1_800_000_000_000
+    static let hour: UInt64 = 3_600_000
+    let serial = "RING0001"
+
+    func ring(_ change: (inout RingState) -> Void = { _ in }) -> RingState {
+        var r = RingState(peripheralId: "4b1d8a5e-0c3f-4e7a-9b21-6d5f0e2c7a19", hardwareId: nil, firmware: nil,
+                          bootloader: nil, api: nil, cursorMs: 0, marker: nil, fetchBackMs: 0, ffAtTop: false,
+                          clockRecordKnown: true, ownClockMissed: false, replaying: false, unreachableSuspected: false,
+                          lastEvidenceMs: Self.now - Self.hour, lastNewDataMs: Self.now - Self.hour,
+                          lastDrainMs: Self.now - Self.hour, nextAttemptMs: 0, retryStep: 0, damagedStreak: 0,
+                          authFailStreak: 0, registrationPending: false, verificationPending: false)
+        change(&r)
+        return r
+    }
+
+    func state(_ change: (inout AppState) -> Void = { _ in }) -> AppState {
+        var s = AppState(v: 1, rings: [serial: ring()], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
+                         syncLatch: nil, uploadPause: nil, drainPause: nil, wizard: nil)
+        change(&s)
+        return s
+    }
+
+    func entry(_ serial: String) -> OutboxEntry {
+        OutboxEntry(batchId: "0b6f1d2e-9c3a-4e57-8a1b-2c3d4e5f6a7b", serial: serial,
+                    file: "0b6f1d2e-9c3a-4e57-8a1b-2c3d4e5f6a7b.orb", attempts: 0, nextTryMs: 0,
+                    fetchedAtMs: Self.now - Self.hour, ownClockRecords: 0, tzAtMs: [])
+    }
+
+    func info(copies: Int = 2) -> RingInfo {
+        RingInfo(serial: serial, state: "active", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 10,
+                 keyEscrowed: true, keyFingerprint: "ab12cd34", keyVerified: true, confirmedCopies: copies)
+    }
+
+    func live(backup: UInt64? = UIStatusTests.now - UIStatusTests.hour, role: String = "live", copies: Int = 2) -> ServerReport {
+        .status(ServerStatus(role: role, serverTimeMs: Self.now, rings: [info(copies: copies)], backupLastOkMs: backup))
+    }
+
+    func lines(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil) -> [StatusLine] {
+        StatusLines.lines(state: s, rejected: rejected, server: server, nowMs: Self.now, time: { "t\($0)" })
+    }
+
+    func warnings(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil) -> [StatusLine] {
+        lines(s, rejected: rejected, server: server).filter { $0.kind == .warning }
+    }
+
+    /// The warning `s` adds to a quiet screen, with its button.
+    func added(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil,
+               file: StaticString = #filePath, line: UInt = #line) -> StatusLine? {
+        let w = warnings(s, rejected: rejected, server: server)
+        XCTAssertEqual(w.count, 1, "\(w)", file: file, line: line)
+        return w.first
+    }
+
+    func testAQuietStateShowsNoWarning() {
+        XCTAssertEqual(warnings(state(), server: live()), [])
+        let all = lines(state(), server: live()).map(\.text)
+        XCTAssertEqual(all, ["Ring RING0001", "Last sync: t\(Self.now - Self.hour).",
+                             "Newest ring data: t\(Self.now - Self.hour).", "Batches waiting: 0.", "Server: reachable.",
+                             "Your server's last backup is under 48 hours old."])
+    }
+
+    func testTheSyncLatchShowsItsReasonAndClearTheStop() {
+        let s = state { $0.syncLatch = Pause(reason: "authentication failed twice without a result", atMs: Self.now) }
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: authentication failed twice without a result.", .clearLatch))
+        XCTAssertEqual(StatusAction.clearLatch.title, "Clear the stop")
+    }
+
+    func testTheDrainPauseOffersResumeOnlyWhenDamaged() {
+        let damaged = state { $0.drainPause = Pause(reason: "damaged", atMs: Self.now) }
+        XCTAssertEqual(added(damaged), StatusLine(.warning, "Ring sync is paused: the ring sent data this app cannot read.", .resumeSync))
+        XCTAssertEqual(StatusAction.resumeSync.title, "Resume")
+        let full = state { $0.drainPause = Pause(reason: "outbox_full", atMs: Self.now) }
+        XCTAssertEqual(added(full), StatusLine(.warning, "Ring sync is paused: this phone holds 256 MiB of ring data that has not reached your server."))
+    }
+
+    func testTheUploadPauseOffersTryAgain() {
+        let s = state { $0.uploadPause = Pause(reason: "rejected", atMs: Self.now) }
+        XCTAssertEqual(added(s), StatusLine(.warning, "Uploads to your server are paused (rejected). Ring data is kept on this phone.", .tryAgainUploads))
+        XCTAssertEqual(StatusAction.tryAgainUploads.title, "Try again")
+    }
+
+    func testRejectedBatchesOfferRetryRejected() {
+        XCTAssertEqual(added(state(), rejected: 2), StatusLine(.warning, "Rejected batches: 2.", .retryRejected))
+        XCTAssertEqual(StatusAction.retryRejected.title, "Retry rejected")
+    }
+
+    func testOldOrMissingRingDataWarns() {
+        let old = state { $0.rings[serial]!.lastNewDataMs = Self.now - 36 * Self.hour - 1 }
+        XCTAssertEqual(added(old)?.text, "No new ring data since t\(Self.now - 36 * Self.hour - 1).")
+        let edge = state { $0.rings[serial]!.lastNewDataMs = Self.now - 36 * Self.hour }
+        XCTAssertEqual(warnings(edge), [])
+        let none = state { $0.rings[serial]!.lastNewDataMs = 0 }
+        XCTAssertEqual(added(none)?.text, "No ring data yet.")
+    }
+
+    /// X G-1: the unreachable warning shows while no batch of the ring waits, or once the evidence is 24 hours old.
+    func testTheUnreachableWarningFollowsXG1() {
+        let text = "The ring may hold data this app cannot read."
+        let alone = state { $0.rings[serial]!.unreachableSuspected = true }
+        XCTAssertEqual(added(alone)?.text, text)
+        let waiting = state {
+            $0.rings[serial]!.unreachableSuspected = true
+            $0.outbox = [entry(serial)]
+        }
+        XCTAssertEqual(warnings(waiting), [], "a batch of the ring waits and the evidence is fresh")
+        let otherRing = state {
+            $0.rings[serial]!.unreachableSuspected = true
+            $0.outbox = [entry("RING0002")]
+        }
+        XCTAssertEqual(added(otherRing)?.text, text, "another ring's batch does not count")
+        let stale = state {
+            $0.rings[serial]!.unreachableSuspected = true
+            $0.rings[serial]!.lastEvidenceMs = Self.now - 24 * Self.hour
+            $0.outbox = [entry(serial)]
+        }
+        XCTAssertEqual(added(stale)?.text, text)
+        XCTAssertEqual(warnings(state { $0.outbox = [entry(serial)] }), [], "the flag is not set")
+    }
+
+    func testRegistrationPendingShowsA1G12sText() {
+        let s = state { $0.rings[serial]!.registrationPending = true }
+        XCTAssertEqual(added(s)?.text, "Registration pending: the ring's data is being read and kept on this phone; the server will accept it once registration succeeds.")
+    }
+
+    /// Amendment 28 minor 9's line, word for word.
+    func testVerificationPendingShowsA28Minor9sLine() {
+        let s = state { $0.rings[serial]!.verificationPending = true }
+        XCTAssertEqual(added(s)?.text, "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`.")
+    }
+
+    func testAnUnfinishedPairingShowsTheReconnectTest() {
+        func wizard(_ install: InstallState, reconnect: Bool) -> WizardState {
+            WizardState(serial: "RING0002", part: "pair", keySha256: "00", escrowConfirmed: true, offlineCopyConfirmed: true,
+                        ownerResetConfirmed: true, peripheralId: nil, hardwareId: nil, firmware: nil, bootloader: nil,
+                        api: nil, promptSeen: true, probeClass: "unkeyed", bondProven: true, resetEvidence: nil,
+                        installState: install, installAttempts: 1, installAckInferred: false, authOk: true,
+                        verifiedReported: false, reconnectOk: reconnect, bundlingApproved: false)
+        }
+        XCTAssertEqual(added(state { $0.wizard = wizard(.acked, reconnect: false) })?.text, "Pairing unfinished: reconnect test.")
+        XCTAssertEqual(warnings(state { $0.wizard = wizard(.acked, reconnect: true) }), [])
+        XCTAssertEqual(warnings(state { $0.wizard = wizard(.sent, reconnect: false) }), [])
+    }
+
+    func testTheServersReportWarns() {
+        XCTAssertEqual(added(state(), server: .unreachable)?.text, "Your server's status could not be read.")
+        XCTAssertEqual(added(state(), server: ServerReport.none)?.text,
+                       "No server is set up on this phone. Import a pairing bundle on the Server screen.")
+        XCTAssertEqual(added(state(), server: live(role: "standby"))?.text,
+                       "This server is not your live server (its role is standby).")
+        XCTAssertEqual(added(state(), server: live(backup: nil))?.text, "Your server has no successful backup.")
+        XCTAssertEqual(added(state(), server: live(backup: Self.now - 48 * Self.hour))?.text,
+                       "Your server's last backup is more than 48 hours old.")
+        XCTAssertEqual(warnings(state(), server: live(backup: Self.now - 48 * Self.hour + 1)), [])
+        XCTAssertEqual(added(state(), server: live(copies: 1))?.text,
+                       "Ring RING0001: fewer than two copies of its key are confirmed (the server's copy verified, your written copy).")
+        XCTAssertEqual(warnings(state { $0.rings = [:] }, server: live(copies: 0)), [], "a ring this phone does not hold")
+    }
+
+    // MARK: - The buttons
+
+    final class Syncs: @unchecked Sendable {
+        let lock = NSLock()
+        var count = 0
+        func add() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    func model() throws -> (StatusModel, StateStore, DarwinFileStore, Syncs, String) {
+        let root = NSTemporaryDirectory() + "ouraring-status-" + UUID().uuidString.lowercased()
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        let syncs = Syncs()
+        let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
+                            server: { .unreachable }, wake: { syncs.add() }, time: { "t\($0)" })
+        return (m, store, files, syncs, root)
+    }
+
+    func testEachButtonCallsItsClearFunctionThenWakes() async throws {
+        let (m, store, files, syncs, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try store.update { s in
+            s.rings[serial] = ring { $0.authFailStreak = 2; $0.damagedStreak = 2 }
+            s.syncLatch = Pause(reason: "authentication failed twice without a result", atMs: Self.now)
+            s.uploadPause = Pause(reason: "rejected", atMs: Self.now)
+            s.rejectionsInARow = 3
+            s.drainPause = Pause(reason: "damaged", atMs: Self.now)
+        }
+        m.perform(.clearLatch)
+        XCTAssertNil(try store.read().syncLatch)
+        XCTAssertEqual(try store.read().rings[serial]!.authFailStreak, 0)
+        m.perform(.tryAgainUploads)
+        XCTAssertNil(try store.read().uploadPause)
+        XCTAssertEqual(try store.read().rejectionsInARow, 0)
+        m.perform(.resumeSync)
+        XCTAssertNil(try store.read().drainPause)
+        XCTAssertEqual(try store.read().rings[serial]!.damagedStreak, 0)
+        XCTAssertEqual(syncs.value, 3)
+
+        // A stale tap: the line is gone, nothing happens.
+        m.perform(.clearLatch)
+        XCTAssertEqual(syncs.value, 3)
+
+        // "Resume" is not offered for outbox_full, so its tap does nothing.
+        try store.update { $0.drainPause = Pause(reason: "outbox_full", atMs: Self.now) }
+        m.perform(.resumeSync)
+        XCTAssertEqual(try store.read().drainPause?.reason, "outbox_full")
+        XCTAssertEqual(syncs.value, 3)
+
+        // Rejected batches are counted from Outbox/rejected/ and the tap moves them back.
+        XCTAssertFalse(m.lines.contains { $0.action == .retryRejected })
+        let body = try XCTUnwrap(files.read(store.directory + "/state.json"))   // any bytes: only counted here
+        try files.writeDurably(store.rejectedDirectory + "/0b6f1d2e-9c3a-4e57-8a1b-2c3d4e5f6a7b.orb", body)
+        try files.writeDurably(store.rejectedDirectory + "/notes.txt", body)
+        XCTAssertTrue(m.lines.contains(StatusLine(.warning, "Rejected batches: 1.", .retryRejected)))
+        m.perform(.retryRejected)
+        XCTAssertEqual(syncs.value, 4)
+    }
+
+    func testRefreshShowsTheServersAnswer() async throws {
+        let (m, _, _, _, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        XCTAssertFalse(m.lines.contains { $0.text == "Your server's status could not be read." })
+        await m.refresh()
+        XCTAssertTrue(m.lines.contains { $0.text == "Your server's status could not be read." })
+    }
+}

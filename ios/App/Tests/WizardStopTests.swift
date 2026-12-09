@@ -1,0 +1,200 @@
+// Stop and latch pages (amendment 28 §3.2, §3.4; WP5c's notes on latched outcomes): a stop page shows
+// RingCore's text and adds no advice of its own; a latched outcome shows the latch page with `sync_latch`'s
+// reason; R12's and R13's latch pages never offer Start over; no R2, R3 or R4 page unless run shows it; and
+// after a cancelled latch, the pages of the next run on the no-result, R12 and R10 "refused" paths.
+
+import Foundation
+import XCTest
+@testable import OuraRing
+@testable import RingCore
+
+final class WizardStopTests: XCTestCase {
+    /// A28 §3 test 4's phrases: advice no page may give while the flag is true.
+    static let advice = ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app",
+                         "Forget This Device", "forget the ring", "Nothing has been changed"]
+
+    /// The app's own words on every page: question prompts and button titles. None advises a reset or Forget
+    /// This Device, or says Start over.
+    private func assertNoAdviceOfItsOwn(_ pages: [WizardPage], file: StaticString = #filePath, line: UInt = #line) {
+        for page in pages {
+            let own = [page.prompt] + page.buttons.map(\.title).filter { $0 != "Start over" }
+            for words in own {
+                XCTAssertFalse(Self.advice.contains(where: words.contains), "the app's own advice: \(words)", file: file, line: line)
+                XCTAssertFalse(words.contains("Start over"), "the app's own advice: \(words)", file: file, line: line)
+            }
+            if [.stopped, .latched].contains(page.kind) {
+                XCTAssertEqual(page.prompt, "", file: file, line: line)
+                XCTAssertEqual(page.entry, .none, file: file, line: line)
+            }
+        }
+    }
+
+    /// A stop page's text is the outcome's reason, as RingCore gave it.
+    func testAStopPageShowsRingCoreTextAndNothingElse() throws {
+        let w = try WizardWorld()
+        let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .r2)
+        XCTAssertEqual(page.text, "The ring was not reset. Nothing has been changed.")
+        XCTAssertNil(page.latchReason)
+        XCTAssertEqual(page.actions, [.retry, .startOver])
+        assertNoAdviceOfItsOwn(w.pages)
+    }
+
+    /// A28 §3.2 and §3.4: with the flag true (an install of this wizard was sent and refused) the stop shows
+    /// §3.2's text from RingCore; Start over then leads to R5, and no R2, R3 or R4 page appears.
+    func testWithTheFlagTrueTheStopAndTheNextRunShowOnlyRingCoresPages() throws {
+        let w = try WizardWorld()
+        w.ring.installMode = { n in n == 1 ? .status(0x02) : .ack }
+        let page = w.run()
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .r9)
+        XCTAssertEqual(page.text, PairingFlow.refusedCause + " " + PairingFlow.flagText)
+        XCTAssertEqual(page.actions, [.retry, .startOver])
+        XCTAssertEqual(w.wizard?.installSentBefore, true)
+        let before = w.pages.count
+        let next = w.run(.startOver)
+        XCTAssertEqual(next.kind, .finished)
+        let steps = Array(w.pages.dropFirst(before)).compactMap { [.working, .question].contains($0.kind) ? $0.step : nil }
+        XCTAssertEqual(steps.first, .r5, "Start over led to R5")
+        XCTAssertFalse(steps.contains { [.r1, .r2, .r3, .r4].contains($0) }, "\(steps)")
+        XCTAssertEqual(w.flows.count, 2, "a new flow after Start over")
+        assertNoAdviceOfItsOwn(w.pages)
+        // From the refused install on (the flag true), RingCore's pages give no reset or Forget advice.
+        for page in w.pages.dropFirst(before - 1) where [.stopped, .latched, .working].contains(page.kind) {
+            XCTAssertFalse(Self.advice.contains(where: page.text.contains) && !page.text.contains(PairingFlow.flagText),
+                           "\(page.text)")
+        }
+    }
+
+    /// WP5c's note: for `.latched` the app shows the latch page with `sync_latch`'s reason. At R10 (result 01,
+    /// the flag cleared) RingCore's latch page says to clear the stop and then tap Start over: the page
+    /// offers only "Clear the stop", then Retry and Start over.
+    func testALatchedOutcomeShowsTheLatchPageWithItsReason() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let page = w.run()
+        let reason = try XCTUnwrap(w.state.syncLatch?.reason)
+        XCTAssertEqual(page.kind, .latched)
+        XCTAssertEqual(page.step, .r10)
+        XCTAssertEqual(page.latchReason, reason)
+        XCTAssertEqual(page.text, "The ring's sync is stopped: \(reason). " + PairingFlow.latchedStartOverToR2Text)
+        XCTAssertEqual(page.actions, [.clearStop])
+        w.tap(.clearStop)
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertNil(w.model.page.latchReason)
+        XCTAssertEqual(w.model.page.text, page.text, "RingCore's text stays")
+        XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
+        XCTAssertTrue(w.log.lines.contains("[pairing] wizard: the stop was cleared"))
+        assertNoAdviceOfItsOwn(w.pages)
+    }
+
+    /// A latch without a page of RingCore's (a refusal after authentication at R13): the latch page holds the
+    /// reason, and RingCore's last progress page is not repeated as if it were about the latch.
+    func testALatchWithoutRingCoresPageShowsTheReason() throws {
+        let w = try WizardWorld()
+        w.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
+        let page = w.run()
+        XCTAssertEqual(page.kind, .latched)
+        XCTAssertEqual(page.latchReason, "the ring refused a command (2f 02 2f 01)")
+        XCTAssertEqual(page.text, "")
+        XCTAssertEqual(page.actions, [.clearStop])
+    }
+
+    /// A28 §3.2: R12's and R13's latch pages never offer Start over (`startOver()` is refused there), before
+    /// or after the stop is cleared.
+    func testR12AndR13LatchPagesNeverOfferStartOver() throws {
+        // R12: the reconnect test's authentication is refused.
+        let w = try WizardWorld()
+        w.ring.authMode = { n in n == 1 ? .normal : .result(0x01) }
+        let r12 = w.run()
+        XCTAssertEqual(r12.kind, .latched)
+        XCTAssertEqual(r12.step, .r12)
+        XCTAssertTrue(r12.text.hasSuffix(PairingFlow.reconnectFailureText))
+        XCTAssertEqual(r12.actions, [.clearStop])
+        w.tap(.clearStop)
+        XCTAssertEqual(w.model.page.actions, [.retry])
+
+        // R13: R13's own latch (a refused command), then on the Retry R13's authentication is refused.
+        let v = try WizardWorld()
+        v.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
+        XCTAssertEqual(v.run().actions, [.clearStop])
+        v.tap(.clearStop)
+        XCTAssertEqual(v.model.page.actions, [.retry])
+        v.ring.refuseAfterAuth = { _ in nil }
+        let auths = v.ring.auths
+        v.ring.authMode = { n in n <= auths ? .normal : .result(0x01) }
+        let r13 = v.run(.retry)
+        XCTAssertEqual(r13.kind, .latched)
+        XCTAssertEqual(r13.step, .r13)
+        XCTAssertTrue(r13.text.hasSuffix(PairingFlow.reconnectFailureText))
+        XCTAssertEqual(r13.actions, [.clearStop])
+        v.tap(.clearStop)
+        XCTAssertEqual(v.model.page.actions, [.retry])
+        for page in w.pages + v.pages { XCTAssertFalse(page.actions.contains(.startOver), "\(page)") }
+    }
+
+    // MARK: After a cancelled latch
+
+    /// The state a cancelled latch leaves: the latch set, the wizard where it latched.
+    private func latched(_ w: WizardWorld, reason: String, _ change: (inout WizardState) -> Void) throws {
+        try w.store.update { s in
+            var wizard = WizardState(serial: w.serial, part: "reset", keySha256: nil, escrowConfirmed: true,
+                                     offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: w.peripheralId,
+                                     hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: true,
+                                     probeClass: "r02", bondProven: true, resetEvidence: "A", installState: .acked,
+                                     installAttempts: 1, installAckInferred: false, authOk: false,
+                                     verifiedReported: false, reconnectOk: false, bundlingApproved: false,
+                                     installSentBefore: true)
+            change(&wizard)
+            s.wizard = wizard
+            s.syncLatch = Pause(reason: reason, atMs: WizardWorld.start)
+        }
+    }
+
+    /// The no-result path (R10 resumed) and the R12 path: the next run returns `.latched`, and the page is
+    /// the latch page with the reason, offering only "Clear the stop", then no Start over.
+    func testAfterACancelledLatchTheNoResultAndR12PathsShowTheLatchPage() throws {
+        for (reason, resume) in [(PairingFlow.noResultLatchReason, PairingStep.r10), ("authentication refused (result 01)", .r12)] {
+            let w = try WizardWorld()
+            try latched(w, reason: reason) { wizard in
+                if resume == .r12 {
+                    wizard.authOk = true
+                    wizard.verifiedReported = true
+                }
+            }
+            let page = w.run()
+            XCTAssertEqual(page.kind, .latched, "\(resume)")
+            XCTAssertEqual(page.latchReason, reason)
+            XCTAssertEqual(page.actions, [.clearStop])
+            XCTAssertEqual(w.ring.connectCalls, 0, "nothing connects while the latch is set")
+            w.tap(.clearStop)
+            XCTAssertEqual(w.model.page.actions, [.retry], "\(resume): acked, so no Start over")
+        }
+    }
+
+    /// The R10 "refused" path: run returns `.stopped(at: .r9, …)` with "Clear the stop on this page" advice
+    /// (RingCore's text, either form of the flag), and the R9 page shows the latch so it can be cleared.
+    func testAfterACancelledLatchTheR10RefusedPathShowsTheLatchOnTheR9Page() throws {
+        for flag in [false, true] {
+            let w = try WizardWorld()
+            let reason = "authentication refused (result \(flag ? "02" : "01"))"
+            try latched(w, reason: reason) { wizard in
+                wizard.installState = .refused
+                wizard.installSentBefore = flag
+            }
+            let page = w.run()
+            XCTAssertEqual(page.kind, .stopped)
+            XCTAssertEqual(page.step, .r9)
+            XCTAssertEqual(page.text, PairingFlow.refusedCause + " "
+                + (flag ? PairingFlow.flagLatchedText : PairingFlow.latchedStartOverToR2Text))
+            XCTAssertTrue(page.text.contains("Clear the stop on this page"))
+            XCTAssertEqual(page.latchReason, reason, "the latch is on the page")
+            XCTAssertEqual(page.actions, [.clearStop])
+            w.tap(.clearStop)
+            XCTAssertNil(w.state.syncLatch)
+            XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
+            XCTAssertEqual(w.model.page.text, page.text)
+        }
+    }
+}
