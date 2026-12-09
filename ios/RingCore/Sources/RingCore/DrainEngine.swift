@@ -132,7 +132,7 @@ public final class DrainEngine: @unchecked Sendable {
             let zone = deps.zone.current()
             let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
             guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
-            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring)
+            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing)
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -170,6 +170,7 @@ public final class DrainEngine: @unchecked Sendable {
         let serial: String
         let key: [UInt8]
         let id: String
+        let fromPairing: Bool
         /// The latest committed state of the ring, refreshed after every persist and before every decision
         /// that reads it, so that a concurrent upload result is never undone.
         var ring: RingState
@@ -192,10 +193,11 @@ public final class DrainEngine: @unchecked Sendable {
         var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
         var firstFetchStart: UInt64?
 
-        init(serial: String, key: [UInt8], id: String, ring: RingState) {
+        init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool) {
             self.serial = serial
             self.key = key
             self.id = id
+            self.fromPairing = fromPairing
             self.ring = ring
             replayed = ring.replaying
             fetchBackMs = ring.fetchBackMs
@@ -216,19 +218,36 @@ public final class DrainEngine: @unchecked Sendable {
 
     private enum Next {
         case prep, flush, fetch, fresh
-        case final(atPassLimit: Bool)
+        /// `withoutAnchor`: at `passes` = 200, or yielding to the wizard (amendment 16 Z G-5 rule 5).
+        case final(withoutAnchor: Bool)
         case end(SessionOutcome)
     }
 
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
         var next = await auth(s, link)
         while true {
+            // Z G-5 rule 5 (as the Project Agent ruled): while `enterPairing()` waits, a background session
+            // yields. It is never cut inside a step: a FLUSH or a fetch in flight ends whole (a fetch is
+            // collected, evaluated and accepted), then instead of the next FLUSH or FETCH it goes to FINAL,
+            // without an anchor as at 200 passes. So no FLUSH or fetch starts after the wizard asks, whichever
+            // row comes next (an ACCEPT's FLUSH, an empty ACCEPT's FRESH and its rebase, a back-off, a rebase
+            // or a cursor reset).
+            switch next {
+            case .flush, .fetch:
+                if !s.fromPairing, deps.gate.pairingWaits {
+                    deps.log.note("drain", "yield: the wizard is waiting")
+                    next = .final(withoutAnchor: true)
+                    continue
+                }
+            default:
+                break
+            }
             switch next {
             case .prep: next = await prep(s, link)
             case .flush: next = await flush(s, link)
             case .fetch: next = await fetchAndCollect(s, link)
             case .fresh: next = fresh(s)
-            case .final(let atLimit): next = final(s, atPassLimit: atLimit)
+            case .final(let withoutAnchor): next = final(s, withoutAnchor: withoutAnchor)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
                 return outcome
@@ -630,7 +649,7 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = (new.last!.ringMs, summaryAtMs)
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
-        return s.passes >= Self.maxPasses ? .final(atPassLimit: true) : .flush
+        return s.passes >= Self.maxPasses ? .final(withoutAnchor: true) : .flush
     }
 
     // MARK: FRESH
@@ -638,14 +657,14 @@ public final class DrainEngine: @unchecked Sendable {
     private func fresh(_ s: Session) -> Next {
         if let end = refreshRing(s) { return end }
         let r = s.ring
-        if s.ownClockSeen { return .final(atPassLimit: false) }
+        if s.ownClockSeen { return .final(withoutAnchor: false) }
         if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
             deps.log.note("drain", "rebase: own clock record missing")
             return rebase(s, restartSignal: true, setOwnClockMissed: true)
         }
         if r.clockRecordKnown, !r.ownClockMissed {
             if let end = persist(s, { $0.ownClockMissed = true }) { return end }
-            return .final(atPassLimit: false)
+            return .final(withoutAnchor: false)
         }
         let now = deps.clock.nowMs()
         if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
@@ -653,18 +672,18 @@ public final class DrainEngine: @unchecked Sendable {
             deps.log.note("drain", "rebase: nothing for 6 hours")
             return rebase(s, restartSignal: true)
         }
-        return .final(atPassLimit: false)
+        return .final(withoutAnchor: false)
     }
 
     // MARK: FINAL
 
-    private func final(_ s: Session, atPassLimit: Bool) -> Next {
+    private func final(_ s: Session, withoutAnchor: Bool) -> Next {
         let now = deps.clock.nowMs()
         let snapshot: AppState
         do { snapshot = try deps.state.read() } catch { return .end(.error(reason: "state unreadable")) }
         guard let ring = snapshot.rings[s.serial] else { return .end(.error(reason: "state unreadable")) }
         var anchor: BatchHeader.Anchor?
-        if s.acceptedAny, !s.replayed, !atPassLimit, let last = s.lastAccepted {
+        if s.acceptedAny, !s.replayed, !withoutAnchor, let last = s.lastAccepted {
             anchor = BatchHeader.Anchor(ringMs: last.ringMs, unixMs: last.summaryAtMs)
         }
         let id = deps.ids.uuid()

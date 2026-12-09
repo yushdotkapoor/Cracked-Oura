@@ -223,6 +223,125 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(w.gate.pairingActive)
     }
 
+    // MARK: The yield (amendment 16 Z G-5 rule 5, as the Project Agent ruled)
+
+    /// The reviewer's case: 400 records, 8 a fetch, slow fetches, the wizard asks about 5 s in, once inside a
+    /// fetch and once inside a FLUSH. The step in flight ends whole; no FLUSH or fetch starts after the ask;
+    /// every fetch started is accepted; FINAL carries no anchor; the gate is set when the session ends.
+    func testASessionYieldsWhilePairingWaits() {
+        for askInFlush in [false, true] {
+            let w = DrainWorld()
+            w.ring.add(400)
+            w.ring.perFetch = 8
+            w.ring.logsClock = { _ in false }
+            w.ring.fetchMode = { _, _ in .slow(ms: 200) }
+            let engine = w.engine, serial = w.serial, gate = w.gate, clock = w.sim.clock
+            let outcome = ResultBox<SessionOutcome>()
+            let ended = ResultBox<UInt64>()
+            w.sim.spawn {
+                outcome.set(await engine.runSession(serial: serial))
+                ended.set(clock.nowMs())
+            }
+            // Each fetch has its own FLUSH first: one more FLUSH than fetches means a FLUSH is in flight.
+            let flush = "write " + hexString([0x28, 0x01, 0x00])
+            func flushes() -> Int { w.ring.events.filter { $0 == flush }.count }
+            w.sim.runUntil(ms: w.now + 5_000)
+            var steps = 0
+            while (flushes() > w.ring.fetchStarts.count) != askInFlush, steps < 5_000 {
+                w.sim.runUntil(ms: w.now + 1)
+                steps += 1
+            }
+            let fetchesAtAsk = w.ring.fetchStarts.count, flushesAtAsk = flushes()
+            XCTAssertGreaterThan(fetchesAtAsk, 1)
+            XCTAssertEqual(flushesAtAsk, fetchesAtAsk + (askInFlush ? 1 : 0))
+            XCTAssertNil(outcome.value)
+            XCTAssertFalse(gate.pairingWaits)
+            let entered = ResultBox<UInt64>()
+            w.sim.spawn {
+                await gate.enterPairing(serial: serial)
+                entered.set(clock.nowMs())
+            }
+            XCTAssertTrue(gate.pairingWaits)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            let label = askInFlush ? "asked in a FLUSH" : "asked in a fetch"
+            XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(w.ring.fetchStarts.count, fetchesAtAsk, "no fetch starts after the ask; " + label)
+            XCTAssertEqual(flushes(), flushesAtAsk, "no FLUSH starts after the ask; " + label)
+            XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
+            w.noteSealed()
+            XCTAssertEqual(w.sealedRecords().count, 8 + 7 * (fetchesAtAsk - 1), "every fetch accepted whole; " + label)
+            let final = w.batches().last!
+            XCTAssertTrue(final.isFinal, label)
+            XCTAssertNil(final.anchor, "as at 200 passes; " + label)
+            XCTAssertEqual(entered.value, ended.value, "the gate is set when the session ends; " + label)
+            XCTAssertFalse(gate.pairingWaits, label)
+            XCTAssertEqual(gate.pairingSerial, serial, label)
+            XCTAssertEqual(w.ringState.cursorMs, w.sealedRecords().last!.ringMs, "the next session goes on; " + label)
+        }
+    }
+
+    /// A fetch that ACCEPT does not take (the marker is missing, so the next row is a back-off FETCH) yields
+    /// too: the wizard's ask stops every further fetch, not only the FLUSH after an ACCEPT.
+    func testAYieldAlsoStopsABackOffFetch() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        let lost = Marker(tag: 0x42, ringMs: 4500, bodySha256: String(repeating: "0", count: 64))
+        w.setRing { $0.cursorMs = 4500; $0.marker = lost }
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
+        let engine = w.engine, serial = w.serial, gate = w.gate
+        let outcome = ResultBox<SessionOutcome>()
+        w.sim.spawn { outcome.set(await engine.runSession(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 1_500)
+        XCTAssertEqual(w.ring.fetchStarts, [4500])
+        w.sim.spawn { await gate.enterPairing() }
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertEqual(outcome.value, .ok)
+        XCTAssertEqual(w.ring.fetchStarts, [4500], "the back-off fetch at 4400 does not start")
+        XCTAssertEqual(w.ringState.marker, lost, "nothing accepted, nothing moved")
+        XCTAssertEqual(w.ringState.fetchBackMs, 0, "the back-off stays in memory")
+        XCTAssertTrue(gate.pairingActive)
+    }
+
+    /// The wizard's own session never yields, also while another `enterPairing()` waits for it.
+    func testTheWizardsOwnSessionDoesNotYield() {
+        let w = DrainWorld()
+        w.ring.add(200)
+        w.ring.perFetch = 8
+        w.ring.fetchMode = { _, _ in .slow(ms: 200) }
+        w.enterPairing()
+        let engine = w.engine, serial = w.serial, gate = w.gate
+        let outcome = ResultBox<SessionOutcome>()
+        w.sim.spawn { outcome.set(await engine.runSession(serial: serial, fromPairing: true)) }
+        w.sim.runUntil(ms: w.now + 5_000)
+        gate.leavePairing()
+        let entered = ResultBox<Bool>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(true)
+        }
+        XCTAssertTrue(gate.pairingWaits)
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(outcome.value, .ok)
+        XCTAssertEqual(w.log.count(containing: "yield"), 0)
+        w.noteSealed()
+        XCTAssertEqual(w.sealedRecords().count, 201, "drained to the top")
+        XCTAssertEqual(entered.value, true)
+    }
+
+    func testPairingSerialIsKnownOnlyWhileTheGateIsSet() {
+        let w = DrainWorld()
+        XCTAssertNil(w.gate.pairingSerial)
+        let gate = w.gate
+        let returned: Bool? = w.sim.run { await gate.enterPairing(serial: "RING0001"); return true }
+        XCTAssertEqual(returned, true)
+        XCTAssertEqual(gate.pairingSerial, "RING0001")
+        gate.leavePairing()
+        XCTAssertNil(gate.pairingSerial)
+        w.enterPairing()
+        XCTAssertTrue(gate.pairingActive)
+        XCTAssertNil(gate.pairingSerial, "not given")
+    }
+
     func testObserversSeeEveryChangeOnce() {
         let w = DrainWorld()
         let seen = ResultBox<[Bool]>()

@@ -87,11 +87,20 @@ What the app's implementations (WP6a) must do for RingCore:
 The wizard's gate, for the pairing flow (WP5c) and the app's arming (WP6d),
 as the Project Agent ruled on amendment 15 (S1, S2):
 
-- `await gate.enterPairing()` at the start of `PairingFlow.run` and before a
-  retry of R16. From the call on no background session starts; it returns
-  once no session of any ring runs, and only then sets the gate, so a
-  background session never uses a transport while the gate is set.
-  `leavePairing()` at once after R16's session, and on every exit.
+- `await gate.enterPairing(serial:)` at the start of `PairingFlow.run` and
+  before a retry of R16, with the ring's serial when the wizard knows it.
+  From the call on no background session starts; it returns once no session
+  of any ring runs, and only then sets the gate, so a background session
+  never uses a transport while the gate is set. `leavePairing()` at once
+  after R16's session, and on every exit.
+- While `enterPairing` waits (`gate.pairingWaits`), a running background
+  session yields (amendment 16 Z G-5 rule 5): the FLUSH or fetch in flight
+  ends whole, then the session goes to FINAL without an anchor, as at 200
+  passes. No FLUSH or fetch starts after the ask. R16's own session
+  (`fromPairing: true`) never yields.
+- `gate.pairingActive` says whether the gate is set, and `gate.pairingSerial`
+  which ring the wizard named when it set it (nil when the gate is clear or no
+  serial was given).
 - `gate.addObserver` is called with `true` when the gate is set (before
   `enterPairing` returns: cancel every pending connect) and `false` when it is
   cleared (re-check `due` for every ring and arm).

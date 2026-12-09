@@ -8,8 +8,10 @@ import Foundation
 /// How one drain session ended (C3-G4).
 public enum SessionOutcome: Equatable, Sendable {
     case ok
-    /// Nothing was attempted: the state or the key could not be read, a latch or a drain pause is set, or a
-    /// wizard holds the gate. No transport call was made (amendment 15 G-5).
+    /// Nothing was attempted. Skipped because the link is another's (a session of this ring runs, or the
+    /// wizard holds the gate): no transport call (amendment 15 G-5). Skipped for any other reason (the state
+    /// or the key could not be read, a latch or a drain pause is set, the wizard is waiting for the gate):
+    /// one `disconnect()` and nothing else (Project Agent ruling S1; amendment 16 Z G-5 rule 1).
     case skipped
     case latched(reason: String)
     case error(reason: String)
@@ -99,7 +101,7 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
 /// background session never uses the transport while the gate is set.
 public final class SessionGate: @unchecked Sendable {
     /// What `beginSession` decided.
-    enum Begin: Equatable {
+    public enum Begin: Equatable, Sendable {
         case started
         /// A session for this ring runs; it owns the link.
         case alreadyRunning
@@ -112,6 +114,8 @@ public final class SessionGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var active = false
+    /// Set only in the step that sets the gate (or while it is set), cleared with it in `leavePairing()`.
+    private var activeSerial: String?
     private var requests = 0
     private var running: Set<String> = []
     /// `enterPairing()` calls waiting for the running sessions to end.
@@ -123,14 +127,25 @@ public final class SessionGate: @unchecked Sendable {
 
     public var pairingActive: Bool { lock.withLock { active } }
 
+    /// The ring the wizard said it pairs when it set the gate (`enterPairing(serial:)`); nil when the gate is
+    /// clear or the serial was not given (a new ring before its serial is read). The app (WP6d) leaves the
+    /// link of a session skipped by the gate alone when it is this ring's (amendment 16 Z G-5 rule 2).
+    public var pairingSerial: String? { lock.withLock { activeSerial } }
+
+    /// True while `enterPairing()` waits for the running sessions to end. A background session then yields
+    /// at its next safe point (amendment 16 Z G-5 rule 5).
+    public var pairingWaits: Bool { lock.withLock { requests > 0 } }
+
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
 
     /// Sets the gate once no session runs, and returns then. From the call on no new background session
     /// starts; a session already running is not interrupted and ends by the drain table's own rules. When
     /// the gate is set the observers are told (`true`) before this returns, so the app cancels every pending
-    /// connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by a retry of R16.
-    public func enterPairing() async {
+    /// connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by a retry of R16,
+    /// with the ring's serial when the wizard knows it. It waits for the sessions of every ring, not only that
+    /// one (stricter than amendment 16 Z G-5 rule 4; accepted by the Project Agent).
+    public func enterPairing(serial: String? = nil) async {
         lock.withLock { requests += 1 }
         while true {
             // Nil: woken because the last session ended; look again (a session of the wizard may run).
@@ -142,6 +157,7 @@ public final class SessionGate: @unchecked Sendable {
                     }
                     // The request ends and the gate is set in one step, so no session starts in between.
                     requests -= 1
+                    activeSerial = serial
                     guard !active else { return [] }
                     active = true
                     return observers.sorted { $0.key < $1.key }.map(\.value)
@@ -160,6 +176,7 @@ public final class SessionGate: @unchecked Sendable {
         let toTell: [@Sendable (Bool) -> Void] = lock.withLock {
             guard active else { return [] }
             active = false
+            activeSerial = nil
             return observers.sorted { $0.key < $1.key }.map(\.value)
         }
         for observer in toTell { observer(false) }
@@ -182,8 +199,9 @@ public final class SessionGate: @unchecked Sendable {
     }
 
     /// START: registers a session for `serial`, or says why it does not start. One decision under the lock,
-    /// so a session either registers before `enterPairing()` looks or sees its request.
-    func beginSession(serial: String, fromPairing: Bool) -> Begin {
+    /// so a session either registers before `enterPairing()` looks or sees its request. `DrainEngine.runSession`
+    /// calls it and, for `.started`, `endSession` on every path; nothing else needs to.
+    public func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
             if running.contains(serial) { return .alreadyRunning }
             if !fromPairing {
@@ -196,7 +214,7 @@ public final class SessionGate: @unchecked Sendable {
     }
 
     /// END of a session that `beginSession` started; wakes `enterPairing()` when none runs.
-    func endSession(serial: String) {
+    public func endSession(serial: String) {
         let waiting: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = lock.withLock {
             running.remove(serial)
             guard running.isEmpty else { return [] }
