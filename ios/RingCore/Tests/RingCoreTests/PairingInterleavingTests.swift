@@ -16,12 +16,14 @@ import XCTest
 final class PairingInterleavingTests: XCTestCase {
     func testRandomInterleavingsOfTheWizardTwoRingsAndBackgroundSessions() {
         var coverage: [String: Int] = [:]
+        var longestMs: UInt64 = 0
         for seed in UInt64(1) ... 100 {
             let run = WizardInterleaving(seed: seed)
             run.run()
             for (kind, n) in run.coverage() { coverage[kind, default: 0] += n }
+            longestMs = max(longestMs, run.durationMs)
         }
-        print("wizard interleaving coverage over 100 seeds: \(coverage.sorted { $0.key < $1.key })")
+        print("wizard interleaving coverage over 100 seeds: \(coverage.sorted { $0.key < $1.key }); longest seed \(longestMs / 60_000) min")
         for (kind, n) in coverage.sorted(by: { $0.key < $1.key }) {
             XCTAssertGreaterThan(n, 0, "never seen over 100 seeds: \(kind)")
         }
@@ -39,6 +41,10 @@ final class WizardInterleaving: @unchecked Sendable {
     var backgroundOutcomes: [String: [SessionOutcome]] = ["A": [], "W": []]
     var waited = 0
     var driverDone = false
+    /// Phone time from the start to the owner's last action.
+    var durationMs: UInt64 = 0
+    /// A seed whose owner has not finished after this much phone time fails (a wizard that waits forever).
+    static let boundMs: UInt64 = 2 * 3_600_000   // the longest seed takes about 5 minutes
 
     init(seed: UInt64) {
         self.seed = seed
@@ -117,7 +123,12 @@ final class WizardInterleaving: @unchecked Sendable {
             }
             driverDone = true
         }
-        XCTAssertTrue(w.advance(until: { driverDone }), "seed \(seed): the owner never finished")
+        let start = w.now
+        let bounded = w.advance(until: { [self] in driverDone || w.now - start > Self.boundMs })
+        durationMs = w.now - start
+        guard bounded, driverDone else {
+            return XCTFail("seed \(seed): the owner did not finish within 2 h of phone time: \(outcomes.suffix(3)) \(context)")
+        }
         w.settle()
 
         XCTAssertEqual(outcomes.last, .finished, "seed \(seed): \(outcomes)")
