@@ -275,7 +275,7 @@ final class PairingEvidenceTests: XCTestCase {
     }
 
     /// R7: the disconnect, 5 s, the reconnect; bond question 2 answered yes stops before the install.
-    func testBondQuestion2YesStopsBeforeTheInstall() {
+    func testBondQuestion2YesStopsBeforeTheInstall() throws {
         let w = PairingWorld()
         w.owner.script["pairingPromptSeenAgain"] = [.yes]
         guard case .stopped(.r7, let reason) = w.run() else { return XCTFail() }
@@ -284,7 +284,7 @@ final class PairingEvidenceTests: XCTestCase {
         XCTAssertEqual(w.wizard?.bondProven, false)
         // The reconnect came at least 5 s after the deliberate disconnect.
         let lines = w.trace.lines
-        let disconnect = lines.firstIndex(of: "wizard: disconnect")!
+        let disconnect = try XCTUnwrap(lines.firstIndex(of: "wizard: disconnect"))
         XCTAssertEqual(lines[(disconnect + 1)...].first { $0.hasPrefix("wizard: ") }, "wizard: connect")
     }
 

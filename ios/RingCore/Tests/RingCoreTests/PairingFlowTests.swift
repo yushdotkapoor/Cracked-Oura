@@ -136,13 +136,13 @@ final class PairingFlowTests: XCTestCase {
     /// a14 G-6: before R16 the wizard disconnects and ends its reader; the engine then connects from START. The
     /// transport sees the wizard's disconnect before the engine's connect, and each connection's stream has
     /// exactly one consumer.
-    func testR16HandOverDisconnectsBeforeTheEnginesConnectWithOneReaderPerConnection() {
+    func testR16HandOverDisconnectsBeforeTheEnginesConnectWithOneReaderPerConnection() throws {
         let w = PairingWorld()
         XCTAssertEqual(w.run(), .finished)
         let lines = w.trace.lines
-        let engineConnect = lines.firstIndex(of: "r16: connect")!
-        let register = lines.lastIndex(of: "server register")!
-        let wizardDisconnect = lines[register...].firstIndex(of: "wizard: disconnect")!
+        let engineConnect = try XCTUnwrap(lines.firstIndex(of: "r16: connect"))
+        let register = try XCTUnwrap(lines.lastIndex(of: "server register"))
+        let wizardDisconnect = try XCTUnwrap(lines[register...].firstIndex(of: "wizard: disconnect"))
         XCTAssertLessThan(wizardDisconnect, engineConnect, "the wizard disconnects before the engine connects")
         XCTAssertFalse(lines[register ..< engineConnect].contains("wizard: write"), "no wizard write after R15")
         XCTAssertFalse(lines[engineConnect...].contains { $0.hasPrefix("wizard: ") }, "the wizard is silent while the engine runs")

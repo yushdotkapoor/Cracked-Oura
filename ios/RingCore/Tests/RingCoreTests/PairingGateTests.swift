@@ -9,7 +9,7 @@ import XCTest
 final class PairingGateTests: XCTestCase {
     /// A session of another ring runs when the wizard starts: the wizard's first page comes only after that
     /// session's last transport call, and the gate is not set before.
-    func testRunWaitsForARunningSessionOfAnotherRing() {
+    func testRunWaitsForARunningSessionOfAnotherRing() throws {
         let w = PairingWorld()
         let other = w.addPairedRing(serial: "RING0002", name: "ringB")
         other.latencyMs = 400   // a slow session
@@ -25,15 +25,15 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(started.value, .finished)
         XCTAssertEqual(bgOutcome.value, .ok)
         let lines = w.trace.lines
-        let lastBg = lines.lastIndex { $0.hasPrefix("bg-B: ") }!
-        XCTAssertLessThan(lastBg, lines.firstIndex(of: "show p1")!)
+        let lastBg = try XCTUnwrap(lines.lastIndex { $0.hasPrefix("bg-B: ") })
+        XCTAssertLessThan(lastBg, try XCTUnwrap(lines.firstIndex(of: "show p1")))
         w.checkAfterRun()
     }
 
     /// a15 G-5, a16 G-5: a background session of the wizard's ring or of another ring, started while the wizard
     /// is between R13 and R16, returns `.skipped` with no transport call, and the wizard's link sees no
     /// disconnect.
-    func testABackgroundSessionBetweenR13AndR16IsSkippedAndTheWizardsLinkStays() {
+    func testABackgroundSessionBetweenR13AndR16IsSkippedAndTheWizardsLinkStays() throws {
         for step in [PairingStep.r13, .r14, .r15] {
             let w = PairingWorld()
             let other = w.addPairedRing(serial: "RING0002", name: "ringB")
@@ -64,8 +64,8 @@ final class PairingGateTests: XCTestCase {
             XCTAssertEqual(link.value?.disconnects, disconnectsAtStart.value, "\(step): no disconnect")
             // The wizard's R12-R15 link ended only after R15.
             let lines = w.trace.lines
-            let page = lines.firstIndex(of: "show \(step.rawValue)")!
-            let register = lines.lastIndex(of: "server register")!
+            let page = try XCTUnwrap(lines.firstIndex(of: "show \(step.rawValue)"))
+            let register = try XCTUnwrap(lines.lastIndex(of: "server register"))
             XCTAssertFalse(lines[page ..< register].contains { $0 == "ring disconnect" || $0 == "ring drop" }, "\(step)")
             XCTAssertEqual(w.log.count(containing: "skipped: the wizard holds the gate"), 2, "\(step)")
         }
@@ -104,7 +104,7 @@ final class PairingGateTests: XCTestCase {
     /// a16 G-5: R16's session fails: the gate is released and the wizard stops at R16. A background session of
     /// the same ring is running when the owner taps "Retry": the retry awaits `enterPairing()`, runs only R16,
     /// and its session connects after the background session's END; no connect overlaps.
-    func testRetryOfR16WaitsForABackgroundSessionOfTheSameRing() {
+    func testRetryOfR16WaitsForABackgroundSessionOfTheSameRing() throws {
         let w = PairingWorld()
         w.ring.dropOnFetch = { $0 == 1 }
         guard case .stopped(.r16, _) = w.run() else { return XCTFail() }
@@ -128,9 +128,9 @@ final class PairingGateTests: XCTestCase {
         XCTAssertGreaterThan(bgT.calls, 0)
         XCTAssertEqual(w.shown(from: from), [.r16, .r17], "Retry runs only R16")
         let lines = Array(w.trace.lines.dropFirst(mark))
-        let lastBg = lines.lastIndex { $0.hasPrefix("bg-A: ") }!
-        let retryConnect = lines.firstIndex(of: "r16: connect")!
-        XCTAssertLessThan(lastBg, lines.firstIndex(of: "show r16")!)
+        let lastBg = try XCTUnwrap(lines.lastIndex { $0.hasPrefix("bg-A: ") })
+        let retryConnect = try XCTUnwrap(lines.firstIndex(of: "r16: connect"))
+        XCTAssertLessThan(lastBg, try XCTUnwrap(lines.firstIndex(of: "show r16")))
         XCTAssertLessThan(lastBg, retryConnect)
         XCTAssertFalse(lines.contains { $0.hasPrefix("wizard: ") }, "Retry opens no connection of the wizard's")
         w.checkAfterRun()
@@ -160,23 +160,23 @@ final class PairingGateTests: XCTestCase {
 
     /// The observer of the gate hears `true` before the wizard's first page and `false` right after R16's
     /// session, before R17's page (a15 G-5).
-    func testTheGateObserverHearsTheWizard() {
+    func testTheGateObserverHearsTheWizard() throws {
         let w = PairingWorld()
         w.gate.addObserver { active in w.trace.add("gate \(active)") }
         XCTAssertEqual(w.run(), .finished)
         let lines = w.trace.lines
         XCTAssertEqual(lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
-        XCTAssertLessThan(lines.firstIndex(of: "gate true")!, lines.firstIndex(of: "show p1")!)
-        let off = lines.firstIndex(of: "gate false")!
-        XCTAssertLessThan(lines.lastIndex { $0.hasPrefix("r16: ") }!, off)
-        XCTAssertLessThan(off, lines.firstIndex(of: "show r17")!)
+        XCTAssertLessThan(try XCTUnwrap(lines.firstIndex(of: "gate true")), try XCTUnwrap(lines.firstIndex(of: "show p1")))
+        let off = try XCTUnwrap(lines.firstIndex(of: "gate false"))
+        XCTAssertLessThan(try XCTUnwrap(lines.lastIndex { $0.hasPrefix("r16: ") }), off)
+        XCTAssertLessThan(off, try XCTUnwrap(lines.firstIndex(of: "show r17")))
     }
 
     /// Ruling (a) on review-amend16 G5-D: `run` disconnects only while it holds the connection, from R5 to the
     /// hand-over before R16. A background session that starts while R17's page is open is still connected
     /// when `run` returns, and `run`'s exit does not cut it. A stop at R16 (the Retry page) makes no transport
     /// call of the wizard's after the hand-over either.
-    func testRunNeverDisconnectsAfterTheHandOver() {
+    func testRunNeverDisconnectsAfterTheHandOver() throws {
         let w = PairingWorld()
         w.owner.holdMs[.r17] = 1_000
         let (bg, _) = w.backgroundEngine(w.ring, tag: "bg-A")
@@ -198,7 +198,7 @@ final class PairingGateTests: XCTestCase {
         XCTAssertTrue(w.advance(until: { bgOutcome.value != nil }))
         XCTAssertEqual(bgOutcome.value, .ok, "run's exit did not cut it")
         var lines = w.trace.lines
-        XCTAssertFalse(lines[lines.firstIndex(of: "r16: connect")!...].contains { $0.hasPrefix("wizard: ") })
+        XCTAssertFalse(lines[try XCTUnwrap(lines.firstIndex(of: "r16: connect"))...].contains { $0.hasPrefix("wizard: ") })
         XCTAssertFalse(lines.contains("ring drop"))
         w.checkAfterRun()
 
@@ -206,7 +206,7 @@ final class PairingGateTests: XCTestCase {
         v.ring.dropOnFetch = { $0 == 1 }
         guard case .stopped(.r16, _) = v.run() else { return XCTFail() }
         lines = v.trace.lines
-        XCTAssertFalse(lines[lines.firstIndex(of: "r16: connect")!...].contains { $0.hasPrefix("wizard: ") })
+        XCTAssertFalse(lines[try XCTUnwrap(lines.firstIndex(of: "r16: connect"))...].contains { $0.hasPrefix("wizard: ") })
     }
 
     /// Ruling (c) on review-amend16 (G5-F): every exit of the session the wizard starts at R16 ends it in the
@@ -264,7 +264,7 @@ final class PairingGateTests: XCTestCase {
     }
 
     /// The wizard waits for a background session of another ring that ends in error, as for one that ends ok.
-    func testRunWaitsForASessionOfAnotherRingThatFails() {
+    func testRunWaitsForASessionOfAnotherRingThatFails() throws {
         let w = PairingWorld()
         let other = w.addPairedRing(serial: "RING0002", name: "ringB")
         other.latencyMs = 400
@@ -278,7 +278,7 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(started.value, .finished)
         guard case .error? = bgOutcome.value else { return XCTFail("\(String(describing: bgOutcome.value))") }
         let lines = w.trace.lines
-        XCTAssertLessThan(lines.lastIndex { $0.hasPrefix("bg-B: ") }!, lines.firstIndex(of: "show p1")!)
+        XCTAssertLessThan(try XCTUnwrap(lines.lastIndex { $0.hasPrefix("bg-B: ") }), try XCTUnwrap(lines.firstIndex(of: "show p1")))
         w.checkAfterRun()
     }
 
