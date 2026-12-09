@@ -98,7 +98,7 @@ final class OSLogTests: XCTestCase {
         }
         var cases: [String] = []
         // Groups of 10 or 12 digits are neither a frame (rule 3) nor 16 in a row (rule 1): only the
-        // total of 32 digits (rule 2) catches them.
+        // total of 16 bytes (rule 2) catches them.
         for size in [2, 4, 8, 10, 12, 16] {
             for separator in [" | ", " / ", ", ", "::", " - ", "\t|\t", "\u{2192}", " \u{2502} ", ";", "\n"] {
                 cases.append("key " + grouped(size).joined(separator: separator) + " end")
@@ -116,6 +116,31 @@ final class OSLogTests: XCTestCase {
         // NSData's description.
         XCTAssertEqual(LogScrubber.scrub("key {length = 16, bytes = 0x4431967d 8bacc265 9743142b 68391d9a}"),
                        "key {length = 16, bytes = <redacted>}")
+    }
+
+    func testBytesPrintedWithoutALeadingZeroAreCountedAsBytes() {
+        // `String(byte, radix: 16)`: a byte below 0x10 has one digit. The key then has fewer than 32
+        // digits, and a group of one digit at the head is no frame (reviewer's finding, their two keys).
+        let lowKey: [UInt8] = [0x44, 0x01, 0x96, 0x0d, 0x8b, 0xac, 0x02, 0x65, 0x97, 0x03, 0x14, 0x2b, 0x08, 0x39,
+                               0x1d, 0x9a]
+        let low2: [UInt8] = [0x04, 0x31, 0x96, 0x7d, 0x8b, 0x0c, 0xc2, 0x65, 0x97, 0x43, 0x14, 0x2b, 0x68, 0x39,
+                             0x1d, 0x9a]
+        for key in [lowKey, low2] {
+            for separator in [" ", ", ", ":", " | ", "-", "\t"] {
+                let spelled = key.map { String($0, radix: 16) }.joined(separator: separator)
+                XCTAssertEqual(LogScrubber.scrub("key " + spelled + " end"), "key <redacted> end", spelled)
+                XCTAssertEqual(LogScrubber.scrub("key " + spelled.uppercased()), "key <redacted>", spelled)
+            }
+        }
+        XCTAssertEqual(LogScrubber.scrub("key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 9a"), "key <redacted>")
+        // Sixteen groups hold 16 bytes, whatever their size; fifteen groups of one digit hold 15 and pass.
+        let fifteen = (1 ... 15).map { String($0 % 10) }.joined(separator: " ")
+        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " end"), "counts " + fifteen + " end")
+        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " 6 end"), "counts <redacted> end")
+        // A group of nine digits (too long for a frame) holds five bytes: three are 15 and pass, one more
+        // group of one digit makes 16.
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 end"), "n 123456789 123456789 123456789 end")
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 end"), "n <redacted> end")
     }
 
     // MARK: Rule 4, escapes (finding: `\x44\x31...` passed)

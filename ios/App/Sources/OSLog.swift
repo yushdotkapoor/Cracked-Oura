@@ -15,9 +15,10 @@
 //
 // Replaced by `<redacted>`:
 //   1. 16 or more hex digits in a row, anywhere, even inside a word (8 bytes: a nonce, a block, a hash).
-//   2. Linked groups that hold 32 or more hex digits in all (16 bytes, the key's size), however they are
-//      grouped: the key as shown to the owner (`4431 967d ...`), byte by byte with any separator of up to
-//      three characters (`44 | 31 | ...`), `Data`'s descriptions, a decimal byte array.
+//   2. Linked groups that hold 16 bytes or more in all (the key's size), a group of n hex digits counting
+//      as n/2 bytes rounded up, however they are grouped: the key as shown to the owner (`4431 967d ...`),
+//      byte by byte with any separator of up to three characters (`44 | 31 | ...`) and with or without a
+//      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array. So any 16 linked groups.
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
@@ -39,12 +40,13 @@
 //   Each only as a word of its own that is not the head of a longer chain: one followed by `:` `-` `.`
 //   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
 //
-// Known to pass: two groups or fewer (`24 10`) unless they hold 16 hex digits in a row; groups separated
-// by four characters or more, or by letters; a lone hex word shorter than 8 digits, or of 8 to 15 that
-// is all digits (`1803080010`) or all letters; decimal numbers of up to 15 digits; a serial with letters
-// beyond `f` (`SYNTHETIC0001`); a frame whose three two-digit bytes read as a time of day (`12:34:56`);
-// two escapes or fewer; a camel-case word (`peripheralIdentifierChanged`); base64 that does not start a
-// word in the sense above; octal or `\u{}` escapes; and any encoding not listed.
+// Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
+// a row (`24 10`, fifteen one-digit numbers); groups separated by four characters or more, or by letters;
+// a lone hex word shorter than 8 digits, or of 8 to 15 that is all digits (`1803080010`) or all letters;
+// a lone decimal number of up to 15 digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame
+// whose three two-digit bytes read as a time of day (`12:34:56`); two escapes or fewer; a camel-case word
+// (`peripheralIdentifierChanged`); base64 that does not start a word in the sense above; octal or `\u{}`
+// escapes; and any encoding not listed.
 
 import RingCore
 
@@ -248,7 +250,7 @@ public enum LogScrubber {
 
     /// Rules 2 and 3: linked groups from `start` on.
     private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
-        var digits = 0
+        var held = 0  // bytes, a group of n digits counting n/2 rounded up
         var lastEnd: Int?
         // Rule 3 looks at the groups of 2 to 8 digits at the head of the run.
         var frameGroups = 0
@@ -257,7 +259,7 @@ public enum LogScrubber {
         var inFrame = true
         var cursor = start
         while let found = group(bytes, at: cursor) {
-            digits += found.digits
+            held += (found.digits + 1) / 2
             lastEnd = found.end
             if inFrame, (2 ... 8).contains(found.digits) {
                 frameGroups += 1
@@ -278,7 +280,7 @@ public enum LogScrubber {
             else { break }
             cursor = next
         }
-        if digits >= 32, let lastEnd { return lastEnd }
+        if held >= 16, let lastEnd { return lastEnd }
         if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
         return nil
     }
