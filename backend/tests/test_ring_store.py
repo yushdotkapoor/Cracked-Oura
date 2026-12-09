@@ -989,6 +989,33 @@ def test_end_ownership_needs_force_when_decoded_rows_lie_after_the_end(env, tabl
             conn.execute("DELETE FROM sleep_session WHERE substr(id, 1, 5) = 'ring-'")
 
 
+@pytest.mark.parametrize("session_end, needs_force", [
+    (datetime(2027, 1, 10, 12, 0, 1), True),       # starts before the end and reaches past it
+    (datetime(2027, 1, 10, 12, 0, 0), False),      # ends exactly at the end: inside (a10 F-5 rule 7)
+])
+def test_end_ownership_counts_a_session_that_straddles_the_end(env, session_end, needs_force):
+    """A session that reaches past the new end is not written again after it, so it is a decoded row after the end."""
+    cutover = CREATED + 5 * DAY
+    prepared_ring(cutover)
+    end = ms(2027, 1, 10, 12)
+    with tx() as conn:
+        conn.execute("INSERT INTO sleep_session (id, day, bedtime_start, bedtime_end) VALUES (?, '2027-01-10', ?, ?)",
+                     (f"ring-{SERIAL}-1799560800", db.sql_datetime(datetime(2027, 1, 10, 6)),
+                      db.sql_datetime(session_end)))
+    try:
+        if needs_force:
+            end_refused("decoded_rows_after_end", end)
+            with tx() as conn:
+                store.end_ownership(conn, SERIAL, end, NOW, force=True)
+        else:
+            with tx() as conn:
+                store.end_ownership(conn, SERIAL, end, NOW, force=False)
+        assert one("SELECT end_utc_ms FROM ring_device")[0] == end
+    finally:
+        with tx() as conn:
+            conn.execute("DELETE FROM sleep_session WHERE substr(id, 1, 5) = 'ring-'")
+
+
 def test_end_ownership_ignores_rows_before_the_end_and_rows_of_others(env):
     cutover = CREATED + 5 * DAY
     ring_id = prepared_ring(cutover)

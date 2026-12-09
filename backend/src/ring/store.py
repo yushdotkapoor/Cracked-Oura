@@ -441,14 +441,20 @@ def set_cutover(conn: sqlite3.Connection, serial: str, new_utc_ms: int, now_ms: 
 
 
 def _has_decoded_rows_from(conn: sqlite3.Connection, ring_id: int, serial: str, local: datetime) -> bool:
+    """
+    True when the ring has a decoded reading at or after `local`, or a session that reaches past it: a
+    session that straddles the new end is not written again after it (amendment 10 F-5 rule 7), so it
+    counts as a decoded row after the end.
+    """
     bound = sql_datetime(local)
     for table in _RING_READING_TABLES:
         if conn.execute(f"SELECT 1 FROM {table} WHERE ring_id = ? AND timestamp >= ? LIMIT 1",
                         (ring_id, bound)).fetchone() is not None:
             return True
     prefix = f"ring-{serial}-"  # exact and case-sensitive, never LIKE (amendment 1 D1-1)
-    return conn.execute("SELECT 1 FROM sleep_session WHERE substr(id, 1, ?) = ? AND bedtime_start >= ? LIMIT 1",
-                        (len(prefix), prefix, bound)).fetchone() is not None
+    return conn.execute(
+        "SELECT 1 FROM sleep_session WHERE substr(id, 1, ?) = ? AND (bedtime_start >= ? OR bedtime_end > ?) LIMIT 1",
+        (len(prefix), prefix, bound, bound)).fetchone() is not None
 
 
 def end_ownership(conn: sqlite3.Connection, serial: str, end_utc_ms: int, now_ms: int, force: bool) -> None:
