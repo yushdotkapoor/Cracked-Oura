@@ -39,9 +39,6 @@ KEY_WARNING = "Fewer than two confirmed copies of this ring's key exist."
 
 _KEY_HEX_RE = re.compile(r"[0-9a-f]{32}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-# The value service.status reports while WP4's helper is not there: no kept copy is known.
-IMPORT_RETRY_ABSENT: Dict[str, Any] = {"count": 0, "oldest_age_s": None, "retryable_sha256": None,
-                                       "retryable_age_s": None}
 
 
 # --- Transactions ----------------------------------------------------------------------------------
@@ -326,39 +323,19 @@ def _backup_last_ok_at_ms() -> Optional[int]:
     return at if _is_int(at) and at >= 0 else None
 
 
-def _age_or_none(value: Any) -> Optional[int]:
-    return value if _is_int(value) and value >= 0 else None
-
-
 def _import_retry_status(now_ms: int) -> Dict[str, Any]:
     """
-    ADAPTER for WP4 (amendment 15 D-1 points 5 and 7). The kept copies of failed imports are read only by
-    WP4's `sync.import_retry_status(now_ms)`; this function is the single place the ring service calls
-    it. While that helper does not exist (WP4 not merged) the answer is IMPORT_RETRY_ABSENT: no copy
-    known. The helper's three documented keys are passed on after a type check. `retryable_age_s`, an
-    addition for the dashboard card, is the helper's value when it gives one, else null: this module
-    never reads the directory itself.
+    The `import_retry` object of the status (amendment 15 D-1 point 7; amendment 16 S): what WP4's
+    `sync.import_retry_status(now_ms)` returns (`count`, `oldest_age_s`, `retryable_sha256`), plus
+    `retryable_age_s`, the age in whole seconds of the newest kept copy, null when none is kept. Both
+    come from WP4's helpers, called directly: the kept copies are read by sync.py only, never here.
     """
-    from .. import sync
+    from .. import sync  # late import: sync builds the sync service, which ring tools do not need
 
-    helper = getattr(sync, "import_retry_status", None)
-    if helper is None:
-        return dict(IMPORT_RETRY_ABSENT)
-    try:
-        raw = helper(now_ms)
-    except Exception as e:  # the status must still answer; the owner sees the error in the log
-        logger.error("import_retry_status failed (%s); the status shows no kept import.", e.__class__.__name__)
-        return dict(IMPORT_RETRY_ABSENT)
-    if not isinstance(raw, dict):
-        return dict(IMPORT_RETRY_ABSENT)
-    count = raw.get("count")
-    sha256 = raw.get("retryable_sha256")
-    return {
-        "count": count if _is_int(count) and count >= 0 else 0,
-        "oldest_age_s": _age_or_none(raw.get("oldest_age_s")),
-        "retryable_sha256": sha256 if isinstance(sha256, str) and _SHA256_RE.fullmatch(sha256) else None,
-        "retryable_age_s": _age_or_none(raw.get("retryable_age_s")),
-    }
+    out = dict(sync.import_retry_status(now_ms))
+    copies = sync.import_retry_copies(now_ms)  # oldest first; the last one is the newest
+    out["retryable_age_s"] = max(0, (now_ms - copies[-1]["made_at_ms"]) // 1000) if copies else None
+    return out
 
 
 def _device_rows() -> List[Dict[str, Any]]:

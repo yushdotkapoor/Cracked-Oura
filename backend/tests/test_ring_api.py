@@ -1012,61 +1012,102 @@ def test_status_decode_object_keys(api):
                            "failed_records", "failed_chunks", "undated_windows", "far_windows"}
 
 
-# --- the WP4 adapter: import_retry ------------------------------------------------------------------
+# --- import_retry: WP4's helpers, called directly (a15 D-1 point 7, a16 S) ----------------------------
 
-def test_import_retry_is_the_absent_value_without_wp4s_helper(api, monkeypatch):
+EXPORT_A, EXPORT_B, EXPORT_C = b"export A" * 500, b"export B" * 500, b"export C" * 500
+NOTHING_KEPT = {"count": 0, "oldest_age_s": None, "retryable_sha256": None, "retryable_age_s": None}
+
+
+@pytest.fixture
+def kept(api, tmp_path, monkeypatch):
+    """
+    WP4's retry files in a scratch directory, on the API's clock, with a stub import that fails or
+    completes. sync.py reads CRACKED_OURA_DATA_DIR on every call; the database and the ring files stay
+    where they are (database.BASE_DIR).
+    """
+    from backend.src import sync
+    from backend.src.ingestion import OuraParser
+
+    data = tmp_path / "retry-data"
+    data.mkdir(mode=0o700)
+    monkeypatch.setenv("CRACKED_OURA_DATA_DIR", str(data))
+    monkeypatch.setattr(sync, "_now_ms", api.clock)
+    outcome = {"error": None}
+
+    def parse_zip(parser, zip_path, work_dir=None):
+        if outcome["error"] is not None:
+            raise outcome["error"]
+
+    monkeypatch.setattr(OuraParser, "parse_zip", parse_zip)
+
+    def run(content: bytes, fail: bool) -> str:
+        sha = hashlib.sha256(content).hexdigest()
+        path = tmp_path / f"{sha[:12]}.zip"
+        path.write_bytes(content)
+        outcome["error"] = RuntimeError("the import failed") if fail else None
+        if fail:
+            with pytest.raises(RuntimeError):
+                sync.ingest_export(str(path))
+        else:
+            sync.ingest_export(str(path))
+        outcome["error"] = None
+        return sha
+
+    return types.SimpleNamespace(data=data, copies=data / "import_retry", run=run, sync=sync)
+
+
+def retry_status(api, client):
+    """The import_retry object for a device and for the owner, which must agree, after checking that its
+    three documented keys are WP4's own answer, unchanged."""
+    body = client.get(f"{BASE}/status").json()["import_retry"]
+    assert api.owner().get(f"{BASE}/status").json()["import_retry"] == body
     from backend.src import sync
 
-    monkeypatch.delattr(sync, "import_retry_status", raising=False)
+    assert {k: v for k, v in body.items() if k != "retryable_age_s"} == sync.import_retry_status(api.clock.now)
+    return body
+
+
+def test_import_retry_is_wp4s_status_plus_the_age_of_the_newest_kept_copy(api, kept):
     _, client = api.ready()
-    absent = {"count": 0, "oldest_age_s": None, "retryable_sha256": None, "retryable_age_s": None}
-    assert service.IMPORT_RETRY_ABSENT == absent
-    assert client.get(f"{BASE}/status").json()["import_retry"] == absent
-    assert api.owner().get(f"{BASE}/status").json()["import_retry"] == absent
+    # Nothing kept: every key is there, the additions too, and null (a16 S).
+    assert retry_status(api, client) == NOTHING_KEPT
+    t = api.clock.now
+    sha_a = kept.run(EXPORT_A, fail=True)                               # A fails at t: kept and advised
+    assert retry_status(api, client) == {"count": 1, "oldest_age_s": 0, "retryable_sha256": sha_a,
+                                         "retryable_age_s": 0}
+    api.clock.now = t + 2 * DAY
+    sha_b = kept.run(EXPORT_B, fail=True)                               # B fails two days later
+    api.clock.now = t + 3 * DAY + 5_999                                 # ages are whole seconds, rounded down
+    assert retry_status(api, client) == {"count": 2, "oldest_age_s": 3 * 86_400 + 5, "retryable_sha256": sha_b,
+                                         "retryable_age_s": 86_400 + 5}  # the newest copy's age, not the oldest's
+    # An import that completes removes every kept copy (a15 D-1 point 3): nothing is shown any more.
+    kept.run(EXPORT_C, fail=False)
+    assert retry_status(api, client) == NOTHING_KEPT
 
 
-def test_import_retry_comes_from_wp4s_helper_when_it_exists(api, monkeypatch):
-    from backend.src import sync
-
-    _, client = api.ready()
-    sha, calls = "ab" * 32, []
-
-    def helper(now_ms):
-        calls.append(now_ms)
-        return {"count": 2, "oldest_age_s": 1_728_000, "retryable_sha256": sha}
-
-    monkeypatch.setattr(sync, "import_retry_status", helper, raising=False)
-    assert client.get(f"{BASE}/status").json()["import_retry"] == {
-        "count": 2, "oldest_age_s": 1_728_000, "retryable_sha256": sha, "retryable_age_s": None}
-    assert calls == [NOW]                                               # the server clock, in milliseconds
-    # When the helper also gives the retryable copy's age, it is passed on.
-    monkeypatch.setattr(sync, "import_retry_status", lambda now_ms: {
-        "count": 1, "oldest_age_s": 60, "retryable_sha256": sha, "retryable_age_s": 60, "path": "/secret/dir"},
-        raising=False)
-    assert client.get(f"{BASE}/status").json()["import_retry"] == {
-        "count": 1, "oldest_age_s": 60, "retryable_sha256": sha, "retryable_age_s": 60}
-
-
-@pytest.mark.parametrize("result", [None, "text", {"count": "many", "oldest_age_s": -1, "retryable_sha256": "zz"},
-                                    {"count": True, "oldest_age_s": 1.5, "retryable_sha256": 5}])
-def test_import_retry_never_passes_on_a_malformed_value(api, monkeypatch, result):
-    from backend.src import sync
+def test_import_retry_vector_of_a16_d1_advises_nothing(api, kept):
+    """
+    a16 D-1 vector: export A fails at t; export B completes at t + 1 h and the process is killed after B's
+    copy is gone and before A's is removed. A's copy is older than the last completed import: the status
+    advises nothing, though it still counts the copy and gives its age.
+    """
+    import os
 
     _, client = api.ready()
-    monkeypatch.setattr(sync, "import_retry_status", lambda now_ms: result, raising=False)
-    assert client.get(f"{BASE}/status").json()["import_retry"] == service.IMPORT_RETRY_ABSENT
-
-
-def test_import_retry_survives_a_failing_helper(api, monkeypatch):
-    from backend.src import sync
-
-    def failing(now_ms):
-        raise OSError("disk")
-
-    _, client = api.ready()
-    monkeypatch.setattr(sync, "import_retry_status", failing, raising=False)
-    res = client.get(f"{BASE}/status")
-    assert res.status_code == 200 and res.json()["import_retry"] == service.IMPORT_RETRY_ABSENT
+    t = api.clock.now
+    sha_a = kept.run(EXPORT_A, fail=True)
+    copy = kept.copies / f"{sha_a}.zip"
+    saved = copy.read_bytes()
+    api.clock.now = t + HOUR
+    kept.run(EXPORT_B, fail=False)
+    assert not copy.exists()
+    copy.write_bytes(saved)                                             # the removal the kill prevented
+    os.chmod(copy, 0o600)
+    os.utime(copy, ns=(t * 1_000_000, t * 1_000_000))                   # made at t, as before
+    api.clock.now = t + 2 * HOUR
+    assert kept.sync.import_retry_verdict(sha_a, api.clock.now) == "older_than_last_import"
+    assert retry_status(api, client) == {"count": 1, "oldest_age_s": 7_200, "retryable_sha256": None,
+                                         "retryable_age_s": 7_200}
 
 
 # --- end to end with the generator ------------------------------------------------------------------
