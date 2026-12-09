@@ -109,9 +109,11 @@ rm ~/cracked-oura-backup.pub.asc
 ```
 
 You don't need to set trust on the key: the script names it by its full fingerprint, and that is the
-trust decision (`gpg --trust-model always`). Settings in this account's `gpg.conf` that would add or
-swap a recipient (`encrypt-to`, `hidden-encrypt-to`, a `group` named like the fingerprint) are ignored:
-every archive is encrypted to that one key and no other.
+trust decision (`gpg --trust-model always`). The script runs gpg with `--no-options`, so this account's
+`gpg.conf` is not read at all: nothing in it can add a recipient (`recipient`, `hidden-recipient`,
+`recipient-file`, `encrypt-to`, …) or swap one (a `group` named like the fingerprint). Every archive is
+encrypted to that one key and no other. The key must be in this account's keyring (`$GNUPGHOME`, else
+`~/.gnupg`), which is where the `gpg --import` above puts it.
 
 ### 4. Set the fingerprint and the destination (server)
 

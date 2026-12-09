@@ -238,10 +238,11 @@ class Scratch:
     def archives(self, dest: Optional[Path] = None) -> List[Path]:
         return sorted((dest or self.dest).iterdir())
 
-    def server_home_with(self, gpg_conf: str) -> Path:
-        """A copy of the server's GnuPG home (public keys only) with this gpg.conf."""
-        home = self.root / "gnupg-server"
-        shutil.copytree(self.keys.server, home, ignore=shutil.ignore_patterns("S.*", "*.lock", ".#*"))
+    def home_with(self, gpg_conf: str, source: Optional[Path] = None) -> Path:
+        """A copy of a throwaway GnuPG home (the server's, public keys only, by default) with this gpg.conf."""
+        source = source or self.keys.server
+        home = self.root / f"gnupg-{source.name}"
+        shutil.copytree(_scratch_gnupghome(source), home, ignore=shutil.ignore_patterns("S.*", "*.lock", ".#*"))
         home.chmod(0o700)
         (home / "gpg.conf").write_text(gpg_conf)
         self.extra_homes.append(_scratch_gnupghome(home))
@@ -855,6 +856,14 @@ def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, ke
     assert "private key" in result.stderr
     assert _tree(scratch.root) == before
 
+    # gpg.conf is not read by either listing: one that gpg rejects changes neither result.
+    home = scratch.home_with(UNREADABLE_GPG_CONF, source=keys.owner)
+    before = _tree(scratch.root)
+    result = scratch.run("--check", env=scratch.env(GNUPGHOME=str(home)))
+    assert result.returncode == 0, result.stderr
+    assert "private key" in result.stderr
+    assert _tree(scratch.root) == before
+
 
 # --- Failures after the checks: exit non-zero, status untouched, nothing plaintext left ----------
 
@@ -982,9 +991,13 @@ def test_after_the_archive_is_stored_a_failure_still_leaves_the_status_untouched
 
 
 def _recipient_key_ids(keys: Keys, archive: Path) -> List[str]:
-    """The key ids of the archive's public-key packets, read without decrypting."""
+    """
+    The key id of each of the archive's public-key packets, read without decrypting (a hidden recipient's
+    is 0000000000000000), with the server's own gpg.conf-free home.
+    """
     listing = _gpg(keys.server, "--list-only", "--list-packets", str(archive)).stdout.decode()
-    return re.findall(r":pubkey enc packet: .*keyid ([0-9A-F]{16})", listing)
+    packets = [line for line in listing.splitlines() if line.startswith(":pubkey enc packet:")]
+    return [re.search(r"keyid ([0-9A-F]{16})", line).group(1) for line in packets]
 
 
 def _encryption_subkey_id(keys: Keys, fpr: str) -> str:
@@ -1004,15 +1017,24 @@ def test_encrypts_to_the_pinned_fingerprint_when_two_keys_share_the_user_id(scra
     assert _recipient_key_ids(keys, scratch.archives()[0]) == [_encryption_subkey_id(keys, fpr)]
 
 
-@pytest.mark.parametrize("gpg_conf", ["encrypt-to {decoy}\n", "hidden-encrypt-to {decoy}\n", "group {fpr}={decoy}\n"])
+# A gpg.conf line that gpg rejects: any gpg that reads the file exits 2.
+UNREADABLE_GPG_CONF = "wpb-test-no-such-option\n"
+
+
+@pytest.mark.parametrize("gpg_conf", [
+    "encrypt-to {decoy}\n", "hidden-encrypt-to {decoy}\n", "group {fpr}={decoy}\n",
+    "recipient {decoy}\n", "hidden-recipient {decoy}\n", "recipient-file {decoy_file}\n",
+    "hidden-recipient-file {decoy_file}\n", UNREADABLE_GPG_CONF,
+])
 def test_gpg_conf_cannot_add_or_swap_a_recipient(scratch, keys, gpg_conf):
-    home = scratch.server_home_with(gpg_conf.format(fpr=keys.fpr, decoy=keys.decoy))
+    """The archive has exactly one public-key packet, for the pinned key, whatever gpg.conf says."""
+    decoy_file = scratch.root / "decoy.pub.asc"
+    decoy_file.write_bytes(_gpg(keys.server, "--armor", "--export", keys.decoy).stdout)
+    home = scratch.home_with(gpg_conf.format(fpr=keys.fpr, decoy=keys.decoy, decoy_file=decoy_file))
     scratch.good_conf()
     result = scratch.run(env=scratch.env(GNUPGHOME=str(home)))
     assert result.returncode == 0, result.stderr
-    archive = scratch.archives()[0]
-    ids = re.findall(r"keyid ([0-9A-F]{16})", _gpg(home, "--list-only", "--list-packets", str(archive)).stdout.decode())
-    assert ids == [_encryption_subkey_id(keys, keys.fpr)]
+    assert _recipient_key_ids(keys, scratch.archives()[0]) == [_encryption_subkey_id(keys, keys.fpr)]
 
 
 def test_refuses_when_gpg_lists_more_than_one_key_for_the_fingerprint(scratch, keys):
@@ -1133,6 +1155,11 @@ def _section(text: str, heading: str) -> str:
     start = text.index(heading)
     ends = [i for i in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if i != -1]
     return text[start:min(ends) if ends else len(text)]
+
+
+def test_docs_say_gpg_conf_is_not_read():
+    setup = _section(DOCS.read_text(), "### 3. Copy the public key to the server and import it")
+    assert "`--no-options`" in setup and "`gpg.conf` is not read at all" in setup
 
 
 def test_docs_setup_and_restore_commands_are_safe_to_follow():

@@ -30,7 +30,8 @@
 # (amendment 14 D-1, item 9).
 #
 # The data directory is $CRACKED_OURA_DATA_DIR, else ~/.local/share/CrackedOura (as backend/src/paths.py
-# on Linux). The keyring is $GNUPGHOME, else ~/.gnupg. Run daily by deploy/systemd/cracked-oura-backup.timer.
+# on Linux). The keyring is $GNUPGHOME, else ~/.gnupg; its gpg.conf is not read. Run daily by
+# deploy/systemd/cracked-oura-backup.timer.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -222,9 +223,12 @@ fi
 # --- 2. The public key ---------------------------------------------------------------------------
 
 keyring="${GNUPGHOME:-$HOME/.gnupg}"
-# --no-groups here and when encrypting: a gpg.conf "group" named like the fingerprint is ignored, so the
-# key listed is the key encrypted to.
-key_listing=$(gpg --batch --no-tty --no-groups --with-colons --fixed-list-mode --list-keys -- "$FPR" 2>/dev/null) ||
+# Every gpg here runs with --no-options: no gpg.conf is read (common.conf, which says where the keys are
+# kept, still is), so no setting there can add a recipient (recipient, hidden-recipient, recipient-file,
+# encrypt-to, ...) or swap one (group), and the key listed is the key encrypted to. --no-groups and
+# --no-encrypt-to say the same again for those two settings.
+key_listing=$(gpg --no-options --batch --no-tty --no-groups --with-colons --fixed-list-mode --list-keys -- "$FPR" \
+    2>/dev/null) ||
     refuse "the public key $FPR is not in the GnuPG keyring of $(id -un) ($keyring). Import the owner's backup public key first. $setup_hint"
 pub_lines=$(printf '%s\n' "$key_listing" | grep -c '^pub:' || true)
 [ "$pub_lines" = 1 ] || refuse "gpg lists $pub_lines keys for $FPR; expected exactly one."
@@ -245,7 +249,7 @@ esac
 key_uid=$(printf '%s\n' "$key_listing" | awk -F: '$1 == "uid" { print $10; exit }')
 
 if [ "$CHECK_ONLY" = 1 ]; then
-    if gpg --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
+    if gpg --no-options --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
         warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
     fi
     dest_note="exists and can be written"
@@ -350,14 +354,13 @@ for _ in 1 2 3; do
 done
 [ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists; nothing was overwritten."
 PARTIAL=$(mktemp -- "$DEST_DIR/.$ARCHIVE_NAME.partial.XXXXXX") || die "cannot write to DEST $DEST_DIR."
+# --no-options: gpg.conf is not read, so the one --recipient is the only recipient (see step 2).
 # --trust-model always: the key is chosen by its full fingerprint in a file only the owner can write;
-# that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf (encrypt-to,
-# hidden-encrypt-to) is added. --no-groups: a gpg.conf "group" named like the fingerprint cannot
-# swap in another key.
+# that pin is the trust decision.
 # 8<&- 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the locks.
 tar --create --file=- --directory="$WORK" "${members[@]}" |
-    gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --no-groups --encrypt --recipient "$FPR" \
-        --output - \
+    gpg --no-options --batch --no-tty --quiet --trust-model always --no-encrypt-to --no-groups --encrypt \
+        --recipient "$FPR" --output - \
         >"$PARTIAL" 8<&- 9<&- ||
     die "tar or gpg failed; no archive was written."
 [ -s "$PARTIAL" ] || die "gpg wrote an empty archive."
