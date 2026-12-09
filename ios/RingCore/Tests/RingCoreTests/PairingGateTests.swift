@@ -599,6 +599,32 @@ final class PairingGateTests: XCTestCase {
         XCTAssertNil(w.pairingSerial)
     }
 
+    /// Delta review m1 (A28 §7.10 with §6.2): a cancel in the block's result wait, with one no-result already
+    /// counted, stops at R10 with the interrupted text. Nothing is persisted or notified after the cancel; the
+    /// +1 that §6.2 persisted before the block stays, so the next authentication latches before its nonce.
+    func testACancelInTheResultWaitWithOneNoResultCountedDoesNotLatch() {
+        let w = PairingWorld()
+        w.ring.authMode = { _ in .silence }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        let task = Box<Task<Void, Never>?>(nil)
+        w.ring.onWrite = { bytes in
+            if bytes.count == 19, bytes.starts(with: Frames.authPrefix) { task.value?.cancel() }
+        }
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertEqual(ended.value, .stopped(at: .r10, reason: PairingFlow.interruptedText))
+        XCTAssertNil(w.state.syncLatch, "no latch after the cancel")
+        XCTAssertEqual(w.notifier.kinds, [], "no notification")
+        XCTAssertEqual(w.wizard?.authNoResult, 2, "the +1 persisted before the block stays")
+        XCTAssertEqual(w.ring.writes.auths, 2)
+        w.ring.onWrite = nil
+        XCTAssertEqual(w.run(), .latched(reason: PairingFlow.noResultLatchReason), "the next authentication latches first")
+        XCTAssertEqual(w.ring.writes.auths, 2)
+    }
+
     /// A28 §7.10: a Retry of R16 is a run of its own: it enters the gate again and leaves it once, right after
     /// R16's session and before R17's page.
     func testARetryOfR16EntersAndLeavesTheGateItself() throws {

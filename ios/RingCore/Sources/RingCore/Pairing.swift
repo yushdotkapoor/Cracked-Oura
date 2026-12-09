@@ -1193,7 +1193,10 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// An authentication without a result, `count` being `auth_no_result` with it (persisted when below 2):
     /// at 2 or more it latches, and the count goes back to 0 in the latch's commit (amendment 28 §6.2).
+    /// A wait that ended because `run`'s task was cancelled is no result of the ring's: the cancel's stop,
+    /// with nothing persisted or notified after it (A28 §7.10); a +1 persisted before the block stays.
     private func noResult(_ serial: String, at step: PairingStep, count: Int, failureText: String) -> Halt {
+        if Task.isCancelled { return interrupted }
         log.note("pairing", "\(step.rawValue) authentication: no result (\(count) in a row)")
         if count >= Self.authFailuresToLatch {
             return latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0)
