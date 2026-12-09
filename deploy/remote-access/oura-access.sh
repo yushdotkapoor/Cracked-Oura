@@ -18,10 +18,20 @@
 # add-app: the name also becomes the name of the app's ring token, and a token name can be used
 # only once. After revoke-device the name cannot be given to an app again: pick a new name.
 #
-# revoke-device also revokes the device's ring token (only app devices have one). When that step
-# cannot run (as root, or the backend has no `ring` commands) the certificate is revoked as
-# always, and two lines starting with "warning:" on standard error say that a ring token was not
-# revoked and which command revokes it.
+# revoke-device <name> takes the certificate off the device list and also revokes the ring token
+# of that name (only app devices have one). It ends in one of these ways:
+#   - a name on the device list: "Device '<name>' revoked. ..." and exit code 0;
+#   - a name not on the list whose ring token it revoked: "... its ring token is revoked." and 0;
+#   - any other name: "error: no device named '<name>'" and exit code 1;
+#   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
+# Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
+# was not revoked (or could not be looked up) and which command revokes it, in two cases:
+#   - run as root (sudo), for a name on the device list: the ring commands never run as root;
+#   - not run as root, when the ring command fails or cannot be started (no backend interpreter, a
+#     backend without the `ring` commands), for a name on the device list or not.
+# In every other case there is no warning line: as root for a name not on the list (no token is
+# looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
+# looked up), and when the ring command revokes the token or finds none of that name.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
@@ -814,5 +824,5 @@ case "${1:-}" in
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

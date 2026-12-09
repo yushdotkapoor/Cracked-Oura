@@ -462,6 +462,75 @@ def test_usage_gains_only_the_add_app_line_and_two_paragraphs(both):
         assert new_lines[-3:] == old_lines[-3:] == ["set -euo pipefail", "umask 077", ""]
 
 
+def test_the_help_text_says_when_revoke_device_warns(box):
+    """Each sentence of the help paragraph on revoke-device, held against what the script does."""
+    usage = box.run("new").stdout
+    paragraph = " ".join(usage[usage.index("revoke-device <name> takes"):usage.index("Files live in")].split())
+    for sentence in (
+        "It ends in one of these ways:",
+        "- a name on the device list: \"Device '<name>' revoked. ...\" and exit code 0;",
+        "- a name not on the list whose ring token it revoked: \"... its ring token is revoked.\" and 0;",
+        "- any other name: \"error: no device named '<name>'\" and exit code 1;",
+        "- when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.",
+        'Exactly two lines starting with "warning:" come first on standard error',
+        "- run as root (sudo), for a name on the device list: the ring commands never run as root;",
+        "- not run as root, when the ring command fails or cannot be started (no backend interpreter, a "
+        "backend without the `ring` commands), for a name on the device list or not.",
+        "In every other case there is no warning line: as root for a name not on the list (no token is "
+        "looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is "
+        "looked up), and when the ring command revokes the token or finds none of that name.",
+    ):
+        assert sentence in paragraph, sentence
+
+    def outcome(name: str, **extra: str) -> tuple:
+        """(exit code, kind of ending, number of warning lines); warnings come first on stderr."""
+        done = box.run("new", "revoke-device", name, **extra)
+        lines = done.stderr.splitlines()
+        warnings = [line for line in lines if line.startswith("warning: ")]
+        assert lines[:len(warnings)] == warnings
+        rest = lines[len(warnings):]
+        if done.returncode == 0:
+            assert rest == [] and done.stdout.count("\n") == 1
+            kind = "token only" if "its ring token is revoked." in done.stdout else "revoked"
+            assert done.stdout.startswith(f"Device '{name}' revoked. " if kind == "revoked" else f"Device '{name}' had")
+        else:
+            assert done.stdout == "" and rest and all(line.startswith("error: ") for line in rest)
+            kind = "no device" if rest == [f"error: no device named '{name}'"] else rest[-1]
+        return done.returncode, kind, len(warnings)
+
+    box.set_role("live")
+    for name in ("mac", "iphone", "ipad", "watch", "tv"):
+        assert box.run("new", "add-device", name).returncode == 0
+    assert box.run("new", "add-app", "app1").returncode == 0
+    assert box.cli("new", "add-device", "orphan", "--cert-sha1", "ab" * 20).returncode == 0   # a token, no certificate
+    failing = {"FAKE_CLI_MODE": "fail"}
+    # The three endings, without a warning: no token, a token revoked, only a token revoked.
+    assert outcome("mac") == (0, "revoked", 0)
+    assert outcome("app1") == (0, "revoked", 0) and box.token("app1")["revoked_at"] is not None
+    assert outcome("orphan") == (0, "token only", 0) and box.token("orphan")["revoked_at"] is not None
+    assert outcome("nobody") == (1, "no device", 0)
+    # devices.map that cannot be locked: an error, nothing revoked, no warning.
+    assert outcome("watch", PATH=box.stub_path("flock", "exit 1\n")) == (
+        1, "error: nothing was changed and 'watch' is NOT revoked", 0
+    )
+    (box.stubbin / "flock").unlink()
+    root = box.fake_root()
+    # As root: two warnings for a name on the list, none for one that is not.
+    assert outcome("iphone", PATH=root) == (0, "revoked", 2)
+    assert outcome("nobody", PATH=root) == (1, "no device", 0)
+    # A ring command that fails or cannot be started: two warnings, on the list or not.
+    assert outcome("ipad", **failing) == (0, "revoked", 2)
+    assert outcome("nobody", **failing) == (1, "no device", 2)
+    assert outcome("nobody", FAKE_CLI_MODE="no-ring") == (1, "no device", 2)
+    # A name that cannot be a device name: nothing is looked up, so no warning even then.
+    for name in ("Mac", "-x", "a" * 33):
+        assert outcome(name, **failing) == (1, "no device", 0)
+    (box.tree("new") / "backend" / "venv" / "bin" / "python").unlink()
+    assert outcome("watch") == (0, "revoked", 2)
+    assert outcome("nobody") == (1, "no device", 2)
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["tv"]
+
+
 def test_init_is_unchanged(tmp_path, old_files):
     fresh = Sandbox(tmp_path)
     fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
