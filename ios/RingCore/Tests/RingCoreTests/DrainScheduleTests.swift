@@ -157,7 +157,8 @@ final class DrainScheduleTests: XCTestCase {
     func testTheGate() {
         let gate = SessionGate()
         XCTAssertFalse(gate.pairingActive)
-        gate.enterPairing()
+        let returned: Bool? = Sim(nowMs: 0).run { await gate.enterPairing(); return true }
+        XCTAssertEqual(returned, true, "nothing runs: it returns at once")
         XCTAssertTrue(gate.pairingActive)
         gate.leavePairing()
         XCTAssertFalse(gate.pairingActive)

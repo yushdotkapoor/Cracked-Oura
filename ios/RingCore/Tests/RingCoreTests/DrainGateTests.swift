@@ -1,9 +1,69 @@
-// A START that ends END(skipped), as the Project Agent ruled on amendment 15 (S1): while the wizard holds
-// the gate the session makes no transport call (amendment 15 G-5); skipped for any other reason it
-// disconnects once, so a ring the system connected is not left connected with no session (a3:295).
+// The wizard's gate and the exclusive sessions of one ring: amendment 14 G-5, amendment 15 G-5, and the
+// Project Agent's rulings on amendment 15:
+// S1  a session skipped while the wizard holds the gate makes no transport call; skipped for any other
+//     reason it disconnects once, so a ring the system connected is not left connected with no session;
+// S2  sessions of one ring are exclusive; `enterPairing()` (and a retry of R16) waits for the running
+//     sessions to end and sets the gate only then; the gate tells observers of every change.
+// The last test runs random interleavings of an app around the engine (WP6d's arming, modelled here) and
+// checks: no transport call by a background session while the gate is set, nothing armed while the gate
+// is set, no ring left connected with no session, no wizard and no pending connect, and every ring drained
+// again once the owner is done.
 
 import XCTest
 @testable import RingCore
+
+/// A transport in front of a SimRing that tells `onCall` which engine called it.
+final class TaggedTransport: RingTransport, @unchecked Sendable {
+    let base: SimRing
+    let tag: String
+    let onCall: (String, String) -> Void
+
+    init(_ base: SimRing, tag: String, onCall: @escaping (String, String) -> Void) {
+        self.base = base
+        self.tag = tag
+        self.onCall = onCall
+    }
+
+    func connect() async throws {
+        onCall(tag, "connect")
+        try await base.connect()
+    }
+
+    func disconnect() async {
+        onCall(tag, "disconnect")
+        await base.disconnect()
+    }
+
+    func write(_ bytes: [UInt8]) async throws {
+        onCall(tag, "write")
+        try await base.write(bytes)
+    }
+
+    func notifications() -> AsyncStream<[UInt8]> {
+        onCall(tag, "notifications")
+        return base.notifications()
+    }
+
+    var lastAttErrorWasInsufficientSecurity: Bool { base.lastAttErrorWasInsufficientSecurity }
+}
+
+extension DrainWorld {
+    /// An engine for `serial` on `transport`, sharing this world's state, keys, clock, log and gate.
+    func engine(transport: RingTransport) -> DrainEngine {
+        DrainEngine(DrainDependencies(
+            transport: transport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
+            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
+            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+    }
+
+    /// A second ring: its own SimRing, key and state entry.
+    func addRing(serial: String) -> SimRing {
+        let other = SimRing(clock: sim.clock, key: ringKey)
+        try! keys.store(key: ringKey, serial: serial)
+        try! store.update { $0.rings[serial] = newRingState(lastEvidenceMs: self.now) }
+        return other
+    }
+}
 
 final class DrainGateTests: XCTestCase {
     // MARK: S1
@@ -17,7 +77,7 @@ final class DrainGateTests: XCTestCase {
             ("sync latch", { w in try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) } }),
             ("drain pause", { w in try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) } }),
             ("outbox full", { $0.files.seed("/app/Outbox/x.orb", size: Int(StateStore.outboxLimitBytes)) }),
-            ("gate", { $0.gate.enterPairing() }),
+            ("gate", { $0.enterPairing() }),
         ]
         for (reason, setUp) in reasons {
             let w = DrainWorld()
@@ -28,6 +88,7 @@ final class DrainGateTests: XCTestCase {
             XCTAssertEqual(w.session(linkStaysUp: gate), .skipped, reason)
             XCTAssertEqual(w.ring.events, gate ? ["didConnect"] : ["didConnect", "disconnect"], reason)
             XCTAssertEqual(w.ring.totalCalls, gate ? 0 : 1, reason)
+            XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), reason)
         }
     }
 
@@ -39,5 +100,429 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(w.session(), .error(reason: "state commit failed"))
         XCTAssertEqual(w.ring.events, ["didConnect", "disconnect"])
         XCTAssertEqual(w.ring.totalCalls, 1)
+    }
+
+    // MARK: S2
+
+    /// A background session runs; the wizard asks for the gate. No new session starts meanwhile (another
+    /// ring's is skipped and disconnects), the running one is not interrupted, and the gate is set, and the
+    /// observers told, only when it has ended, after its last transport call.
+    func testEnterPairingWaitsForTheRunningSessionsAndSetsTheGateAfterThem() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }   // about 18 s of fetching
+        let other = w.addRing(serial: "RING0002")
+        let otherEngine = w.engine(transport: other)
+        let engine = w.engine, serial = w.serial, gate = w.gate, clock = w.sim.clock
+        let told = ResultBox<[String]>()
+        told.set([])
+        gate.addObserver { active in told.set(told.value! + ["\(active) at \(clock.nowMs())"]) }
+        let outcome = ResultBox<SessionOutcome>()
+        let ended = ResultBox<UInt64>()
+        w.sim.spawn {
+            outcome.set(await engine.runSession(serial: serial))
+            ended.set(clock.nowMs())
+        }
+        w.sim.runUntil(ms: w.now + 10_000)
+        XCTAssertTrue(gate.sessionRunning(serial: serial))
+        let entered = ResultBox<UInt64>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(clock.nowMs())
+        }
+        XCTAssertNil(entered.value)
+        XCTAssertFalse(gate.pairingActive, "not set while a session runs")
+
+        // Ring 2 is seen meanwhile: its session does not start, and disconnects (the wizard has no link yet).
+        other.didConnect()
+        let otherOutcome = ResultBox<SessionOutcome>()
+        w.sim.spawn { otherOutcome.set(await otherEngine.runSession(serial: "RING0002")) }
+        XCTAssertEqual(otherOutcome.value, .skipped)
+        XCTAssertEqual(other.events, ["didConnect", "disconnect"])
+        XCTAssertEqual(w.log.count(containing: "skipped: the wizard is waiting to start"), 1)
+
+        let asked = w.now
+        w.sim.runUntil(ms: w.now + 600_000)
+        w.noteSealed()
+        XCTAssertEqual(outcome.value, .ok, "not interrupted")
+        XCTAssertEqual(w.sealedRecordsCount(), 401)
+        guard let end = ended.value, let set = entered.value else { return XCTFail("did not end") }
+        XCTAssertGreaterThan(end, asked, "the session ran on after the wizard asked")
+        XCTAssertEqual(set, end, "the gate is set when the session ends")
+        XCTAssertLessThanOrEqual(w.ring.writeTimes.last!, set)
+        XCTAssertEqual(w.ring.events.last, "disconnect")
+        XCTAssertTrue(gate.pairingActive)
+        XCTAssertEqual(told.value!, ["true at \(set)"])
+        gate.leavePairing()
+        XCTAssertEqual(told.value!, ["true at \(set)", "false at \(w.now)"])
+    }
+
+    /// With nothing running the gate is set at once.
+    func testEnterPairingWithNothingRunningReturnsAtOnce() {
+        let w = DrainWorld()
+        let before = w.now
+        w.enterPairing()
+        XCTAssertEqual(w.now, before)
+        XCTAssertTrue(w.gate.pairingActive)
+    }
+
+    /// Two engines on one ring's transport (the background's and the wizard's): while one runs a session
+    /// of that ring, the other's does not start and makes no transport call, also with `fromPairing`.
+    func testASecondSessionOfARingWithOneRunningDoesNotStart() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
+        let wizard = w.engine(transport: w.ring)
+        let engine = w.engine, serial = w.serial
+        let first = ResultBox<SessionOutcome>()
+        w.sim.spawn { first.set(await engine.runSession(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 10_000)
+        let calls = w.ring.totalCalls
+        for fromPairing in [false, true] {
+            let second = ResultBox<SessionOutcome>()
+            w.sim.spawn { second.set(await wizard.runSession(serial: serial, fromPairing: fromPairing)) }
+            XCTAssertEqual(second.value, .skipped)
+        }
+        XCTAssertEqual(w.ring.totalCalls, calls, "no call by the sessions that did not start")
+        XCTAssertEqual(w.log.count(containing: "skipped: a session of this ring is running"), 2)
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertEqual(first.value, .ok)
+        XCTAssertFalse(w.gate.sessionRunning(serial: serial))
+        XCTAssertEqual(w.session(), .ok, "the ring's next session runs")
+    }
+
+    /// A retry of R16 calls `enterPairing()` again after `leavePairing()`: it waits for a background
+    /// session that started in between, then the wizard's session runs.
+    func testARetryOfR16WaitsForABackgroundSession() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.enterPairing()
+        w.ring.authMode = .silence
+        XCTAssertEqual(w.session(fromPairing: true), .error(reason: "no authentication result"))
+        w.gate.leavePairing()
+        w.ring.authMode = .ok
+        w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+        let engine = w.engine, serial = w.serial, gate = w.gate, clock = w.sim.clock
+        let background = ResultBox<UInt64>()
+        w.sim.spawn {
+            _ = await engine.runSession(serial: serial)
+            background.set(clock.nowMs())
+        }
+        w.sim.runUntil(ms: w.now + 5_000)
+        let retry = ResultBox<(UInt64, SessionOutcome)>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            let start = clock.nowMs()
+            retry.set((start, await engine.runSession(serial: serial, fromPairing: true)))
+            gate.leavePairing()
+        }
+        w.sim.runUntil(ms: w.now + 1_200_000)
+        guard let end = background.value, let (start, outcome) = retry.value else { return XCTFail("did not end") }
+        XCTAssertGreaterThanOrEqual(start, end, "the retry's session started after the background one ended")
+        XCTAssertEqual(outcome, .ok)
+        XCTAssertFalse(w.gate.pairingActive)
+    }
+
+    func testObserversSeeEveryChangeOnce() {
+        let w = DrainWorld()
+        let seen = ResultBox<[Bool]>()
+        seen.set([])
+        let token = w.gate.addObserver { seen.set(seen.value! + [$0]) }
+        w.gate.leavePairing()
+        w.enterPairing()
+        w.enterPairing()
+        w.gate.leavePairing()
+        w.gate.leavePairing()
+        XCTAssertEqual(seen.value!, [true, false])
+        w.gate.removeObserver(token)
+        w.enterPairing()
+        XCTAssertEqual(seen.value!, [true, false])
+    }
+
+    // MARK: The property, over random interleavings
+
+    func testRandomInterleavingsKeepTheGateAndEveryRingDrained() {
+        let seeds = Int(ProcessInfo.processInfo.environment["WP5B_GATE_SEEDS"] ?? "") ?? 200
+        var seen: [String: Int] = [:]
+        for seed in 1 ... seeds {
+            let run = GateRun(seed: UInt64(seed))
+            run.run()
+            seen.merge(run.coverage()) { $0 + $1 }
+        }
+        // The runs reach the cases the rulings are about.
+        for kind in ["the wizard waited for a session", "skipped: the wizard is waiting to start",
+                     "skipped: the wizard holds the gate", "r16 ok", "retry ok", "skipped: latch or drain pause"] {
+            XCTAssertGreaterThan(seen[kind] ?? 0, 0, "never reached: \(kind); seen \(seen)")
+        }
+    }
+}
+
+extension DrainWorld {
+    func sealedRecordsCount() -> Int { sealedRecords().count }
+}
+
+/// One random run: two rings (A, whose wizard runs, and B), the engine for each, the wizard, and the app's
+/// arming as amendment 15 G-5 describes it (WP6d; modelled here): a pending connect is armed at an arming
+/// moment only when `due` is true and the gate is clear; the gate's observer cancels every pending connect
+/// when the gate is set and re-arms when it is cleared; after each session the app arms again at
+/// `next_attempt_ms`.
+private final class GateRun: @unchecked Sendable {
+    enum Wizard: Equatable { case idle, waiting, holding, r16, r17, r16retry }
+
+    let seed: UInt64
+    var rng: SplitMix64
+    let w: DrainWorld
+    let serials = ["RING0001", "RING0002"]
+    var rings: [SimRing] = []
+    var background: [DrainEngine] = []
+    var wizardEngine: DrainEngine!
+    var pending = [false, false]
+    var wizard = Wizard.idle
+    var wizardLink = false
+    var okSessions = [0, 0]
+    var trace: [String] = []
+    var violations: [String] = []
+    var waited = 0
+
+    init(seed: UInt64) {
+        self.seed = seed
+        rng = SplitMix64(seed: seed)
+        w = DrainWorld()
+    }
+
+    var context: String { "gate seed \(seed): \(trace.suffix(12).joined(separator: " > "))" }
+
+    func coverage() -> [String: Int] {
+        var out = ["the wizard waited for a session": waited]
+        for kind in ["skipped: the wizard is waiting to start", "skipped: the wizard holds the gate",
+                     "skipped: latch or drain pause", "skipped: a session of this ring is running"] {
+            out[kind] = w.log.count(containing: kind)
+        }
+        for kind in ["r16 ok", "retry ok"] { out[kind] = trace.filter { $0 == kind }.count }
+        return out
+    }
+
+    func run() {
+        rings = [w.ring, w.addRing(serial: serials[1])]
+        for i in 0 ..< 2 {
+            rings[i].add(30)
+            let tag = "bg\(i)"
+            background.append(w.engine(transport: TaggedTransport(rings[i], tag: tag) { [unowned self] tag, method in
+                self.noteCall(tag: tag, method: method)
+            }))
+        }
+        wizardEngine = w.engine(transport: TaggedTransport(rings[0], tag: "wizard") { _, _ in })
+        w.gate.addObserver { [unowned self] active in
+            if active {
+                pending = [false, false]   // a15 G-5: enterPairing cancels every pending connect
+            } else {
+                armAll()                    // leavePairing is an arming moment
+            }
+        }
+        armAll()
+        for _ in 0 ..< 60 {
+            step()
+            check()
+        }
+        settle()
+        for v in Set(violations) { XCTFail(v) }
+    }
+
+    // MARK: The app
+
+    func noteCall(tag: String, method: String) {
+        if w.gate.pairingActive {
+            violations.append("P1 \(tag) \(method) while the gate is set: \(context)")
+        }
+        if tag == "bg0", wizardLink {
+            violations.append("X bg0 \(method) on the wizard's link: \(context)")
+        }
+    }
+
+    func arm(_ r: Int) {
+        guard let state = try? w.store.read(), Schedule.due(state, serial: serials[r], nowMs: w.now),
+              !w.gate.pairingActive, !w.gate.sessionRunning(serial: serials[r])
+        else { return }
+        pending[r] = true
+    }
+
+    func armAll() {
+        for r in 0 ..< 2 { arm(r) }
+    }
+
+    /// The system connects a ring that has a pending connect; the app runs a background session.
+    func ringSeen(_ r: Int) {
+        guard pending[r] else { return }
+        pending[r] = false
+        guard !w.gate.sessionRunning(serial: serials[r]) else { return }
+        rings[r].didConnect()
+        let engine = background[r], serial = serials[r]
+        w.sim.spawn { [unowned self] in
+            let outcome = await engine.runSession(serial: serial)
+            trace.append("end\(r) \(outcome)")
+            if outcome == .ok { okSessions[r] += 1 }
+            setTimer(r)
+        }
+    }
+
+    /// After every session, the wizard's too, the app's timer arms again at `next_attempt_ms` (a1 G5-1).
+    func setTimer(_ r: Int) {
+        guard let ring = try? w.store.read().rings[serials[r]] else { return }
+        let next = ring.nextAttemptMs
+        w.sim.clock.schedule(afterMs: next > w.now ? next - w.now : 0) { [unowned self] in arm(r) }
+    }
+
+    /// A background session of ring A that the app starts anyway while the wizard holds the gate (a
+    /// `didConnect` that raced the cancel of its pending connect). It must not touch the wizard's link.
+    func raceA() {
+        guard w.gate.pairingActive else { return }
+        let engine = background[0], serial = serials[0]
+        w.sim.spawn { [unowned self] in
+            let outcome = await engine.runSession(serial: serial)
+            trace.append("race \(outcome)")
+            if outcome != .skipped { violations.append("R a background session ran while the gate was set: \(context)") }
+        }
+    }
+
+    // MARK: The wizard of ring A
+
+    func openWizard() {
+        guard wizard == .idle else { return }
+        wizard = .waiting
+        let gate = w.gate
+        if w.gate.sessionRunning(serial: serials[0]) || w.gate.sessionRunning(serial: serials[1]) { waited += 1 }
+        w.sim.spawn { [unowned self] in
+            await gate.enterPairing()
+            guard wizard == .waiting else { return }
+            wizard = .holding
+            rings[0].didConnect()   // the wizard's own connection (R1 to R15)
+            wizardLink = true
+        }
+    }
+
+    func reachR16() {
+        guard wizard == .holding else { return }
+        wizard = .r16
+        let gate = w.gate, engine = wizardEngine!, serial = serials[0]
+        w.sim.spawn { [unowned self] in
+            await rings[0].disconnect()   // the hand-over (X G-6)
+            wizardLink = false
+            let outcome = await engine.runSession(serial: serial, fromPairing: true)
+            trace.append("r16 \(outcome)")
+            setTimer(0)
+            gate.leavePairing()           // a15 G-5: at once after R16
+            wizard = outcome == .ok ? .r17 : .r16retry
+        }
+    }
+
+    func retry() {
+        guard wizard == .r16retry else { return }
+        wizard = .r16
+        let gate = w.gate, engine = wizardEngine!, serial = serials[0]
+        w.sim.spawn { [unowned self] in
+            await gate.enterPairing()
+            let outcome = await engine.runSession(serial: serial, fromPairing: true)
+            trace.append("retry \(outcome)")
+            setTimer(0)
+            gate.leavePairing()
+            wizard = outcome == .ok ? .r17 : .r16retry
+        }
+    }
+
+    /// The owner leaves the wizard where it is (R16 and R17 have left the gate already).
+    func closeWizard() {
+        switch wizard {
+        case .holding:
+            rings[0].dropLinkIfUp()
+            wizardLink = false
+            w.gate.leavePairing()
+            wizard = .idle
+        case .r17, .r16retry:
+            wizard = .idle
+        default:
+            break
+        }
+    }
+
+    // MARK: Steps
+
+    func step() {
+        let choice = rng.int(0 ... 12)
+        switch choice {
+        case 0, 1: trace.append("time"); w.sim.runUntil(ms: w.now + UInt64(rng.int(1 ... 240)) * 60_000)
+        case 2: trace.append("tick"); w.sim.runUntil(ms: w.now + UInt64(rng.int(1 ... 40)) * 1000)
+        case 3: trace.append("seen0"); ringSeen(0)
+        case 4: trace.append("seen1"); ringSeen(1)
+        case 5: trace.append("timer"); armAll()
+        case 6: trace.append("open"); openWizard()
+        case 7: trace.append("r16"); reachR16()
+        case 8: trace.append("retry"); retry()
+        case 9: trace.append("close"); closeWizard()
+        case 12: trace.append("raceA"); raceA()
+        case 10:
+            let r = rng.int(0 ... 1)
+            if rng.chance(50) {
+                trace.append("pause")
+                _ = try? w.store.update { state in
+                    if r == 0 { state.syncLatch = Pause(reason: "x", atMs: 1) } else { state.drainPause = Pause(reason: "damaged", atMs: 1) }
+                }
+            } else {
+                trace.append("clear")
+                _ = try? w.store.update { state in
+                    state.syncLatch = nil
+                    state.drainPause = nil
+                }
+                armAll()
+            }
+        default:
+            let r = rng.int(0 ... 1)
+            trace.append("drop\(r)")
+            if !(r == 0 && wizardLink) { rings[r].dropLinkIfUp() }
+        }
+    }
+
+    func check() {
+        if w.gate.pairingActive && pending.contains(true) {
+            violations.append("P2 a pending connect while the gate is set: \(context)")
+        }
+        for r in 0 ..< 2 where rings[r].connected {
+            let owned = w.gate.sessionRunning(serial: serials[r]) || pending[r] || (r == 0 && wizardLink)
+            if !owned { violations.append("L ring \(r) connected with no session, no wizard and no pending connect: \(context)") }
+        }
+    }
+
+    /// The owner finishes: the wizard is closed, pauses cleared. Then only time, timers and the rings being
+    /// seen: every ring is drained again within a day.
+    func settle() {
+        trace.append("settle")
+        w.sim.runUntil(ms: w.now + 600_000)
+        closeWizard()
+        w.sim.runUntil(ms: w.now + 600_000)
+        closeWizard()
+        if let state = try? w.store.read(), state.syncLatch != nil || state.drainPause != nil {
+            _ = try? w.store.update { state in
+                state.syncLatch = nil
+                state.drainPause = nil
+            }
+            armAll()   // the owner's clearing is an arming moment; otherwise only the gate and timers arm
+        }
+        let before = okSessions
+        let end = w.now + 24 * 3_600_000
+        while w.now < end, okSessions[0] == before[0] || okSessions[1] == before[1] {
+            ringSeen(0)
+            ringSeen(1)
+            w.sim.runUntil(ms: w.now + 60_000)
+            check()
+        }
+        for r in 0 ..< 2 where okSessions[r] == before[r] {
+            violations.append("D ring \(r) not drained within a day after the owner finished: \(context)")
+        }
+        if wizard == .waiting || wizard == .r16 { violations.append("W the wizard never got the gate: \(context)") }
+    }
+}
+
+extension SimRing {
+    func dropLinkIfUp() {
+        if connected { dropLink() }
     }
 }

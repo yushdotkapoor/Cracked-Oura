@@ -81,6 +81,25 @@ What the app's implementations (WP6a) must do for RingCore:
   `writeDurably` creates missing parent directories; a rename between
   `Outbox/` and `Outbox/rejected/` is atomic (one APFS volume).
 
+The wizard's gate, for the pairing flow (WP5c) and the app's arming (WP6d),
+as the Project Agent ruled on amendment 15 (S1, S2):
+
+- `await gate.enterPairing()` at the start of `PairingFlow.run` and before a
+  retry of R16. From the call on no background session starts; it returns
+  once no session of any ring runs, and only then sets the gate, so a
+  background session never uses a transport while the gate is set.
+  `leavePairing()` at once after R16's session, and on every exit.
+- `gate.addObserver` is called with `true` when the gate is set (before
+  `enterPairing` returns: cancel every pending connect) and `false` when it is
+  cleared (re-check `due` for every ring and arm).
+- Sessions of one ring are exclusive: a second `runSession` for a ring with
+  one running returns `.skipped` and makes no transport call. So does a
+  background session while the gate is set (the link may be the wizard's).
+  A session skipped for any other reason calls `disconnect()` once, so a ring
+  the system connected is not left connected with no session.
+- `DrainGateTests` models this arming around the engine and checks the rules
+  over random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).
+
 On the Mac the same `swift test` works with the Xcode toolchain. The app
 target is built there only:
 

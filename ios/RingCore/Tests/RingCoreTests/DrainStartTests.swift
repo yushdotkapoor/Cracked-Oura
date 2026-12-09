@@ -79,7 +79,7 @@ final class DrainStartTests: XCTestCase {
     func testGateSkipsAndTheWizardsOwnSessionRuns() {
         let w = DrainWorld()
         w.ring.add(3)
-        w.gate.enterPairing()
+        w.enterPairing()
         assertSkipped(w, gate: true)
         XCTAssertEqual(w.session(fromPairing: true), .ok)
         XCTAssertEqual(w.ring.connectCalls, 1)

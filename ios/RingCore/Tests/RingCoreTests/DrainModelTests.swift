@@ -100,7 +100,7 @@ final class DrainModelTests: XCTestCase {
             case 9: fault = "battery"; ring.batteryMode = .silence
             case 10: fault = "connect"; ring.connectMode = [.fail, .hang, .late(ms: 40_000)][rng.int(0 ... 2)]
             case 11 where rng.chance(20): fault = "wrong key"; ring.authMode = .result(0x01)
-            case 12 where rng.chance(30): fault = "gate"; w.gate.enterPairing()
+            case 12 where rng.chance(30): fault = "gate"; w.enterPairing()
             default: break
             }
 

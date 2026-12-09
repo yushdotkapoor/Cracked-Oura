@@ -117,6 +117,13 @@ final class SimClock: RingClock, @unchecked Sendable {
 
     var sleeping: Int { lock.withLock { sleepers.count } }
 
+    /// When the next sleeper wakes or scheduled event fires; nil when nothing is pending.
+    var nextDueMs: UInt64? {
+        lock.withLock {
+            let times = sleepers.values.map(\.at) + actions.map(\.at)
+            return times.min().map { max($0, now) }
+        }
+    }
 }
 
 final class ResultBox<T>: @unchecked Sendable {
@@ -150,6 +157,22 @@ final class Sim: @unchecked Sendable {
         }
     }
 
+    /// Starts a task on the executor without waiting for it; `runUntil` drives it.
+    func spawn(_ body: @escaping @Sendable () async -> Void) {
+        Task(executorPreference: executor) { await body() }
+        executor.runUntilIdle()
+    }
+
+    /// Runs every job and every sleeper or event due at or before `ms`, then sets the clock to `ms`.
+    func runUntil(ms target: UInt64) {
+        while true {
+            executor.runUntilIdle()
+            guard let next = clock.nextDueMs, next <= target else { break }
+            _ = clock.advance()
+        }
+        if clock.nowMs() < target { clock.pass(target - clock.nowMs()) }
+        executor.runUntilIdle()
+    }
 }
 
 /// An AES stand-in: the ring and the engine must only agree. Key XOR block.

@@ -1,13 +1,13 @@
 // The drain engine: one sync session over one connection (design v3 G2; the state table of amendment 3 C3-G2
 // as changed by amendment 14 G-2 and amendment 15 G-5; the evidence rules of C3-G1 as changed by amendment 14
 // G-1 and amendment 15 G-1; batches split by amendment 1 G2-4; START as the Project Agent ruled on amendment
-// 15, S1).
+// 15, S1 and S2).
 //
 // Each state of the table is one method below, named after it. Rows are tried top to bottom and the first
 // that matches wins; a frame no row names is ignored and counted. "Persist" is one `StateStore.update`; when
 // it throws the session ends END(error) and nothing later in the row happens. A write that throws is a lost
-// link. Every END disconnects (except a skip because the link is another's: this engine runs a session, or
-// the wizard holds the gate), then applies `Schedule.afterSession` once.
+// link. Every END disconnects (except a skip because the link is another's: a session of the same ring runs,
+// or the wizard holds the gate), then applies `Schedule.afterSession` once.
 
 import Foundation
 
@@ -80,8 +80,8 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
-    /// runs while the wizard holds the gate. One session at a time: a call while one runs returns `.skipped`
-    /// without touching the transport.
+    /// runs while the wizard holds the gate. Sessions of one ring are exclusive (`SessionGate`), and this
+    /// engine runs one at a time: a call while one runs returns `.skipped` without touching the transport.
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
         let free: Bool = lock.withLock {
             if running { return false }
@@ -94,13 +94,23 @@ public final class DrainEngine: @unchecked Sendable {
         }
         defer { lock.withLock { running = false } }
 
-        // START. While the wizard holds the gate the session makes no transport call: the link may be the
-        // wizard's (amendment 15 G-5). Every other reason to skip disconnects once, so that a ring the system
-        // connected is not left connected with no session (Project Agent ruling S1 on amendment 15; a3:295).
-        if deps.gate.pairingActive && !fromPairing {
+        // START. When the session cannot start because the link is another's (a session of this ring runs,
+        // or the wizard holds the gate) it makes no transport call (amendment 15 G-5). Every other reason
+        // to skip disconnects once, so that a ring the system connected is not left connected with no
+        // session (Project Agent ruling S1 on amendment 15; a3:295).
+        switch deps.gate.beginSession(serial: serial, fromPairing: fromPairing) {
+        case .alreadyRunning:
+            deps.log.note("drain", "skipped: a session of this ring is running")
+            return .skipped
+        case .gateHeld:
             deps.log.note("drain", "skipped: the wizard holds the gate")
             return .skipped
+        case .pairingRequested:
+            return await skip("the wizard is waiting to start")
+        case .started:
+            break
         }
+        defer { deps.gate.endSession(serial: serial) }
         let key: [UInt8]
         do {
             let state = try deps.state.read()
