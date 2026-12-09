@@ -101,6 +101,52 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.auths, 1)
     }
 
+    /// A cancel after a usable nonce, before §6.2's +1 (fired as the wizard computes its block): no +1, no block,
+    /// nothing persisted after the cancel; `evenIfCancelled` must not reach that persist (the reviewer's ME3). The
+    /// following authentications then count as the design says: two blocks without a result, then the latch.
+    func testACancelBetweenAUsableNonceAndTheCountPersistsNothing() {
+        for start in [0, 1] {
+            let w = PairingWorld()
+            if start == 1 {
+                w.ring.authMode = { _ in .silence }
+                guard case .stopped(.r10, _) = w.run() else { return XCTFail("setup") }
+            }
+            let blocks = w.ring.writes.auths
+            let firstEncrypt = Box(true)
+            guard let c = runCancelling(w, arm: { fire in
+                XorCipher.onEncrypt = {
+                    if firstEncrypt.value {
+                        firstEncrypt.value = false
+                        fire()
+                    }
+                }
+            }, disarm: { XorCipher.onEncrypt = nil }) else { return }
+            XCTAssertEqual(w.state, c.before, "start \(start): nothing persisted after the cancel")
+            XCTAssertEqual(w.ring.writes.auths, blocks, "start \(start): no block")
+            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingFlow.interruptedText), "start \(start)")
+            w.ring.authMode = { _ in .silence }
+            for _ in 0 ..< 3 where w.state.syncLatch == nil { _ = w.run() }
+            XCTAssertNotNil(w.state.syncLatch, "start \(start)")
+            XCTAssertEqual(w.ring.writes.auths, 2, "start \(start): two blocks without a result, then the latch")
+        }
+    }
+
+    /// `commit()` refuses after a cancel unless asked not to (the reviewer's ME2): a cancel while R17's page is up
+    /// leaves the wizard persisted and the run returns the cancel's stop at R17, not `.finished`.
+    func testACancelOnR17sPageLeavesTheWizard() {
+        let w = PairingWorld()
+        guard let c = runCancelling(w, arm: { fire in
+            let base = w.owner.onShow
+            w.owner.onShow = { step in
+                base?(step)
+                if step == .r17 { fire() }
+            }
+        }, disarm: {}) else { return }
+        XCTAssertEqual(c.outcome, .stopped(at: .r17, reason: PairingFlow.interruptedText))
+        XCTAssertNotNil(w.wizard, "R17's commit did not run")
+        XCTAssertEqual(w.state, c.before, "nothing persisted after the cancel")
+    }
+
     /// f3a1575's `evenIfCancelled` records only the unusable reply's +1: everything else in the state is as at the
     /// cancel (at count 2 the latch too), nothing is shown, only the latch is notified, nothing but the scope's
     /// one disconnect reaches the ring, and the run returns the cancel's stop from count 0 and from count 1.
