@@ -19,6 +19,9 @@ final class SteppedClock: RingClock, @unchecked Sendable {
 
     func nowMs() -> UInt64 { lock.withLock { now } }
 
+    /// How many `sleep` calls are waiting.
+    var sleeping: Int { lock.withLock { sleepers.count } }
+
     func set(_ time: UInt64) {
         let due: [CheckedContinuation<Void, Never>] = lock.withLock {
             now = time

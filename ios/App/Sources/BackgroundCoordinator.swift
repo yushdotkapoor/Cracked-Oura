@@ -341,8 +341,13 @@ public final class BackgroundCoordinator: @unchecked Sendable {
 public final class LinkedTransport: RingTransport, @unchecked Sendable {
     enum Phase: Equatable { case idle, pending, armed, taken }
 
+    /// How long an owner's connect waits for a cancelled pending connect to let go of the link: the drain's
+    /// 30 s connect timeout. Then it fails as a connect does (the wizard stops at R13 as on a timeout).
+    static let cleanupWaitMs: UInt64 = 30_000
+
     let base: BLETransport
     private let log: Log
+    private let clock: RingClock
     private let lock = NSLock()
     // All below is guarded by `lock`. Lock order: this one, then the base's.
     private var phase = Phase.idle
@@ -354,9 +359,10 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     /// The latest pending connect. The next one waits for it, so that it never finds that one's link busy.
     private var armTask: Task<Void, Never>?
 
-    init(base: BLETransport, log: Log) {
+    init(base: BLETransport, log: Log, clock: RingClock) {
         self.base = base
         self.log = log
+        self.clock = clock
     }
 
     var current: Phase { lock.withLock { settled() } }
@@ -436,12 +442,41 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
             return true
         }
         if adopted { return }
-        let made = try await base.connectAttempt()
+        let made: UInt64
+        do {
+            made = try await base.connectAttempt()
+        } catch BLEError.busy {
+            // A pending connect cancelled as it completed may still hold its link (the gate's cancel came
+            // first): wait, bounded, for its cleanup, then try once more (WP6d delta review).
+            guard let cleanup = lock.withLock({ phase == .pending ? nil : armTask }),
+                  await finished(cleanup, withinMs: Self.cleanupWaitMs) else {
+                try Task.checkCancellation()
+                throw BLEError.busy
+            }
+            made = try await base.connectAttempt()
+        }
         lock.withLock {
             phase = .taken
             attempt = made
             link += 1
         }
+    }
+
+    /// True once `task` has finished; false when `ms` passed first on the clock, or the caller was
+    /// cancelled (`withConnection`'s connect timeout).
+    private func finished(_ task: Task<Void, Never>, withinMs ms: UInt64) async -> Bool {
+        let first = FirstOf()
+        let timer = Task { [clock] in
+            await clock.sleep(ms: ms)
+            first.settle(false)
+        }
+        Task {
+            await task.value
+            first.settle(true)
+        }
+        let done = await withTaskCancellationHandler { await first.value } onCancel: { first.settle(false) }
+        timer.cancel()
+        return done
     }
 
     /// The owner's: ends whatever the base holds, a connect still pending included (`withConnection`'s
@@ -461,19 +496,51 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     public var lastAttErrorWasInsufficientSecurity: Bool { base.lastAttErrorWasInsufficientSecurity }
 }
 
+/// The first of several answers, kept once.
+private final class FirstOf: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answer: Bool?
+    private var waiter: CheckedContinuation<Bool, Never>?
+
+    func settle(_ value: Bool) {
+        let waiting: CheckedContinuation<Bool, Never>? = lock.withLock {
+            guard answer == nil else { return nil }
+            answer = value
+            defer { waiter = nil }
+            return waiter
+        }
+        waiting?.resume(returning: value)
+    }
+
+    var value: Bool {
+        get async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let known: Bool? = lock.withLock {
+                    if answer == nil { waiter = continuation }
+                    return answer
+                }
+                if let known { continuation.resume(returning: known) }
+            }
+        }
+    }
+}
+
 /// `RingLinks` over the app's `BLECentral`: one `LinkedTransport` per ring (a14 G-4), the same one the
 /// ring's `DrainEngine` uses. `BLECentral` lets one transport hold the link at a time, so on the phone a
 /// second ring cannot have a pending connect while the first has one (it is armed at a later moment).
 public final class BLERingLinks: RingLinks, @unchecked Sendable {
     private let central: BLECentral
     private let log: Log
+    private let clock: RingClock
     private let lock = NSLock()
     private var rings: [String: LinkedTransport] = [:]
     private weak var coordinator: BackgroundCoordinator?
 
-    public init(central: BLECentral, log: Log) {
+    /// `clock` bounds a connect's wait for a cancelled pending connect (`LinkedTransport.cleanupWaitMs`).
+    public init(central: BLECentral, log: Log, clock: RingClock = SystemClock()) {
         self.central = central
         self.log = log
+        self.clock = clock
         central.onPoweredOn { [weak self] in self?.reportTo()?.recheckArming() }
     }
 
@@ -487,7 +554,8 @@ public final class BLERingLinks: RingLinks, @unchecked Sendable {
         let (made, replaced): (LinkedTransport, LinkedTransport?) = lock.withLock {
             let old = rings[serial]
             if let old, old.base.peripheralId?.lowercased() == peripheralId.lowercased() { return (old, nil) }
-            let made = LinkedTransport(base: central.transport(peripheralId: peripheralId, log: log), log: log)
+            let made = LinkedTransport(base: central.transport(peripheralId: peripheralId, log: log), log: log,
+                                       clock: clock)
             rings[serial] = made
             return (made, old)
         }
@@ -614,7 +682,7 @@ public final class AppServices: @unchecked Sendable {
         uploader = Uploader(outbox: StateOutbox(state: state, files: parts.files),
                             servers: CurrentCredentialsServer(credentials: credentials, connections: parts.connections),
                             clock: parts.clock, log: parts.log)
-        links = BLERingLinks(central: parts.central, log: parts.log)
+        links = BLERingLinks(central: parts.central, log: parts.log, clock: parts.clock)
         coordinator = BackgroundCoordinator(
             state: state, gate: gate, links: links, clock: parts.clock, log: parts.log,
             sessions: { [weak self] serial in self?.engine(serial: serial) }, runTime: parts.runTime,

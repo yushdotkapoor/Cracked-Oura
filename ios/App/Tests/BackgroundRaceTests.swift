@@ -163,4 +163,106 @@ final class BackgroundRaceTests: XCTestCase {
         XCTAssertEqual(links.pending, ["RINGA"])
         XCTAssertFalse(log.all.contains { $0.contains("busy") })
     }
+
+    // MARK: The owner's connect and a cancelled pending connect's cleanup (WP6d delta review)
+
+    /// Delta review: a pending connect completes, the gate's observer cancels it before its LinkedTransport
+    /// saw the completion, `enterPairing` returns, and the wizard connects at once (as PairingFlow's R13
+    /// does, through `RingLink.withConnection`). The old link still holds `BLECentral`; the wizard must
+    /// not fail with `busy` (R13's "could not connect … tap Retry"), but get the ring once the old link
+    /// is let go. Ported from /tmp/rev-wp6d-delta-tools/DeltaReviewTests.swift:32.
+    func testWizardDoesNotSurfaceBusyFromCancelledBackgroundArm() async throws {
+        let serial = "RINGA", peripheral = BackgroundLinksTests.ringA
+        let w = try BackgroundWorld()
+        try w.addRing(serial, ok: false)
+        try w.store.update { $0.rings[serial]?.peripheralId = peripheral }
+        let log = PausingLog(), driver = FakeDriver()
+        let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
+        let c = BackgroundCoordinator(state: w.store, gate: w.gate, links: links, clock: w.clock,
+                                      log: log, sessions: { _ in nil }, wake: w.timers.wake)
+        links.report(to: c)
+        let transport = links.transport(serial: serial, peripheralId: peripheral)
+        c.start()
+        await waitUntil("the background driver start") { driver.starts.count == 1 }
+        driver.emit(.ready(peripheralId: peripheral))
+        XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
+        let entry = await w.gate.enterPairing()
+        XCTAssertEqual(entry, .entered)
+        XCTAssertTrue(links.pending.isEmpty)
+        w.gate.setPairingSerial(serial)
+        let finished = Flag()
+        let wizard = Task {
+            // The transport boundary PairingFlow.onLink uses at R13.
+            let result = await RingLink.withConnection(transport: transport, clock: w.clock,
+                                                       connectTimeoutMs: 60_000, sender: nil) { _ in true }
+            finished.set()
+            return result
+        }
+        let responder = Task {
+            while !finished.isSet && driver.starts.count < 2 { await Task.yield() }
+            if driver.starts.count >= 2 { driver.emit(.ready(peripheralId: peripheral)) }
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        log.resume.signal()
+        let result = await wizard.value
+        await responder.value
+        if case .ran(true) = result {} else {
+            XCTFail("wizard got \(result); driver starts=\(driver.starts.count); R13 shows this as a tap-Retry error")
+        }
+        await waitUntil("the old pending connect's cleanup") { log.all.contains("background: stale connect ended") }
+        w.gate.setPairingSerial(nil)
+        w.gate.leavePairing()
+    }
+
+    /// The owner's wait for that cleanup is bounded by the drain's 30 s connect timeout: a cleanup that never
+    /// finishes cannot hang the wizard; it then fails as a connect that found the link busy.
+    func testAnOwnersWaitForAStaleCleanupIsBoundedAtThirtySeconds() async throws {
+        let (log, driver, clock, links, transport) = try await staleLinkStillUp()
+        let wizard = Task { try await transport.connect() }
+        await waitUntil("the wizard to wait for the cleanup") { clock.sleeping == 1 }
+        clock.set(clock.nowMs() + LinkedTransport.cleanupWaitMs - 1)
+        let early = await soon(within: 0.05) { clock.sleeping == 0 }
+        XCTAssertFalse(early, "still waiting 1 ms before the bound")
+        clock.set(clock.nowMs() + 1)
+        do {
+            try await value(of: wizard)
+            XCTFail("the wizard connected while the old link held the central")
+        } catch BLEError.busy {}
+        XCTAssertEqual(driver.starts.count, 1, "no second attempt")
+        log.resume.signal()
+        await waitUntil("the old pending connect's cleanup") { log.all.contains("background: stale connect ended") }
+        XCTAssertEqual(links.connected, [])
+    }
+
+    /// And by the caller: `withConnection`'s connect timeout cancels the connect, which then stops waiting.
+    func testAnOwnersWaitForAStaleCleanupEndsWhenItIsCancelled() async throws {
+        let (log, driver, clock, _, transport) = try await staleLinkStillUp()
+        let wizard = Task { try await transport.connect() }
+        await waitUntil("the wizard to wait for the cleanup") { clock.sleeping == 1 }
+        wizard.cancel()
+        do {
+            try await value(of: wizard)
+            XCTFail("connected")
+        } catch is CancellationError {}
+        XCTAssertEqual(clock.sleeping, 0, "the bound's timer was let go")
+        XCTAssertEqual(driver.starts.count, 1)
+        log.resume.signal()
+        await waitUntil("the old pending connect's cleanup") { log.all.contains("background: stale connect ended") }
+    }
+
+    /// A pending connect that completed and was cancelled before its LinkedTransport saw it: the old link is
+    /// up, its cleanup is paused (until `log.resume`).
+    private func staleLinkStillUp() async throws
+        -> (PausingLog, FakeDriver, SteppedClock, BLERingLinks, LinkedTransport) {
+        let log = PausingLog(), driver = FakeDriver(), clock = SteppedClock(BackgroundWorld.start)
+        let links = BLERingLinks(central: BLECentral(driver: driver), log: log, clock: clock)
+        let id = BackgroundLinksTests.ringA
+        let transport = links.transport(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id)
+        await waitUntil("the first start") { driver.starts.count == 1 }
+        driver.emit(.ready(peripheralId: id))
+        XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
+        links.cancel(serial: "RINGA")
+        return (log, driver, clock, links, transport)
+    }
 }
