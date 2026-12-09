@@ -163,9 +163,11 @@ state_unlock() {
 }
 
 # Runs a function under the lock: the one this run holds already, or one taken for the call.
+# `return $?`, not a bare `return`: inside a trap (add_app_rollback) that would give back the
+# status the trap was entered with instead of the function's.
 with_state_lock() {
     local rc=0
-    [ -z "$STATE_LOCKED" ] || { "$@"; return; }
+    [ -z "$STATE_LOCKED" ] || { "$@"; return $?; }
     state_lock || return 1
     "$@" || rc=$?
     state_unlock

@@ -2245,6 +2245,36 @@ def test_add_app_stopped_while_it_gives_the_lock_back_takes_it_again_to_roll_bac
     assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
+# Read by bash at its start (BASH_ENV): sends add-app SIGTERM just before it calls state_unlock, when
+# its line is in devices.map and it still holds the lock (STATE_LOCKED is set).
+SIGNAL_BEFORE_UNLOCK = r'''
+set -T
+__before_unlock_done=""
+__before_unlock() {
+    [ "$BASHPID" = "$$" ] && [ -z "$__before_unlock_done" ] && [ "${FUNCNAME[1]:-}" = cmd_add_app ] \
+        && [ "$BASH_COMMAND" = state_unlock ] || return 0
+    __before_unlock_done=1
+    kill -TERM "$$"
+}
+trap __before_unlock DEBUG
+'''
+
+
+def test_add_app_stopped_before_it_gives_the_lock_back_rolls_back_without_a_false_warning(box):
+    # The rollback, run from the EXIT trap, still holds the lock, so with_state_lock runs the rewrite
+    # that takes the line out directly. A bare `return` there hands back the status the trap was
+    # entered with (143), not the rewrite's, and the rollback warned that the line was left in
+    # devices.map although it was removed.
+    box.set_role("live")
+    before = _state(box)
+    (box.root / "before-unlock.sh").write_text(SIGNAL_BEFORE_UNLOCK)
+    done = box.run("new", "add-app", "test1", BASH_ENV=str(box.root / "before-unlock.sh"))
+    assert done.returncode == 143
+    assert done.stderr == "add-app did not finish: the certificate of 'test1' was removed again.\n"
+    assert _state(box) == before and not _leftovers(box)
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
+
+
 def test_add_device_runs_at_the_same_time_never_sign_together(box):
     """
     openssl reads ca.srl, takes the next serial number and writes it back, for each certificate. Two
