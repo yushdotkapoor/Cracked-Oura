@@ -210,8 +210,8 @@ public final class WizardModel: @unchecked Sendable {
     }
 
     /// The page of a run's outcome: RingCore's text, the latch while it is set, and the buttons it allows.
-    static func outcomePage(_ outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, state: AppState?,
-                            startedOver: Bool = false) -> WizardPage {
+    static func outcomePage(_ outcome: PairingOutcome, serial: String, lastShown: OwnerPromptAdapter.Shown?,
+                            state: AppState?, startedOver: Bool = false) -> WizardPage {
         var page: WizardPage
         switch outcome {
         case .finished:
@@ -231,7 +231,7 @@ public final class WizardModel: @unchecked Sendable {
         // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
         let latched = page.latchReason != nil
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
-        if !startedOver, startOverAllowed(state?.wizard) {
+        if !startedOver, startOverAllowed(state?.wizard, serial: serial) {
             page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over"))
         }
         return page
@@ -239,9 +239,11 @@ public final class WizardModel: @unchecked Sendable {
 
     /// `PairingFlow.startOver()` changes the wizard (a1 G1-2, U:18, A28 §3.1): an open wizard in part
     /// "reset", our key not acknowledged and not authenticated, and not an outstanding install with a
-    /// `.keyed` probe. Mirrors its guards, so that no page offers a Start over it would refuse.
-    static func startOverAllowed(_ w: WizardState?) -> Bool {
-        guard let w, w.part == "reset", w.installState != .acked, !w.authOk else { return false }
+    /// `.keyed` probe. Mirrors its guards, so that no page offers a Start over it would refuse. It resets the
+    /// open wizard whatever its ring, so only a page of that ring (`serial`) offers it: a run for another
+    /// ring stops at P1 and must not reset the saved one.
+    static func startOverAllowed(_ w: WizardState?, serial: String) -> Bool {
+        guard let w, w.serial == serial, w.part == "reset", w.installState != .acked, !w.authOk else { return false }
         let outstanding = (w.installState == .sent || w.installState == .unknown) && w.installAttempts >= 1
         return !(outstanding && w.probeClass == ProbeClass.keyed.rawValue)
     }
@@ -327,7 +329,7 @@ public final class WizardModel: @unchecked Sendable {
         }
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown
-        let page = Self.outcomePage(outcome, lastShown: shown, state: try? state.read())
+        let page = Self.outcomePage(outcome, serial: serial, lastShown: shown, state: try? state.read())
         lock.withLock {
             result = (serial, outcome, shown, page, false)
             leaving = nil
@@ -340,8 +342,9 @@ public final class WizardModel: @unchecked Sendable {
     /// "Start over" (`PairingFlow.startOver()`), then a run from where it leads; while the latch is set, the
     /// run waits for "Clear the stop" (run connects only once the latch is cleared).
     private func startOver() async {
+        let open = (try? state.read())?.wizard?.serial   // `startOver()` resets this ring's wizard: only the page's own
         let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
-            guard !running, let serial = result?.serial, let made = flow, made.serial == serial else { return nil }
+            guard !running, let serial = result?.serial, open == serial, let made = flow, made.serial == serial else { return nil }
             return (serial, made.made.flow)
         }
         guard let claim else { return }
@@ -359,7 +362,8 @@ public final class WizardModel: @unchecked Sendable {
             lock.withLock {
                 guard !running, let done = result, done.serial == claim.serial else { return }
                 result?.startedOver = true
-                result?.page = Self.outcomePage(done.outcome, lastShown: done.lastShown, state: now, startedOver: true)
+                result?.page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: now,
+                                                startedOver: true)
             }
             notify()
             return
@@ -379,7 +383,7 @@ public final class WizardModel: @unchecked Sendable {
         }
         log.note("pairing", "wizard: the stop was cleared")
         if done.startedOver { return await start(serial: done.serial) }
-        let page = Self.outcomePage(done.outcome, lastShown: done.lastShown, state: try? state.read())
+        let page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: try? state.read())
         lock.withLock { if !running, result?.serial == done.serial { result?.page = page } }
         notify()
     }

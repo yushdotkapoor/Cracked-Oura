@@ -262,4 +262,53 @@ final class WizardStopTests: XCTestCase {
                            ends[1].steps.reduce(into: [PairingStep]()) { if $0.last != $1 { $0.append($1) } }, c.name)
         }
     }
+
+    // MARK: Start over belongs to the open wizard's ring
+
+    /// `PairingFlow.startOver()` resets the open wizard, whichever ring it is for. A run for another serial
+    /// stops at P1 ("A pairing for another ring is open"); its page must not offer Start over, and a Start
+    /// over tapped anyway must not rewrite the saved ring's install state or attempt count.
+    func testStartOverForAnotherSerialLeavesTheSavedRingAlone() throws {
+        let w = try WizardWorld()
+        try w.store.update { s in
+            s.wizard = WizardState(serial: "RING0002", part: "reset", keySha256: nil, escrowConfirmed: true,
+                                   offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: nil,
+                                   hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: true,
+                                   probeClass: "r02", bondProven: true, resetEvidence: "A", installState: .refused,
+                                   installAttempts: 1, installAckInferred: false, authOk: false,
+                                   verifiedReported: false, reconnectOk: false, bundlingApproved: false)
+        }
+        let saved = try XCTUnwrap(w.state.wizard)
+        let page = w.run()   // serial RING0001
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .p1)
+        XCTAssertFalse(page.actions.contains(.startOver), "Start over would reset RING0002's wizard: \(page.actions)")
+        // A Start over tapped anyway (a stale page) changes nothing of the saved ring.
+        let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.state.wizard, saved, "the saved ring's wizard is untouched")
+        XCTAssertEqual(w.state.wizard?.installState, .refused)
+        XCTAssertEqual(w.state.wizard?.installAttempts, 1)
+    }
+
+    /// The same through `startOver()`'s own check: a page of RING0001's offered Start over, and the saved
+    /// wizard is RING0002's by the time it is tapped (the page is stale). The tap leaves RING0002's alone.
+    func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
+        let w = try WizardWorld()
+        let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
+        XCTAssertEqual(page.actions, [.retry, .startOver])
+        try w.setWizard { wz in
+            wz.serial = "RING0002"
+            wz.installState = .refused
+            wz.installAttempts = 1
+        }
+        let saved = try XCTUnwrap(w.state.wizard)
+        XCTAssertEqual(w.model.page.actions, [.retry, .startOver], "the page is stale")
+        let runs = w.model.runsStarted
+        let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.state.wizard, saved, "the saved ring's wizard is untouched")
+        XCTAssertEqual(w.model.runsStarted, runs, "no run")
+    }
 }
+
