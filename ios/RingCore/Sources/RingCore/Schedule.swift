@@ -21,7 +21,7 @@ public enum SkipReason: Equatable, Sendable {
     case gateHeld
     /// `enterPairing()` is waiting for the running sessions. `beginSession` refused: no transport call, no
     /// state change (amendment 17 G-5 rule 1).
-    case pairingRequested
+    case pairingWaits
     /// A session of this ring is running (`beginSession` refused, the gate being clear and no
     /// `enterPairing()` waiting), or this engine is running one: that session owns the link. No transport
     /// call, no state change.
@@ -132,7 +132,7 @@ public final class SessionGate: @unchecked Sendable {
         case gateHeld
         /// `enterPairing()` waits for the running sessions to end; no new one starts meanwhile. The wizard
         /// does not use the link yet.
-        case pairingRequested
+        case pairingWaits
     }
 
     private let lock = NSLock()
@@ -235,7 +235,7 @@ public final class SessionGate: @unchecked Sendable {
             // running session. A `fromPairing` call skips the first two.
             if !fromPairing {
                 if active { return .gateHeld }
-                if requests > 0 { return .pairingRequested }
+                if requests > 0 { return .pairingWaits }
             }
             if running.contains(serial) { return .alreadyRunning }
             running.insert(serial)

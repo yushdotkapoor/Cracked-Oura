@@ -103,9 +103,9 @@ public final class DrainEngine: @unchecked Sendable {
         case .gateHeld:
             deps.log.note("drain", "skipped: the wizard holds the gate")
             return .skipped(.gateHeld)
-        case .pairingRequested:
+        case .pairingWaits:
             deps.log.note("drain", "skipped: the wizard is waiting to start")
-            return .skipped(.pairingRequested)
+            return .skipped(.pairingWaits)
         case .started:
             break
         }

@@ -152,7 +152,7 @@ final class DrainGateTests: XCTestCase {
         other.didConnect()
         let otherOutcome = ResultBox<SessionOutcome>()
         w.sim.spawn { otherOutcome.set(await otherEngine.runSession(serial: "RING0002")) }
-        XCTAssertEqual(otherOutcome.value, .skipped(.pairingRequested))
+        XCTAssertEqual(otherOutcome.value, .skipped(.pairingWaits))
         XCTAssertEqual(other.events, ["didConnect"])
         XCTAssertEqual(w.log.count(containing: "skipped: the wizard is waiting to start"), 1)
 
@@ -612,7 +612,7 @@ final class DrainGateTests: XCTestCase {
     // MARK: Amendment 17 G-5, the WP5b tests of section 4
 
     /// With the gate set, `beginSession` refuses every serial without `fromPairing` and starts it with it;
-    /// while `enterPairing()` waits, the same with `.pairingRequested`.
+    /// while `enterPairing()` waits, the same with `.pairingWaits`.
     func testBeginSessionWithTheGateSetOrRequested() {
         let w = DrainWorld()
         let gate = w.gate, serials = ["RING0001", "RING0002", "RING0003"]
@@ -632,7 +632,7 @@ final class DrainGateTests: XCTestCase {
         }
         XCTAssertNil(entered.value)
         XCTAssertTrue(gate.pairingWaits)
-        XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: false), .pairingRequested)
+        XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: false), .pairingWaits)
         XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: true), .started)
         for serial in serials + ["RING0004"] { gate.endSession(serial: serial) }
         w.sim.runUntil(ms: w.now + 1)
@@ -656,8 +656,8 @@ final class DrainGateTests: XCTestCase {
             entered.set(true)
         }
         XCTAssertTrue(gate.pairingWaits)
-        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .pairingRequested, "waiting and running")
-        XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .pairingRequested, "waiting")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .pairingWaits, "waiting and running")
+        XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .pairingWaits, "waiting")
         gate.endSession(serial: a)
         w.sim.runUntil(ms: w.now + 1)
         XCTAssertEqual(entered.value, true)

@@ -115,7 +115,7 @@ final class DrainScheduleTests: XCTestCase {
         ring.retryStep = 2
         ring.nextAttemptMs = 77
         let before = ring
-        for reason: SkipReason in [.gateHeld, .pairingRequested, .alreadyRunning, .other] {
+        for reason: SkipReason in [.gateHeld, .pairingWaits, .alreadyRunning, .other] {
             Schedule.afterSession(&ring, outcome: .skipped(reason), nowMs: 5 * hour)
         }
         Schedule.afterSession(&ring, outcome: .latched(reason: "x"), nowMs: 5 * hour)

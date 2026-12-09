@@ -107,7 +107,7 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
 - `runSession` asks the gate first. When it refuses (in this order: the gate
   is set, `enterPairing` waits, a session of that ring runs; R16's
   `fromPairing` call is refused only by the last) the session returns
-  `.skipped(.gateHeld)`, `.skipped(.pairingRequested)` or
+  `.skipped(.gateHeld)`, `.skipped(.pairingWaits)` or
   `.skipped(.alreadyRunning)` with no transport call and no state change
   (rule 1; amendment 17 addendum 3 G-5 (a)). An engine already running a
   session returns `.skipped(.alreadyRunning)` the same way. A START row's skip
