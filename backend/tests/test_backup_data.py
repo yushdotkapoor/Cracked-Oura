@@ -15,8 +15,10 @@ import hashlib
 import io
 import json
 import os
+import pty
 import pwd
 import re
+import select
 import shutil
 import sqlite3
 import stat
@@ -1034,21 +1036,57 @@ def test_the_archive_name_is_utc_whatever_the_local_zone(scratch, keys):
     assert before - 2 <= named <= after + 1, (stamp, before, after)
 
 
+def _run_in_a_terminal(args: List[str], typed: str, env: Dict[str, str], cwd: Path, timeout: float = 120):
+    """
+    Runs `args` with stdin, stdout and stderr on a new pseudo-terminal, as the owner would at a shell, types
+    `typed` into it, and returns the exit code and everything the terminal showed (with the echo of `typed`).
+    The child gets its own session, so it can never reach the terminal pytest itself runs in.
+    """
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd,
+                                start_new_session=True)
+    finally:
+        os.close(slave)
+    shown = b""
+    deadline = time.monotonic() + timeout
+    try:
+        os.write(master, typed.encode())
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # EIO: every copy of the terminal's other end is closed, the child has exited
+                break
+            if not chunk:
+                break
+            shown += chunk
+    finally:
+        os.close(master)
+        if proc.poll() is None and time.monotonic() >= deadline:
+            proc.kill()
+    return proc.wait(timeout=timeout), shown.decode(errors="replace")
+
+
 def test_the_restored_key_is_what_cli_ring_show_key_prints(scratch, keys):
-    """The design's acceptance: on the restored directory, `cli ring show-key` prints the live fingerprint."""
+    """
+    The design's acceptance: on the restored directory, `cli ring show-key` prints the live fingerprint.
+    show-key runs only in a terminal (its input and output both), so it runs on a pseudo-terminal here.
+    """
     scratch.good_conf()
     result = scratch.run()
     assert result.returncode == 0, result.stderr
     restored = scratch.root / "restore"
     _restore(keys, scratch.archives()[0], restored)
     env = scratch.env(CRACKED_OURA_DATA_DIR=str(restored))
-    shown = subprocess.run(
-        [sys.executable, "-m", "backend.src.cli", "ring", "show-key", "TESTSERIAL1"], input="TESTSERIAL1\n",
-        env=env, cwd=REPO, capture_output=True, text=True, timeout=120,
-    )
-    assert shown.returncode == 0, shown.stderr
-    assert f"fingerprint {TEST_KEY_FINGERPRINT}" in shown.stdout
-    assert " ".join(TEST_KEY_HEX[i:i + 4] for i in range(0, 32, 4)) in shown.stdout
+    code, shown = _run_in_a_terminal([sys.executable, "-m", "backend.src.cli", "ring", "show-key", "TESTSERIAL1"],
+                                     "TESTSERIAL1\n", env=env, cwd=REPO)
+    assert code == 0, shown
+    assert "Type the serial TESTSERIAL1" in shown
+    assert f"fingerprint {TEST_KEY_FINGERPRINT}" in shown
+    assert " ".join(TEST_KEY_HEX[i:i + 4] for i in range(0, 32, 4)) in shown
 
 
 # --- Unit files (written to the repository, never installed by tests) ---------------------------
