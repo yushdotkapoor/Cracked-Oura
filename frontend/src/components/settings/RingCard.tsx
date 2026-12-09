@@ -4,6 +4,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { GlassCard, Skeleton } from '@/components/glow';
 import { Button } from '@/components/ui/button';
 import {
+    DEVICES_UNREADABLE,
     loadRingCardState,
     type RingCardState,
     type RingFact,
@@ -142,6 +143,8 @@ function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }
                     No ring is allowed to upload to this server yet. Readings come from Oura exports only.
                 </Quiet>
                 <Notices notices={model.serverNotices} />
+                {/* Only the problem: before the first ring, while phones are added, is when it matters most. */}
+                {model.devices?.value === DEVICES_UNREADABLE && <Facts facts={[model.devices]} />}
             </>
         );
     }

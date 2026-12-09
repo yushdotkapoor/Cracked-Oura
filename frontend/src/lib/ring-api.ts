@@ -100,8 +100,8 @@ export interface RingObject {
      * other than 0x42, the clock record of every sync (amendment 19 S). The 36-hour warning comes from
      * this field alone. Null: no such batch yet. Absent: a server older than the field; no warning.
      *
-     * (`last_record_utc_ms`, which servers on main still send, was withdrawn by amendment 17 S and is
-     * not read.)
+     * (`last_record_utc_ms`, withdrawn by amendment 17 S, is not read; only servers older than this
+     * field still send it.)
      */
     last_new_records_received_ms?: number | null;
     /** Oura readings stored after this ring's start (and before its end). */
@@ -142,8 +142,8 @@ export interface RingStatus {
      * cannot read its device list.
      */
     devices?: RingUploadDevice[] | null;
-    /** Kept copies of failed Oura imports. Absent on servers without that package. */
-    import_retry?: ImportRetryStatus;
+    /** Kept copies of failed Oura imports. Absent on servers without that package; null: no line (Z D-1). */
+    import_retry?: ImportRetryStatus | null;
 }
 
 // -----------------------------------------------------------------------------
@@ -220,6 +220,9 @@ export interface RingCardModel {
     /** Phones allowed to upload, by name; null when the caller is not shown them. */
     devices: RingFact | null;
 }
+
+/** The device line's value when the server cannot read its device list. */
+export const DEVICES_UNREADABLE = 'The device list cannot be read.';
 
 export const STALE_DATA_MS = 36 * 3_600_000;
 export const STALE_BACKUP_MS = 48 * 3_600_000;
@@ -439,7 +442,7 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
 
     // Newest ring data: the ring's own wall clock, a displayed fact only.
     const newest = formatWallClock(ring.last_record_local);
-    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
+    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No decoded reading yet' });
 
     // Battery. A level outside 0 to 100 is not a level.
     const battery = fields(ring.battery);
@@ -619,7 +622,7 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
             .map(d => d.name);
         devices = { id: 'devices', label: 'Devices allowed to upload', value: active.length ? active.join(', ') : 'None' };
     } else if (status.devices !== undefined) {
-        devices = { id: 'devices', label: 'Devices allowed to upload', value: 'The device list cannot be read.' };
+        devices = { id: 'devices', label: 'Devices allowed to upload', value: DEVICES_UNREADABLE };
     }
 
     return {

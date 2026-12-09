@@ -2245,6 +2245,88 @@ def test_add_app_stopped_while_it_gives_the_lock_back_takes_it_again_to_roll_bac
     assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
+# Read by bash at its start (BASH_ENV): sends add-app SIGTERM just before it calls state_unlock, when
+# its line is in devices.map and it still holds the lock (STATE_LOCKED is set).
+SIGNAL_BEFORE_UNLOCK = r'''
+set -T
+__before_unlock_done=""
+__before_unlock() {
+    [ "$BASHPID" = "$$" ] && [ -z "$__before_unlock_done" ] && [ "${FUNCNAME[1]:-}" = cmd_add_app ] \
+        && [ "$BASH_COMMAND" = state_unlock ] || return 0
+    __before_unlock_done=1
+    kill -TERM "$$"
+}
+trap __before_unlock DEBUG
+'''
+
+
+def test_add_app_stopped_before_it_gives_the_lock_back_rolls_back_without_a_false_warning(box):
+    # The rollback, run from the EXIT trap, still holds the lock, so with_state_lock runs the rewrite
+    # that takes the line out directly. A bare `return` there hands back the status the trap was
+    # entered with (143), not the rewrite's, and the rollback warned that the line was left in
+    # devices.map although it was removed.
+    box.set_role("live")
+    before = _state(box)
+    (box.root / "before-unlock.sh").write_text(SIGNAL_BEFORE_UNLOCK)
+    done = box.run("new", "add-app", "test1", BASH_ENV=str(box.root / "before-unlock.sh"))
+    assert done.returncode == 143
+    assert done.stderr == "add-app did not finish: the certificate of 'test1' was removed again.\n"
+    assert _state(box) == before and not _leftovers(box)
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
+
+
+def _wait_for(check, procs: list, what: str) -> None:
+    deadline = time.monotonic() + 60
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        assert all(p.poll() is None for p in procs), f"a command ended while waiting for {what}"
+        time.sleep(0.02)
+
+
+def test_add_app_rollback_after_the_lock_was_given_back_leaves_another_runs_new_file(box):
+    # add-app gives the lock back once its line is in devices.map. A rollback after that holds no
+    # lock, so a devices.map.tmp.* it finds may be another run's file in the making: it must not
+    # remove it. Here add-device holds the lock with its new devices.map written and not yet in
+    # place (its sync waits) while add-app fails at the chmod of its bundle directory.
+    box.set_role("live")
+    flags = box.root / "flags"
+    flags.mkdir()
+    box.stub_path("chmod", (
+        f'if [ -n "$PAUSE_CHMOD" ] && [ "$1" = 700 ] && case $2 in */oura-app-bundle.*) true;; *) false;; esac; then\n'
+        f'    : > "{flags}/app-paused"\n'
+        f'    while [ ! -e "{flags}/app-go" ]; do sleep 0.02; done\n'
+        '    exit 1\n'
+        'fi\n'
+        f'exec "{shutil.which("chmod")}" "$@"\n'))
+    path = box.stub_path("sync", (
+        f'if [ -n "$PAUSE_SYNC" ] && case "$*" in *devices.map.tmp.*) true;; *) false;; esac; then\n'
+        f'    : > "{flags}/device-syncing"\n'
+        f'    while [ ! -e "{flags}/device-go" ]; do sleep 0.02; done\n'
+        'fi\n'
+        f'exec "{SYNC}" "$@"\n'))
+    app = _start(box, "add-app", "test1", PATH=path, PAUSE_CHMOD="1")
+    procs = [app]
+    try:
+        _wait_for((flags / "app-paused").exists, procs, "add-app to give the lock back")
+        device = _start(box, "add-device", "dev1", PATH=path, PAUSE_SYNC="1")
+        procs.append(device)
+        _wait_for((flags / "device-syncing").exists, procs, "add-device to write its new devices.map")
+        (flags / "app-go").touch()
+        # The rollback has passed the point where it could remove the file once the bundle directory
+        # and the certificate are gone. It then waits for the lock that add-device holds.
+        _wait_for(lambda: not any(box.tmp.glob("oura-app-bundle.*"))
+                  and not (box.pki("new") / "devices" / "test1.crt").exists(), procs, "add-app's rollback")
+    finally:
+        (flags / "app-go").touch()
+        (flags / "device-go").touch()
+        results = _finish(procs)
+    app_done, device_done = results
+    assert device_done[0] == 0 and device_done[2] == "", device_done[2]
+    assert app_done[0] == 1 and "add-app did not finish" in app_done[2]
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["dev1"]
+    assert not _leftovers(box)
+
+
 def test_add_device_runs_at_the_same_time_never_sign_together(box):
     """
     openssl reads ca.srl, takes the next serial number and writes it back, for each certificate. Two

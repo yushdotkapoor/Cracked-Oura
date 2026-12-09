@@ -52,6 +52,13 @@ def test_a_batch_with_one_0x5d_record_counts(env):
     assert field() == T3
 
 
+def test_a_tag_below_0x42_counts_too(env):
+    """"Other than 0x42" includes 0x41, the one storable tag below it (wire.MIN_TAG), not only greater tags."""
+    register()
+    ingest([rec(1000, tag=0x41)], now=T1)
+    assert field() == T1
+
+
 def test_of_two_counting_batches_the_greater_id_wins_even_when_its_time_is_smaller(env):
     register()
     ingest([rec(1000, tag=0x46)], now=T3)          # id 1, a later time (a server clock that ran ahead)

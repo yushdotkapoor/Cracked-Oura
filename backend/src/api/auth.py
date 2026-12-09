@@ -649,11 +649,11 @@ class AuthMiddleware:
 
         # Browsers attach cookies automatically, so anything not using a bearer token must
         # come from our own origin when it changes state. Under the ring API every error carries a
-        # code (design A3): there the refusal is 403 `scope`, the session may not be used from another
-        # origin. Every other path keeps its response.
+        # code (design A3): there, and on every other path under /api/ring, the refusal is 403
+        # `scope`, the session may not be used from another origin. Every other path keeps its response.
         bearer = info.method in ("token", "device")
         if method not in _SAFE_METHODS and not bearer and not _origin_matches_host(conn.headers):
-            if _is_ring_path(path):
+            if _path_in(path, ("/api/ring",)):
                 await ring_error(403, "scope")(scope, receive, send)
             else:
                 await _json_response(403, "Cross-origin request rejected")(scope, receive, send)

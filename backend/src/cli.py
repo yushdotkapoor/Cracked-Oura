@@ -43,6 +43,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -150,6 +151,7 @@ def _refuse_root(command: str) -> bool:
 
 def _ask(prompt: str) -> str:
     """A line the owner types, echoed (a confirmation; never a key). The prompt goes to stderr."""
+    sys.stdout.flush()  # what the owner confirms is shown before the prompt, also when stdout is a pipe
     sys.stderr.write(prompt)
     sys.stderr.flush()
     line = sys.stdin.readline()
@@ -722,7 +724,6 @@ def _cmd_ring_set_cutover(args: argparse.Namespace) -> int:
         readings = "reading imported from Oura lies" if count == 1 else "readings imported from Oura lie"
         print(f"--allow-overlap: {count} {readings} after the new start. The heart-rate and temperature statistics "
               "of the nights from the start on can then mix Oura's readings with the ring's.")
-    print(f"A re-decode from {_when(min(old_ms, new_ms))} is requested and the failed chunks are cleared.")
     if not _confirm_serial(serial, "move its start"):
         return 1
     try:
@@ -733,8 +734,8 @@ def _cmd_ring_set_cutover(args: argparse.Namespace) -> int:
         return _interval_refusal(e, "Nothing was changed: the ring or its readings changed while you typed.")
     except sqlite3.Error as e:
         return _database_error(e)
-    print(f"Ring {serial} now starts at {done['cutover_at']}. The server re-decodes it from "
-          f"{_when(min(old_ms, new_ms))}.")
+    print(f"Ring {serial} now starts at {done['cutover_at']}. A re-decode from {_when(min(old_ms, new_ms))} is "
+          "requested and the failed chunks are cleared; the server's decode loop runs it.")
     return 0
 
 
@@ -773,7 +774,6 @@ def _cmd_ring_end_ownership(args: argparse.Namespace) -> int:
     if rows_after_end:
         print("--force: the ring has decoded readings or sessions from the end on. The re-decode that follows "
               "removes them.")
-    print("A re-decode is requested and the failed chunks are cleared.")
     if not _confirm_serial(serial, "end its ownership"):
         return 1
     try:
@@ -784,7 +784,8 @@ def _cmd_ring_end_ownership(args: argparse.Namespace) -> int:
         return _interval_refusal(e, "Nothing was changed: the ring or its readings changed while you typed.")
     except sqlite3.Error as e:
         return _database_error(e)
-    print(f"Ring {serial} ended at {done['end_at']}. The server re-decodes it.")
+    print(f"Ring {serial} ended at {done['end_at']}. A re-decode is requested and the failed chunks are cleared; "
+          "the server's decode loop runs it.")
     return 0
 
 
@@ -1065,17 +1066,42 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _service_url(url: Optional[str]) -> str:
+def _unit_file() -> Path:
+    """The systemd user unit that deploy/update-live.sh and the README install."""
+    return Path.home() / ".config" / "systemd" / "user" / "cracked-oura.service"
+
+
+def _default_service_url() -> tuple:
     """
-    The service's base URL: --url, else the service's own configured local address (CRACKED_OURA_HOST and
-    CRACKED_OURA_PORT as api/main.py reads them, 127.0.0.1:8000 when they are unset).
+    (URL, where it came from): the service's own configured local address. Each of CRACKED_OURA_HOST and
+    CRACKED_OURA_PORT comes from this environment when it is set there, else from the unit file's
+    `Environment=` line (read as deploy/update-live.sh reads the port), else api/main.py's default
+    (127.0.0.1, 8000).
     """
-    if url is None:
-        host = os.environ.get("CRACKED_OURA_HOST", "").strip() or "127.0.0.1"
-        port = os.environ.get("CRACKED_OURA_PORT", "").strip() or "8000"
-        if host in ("0.0.0.0", "::"):  # bound to every address: this machine answers on loopback
-            host = "127.0.0.1"
-        url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    unit, in_unit = _unit_file(), {}
+    try:
+        for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Environment="):
+                name, _, value = line[len("Environment="):].partition("=")
+                in_unit.setdefault(name, value.strip())  # the first, as update-live.sh's `head -1`
+    except OSError:  # no unit file: a development server
+        pass
+
+    def setting(name: str, default: str) -> tuple:
+        return next((value, source) for value, source in (
+            (os.environ.get(name, "").strip(), "the environment"), (in_unit.get(name, ""), str(unit)),
+            (default, "the built-in default")) if value)
+
+    host, host_from = setting("CRACKED_OURA_HOST", "127.0.0.1")
+    port, port_from = setting("CRACKED_OURA_PORT", "8000")
+    if host in ("0.0.0.0", "::"):  # bound to every address: this machine answers on loopback
+        host = "127.0.0.1"
+    url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    return url, host_from if host_from == port_from else f"the host from {host_from}, the port from {port_from}"
+
+
+def _service_url(url: str) -> str:
+    """The service's base URL, checked: never plain HTTP to another machine."""
     form = "--url is the service's address, http://127.0.0.1:<port> or https://host[:port], with no path."
     try:
         parts = urlsplit(url.strip())
@@ -1189,16 +1215,21 @@ def _kept_copies(service: _Service) -> Dict[str, Any]:
     return body
 
 
+def _now_ms() -> int:
+    """This machine's clock, for the age of a kept copy (X D-1): the listing carries no server time."""
+    return time.time_ns() // 1_000_000
+
+
 def _print_kept(listing: Dict[str, Any]) -> None:
-    copies, last = listing["copies"], listing.get("last_completed_ms")
+    copies, last, now_ms = listing["copies"], listing.get("last_completed_ms"), _now_ms()
     if not copies:
         print("No failed import is kept.")
         return
     print(f"Failed imports kept for retry, oldest first (last completed import: "
           f"{_when(last) if last is not None else 'none recorded'}):")
     for copy in copies:
-        print(f"  {copy['sha256']}  {copy['size'] / (1024 * 1024):.1f} MB  made {_when(copy['made_at_ms'])}  "
-              f"{_VERDICT_TEXT.get(copy.get('verdict'), copy.get('verdict'))}")
+        print(f"  {copy['sha256']}  {copy['size'] / (1024 * 1024):.1f} MB  made {_when(copy['made_at_ms'])} "
+              f"({_ago(now_ms - copy['made_at_ms'])})  {_VERDICT_TEXT.get(copy.get('verdict'), copy.get('verdict'))}")
     if any(copy.get("verdict") is None for copy in copies):
         print("Run `cli import-retry --newest` to import the one that may be retried.")
 
@@ -1243,10 +1274,12 @@ def _cmd_import_retry(args: argparse.Namespace) -> int:
         sha256 = args.sha256.strip().lower()
         if not _SHA256_RE.fullmatch(sha256):
             return _error("A kept import is named by its SHA-256, 64 hex characters; `cli import-retry` lists them.")
+    url, source = (args.url, "--url") if args.url is not None else _default_service_url()
     try:
-        service = _Service(_service_url(args.url))
+        service = _Service(_service_url(url))
     except _Refused as e:
-        return _error(str(e))
+        return _error(f"{e} (The address came from {source}.)")
+    print(f"The service at {service.base_url} (the address from {source}; --url names another).", file=sys.stderr)
     try:
         service.check_answers()
     except _Unreachable as e:
@@ -1355,8 +1388,9 @@ def _add_import_retry_command(commands) -> None:
     which.add_argument("sha256", nargs="?", help="the kept copy to import, by its SHA-256 (listed without arguments)")
     which.add_argument("--newest", action="store_true", help="import the kept copy that may be retried")
     retry.add_argument("--url", metavar="URL",
-                       help="the service's address (default: from CRACKED_OURA_HOST and CRACKED_OURA_PORT, "
-                            "else http://127.0.0.1:8000)")
+                       help="the service's address (default: CRACKED_OURA_HOST and CRACKED_OURA_PORT from the "
+                            "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
+                            "http://127.0.0.1:8000)")
     retry.add_argument("--password-stdin", action="store_true",
                        help="read the dashboard password from the first line of stdin instead of prompting")
     retry.set_defaults(func=_cmd_import_retry)
