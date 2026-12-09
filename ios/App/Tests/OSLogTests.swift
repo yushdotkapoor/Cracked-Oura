@@ -611,6 +611,9 @@ final class OSLogTests: XCTestCase {
             ("nonce g0e2d6a0a08c99b4", "nonce g0e2d6a0a08c99b4"),
             // Rule 4: escapes three characters apart are linked (four apart pass, see the holes).
             (#"write \x2fABC\x11ABC\x2d"#, "write <redacted>"),
+            // Rule 5: 8 hex digits with a digit and a letter; 7 pass.
+            ("frame 2f112d01 sent", "frame <redacted> sent"),
+            ("frame 2f112d0 sent", "frame 2f112d0 sent"),
             // Rule 6: 16 characters with a digit; 15 pass.
             ("token Gh1Gh1Gh1Gh1Gh1G", "token <redacted>"),
             ("token Gh1Gh1Gh1Gh1Gh1", "token Gh1Gh1Gh1Gh1Gh1"),
@@ -707,6 +710,11 @@ final class OSLogTests: XCTestCase {
 
     func testLineBreaksAndLength() {
         XCTAssertEqual(LogScrubber.scrub("a\nb\r\nc"), "a b  c")
+        // 500 bytes pass whole; one more and the line is cut at 500.
+        let exact = String(repeating: "x", count: LogScrubber.maxLength)
+        XCTAssertEqual(LogScrubber.scrub(exact), exact)
+        XCTAssertEqual(LogScrubber.scrub(exact + "y"), exact + "...")
+        XCTAssertEqual(LogScrubber.maxLength, 500)
         let long = String(repeating: "x", count: 5000)
         let out = LogScrubber.scrub(long)
         XCTAssertEqual(out.count, LogScrubber.maxLength + 3)
