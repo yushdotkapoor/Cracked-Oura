@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import sqlite3
@@ -820,17 +821,22 @@ def test_an_existing_dest_readable_by_others_is_tightened_to_0700(scratch, keys)
 
 
 def test_the_environment_helper_refuses_anything_that_could_reach_a_real_keyring(scratch):
-    """Checked without running gpg or the script: each call must raise before anything runs."""
+    """
+    Checked without running gpg or the script: each call must raise before anything runs. The real keyring
+    is found from the password database, not from HOME, which may itself be a scratch path under /tmp.
+    """
+    real_keyring = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".gnupg"
     with pytest.raises(RuntimeError):
         scratch.env(GNUPGHOME=None)
     with pytest.raises(RuntimeError):
-        scratch.env(GNUPGHOME=str(Path.home() / ".gnupg"))
+        scratch.env(GNUPGHOME=str(real_keyring))
     with pytest.raises(RuntimeError):
         scratch.env(HOME=None)
     with pytest.raises(RuntimeError):
         scratch.check_env({"PATH": "/usr/bin:/bin", "HOME": str(scratch.home)})
-    with pytest.raises(RuntimeError):
-        _scratch_gnupghome(Path.home() / ".gnupg")
+    for outside_tmp in (real_keyring, Path("/var/lib/wpb-test-not-a-keyring/.gnupg")):
+        with pytest.raises(RuntimeError):
+            _scratch_gnupghome(outside_tmp)
 
 
 def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, keys):
