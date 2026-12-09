@@ -1,0 +1,76 @@
+{
+    "contract": 1,
+    "role": "scratch",
+    "server_time_ms": 1796783742225,
+    "rings": [
+        {
+            "serial": "SYNTHETIC0001",
+            "hardware_id": "synthetic-hw",
+            "firmware": "0.0.1-synthetic",
+            "state": "registered",
+            "registered_at_ms": 1796783741569,
+            "cutover_at": "2026-12-09T02:35:41",
+            "cutover_utc_ms": 1796783741569,
+            "cutover_clamped_from_ms": null,
+            "end_at": null,
+            "end_utc_ms": null,
+            "battery": {
+                "percent": 82,
+                "at_ms": 1796370027074
+            },
+            "records_total": 13516,
+            "resume_cursor_ms": 157241963,
+            "last_upload": {
+                "at_ms": 1796783742175,
+                "device": "phone",
+                "records": 0
+            },
+            "last_record_local": null,
+            "last_record_utc_ms": null,
+            "records_24h": 13516,
+            "volume_warning": false,
+            "export_rows_after_cutover": 0,
+            "decode": {
+                "version": 0,
+                "pending": true,
+                "last_ok_at_ms": null,
+                "last_error": null,
+                "undated_records": 0,
+                "outside_interval_records": 0,
+                "approx_dated_records": 0,
+                "ambiguous_records": 0,
+                "collided_rows": 0,
+                "failed_records": 0,
+                "failed_chunks": [],
+                "undated_windows": 0,
+                "far_windows": 0
+            },
+            "key": {
+                "escrowed": false,
+                "fingerprint": null,
+                "verified": false,
+                "offline_copy_confirmed": false,
+                "confirmed_copies": 0,
+                "warning": "Fewer than two confirmed copies of this ring's key exist."
+            }
+        }
+    ],
+    "backup": {
+        "last_ok_at_ms": null
+    },
+    "import_retry": {
+        "count": 0,
+        "oldest_age_s": null,
+        "retryable_sha256": null,
+        "retryable_age_s": null
+    },
+    "devices": [
+        {
+            "id": "d7b2ef27",
+            "name": "phone",
+            "created_at": "2026-12-09T02:35:25+00:00",
+            "first_used_at": "2026-12-09T02:35:41+00:00",
+            "revoked": false
+        }
+    ]
+}
