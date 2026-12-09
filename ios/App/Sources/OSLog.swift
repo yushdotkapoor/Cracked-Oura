@@ -45,15 +45,17 @@
 //          a capital followed by something other than a small letter; so a word like
 //          `Strict-Transport-Security` is replaced as well; or
 //      (b) 22 of its characters could be the base64 of 16 bytes: the last of them `A` `Q` `g` or `w`, and
-//          either they end the run or stand before a sign, whatever is glued before them (a word of their
-//          own, `/keys/<key>/install`, and as a format string glues a key to a word: `key<key>`,
-//          `v2key<key>`), or they stand nearly alone, with at most three letters or digits glued to them in
-//          all, up to the ends of the run or a sign (`<key>ms`, `x<key>y`, `key_<key>_v2`; none when they
-//          start with a sign). That is what (a) leaves of a key: no capital, no small letter, or letters
-//          that read as camel case. So a word of 22 letters or more that ends in such a letter
-//          (`centralManagerIsScanning`) or of 22 to 25 with one in its 22nd to 25th place
-//          (`peripheralIsConnecting`, `connectionStateDidChange`) is replaced as well, and so is a path
-//          outside a URL whose 22 characters before a `/` or at its end end so (`/api/v2/upload-pending`).
+//          either they stand nearly alone, with at most three letters or digits glued to them in all, up to
+//          the ends of the run or a sign (a word of their own, `/keys/<key>/install`, `key_<key>_v2`, and
+//          as a format string glues a key to a word: `key<key>`, `<key>ms`, `x<key>y`; none when they start
+//          with a sign), or they end the run or stand before a sign and have `==` after them, a digit among
+//          them, three capitals, or a word that ends in `key` (any case) glued before them (`v2key<key>`,
+//          `deviceKey<key>`). That is what (a) leaves of a key: no capital, no small letter, or letters
+//          that read as camel case. A word of 22 to 25 letters with such a letter in its 22nd to 25th
+//          place (`peripheralIsConnecting`, `connectionStateDidChange`), a camel-case word whose last 22
+//          letters end so and hold three capitals (`centralManagerIsScanning`), a word of `key` and 22
+//          letters that end so (`v2keychainitemsearchpending`) and a path outside a URL whose last 22
+//          characters end so and hold a digit (`/api/v2/ring/upload-pending`) are replaced as well.
 //      (c) it has 16 or more bytes and starts with `J` and a capital up to `P`, as a frame starting `24`
 //          does in base64 (the install frame `24 10 <key>` is 24 characters, `JB` and `A` to `D` first),
 //          whatever its letters; so a word like `JPEGQualityIsLowered` is replaced as well. Also from a
@@ -99,13 +101,20 @@
 // a time of day (`12:34:56`); outside a bytes literal, two escapes or fewer (`\x24\x10`), and escapes four
 // characters or more apart or on separate lines (`\x2fABCD\x11`); a camel-case word
 // (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take, which
-// leaves a 16-byte key in base64 standing only when letters or digits are glued after it, four or more
-// in all (`<key>wxyz`, `ab<key>cd`), and (a) does not take the run (no digit, sign or padding in it, and
-// letters that read as camel case, or no capital or no small letter); a frame starting `24` in base64 with
-// no small letter, glued to a word of capitals with no sign between (`TXJBA...`); a key written as a UUID
-// that reads as version 4 (one key in 64), kept as the app's ids are; in a URL, a key written as its host
-// (an IPv6 address) or parted by a `/` in its path (standard base64, which a working path holds as `%2F`);
-// octal or `\u{}` escapes; and any encoding not listed.
+// leaves a 16-byte key in base64 standing only when four or more letters or digits are glued to it in
+// all and (a) does not take the run (no digit, sign or padding in it, and letters that read as camel
+// case, or no capital or no small letter): glued after it (`<key>wxyz`, `ab<key>cd`), or glued before it
+// by a word that does not end in `key` when the key has no digit, `==` or three capitals (`auth<key>`);
+// a frame starting `24` in base64 with no small letter, glued to a word of capitals with no sign between
+// (`TXJBA...`); a key written as a UUID that reads as version 4, kept as the app's ids are; in a URL, a
+// key written as its host (an IPv6 address) or parted by a `/` in its path (standard base64, which a
+// working path holds as `%2F`); octal or `\u{}` escapes; and any encoding not listed.
+// Measured on 1,000,000 uniformly random 16-byte keys per form, each in a log line (a line that passed
+// left the whole key):
+//   - glued as `v2key<key>` or `deviceKey<key>`: none passed, in standard base64 with or without padding
+//     and in URL-safe base64; as `auth<key>`: 1 unpadded and 1 URL-safe, none padded; as `<key>done`: 151
+//     unpadded and 151 URL-safe, none padded;
+//   - written as a UUID, half of them in capitals: 15,558 passed, as version 4.
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -703,15 +712,20 @@ public enum LogScrubber {
             // sign), up to the ends of the run or a sign; four of each at most are counted.
             var after = index
             while after < starts.count - 1, after - index < 4, isWordByte(bytes[starts[after]]) { after += 1 }
-            // Ending the run or standing before a sign, whatever is glued before them (`v2key<key>`).
-            if after == index { return end }
             var before = index - 22
             while before > 0, index - 22 - before < 4, isWordByte(bytes[from]), isWordByte(bytes[starts[before - 1]]) {
                 before -= 1
             }
             // Nearly a word or a part between signs of its own: at most three glued to them in all, as a format
-            // string glues a key to a word (`<key>ms`, `x<key>y`).
+            // string glues a key to a word (`key<key>`, `<key>ms`, `x<key>y`).
             if after - index + index - 22 - before <= 3 { return end }
+            let key = bytes[from ..< to]
+            if after == index,
+               (to == bodyEnd && pads == 2) || key.contains(where: isDigit) || key.filter(isUpper).count >= 3
+                // After a word that ends in `key`, as `f"v2key{k}"` writes it.
+                || (from - start >= 3 && bytes[from - 3 ..< from].map { $0 | 0x20 } == Array("key".utf8)) {
+                return end
+            }
         }
         // (c) may hold for a tail of the run after a sign (`TX/<frame>`, `SENT/<frame>`): the scrub judges the
         // run again from the first such tail on.

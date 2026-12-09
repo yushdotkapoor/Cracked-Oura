@@ -627,9 +627,9 @@ final class OSLogTests: XCTestCase {
             ("ble connectionStateDidChange", "ble <redacted>"),
             // After a sign that they start with, nothing is glued to them.
             ("key wxyz/bcdefghijklmnopqrstuw end", "key <redacted> end"),
-            // Glued to four before them, two capitals (round 5: no longer a hole). A last character that
-            // cannot end 16 bytes, and 21 characters, are no key.
-            ("key wxyzabcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            // A last character that cannot end 16 bytes, and 21 characters, are no key. (Glued to four letters
+            // that do not end in `key`, with two capitals, `wxyz<key>` passes: a known limit, listed in the
+            // header and not asserted here.)
             ("key abcdefGhijklmNopqrStux end", same),
             ("key bcdefGhijklmNopqrStuw end", same),
         ] {
@@ -798,27 +798,37 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
-    // MARK: Rule 6(b) after any word (round 5 F1: `v2key<key>` with no capital passed whole)
+    // MARK: Rule 6(b) after a word ending in `key` (round 5 F1: `v2key<key>` with no capital passed whole)
 
-    func testABase64KeyThatEndsItsRunIsRedactedWhateverIsGluedBeforeIt() {
+    func testABase64KeyAfterAWordEndingInKeyIsRedacted() {
         for (line, expected) in [
             // The reviewer's, and the key a test here used to pin as passing.
             ("ble auth value=v2keyhijklmnopqrstuvwxyzggg attempt=2", "ble auth value=<redacted> attempt=2"),
-            ("ble auth value=authhijklmnopqrstuvwxyzggg attempt=2", "ble auth value=<redacted> attempt=2"),
             ("id v2keyaxpqmemsabtqpttrrhgpqw", "id <redacted>"),
-            // Before a sign as well, and padded.
-            ("got passwordaxpqmemsabtqpttrrhgpqw/x ok", "got <redacted> ok"),
-            ("got deviceKeyaxpqmemsabtqpttrrhgpqw== ok", "got <redacted> ok"),
-            // Glued after them as well, they must still stand nearly alone; and a last character that cannot
-            // end 16 bytes is no key.
-            ("got axpqmemsabtqpttrrhgpqwxyzv ok", "got axpqmemsabtqpttrrhgpqwxyzv ok"),
-            ("got v2keyaxpqmemsabtqpttrrhgpqx ok", "got v2keyaxpqmemsabtqpttrrhgpqx ok"),
+            // Any case, before a sign as well, and padded.
+            ("got deviceKeyaxpqmemsabtqpttrrhgpqw/x ok", "got <redacted> ok"),
+            ("got apiKEYaxpqmemsabtqpttrrhgpqw== ok", "got <redacted> ok"),
+            // What this costs: a word of `key` and 22 letters whose last is `A` `Q` `g` or `w` (the reviewer's).
+            ("ble v2keychainitemsearchpending", "ble <redacted>"),
+            // A last character that cannot end 16 bytes is no key (and no 22 characters here could be one).
+            ("got v2keyaxpqmemsabtqpttrrhxpqx ok", "got v2keyaxpqmemsabtqpttrrhxpqx ok"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
+        // The reviewer's ordinary identifiers that no word ending in `key` heads stay (81504bd took any word).
+        for line in ["ble v2bluetoothconnectionpending", "ble v2notificationregistrationpending",
+                     "ble v2backgroundsynchronizationwaiting", "ble v2keychainaccessrequestpending",
+                     "ble peripheralIdentifierChangedAgainAndAgain",
+                     "upload url=https://host.example/v2/notificationsubscriptionpending status=200"] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
         XCTAssertEqual(Data(base64Encoded: "hijklmnopqrstuvwxyzggg==")?.count, 16)
+        // Known to pass (the header has the measured numbers): such a key, with no digit, fewer than three
+        // capitals and no padding, after four or more letters that do not end in `key` (`auth<key>`), or with
+        // letters glued after it, four or more in all (`<key>done`). Not asserted here: no test requires a leak.
+        //
         // Seeded: the reviewer's two kinds of key that rule 6(a) cannot take, small letters only and small
-        // letters with one capital, glued to words of one to nine characters.
+        // letters with one capital, after words that end in `key`.
         var random = SplitMix(state: 0xf1_6b_0a_2e_1c_e5_00_05)
         let lower = Array("abcdefghijklmnopqrstuvwxyz")
         var failures = 0
@@ -832,7 +842,7 @@ final class OSLogTests: XCTestCase {
             }
             let spelling = String(key)
             XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
-            for before in ["", "k", "id", "key", "auth", "v2key", "secret", "deviceKey", "password1"] {
+            for before in ["key", "v2key", "deviceKey", "apiKEY", "sessionkey", "Key"] {
                 for line in ["got " + before + spelling + " ok", "got " + before + spelling + "== ok",
                              "got /keys/" + before + spelling + "/install ok"] {
                     let out = LogScrubber.scrub(line)
@@ -1038,6 +1048,55 @@ final class OSLogTests: XCTestCase {
     }
 
     // MARK: The other direction
+
+    /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
+    func testEveryMessageTheAppLogsPassesUnchanged() throws {
+        // Each `.note("<category>", "<message>")` in the app's and RingCore's sources, with realistic values
+        // for what it interpolates. A call whose message is not a literal, or a value this table does not
+        // know, fails the test, so a new message cannot slip past it.
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let values: [String: [String]] = [
+            "code": (0 ... 255).map(String.init),  // an ATT error code is one byte
+        ]
+        let literalCall = try NSRegularExpression(pattern: #"\.note\(\s*"[a-z]+",\s*"((?:[^"\\]|\\.)*)"\s*\)"#)
+        let anyCall = try NSRegularExpression(pattern: #"\.note\("#)
+        let interpolation = try NSRegularExpression(pattern: #"\\\((\w+)\)"#)
+        var messages: [String] = []
+        for directory in ["App/Sources", "RingCore/Sources"] {
+            let root = ios.appendingPathComponent(directory)
+            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
+            XCTAssertFalse(files.isEmpty, root.path)
+            for case let file as URL in files where file.pathExtension == "swift" {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let whole = NSRange(source.startIndex..., in: source)
+                let calls = literalCall.matches(in: source, range: whole)
+                XCTAssertEqual(calls.count, anyCall.numberOfMatches(in: source, range: whole),
+                               "a log call whose message is not a literal in \(file.lastPathComponent)")
+                for call in calls {
+                    let template = String(source[Range(call.range(at: 1), in: source)!])
+                    var filled = [template]
+                    let all = NSRange(template.startIndex..., in: template)
+                    let found = interpolation.matches(in: template, range: all)
+                    for item in found {
+                        let text = String(template[Range(item.range, in: template)!])
+                        let name = String(template[Range(item.range(at: 1), in: template)!])
+                        let options = values[name] ?? []
+                        XCTAssertFalse(options.isEmpty, "no values for \(name) in \(file.lastPathComponent)")
+                        filled = filled.flatMap { message in
+                            options.map { message.replacingOccurrences(of: text, with: $0) }
+                        }
+                    }
+                    messages += filled
+                }
+            }
+        }
+        // Today: `ready`, `link ended` and `att error <code>` (BLETransport).
+        XCTAssertEqual(messages.count, 2 + 256)
+        for message in messages {
+            XCTAssertEqual(LogScrubber.scrub(message), message)
+        }
+    }
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
         for line in [
