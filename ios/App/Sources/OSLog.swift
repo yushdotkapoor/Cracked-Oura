@@ -28,8 +28,9 @@
 //      before the first one when they start a word.
 //   5. A word of 8 to 15 hex digits with both a digit and a letter among them (a short frame, `2f112d0102`).
 //   6. A base64 run that starts a word, has a capital and a small letter, and either has 16 or more
-//      characters and a digit, `+`, `/` or `=` padding, or has 22 or more characters (16 bytes without
-//      padding) and a capital that is followed by something other than a small letter.
+//      characters and a digit, a sign (`+ / - _`, so URL-safe base64 too) or `=` padding, or has 22 or
+//      more characters (16 bytes without padding) and a capital that is followed by something other than
+//      a small letter. So a word like `Strict-Transport-Security` is replaced as well.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
 //      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
@@ -514,7 +515,7 @@ public enum LogScrubber {
         }
         let end = paddingEnd(bytes, from: bodyEnd)
         let padded = end > bodyEnd
-        if padded || run.contains(where: { isDigit($0) || $0 == 0x2b || $0 == 0x2f }) { return end }
+        if padded || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
         // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
         // random bytes almost never do.
         let notCamelCase = zip(run, run.dropFirst()).contains { isUpper($0.0) && !isLower($0.1) }

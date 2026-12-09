@@ -336,6 +336,11 @@ final class OSLogTests: XCTestCase {
                                  ("token \"" + unpadded + "\"", "token \"<redacted>\"")] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
+        // URL-safe without a digit, read as camel case but for its `-` and `_`, which are signs as `+` and `/` are.
+        let camelLike = "AbcDef-GhiJkl_MnoPqrSw"
+        XCTAssertEqual(Data(base64Encoded: camelLike.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + "==")?.count, 16)
+        XCTAssertEqual(LogScrubber.scrub("key " + camelLike + " end"), "key <redacted> end")
     }
 
     // MARK: A base64 key whose head another rule takes (finding: rule 5 took 8 characters, 16 were left)
@@ -523,7 +528,7 @@ final class OSLogTests: XCTestCase {
     /// fails rule 6 scanned the rest of the run again: 40 KB of `Gh-` took 91 s, of `gh/` 76 s. Now a debug
     /// build takes 6 to 33 ms for any of them; the bound allows 25 ms per KB.
     func testLongLinesScrubInLinearTime() {
-        let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
+        let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "GH_", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
                      "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
                      #"\x41 b'\x42' "#]
