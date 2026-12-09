@@ -15,6 +15,14 @@
 import XCTest
 @testable import RingCore
 
+/// Strings appended from any task, read back in order.
+final class CallList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func append(_ item: String) { lock.withLock { items.append(item) } }
+    var all: [String] { lock.withLock { items } }
+}
+
 /// A transport in front of a SimRing that tells `onCall` which engine called it.
 final class TaggedTransport: RingTransport, @unchecked Sendable {
     let base: SimRing
@@ -400,6 +408,236 @@ final class DrainGateTests: XCTestCase {
         w.gate.removeObserver(token)
         w.enterPairing()
         XCTAssertEqual(seen.value!, [true, false])
+    }
+
+    // MARK: Amendment 17 G-5, the WP5b tests of section 4
+
+    /// With the gate set, `beginSession` refuses every serial without `fromPairing` and starts it with it;
+    /// while `enterPairing()` waits, the same with `.pairingRequested`.
+    func testBeginSessionWithTheGateSetOrRequested() {
+        let w = DrainWorld()
+        let gate = w.gate, serials = ["RING0001", "RING0002", "RING0003"]
+        w.enterPairing()
+        for serial in serials {
+            XCTAssertEqual(gate.beginSession(serial: serial, fromPairing: false), .gateHeld, serial)
+            XCTAssertFalse(gate.sessionRunning(serial: serial), serial)
+            XCTAssertEqual(gate.beginSession(serial: serial, fromPairing: true), .started, serial)
+            XCTAssertTrue(gate.sessionRunning(serial: serial), serial)
+        }
+        gate.leavePairing()
+        // Sessions run (the wizard's three): a new enterPairing waits, and requests.
+        let entered = ResultBox<Bool>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(true)
+        }
+        XCTAssertNil(entered.value)
+        XCTAssertTrue(gate.pairingRequested)
+        XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: false), .pairingRequested)
+        XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: true), .started)
+        for serial in serials + ["RING0004"] { gate.endSession(serial: serial) }
+        w.sim.runUntil(ms: w.now + 1)
+        XCTAssertEqual(entered.value, true)
+        XCTAssertTrue(gate.pairingActive)
+        XCTAssertFalse(gate.pairingRequested)
+    }
+
+    /// `enterPairing()` for ring A does not return while a session of ring B runs.
+    func testEnterPairingWaitsForAnotherRingsSession() {
+        let w = DrainWorld()
+        let other = w.addRing(serial: "RING0002")
+        other.add(400)
+        other.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }   // about 18 s of fetching
+        let engine = w.engine(transport: other), gate = w.gate, clock = w.sim.clock
+        let ended = ResultBox<UInt64>(), entered = ResultBox<UInt64>()
+        w.sim.spawn {
+            _ = await engine.runSession(serial: "RING0002")
+            ended.set(clock.nowMs())
+        }
+        w.sim.runUntil(ms: w.now + 5_000)
+        XCTAssertTrue(gate.sessionRunning(serial: "RING0002"))
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(clock.nowMs())
+        }
+        w.sim.runUntil(ms: w.now + 1_000)
+        XCTAssertNil(entered.value, "returned while ring B's session runs")
+        XCTAssertFalse(gate.pairingActive)
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertNotNil(ended.value)
+        XCTAssertEqual(entered.value, ended.value)
+        XCTAssertEqual(w.ring.totalCalls, 0, "ring A untouched")
+    }
+
+    // MARK: The review's amendment 17 checks (from /tmp/rev-wp5b-mut/ReviewerA17Tests.swift, kept)
+
+    /// With the gate set and the wizard's link up, a background call skipped for any reason makes no
+    /// transport call: the gate decides before any START row.
+    func testTheGateDecidesBeforeEveryStartRow() {
+        let reasons: [(String, (DrainWorld) -> Void)] = [
+            ("none", { _ in }),
+            ("state unreadable", { $0.files.seed("/app/state.json", Array("{\"v\":2}".utf8)) }),
+            ("no ring entry", { w in try! w.store.update { $0.rings = [:] } }),
+            ("no key", { $0.keys.remove(serial: $0.serial) }),
+            ("phone locked", { $0.keys.locked = true }),
+            ("sync latch", { w in try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) } }),
+            ("drain pause", { w in try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) } }),
+            ("outbox full", { $0.files.seed("/app/Outbox/x.orb", size: Int(StateStore.outboxLimitBytes)) }),
+        ]
+        for (reason, setUp) in reasons {
+            let w = DrainWorld()
+            w.ring.add(3)
+            w.enterPairing()
+            setUp(w)
+            w.ring.didConnect()   // the wizard's link
+            XCTAssertEqual(w.session(linkStaysUp: true), .skipped(.gateHeld), reason)
+            XCTAssertEqual(w.ring.events, ["didConnect"], reason)
+            XCTAssertEqual(w.ring.totalCalls, 0, reason)
+        }
+    }
+
+    /// With the gate set, a background call and the wizard's R16 call in the same instant, both orders: the
+    /// wizard's session runs; the background one is skipped with no transport call.
+    func testABackgroundCallNeverMakesTheWizardsSessionSkip() {
+        for order in 0 ..< 2 {
+            let w = DrainWorld()
+            w.ring.add(50)
+            w.enterPairing()
+            let bgCalls = CallList()
+            let bg = w.engine(transport: TaggedTransport(w.ring, tag: "bg") { _, c in bgCalls.append(c) })
+            let wizard = w.engine(transport: w.ring)
+            let serial = w.serial
+            let ob = ResultBox<SessionOutcome>(), ow = ResultBox<SessionOutcome>()
+            w.sim.spawn {
+                await withTaskGroup(of: Void.self) { g in
+                    if order == 0 {
+                        g.addTask { ob.set(await bg.runSession(serial: serial)) }
+                        g.addTask { ow.set(await wizard.runSession(serial: serial, fromPairing: true)) }
+                    } else {
+                        g.addTask { ow.set(await wizard.runSession(serial: serial, fromPairing: true)) }
+                        g.addTask { ob.set(await bg.runSession(serial: serial)) }
+                    }
+                }
+            }
+            w.sim.runUntil(ms: w.now + 600_000)
+            XCTAssertEqual(ow.value, .ok, "order \(order)")
+            // Background first: the gate refuses it. The wizard's session first: it owns the ring's link, and
+            // that reason wins over the gate's, so the app leaves the link up whatever `pairingSerial` says.
+            XCTAssertEqual(ob.value, .skipped(order == 0 ? .gateHeld : .alreadyRunning), "order \(order)")
+            XCTAssertEqual(bgCalls.all, [], "order \(order)")
+        }
+    }
+
+    /// A second `didConnect` while a session of that serial runs: the second `runSession` is skipped
+    /// (`.alreadyRunning`) with no transport call, the app's rule 4 leaves the link up, and the first
+    /// session is not cut.
+    func testASecondDidConnectDoesNotCutTheRunningSession() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
+        let firstCalls = CallList(), secondCalls = CallList()
+        let first = w.engine(transport: TaggedTransport(w.ring, tag: "1") { _, c in firstCalls.append(c) })
+        let second = w.engine(transport: TaggedTransport(w.ring, tag: "2") { _, c in secondCalls.append(c) })
+        let serial = w.serial, gate = w.gate, ring = w.ring
+        let o1 = ResultBox<SessionOutcome>()
+        w.sim.spawn { o1.set(await first.runSession(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 10_000)
+        let o2 = ResultBox<SessionOutcome>()
+        let runningAtSkip = ResultBox<Bool>()
+        let appCancelled = ResultBox<Bool>()
+        w.sim.spawn {
+            let outcome = await second.runSession(serial: serial)
+            o2.set(outcome)
+            // The app's rule 4 (amendment 17 G-5).
+            let running = gate.sessionRunning(serial: serial)
+            runningAtSkip.set(running)
+            if case .skipped(let reason) = outcome, reason != .alreadyRunning, !running, gate.pairingSerial != serial {
+                appCancelled.set(true)
+                ring.dropLink()
+            } else {
+                appCancelled.set(false)
+            }
+        }
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertEqual(o2.value, .skipped(.alreadyRunning))
+        XCTAssertEqual(secondCalls.all, [])
+        XCTAssertEqual(runningAtSkip.value, true)
+        XCTAssertEqual(appCancelled.value, false)
+        XCTAssertEqual(o1.value, .ok)
+        XCTAssertFalse(firstCalls.all.isEmpty)
+    }
+
+    /// The observer has run before `enterPairing()` returns, and before `leavePairing()` returns.
+    func testTheObserverRunsBeforeEnterAndLeaveReturn() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
+        let gate = w.gate, engine = w.engine, serial = w.serial
+        let seen = CallList()
+        gate.addObserver { seen.append("\($0)") }
+        w.sim.spawn { _ = await engine.runSession(serial: serial) }
+        w.sim.runUntil(ms: w.now + 5_000)
+        let afterEnter = ResultBox<[String]>(), afterLeave = ResultBox<[String]>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            afterEnter.set(seen.all)
+            gate.leavePairing()
+            afterLeave.set(seen.all)
+        }
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertEqual(afterEnter.value, ["true"])
+        XCTAssertEqual(afterLeave.value, ["true", "false"])
+    }
+
+    /// `endSession` on every path: after each kind of END (a thrown persist and a cancelled task included)
+    /// no session is registered and `enterPairing()` returns at once.
+    func testEndSessionOnEveryPath() {
+        let cases: [(String, (DrainWorld) -> Void)] = [
+            ("ok", { _ in }),
+            ("connect fails", { $0.ring.connectMode = .fail }),
+            ("connect hangs", { $0.ring.connectMode = .hang }),
+            ("connect late", { $0.ring.connectMode = .late(ms: 40_000) }),
+            ("no nonce", { $0.ring.nonceMode = .silence }),
+            ("wrong key", { $0.ring.authMode = .result(0x01) }),
+            ("auth drop", { $0.ring.authMode = .drop }),
+            ("flush silence", { $0.ring.flushMode = .silence }),
+            ("damaged", { $0.ring.fetchMode = { _, _ in .damaged } }),
+            ("drop mid fetch", { $0.ring.fetchMode = { _, _ in .dropAfterChunks(1) } }),
+            ("write throws", { $0.ring.failWrite = 5 }),
+            ("commit fails", { w in w.faulty.refuse = { $0.hasPrefix("/app/state") } }),
+            ("seal fails", { w in w.faulty.refuse = { $0.hasSuffix(".orb.tmp") } }),
+            ("latch skip", { w in try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) } }),
+            ("locked skip", { $0.keys.locked = true }),
+        ]
+        var outcomes: [String] = []
+        for (label, setUp) in cases {
+            let w = DrainWorld()
+            w.ring.add(20)
+            setUp(w)
+            outcomes.append("\(label): \(w.session())")
+            XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), label)
+            let before = w.now
+            w.enterPairing()
+            XCTAssertEqual(w.now, before, "\(label): enterPairing waited")
+        }
+        // The cases reach the kinds of END they are named for.
+        for kind in ["ok: ok", "latched(", "error(reason: \"state commit failed\")", "skipped(", "error(reason: \"link lost\")"] {
+            XCTAssertTrue(outcomes.contains { $0.contains(kind) }, "never reached \(kind): \(outcomes)")
+        }
+        // A session whose task is cancelled mid-fetch.
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+        let engine = w.engine, serial = w.serial
+        let out = ResultBox<SessionOutcome>()
+        let task = Task(executorPreference: w.sim.executor) { out.set(await engine.runSession(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 5_000)
+        XCTAssertTrue(w.gate.sessionRunning(serial: serial))
+        task.cancel()
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertNotNil(out.value)
+        XCTAssertFalse(w.gate.sessionRunning(serial: serial))
+        XCTAssertFalse(w.ring.connected)
     }
 
     // MARK: The property, over random interleavings
