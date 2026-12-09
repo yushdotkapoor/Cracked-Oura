@@ -56,7 +56,8 @@
 //          whose 22 characters before a `/` or at its end end so (`/api/v2/ring/upload-pending`).
 //      (c) it has 16 or more bytes and starts with `J` and a capital up to `P`, as a frame starting `24`
 //          does in base64 (the install frame `24 10 <key>` is 24 characters, `JB` and `A` to `D` first),
-//          whatever its letters; so a word like `JPEGQualityIsLowered` is replaced as well.
+//          whatever its letters; so a word like `JPEGQualityIsLowered` is replaced as well. Also from a
+//          sign inside a run on (`TX/<frame>`, `SENT/<frame>`, `TX_<frame>`), which keeps what is before.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, also glued to a word as `f"key{k!r}"`
 //      writes it: `keyb'...'`) that holds a `\x` escape or 8 or more characters (a literal of 8 bytes has
 //      at least 8, so a key of printable bytes goes too): all of it, printable bytes too
@@ -95,9 +96,10 @@
 // (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take, which
 // leaves a 16-byte key in base64 standing only when letters or digits are glued after it, four or more
 // in all (`<key>wxyz`, `ab<key>cd`), and (a) does not take the run (no digit, sign or padding in it, and
-// letters that read as camel case, or no capital or no small letter); a key written as a UUID that reads
-// as version 4 (one key in 64), kept as the app's ids are; octal or `\u{}` escapes; and any encoding not
-// listed.
+// letters that read as camel case, or no capital or no small letter); a frame starting `24` in base64 with
+// no small letter, glued to a word of capitals with no sign between (`TXJBA...`); a key written as a UUID
+// that reads as version 4 (one key in 64), kept as the app's ids are; octal or `\u{}` escapes; and any
+// encoding not listed.
 
 import RingCore
 
@@ -616,20 +618,20 @@ public enum LogScrubber {
     }
 
     /// Rule 6, its bytes as they stand (`\/` and `%2F` are signs, `%2F` holds a digit and a capital).
-    /// `weakRunEnd` is where the last run that failed the rule ended. A word start before it lies inside
-    /// that run, and its run is a tail of that run with the same end; a tail fails as well, as every
-    /// condition only gets harder for it: for (a) fewer bytes, no kind of byte the run lacked, the same
-    /// padding and no capital followed by anything new; for (b) some of the run's 22 characters with the
-    /// same verdict, as a tail starts after a sign. (A word start inside a `%2F` reads it as `2F`; such a
-    /// tail is skipped too.) So it is not scanned again: without this each word start in a long run
-    /// (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
+    /// `weakRunEnd` is where the last run that failed the rule ended, or where a tail of it that (c) takes
+    /// starts. A word start before it lies inside that run, and its run is a tail of that run with the same
+    /// end; a tail fails as well, as every condition but (c) only gets harder for it: for (a) fewer bytes,
+    /// no kind of byte the run lacked, the same padding and no capital followed by anything new; for (b)
+    /// some of the run's 22 characters with the same verdict, as a tail starts after a sign. (A word start
+    /// inside a `%2F` reads it as `2F`; such a tail is skipped too.) So it is not scanned again: without
+    /// this each word start in a long run (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
     private static func base64End(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
         guard start >= weakRunEnd else { return nil }
         let bodyEnd = base64BodyEnd(bytes, from: start)
         let run = bytes[start ..< bodyEnd]
         let (end, pads) = padding(bytes, from: bodyEnd)
         // (c) A frame starting `24`, whatever its letters.
-        if run.count >= 16, bytes[start] == 0x4a, (0x41 ... 0x50).contains(bytes[start + 1]) { return end }
+        if frameStart(bytes, at: start, bodyEnd: bodyEnd) { return end }
         if run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) {
             if pads > 0 || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
             // No digit, sign or padding: a camel-case word has a small letter after each capital.
@@ -661,8 +663,17 @@ public enum LogScrubber {
             // string glues a key to a word (`<key>ms`, `x<key>y`).
             if after - index + index - 22 - before <= 3 { return end }
         }
-        weakRunEnd = bodyEnd
+        // (c) may hold for a tail of the run after a sign (`TX/<frame>`, `SENT/<frame>`): the scrub judges the
+        // run again from the first such tail on.
+        let frame = starts.dropFirst().dropLast().first(where: { frameStart(bytes, at: $0, bodyEnd: bodyEnd) })
+        weakRunEnd = frame ?? bodyEnd
         return nil
+    }
+
+    /// Rule 6(c)'s start: `J` and a capital up to `P` at a word start, with 16 bytes or more of the run.
+    private static func frameStart(_ bytes: [UInt8], at start: Int, bodyEnd: Int) -> Bool {
+        bodyEnd - start >= 16 && startsWord(bytes, start) && bytes[start] == 0x4a
+            && (0x41 ... 0x50).contains(bytes[start + 1])
     }
 
     /// The end of the base64 characters from `start` on. A kept item after a `-` or `_` (`batch-<uuid>`)

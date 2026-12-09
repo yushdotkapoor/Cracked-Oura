@@ -892,6 +892,53 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    // MARK: Rule 6(c) after a prefix (round 5: `TX/<frame>` passed in about 79 of 100 frames)
+
+    func testABase64FrameAfterAPrefixIsRedacted() {
+        let same = ""
+        for (line, expected) in [
+            // The reviewer's: what is before the frame stays.
+            ("ble auth value=TX/JBAHHHHHHHHHHHHHHHHHHHHH attempt=2", "ble auth value=TX/<redacted> attempt=2"),
+            ("ble auth value=TX/JBA+CL/VRO1Q2X8X/OB7ZEWE attempt=2", "ble auth value=TX/<redacted> attempt=2"),
+            ("got SENT/JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got SENT/<redacted> ok"),
+            ("got TX_JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got TX_<redacted> ok"),
+            // The first frame start in the run, after the second sign.
+            ("got A/TX/JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got A/TX/<redacted> ok"),
+            // 16 bytes from the sign on go, 15 stay; and a word start is needed: `J` glued to letters stays.
+            ("got TX/JPEGQUALITYISLOW ok", "got TX/<redacted> ok"),
+            ("got TX/JPEGQUALITYISLO ok", same),
+            ("got TXJPEGQUALITYISLOWERED ok", same),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        // Seeded: frames with no small letter, standard and URL-safe, after the prefixes a log line may give a
+        // frame it sends or receives.
+        var random = SplitMix(state: 0x2410_7e5e_0000_7e5e)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            var frame = "JB" + String(Array("ABCD")[Int(random.next() % 4)])
+            for _ in 0 ..< 21 { frame.append(alphabet[Int(random.next() % UInt64(alphabet.count))]) }
+            XCTAssertEqual(Data(base64Encoded: frame).map { Array($0.prefix(2)) }, [0x24, 0x10], frame)
+            let urlSafe = String(frame.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [frame, urlSafe] {
+                let characters = Array(spelling)
+                for prefix in ["TX/", "TX_", "SENT/", "RX/", "tx:", ">>", "TX-", "RX_", "rx/", "SEND/", "W/", "->",
+                               "out/", "frame=", "TX: ", "A/TX/"] {
+                    let line = "ble " + prefix + spelling + " ok"
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 13).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }
@@ -1085,7 +1132,9 @@ final class OSLogTests: XCTestCase {
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
                      "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
                      #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#,
-                     #"gh\/"#, "gh%2f", "abcdefghijklmnopqrstuvw-", "abcdefGhijklmnopqrStuw "]
+                     #"gh\/"#, "gh%2f", "abcdefghijklmnopqrstuvw-", "abcdefGhijklmnopqrStuw ",
+                     // Round 5: a `J` glued inside a run is no frame start, and must not undo the memo.
+                     "TXJGLLLLLLLLLLLLLLLLL-"]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
