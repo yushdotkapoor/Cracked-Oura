@@ -1,7 +1,7 @@
 /**
  * Typed examples of the ring status response, in exactly the shapes of the ring design (v3 A4 with
- * amendments 1, 3, 10, 14 and 15). The route is built in another package; these stand in for it in
- * the card's tests (src/components/settings/RingCard.test.ts). Nothing here is real data.
+ * amendments 1, 3, 10, 14, 15, 16, 17 and 19). They stand in for the route in the card's tests
+ * (src/components/settings/RingCard.test.ts). Nothing here is real data.
  */
 import type { RingDecode, RingKey, RingObject, RingStatus } from '@/lib/ring-api';
 
@@ -53,6 +53,7 @@ export const RING_NULLS: RingObject = {
     resume_cursor_ms: 0,
     last_upload: null,
     last_record_local: null,
+    last_new_records_received_ms: null,
     export_rows_after_cutover: 0,
     decode: { ...DECODE_CLEAN, last_ok_at_ms: null },
     key: {
@@ -84,6 +85,7 @@ export const RING_HEALTHY: RingObject = {
     resume_cursor_ms: 2_592_000_000,
     last_upload: { at_ms: NOW_MS - 3 * HOUR, device: 'phone', records: 5_120 },
     last_record_local: '2026-12-08T08:55:00',
+    last_new_records_received_ms: NOW_MS - 3 * HOUR,
     export_rows_after_cutover: 0,
     decode: DECODE_CLEAN,
     key: KEY_SAFE,
@@ -97,6 +99,7 @@ export const RING_TROUBLED: RingObject = {
     records_24h: 512_000,
     volume_warning: true,
     last_record_local: '2026-12-06T08:00:00',
+    last_new_records_received_ms: NOW_MS - 52 * HOUR,
     export_rows_after_cutover: 216,
     decode: {
         version: 1,
@@ -132,6 +135,7 @@ export const RING_ENDED: RingObject = {
     end_at: '2026-11-20T12:00:00',
     end_utc_ms: NOW_MS - 18 * 24 * HOUR,
     last_record_local: '2026-11-20T11:59:00',
+    last_new_records_received_ms: NOW_MS - 18 * 24 * HOUR + 2 * HOUR,
 };
 
 export function statusWith(rings: RingObject[], extra: Partial<RingStatus> = {}): RingStatus {
@@ -145,7 +149,7 @@ export function statusWith(rings: RingObject[], extra: Partial<RingStatus> = {})
             { id: 'dev-1', name: 'phone', created_at: '2026-11-08T11:00:00+00:00', first_used_at: '2026-11-08T11:05:00+00:00', revoked: false },
             { id: 'dev-2', name: 'old-phone', created_at: '2026-10-01T09:00:00+00:00', first_used_at: null, revoked: true },
         ],
-        import_retry: { count: 0, oldest_age_s: null, retryable_sha256: null },
+        import_retry: { count: 0, oldest_age_s: null, retryable_sha256: null, retryable_age_s: null },
         ...extra,
     };
 }

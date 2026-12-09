@@ -6,7 +6,8 @@
  * to the response shape is therefore a change to this file (and its fixtures) alone.
  *
  * The shapes follow the ring design: the ring object and status response of v3 A4, with the fields
- * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2) and 15 (D-1 point 7).
+ * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2), 15 (D-1 point 7), 16 (S),
+ * 17 (S) and 19 (S).
  */
 import { ApiError, errorMessage, isAbortError, request } from '@/lib/api';
 
@@ -84,13 +85,17 @@ export interface RingObject {
     volume_warning: boolean;
     resume_cursor_ms: number;
     last_upload: RingLastUpload | null;
-    /** Newest heart-rate timestamp of this ring, local wall clock. */
+    /** Newest heart-rate timestamp of this ring, local wall clock. Shown, never used for a warning. */
     last_record_local: string | null;
     /**
-     * The same reading as a UTC instant. Not in the design's status shape: read when a server sends
-     * it, so the 36-hour warning does not depend on the viewer's time zone.
+     * When the server received the newest batch (by id) of this ring that stored a record with a tag
+     * other than 0x42, the clock record of every sync (amendment 19 S). The 36-hour warning comes from
+     * this field alone. Null: no such batch yet. Absent: a server older than the field; no warning.
+     *
+     * (`last_record_utc_ms`, which servers on main still send, was withdrawn by amendment 17 S and is
+     * not read.)
      */
-    last_record_utc_ms?: number | null;
+    last_new_records_received_ms?: number | null;
     /** Oura readings stored after this ring's start (and before its end). */
     export_rows_after_cutover: number;
     decode: RingDecode;
@@ -112,8 +117,8 @@ export interface ImportRetryStatus {
     /** SHA-256 of the one kept export that can still be retried, if any. */
     retryable_sha256: string | null;
     /**
-     * Age of that retryable copy. Not in the design's status shape: read when a server sends it;
-     * without it the age is known only when one copy is kept (`oldest_age_s` is then its age).
+     * Age of the newest kept copy (amendment 16 S), which is the only copy that can be retryable.
+     * Optional: without it the age is known only when one copy is kept (`oldest_age_s` is then its age).
      */
     retryable_age_s?: number | null;
 }
@@ -279,18 +284,6 @@ export function formatWallClock(value: unknown): string | null {
     return w ? showWallClock(w) : null;
 }
 
-/**
- * A local wall clock as the instant it names in the viewer's zone. The response does not say which
- * zone a ring's local times are in, so this is exact only when the viewer is in the ring's zone.
- * Used for the 36-hour warning only when the server sends no `last_record_utc_ms`.
- */
-export function wallClockMs(value: unknown): number | null {
-    const w = parseWallClock(value);
-    if (!w) return null;
-    const ms = new Date(w.y, w.mo - 1, w.d, w.h, w.mi, w.s).getTime();
-    return Number.isFinite(ms) ? ms : null;
-}
-
 /** "7 Dec 2026, 23:05" for an instant, in the viewer's zone. */
 export function formatInstant(value: unknown): string | null {
     const ms = instant(value);
@@ -411,16 +404,26 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
         });
     }
 
-    // Newest ring data, and the 36-hour warning (only while the ring is in use). The age comes from
-    // the UTC instant when the server sends one; the wall clock read in the viewer's zone is the
-    // fallback, and is right only for a viewer in the ring's zone.
-    const newestUtcMs = instant(ring.last_record_utc_ms);
-    const newest = formatWallClock(ring.last_record_local) ?? formatInstant(newestUtcMs);
-    const newestMs = newestUtcMs ?? wallClockMs(ring.last_record_local);
-    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
-    if (state === 'registered' && newest !== null && newestMs !== null && nowMs - newestMs > STALE_DATA_MS) {
-        notices.push({ id: 'stale-data', tone: 'problem', text: `No new ring data since ${newest}.` });
+    // When new ring data last arrived, and the 36-hour warning (amendment 19 S). Both come from
+    // `last_new_records_received_ms` alone, never from `last_record_local`. Null: "No ring data yet"
+    // and no warning. Absent (a server older than the field), or not a time: no line and no warning.
+    // The warning is only for a ring in use.
+    const received = ring.last_new_records_received_ms;
+    const receivedMs = instant(received);
+    const receivedShown = formatInstant(receivedMs);
+    const receivedAge = instantWithAge(receivedMs, nowMs);
+    if (received === null) {
+        facts.push({ id: 'new-data-received', label: 'New ring data received', value: 'No ring data yet' });
+    } else if (receivedMs !== null && receivedShown !== null && receivedAge !== null) {
+        facts.push({ id: 'new-data-received', label: 'New ring data received', value: receivedAge });
+        if (state === 'registered' && nowMs - receivedMs > STALE_DATA_MS) {
+            notices.push({ id: 'stale-data', tone: 'problem', text: `No new ring data received since ${receivedShown}.` });
+        }
     }
+
+    // Newest ring data: the ring's own wall clock, a displayed fact only.
+    const newest = formatWallClock(ring.last_record_local);
+    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
 
     // Battery. A level outside 0 to 100 is not a level.
     const battery = fields(ring.battery);
