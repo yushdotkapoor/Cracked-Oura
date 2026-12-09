@@ -23,7 +23,7 @@ import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 from .config import SYNC_STATES, ConfigManager, config_manager
 from .database import SessionLocal
@@ -169,10 +169,14 @@ def private_dir(name: str) -> Path:
     return path
 
 
-def _clear_dir(path: Path) -> None:
-    """Deletes everything inside `path` (left-over downloads hold health data)."""
+def _clear_dir(path: Path) -> bool:
+    """
+    Deletes everything inside `path` (left-over downloads hold health data), logging and skipping what it
+    cannot remove. True when nothing failed. Raises OSError only when `path` exists and cannot be listed.
+    """
     if not path.exists():
-        return
+        return True
+    removed_all = True
     for entry in path.iterdir():
         try:
             if entry.is_dir() and not entry.is_symlink():
@@ -181,6 +185,8 @@ def _clear_dir(path: Path) -> None:
                 entry.unlink()
         except OSError as e:
             logger.warning("Could not remove %s: %s", entry, e)
+            removed_all = False
+    return removed_all
 
 
 # --- Retry copies of a failed import ---
@@ -249,14 +255,44 @@ def _retry_copies() -> list:
     return sorted(out, key=lambda c: (c[0], c[1]))
 
 
-def import_retry_last_completed_ms() -> Optional[int]:
-    """When the last import completed, or None when none is recorded (the file is absent or unreadable)."""
+def _import_state() -> Tuple[Optional[int], bool]:
+    """
+    (last_completed_ms, removal_pending) of import_state.json: (None, False) when the file is absent or
+    unreadable. A missing or non-boolean "removal_pending" reads as false (amendment 17 D-1 point 2).
+    """
     try:
         with open(_import_state_path(), "r", encoding="utf-8") as f:
-            value = json.load(f).get("last_completed_ms")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    value = data.get("last_completed_ms")
+    last = value if isinstance(value, int) and not isinstance(value, bool) else None
+    return last, last is not None and data.get("removal_pending") is True
+
+
+def _write_import_state(last_completed_ms: int, removal_pending: bool) -> bool:
+    """Writes import_state.json in one step (temporary file, fsync, replace; 0600). False, logged, on an error."""
+    path = _import_state_path()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump({"last_completed_ms": last_completed_ms, "removal_pending": removal_pending}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.error("Could not write %s: %s", path.name, e)
+        return False
+    return True
+
+
+def import_retry_last_completed_ms() -> Optional[int]:
+    """When the last import completed, or None when none is recorded (the file is absent or unreadable)."""
+    return _import_state()[0]
 
 
 def _verdict(sha256: str, now_ms: int, copies: list, last_completed_ms: Optional[int]) -> Optional[str]:
@@ -308,33 +344,49 @@ def import_retry_path(sha256: str) -> Optional[Path]:
 
 def import_retry_status(now_ms: int) -> dict:
     """
-    The "import_retry" object of the server status: how many copies are kept, the age of the oldest, and
-    the hash of the one copy that may be retried (None when no copy may be).
+    The "import_retry" object of the server status: how many copies are kept, the age of the oldest, the
+    hash of the one copy that may be retried (None when no copy may be), and the age of the newest copy
+    (None when none is kept; amendment 16 Z S): the age of the retryable copy whenever there is one.
     """
     copies = import_retry_copies(now_ms)
     return {
         "count": len(copies),
         "oldest_age_s": max(0, (now_ms - copies[0]["made_at_ms"]) // 1000) if copies else None,
         "retryable_sha256": next((c["sha256"] for c in copies if c["verdict"] is None), None),
+        "retryable_age_s": max(0, (now_ms - copies[-1]["made_at_ms"]) // 1000) if copies else None,
     }
 
 
 def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
     """
-    Removes every unfinished `.part` file, every copy made more than 30 days ago and every copy made before
-    the last completed import (its removal failed or was cut short when that import completed), except
-    `keep` (the file an import was asked to read). Runs at service start and at the start of every import.
+    The expiry pass (amendment 17 D-1 points 3 and 4). Removes every unfinished `.part` file and every copy
+    made more than 30 days ago. While the last completed import's removal is pending it also removes every
+    copy made before that import, and records that none is pending once no such copy is left; at any other
+    time such a copy is only refused. `keep` (the file an import was asked to read) is never removed.
+
+    Runs at service start and at the start of every import (with the data-write lock held, or before any
+    import can run), and never raises: each error is logged and ignored.
     """
+    try:
+        _expire_import_retry(now_ms, keep)
+    except Exception:  # noqa: BLE001 - the pass must never fail a service start or an import
+        logger.exception("The expiry pass of the kept import copies failed")
+
+
+def _expire_import_retry(now_ms: int, keep: Optional[str]) -> None:
     directory = _import_retry_dir()
     try:
         entries = list(directory.iterdir())
-    except OSError:
+    except FileNotFoundError:
+        entries = []
+    except OSError as e:
+        logger.warning("Could not list %s: %s", directory.name, e)
         return
     keep_real = os.path.realpath(keep) if keep else None
-    last = import_retry_last_completed_ms()
+    last, pending = _import_state()
     old = {
         c[2].name for c in _retry_copies()
-        if now_ms - c[0] > IMPORT_RETRY_MAX_AGE_MS or (last is not None and c[0] < last)
+        if now_ms - c[0] > IMPORT_RETRY_MAX_AGE_MS or (pending and c[0] < last)
     }
     for entry in entries:
         if not (entry.name.endswith(_PART_SUFFIX) or entry.name in old):
@@ -345,6 +397,8 @@ def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
             entry.unlink()
         except OSError as e:
             logger.warning("Could not remove %s: %s", entry.name, e)
+    if pending and not any(c[0] < last for c in _retry_copies()):
+        _write_import_state(last, False)
 
 
 def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
@@ -372,28 +426,31 @@ def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
 
 def _import_completed(now_ms: int) -> None:
     """
-    A completed import holds the full history: first the time is recorded, then every kept copy goes
-    (amendment 16 D-1 point 3). A removal that fails is logged and ignored, and one cut short by a killed
-    process leaves copies made before the recorded time: they are refused as older than the last import and
-    the next expiry pass removes them.
+    A completed import holds the full history (amendment 17 D-1 point 2): the time is recorded with
+    "removal_pending" true, every kept copy goes (each error logged and ignored), and when all went the time
+    is recorded again with "removal_pending" false. A copy left behind by an error or a killed process is
+    older than the recorded time: it is refused, and the next expiry pass removes it while removal is pending.
+
+    When the first write fails no copy is removed: without the recorded time an older copy left behind by a
+    failed removal would be the one advised. The import's own copy stays the newest, the one advised, and
+    retrying it repeats what was just imported.
     """
-    path = _import_state_path()
-    tmp = path.with_name(path.name + ".tmp")
+    if not _write_import_state(now_ms, True):
+        return
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
-            json.dump({"last_completed_ms": now_ms}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except OSError as e:
-        # The import itself is complete and committed; only the second guard against an old copy is weaker.
-        logger.error("Could not record the completed import in %s: %s", path.name, e)
-    try:
-        _clear_dir(_import_retry_dir())  # logs and skips an entry it cannot remove
+        removed_all = _clear_dir(_import_retry_dir())  # logs and skips an entry it cannot remove
     except OSError as e:  # the directory itself cannot be listed: the import is still complete
         logger.warning("Could not remove the kept import copies: %s", e)
+        removed_all = False
+    if removed_all:
+        _write_import_state(now_ms, False)
+
+
+def _inside_retry_dir(zip_path: str) -> bool:
+    """True when the file is inside import_retry/: a kept copy being imported again."""
+    directory = os.path.realpath(_import_retry_dir())
+    real = os.path.realpath(zip_path)
+    return real != directory and os.path.commonpath([directory, real]) == directory
 
 
 def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure: bool = True) -> None:
@@ -404,14 +461,16 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
     Raises ingestion.InvalidExportError for files that are not an Oura export.
 
     With `keep_on_failure` a private copy of the zip is placed in import_retry/ before anything is parsed,
-    so a failure, or a killed process, leaves the export available for another try. A completed import
-    removes every kept copy; a file that is not an export removes its own copy; any other failure removes
-    nothing.
+    so a failure, or a killed process, leaves the export available for another try. A file that is already
+    a kept copy (inside import_retry/) is not copied again. A completed import removes every kept copy; a file
+    that is not an export removes its own copy, unless it is a kept copy (amendment 17 D-1 rule 1); any other
+    failure removes nothing.
     """
     with data_write_lock:
         expire_import_retry(_now_ms(), keep=str(zip_path))
         sha256 = _sha256_file(str(zip_path))
-        if keep_on_failure:
+        kept_copy = _inside_retry_dir(str(zip_path))
+        if keep_on_failure and not kept_copy:
             try:
                 _keep_retry_copy(str(zip_path), sha256, _now_ms())
             except OSError as e:
@@ -421,8 +480,12 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
         try:
             OuraParser(db).parse_zip(str(zip_path), work_dir=work_dir)
         except InvalidExportError:
-            with suppress(OSError):
-                (_import_retry_dir() / f"{sha256}.zip").unlink()
+            # A kept copy that reads as not an export stays: removing it could leave an older copy advised, one
+            # that would put older readings over those of an import whose state was never written (amendment 17
+            # D-1 rule 1). An upload that is not an export leaves no copy.
+            if not kept_copy:
+                with suppress(OSError):
+                    (_import_retry_dir() / f"{sha256}.zip").unlink()
             raise
         finally:
             db.close()

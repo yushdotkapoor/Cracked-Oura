@@ -895,7 +895,7 @@ def sha_of(content: bytes) -> str:
 
 A, B, C = b"export A" * 1000, b"export B" * 1000, b"export C" * 1000
 SHA_A, SHA_B, SHA_C = sha_of(A), sha_of(B), sha_of(C)
-ADVICE_NONE = {"count": 0, "oldest_age_s": None, "retryable_sha256": None}
+ADVICE_NONE = {"count": 0, "oldest_age_s": None, "retryable_sha256": None, "retryable_age_s": None}
 
 
 def test_retry_copy_modes_and_the_callers_file(retry):
@@ -937,7 +937,8 @@ def test_vector_n3_completed_import_of_another_export_removes_a_waiting_copy(ret
     """Export A fails at t; export B completes at t + 1 h."""
     t = retry.clock.ms
     retry.fail(retry.make("a.zip", A))
-    assert retry.sync.import_retry_status(retry.clock()) == {"count": 1, "oldest_age_s": 0, "retryable_sha256": SHA_A}
+    assert retry.sync.import_retry_status(retry.clock()) == {
+        "count": 1, "oldest_age_s": 0, "retryable_sha256": SHA_A, "retryable_age_s": 0}
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) is None
     assert retry.sync.import_retry_last_completed_ms() is None
 
@@ -945,7 +946,7 @@ def test_vector_n3_completed_import_of_another_export_removes_a_waiting_copy(ret
     retry.sync.ingest_export(retry.make("b.zip", B))
     assert retry.names() == []  # the directory is empty
     state = retry.data / "import_state.json"
-    assert json.loads(state.read_text()) == {"last_completed_ms": t + 3_600_000}
+    assert json.loads(state.read_text()) == {"last_completed_ms": t + 3_600_000, "removal_pending": False}
     assert stat.S_IMODE(state.stat().st_mode) == 0o600
     assert sorted(p.name for p in retry.data.iterdir() if p.name.startswith("import_state")) == ["import_state.json"]
     assert retry.sync.import_retry_last_completed_ms() == t + 3_600_000
@@ -966,7 +967,8 @@ def test_copy_older_than_the_last_completed_import_is_refused_and_kept(retry):
 
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
     assert (copy.read_bytes(), copy.stat().st_mtime_ns, copy.stat().st_mode) == before  # it stays, unchanged
-    assert retry.sync.import_retry_status(retry.clock()) == {"count": 1, "oldest_age_s": 301, "retryable_sha256": None}
+    assert retry.sync.import_retry_status(retry.clock()) == {
+        "count": 1, "oldest_age_s": 301, "retryable_sha256": None, "retryable_age_s": 301}
     assert retry.sync.import_retry_copies(retry.clock()) == [
         {"sha256": SHA_A, "size": len(A), "made_at_ms": completed - 1000, "verdict": "older_than_last_import"}]
     message = retry.sync.import_retry_message("older_than_last_import")
@@ -989,7 +991,7 @@ def test_copy_expires_after_30_days(retry):
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "expired"
     assert copy.exists() and copy.read_bytes() == A  # a refusal deletes nothing
     assert retry.sync.import_retry_status(retry.clock()) == {
-        "count": 1, "oldest_age_s": 31 * 86400, "retryable_sha256": None}
+        "count": 1, "oldest_age_s": 31 * 86400, "retryable_sha256": None, "retryable_age_s": 31 * 86400}
     assert "more than 30 days ago" in retry.sync.import_retry_message("expired")
 
     retry.fail(retry.make("b.zip", B))  # the next import's expiry pass removes it, whatever that import does
@@ -1066,7 +1068,8 @@ def test_with_two_kept_copies_the_older_is_superseded(retry):
     now = retry.clock()
     assert retry.sync.import_retry_verdict(SHA_A, now) == "superseded"
     assert retry.sync.import_retry_verdict(SHA_B, now) is None
-    assert retry.sync.import_retry_status(now) == {"count": 2, "oldest_age_s": 90, "retryable_sha256": SHA_B}
+    assert retry.sync.import_retry_status(now) == {
+        "count": 2, "oldest_age_s": 90, "retryable_sha256": SHA_B, "retryable_age_s": 0}
     assert [(c["sha256"], c["verdict"]) for c in retry.sync.import_retry_copies(now)] == [
         (SHA_A, "superseded"), (SHA_B, None)]
     assert retry.sync.import_retry_message("superseded") == (
