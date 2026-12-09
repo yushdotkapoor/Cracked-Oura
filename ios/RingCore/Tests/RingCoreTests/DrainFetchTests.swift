@@ -161,7 +161,7 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(v.ringState.damagedStreak, 1)
     }
 
-    func testACleanFetchEndsTheRowOfDamagedFetches() {
+    func testAnAcceptedFetchEndsTheRowOfDamagedFetches() {
         let w = DrainWorld()
         w.ring.add(3)
         var damaged = true
@@ -173,14 +173,34 @@ final class DrainFetchTests: XCTestCase {
         damaged = true
         w.session()
         XCTAssertNil(w.state.drainPause, "two damaged fetches, not in a row")
-        // Also a clean fetch that ACCEPT does not reach (result ff on an empty buffer).
-        damaged = false
-        let v = DrainWorld()
-        v.ring.emptyIsFF = true
-        v.ring.logsClock = { _ in false }
-        v.setRing { $0.damagedStreak = 1 }
-        XCTAssertEqual(v.session(), .ok)
-        XCTAssertEqual(v.ringState.damagedStreak, 0)
+    }
+
+    /// C3-G2 (ruling m4): only a non-empty ACCEPT zeroes `damaged_streak`. Clean fetches that accept nothing,
+    /// an empty ACCEPT or a result ff on an empty buffer, leave the row standing, so a ring that sends damaged
+    /// and such fetches in turn is paused at the second damaged one.
+    func testCleanFetchesThatAcceptNothingDoNotEndTheRow() {
+        for emptyIsFF in [false, true] {
+            let w = DrainWorld()
+            w.ring.add(3)
+            w.ring.logsClock = { _ in false }
+            w.ring.emptyIsFF = emptyIsFF
+            var damaged = false
+            w.ring.fetchMode = { _, _ in damaged ? .damaged : .normal }
+            XCTAssertEqual(w.session(), .ok)
+            damaged = true
+            XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+            XCTAssertEqual(w.ringState.damagedStreak, 1)
+            damaged = false
+            let sealed = w.state.outbox.count
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.state.outbox.count, sealed + 1, "only the FINAL batch")
+            XCTAssertEqual(w.ringState.damagedStreak, 1, "nothing accepted")
+            XCTAssertNil(w.state.drainPause)
+            damaged = true
+            XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+            XCTAssertEqual(w.ringState.damagedStreak, 2)
+            XCTAssertEqual(w.state.drainPause?.reason, "damaged", emptyIsFF ? "ff on an empty buffer" : "empty ACCEPT")
+        }
     }
 
     func testResult00WithoutAMarkerAcceptsEveryRecord() {

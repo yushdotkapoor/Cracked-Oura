@@ -493,9 +493,9 @@ public final class DrainEngine: @unchecked Sendable {
             return .end(.error(reason: "damaged fetch"))
         }
         if let end = refreshRing(s) { return end }
-        // v3 G2 "Frames" 7: a drain pause needs two damaged fetches *in a row*; every clean fetch ends the row,
-        // also one that ACCEPT does not reach (C3-G2 names only ACCEPT's reset).
-        if s.ring.damagedStreak != 0, let end = persist(s, { $0.damagedStreak = 0 }) { return end }
+        // `damaged_streak` is zeroed only by a non-empty ACCEPT (C3-G2, Project Agent ruling m4): a clean fetch
+        // that accepts nothing leaves the row of damaged fetches standing, so damaged and clean-but-empty
+        // fetches in turn still reach the drain pause.
         let records = parse.records
         let marker = s.ring.marker
         let result = summary.result
