@@ -237,13 +237,20 @@ public struct WizardState: Codable, Equatable, Sendable {
     public var verifiedReported: Bool
     public var reconnectOk: Bool
     public var bundlingApproved: Bool
+    /// Authentications of the wizard that ended without a result since the last 00 (amendment 22 item 4); 0
+    /// when the key is absent.
+    public var authNoResult: Int
+    /// An install of this wizard was sent (amendment 25): set with every "sent", cleared only by an
+    /// authentication result other than 00; false when the key is absent.
+    public var installSentBefore: Bool
 
     public init(serial: String, part: String, keySha256: String?,
                 escrowConfirmed: Bool, offlineCopyConfirmed: Bool, ownerResetConfirmed: Bool,
                 peripheralId: String?, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 promptSeen: Bool, probeClass: String?, bondProven: Bool, resetEvidence: String?,
                 installState: InstallState, installAttempts: Int, installAckInferred: Bool,
-                authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool) {
+                authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool,
+                authNoResult: Int = 0, installSentBefore: Bool = false) {
         self.serial = serial
         self.part = part
         self.keySha256 = keySha256
@@ -266,6 +273,8 @@ public struct WizardState: Codable, Equatable, Sendable {
         self.verifiedReported = verifiedReported
         self.reconnectOk = reconnectOk
         self.bundlingApproved = bundlingApproved
+        self.authNoResult = authNoResult
+        self.installSentBefore = installSentBefore
     }
 
     enum CodingKeys: String, CodingKey {
@@ -277,6 +286,37 @@ public struct WizardState: Codable, Equatable, Sendable {
         case resetEvidence = "reset_evidence", installState = "install_state", installAttempts = "install_attempts"
         case installAckInferred = "install_ack_inferred", authOk = "auth_ok", verifiedReported = "verified_reported"
         case reconnectOk = "reconnect_ok", bundlingApproved = "bundling_approved"
+        case authNoResult = "auth_no_result", installSentBefore = "install_sent_before"
+    }
+
+    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25) default when
+    /// absent, so a record written by an earlier build still decodes.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serial = try c.decode(String.self, forKey: .serial)
+        part = try c.decode(String.self, forKey: .part)
+        keySha256 = try c.decodeIfPresent(String.self, forKey: .keySha256)
+        escrowConfirmed = try c.decode(Bool.self, forKey: .escrowConfirmed)
+        offlineCopyConfirmed = try c.decode(Bool.self, forKey: .offlineCopyConfirmed)
+        ownerResetConfirmed = try c.decode(Bool.self, forKey: .ownerResetConfirmed)
+        peripheralId = try c.decodeIfPresent(String.self, forKey: .peripheralId)
+        hardwareId = try c.decodeIfPresent(String.self, forKey: .hardwareId)
+        firmware = try c.decodeIfPresent(String.self, forKey: .firmware)
+        bootloader = try c.decodeIfPresent(String.self, forKey: .bootloader)
+        api = try c.decodeIfPresent(String.self, forKey: .api)
+        promptSeen = try c.decode(Bool.self, forKey: .promptSeen)
+        probeClass = try c.decodeIfPresent(String.self, forKey: .probeClass)
+        bondProven = try c.decode(Bool.self, forKey: .bondProven)
+        resetEvidence = try c.decodeIfPresent(String.self, forKey: .resetEvidence)
+        installState = try c.decode(InstallState.self, forKey: .installState)
+        installAttempts = try c.decode(Int.self, forKey: .installAttempts)
+        installAckInferred = try c.decode(Bool.self, forKey: .installAckInferred)
+        authOk = try c.decode(Bool.self, forKey: .authOk)
+        verifiedReported = try c.decode(Bool.self, forKey: .verifiedReported)
+        reconnectOk = try c.decode(Bool.self, forKey: .reconnectOk)
+        bundlingApproved = try c.decode(Bool.self, forKey: .bundlingApproved)
+        authNoResult = try c.decodeIfPresent(Int.self, forKey: .authNoResult) ?? 0
+        installSentBefore = try c.decodeIfPresent(Bool.self, forKey: .installSentBefore) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -303,6 +343,8 @@ public struct WizardState: Codable, Equatable, Sendable {
         try c.encode(verifiedReported, forKey: .verifiedReported)
         try c.encode(reconnectOk, forKey: .reconnectOk)
         try c.encode(bundlingApproved, forKey: .bundlingApproved)
+        try c.encode(authNoResult, forKey: .authNoResult)
+        try c.encode(installSentBefore, forKey: .installSentBefore)
     }
 }
 

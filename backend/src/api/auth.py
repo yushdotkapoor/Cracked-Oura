@@ -22,6 +22,7 @@ are kept in memory only.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import copy
@@ -472,19 +473,33 @@ def _device_bearer(headers: Headers) -> Optional[str]:
     return None
 
 
+def _client_fingerprint(headers: Headers) -> Optional[str]:
+    # Repeated headers are joined, so they can never equal one fingerprint.
+    fingerprints = headers.getlist(FINGERPRINT_HEADER)
+    return ", ".join(fingerprints) if fingerprints else None
+
+
 def _device_from_bearer(headers: Headers) -> Optional[str]:
     """The device id when the Bearer is a valid device token for this request's certificate, else None."""
     token = _device_bearer(headers)
     if token is None:
         return None
-    # Repeated headers are joined, so they can never equal one fingerprint.
-    fingerprints = headers.getlist(FINGERPRINT_HEADER)
-    fingerprint = ", ".join(fingerprints) if fingerprints else None
     try:
-        return ring_devices.verify(token, fingerprint)
+        return ring_devices.verify(token, _client_fingerprint(headers))
     except Exception as e:  # fail closed; never log the token
         logger.error("Device token check failed (%s); the request is refused.", type(e).__name__)
         return None
+
+
+def _device_check_writes(headers: Headers) -> bool:
+    """True when checking this request's device token will record its first use, which writes a file."""
+    token = _device_bearer(headers)
+    if token is None or _bearer_matches(headers):
+        return False
+    try:
+        return ring_devices.first_use_pending(token, _client_fingerprint(headers))
+    except Exception:
+        return False  # `_authenticate` meets the same failure and refuses the request
 
 
 def _authenticate(conn: HTTPConnection) -> AuthInfo:
@@ -498,6 +513,17 @@ def _authenticate(conn: HTTPConnection) -> AuthInfo:
     if session_hash:
         return AuthInfo("session", session_hash)
     return AuthInfo()
+
+
+async def _authenticate_off_loop(conn: HTTPConnection) -> AuthInfo:
+    """
+    `_authenticate` for the middleware. The first use of a device token is written to ring_devices.json
+    with an fsync, which must not run on the event loop: that one check runs in a worker thread. Every
+    other check only reads cached state and runs in place.
+    """
+    if _device_check_writes(conn.headers):
+        return await asyncio.to_thread(_authenticate, conn)
+    return _authenticate(conn)
 
 
 def _request_auth(request: Request) -> AuthInfo:
@@ -597,7 +623,7 @@ class AuthMiddleware:
             return
 
         conn = HTTPConnection(scope)
-        info = _authenticate(conn)
+        info = await _authenticate_off_loop(conn)
         scope[_SCOPE_KEY] = info
         method = scope.get("method", "GET")
 
@@ -622,10 +648,15 @@ class AuthMiddleware:
             return
 
         # Browsers attach cookies automatically, so anything not using a bearer token must
-        # come from our own origin when it changes state.
+        # come from our own origin when it changes state. Under the ring API every error carries a
+        # code (design A3): there, and on every other path under /api/ring, the refusal is 403
+        # `scope`, the session may not be used from another origin. Every other path keeps its response.
         bearer = info.method in ("token", "device")
         if method not in _SAFE_METHODS and not bearer and not _origin_matches_host(conn.headers):
-            await _json_response(403, "Cross-origin request rejected")(scope, receive, send)
+            if _path_in(path, ("/api/ring",)):
+                await ring_error(403, "scope")(scope, receive, send)
+            else:
+                await _json_response(403, "Cross-origin request rejected")(scope, receive, send)
             return
 
         await self.app(scope, receive, send)

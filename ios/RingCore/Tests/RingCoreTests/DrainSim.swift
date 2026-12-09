@@ -1,0 +1,666 @@
+// The drain engine's test world, part 1: a task executor that runs every job on the test thread, a virtual
+// clock, and a scripted ring that answers the protocol over a fake transport.
+//
+// RingCore starts only structured child tasks, so every task of a session inherits the session task's
+// executor preference and runs on SimExecutor. The test thread runs ready jobs until none is left, then moves
+// the virtual clock to the next sleeper or scheduled ring event. A session is deterministic and takes no
+// real time.
+
+import Foundation
+import XCTest
+@testable import RingCore
+
+final class SimExecutor: TaskExecutor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var jobs: [UnownedJob] = []
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unowned = UnownedJob(job)
+        lock.withLock { jobs.append(unowned) }
+    }
+
+    /// Runs queued jobs, and the jobs they queue, until none is left.
+    func runUntilIdle() {
+        while let job = lock.withLock({ jobs.isEmpty ? nil : jobs.removeFirst() }) {
+            job.runSynchronously(on: asUnownedTaskExecutor())
+        }
+    }
+}
+
+/// Phone time for the tests. `sleep` returns early when its task is cancelled (the contract the app's
+/// clock must also keep). Ring events are scheduled on the same timeline.
+final class SimClock: RingClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var now: UInt64
+    private var seq = 0
+    private var sleepers: [Int: (at: UInt64, continuation: CheckedContinuation<Void, Never>)] = [:]
+    private var cancelledEarly: Set<Int> = []
+    private var actions: [(at: UInt64, seq: Int, run: () -> Void)] = []
+
+    init(nowMs: UInt64) {
+        now = nowMs
+    }
+
+    func nowMs() -> UInt64 { lock.withLock { now } }
+
+    func sleep(ms: UInt64) async {
+        let id: Int = lock.withLock {
+            seq += 1
+            return seq
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let cancelled: Bool = lock.withLock {
+                    if cancelledEarly.remove(id) != nil { return true }
+                    sleepers[id] = (saturatingAdd(now, ms), continuation)
+                    return false
+                }
+                if cancelled { continuation.resume() }
+            }
+        } onCancel: {
+            let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+                if let sleeper = sleepers.removeValue(forKey: id) { return sleeper.continuation }
+                cancelledEarly.insert(id)
+                return nil
+            }
+            continuation?.resume()
+        }
+    }
+
+    /// Runs `run` on the test thread once the clock reaches now + `afterMs`.
+    func schedule(afterMs: UInt64, _ run: @escaping () -> Void) {
+        lock.withLock {
+            seq += 1
+            actions.append((saturatingAdd(now, afterMs), seq, run))
+        }
+    }
+
+    /// Moves the clock to the earliest sleeper or scheduled event and fires it (sleepers and events at the
+    /// same time in the order they were registered). False when nothing is pending.
+    func advance() -> Bool {
+        enum Due {
+            case sleeper(CheckedContinuation<Void, Never>)
+            case action(() -> Void)
+        }
+        let due: Due? = lock.withLock {
+            let sleeper = sleepers.min { ($0.value.at, $0.key) < ($1.value.at, $1.key) }
+            let index = actions.indices.min { (actions[$0].at, actions[$0].seq) < (actions[$1].at, actions[$1].seq) }
+            switch (sleeper, index) {
+            case (nil, nil):
+                return nil
+            case let (s?, i?) where (actions[i].at, actions[i].seq) < (s.value.at, s.key):
+                let action = actions.remove(at: i)
+                now = max(now, action.at)
+                return .action(action.run)
+            case let (s?, _):
+                sleepers[s.key] = nil
+                now = max(now, s.value.at)
+                return .sleeper(s.value.continuation)
+            case let (nil, i?):
+                let action = actions.remove(at: i)
+                now = max(now, action.at)
+                return .action(action.run)
+            }
+        }
+        switch due {
+        case .sleeper(let continuation)?: continuation.resume()
+        case .action(let run)?: run()
+        case nil: return false
+        }
+        return true
+    }
+
+    /// Moves time forward between sessions.
+    func pass(_ ms: UInt64) {
+        lock.withLock { now = saturatingAdd(now, ms) }
+    }
+
+    var sleeping: Int { lock.withLock { sleepers.count } }
+
+    /// When the next sleeper wakes or scheduled event fires; nil when nothing is pending.
+    var nextDueMs: UInt64? {
+        lock.withLock {
+            let times = sleepers.values.map(\.at) + actions.map(\.at)
+            return times.min().map { max($0, now) }
+        }
+    }
+}
+
+final class ResultBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: T?
+    var value: T? { lock.withLock { _value } }
+    func set(_ value: T) { lock.withLock { _value = value } }
+}
+
+/// Runs async code to its end on a SimExecutor and a SimClock.
+final class Sim: @unchecked Sendable {
+    let executor = SimExecutor()
+    let clock: SimClock
+
+    init(nowMs: UInt64) {
+        clock = SimClock(nowMs: nowMs)
+    }
+
+    /// Nil on a deadlock (no job ready, no sleeper, no event) or after `maxSteps` clock moves.
+    func run<T: Sendable>(maxSteps: Int = 5_000_000, _ body: @escaping @Sendable () async -> T) -> T? {
+        let box = ResultBox<T>()
+        Task(executorPreference: executor) {
+            box.set(await body())
+        }
+        var steps = 0
+        while true {
+            executor.runUntilIdle()
+            if let value = box.value { return value }
+            guard steps < maxSteps, clock.advance() else { return nil }
+            steps += 1
+        }
+    }
+
+    /// Starts a task on the executor without waiting for it; `runUntil` drives it.
+    func spawn(_ body: @escaping @Sendable () async -> Void) {
+        Task(executorPreference: executor) { await body() }
+        executor.runUntilIdle()
+    }
+
+    /// Runs every job and every sleeper or event due at or before `ms`, then sets the clock to `ms`.
+    func runUntil(ms target: UInt64) {
+        while true {
+            executor.runUntilIdle()
+            guard let next = clock.nextDueMs, next <= target else { break }
+            _ = clock.advance()
+        }
+        if clock.nowMs() < target { clock.pass(target - clock.nowMs()) }
+        executor.runUntilIdle()
+    }
+}
+
+/// An AES stand-in: the ring and the engine must only agree. Key XOR block.
+struct XorCipher: BlockCipher {
+    /// Called on each encryption, on the calling task (WP5c's cancel-race tests cancel at the wizard's block).
+    nonisolated(unsafe) static var onEncrypt: (() -> Void)?
+    func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8] {
+        Self.onEncrypt?()
+        return zip(key, block).map { $0 ^ $1 }
+    }
+}
+
+func littleEndianBytes(_ value: UInt64, count: Int) -> [UInt8] {
+    (0 ..< count).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
+}
+
+/// A ring behind a fake transport. Its store holds records in storage order; each record's body ends with
+/// a four-byte id unique over the ring's life, so that tests can follow every record to the server.
+/// Everything runs on the test thread (executor jobs and clock events alike), so no field needs a lock.
+final class SimRing: RingTransport, @unchecked Sendable {
+    struct Gone: Error {}
+
+    enum ConnectMode { case ok, fail, hang, late(ms: UInt64) }
+    enum NonceMode { case ok, length(Int), silence, refuse(UInt8) }
+    enum AuthMode { case ok, result(UInt8), silence, drop, refuse(UInt8) }
+    enum BatteryMode { case reply, silence, refuse(UInt8) }
+    enum FlushMode {
+        case reply(live: Int), silence, chatter, refuse(UInt8)
+        /// 0x29 and these notifications in the same moment (they arrive before the fetch is written).
+        case replyWith([[UInt8]])
+        /// `live` frames, one every `everyMs`, and never 0x29.
+        case trickle(live: Int, everyMs: UInt64)
+    }
+    enum FetchMode: Equatable {
+        case normal
+        /// Answers result ff with no chunk.
+        case ff
+        /// A summary with this result and no chunk.
+        case result(UInt8)
+        /// One leftover byte after the last chunk frame of the fetch: damaged (v3 G2 "Frames").
+        case damaged
+        /// A bad record tag inside an envelope: damaged (the parser).
+        case badEnvelope
+        case silence
+        /// The chunks after the first `n` never come, nor the summary.
+        case stall(afterChunks: Int)
+        /// Delivers these notifications instead of a fetch answer.
+        case notifications([[UInt8]])
+        /// The normal answer with `bytes_left` set.
+        case bytesLeft(UInt32)
+        /// Chunks of empty envelopes, without end (up to four times the fetch bound).
+        case endless
+        /// The link drops after `n` chunks.
+        case dropAfterChunks(Int)
+        /// A frame other than a chunk every second, and nothing else.
+        case chatter
+        /// The first `chunks` chunks, then a frame other than a chunk every second for `forMs`, then nothing.
+        case chunksThenChatter(chunks: Int, forMs: UInt64)
+        /// The normal answer, one notification every `ms`.
+        case slow(ms: UInt64)
+        /// The normal answer with chunks of empty envelopes added, so that the chunk payloads of the fetch
+        /// (each with its 0x43) add up to exactly `total` bytes.
+        case padded(total: Int)
+    }
+    enum Order { case filter, storageOrder }
+
+    struct Stored: Equatable {
+        let ringMs: UInt64
+        let tag: UInt8
+        let uid: UInt32
+        let body: [UInt8]
+    }
+
+    let clock: SimClock
+    let cipher = XorCipher()
+    let digest = TestSHA256()
+
+    // Behaviour, set by tests.
+    var key: [UInt8]
+    var connectMode = ConnectMode.ok
+    var nonceMode = NonceMode.ok
+    var authMode = AuthMode.ok
+    var batteryMode = BatteryMode.reply
+    var flushMode = FlushMode.reply(live: 2)
+    /// The mode of the ring's nth fetch (from 1, over its life) at `start`.
+    var fetchMode: (Int, UInt64) -> FetchMode = { _, _ in .normal }
+    var order = Order.filter
+    var perFetch = 4096
+    /// Answers ff, not an empty 00, when no record is at or after the start [M 7].
+    var emptyIsFF = false
+    /// Whether the nth clock command (from 1) is logged as a 0x42 record [M 10].
+    var logsClock: (Int) -> Bool = { _ in true }
+    var latencyMs: UInt64 = 20
+    var connectMs: UInt64 = 100
+    var chunkBytes = 240
+    /// The nth write (from 1, over the ring's life) throws, and the link is lost.
+    var failWrite: Int?
+    /// The link drops right after the nth write (from 1), before any answer.
+    var dropAfterWrite: Int?
+    /// When true the ring answers `2f 02 2f 01` to the clock command (a refusal after authentication).
+    var refuseClock = false
+    /// A frame that no row names, delivered half the latency after every write, so before any answer.
+    var stray: [UInt8]?
+    /// When set, the stray goes only after this write (from 1).
+    var strayAfterWrite: Int?
+    /// Added to the record count that every summary states (v3 G1 "Summary": `n`).
+    var summaryCountDelta = 0
+
+    // The ring's data.
+    private(set) var store: [Stored] = []
+    private(set) var ms: UInt64 = 0
+    private var uid: UInt32 = 0
+    private(set) var clockCommands = 0
+    private var nonce: [UInt8] = []
+    private var nonceCounter: UInt8 = 0
+
+    // What the transport saw.
+    private(set) var connectCalls = 0
+    private(set) var disconnectCalls = 0
+    private(set) var writeCalls = 0
+    private(set) var notificationCalls = 0
+    private(set) var writes: [[UInt8]] = []
+    private(set) var writeTimes: [UInt64] = []
+    /// Writes the Allowlist refuses in a sync: must stay empty.
+    private(set) var refusedWrites: [[UInt8]] = []
+    private(set) var events: [String] = []
+    private(set) var fetchStarts: [UInt64] = []
+    private(set) var endlessBytes = 0
+    private(set) var connected = false
+    /// `notifications()` calls per connection.
+    private(set) var consumersPerConnection: [Int] = []
+
+    private var continuation: AsyncStream<[UInt8]>.Continuation?
+    private var stream: AsyncStream<[UInt8]>?
+    private var generation = 0
+    private var pendingConnect: CheckedContinuation<Void, Error>?
+
+    init(clock: SimClock, key: [UInt8]) {
+        self.clock = clock
+        self.key = key
+    }
+
+    var totalCalls: Int { connectCalls + disconnectCalls + writeCalls + notificationCalls }
+
+    // MARK: Data
+
+    /// Writes `n` records, `step` ms apart.
+    func add(_ n: Int, step: UInt64 = 1000, tag: UInt8 = 0x60) {
+        for _ in 0 ..< n {
+            ms += step
+            append(tag: tag, prefix: [0xaa])
+        }
+    }
+
+    /// A counter restart with the buffer kept.
+    func reboot() { ms = 0 }
+
+    private func append(tag: UInt8, prefix: [UInt8]) {
+        uid += 1
+        store.append(Stored(ringMs: ms, tag: tag, uid: uid, body: prefix + littleEndianBytes(UInt64(uid), count: 4)))
+    }
+
+    static func uid(ofBody body: [UInt8]) -> UInt32 {
+        let b = body.suffix(4).map(UInt32.init)
+        return b[b.startIndex] | b[b.startIndex + 1] << 8 | b[b.startIndex + 2] << 16 | b[b.startIndex + 3] << 24
+    }
+
+    // MARK: RingTransport
+
+    func connect() async throws {
+        connectCalls += 1
+        events.append("connect")
+        switch connectMode {
+        case .ok:
+            await after(connectMs)
+            open()
+        case .fail:
+            await after(connectMs)
+            throw Gone()
+        case .hang:
+            try await withCheckedThrowingContinuation { pendingConnect = $0 }
+        case .late(let ms):
+            await after(ms)   // ignores disconnect, as a connect completing late would
+            open()
+        }
+    }
+
+    func disconnect() async {
+        disconnectCalls += 1
+        events.append("disconnect")
+        close()
+        if let pending = pendingConnect {
+            pendingConnect = nil
+            pending.resume(throwing: Gone())
+        }
+    }
+
+    func write(_ bytes: [UInt8]) async throws {
+        writeCalls += 1
+        writes.append(bytes)
+        writeTimes.append(clock.nowMs())
+        events.append("write " + hexString(Array(bytes.prefix(3))))
+        if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil {
+            refusedWrites.append(bytes)
+        }
+        if failWrite == writeCalls {
+            dropLink()
+            throw Gone()
+        }
+        guard connected else { throw Gone() }
+        if let stray, strayAfterWrite == nil || strayAfterWrite == writeCalls {
+            let gen = generation
+            clock.schedule(afterMs: latencyMs / 2) { [self] in
+                guard gen == generation else { return }
+                continuation?.yield(stray)
+            }
+        }
+        respond(to: bytes)
+        if dropAfterWrite == writeCalls { dropLink() }
+    }
+
+    func notifications() -> AsyncStream<[UInt8]> {
+        notificationCalls += 1
+        if !consumersPerConnection.isEmpty { consumersPerConnection[consumersPerConnection.count - 1] += 1 }
+        return stream ?? AsyncStream { $0.finish() }
+    }
+
+    var lastAttErrorWasInsufficientSecurity: Bool { false }
+
+    /// The system finished a pending connect (`didConnect`): the link is up before any session asks for it.
+    func didConnect() {
+        events.append("didConnect")
+        open()
+    }
+
+    /// The link is lost: the stream finishes and answers on the way are dropped.
+    func dropLink() {
+        events.append("drop")
+        close()
+    }
+
+    private func open() {
+        generation += 1
+        let (stream, continuation) = AsyncStream<[UInt8]>.makeStream()
+        self.stream = stream
+        self.continuation = continuation
+        connected = true
+        consumersPerConnection.append(0)
+    }
+
+    private func close() {
+        connected = false
+        continuation?.finish()
+        continuation = nil
+        stream = nil
+        generation += 1
+    }
+
+    private func after(_ ms: UInt64) async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in clock.schedule(afterMs: ms) { c.resume() } }
+    }
+
+    /// Delivers each notification `latencyMs` after the previous one's time (the first after the write).
+    private func deliver(_ notifications: [[UInt8]], spacingMs: UInt64 = 0, then: (() -> Void)? = nil) {
+        let gen = generation
+        var delay = latencyMs
+        if spacingMs == 0 {
+            // All in the same moment: one event, in order.
+            clock.schedule(afterMs: delay) { [self] in
+                guard gen == generation else { return }
+                for n in notifications { continuation?.yield(n) }
+            }
+        } else {
+            for n in notifications {
+                clock.schedule(afterMs: delay) { [self] in
+                    guard gen == generation else { return }
+                    continuation?.yield(n)
+                }
+                delay += spacingMs
+            }
+        }
+        if let then {
+            clock.schedule(afterMs: delay) { [self] in
+                guard gen == generation else { return }
+                then()
+            }
+        }
+    }
+
+    // MARK: The protocol
+
+    private func respond(to bytes: [UInt8]) {
+        if bytes == [0x2f, 0x01, 0x2b] {
+            switch nonceMode {
+            case .ok:
+                nonceCounter &+= 1
+                nonce = (0 ..< 15).map { nonceCounter &+ UInt8($0) }
+                deliver([[0x2f, 0x10, 0x2c] + nonce])
+            case .length(let n):
+                deliver([[0x2f, UInt8(n + 1), 0x2c] + [UInt8](repeating: 7, count: n)])
+            case .silence:
+                break
+            case .refuse(let x):
+                deliver([[0x2f, 0x02, 0x2f, x]])
+            }
+        } else if bytes.starts(with: [0x2f, 0x11, 0x2d]) {
+            let expected = try? cipher.encryptBlock(key: key, block: nonce + [0x01])
+            switch authMode {
+            case .ok: deliver([[0x2f, 0x02, 0x2e, Array(bytes[3...]) == expected ? 0x00 : 0x01]])
+            case .result(let x): deliver([[0x2f, 0x02, 0x2e, x]])
+            case .silence: break
+            case .drop: deliver([], then: { [self] in dropLink() })
+            case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
+            }
+        } else if bytes.first == 0x12, bytes.count == 11 {
+            clockCommands += 1
+            let seconds = bytes[2 ..< 10].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            if logsClock(clockCommands) {
+                ms += 10
+                append(tag: 0x42, prefix: littleEndianBytes(seconds, count: 4))
+            }
+            if refuseClock { deliver([[0x2f, 0x02, 0x2f, 0x01]]) }
+        } else if bytes == [0x0c, 0x00] {
+            switch batteryMode {
+            case .reply: deliver([[0x0d, 0x06, 0x50, 0x00, 0x00, 0x01, 0xf0, 0x0f]])
+            case .silence: break
+            case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
+            }
+        } else if bytes == [0x28, 0x01, 0x00] {
+            switch flushMode {
+            case .reply(let live):
+                deliver([[UInt8]](repeating: [0x46, 0x02, 0x01, 0x02], count: live) + [[0x29, 0x01, 0x00]])
+            case .silence:
+                break
+            case .chatter:
+                chatter(generation)
+            case .refuse(let x):
+                deliver([[0x2f, 0x02, 0x2f, x]])
+            case .trickle(let live, let everyMs):
+                deliver([[UInt8]](repeating: [0x46, 0x02, 0x01, 0x02], count: live), spacingMs: everyMs)
+            case .replyWith(let extra):
+                let gen = generation
+                clock.schedule(afterMs: latencyMs) { [self] in
+                    guard gen == generation else { return }
+                    for n in [[0x29, 0x01, 0x00]] + extra { continuation?.yield(n) }
+                }
+            }
+        } else if bytes.starts(with: [0x2f, 0x0c, 0x41]) {
+            let start = bytes[4 ..< 12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            fetchStarts.append(start)
+            fetch(start: start, mode: fetchMode(fetchStarts.count, start))
+        }
+    }
+
+    private func chatter(_ gen: Int, untilMs: UInt64 = .max) {
+        guard clock.nowMs() + 1000 <= untilMs else { return }
+        clock.schedule(afterMs: 1000) { [self] in
+            guard gen == generation else { return }
+            continuation?.yield([0x46, 0x02, 0x01, 0x02])
+            chatter(gen, untilMs: untilMs)
+        }
+    }
+
+    func selected(from start: UInt64) -> [Stored] {
+        switch order {
+        case .filter:
+            return Array(store.filter { $0.ringMs >= start }.prefix(perFetch))
+        case .storageOrder:
+            guard let first = store.firstIndex(where: { $0.ringMs >= start }) else { return [] }
+            return Array(store[first...].prefix(perFetch))
+        }
+    }
+
+    private func fetch(start: UInt64, mode: FetchMode) {
+        let records = selected(from: start)
+        func summary(_ result: UInt8, count records: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
+            let count = max(records + summaryCountDelta, 0)
+            return [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
+                + littleEndianBytes(UInt64(bytesLeft), count: 4) + [0x00, result]
+        }
+        switch mode {
+        case .normal, .bytesLeft:
+            var left: UInt32 = 0
+            if case .bytesLeft(let n) = mode { left = n }
+            if records.isEmpty && emptyIsFF {
+                deliver([summary(0xff, count: 0)])
+            } else {
+                deliver(Self.chunks(records, size: chunkBytes) + [summary(0x00, count: records.count, bytesLeft: left)])
+            }
+        case .ff:
+            deliver([summary(0xff, count: 0)])
+        case .result(let x):
+            deliver([summary(x, count: 0)])
+        case .damaged:
+            var chunks = Self.chunks(records, size: chunkBytes)
+            if chunks.isEmpty { chunks = [[0x2f, 0x01, 0x43]] }
+            chunks[chunks.count - 1].append(0x00)
+            deliver(chunks + [summary(0x00, count: records.count)])
+        case .badEnvelope:
+            let bad: [UInt8] = [0x2f, 0x08, 0x43, 0x05, 0x00, 0x11, 0x10, 0x01, 0x05, 0xaa]   // tag 0x10 < 0x41
+            deliver(Self.chunks(records, size: chunkBytes) + [bad, summary(0x00, count: records.count)])
+        case .silence:
+            break
+        case .stall(let n):
+            deliver(Array(Self.chunks(records, size: chunkBytes).prefix(n)))
+        case .chunksThenChatter(let n, let forMs):
+            let gen = generation
+            deliver(Array(Self.chunks(records, size: chunkBytes).prefix(n)), then: { [self] in
+                chatter(gen, untilMs: clock.nowMs() + forMs)
+            })
+        case .notifications(let list):
+            deliver(list)
+        case .endless:
+            endless(generation)
+        case .dropAfterChunks(let n):
+            deliver(Array(Self.chunks(records, size: chunkBytes).prefix(n)), then: { [self] in dropLink() })
+        case .chatter:
+            chatter(generation)
+        case .slow(let ms):
+            deliver(Self.chunks(records, size: chunkBytes) + [summary(0x00, count: records.count)], spacingMs: ms)
+        case .padded(let total):
+            let chunks = Self.chunks(records, size: chunkBytes)
+            let padding = total - chunks.reduce(0) { $0 + $1.count - 2 }
+            deliver(chunks + Self.emptyEnvelopeChunks(payloadBytes: padding) + [summary(0x00, count: records.count)])
+        }
+    }
+
+    /// 64 chunk frames of empty envelopes every millisecond, until the link ends.
+    /// Chunks of empty envelopes, 64 a millisecond. It gives up at four times the fetch bound, so that an
+    /// engine that does not stop at the bound fails its test rather than reading forever.
+    private func endless(_ gen: Int) {
+        clock.schedule(afterMs: 1) { [self] in
+            guard gen == generation, endlessBytes <= 4 * 16_777_216 else { return }
+            let payload: [UInt8] = [0x43] + [UInt8](repeating: 0x00, count: 252)   // 126 empty envelopes
+            for _ in 0 ..< 64 {
+                continuation?.yield([0x2f, UInt8(payload.count)] + payload)
+                endlessBytes += payload.count
+            }
+            endless(gen)
+        }
+    }
+
+    /// Chunk frames of empty envelopes (pairs of zero bytes) whose payloads add up to `payloadBytes`.
+    static func emptyEnvelopeChunks(payloadBytes: Int) -> [[UInt8]] {
+        var n = (payloadBytes + 252) / 253
+        if (payloadBytes - n) % 2 != 0 { n += 1 }   // the zeros must pair up into whole envelopes
+        var zeros = payloadBytes - n
+        var out: [[UInt8]] = []
+        for _ in 0 ..< n {
+            let m = min(252, zeros)
+            zeros -= m
+            out.append([0x2f, UInt8(m + 1), 0x43] + [UInt8](repeating: 0, count: m))
+        }
+        precondition(zeros == 0)
+        return out
+    }
+
+    /// The chunk frames of a fetch holding `records`: envelopes of bundled records (a delta from the
+    /// previous record of the envelope where one fits, else a new envelope), joined and cut into chunks.
+    static func chunks(_ records: [Stored], size: Int) -> [[UInt8]] {
+        var joined: [UInt8] = []
+        var envelope: [UInt8] = []
+        var previous: UInt64?
+        func close() {
+            guard !envelope.isEmpty else { return }
+            joined += [UInt8(envelope.count & 0xff), UInt8(envelope.count >> 8)] + envelope
+            envelope = []
+            previous = nil
+        }
+        for r in records {
+            var value = r.ringMs
+            if let p = previous, r.ringMs >= p, r.ringMs - p < 100_000_000, envelope.count < 2000 {
+                value = r.ringMs - p
+            } else {
+                close()
+            }
+            let ext = leb128(value) + r.body
+            envelope += [0x11, r.tag, UInt8(ext.count)] + ext
+            previous = r.ringMs
+        }
+        close()
+        var out: [[UInt8]] = []
+        var index = 0
+        while index < joined.count {
+            let piece = Array(joined[index ..< min(index + size, joined.count)])
+            out.append([0x2f, UInt8(piece.count + 1), 0x43] + piece)
+            index += size
+        }
+        return out
+    }
+}

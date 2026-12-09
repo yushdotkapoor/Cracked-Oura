@@ -58,7 +58,9 @@ from backend.src.api.routes import router  # noqa: E402
 from backend.src.api.data_routes import router as data_router  # noqa: E402
 from backend.src.api.insights_routes import router as insights_router  # noqa: E402
 from backend.src.api.advisor_routes import router as advisor_router  # noqa: E402
+from backend.src.api.ring_routes import router as ring_router  # noqa: E402
 from backend.src.database import init_db  # noqa: E402
+from backend.src.ring import role as ring_role  # noqa: E402
 from backend.src.sync import sync_service  # noqa: E402
 
 
@@ -93,15 +95,51 @@ def _static_dir() -> Optional[Path]:
 DEBUG = _env_flag("CRACKED_OURA_DEBUG")
 
 
+RING_PIPELINE_MODULE = "backend.src.ring.pipeline"
+
+
+def _start_ring_decoder() -> Optional[asyncio.Task]:
+    """
+    Starts the ring decode loop when the decoder is part of this build and the data directory has a
+    role marker (design A5: no marker, no decode loop). The pipeline is a later package and is known here
+    only by name; without it the server stores uploads and decodes nothing. A pipeline that exists but
+    fails to import is logged as an error (class name only) and not started: uploads are still stored.
+    """
+    try:
+        from backend.src.ring.pipeline import decode_loop
+    except ModuleNotFoundError as e:
+        if e.name != RING_PIPELINE_MODULE:
+            logger.error("The ring decoder could not be loaded (%s); uploads are stored, nothing is decoded.",
+                         e.__class__.__name__)
+        return None
+    except ImportError as e:
+        logger.error("The ring decoder could not be loaded (%s); uploads are stored, nothing is decoded.",
+                     e.__class__.__name__)
+        return None
+    if ring_role.read_role() is None:
+        logger.info("No instance role is set: the ring decode loop is not started.")
+        return None
+    return asyncio.create_task(decode_loop(), name="ring-decode-loop")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     sync_service.recover_after_restart()
     scheduler = asyncio.create_task(sync_service.run_scheduler(), name="sync-scheduler")
+    decoder = _start_ring_decoder()
     logger.info("API started. Logging to %s", LOG_FILE)
     try:
         yield
     finally:
+        if decoder is not None:
+            decoder.cancel()
+            try:
+                await decoder
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:  # a loop that had already failed must not stop the shutdown
+                logger.error("The ring decode loop had stopped (%s).", e.__class__.__name__)
         scheduler.cancel()
         with suppress(asyncio.CancelledError):
             await scheduler
@@ -123,6 +161,7 @@ app.include_router(automation_router)
 app.include_router(data_router)
 app.include_router(insights_router)
 app.include_router(advisor_router)
+app.include_router(ring_router)
 
 # Auth must wrap every API route (and /docs) but not the static UI mounted below.
 install_auth(app)
@@ -183,6 +222,10 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    # One server per data directory (design A5). Taken here, before uvicorn starts, and not in `lifespan`,
+    # which tests run more than once in one process. Exits with a message when another server holds it.
+    ring_role.take_server_lock()
 
     if getattr(sys, "frozen", False):
         # PyInstaller bundle (desktop app)

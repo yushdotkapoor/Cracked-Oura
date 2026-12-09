@@ -246,7 +246,7 @@ def test_csrf_is_skipped_for_a_device_token(env, app):
     # The check still applies to a session on a ring path.
     session = _session_client(app)
     res = session.post("/api/ring/v1/status", headers={"Origin": EVIL_ORIGIN})
-    assert res.status_code == 403 and res.json() == {"detail": "Cross-origin request rejected"}
+    _assert_ring_error(res, 403, "scope")                    # under the ring API every error has a code (A3)
 
 
 # --- first use -------------------------------------------------------------------------------------

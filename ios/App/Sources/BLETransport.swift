@@ -85,6 +85,9 @@ public enum BLEEvent: Equatable, Sendable {
     case wrote(BLEError?)
     /// The link is gone.
     case disconnected
+    /// Bluetooth reached poweredOn. Not an event of an attempt: the driver reports it with attempt 0, and
+    /// the central passes it to `onPoweredOn` (an arming moment of the app, amendment 1 G5-1; WP6d).
+    case poweredOn
 }
 
 /// The Bluetooth calls, without any policy. The handler is set once, before any other call. A driver
@@ -128,6 +131,7 @@ public final class BLECentral: @unchecked Sendable {
     private var link: (attempt: UInt64, owner: Weak)?
     private var byRing: [String: Weak] = [:]
     private var scanner = Weak()
+    private var poweredOn: (@Sendable () -> Void)?
 
     init(driver: BLEDriver) {
         self.driver = driver
@@ -221,7 +225,16 @@ public final class BLECentral: @unchecked Sendable {
         }
     }
 
+    /// `handler` is called each time Bluetooth reaches poweredOn (WP6d's arming moment).
+    public func onPoweredOn(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { poweredOn = handler }
+    }
+
     private func route(attempt: UInt64, event: BLEEvent) {
+        if event == .poweredOn {
+            lock.withLock { poweredOn }?()
+            return
+        }
         let owner: BLETransport? = locked { alive in
             guard let link, link.attempt == attempt else { return nil }
             return link.owner.load(keeping: &alive)
@@ -288,6 +301,12 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     public var lastAttErrorWasInsufficientSecurity: Bool { lock.withLock { refusedForSecurity } }
 
     public func connect() async throws {
+        _ = try await connectAttempt()
+    }
+
+    /// `connect()`, returning the number of the attempt it made, so that its maker can end that attempt
+    /// only (`disconnect(attempt:)`) and tell whether it still holds the link (`currentAttempt`; WP6d).
+    func connectAttempt() async throws -> UInt64 {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
             guard case .idle = phase else { throw BLEError.busy }
             attempt = try central.claim(self)
@@ -327,11 +346,20 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             self.end(attempt: started.attempt, error: CancellationError())
         }
         log?.note("ble", "ready")
+        return started.attempt
     }
 
     public func disconnect() async {
         end(attempt: nil, error: BLEError.linkLost)
     }
+
+    /// Ends `attempt` if it is still the current one; a later connection is left alone (WP6d).
+    func disconnect(attempt: UInt64) {
+        end(attempt: attempt, error: BLEError.linkLost)
+    }
+
+    /// The attempt that holds the link now; 0 when none (WP6d).
+    var currentAttempt: UInt64 { lock.withLock { attempt } }
 
     public func write(_ bytes: [UInt8]) async throws {
         try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
@@ -401,6 +429,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             if let error { waiter?.resume(throwing: error) } else { waiter?.resume() }
         case .disconnected:
             end(attempt: eventAttempt, error: BLEError.linkLost)
+        case .poweredOn:
+            break   // the central's, never routed to a transport
         }
     }
 
@@ -688,6 +718,7 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     // MARK: CBCentralManagerDelegate
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn { handler?(0, .poweredOn) }
         if central.state != .poweredOn { pendingCancels.forgetAll() }
         if central.state != .poweredOn, peripheral != nil, active {
             // Bluetooth went away under a connection or a pending connect.

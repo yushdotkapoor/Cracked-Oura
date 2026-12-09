@@ -6,7 +6,12 @@
  * to the response shape is therefore a change to this file (and its fixtures) alone.
  *
  * The shapes follow the ring design: the ring object and status response of v3 A4, with the fields
- * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2) and 15 (D-1 point 7).
+ * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2), 15 (D-1 point 7), 16 (S),
+ * 17 (S) and 19 (S). Two shapes come from a ruling of the project lead, for a server that cannot
+ * read one of its files: a key block whose four key fields are null (with a warning), and
+ * `"devices": null`. Names, kinds and the null-or-absent cases were checked against the server on
+ * main (ring/service.py `status()`, ring/store.py `ring_object()`, api/ring_routes.py) and against
+ * a response captured from it (ring-status.captured.json).
  */
 import { ApiError, errorMessage, isAbortError, request } from '@/lib/api';
 
@@ -55,12 +60,16 @@ export interface RingDecode {
     lock_stops?: number;
 }
 
+/**
+ * The four key fields are null when the server cannot read its key file; `confirmed_copies` is then
+ * 0 and `warning` says why. Null means unknown here, never "no".
+ */
 export interface RingKey {
-    escrowed: boolean;
+    escrowed: boolean | null;
     /** 16 hex characters. */
     fingerprint: string | null;
-    verified: boolean;
-    offline_copy_confirmed: boolean;
+    verified: boolean | null;
+    offline_copy_confirmed: boolean | null;
     confirmed_copies: number;
     warning: string | null;
 }
@@ -84,13 +93,17 @@ export interface RingObject {
     volume_warning: boolean;
     resume_cursor_ms: number;
     last_upload: RingLastUpload | null;
-    /** Newest heart-rate timestamp of this ring, local wall clock. */
+    /** Newest heart-rate timestamp of this ring, local wall clock. Shown, never used for a warning. */
     last_record_local: string | null;
     /**
-     * The same reading as a UTC instant. Not in the design's status shape: read when a server sends
-     * it, so the 36-hour warning does not depend on the viewer's time zone.
+     * When the server received the newest batch (by id) of this ring that stored a record with a tag
+     * other than 0x42, the clock record of every sync (amendment 19 S). The 36-hour warning comes from
+     * this field alone. Null: no such batch yet. Absent: a server older than the field; no warning.
+     *
+     * (`last_record_utc_ms`, withdrawn by amendment 17 S, is not read; only servers older than this
+     * field still send it.)
      */
-    last_record_utc_ms?: number | null;
+    last_new_records_received_ms?: number | null;
     /** Oura readings stored after this ring's start (and before its end). */
     export_rows_after_cutover: number;
     decode: RingDecode;
@@ -112,8 +125,8 @@ export interface ImportRetryStatus {
     /** SHA-256 of the one kept export that can still be retried, if any. */
     retryable_sha256: string | null;
     /**
-     * Age of that retryable copy. Not in the design's status shape: read when a server sends it;
-     * without it the age is known only when one copy is kept (`oldest_age_s` is then its age).
+     * Age of the newest kept copy (amendment 16 S), which is the only copy that can be retryable.
+     * Optional: without it the age is known only when one copy is kept (`oldest_age_s` is then its age).
      */
     retryable_age_s?: number | null;
 }
@@ -124,10 +137,13 @@ export interface RingStatus {
     server_time_ms: number;
     rings: RingObject[];
     backup: { last_ok_at_ms: number | null };
-    /** Only for session or launch-token callers. */
-    devices?: RingUploadDevice[];
-    /** Kept copies of failed Oura imports. Absent on servers without that package. */
-    import_retry?: ImportRetryStatus;
+    /**
+     * Only for session or launch-token callers: absent for a device token. Null when the server
+     * cannot read its device list.
+     */
+    devices?: RingUploadDevice[] | null;
+    /** Kept copies of failed Oura imports. Absent on servers without that package; null: no line (Z D-1). */
+    import_retry?: ImportRetryStatus | null;
 }
 
 // -----------------------------------------------------------------------------
@@ -205,6 +221,9 @@ export interface RingCardModel {
     devices: RingFact | null;
 }
 
+/** The device line's value when the server cannot read its device list. */
+export const DEVICES_UNREADABLE = 'The device list cannot be read.';
+
 export const STALE_DATA_MS = 36 * 3_600_000;
 export const STALE_BACKUP_MS = 48 * 3_600_000;
 
@@ -235,6 +254,11 @@ function finite(value: unknown): number | null {
 function instant(value: unknown): number | null {
     const ms = finite(value);
     return ms !== null && Math.abs(ms) <= MAX_INSTANT_MS ? ms : null;
+}
+
+/** A yes or no from the server, or null (unknown) when it is anything but true or false. */
+function flag(value: unknown): boolean | null {
+    return typeof value === 'boolean' ? value : null;
 }
 
 /** Text from the server, or null when it is missing, empty or not text. */
@@ -277,18 +301,6 @@ function showWallClock(w: WallClock): string {
 export function formatWallClock(value: unknown): string | null {
     const w = parseWallClock(value);
     return w ? showWallClock(w) : null;
-}
-
-/**
- * A local wall clock as the instant it names in the viewer's zone. The response does not say which
- * zone a ring's local times are in, so this is exact only when the viewer is in the ring's zone.
- * Used for the 36-hour warning only when the server sends no `last_record_utc_ms`.
- */
-export function wallClockMs(value: unknown): number | null {
-    const w = parseWallClock(value);
-    if (!w) return null;
-    const ms = new Date(w.y, w.mo - 1, w.d, w.h, w.mi, w.s).getTime();
-    return Number.isFinite(ms) ? ms : null;
 }
 
 /** "7 Dec 2026, 23:05" for an instant, in the viewer's zone. */
@@ -411,16 +423,26 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
         });
     }
 
-    // Newest ring data, and the 36-hour warning (only while the ring is in use). The age comes from
-    // the UTC instant when the server sends one; the wall clock read in the viewer's zone is the
-    // fallback, and is right only for a viewer in the ring's zone.
-    const newestUtcMs = instant(ring.last_record_utc_ms);
-    const newest = formatWallClock(ring.last_record_local) ?? formatInstant(newestUtcMs);
-    const newestMs = newestUtcMs ?? wallClockMs(ring.last_record_local);
-    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No data yet' });
-    if (state === 'registered' && newest !== null && newestMs !== null && nowMs - newestMs > STALE_DATA_MS) {
-        notices.push({ id: 'stale-data', tone: 'problem', text: `No new ring data since ${newest}.` });
+    // When new ring data last arrived, and the 36-hour warning (amendment 19 S). Both come from
+    // `last_new_records_received_ms` alone, never from `last_record_local`. Null: "No ring data yet"
+    // and no warning. Absent (a server older than the field), or not a time: no line and no warning.
+    // The warning is only for a ring in use.
+    const received = ring.last_new_records_received_ms;
+    const receivedMs = instant(received);
+    const receivedShown = formatInstant(receivedMs);
+    const receivedAge = instantWithAge(receivedMs, nowMs);
+    if (received === null) {
+        facts.push({ id: 'new-data-received', label: 'New ring data received', value: 'No ring data yet' });
+    } else if (receivedMs !== null && receivedShown !== null && receivedAge !== null) {
+        facts.push({ id: 'new-data-received', label: 'New ring data received', value: receivedAge });
+        if (state === 'registered' && nowMs - receivedMs > STALE_DATA_MS) {
+            notices.push({ id: 'stale-data', tone: 'problem', text: `No new ring data received since ${receivedShown}.` });
+        }
     }
+
+    // Newest ring data: the ring's own wall clock, a displayed fact only.
+    const newest = formatWallClock(ring.last_record_local);
+    facts.push({ id: 'newest-data', label: 'Newest ring data', value: newest ?? 'No decoded reading yet' });
 
     // Battery. A level outside 0 to 100 is not a level.
     const battery = fields(ring.battery);
@@ -498,24 +520,30 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
         });
     }
 
-    // Key copies
+    // Key copies. A key field that is neither true nor false is unknown (the server sends null when
+    // it cannot read its key file) and is shown as unknown, never as a "no".
     const key = fields(ring.key);
-    const copies = count(key.confirmed_copies);
+    const escrowed = flag(key.escrowed);
+    const offline = flag(key.offline_copy_confirmed);
+    const verified = flag(key.verified);
     const fingerprint = text(key.fingerprint);
     facts.push({
         id: 'key',
         label: 'Ring key',
-        value: `${nf.format(copies)} of 2 copies confirmed`,
+        value: escrowed === null || offline === null
+            ? 'Number of copies unknown'
+            : `${nf.format(count(key.confirmed_copies))} of 2 copies confirmed`,
         detail: [
-            key.escrowed === true ? 'Server copy stored' : 'No server copy',
-            key.offline_copy_confirmed === true ? 'offline copy confirmed' : 'offline copy not confirmed',
-            fingerprint ? `fingerprint ${fingerprint}` : null,
+            escrowed === null ? 'Server copy unknown' : escrowed ? 'Server copy stored' : 'No server copy',
+            offline === null ? 'offline copy unknown' : offline ? 'offline copy confirmed' : 'offline copy not confirmed',
+            fingerprint ? `fingerprint ${fingerprint}` : escrowed === null ? 'fingerprint unknown' : null,
+            verified === null ? 'proof on the ring unknown' : null,
         ].filter(Boolean).join(', '),
     });
     // The warning is the server's own sentence.
     const keyWarning = text(key.warning);
     if (keyWarning !== null) notices.push({ id: 'key-warning', tone: 'problem', text: keyWarning, verbatim: true });
-    if (state === 'registered' && key.verified !== true) {
+    if (state === 'registered' && verified === false) {
         notices.push({ id: 'key-unverified', tone: 'warning', text: 'Key not yet proven on the ring.' });
     }
 
@@ -584,12 +612,17 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
         }
     }
 
+    // The phones allowed to upload, for the owner only. No key (a device token's view): no line.
+    // Null, or anything else that is not a list: the server could not read the list, which is not
+    // the same as an empty one.
     let devices: RingFact | null = null;
     if (Array.isArray(status.devices)) {
         const active = status.devices
             .filter(d => typeof d === 'object' && d !== null && !d.revoked && text(d.name) !== null)
             .map(d => d.name);
         devices = { id: 'devices', label: 'Devices allowed to upload', value: active.length ? active.join(', ') : 'None' };
+    } else if (status.devices !== undefined) {
+        devices = { id: 'devices', label: 'Devices allowed to upload', value: DEVICES_UNREADABLE };
     }
 
     return {

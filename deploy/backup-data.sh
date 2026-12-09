@@ -8,23 +8,31 @@
 #   1. reads <data_dir>/backup.conf (written by the owner, see docs/backup.md):
 #        RECIPIENT=<full fingerprint of the owner's backup public key>   (required)
 #        DEST=<directory for the archives>                  (optional, default ~/backups/cracked-oura)
+#        KEEP=<how many archives to keep, 1 or more>                    (optional, default 30)
 #   2. refuses, before writing anything at all, unless that public key is in this account's GnuPG
 #      keyring and can encrypt. Only the public half belongs on this server, so the server cannot
 #      decrypt its own backups;
 #   3. snapshots oura_database.db with SQLite's online backup API (`sqlite3 .backup`, never a raw
 #      copy of the live file) into a private 0700 directory inside the data directory, and copies
-#      ring_keys.json, ring_devices.json, auth.json and instance_role next to it (those present);
+#      ring_keys.json, ring_devices.json, auth.json, instance_role, oura_config.json and
+#      oura_dashboard.json next to it (those present);
 #   4. streams `tar` of exactly those files into `gpg --encrypt` for the one recipient, so the only
 #      file written outside the data directory is ciphertext, and moves the finished archive to
 #      DEST/cracked-oura-<UTC time>.tar.gpg (DEST is created 0700 and must lie outside the data
 #      directory and outside this repository);
 #   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>"}
-#      atomically.
+#      atomically;
+#   6. then keeps KEEP archives in DEST: the new one and the newest KEEP - 1 named before it, deleting
+#      older ones (amendment 16 B). Only regular files named exactly
+#      cracked-oura-<8 digits>T<6 digits>Z.tar.gpg are counted or deleted. Archives named later than
+#      the new one are neither deleted nor counted (amendment 19 B). A pruning error is reported and
+#      changes neither the exit code nor backup_status.json. A failed run prunes nothing.
 # Nothing else from the data directory is archived; in particular not the import retry directory
-# (amendment 14 D-1, item 9). Old archives are never deleted by this script.
+# (amendment 14 D-1, item 9).
 #
 # The data directory is $CRACKED_OURA_DATA_DIR, else ~/.local/share/CrackedOura (as backend/src/paths.py
-# on Linux). The keyring is $GNUPGHOME, else ~/.gnupg. Run daily by deploy/systemd/cracked-oura-backup.timer.
+# on Linux). The keyring is $GNUPGHOME, else ~/.gnupg; its gpg.conf is not read. Run daily by
+# deploy/systemd/cracked-oura-backup.timer.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -32,11 +40,20 @@ unset TAR_OPTIONS
 
 PROG=backup-data
 DB_NAME=oura_database.db
-# The files copied next to the database snapshot (v3:1411). Nothing else is archived.
-LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role)
+# The files copied next to the database snapshot (v3:1411; the last two from amendment 16 B).
+# Nothing else is archived.
+LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role oura_config.json oura_dashboard.json)
+ARCHIVE_RE='^cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg$'
+DEFAULT_KEEP=30
 CONF_NAME=backup.conf
 STATUS_NAME=backup_status.json
 TMP_PREFIX=.backup-tmp.
+# Exact names of what a run killed by SIGKILL can leave behind (mktemp's XXXXXX is 6 letters or digits).
+STALE_TMP_RE='^\.backup-tmp\.[A-Za-z0-9]{6}$'
+STALE_STATUS_RE='^\.backup_status\.json\.[A-Za-z0-9]{6}$'
+STALE_PARTIAL_RE='^\.cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg\.partial\.[A-Za-z0-9]{6}$'
+# How long a run waits for another run (of another data directory) to finish writing to the same DEST.
+DEST_LOCK_WAIT_S=1200
 # How long the snapshot waits for the server's write transactions to finish (SQLite busy timeout).
 SQLITE_TIMEOUT_MS=300000
 
@@ -95,9 +112,17 @@ owner_and_mode() { stat -c '%u %a' -- "$1"; }
 
 # --- 1. Data directory and configuration -------------------------------------------------------
 
-data_dir_raw=$(expand_home "${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}")
+# A newline is refused in the path as given and as resolved. Command substitution drops newlines at the
+# end, which would name another directory, so the given path is checked before any, and realpath's output
+# is followed by a sentinel x that keeps them.
+data_dir_env=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
+case $data_dir_env in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
+data_dir_raw=$(expand_home "$data_dir_env")
 [ -d "$data_dir_raw" ] || refuse "the data directory $data_dir_raw does not exist (set CRACKED_OURA_DATA_DIR)."
-DATA_DIR=$(realpath -e -- "$data_dir_raw") || refuse "cannot resolve the data directory $data_dir_raw."
+DATA_DIR=$(realpath -e -- "$data_dir_raw" && printf x) || refuse "cannot resolve the data directory $data_dir_raw."
+DATA_DIR=${DATA_DIR%x}
+DATA_DIR=${DATA_DIR%$'\n'}
+case $DATA_DIR in *$'\n'*) refuse "the data directory's real path contains a newline; refusing it." ;; esac
 DB=$DATA_DIR/$DB_NAME
 if [ -L "$DB" ] || [ ! -f "$DB" ]; then
     refuse "no database file at $DB."
@@ -118,6 +143,7 @@ re_blank='^[[:space:]]*(#.*)?$'
 re_entry='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
 RECIPIENT=""
 DEST=""
+KEEP=""
 seen=" "
 line_no=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -136,7 +162,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     case $name in
         RECIPIENT) RECIPIENT=$value ;;
         DEST) DEST=$value ;;
-        *) refuse "$CONF line $line_no: unknown setting $name (only RECIPIENT and DEST are read)." ;;
+        KEEP) KEEP=$value ;;
+        *) refuse "$CONF line $line_no: unknown setting $name (only RECIPIENT, DEST and KEEP are read)." ;;
     esac
 done <"$CONF"
 
@@ -149,6 +176,10 @@ FPR=${FPR^^}
 [[ $FPR =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] ||
     refuse "RECIPIENT in $CONF must be the full fingerprint of the backup public key (40 hex characters, as gpg --fingerprint prints it), not a key id, name or e-mail address. $setup_hint"
 
+[[ ${KEEP:-$DEFAULT_KEEP} =~ ^[0-9]{1,6}$ ]] && ((10#${KEEP:-$DEFAULT_KEEP} >= 1)) ||
+    refuse "KEEP in $CONF must be a whole number from 1 to 999999 (it is '$KEEP')."
+KEEP=$((10#${KEEP:-$DEFAULT_KEEP}))
+
 dest_raw=$(expand_home "${DEST:-~/backups/cracked-oura}")
 case $dest_raw in
     /*) ;;
@@ -159,9 +190,12 @@ DEST_DIR=$(realpath -m -- "$dest_raw") || refuse "cannot resolve DEST $dest_raw.
 if is_within "$DEST_DIR" "$DATA_DIR"; then
     refuse "DEST ($DEST_DIR) is inside the data directory; choose a directory outside it."
 fi
-# Outside this repository, and outside every working tree of it (the development tree, the live
-# checkout of deploy/update-live.sh, other worktrees).
-REPO_DIR=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")/..")
+# The script's real path: run through a symbolic link (say ~/bin/backup-data.sh), the link's directory
+# is not the repository.
+SCRIPT_PATH=$(realpath -e -- "${BASH_SOURCE[0]}") || refuse "cannot resolve the script's own path."
+REPO_DIR=$(realpath -e -- "$(dirname -- "$SCRIPT_PATH")/..") || refuse "cannot resolve the repository."
+# DEST lies outside this repository, and outside every working tree of it (the development tree, the
+# live checkout of deploy/update-live.sh, other worktrees).
 repo_trees=("$REPO_DIR")
 if command -v git >/dev/null 2>&1; then
     while IFS= read -r tree_line; do
@@ -173,17 +207,38 @@ for tree in "${repo_trees[@]}"; do
         refuse "DEST ($DEST_DIR) is inside the repository working tree $tree; choose a directory outside it."
     fi
 done
+# An existing DEST must be ours, not writable by others, and readable, writable and searchable by us (the
+# run opens it for its lock and lists it for a killed run's partial file and for pruning); one that others
+# can read or enter is tightened to 0700 by the run. A missing DEST must be creatable.
+DEST_TIGHTEN=0
 if [ -e "$DEST_DIR" ] || [ -L "$DEST_DIR" ]; then
     [ -d "$DEST_DIR" ] || refuse "DEST ($DEST_DIR) exists and is not a directory."
     dest_stat=$(owner_and_mode "$DEST_DIR") || refuse "cannot stat $DEST_DIR."
     [ "${dest_stat%% *}" = "$(id -u)" ] || refuse "DEST ($DEST_DIR) is not owned by $(id -un)."
     (((8#${dest_stat##* } & 8#022) == 0)) || refuse "DEST ($DEST_DIR) is writable by other users; run: chmod 700 '$DEST_DIR'"
+    if [ ! -w "$DEST_DIR" ] || [ ! -x "$DEST_DIR" ]; then
+        refuse "DEST ($DEST_DIR) is not writable by $(id -un)."
+    fi
+    [ -r "$DEST_DIR" ] ||
+        refuse "DEST ($DEST_DIR) is not readable by $(id -un) (mode ${dest_stat##* }); run: chmod 700 '$DEST_DIR'"
+    if (((8#${dest_stat##* } & 8#077) != 0)); then DEST_TIGHTEN=1; fi
+else
+    dest_parent=$DEST_DIR
+    while [ ! -e "$dest_parent" ]; do dest_parent=$(dirname -- "$dest_parent"); done
+    if [ ! -d "$dest_parent" ] || [ ! -w "$dest_parent" ] || [ ! -x "$dest_parent" ]; then
+        refuse "cannot create DEST ($DEST_DIR): $dest_parent is not a writable directory."
+    fi
 fi
 
 # --- 2. The public key ---------------------------------------------------------------------------
 
 keyring="${GNUPGHOME:-$HOME/.gnupg}"
-key_listing=$(gpg --batch --no-tty --with-colons --fixed-list-mode --list-keys -- "$FPR" 2>/dev/null) ||
+# Every gpg here runs with --no-options: no gpg.conf is read (common.conf, which says where the keys are
+# kept, still is), so no setting there can add a recipient (recipient, hidden-recipient, recipient-file,
+# encrypt-to, ...) or swap one (group), and the key listed is the key encrypted to. --no-groups and
+# --no-encrypt-to say the same again for those two settings.
+key_listing=$(gpg --no-options --batch --no-tty --no-groups --with-colons --fixed-list-mode --list-keys -- "$FPR" \
+    2>/dev/null) ||
     refuse "the public key $FPR is not in the GnuPG keyring of $(id -un) ($keyring). Import the owner's backup public key first. $setup_hint"
 pub_lines=$(printf '%s\n' "$key_listing" | grep -c '^pub:' || true)
 [ "$pub_lines" = 1 ] || refuse "gpg lists $pub_lines keys for $FPR; expected exactly one."
@@ -204,14 +259,18 @@ esac
 key_uid=$(printf '%s\n' "$key_listing" | awk -F: '$1 == "uid" { print $10; exit }')
 
 if [ "$CHECK_ONLY" = 1 ]; then
-    if gpg --batch --no-tty --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
+    if gpg --no-options --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
         warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
     fi
-    dest_note="exists"
+    dest_note="exists and can be read and written"
     [ -e "$DEST_DIR" ] || dest_note="will be created with mode 0700"
+    if [ "$DEST_TIGHTEN" = 1 ]; then
+        dest_note="exists and can be read and written; mode ${dest_stat##* } will be tightened to 0700"
+    fi
     printf '%s: ok: data directory %s\n' "$PROG" "$DATA_DIR"
     printf '%s: ok: recipient %s (%s)\n' "$PROG" "$FPR" "$key_uid"
     printf '%s: ok: destination %s (%s)\n' "$PROG" "$DEST_DIR" "$dest_note"
+    printf '%s: ok: keeps the newest %s archives\n' "$PROG" "$KEEP"
     exit 0
 fi
 
@@ -239,16 +298,34 @@ trap 'exit 143' TERM
 exec 9<"$DATA_DIR"
 flock -n 9 || die "another backup of $DATA_DIR is running."
 
-# A run killed by SIGKILL cannot clean up; its private directory is removed by the next run.
-for stale in "$DATA_DIR/$TMP_PREFIX"*; do
-    if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf -- "$stale"; fi
+# A run killed by SIGKILL cannot clean up. What it left is removed here, under the locks, matched by
+# exact name: its private directory and status temp file now, its partial archive once DEST is locked.
+for stale in "$DATA_DIR/$TMP_PREFIX"* "$DATA_DIR/.$STATUS_NAME".*; do
+    name=${stale##*/}
+    if [[ $name =~ $STALE_TMP_RE ]] && [ -d "$stale" ] && [ ! -L "$stale" ]; then
+        rm -rf -- "$stale"
+    elif [[ $name =~ $STALE_STATUS_RE ]] && [ -f "$stale" ] && [ ! -L "$stale" ]; then
+        rm -f -- "$stale"
+    fi
 done
 
 if [ ! -d "$DEST_DIR" ]; then
     # umask 077 gives every directory created here mode 0700; chmod states it for the last one.
     mkdir -p -- "$DEST_DIR" || die "cannot create DEST $DEST_DIR."
     chmod 0700 -- "$DEST_DIR"
+elif [ "$DEST_TIGHTEN" = 1 ]; then
+    chmod 0700 -- "$DEST_DIR" || die "cannot tighten DEST $DEST_DIR to mode 0700."
 fi
+
+# One writer in DEST at a time: other data directories may back up to the same DEST (the default DEST
+# is the same for all of them). A second run waits here for the first to finish.
+exec 8<"$DEST_DIR"
+flock -w "$DEST_LOCK_WAIT_S" 8 ||
+    die "another backup has been writing to $DEST_DIR for $((DEST_LOCK_WAIT_S / 60)) minutes; giving up."
+for stale in "$DEST_DIR"/.cracked-oura-*; do
+    name=${stale##*/}
+    if [[ $name =~ $STALE_PARTIAL_RE ]] && [ -f "$stale" ] && [ ! -L "$stale" ]; then rm -f -- "$stale"; fi
+done
 
 WORK=$(mktemp -d -- "$DATA_DIR/${TMP_PREFIX}XXXXXX") || die "cannot create a private directory in $DATA_DIR."
 chmod 0700 -- "$WORK"
@@ -257,8 +334,9 @@ chmod 0700 -- "$WORK"
 # transactions only, including those still in a WAL file. -init /dev/null skips ~/.sqliterc.
 (cd -- "$WORK" && sqlite3 -init /dev/null -batch -bail "$DB" ".timeout $SQLITE_TIMEOUT_MS" ".backup $DB_NAME") ||
     die "the SQLite online backup of $DB failed; no archive was written."
-check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) ||
-    die "cannot open the database snapshot; no archive was written."
+# The verdict is "ok" or a list of problems; sqlite3 exits non-zero for some kinds of damage, zero for
+# others. Anything but "ok", from either path, stops the run.
+check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) || true
 [ "$check" = ok ] || die "the database snapshot failed SQLite's quick_check (${check%%$'\n'*}); no archive was written."
 
 members=("$DB_NAME")
@@ -276,26 +354,36 @@ done
 
 # --- 4. Encrypt and store -------------------------------------------------------------------------
 
-# Named by the UTC second. Under the lock, a name can only be taken by a run in the same second.
+# Named by the UTC second. Under the DEST lock, a name is taken only by a run in the same second, so
+# a clash waits for the next second; an existing archive is never replaced.
 for _ in 1 2 3; do
     ARCHIVE_NAME="cracked-oura-$(date -u +%Y%m%dT%H%M%SZ).tar.gpg"
     ARCHIVE=$DEST_DIR/$ARCHIVE_NAME
     [ -e "$ARCHIVE" ] || break
     sleep 1
 done
-[ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists."
+[ ! -e "$ARCHIVE" ] || die "$ARCHIVE already exists; nothing was overwritten."
 PARTIAL=$(mktemp -- "$DEST_DIR/.$ARCHIVE_NAME.partial.XXXXXX") || die "cannot write to DEST $DEST_DIR."
+# --no-options: gpg.conf is not read, so the one --recipient is the only recipient (see step 2).
 # --trust-model always: the key is chosen by its full fingerprint in a file only the owner can write;
-# that pin is the trust decision. --no-encrypt-to: no other recipient from gpg.conf is added.
-# 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the lock.
+# that pin is the trust decision.
+# 8<&- 9<&-: a gpg-agent or keyboxd that gpg starts must not inherit, and keep, the locks.
 tar --create --file=- --directory="$WORK" "${members[@]}" |
-    gpg --batch --no-tty --quiet --trust-model always --no-encrypt-to --encrypt --recipient "$FPR" --output - \
-        >"$PARTIAL" 9<&- ||
+    gpg --no-options --batch --no-tty --quiet --trust-model always --no-encrypt-to --no-groups --encrypt \
+        --recipient "$FPR" --output - \
+        >"$PARTIAL" 8<&- 9<&- ||
     die "tar or gpg failed; no archive was written."
 [ -s "$PARTIAL" ] || die "gpg wrote an empty archive."
 sync -- "$PARTIAL" || die "cannot flush $PARTIAL to disk."
-mv -f -- "$PARTIAL" "$ARCHIVE" || die "cannot move the archive into place."
+# No-clobber rename (GNU mv -n renames with RENAME_NOREPLACE). Some coreutils versions exit 0 when they
+# skip, so what counts is whether the partial file is still there.
+mv -n -- "$PARTIAL" "$ARCHIVE" 2>/dev/null || true
+if [ -e "$PARTIAL" ]; then
+    [ ! -e "$ARCHIVE" ] || die "$ARCHIVE appeared while this backup was written; nothing was overwritten."
+    die "cannot move the archive into place."
+fi
 PARTIAL=""
+[ -f "$ARCHIVE" ] || die "the archive $ARCHIVE is missing after the rename."
 sync -- "$DEST_DIR" || die "cannot flush $DEST_DIR to disk."
 rm -rf -- "$WORK"
 WORK=""
@@ -314,3 +402,46 @@ sync -- "$DATA_DIR" || warn "cannot flush $DATA_DIR to disk."
 
 size=$(stat -c %s -- "$ARCHIVE")
 printf '%s: wrote %s (%s bytes: %s)\n' "$PROG" "$ARCHIVE" "$size" "${members[*]}"
+
+# --- 6. Retention ----------------------------------------------------------------------------------
+# Runs only after a successful run. Errors are reported and change neither the exit code nor the status.
+
+# The new archive is one of the KEEP; of the archives named before it, the newest KEEP - 1 stay and the
+# older ones are deleted, oldest first. Archives named later than the new one (left by a clock that was
+# once ahead) are neither deleted nor counted (amendment 19 B). Stops at the first deletion that fails,
+# so it never deletes a newer archive in place of an older one. Prints how many it deleted, also when it
+# stopped early.
+prune_archives() {
+    local path name pruned=0 failed=0 later=0 note=""
+    local -a older=() sorted=()
+    while IFS= read -r -d '' path; do
+        name=${path##*/}
+        [[ $name =~ $ARCHIVE_RE ]] || continue
+        if [[ $name < $ARCHIVE_NAME ]]; then
+            older+=("$name")
+        elif [[ $name > $ARCHIVE_NAME ]]; then
+            later=$((later + 1))
+        fi
+    done < <(find "$DEST_DIR" -mindepth 1 -maxdepth 1 -type f -name 'cracked-oura-*.tar.gpg' -print0)
+    local count=${#older[@]}
+    if ((count <= KEEP - 1)); then return 0; fi
+    mapfile -t sorted < <(printf '%s\n' "${older[@]}" | sort)
+    for name in "${sorted[@]}"; do
+        if ((count <= KEEP - 1)); then break; fi
+        path=$DEST_DIR/$name
+        if [ -L "$path" ] || [ ! -f "$path" ] || ! rm -f -- "$path"; then
+            warn "could not delete the old archive $path; pruning stopped."
+            failed=1
+            break
+        fi
+        count=$((count - 1))
+        pruned=$((pruned + 1))
+    done
+    if ((later > 0)); then note=", plus $later named later than the new one (not counted)"; fi
+    if ((pruned > 0)); then
+        printf '%s: pruned %s old archive%s; %s kept%s\n' "$PROG" "$pruned" "$([ "$pruned" = 1 ] || echo s)" \
+            "$((count + 1))" "$note"
+    fi
+    return "$failed"
+}
+prune_archives || warn "pruning old archives failed; the backup itself succeeded."

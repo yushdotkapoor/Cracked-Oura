@@ -15,11 +15,15 @@ import hashlib
 import io
 import json
 import os
+import pty
+import pwd
 import re
+import select
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -36,7 +40,10 @@ SERVICE_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.service"
 TIMER_UNIT = REPO / "deploy" / "systemd" / "cracked-oura-backup.timer"
 
 DB_NAME = "oura_database.db"
-LISTED_FILES = ("ring_keys.json", "ring_devices.json", "auth.json", "instance_role")
+# v3:1411, with the owner's settings and dashboards added by amendment 16 B.
+LISTED_FILES = (
+    "ring_keys.json", "ring_devices.json", "auth.json", "instance_role", "oura_config.json", "oura_dashboard.json",
+)
 ARCHIVE_RE = re.compile(r"^cracked-oura-\d{8}T\d{6}Z\.tar\.gpg$")
 MARKER = "WPB-PLAINTEXT-MARKER-5f3a9c"
 # The shared key vector of design v3 C: this key's fingerprint is bdf60c75ce75c838.
@@ -46,8 +53,6 @@ OLD_STATUS = b'{"last_ok_at_ms": 1000, "archive": "cracked-oura-19700101T000001Z
 # Files of a data directory that are not in the backup list (v3:1411) and must stay out of the archive.
 EXCLUDED_FILES = {
     "import_retry/" + "ab" * 32 + ".zip": b"PK kept export",
-    "oura_config.json": b"{}",
-    "oura_dashboard.json": b"{}",
     "oura_session.json": b"{}",
     "backend_debug.log": b"log line",
     "server.lock": b"",
@@ -71,9 +76,19 @@ class Keys:
     server: Path  # GNUPGHOME with the public keys only (this server)
     fpr: str  # an encryption-capable key
     sign_only: str  # a key that cannot encrypt
+    decoy: str  # another encryption-capable key with the same user id as `fpr`
+
+
+def _scratch_gnupghome(home: Path) -> Path:
+    """`home` if it is a GnuPG home under /tmp; RuntimeError otherwise (the real ~/.gnupg is never used)."""
+    resolved = Path(os.path.realpath(home))
+    if not resolved.is_relative_to(os.path.realpath("/tmp")):
+        raise RuntimeError(f"refusing to run gpg with a GnuPG home outside /tmp: {home}")
+    return resolved
 
 
 def _gpg(home: Path, *args: str, stdin: Optional[bytes] = None, check: bool = True) -> subprocess.CompletedProcess:
+    _scratch_gnupghome(home)
     return subprocess.run(
         ["gpg", "--homedir", str(home), "--batch", "--no-tty", *args],
         input=stdin,
@@ -83,13 +98,17 @@ def _gpg(home: Path, *args: str, stdin: Optional[bytes] = None, check: bool = Tr
     )
 
 
+def _primary_fingerprints(home: Path) -> List[str]:
+    listing = _gpg(home, "--with-colons", "--list-secret-keys").stdout.decode().splitlines()
+    return [listing[i + 1].split(":")[9] for i, line in enumerate(listing) if line.startswith("sec:")]
+
+
 def _new_key(home: Path, uid: str, algo: str, usage: str) -> str:
-    _gpg(home, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", uid, algo, usage, "never")
-    listing = _gpg(home, "--with-colons", "--list-secret-keys", uid).stdout.decode().splitlines()
-    for index, line in enumerate(listing):
-        if line.startswith("sec:"):
-            return next(row.split(":")[9] for row in listing[index:] if row.startswith("fpr:"))
-    raise AssertionError(f"no key generated for {uid}")
+    before = set(_primary_fingerprints(home))
+    _gpg(home, "--yes", "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", uid, algo, usage,
+         "never")
+    (new,) = set(_primary_fingerprints(home)) - before
+    return new
 
 
 @pytest.fixture(scope="module")
@@ -101,9 +120,10 @@ def keys():
     try:
         fpr = _new_key(owner, "WP-B throwaway test key <wpb-test@example.invalid>", "default", "default")
         sign_only = _new_key(owner, "WP-B throwaway sign-only key <wpb-sign@example.invalid>", "ed25519", "sign")
-        _gpg(server, "--import", stdin=_gpg(owner, "--export", fpr, sign_only).stdout)
-        assert _gpg(server, "--list-secret-keys", fpr, check=False).returncode != 0, "server must hold no secret key"
-        yield Keys(base=base, owner=owner, server=server, fpr=fpr, sign_only=sign_only)
+        decoy = _new_key(owner, "WP-B throwaway test key <wpb-test@example.invalid>", "default", "default")
+        _gpg(server, "--import", stdin=_gpg(owner, "--export", fpr, sign_only, decoy).stdout)
+        assert _gpg(server, "--list-secret-keys", check=False).stdout == b"", "server must hold no secret key"
+        yield Keys(base=base, owner=owner, server=server, fpr=fpr, sign_only=sign_only, decoy=decoy)
     finally:
         for home in (owner, server):
             subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=60)
@@ -130,11 +150,15 @@ def _make_data_dir(data: Path) -> None:
     con.commit()
     con.close()
     os.chmod(data / DB_NAME, 0o600)
-    ring_keys = {"version": 1, "rings": {"TESTSERIAL1": {"key_hex": TEST_KEY_HEX, "set_at": "2026-12-01T00:00:00Z"}}}
+    ring_keys = {"version": 1, "rings": {"TESTSERIAL1": {
+        "key_hex": TEST_KEY_HEX, "set_at": "2026-12-01T00:00:00.000+00:00", "device_id": "cli",
+        "verified_at": None, "offline_copy_confirmed_at": None, "previous": []}}}
     _write(data / "ring_keys.json", json.dumps(ring_keys).encode())
     _write(data / "ring_devices.json", b'{"version": 1, "devices": {}}')
     _write(data / "auth.json", b'{"password_hash": "made-up", "sessions": {}}')
     _write(data / "instance_role", b"scratch\n")
+    _write(data / "oura_config.json", b'{"schedule_time": "11:00"}')
+    _write(data / "oura_dashboard.json", b'{"dashboard": {"dashboards": [{"id": "mine"}]}}')
     for name, content in EXCLUDED_FILES.items():
         _write(data / name, content)
 
@@ -159,6 +183,7 @@ class Scratch:
         self.data = root / "data"
         self.dest = root / "dest"
         self.tmpdir = root / "tmp"
+        self.extra_homes: List[Path] = []
         self.home.mkdir(mode=0o700)
         self.tmpdir.mkdir(mode=0o700)
         _make_data_dir(self.data)
@@ -184,24 +209,52 @@ class Scratch:
                 env.pop(name, None)
             else:
                 env[name] = value
-        for name in ("HOME", "GNUPGHOME", "CRACKED_OURA_DATA_DIR"):
-            if name in env:
-                resolved = Path(env[name]).resolve()
-                assert resolved.is_relative_to(self.root) or resolved.is_relative_to(self.keys.base), (name, resolved)
+        self.check_env(env)
         return env
 
-    def run(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(SCRIPT), *args], env=env or self.env(), capture_output=True, text=True, timeout=600, cwd=self.root
-        )
+    def check_env(self, env: Dict[str, str]) -> None:
+        """
+        RuntimeError unless the environment keeps the script and gpg away from the user's own keyring,
+        gpg-agent, backups and data. GNUPGHOME must be set: with HOME alone gpg takes HOME/.gnupg for its
+        default home and talks to the user's real gpg-agent socket. GNUPGHOME, HOME and the data directory
+        must lie under /tmp, inside this test's scratch directory or the throwaway keys' directory.
+        """
+        for name in ("HOME", "GNUPGHOME"):
+            if not env.get(name):
+                raise RuntimeError(f"refusing to run without {name} set to a scratch path")
+        _scratch_gnupghome(Path(env["GNUPGHOME"]))
+        for name in ("HOME", "GNUPGHOME", "CRACKED_OURA_DATA_DIR"):
+            if name in env:
+                resolved = Path(os.path.realpath(env[name]))
+                inside = resolved.is_relative_to(self.root) or resolved.is_relative_to(self.keys.base)
+                if not inside or not resolved.is_relative_to(os.path.realpath("/tmp")):
+                    raise RuntimeError(f"refusing to run with {name}={env[name]}: not a scratch path under /tmp")
+
+    def run(self, *args: str, env: Optional[Dict[str, str]] = None, script: Path = SCRIPT):
+        env = env if env is not None else self.env()
+        self.check_env(env)
+        return subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=600, cwd=self.root)
 
     def archives(self, dest: Optional[Path] = None) -> List[Path]:
         return sorted((dest or self.dest).iterdir())
 
+    def home_with(self, gpg_conf: str, source: Optional[Path] = None) -> Path:
+        """A copy of a throwaway GnuPG home (the server's, public keys only, by default) with this gpg.conf."""
+        source = source or self.keys.server
+        home = self.root / f"gnupg-{source.name}"
+        shutil.copytree(_scratch_gnupghome(source), home, ignore=shutil.ignore_patterns("S.*", "*.lock", ".#*"))
+        home.chmod(0o700)
+        (home / "gpg.conf").write_text(gpg_conf)
+        self.extra_homes.append(_scratch_gnupghome(home))
+        return home
+
 
 @pytest.fixture
-def scratch(tmp_path, keys) -> Scratch:
-    return Scratch(tmp_path, keys)
+def scratch(tmp_path, keys):
+    made = Scratch(tmp_path, keys)
+    yield made
+    for home in made.extra_homes:
+        subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=60)
 
 
 def _restore(keys: Keys, archive: Path, into: Path) -> List[str]:
@@ -409,14 +462,288 @@ def _restore_db(keys: Keys, archive: Path, into: Path) -> Path:
     return into / DB_NAME
 
 
-def test_a_private_directory_left_by_a_killed_run_is_removed(scratch, keys):
-    stale = scratch.data / ".backup-tmp.AbC123"
-    _write(stale / DB_NAME, b"plaintext left by a killed run")
+def test_files_left_by_a_killed_run_are_removed_by_exact_name(scratch, keys):
+    """A run killed by SIGKILL leaves its private directory, its status temp file and its partial archive."""
+    scratch.dest.mkdir(mode=0o700)
+    stale = [scratch.data / ".backup-tmp.AbC123", scratch.data / ".backup_status.json.XyZ789",
+             scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.Qw3rTy"]
+    _write(stale[0] / DB_NAME, b"plaintext left by a killed run")
+    _write(stale[1], b'{"last_ok_at_ms": 5')
+    _write(stale[2], b"half an archive")
+    kept = [scratch.data / ".backup-tmp.not-ours" / "file", scratch.data / ".backup-tmp.AbC1234" / "file",
+            scratch.data / ".backup_status.json.keep",
+            scratch.data / ".backup_status.json.AbC1234", scratch.dest / ".cracked-oura-notes.partial.AbC123",
+            scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.AbC1234",
+            scratch.dest / "cracked-oura-20261201T000000Z.tar.gpg.partial.AbC123"]
+    for path in kept:
+        _write(path, b"not left by this script")
+    # Symbolic links named exactly like what a killed run leaves: the script never makes one, so each stays,
+    # and so does what it points to.
+    target_dir, target_file = scratch.root / "link-target-dir", scratch.root / "link-target-file"
+    _write(target_dir / "file", b"not left by this script")
+    _write(target_file, b"not left by this script")
+    links = {scratch.data / ".backup-tmp.Sym123": target_dir, scratch.data / ".backup_status.json.Sym456": target_file,
+             scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.Sym789": target_file}
+    for link, target in links.items():
+        link.symlink_to(target)
     scratch.good_conf()
     result = scratch.run()
     assert result.returncode == 0, result.stderr
-    assert not stale.exists()
+    for path in stale:
+        assert not os.path.lexists(path), path
+    for path in kept + [target_dir / "file", target_file]:
+        assert path.read_bytes() == b"not left by this script", path
+    for link, target in links.items():
+        assert link.is_symlink() and link.readlink() == target, link
 
+
+# A `date` stub body: the archive name's stamp is always 20261208T120000Z; every other use of date is real.
+FROZEN_ARCHIVE_STAMP = 'if [ "$1" = -u ] && [ "$2" = +%Y%m%dT%H%M%SZ ]; then echo 20261208T120000Z; exit 0; fi\n'
+
+
+def _second_data_dir(s: Scratch) -> Path:
+    """Another data directory backing up to the same DEST, told apart by one row."""
+    data2 = s.root / "data2"
+    _make_data_dir(data2)
+    con = sqlite3.connect(data2 / DB_NAME)
+    con.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-05T00:00:00', 65, 'DATA-DIR-2')")
+    con.commit()
+    con.close()
+    _write(data2 / "backup_status.json", OLD_STATUS)
+    _write(data2 / "backup.conf", f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n".encode())
+    return data2
+
+
+def _is_second(keys: Keys, archive: Path, into: Path) -> bool:
+    _restore(keys, archive, into)
+    return len(_rows(into / DB_NAME, "note = 'DATA-DIR-2'")) == 1
+
+
+def _run_both(s: Scratch, data2: Path, **changes: str):
+    env1 = s.env(**changes)
+    env2 = s.env(CRACKED_OURA_DATA_DIR=str(data2), **changes)
+    procs = [subprocess.Popen([str(SCRIPT)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              cwd=s.root) for env in (env1, env2)]
+    outputs = [proc.communicate(timeout=600) for proc in procs]
+    return [(proc.returncode, out, err) for proc, (out, err) in zip(procs, outputs)]
+
+
+def test_two_data_directories_sharing_dest_in_the_same_second_never_overwrite(scratch, keys):
+    """
+    The clock is frozen, so both runs name their archive alike, and encryption is slowed, so both would
+    check the name before either renames. One run stores its archive; the other must fail, not replace it.
+    """
+    data2 = _second_data_dir(scratch)
+    scratch.good_conf()
+    _stub(scratch, "date", FROZEN_ARCHIVE_STAMP)
+    slow = _stub(scratch, "gpg", 'for arg in "$@"; do if [ "$arg" = --encrypt ]; then sleep 1.5; fi; done\n')
+    results = _run_both(scratch, data2, **slow)
+    assert sorted(code for code, _, _ in results) == [0, 1], results
+    archives = scratch.archives()
+    assert [p.name for p in archives] == ["cracked-oura-20261208T120000Z.tar.gpg"]
+    winner = 0 if results[0][0] == 0 else 1
+    assert "already exists" in results[1 - winner][2]
+    statuses = [json.loads((d / "backup_status.json").read_text()) for d in (scratch.data, data2)]
+    assert statuses[winner]["archive"] == archives[0].name
+    assert (scratch.data, data2)[1 - winner].joinpath("backup_status.json").read_bytes() == OLD_STATUS
+    assert _is_second(keys, archives[0], scratch.root / "restore") == (winner == 1)
+    assert [p for p in scratch.dest.iterdir() if p.name.startswith(".")] == []
+
+
+def test_an_archive_name_taken_while_encrypting_is_not_replaced(scratch, keys):
+    """Something outside the DEST lock creates the archive's name while gpg runs: it is left as it is."""
+    scratch.good_conf()
+    taken = scratch.dest / "cracked-oura-20261208T120000Z.tar.gpg"
+    _stub(scratch, "date", FROZEN_ARCHIVE_STAMP)
+    env = _stub(scratch, "gpg", f'for a in "$@"; do if [ "$a" = --encrypt ]; then echo theirs > "{taken}"; fi; done\n')
+    result = scratch.run(env=scratch.env(**env))
+    assert result.returncode == 1, result.stderr
+    assert "nothing was overwritten" in result.stderr
+    assert taken.read_text() == "theirs\n"
+    assert [p.name for p in scratch.dest.iterdir()] == [taken.name]  # no partial file left
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+def test_two_data_directories_sharing_dest_both_store_their_own_archive(scratch, keys):
+    data2 = _second_data_dir(scratch)
+    scratch.good_conf()
+    results = _run_both(scratch, data2)
+    assert [code for code, _, _ in results] == [0, 0], results
+    assert len(scratch.archives()) == 2
+    for index, data in enumerate((scratch.data, data2)):
+        archive = scratch.dest / json.loads((data / "backup_status.json").read_text())["archive"]
+        assert _is_second(keys, archive, scratch.root / f"restore-{index}") == (data == data2)
+
+
+def test_a_run_waits_for_the_lock_on_dest(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    scratch.good_conf()
+    fd = os.open(scratch.dest, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.Popen([str(SCRIPT)], env=scratch.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=scratch.root)
+        time.sleep(2)
+        waiting = proc.poll() is None
+        written = list(scratch.dest.iterdir())
+    finally:
+        os.close(fd)
+    out, err = proc.communicate(timeout=600)
+    assert waiting and written == [], (out, err)
+    assert proc.returncode == 0, err
+    assert len(scratch.archives()) == 1
+
+
+# --- Retention (amendment 16 B) -------------------------------------------------------------------
+
+
+def _old_archive(dest: Path, stamp: str) -> Path:
+    """A stand-in for an older archive: pruning goes by name only, never by content."""
+    path = dest / f"cracked-oura-{stamp}.tar.gpg"
+    _write(path, f"old archive {stamp}".encode())
+    return path
+
+
+OLD_STAMPS = ("20260101T000000Z", "20260102T000000Z", "20260103T000000Z", "20260104T000000Z")
+
+
+def test_keep_3_with_five_archives_removes_the_two_oldest(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    names = [p.name for p in scratch.archives()]
+    new = json.loads((scratch.data / "backup_status.json").read_text())["archive"]
+    assert names == sorted([old[2].name, old[3].name, new])
+    assert "pruned 2 old archives" in result.stdout
+
+
+def test_keep_3_with_two_archives_removes_nothing(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert old.exists() and len(scratch.archives()) == 2
+    assert "pruned" not in result.stdout
+
+
+def test_keep_defaults_to_30(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, f"202601{day:02d}T000000Z") for day in range(1, 31)]
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert not old[0].exists() and all(p.exists() for p in old[1:])
+    assert len(scratch.archives()) == 30
+
+
+@pytest.mark.parametrize("line, kept", [("", 30), ("KEEP=\n", 30), ("KEEP=''\n", 30), ("KEEP=007\n", 7),
+                                        ("KEEP=999999\n", 999999)])
+def test_keep_values_that_are_accepted(scratch, keys, line, kept):
+    """An empty KEEP means the default; 999999 is the largest accepted (1000000 is refused, see the refusals)."""
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n{line}")
+    result = scratch.run("--check")
+    assert result.returncode == 0, result.stderr
+    assert f"keeps the newest {kept} archives" in result.stdout
+
+
+def test_pruning_touches_only_regular_files_with_the_exact_archive_name(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    outside = scratch.root / "outside-target"
+    _write(outside, b"must survive")
+    others = {
+        "cracked-oura-notes.txt": "file",
+        "cracked-oura-20200101T000000Z.tar.gpg.partial": "file",
+        "cracked-oura-2020010T000000Z.tar.gpg": "file",  # 7 digits
+        "cracked-oura-20200101T000000Z.tar.gpg.bak": "file",
+        "cracked-oura-20200101T000000Z.tar.gpg.copy.tar.gpg": "file",  # the archive name, then more
+        "Cracked-Oura-20200101T000000Z.tar.gpg": "file",
+        "x-cracked-oura-20200101T000000Z.tar.gpg": "file",
+        "cracked-oura-19990101T000000Z.tar.gpg": "symlink",  # the oldest name, but a symlink
+        "cracked-oura-19990102T000000Z.tar.gpg": "directory",
+    }
+    for name, kind in others.items():
+        if kind == "file":
+            _write(scratch.dest / name, b"not an archive")
+        elif kind == "symlink":
+            (scratch.dest / name).symlink_to(outside)
+        else:
+            (scratch.dest / name).mkdir(mode=0o700)
+    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert not old.exists()
+    for name in others:
+        assert os.path.lexists(scratch.dest / name), name
+    assert outside.read_bytes() == b"must survive"
+
+
+def test_a_failed_run_prunes_nothing(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run(env=scratch.env(**_failing_gpg(scratch)))
+    assert result.returncode == 1, result.stderr
+    assert scratch.archives() == old
+
+
+def test_never_prunes_the_new_archive_or_a_later_named_one(scratch, keys):
+    """A clock that was once ahead left a later-named archive: both it and the new one stay."""
+    scratch.dest.mkdir(mode=0o700)
+    future = _old_archive(scratch.dest, "20991231T000000Z")
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    new = json.loads((scratch.data / "backup_status.json").read_text())["archive"]
+    assert [p.name for p in scratch.archives()] == sorted([new, future.name])
+
+
+def test_later_named_archives_are_neither_pruned_nor_counted(scratch, keys):
+    """
+    Amendment 19 B: a clock that was once ahead left three later-named archives. Ten daily runs with KEEP=3
+    leave the three newest correctly named archives and the three later-named ones. (Counting the
+    later-named ones toward KEEP would leave only the newest correctly named archive.)
+    """
+    scratch.dest.mkdir(mode=0o700)
+    later = [_old_archive(scratch.dest, f"202701{day:02d}T000000Z") for day in (1, 2, 3)]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    daily = _stub(scratch, "date",
+                  'if [ "$1" = -u ] && [ "$2" = +%Y%m%dT%H%M%SZ ]; then echo "$WPB_TEST_STAMP"; exit 0; fi\n')
+    written = []
+    for day in range(1, 11):
+        stamp = f"202612{day:02d}T043000Z"
+        result = scratch.run(env=scratch.env(WPB_TEST_STAMP=stamp, **daily))
+        assert result.returncode == 0, (day, result.stderr)
+        written.append(f"cracked-oura-{stamp}.tar.gpg")
+    assert [p.name for p in scratch.archives()] == sorted(written[-3:] + [p.name for p in later])
+    assert "pruned 1 old archive; 3 kept, plus 3 named later than the new one (not counted)" in result.stdout
+    assert json.loads((scratch.data / "backup_status.json").read_text())["archive"] == written[-1]
+
+
+@pytest.mark.parametrize("failing", [0, 1])
+def test_a_pruning_error_stops_pruning_and_the_run_still_succeeds(scratch, keys, failing):
+    """
+    Three old archives and KEEP=1, so all three are due; deleting old archive number `failing` fails.
+    Those before it are deleted, it and every later one stay, and the count deleted is still printed.
+    """
+    scratch.dest.mkdir(mode=0o700)
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS[:3]]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
+    failing_rm = _stub(scratch, "rm", f'case "$*" in *{old[failing].name}) exit 1 ;; esac\n')
+    result = scratch.run(env=scratch.env(**failing_rm))
+    assert result.returncode == 0, result.stderr
+    assert f"could not delete the old archive {old[failing]}; pruning stopped" in result.stderr
+    assert [path.exists() for path in old] == [index >= failing for index in range(3)]
+    if failing == 1:
+        assert "pruned 1 old archive; 3 kept" in result.stdout
+    else:
+        assert "pruned" not in result.stdout
+    status = json.loads((scratch.data / "backup_status.json").read_text())
+    assert (scratch.dest / status["archive"]).exists()
+    assert status["archive"] not in [path.name for path in old]
 
 # --- Refusals: nothing is written anywhere -------------------------------------------------------
 
@@ -431,7 +758,12 @@ def _refusal_cases():
         "key not in keyring": (lambda s: s.conf(f"RECIPIENT={'A1' * 20}\nDEST={s.dest}\n"), "not in the GnuPG keyring"),
         "key cannot encrypt": (
             lambda s: s.conf(f"RECIPIENT={s.keys.sign_only}\nDEST={s.dest}\n"), "no usable encryption"),
-        "unknown setting": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=7\n"), "unknown setting KEEP"),
+        "unknown setting": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRETAIN=7\n"), "unknown setting RETAIN"),
+        "KEEP zero": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=0\n"), "KEEP"),
+        "KEEP negative": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=-1\n"), "KEEP"),
+        "KEEP not a number": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=ten\n"), "KEEP"),
+        "KEEP fraction": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1.5\n"), "KEEP"),
+        "KEEP too large": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1000000\n"), "KEEP"),
         "setting twice": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRECIPIENT={s.keys.fpr}\n"), "set twice"),
         "not NAME=value": (lambda s: s.conf(f"RECIPIENT {s.keys.fpr}\n"), "expected NAME=value"),
         "conf writable by others": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\n", 0o620), "writable by other users"),
@@ -443,6 +775,14 @@ def _refusal_cases():
         "DEST is a file": (
             lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.root}/afile\n"), _write(s.root / "afile", b"x")),
             "not a directory"),
+        "DEST not writable": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
+                       s.dest.chmod(0o500)),
+            "is not writable"),
+        "DEST cannot be created": (
+            lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.root}/read-only/dest\n"),
+                       (s.root / "read-only").mkdir(mode=0o500)),
+            "cannot create DEST"),
         "DEST writable by others": (
             lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
                        s.dest.chmod(0o777)),
@@ -478,6 +818,119 @@ def test_refuses_a_destination_inside_the_repository(scratch, keys):
     assert _tree(scratch.root) == before
 
 
+def test_running_through_a_symlink_finds_the_real_repository(scratch, keys):
+    """A link in ~/bin used to make ~ the repository, so the default DEST (~/backups/...) was refused."""
+    link = scratch.home / "bin" / "backup-data.sh"
+    link.parent.mkdir(mode=0o700)
+    link.symlink_to(SCRIPT)
+    scratch.conf(f"RECIPIENT={keys.fpr}\n")
+    result = scratch.run(script=link)
+    assert result.returncode == 0, result.stderr
+    assert len(scratch.archives(scratch.home / "backups" / "cracked-oura")) == 1
+
+    inside = REPO / "wpb-test-destination-must-not-be-created"
+    assert not inside.exists()
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={inside}\n")
+    try:
+        result = scratch.run(script=link)
+        created = inside.exists()
+    finally:
+        shutil.rmtree(inside, ignore_errors=True)
+    assert result.returncode == 2 and "inside the repository" in result.stderr and not created, result.stderr
+
+
+@pytest.mark.parametrize("name, via_link", [("data\nwith-a-newline", False), ("data\n", False), ("data\n", True)])
+def test_refuses_a_data_directory_path_with_a_newline(scratch, keys, name, via_link):
+    """
+    A newline at the end is the dangerous one: command substitution drops it, and the path without it is
+    another data directory (here the scratch one, set up to back up), which would be backed up instead.
+    It is refused when it is in the path given and when it is in the path a symbolic link resolves to.
+    """
+    data = scratch.root / name
+    _make_data_dir(data)
+    _write(data / "backup.conf", f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n".encode())
+    given = data
+    if via_link:
+        given = scratch.root / "link-to-data"
+        given.symlink_to(data)
+    scratch.good_conf()
+    before = _tree(scratch.root)
+    result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=str(given)))
+    assert result.returncode == 2 and "newline" in result.stderr, (result.returncode, result.stderr)
+    assert _tree(scratch.root) == before
+
+
+@pytest.mark.parametrize("case", ["read-only DEST", "DEST under a read-only directory"])
+def test_check_refuses_a_dest_it_cannot_write(scratch, keys, case):
+    if case == "read-only DEST":
+        dest = scratch.dest
+        dest.mkdir(mode=0o700)
+        dest.chmod(0o500)
+    else:
+        (scratch.root / "read-only").mkdir(mode=0o500)
+        dest = scratch.root / "read-only" / "dest"
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={dest}\n")
+    before = _tree(scratch.root)
+    result = scratch.run("--check")
+    assert result.returncode == 2 and "writable" in result.stderr, (result.returncode, result.stderr)
+    assert _tree(scratch.root) == before
+
+
+def test_refuses_a_dest_it_cannot_read(scratch, keys):
+    """
+    Mode 0300 can be written and entered but not listed, and the run lists DEST (its lock, the files of a
+    killed run, pruning). Both --check and the run refuse it before writing anything.
+    """
+    scratch.dest.mkdir(mode=0o700)
+    stale = scratch.data / ".backup-tmp.AbC123"  # what a killed run left: a refused run leaves it too
+    _write(stale / DB_NAME, b"plaintext left by a killed run")
+    scratch.good_conf()
+    scratch.dest.chmod(0o300)
+    try:
+        before = _tree(scratch.root)
+        results = [scratch.run("--check"), scratch.run()]
+        after = _tree(scratch.root)
+    finally:
+        scratch.dest.chmod(0o700)
+    for result in results:
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert f"DEST ({scratch.dest}) is not readable" in result.stderr and result.stdout == ""
+    assert after == before
+    assert list(scratch.dest.iterdir()) == []
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+def test_an_existing_dest_readable_by_others_is_tightened_to_0700(scratch, keys):
+    scratch.dest.mkdir(mode=0o700)
+    scratch.dest.chmod(0o755)
+    scratch.good_conf()
+    check = scratch.run("--check")
+    assert check.returncode == 0 and "tightened to 0700" in check.stdout, check
+    assert _mode(scratch.dest) == 0o755  # --check changes nothing
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert _mode(scratch.dest) == 0o700
+
+
+def test_the_environment_helper_refuses_anything_that_could_reach_a_real_keyring(scratch):
+    """
+    Checked without running gpg or the script: each call must raise before anything runs. The real keyring
+    is found from the password database, not from HOME, which may itself be a scratch path under /tmp.
+    """
+    real_keyring = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".gnupg"
+    with pytest.raises(RuntimeError):
+        scratch.env(GNUPGHOME=None)
+    with pytest.raises(RuntimeError):
+        scratch.env(GNUPGHOME=str(real_keyring))
+    with pytest.raises(RuntimeError):
+        scratch.env(HOME=None)
+    with pytest.raises(RuntimeError):
+        scratch.check_env({"PATH": "/usr/bin:/bin", "HOME": str(scratch.home)})
+    for outside_tmp in (real_keyring, Path("/var/lib/wpb-test-not-a-keyring/.gnupg")):
+        with pytest.raises(RuntimeError):
+            _scratch_gnupghome(outside_tmp)
+
+
 def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, keys):
     scratch.good_conf()
     before = _tree(scratch.root)
@@ -488,6 +941,14 @@ def test_check_writes_nothing_and_warns_when_the_private_key_is_here(scratch, ke
     assert _tree(scratch.root) == before
 
     result = scratch.run("--check", env=scratch.env(GNUPGHOME=str(keys.owner)))
+    assert result.returncode == 0, result.stderr
+    assert "private key" in result.stderr
+    assert _tree(scratch.root) == before
+
+    # gpg.conf is not read by either listing: one that gpg rejects changes neither result.
+    home = scratch.home_with(UNREADABLE_GPG_CONF, source=keys.owner)
+    before = _tree(scratch.root)
+    result = scratch.run("--check", env=scratch.env(GNUPGHOME=str(home)))
     assert result.returncode == 0, result.stderr
     assert "private key" in result.stderr
     assert _tree(scratch.root) == before
@@ -503,27 +964,29 @@ def _hold_lock(s: Scratch) -> int:
     return fd
 
 
+def _stub(s: Scratch, tool: str, body: str) -> Dict[str, str]:
+    """
+    Puts a shell script named `tool` first on PATH: it runs `body` (which may exit; $REAL is the real
+    tool), then the real tool with the same arguments. Returns the environment change.
+    """
+    stub_dir = s.root / "stub-bin"
+    stub_dir.mkdir(mode=0o700, exist_ok=True)
+    real = shutil.which(tool)
+    assert real and not real.startswith(str(stub_dir))
+    (stub_dir / tool).write_text(f"#!/bin/sh\nREAL=\"{real}\"\n{body}exec \"$REAL\" \"$@\"\n")
+    (stub_dir / tool).chmod(0o700)
+    return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+
 def _failing_gpg(s: Scratch) -> Dict[str, str]:
     """A gpg that behaves normally except that encryption writes half an archive and fails."""
-    stub_dir = s.root / "stub-bin"
-    stub_dir.mkdir(mode=0o700)
-    real_gpg = shutil.which("gpg")
-    (stub_dir / "gpg").write_text(
-        "#!/bin/sh\n"
-        'for arg in "$@"; do if [ "$arg" = --encrypt ]; then printf "half an archive"; exit 2; fi; done\n'
-        f'exec "{real_gpg}" "$@"\n'
+    return _stub(
+        s, "gpg", 'for arg in "$@"; do if [ "$arg" = --encrypt ]; then printf "half an archive"; exit 2; fi; done\n'
     )
-    (stub_dir / "gpg").chmod(0o700)
-    return {"PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
 
 
 def _corrupt_database(s: Scratch) -> None:
     _write(s.data / DB_NAME, b"not a database " * 1000)
-
-
-def _read_only_destination(s: Scratch) -> None:
-    s.dest.mkdir(mode=0o700)
-    s.dest.chmod(0o500)
 
 
 def _symlinked_listed_file(s: Scratch) -> None:
@@ -531,10 +994,45 @@ def _symlinked_listed_file(s: Scratch) -> None:
     (s.data / "auth.json").symlink_to(s.data / "oura_config.json")
 
 
+def _corrupt_last_page(s: Scratch) -> None:
+    """Zeroes the page-type byte of the database's last page: `.backup` copies it, quick_check rejects it."""
+    db = s.data / DB_NAME
+    data = bytearray(db.read_bytes())
+    page_size = int.from_bytes(data[16:18], "big") or 65536
+    data[len(data) - page_size] = 0
+    db.write_bytes(bytes(data))
+
+
+def _failing_tar(s: Scratch) -> Dict[str, str]:
+    """A tar that writes some bytes and fails: gpg still succeeds, so only pipefail catches it."""
+    return _stub(s, "tar", 'case " $* " in *" --create "*) printf "a few bytes"; exit 2 ;; esac\n')
+
+
+def _failing_sync_of_partial(s: Scratch) -> Dict[str, str]:
+    return _stub(s, "sync", 'case "$*" in *.partial.*) exit 1 ;; esac\n')
+
+
+def _failing_status_write(s: Scratch) -> Dict[str, str]:
+    return _stub(s, "mktemp", 'case "$*" in *.backup_status.json.*) exit 1 ;; esac\n')
+
+
+def _corrupt_index_page(s: Scratch) -> None:
+    """An index built after the rows ends the file, so the damaged page is an index page: sqlite3 exits 0
+    and lists the problem instead of failing."""
+    con = sqlite3.connect(s.data / DB_NAME)
+    con.execute("CREATE INDEX heart_rate_note ON heart_rate (note)")
+    con.commit()
+    con.close()
+    _corrupt_last_page(s)
+
+
 FAILURE_CASES = {
+    "snapshot fails quick_check (table page)": (_corrupt_last_page, "failed SQLite's quick_check"),
+    "snapshot fails quick_check (index page)": (_corrupt_index_page, "failed SQLite's quick_check"),
+    "tar fails, gpg succeeds": (_failing_tar, "tar or gpg failed"),
+    "archive cannot be flushed": (_failing_sync_of_partial, "cannot flush"),
     "database is not SQLite": (_corrupt_database, "SQLite online backup"),
     "encryption fails": (_failing_gpg, "tar or gpg failed"),
-    "DEST not writable": (_read_only_destination, "cannot write to DEST"),
     "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
     "another backup is running": (_hold_lock, "another backup"),
 }
@@ -562,6 +1060,146 @@ def test_failure_exits_non_zero_and_leaves_the_status_untouched(scratch, case):
     assert list(scratch.tmpdir.iterdir()) == []
 
 
+def test_after_the_archive_is_stored_a_failure_still_leaves_the_status_untouched(scratch, keys):
+    """The archive is in DEST, then flushing DEST or writing the status fails: exit 1, old status kept."""
+    scratch.good_conf()
+    failing_sync = _stub(scratch, "sync", f'if [ "$2" = "{scratch.dest}" ]; then exit 1; fi\n')
+    result = scratch.run(env=scratch.env(**failing_sync))
+    assert result.returncode == 1 and "cannot flush" in result.stderr, result.stderr
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+    assert len(scratch.archives()) == 1 and not any(p.name.startswith(".") for p in scratch.dest.iterdir())
+
+    shutil.rmtree(scratch.root / "stub-bin")
+    result = scratch.run(env=scratch.env(**_failing_status_write(scratch)))
+    assert result.returncode == 1 and "status file" in result.stderr, result.stderr
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+    assert not any(p.name.startswith(".backup_status") for p in scratch.data.iterdir())
+
+
+# --- Which key the archive is encrypted to -------------------------------------------------------------
+
+
+def _recipient_key_ids(keys: Keys, archive: Path) -> List[str]:
+    """
+    The key id of each of the archive's public-key packets, read without decrypting (a hidden recipient's
+    is 0000000000000000), with the server's own gpg.conf-free home.
+    """
+    listing = _gpg(keys.server, "--list-only", "--list-packets", str(archive)).stdout.decode()
+    packets = [line for line in listing.splitlines() if line.startswith(":pubkey enc packet:")]
+    return [re.search(r"keyid ([0-9A-F]{16})", line).group(1) for line in packets]
+
+
+def _encryption_subkey_id(keys: Keys, fpr: str) -> str:
+    listing = _gpg(keys.server, "--with-colons", "--list-keys", fpr).stdout.decode()
+    rows = [row.split(":") for row in listing.splitlines()]
+    (key_id,) = [row[4] for row in rows if row[0] == "sub" and "e" in row[11]]
+    return key_id
+
+
+@pytest.mark.parametrize("pinned", ["fpr", "decoy"])
+def test_encrypts_to_the_pinned_fingerprint_when_two_keys_share_the_user_id(scratch, keys, pinned):
+    """gpg given the shared user id picks one of the two; only the fingerprint names the right one."""
+    fpr = getattr(keys, pinned)
+    scratch.conf(f"RECIPIENT={fpr}\nDEST={scratch.dest}\n")
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    assert _recipient_key_ids(keys, scratch.archives()[0]) == [_encryption_subkey_id(keys, fpr)]
+
+
+# A gpg.conf line that gpg rejects: any gpg that reads the file exits 2.
+UNREADABLE_GPG_CONF = "wpb-test-no-such-option\n"
+
+
+@pytest.mark.parametrize("gpg_conf", [
+    "encrypt-to {decoy}\n", "hidden-encrypt-to {decoy}\n", "group {fpr}={decoy}\n",
+    "recipient {decoy}\n", "hidden-recipient {decoy}\n", "recipient-file {decoy_file}\n",
+    "hidden-recipient-file {decoy_file}\n", UNREADABLE_GPG_CONF,
+])
+def test_gpg_conf_cannot_add_or_swap_a_recipient(scratch, keys, gpg_conf):
+    """The archive has exactly one public-key packet, for the pinned key, whatever gpg.conf says."""
+    decoy_file = scratch.root / "decoy.pub.asc"
+    decoy_file.write_bytes(_gpg(keys.server, "--armor", "--export", keys.decoy).stdout)
+    home = scratch.home_with(gpg_conf.format(fpr=keys.fpr, decoy=keys.decoy, decoy_file=decoy_file))
+    scratch.good_conf()
+    result = scratch.run(env=scratch.env(GNUPGHOME=str(home)))
+    assert result.returncode == 0, result.stderr
+    assert _recipient_key_ids(keys, scratch.archives()[0]) == [_encryption_subkey_id(keys, keys.fpr)]
+
+
+def test_refuses_when_gpg_lists_more_than_one_key_for_the_fingerprint(scratch, keys):
+    scratch.good_conf()
+    env = _stub(scratch, "gpg", 'for a in "$@"; do if [ "$a" = --list-keys ]; then out=$("$REAL" "$@") || exit $?; '
+                                'printf "%s\\n%s\\n" "$out" "$out"; exit 0; fi; done\n')
+    before = _tree(scratch.data)
+    result = scratch.run(env=scratch.env(**env))
+    assert result.returncode == 2 and "expected exactly one" in result.stderr, result.stderr
+    assert _tree(scratch.data) == before and not scratch.dest.exists()
+
+
+def test_the_archive_name_is_utc_whatever_the_local_zone(scratch, keys):
+    scratch.good_conf()
+    before = time.time()
+    result = scratch.run(env=scratch.env(TZ="Pacific/Kiritimati"))  # UTC+14
+    after = time.time()
+    assert result.returncode == 0, result.stderr
+    stamp = re.fullmatch(r"cracked-oura-(\d{8}T\d{6})Z\.tar\.gpg", scratch.archives()[0].name).group(1)
+    named = time.mktime(time.strptime(stamp, "%Y%m%dT%H%M%S")) - time.mktime(time.gmtime(0))
+    assert before - 2 <= named <= after + 1, (stamp, before, after)
+
+
+def _run_in_a_terminal(args: List[str], typed: str, env: Dict[str, str], cwd: Path, timeout: float = 120):
+    """
+    Runs `args` with stdin, stdout and stderr on a new pseudo-terminal, as the owner would at a shell, types
+    `typed` into it, and returns the exit code and everything the terminal showed (with the echo of `typed`).
+    The child gets its own session, so it can never reach the terminal pytest itself runs in.
+    """
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd,
+                                start_new_session=True)
+    finally:
+        os.close(slave)
+    shown = b""
+    deadline = time.monotonic() + timeout
+    try:
+        os.write(master, typed.encode())
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # EIO: every copy of the terminal's other end is closed, the child has exited
+                break
+            if not chunk:
+                break
+            shown += chunk
+    finally:
+        os.close(master)
+        if proc.poll() is None and time.monotonic() >= deadline:
+            proc.kill()
+    return proc.wait(timeout=timeout), shown.decode(errors="replace")
+
+
+def test_the_restored_key_is_what_cli_ring_show_key_prints(scratch, keys):
+    """
+    The design's acceptance: on the restored directory, `cli ring show-key` prints the live fingerprint.
+    show-key runs only in a terminal (its input and output both), so it runs on a pseudo-terminal here.
+    """
+    scratch.good_conf()
+    result = scratch.run()
+    assert result.returncode == 0, result.stderr
+    restored = scratch.root / "restore"
+    _restore(keys, scratch.archives()[0], restored)
+    env = scratch.env(CRACKED_OURA_DATA_DIR=str(restored))
+    code, shown = _run_in_a_terminal([sys.executable, "-m", "backend.src.cli", "ring", "show-key", "TESTSERIAL1"],
+                                     "TESTSERIAL1\n", env=env, cwd=REPO)
+    assert code == 0, shown
+    assert "Type the serial TESTSERIAL1" in shown
+    assert f"fingerprint {TEST_KEY_FINGERPRINT}" in shown
+    assert " ".join(TEST_KEY_HEX[i:i + 4] for i in range(0, 32, 4)) in shown
+
+
 # --- Unit files (written to the repository, never installed by tests) ---------------------------
 
 
@@ -579,9 +1217,60 @@ def test_unit_files_run_the_script_daily():
     assert service["Type"] == ["oneshot"]
     assert service["ExecStart"] == ["@REPO@/deploy/backup-data.sh"]
     assert service["UMask"] == ["0077"]
+    # Above the 5-minute SQLite wait plus the 20-minute DEST wait, with room for a large database.
+    assert service["TimeoutStartSec"] == ["2h"]
     assert "CRACKED_OURA_DATA_DIR" not in " ".join(service.get("Environment", []))  # same default as the server
     timer = _unit(TIMER_UNIT)
     assert timer["OnCalendar"] and timer["Persistent"] == ["true"]
     assert timer["Unit"] == ["cracked-oura-backup.service"]
     assert timer["WantedBy"] == ["timers.target"]
     assert os.access(SCRIPT, os.X_OK)
+
+
+# --- docs/backup.md -------------------------------------------------------------------------------
+
+DOCS = REPO / "docs" / "backup.md"
+
+
+def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_prune():
+    text = DOCS.read_text()
+    table = text[text.index("## What goes into an archive"):text.index("Nothing else from the data directory")]
+    for name in (DB_NAME, *LISTED_FILES):
+        assert f"| `{name}` |" in table, name
+    assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
+    assert "`KEEP` is optional and defaults to 30" in text
+    assert "An empty `KEEP=` also means 30" in text
+
+
+def test_docs_say_which_files_in_dest_the_script_ever_deletes():
+    old = _section(DOCS.read_text(), "## Old archives")
+    # The partial file of a killed run is deleted by the next run, so it is not in the "left alone" list.
+    assert "partial files) is left" not in old
+    assert ".cracked-oura-<time>.tar.gpg.partial.<6 letters or digits>" in old
+    # Amendment 19 B.
+    assert "Later-named\n  archives are neither deleted nor counted toward `KEEP`" in old
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    ends = [i for i in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if i != -1]
+    return text[start:min(ends) if ends else len(text)]
+
+
+def test_docs_say_gpg_conf_is_not_read():
+    setup = _section(DOCS.read_text(), "### 3. Copy the public key to the server and import it")
+    assert "`--no-options`" in setup and "`gpg.conf` is not read at all" in setup
+
+
+def test_docs_setup_and_restore_commands_are_safe_to_follow():
+    text = DOCS.read_text()
+    # The restore onto the server names the data directory as $DATA does, not a hard-coded default.
+    assert "~/.local/share/CrackedOura" not in _section(text, "## Restore onto the server")
+    # The private-key export is written under umask 077.
+    export = next(line for line in text.splitlines() if "--export-secret-keys" in line)
+    assert "umask 077" in export
+    # A user timer runs while logged out only with lingering.
+    assert "loginctl enable-linger" in _section(text, "### 5. First backup, then the timer")
+    # Testing never reaches the real keyring: GNUPGHOME is set explicitly.
+    assert "must set `GNUPGHOME`" in text
+    assert "can be read and written" in _section(text, "### 4. Set the fingerprint")

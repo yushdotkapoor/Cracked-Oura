@@ -740,16 +740,16 @@ def test_diff_full_when_an_old_anchor_is_placed_differently():
     assert clock.diff(old_t, new_t) == Change("full", (), ())
 
 
-def test_diff_full_when_only_the_segment_index_of_an_old_anchor_moves():
-    # two phone segments swap places with nothing else changed is not constructible; an index move with the same
-    # count needs one segment gone and one new. Built by hand: same anchors, the segments in the other order
+def test_diff_full_when_only_the_state_of_an_old_anchor_changes():
+    # built by hand: the same segments, and anchor 11 goes from "kept" to "skipped" in the same segment (index 1).
+    # An old anchor whose index alone moves: test_ring_clock_gaps.py
     a, b = BOOT_A[0], BOOT_B[0]
     seg_a = clock.Segment("R", (a,), a.ring_ms, a.ring_ms, a.unix_ms, a.unix_ms)
     seg_b = clock.Segment("R", (b,), b.ring_ms, b.ring_ms, b.unix_ms, b.unix_ms)
     old = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("kept", 1)})
     assert clock.diff(old, old) == Change("same", (), ())
-    moved = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("skipped", 1)})
-    assert clock.diff(old, moved) == Change("full", (), ())
+    changed = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("skipped", 1)})
+    assert clock.diff(old, changed) == Change("full", (), ())
 
 
 def test_diff_insert_between_two_old_anchors():
