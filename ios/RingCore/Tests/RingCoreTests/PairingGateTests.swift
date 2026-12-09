@@ -172,6 +172,116 @@ final class PairingGateTests: XCTestCase {
         XCTAssertLessThan(off, lines.firstIndex(of: "show r17")!)
     }
 
+    /// Ruling (a) on review-amend16 G5-D: `run` disconnects only while it holds the connection, from R5 to the
+    /// hand-over before R16. A background session that starts while R17's page is open is still connected
+    /// when `run` returns, and `run`'s exit does not cut it. A stop at R16 (the Retry page) makes no transport
+    /// call of the wizard's after the hand-over either.
+    func testRunNeverDisconnectsAfterTheHandOver() {
+        let w = PairingWorld()
+        w.owner.holdMs[.r17] = 1_000
+        let (bg, _) = w.backgroundEngine(w.ring, tag: "bg-A")
+        let bgOutcome = Box<SessionOutcome?>(nil)
+        let serial = w.serial
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            guard step == .r17 else { return }
+            w.ring.add(60)
+            w.ring.latencyMs = 300   // a session longer than the page
+            w.detach { bgOutcome.value = await bg.runSession(serial: serial) }
+        }
+        let box = w.start()
+        XCTAssertTrue(w.advance(until: { box.value != nil }))
+        XCTAssertEqual(box.value, .finished)
+        XCTAssertNil(bgOutcome.value, "the background session still runs when run returns")
+        XCTAssertTrue(w.ring.connected, "and holds its link")
+        XCTAssertTrue(w.advance(until: { bgOutcome.value != nil }))
+        XCTAssertEqual(bgOutcome.value, .ok, "run's exit did not cut it")
+        var lines = w.trace.lines
+        XCTAssertFalse(lines[lines.firstIndex(of: "r16: connect")!...].contains { $0.hasPrefix("wizard: ") })
+        XCTAssertFalse(lines.contains("ring drop"))
+        w.checkAfterRun()
+
+        let v = PairingWorld()
+        v.ring.dropOnFetch = { $0 == 1 }
+        guard case .stopped(.r16, _) = v.run() else { return XCTFail() }
+        lines = v.trace.lines
+        XCTAssertFalse(lines[lines.firstIndex(of: "r16: connect")!...].contains { $0.hasPrefix("wizard: ") })
+    }
+
+    /// Ruling (c) on review-amend16 (G5-F): every exit of the session the wizard starts at R16 ends it in the
+    /// gate (`endSession`), so a later `enterPairing()` returns and the owner's Retry finishes. Exits: ok, the
+    /// link lost, the connect failed, the authentication refused (latched) or silent, and the two skips after
+    /// START (a drain pause, no key).
+    func testEveryExitOfTheWizardsSessionEndsItAndEnterPairingReturns() {
+        let none: (PairingWorld) -> Void = { _ in }
+        let cases: [(String, (PairingWorld) -> Void, (PairingWorld) -> Void)] = [
+            ("ok", none, none),
+            ("link lost", { $0.ring.dropOnFetch = { $0 == 1 } }, none),
+            ("connect failed", { $0.ring.connectFails = { $0 == 4 } }, none),
+            ("authentication refused", { $0.ring.authMode = { $0 == 3 ? .result(0x01) : .normal } },
+             { w in try! w.store.update { $0.syncLatch = nil } }),
+            ("authentication silent", { $0.ring.authMode = { $0 == 3 ? .silence : .normal } }, none),
+            ("drain pause", { w in
+                let base = w.owner.onShow
+                w.owner.onShow = { step in
+                    base?(step)
+                    if step == .r16 { try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) } }
+                }
+            }, { w in try! w.store.update { $0.drainPause = nil } }),
+            ("no key", { w in
+                let base = w.owner.onShow
+                w.owner.onShow = { step in
+                    base?(step)
+                    if step == .r16 { w.keys.remove(serial: w.serial) }
+                }
+            }, { w in try! w.keys.store(key: Array(repeating: 0x5a, count: 16), serial: w.serial) }),
+        ]
+        for (name, fault, repair) in cases {
+            let w = PairingWorld()
+            fault(w)
+            let outcome = w.run()
+            XCTAssertGreaterThan(w.trace.count(prefix: "r16: "), 0, "\(name): the wizard started its session")
+            XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), "\(name): the session ended in the gate")
+            let gate = w.gate
+            let entered: Bool? = w.sim.run {
+                await gate.enterPairing()
+                gate.leavePairing()
+                return true
+            }
+            XCTAssertEqual(entered, true, "\(name): enterPairing returns")
+            if outcome == .finished { continue }
+            XCTAssertNotEqual(name, "ok")
+            w.owner.onShow = { step in
+                if step == .r5 { try! w.store.update { $0.wizard?.peripheralId = w.peripheralId } }
+            }
+            w.ring.dropOnFetch = { _ in false }
+            w.ring.connectFails = { _ in false }
+            w.ring.authMode = { _ in .normal }
+            repair(w)
+            XCTAssertEqual(w.run(), .finished, "\(name): Retry finishes")
+        }
+    }
+
+    /// The wizard waits for a background session of another ring that ends in error, as for one that ends ok.
+    func testRunWaitsForASessionOfAnotherRingThatFails() {
+        let w = PairingWorld()
+        let other = w.addPairedRing(serial: "RING0002", name: "ringB")
+        other.latencyMs = 400
+        other.dropOnFetch = { $0 == 1 }
+        let (bg, _) = w.backgroundEngine(other, tag: "bg-B")
+        let bgOutcome = ResultBox<SessionOutcome>()
+        w.sim.spawn { bgOutcome.set(await bg.runSession(serial: "RING0002")) }
+        XCTAssertTrue(w.advance(until: { other.connected }))
+        let started = w.start()
+        XCTAssertTrue(w.advance(until: { started.value != nil }))
+        XCTAssertEqual(started.value, .finished)
+        guard case .error? = bgOutcome.value else { return XCTFail("\(String(describing: bgOutcome.value))") }
+        let lines = w.trace.lines
+        XCTAssertLessThan(lines.lastIndex { $0.hasPrefix("bg-B: ") }!, lines.firstIndex(of: "show p1")!)
+        w.checkAfterRun()
+    }
+
     /// Every way out of `run` releases the gate: a stop at P1, at R5, at R16, and a latch.
     func testEveryExitReleasesTheGate() {
         let cases: [(String, (PairingWorld) -> Void)] = [
