@@ -1026,6 +1026,79 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    /// Round 6, the review of 81504bd: judging a URL a piece at a time let a key across its signs through
+    /// (`user:79:04:...@`: 20,000 of 20,000 keys at 81504bd, none at bc0ec79).
+    func testAKeyAcrossTheSignsOfAURLIsRedacted() {
+        for (line, expected) in [
+            ("get https://user:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4@ring.example.org/up status=200",
+             "get https://user:<redacted>@ring.example.org/up status=200"),
+            ("get https://79.04.61.75.d9.5d.39.db.df.ae.80.46.fc.c9.cc.f4/up status=200",
+             "get https://<redacted>/up status=200"),
+            ("get https://ring.example.org:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4/up status=200",
+             "get https://ring.example.org:<redacted>/up status=200"),
+            ("get https://ring.example.org/keys/79/04/61/75/d9/5d/39/db/df/ae/80/46/fc/c9/cc/f4/install status=200",
+             "get https://ring.example.org/keys/<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/79046175:d95d39db:dfae8046:fcc9ccf4/install status=200",
+             "get https://ring.example.org/keys/<redacted>/install status=200"),
+            // Not an IPv6 address: judged as any text.
+            ("get https://[79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4]:8443/up status=200",
+             "get https://[<redacted>/up status=200"),
+            // Standard base64 holding a `/`: a key, a frame starting `24`, a key of capitals, and a frame
+            // that starts inside 22 characters that could be a key.
+            ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ==/install status=200",
+             "get https://ring.example.org/keys/<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ status=200",
+             "get https://ring.example.org/keys/<redacted> status=200"),
+            ("get https://ring.example.org/keys/JBA0YL4xIB5p/tqg7ui5mX9c/install status=200",
+             "get https://ring.example.org/keys/<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/+6J4/PP3QPUF3Y551LHVOA==/install status=200",
+             "get https://ring.example.org/keys/<redacted>/install status=200"),
+            ("get https://[2001:db8::1]:8443/keys/JBBdGhrL2BOw/R1cDOWsB+bs status=200",
+             "get https://[2001:db8::1]:<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Known to pass, as an IPv6 address passes: a key written as one, the host of a URL
+        // (`https://[7904:6175:...:ccf4]/`). Not asserted here.
+        //
+        // Seeded: keys in the forms rules 1, 2, 4 and 6 take, in each part of a URL.
+        var random = SplitMix(state: 0x0e1_5ca1_ab1e_f3f3)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 60 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let hex = key.map { String(format: "%02x", $0) }
+            let words = stride(from: 0, to: 16, by: 2).map { hex[$0] + hex[$0 + 1] }
+            let frame = Data([0x24, 0x10] + key).base64EncodedString()
+            // Each form, and how many of its characters in a row show 8 bytes.
+            let forms: [(String, Int)] = [
+                (hex.joined(), 16), (hex.joined(separator: ":"), 23), (hex.joined(separator: "."), 23),
+                (hex.joined(separator: "/"), 23), (hex.joined(separator: "-"), 23), (words.joined(separator: "."), 19),
+                (key.map { String($0) }.joined(separator: "."), 15), (hex.map { "%" + $0 }.joined(), 24),
+                (Data(key).base64EncodedString(), 11), (String(Data(key).base64EncodedString().dropLast(2)), 11),
+                (frame, 11),
+            ]
+            for (spelling, shown) in forms {
+                for template in ["https://user:{k}@ring.example.org/up", "https://{k}@ring.example.org/up",
+                                 "https://{k}/up", "https://{k}.ring.example.org/up", "https://ring.example.org:{k}/up",
+                                 "https://ring.example.org/keys/{k}/install", "https://ring.example.org/up/{k}",
+                                 "https://ring.example.org/up?key={k}&n=1", "https://ring.example.org/up#{k}",
+                                 "https://[2001:db8::1]:8443/keys/{k}"] {
+                    let line = "get " + template.replacingOccurrences(of: "{k}", with: spelling) + " status=200"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    if (0 ... (characters.count - shown)).contains(where: {
+                        out.contains(String(characters[$0 ..< $0 + shown]))
+                    }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }

@@ -87,11 +87,16 @@
 //     the fields are in range (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
 //   Each only as a word of its own that is not the head of a longer chain: one followed by `:` `-` `.`
 //   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
-// A URL (a scheme of up to ten letters and `://` at a word start) is judged a piece at a time: its scheme
-// and host parted at `:` `/` `.` `[` `]` `@`, its path at `/`, so that an address, a port and the words of
-// a path stay (`https://10.20.30.40:8080/api/v2/ring/upload`, `https://[2001:db8::1]:8443/...`), and a
-// key that is a piece of its own is replaced (`/keys/<key>/install`, a host label of 32 hex digits, the
-// user part). Its query and fragment are judged as any text (`?key=<key>`).
+// A URL (a scheme of up to ten letters and `://` at a word start) is first searched for a key across its
+// signs, as any text: rules 1, 2 (16 bytes, not a frame) and 4 (`user:79:04:...@`, a host `79.04.61...`,
+// `/79/04/...`), and standard base64 of whole pieces between `/`, 22 characters that could be 16 bytes
+// with a capital among them, or 24 that start as a frame (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`); not
+// inside an IPv6 address in `[...]`. What is replaced stops at a `/`, so the words after it stay. The rest
+// is judged a piece at a time: its scheme and host parted at `:` `/` `.` `[` `]` `@`, its path at `/`, so
+// that an address, a port and the words of a path stay (`https://10.20.30.40:8080/api/v2/ring/upload`,
+// `https://[2001:db8::1]:8443/...`), and a key that is a piece of its own is replaced (`/keys/<key>/install`,
+// a host label of 32 hex digits, the user part). Its query and fragment are judged as any text
+// (`?key=<key>`).
 //
 // Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
 // a row (`24 10`, fifteen one-digit numbers); groups separated by letters, or by four or more characters
@@ -106,9 +111,9 @@
 // case, or no capital or no small letter): glued after it (`<key>wxyz`, `ab<key>cd`), or glued before it
 // by a word that does not end in `key` when the key has no digit, `==` or three capitals (`auth<key>`);
 // a frame starting `24` in base64 with no small letter, glued to a word of capitals with no sign between
-// (`TXJBA...`); a key written as a UUID that reads as version 4, kept as the app's ids are; in a URL, a
-// key written as its host (an IPv6 address) or parted by a `/` in its path (standard base64, which a
-// working path holds as `%2F`); octal or `\u{}` escapes; and any encoding not listed.
+// (`TXJBA...`); a key written as a UUID that reads as version 4, kept as the app's ids are; a key written
+// as an IPv6 address in `[...]`, the host of a URL (`https://[7904:6175:...:ccf4]/`), kept as an address
+// is; octal or `\u{}` escapes; and any encoding not listed.
 // Measured (a line that passed left the whole key):
 //   - on 1,000,000 uniformly random 16-byte keys per form, each in a log line, in standard and in URL-safe
 //     base64, each with and without padding: glued as `v2key<key>` or `deviceKey<key>`, none passed; as
@@ -116,7 +121,14 @@
 //     and 151 URL-safe without padding, none padded; written as a UUID, half of them in capitals, 15,558
 //     passed, as version 4;
 //   - on keys of small letters only (the review's script, 2,000 per context over seven contexts): after
-//     `auth`, 14,000 of 14,000 lines passed, and with `done` glued after them, 14,000 of 14,000.
+//     `auth`, 14,000 of 14,000 lines passed, and with `done` glued after them, 14,000 of 14,000;
+//   - in a URL, 2,000 uniformly random keys in each of 28 forms (hex in a row in either case, parted by
+//     `:` `.` `-` `/` `,` or a space, with or without leading zeros; 16- and 32-bit words; decimal; `%`
+//     escapes; base64 in both alphabets with and without padding; a frame starting `24` in base64 and in
+//     hex) in each of 15 places (the user, the password, the host, a host label, the port, the path, the
+//     query, the fragment, an IPv6 address in `[...]` as the host): none passed, but in that address,
+//     4,000 of 4,000 lines in the two forms that read as one (eight 16-bit words, with or without leading
+//     zeros).
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -212,37 +224,36 @@ public enum LogScrubber {
                 continue
             }
             if let url = url(bytes, at: index) {
-                // The scheme, host, port and path a piece at a time, each judged on its own: an address
-                // (`10.20.30.40:8080`, `[2001:db8::1]`) and the words of a path are no bytes, and a key there
-                // is a piece of its own (`/keys/<key>/install`). The query goes on as any text.
-                var piece = index
-                for position in index ... url.path {
-                    // `:` `/` `.` `[` `]` `@` part the scheme and host, `/` the path.
-                    let parts: [UInt8] = position < url.host ? [0x3a, 0x2f, 0x2e, 0x5b, 0x5d, 0x40] : [0x2f]
-                    guard position == url.path || parts.contains(bytes[position]) else { continue }
-                    out += scrubbedStretch(Array(bytes[piece ..< position]))
-                    if position < url.path { out.append(bytes[position]) }
-                    piece = position + 1
-                }
-                index = url.path
-                continue
-            }
-            if var end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
-                // Escapes linked to its end go with it, however few (`... 6708=%22\x3c\x42`, whose `22`
-                // ended a chain of groups). An end on a letter or digit inside a base64 run takes the rest
-                // of the run: in `bfae6fDf/WXeZqOh/DovYw==` rule 5 takes the head, and the tail alone is
-                // too short for rule 6.
-                while true {
-                    if let next = nextEscape(bytes, from: end) {
-                        end = next.end
-                    } else if isWordByte(bytes[end - 1]), base64CharacterEnd(bytes, at: end) != nil {
-                        end = padding(bytes, from: base64BodyEnd(bytes, from: end)).end
+                // Keys first, over the whole URL as over any text, so that one across its signs is taken
+                // (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`, base64 holding a `/`; `keyEnd`).
+                // Not inside an IPv6 address in `[...]`, which holds 16 bytes as a key does.
+                var piece = index, position = index
+                while position < url.path {
+                    if position < url.host, bytes[position] == 0x5b,
+                       let close = ipv6End(bytes, from: position + 1, before: url.host) {
+                        position = close
+                        continue
+                    }
+                    if let kept = readableEnd(bytes, from: position) {
+                        position = kept
+                    } else if let end = keyEnd(bytes, from: position) {
+                        out += urlPieces(bytes, piece ..< position, host: url.host)
+                        out += Array(placeholder.utf8)
+                        // Not past a `/`: the words of the path after a key stay (`/keys/<key>/install`).
+                        let stop = extended(bytes, end)
+                        position = bytes[end ..< stop].firstIndex(of: 0x2f) ?? stop
+                        piece = position
                     } else {
-                        break
+                        position += 1
                     }
                 }
+                out += urlPieces(bytes, piece ..< max(piece, url.path), host: url.host)
+                index = max(piece, url.path)
+                continue
+            }
+            if let end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
                 out += Array(placeholder.utf8)
-                index = end
+                index = extended(bytes, end)
                 continue
             }
             let byte = bytes[index]
@@ -250,6 +261,39 @@ public enum LogScrubber {
             index += 1
         }
         return out
+    }
+
+    /// Part of a URL with no key across its signs, a piece at a time, each judged on its own: an address
+    /// (`10.20.30.40:8080`, `[2001:db8::1]`) and the words of a path are no bytes, and a key there is a piece
+    /// of its own (`/keys/<key>/install`). `:` `/` `.` `[` `]` `@` part the scheme and host, `/` the path.
+    private static func urlPieces(_ bytes: [UInt8], _ range: Range<Int>, host: Int) -> [UInt8] {
+        var out: [UInt8] = []
+        var piece = range.lowerBound
+        for position in range.lowerBound ... range.upperBound {
+            let parts: [UInt8] = position < host ? [0x3a, 0x2f, 0x2e, 0x5b, 0x5d, 0x40] : [0x2f]
+            guard position == range.upperBound || parts.contains(bytes[position]) else { continue }
+            out += scrubbedStretch(Array(bytes[piece ..< position]))
+            if position < range.upperBound { out.append(bytes[position]) }
+            piece = position + 1
+        }
+        return out
+    }
+
+    /// The end of what is replaced, with the escapes linked to it, however few (`... 6708=%22\x3c\x42`,
+    /// whose `22` ended a chain of groups). An end on a letter or digit inside a base64 run takes the rest of
+    /// the run: in `bfae6fDf/WXeZqOh/DovYw==` rule 5 takes the head, and the tail alone is too short for
+    /// rule 6.
+    private static func extended(_ bytes: [UInt8], _ end: Int) -> Int {
+        var end = end
+        while true {
+            if let next = nextEscape(bytes, from: end) {
+                end = next.end
+            } else if isWordByte(bytes[end - 1]), base64CharacterEnd(bytes, at: end) != nil {
+                end = padding(bytes, from: base64BodyEnd(bytes, from: end)).end
+            } else {
+                return end
+            }
+        }
     }
 
     // MARK: Bytes
@@ -419,6 +463,76 @@ public enum LogScrubber {
         return base64End(bytes, from: start, weakRunEnd: &weakRunEnd)
     }
 
+    /// `redactedEnd` for a key across the signs of a URL: rules 1, 2 (16 bytes, not a frame) and 4, and
+    /// standard base64 that holds a `/` (`slashedEnd`). Rules 3, 5 and 6 would also take an address
+    /// (`10.20.30.40:8080`) or the words of a path (`/api/v2/ring/upload-pending`); they judge a URL a piece
+    /// at a time.
+    private static func keyEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        let runEnd = hexRunEnd(bytes, from: start)
+        if runEnd - start >= 16 { return runEnd }
+        if let end = escapesEnd(bytes, from: start) { return end }
+        guard startsWord(bytes, start) || (isHex(bytes[start]) && !isHex(bytes[start - 1])) else { return nil }
+        if let end = groupsEnd(bytes, from: start, frames: false) { return end }
+        guard var end = slashedEnd(bytes, from: start) else { return nil }
+        // A key or a frame may start inside these 22 or 24 characters and run on past them
+        // (`8443/keys/JBBdGhrL2BOw/R1cD...`): the later starts are tried as well.
+        var inner = start + 1
+        while inner < end {
+            if let later = slashedEnd(bytes, from: inner), later > end { end = later }
+            inner += 1
+        }
+        return end
+    }
+
+    /// Whole pieces of a URL between `/` that make 22 characters that could be 16 bytes (as rule 6(b)), with a
+    /// capital among them, so not the words of a path (`v2/ring/upload-pending`); or 24 that start as a
+    /// frame starting `24` does (as 6(c)). A key in standard base64 (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`).
+    private static func slashedEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard startsWord(bytes, start), start == 0 || !isBase64Byte(bytes[start - 1]) || bytes[start - 1] == 0x2f else {
+            return nil
+        }
+        // Whole pieces: they end the run or stand before a `/` (or its escape).
+        func endsPiece(_ end: Int) -> Bool {
+            guard let next = base64CharacterEnd(bytes, at: end) else { return true }
+            return next - end > 1 || bytes[end] == 0x2f
+        }
+        var end = start, count = 0, upper = false
+        while count < 24, let next = base64CharacterEnd(bytes, at: end) {
+            let byte = bytes[next - 1]
+            upper = upper || isUpper(byte)
+            count += 1
+            end = next
+            if count == 22, upper, [0x41, 0x51, 0x67, 0x77].contains(byte), endsPiece(end) {
+                return padding(bytes, from: end).end
+            }
+        }
+        // A frame starting `24` (as 6(c)): 18 bytes, `J` and a capital up to `P` first.
+        guard count == 24, bytes[start] == 0x4a, (0x41 ... 0x50).contains(bytes[start + 1]), endsPiece(end) else {
+            return nil
+        }
+        return padding(bytes, from: end).end
+    }
+
+    /// The `]` that closes an IPv6 address from `start` (after its `[`): three to nine groups of up to four
+    /// hex digits parted by `:` (so `::` too), the last maybe an IPv4 address; or nil.
+    private static func ipv6End(_ bytes: [UInt8], from start: Int, before limit: Int) -> Int? {
+        var end = start, groups = 1, digits = 0, dotted = false
+        while end < limit, bytes[end] != 0x5d {
+            if bytes[end] == 0x3a, !dotted {
+                groups += 1
+                digits = 0
+            } else if bytes[end] == 0x2e {
+                dotted = true
+            } else if isHex(bytes[end]), dotted || digits < 4 {
+                digits += 1
+            } else {
+                return nil
+            }
+            end += 1
+        }
+        return end < limit && (3 ... 9).contains(groups) ? end : nil
+    }
+
     /// The number of hex digits of the group that starts at `start` (without a `0x`), its end, and whether
     /// letters are glued after it. A group is a word of hex digits, or such digits glued to letters beyond
     /// `f`, as `f"key{k.hex(' ')}"` writes a key: the tail of a word (`key7f`) or its head (`f0ms`).
@@ -433,8 +547,8 @@ public enum LogScrubber {
         return (end - first, end, !endsWord(bytes, end))
     }
 
-    /// Rules 2 and 3: linked groups from `start` on.
-    private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+    /// Rules 2 and 3 (rule 2 alone without `frames`): linked groups from `start` on.
+    private static func groupsEnd(_ bytes: [UInt8], from start: Int, frames: Bool = true) -> Int? {
         var held = 0  // bytes, a group of n digits counting n/2 rounded up
         // The same with each group counting 2 bytes at least, or 4: a group of three or four digits shows that
         // the chain is in 16-bit words, two of five to eight digits with a letter among them that it is in
@@ -535,7 +649,7 @@ public enum LogScrubber {
             return fullWithout ? nil : lastEnd
         }
         if full, let lastEnd { return lastEnd }
-        if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
+        if frames, frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
         return nil
     }
 
