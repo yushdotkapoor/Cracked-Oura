@@ -237,8 +237,10 @@ database. The rules:
   writes, matched by its exact name, `.cracked-oura-<time>.tar.gpg.partial.<6 letters or digits>`, and
   only if it is a regular file.
 - Order is by name, which is the UTC time of the backup. The archive just written is never deleted, and
-  neither is an archive named later than it (one left by a clock that was once ahead), so in that case
-  more than `KEEP` can remain.
+  neither is an archive named later than it (one left by a clock that was once ahead). Later-named
+  archives are neither deleted nor counted toward `KEEP`: of the archives named before the one just
+  written, the newest `KEEP` − 1 stay. So `KEEP` correctly named archives remain, plus any later-named
+  ones.
 - A failed run deletes nothing, so failing backups never eat into the archives you have.
 - If a deletion fails, the script prints a warning and stops pruning; it still prints how many archives
   it had deleted before that, if any. The backup still counts as successful.

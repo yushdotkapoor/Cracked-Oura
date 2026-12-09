@@ -22,10 +22,11 @@
 #      directory and outside this repository);
 #   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>"}
 #      atomically;
-#   6. then deletes the oldest archives in DEST until KEEP remain (amendment 16 B). Only regular files
-#      named exactly cracked-oura-<8 digits>T<6 digits>Z.tar.gpg are counted or deleted, never the new
-#      archive or one named later than it. A pruning error is reported and changes neither the exit
-#      code nor backup_status.json. A failed run prunes nothing.
+#   6. then keeps KEEP archives in DEST: the new one and the newest KEEP - 1 named before it, deleting
+#      older ones (amendment 16 B). Only regular files named exactly
+#      cracked-oura-<8 digits>T<6 digits>Z.tar.gpg are counted or deleted. Archives named later than
+#      the new one are neither deleted nor counted (amendment 19 B). A pruning error is reported and
+#      changes neither the exit code nor backup_status.json. A failed run prunes nothing.
 # Nothing else from the data directory is archived; in particular not the import retry directory
 # (amendment 14 D-1, item 9).
 #
@@ -405,21 +406,28 @@ printf '%s: wrote %s (%s bytes: %s)\n' "$PROG" "$ARCHIVE" "$size" "${members[*]}
 # --- 6. Retention ----------------------------------------------------------------------------------
 # Runs only after a successful run. Errors are reported and change neither the exit code nor the status.
 
-# Deletes the oldest archives, by name, until KEEP remain. Stops at the new archive (an archive named
-# later than it survives a clock that was once ahead) and at the first deletion that fails, so it never
-# deletes a newer archive in place of an older one. Prints how many it deleted, also when it stopped early.
+# The new archive is one of the KEEP; of the archives named before it, the newest KEEP - 1 stay and the
+# older ones are deleted, oldest first. Archives named later than the new one (left by a clock that was
+# once ahead) are neither deleted nor counted (amendment 19 B). Stops at the first deletion that fails,
+# so it never deletes a newer archive in place of an older one. Prints how many it deleted, also when it
+# stopped early.
 prune_archives() {
-    local path name pruned=0 failed=0
-    local -a found=() sorted=()
+    local path name pruned=0 failed=0 later=0 note=""
+    local -a older=() sorted=()
     while IFS= read -r -d '' path; do
         name=${path##*/}
-        if [[ $name =~ $ARCHIVE_RE ]]; then found+=("$name"); fi
+        [[ $name =~ $ARCHIVE_RE ]] || continue
+        if [[ $name < $ARCHIVE_NAME ]]; then
+            older+=("$name")
+        elif [[ $name > $ARCHIVE_NAME ]]; then
+            later=$((later + 1))
+        fi
     done < <(find "$DEST_DIR" -mindepth 1 -maxdepth 1 -type f -name 'cracked-oura-*.tar.gpg' -print0)
-    local count=${#found[@]}
-    if ((count <= KEEP)); then return 0; fi
-    mapfile -t sorted < <(printf '%s\n' "${found[@]}" | sort)
+    local count=${#older[@]}
+    if ((count <= KEEP - 1)); then return 0; fi
+    mapfile -t sorted < <(printf '%s\n' "${older[@]}" | sort)
     for name in "${sorted[@]}"; do
-        if ((count <= KEEP)) || [[ ! $name < $ARCHIVE_NAME ]]; then break; fi
+        if ((count <= KEEP - 1)); then break; fi
         path=$DEST_DIR/$name
         if [ -L "$path" ] || [ ! -f "$path" ] || ! rm -f -- "$path"; then
             warn "could not delete the old archive $path; pruning stopped."
@@ -429,8 +437,10 @@ prune_archives() {
         count=$((count - 1))
         pruned=$((pruned + 1))
     done
+    if ((later > 0)); then note=", plus $later named later than the new one (not counted)"; fi
     if ((pruned > 0)); then
-        printf '%s: pruned %s old archive%s; %s kept\n' "$PROG" "$pruned" "$([ "$pruned" = 1 ] || echo s)" "$count"
+        printf '%s: pruned %s old archive%s; %s kept%s\n' "$PROG" "$pruned" "$([ "$pruned" = 1 ] || echo s)" \
+            "$((count + 1))" "$note"
     fi
     return "$failed"
 }

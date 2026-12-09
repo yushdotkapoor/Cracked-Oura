@@ -701,6 +701,28 @@ def test_never_prunes_the_new_archive_or_a_later_named_one(scratch, keys):
     assert [p.name for p in scratch.archives()] == sorted([new, future.name])
 
 
+def test_later_named_archives_are_neither_pruned_nor_counted(scratch, keys):
+    """
+    Amendment 19 B: a clock that was once ahead left three later-named archives. Ten daily runs with KEEP=3
+    leave the three newest correctly named archives and the three later-named ones. (Counting the
+    later-named ones toward KEEP would leave only the newest correctly named archive.)
+    """
+    scratch.dest.mkdir(mode=0o700)
+    later = [_old_archive(scratch.dest, f"202701{day:02d}T000000Z") for day in (1, 2, 3)]
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=3\n")
+    daily = _stub(scratch, "date",
+                  'if [ "$1" = -u ] && [ "$2" = +%Y%m%dT%H%M%SZ ]; then echo "$WPB_TEST_STAMP"; exit 0; fi\n')
+    written = []
+    for day in range(1, 11):
+        stamp = f"202612{day:02d}T043000Z"
+        result = scratch.run(env=scratch.env(WPB_TEST_STAMP=stamp, **daily))
+        assert result.returncode == 0, (day, result.stderr)
+        written.append(f"cracked-oura-{stamp}.tar.gpg")
+    assert [p.name for p in scratch.archives()] == sorted(written[-3:] + [p.name for p in later])
+    assert "pruned 1 old archive; 3 kept, plus 3 named later than the new one (not counted)" in result.stdout
+    assert json.loads((scratch.data / "backup_status.json").read_text())["archive"] == written[-1]
+
+
 @pytest.mark.parametrize("failing", [0, 1])
 def test_a_pruning_error_stops_pruning_and_the_run_still_succeeds(scratch, keys, failing):
     """
@@ -1225,6 +1247,8 @@ def test_docs_say_which_files_in_dest_the_script_ever_deletes():
     # The partial file of a killed run is deleted by the next run, so it is not in the "left alone" list.
     assert "partial files) is left" not in old
     assert ".cracked-oura-<time>.tar.gpg.partial.<6 letters or digits>" in old
+    # Amendment 19 B.
+    assert "Later-named\n  archives are neither deleted nor counted toward `KEEP`" in old
 
 
 def _section(text: str, heading: str) -> str:
