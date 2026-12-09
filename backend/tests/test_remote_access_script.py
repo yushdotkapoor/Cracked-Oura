@@ -168,9 +168,12 @@ if how == "bundle-then-fail":
     real()
     print("stand-in: failed after the bundle", file=sys.stderr)
     sys.exit(1)
-if how == "foreign-token":
-    # Somebody else made a token of this name (for another certificate) since the script looked.
+if how in ("foreign-token", "foreign-revoked-token"):
+    # Somebody else made a token of this name (for another certificate) since the script looked,
+    # and with "foreign-revoked-token" also revoked it again.
     devices().create_device(name, "ab" * 20)
+    if how == "foreign-revoked-token":
+        devices().revoke_device(name)
     print(f"Error: A device named {name!r} already exists. No device was added.", file=sys.stderr)
     sys.exit(1)
 # The rest makes the token of this run, as the real command does, and then goes wrong.
@@ -988,16 +991,19 @@ def test_add_app_does_not_revoke_again_a_token_the_ring_command_revoked_itself(b
     assert "warning" not in done.stderr and "was revoked again" not in done.stderr
 
 
-def test_add_app_keeps_a_token_of_that_name_that_another_run_made_meanwhile(box):
+@pytest.mark.parametrize("how", ["foreign-token", "foreign-revoked-token"])
+def test_add_app_keeps_a_token_of_that_name_that_another_run_made_meanwhile(box, how):
     # The name was free when add-app looked; then somebody else made a token of that name, for another
-    # certificate, and `ring add-device` of this run failed on it. That token is not this run's.
+    # certificate, and `ring add-device` of this run failed on it. That token is not this run's: the
+    # rollback neither revokes it nor speaks of it as its own, active or revoked.
     box.set_role("live")
     before = _state(box)
-    done = box.run("new", "add-app", "test1", FAKE_CLI_ADD="foreign-token")
+    done = box.run("new", "add-app", "test1", FAKE_CLI_ADD=how)
     assert done.returncode == 1 and "already exists" in done.stderr
     assert _state(box) == before
     entries = list(box.devices_json().values())
-    assert len(entries) == 1 and entries[0]["cert_sha1"] == "ab" * 20 and entries[0]["revoked_at"] is None
+    assert len(entries) == 1 and entries[0]["cert_sha1"] == "ab" * 20
+    assert (entries[0]["revoked_at"] is None) == (how == "foreign-token")
     assert box.ring_calls() == [LIST, ADD, LIST]
     assert "ring token made for" not in done.stderr and "warning" not in done.stderr
 
@@ -2055,6 +2061,42 @@ def test_add_app_racing_add_device_and_revoke_device_loses_no_line(box):
     assert sorted(line.split("# ")[1] for line in box.map_lines("new")) == ["ipad", "test1", "test2"]
     assert not _leftovers(box)
     assert box.token("test1")["revoked_at"] is None and box.token("test2")["revoked_at"] is None
+
+
+def test_add_app_runs_of_one_name_at_the_same_time_leave_the_winner_whole(box):
+    # Two `add-app same` at once. Both find the name free in the list of tokens and then wait for the
+    # lock (held here until both wait). The second to get it must find the first one's certificate
+    # and stop before it makes anything: a run that went on would overwrite those files, fail at
+    # `ring add-device`, and its rollback would delete the certificate files of the first.
+    box.set_role("live")
+    log = box.root / "flock.log"
+    path = box.stub_path("flock", f'echo "$*" >> "{log}"\nexec "{shutil.which("flock")}" "$@"\n')
+    with open(box.pki("new") / "state.lock") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        procs = [_start(box, "add-app", "same", PATH=path) for _ in range(2)]
+        try:
+            deadline = time.monotonic() + 60
+            while not log.exists() or len(log.read_text().splitlines()) < 2:
+                assert all(p.poll() is None for p in procs) and time.monotonic() < deadline
+                time.sleep(0.05)
+            assert [p.poll() for p in procs] == [None, None]
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            results = _finish(procs)
+    assert sorted(rc for rc, _, _ in results) == [0, 1], results
+    out = next(out for rc, out, _ in results if rc == 0)
+    err = next(err for rc, _, err in results if rc == 1)
+    assert "App device 'same' added." in out
+    assert err == "error: device 'same' already exists (revoke it first, or use a new name)\n"
+    # The winner is whole: its certificate files, its one line, its token and its bundle belong together.
+    devices = box.pki("new") / "devices"
+    assert sorted(p.name for p in devices.glob("same.*")) == ["same.crt", "same.key", "same.p12", "same.password"]
+    fingerprint = _cert_sha1(devices / "same.crt")
+    assert box.map_lines("new") == [f"{fingerprint} 1; # same"]
+    assert box.token("same")["cert_sha1"] == fingerprint and box.token("same")["revoked_at"] is None
+    bundle = json.loads((box.tmp / box.tmp_entries()[0] / "same.ouraring").read_text())
+    assert base64.b64decode(bundle["p12_b64"]) == (devices / "same.p12").read_bytes()
+    assert box.ring_calls() == [LIST, LIST, ["add-device", "same"]] and not _leftovers(box)
 
 
 def test_a_state_change_waits_while_another_process_holds_the_lock(box):
