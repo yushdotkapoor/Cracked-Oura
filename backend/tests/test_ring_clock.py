@@ -748,8 +748,8 @@ def test_diff_full_when_only_the_state_of_an_old_anchor_changes():
     seg_b = clock.Segment("R", (b,), b.ring_ms, b.ring_ms, b.unix_ms, b.unix_ms)
     old = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("kept", 1)})
     assert clock.diff(old, old) == Change("same", (), ())
-    moved = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("skipped", 1)})
-    assert clock.diff(old, moved) == Change("full", (), ())
+    changed = clock.Table((seg_a, seg_b), {("R", 1): ("kept", 0), ("R", 11): ("skipped", 1)})
+    assert clock.diff(old, changed) == Change("full", (), ())
 
 
 def test_diff_insert_between_two_old_anchors():
