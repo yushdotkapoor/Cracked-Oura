@@ -469,16 +469,20 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     for sentence in (
         "It ends in one of these ways:",
         "- a name on the device list: \"Device '<name>' revoked. ...\" and exit code 0;",
-        "- a name not on the list whose ring token it revoked: \"... its ring token is revoked.\" and 0;",
+        "- a name not on the list whose ring token `ring list-devices` shows as active: this run revokes it, "
+        "\"... this run revoked its ring token.\" and 0;",
+        "- a name not on the list whose ring token is shown as revoked: nothing is changed, \"... its ring token "
+        "was revoked already, so nothing was changed.\" and 0;",
         "- any other name: \"error: no device named '<name>'\" and exit code 1;",
         "- when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.",
         'Exactly two lines starting with "warning:" come first on standard error',
         "- run as root (sudo), for a name on the device list: the ring commands never run as root;",
-        "- not run as root, when the ring command fails or cannot be started (no backend interpreter, a "
+        "- not run as root, when a ring command fails or cannot be started (no backend interpreter, a "
         "backend without the `ring` commands), for a name on the device list or not.",
         "In every other case there is no warning line: as root for a name not on the list (no token is "
         "looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is "
-        "looked up), and when the ring command revokes the token or finds none of that name.",
+        "looked up), and when the ring commands revoke the token, find it revoked already or find none of "
+        "that name.",
     ):
         assert sentence in paragraph, sentence
 
@@ -491,8 +495,12 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         rest = lines[len(warnings):]
         if done.returncode == 0:
             assert rest == [] and done.stdout.count("\n") == 1
-            kind = "token only" if "its ring token is revoked." in done.stdout else "revoked"
-            assert done.stdout.startswith(f"Device '{name}' revoked. " if kind == "revoked" else f"Device '{name}' had")
+            kind = {
+                f"Device '{name}' had no certificate on the list; this run revoked its ring token.\n": "token now",
+                f"Device '{name}' had no certificate on the list; its ring token was revoked already, so nothing "
+                "was changed.\n": "token before",
+            }.get(done.stdout, "revoked")
+            assert kind != "revoked" or done.stdout.startswith(f"Device '{name}' revoked. ")
         else:
             assert done.stdout == "" and rest and all(line.startswith("error: ") for line in rest)
             kind = "no device" if rest == [f"error: no device named '{name}'"] else rest[-1]
@@ -502,13 +510,20 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     for name in ("mac", "iphone", "ipad", "watch", "tv"):
         assert box.run("new", "add-device", name).returncode == 0
     assert box.run("new", "add-app", "app1").returncode == 0
-    assert box.cli("new", "add-device", "orphan", "--cert-sha1", "ab" * 20).returncode == 0   # a token, no certificate
+    for orphan in ("orphan", "orphan2"):   # a token, no certificate
+        assert box.cli("new", "add-device", orphan, "--cert-sha1", "ab" * 20).returncode == 0
     failing = {"FAKE_CLI_MODE": "fail"}
-    # The three endings, without a warning: no token, a token revoked, only a token revoked.
+    # The endings without a warning: no token, a token revoked, only a token revoked by this run or
+    # before it.
     assert outcome("mac") == (0, "revoked", 0)
     assert outcome("app1") == (0, "revoked", 0) and box.token("app1")["revoked_at"] is not None
-    assert outcome("orphan") == (0, "token only", 0) and box.token("orphan")["revoked_at"] is not None
+    assert outcome("orphan") == (0, "token now", 0) and box.token("orphan")["revoked_at"] is not None
+    revoked_at = box.token("orphan")["revoked_at"]
+    assert outcome("orphan") == (0, "token before", 0) and box.token("orphan")["revoked_at"] == revoked_at
     assert outcome("nobody") == (1, "no device", 0)
+    # A token the list shows as active that cannot be revoked: the error, after two warnings.
+    assert outcome("orphan2", FAKE_CLI_REVOKE_RC="1") == (1, "no device", 2)
+    assert box.token("orphan2")["revoked_at"] is None
     # devices.map that cannot be locked: an error, nothing revoked, no warning.
     assert outcome("watch", PATH=box.stub_path("flock", "exit 1\n")) == (
         1, "error: nothing was changed and 'watch' is NOT revoked", 0
@@ -607,10 +622,10 @@ def test_revoke_device_without_ring_token_is_unchanged(both):
     assert _same(both, "list")[0] == 0
     # A name can be issued again after its revocation, as before.
     assert _same(both, "add-device", "mac")[0] == 0
-    # Only the new script asked the ring CLI (the real one: no token has these names, exit code 3),
-    # once per name.
+    # Only the new script asked the ring CLI (the real one), once per name: the list for the name
+    # without a certificate (no token has it), revoke-device for the other (exit code 3, no token).
     assert [c["argv"] for c in both.cli_calls()] == [
-        ["-m", "backend.src.cli", "ring", "revoke-device", "nobody"],
+        ["-m", "backend.src.cli", "ring", "list-devices"],
         ["-m", "backend.src.cli", "ring", "revoke-device", "mac"],
     ]
 
@@ -1285,15 +1300,22 @@ def test_revoke_device_is_as_before_when_the_ring_command_cannot_run(both, case,
     assert both.pki_listing("new") == both.pki_listing("old")
     assert both.map_lines("new") == [line for line in both.map_lines("new") if line.endswith("# iphone")]
     assert len(both.map_lines("new")) == 1 and not (both.pki("new") / "devices" / "mac.crt").exists()
-    # An unknown name is the old error, after the same kind of warning.
+    # An unknown name is the old error. When the list of tokens cannot be had either, the same kind of
+    # warning comes first; when only revoke-device fails, the list shows no such token and that is all.
     old = both.result("old", "revoke-device", "nobody", **extra)
     new = both.run("new", "revoke-device", "nobody", **extra)
     assert old == (1, "", "error: no device named 'nobody'\n")
     assert new.returncode == 1 and new.stdout == ""
-    lines = new.stderr.splitlines()
-    assert len(lines) == 3 and lines[2] == "error: no device named 'nobody'"
-    assert lines[0].startswith("warning: could not check whether 'nobody' has a ring token: ")
-    assert lines[1].startswith("warning: if it has one, revoke it as your own user: (cd ")
+    if case in ("real-error", "silent"):
+        assert new.stderr == "error: no device named 'nobody'\n"
+        return
+    assert new.stderr.splitlines() == [
+        "warning: could not check whether 'nobody' has a ring token: "
+        + reason.replace("<TREE>", str(both.tree("new"))),
+        f"warning: if it has one, revoke it as your own user: (cd {both.tree('new')} && "
+        "backend/venv/bin/python -m backend.src.cli ring revoke-device nobody)",
+        "error: no device named 'nobody'",
+    ]
 
 
 def test_revoke_device_is_silent_when_the_ring_command_talks_on_exit_0_or_3(box):
@@ -1305,11 +1327,11 @@ def test_revoke_device_is_silent_when_the_ring_command_talks_on_exit_0_or_3(box)
         assert done.returncode == 0 and done.stderr == ""
         assert done.stdout == f"Device '{name}' revoked. Apply it with: sudo {box.script('new')} install\n"
     assert box.token("test1")["revoked_at"] is not None
-    # Without a certificate on the list: exit code 3 is the plain old error, nothing else.
+    # Without a certificate on the list and without a token: the plain old error, nothing else.
     done = box.run("new", "revoke-device", "nobody", FAKE_CLI_STDERR="No device named like that.")
     assert (done.returncode, done.stdout, done.stderr) == (1, "", "error: no device named 'nobody'\n")
     assert [c["argv"][3:] for c in box.cli_calls()][-3:] == [
-        ["revoke-device", "mac"], ["revoke-device", "test1"], ["revoke-device", "nobody"],
+        ["revoke-device", "mac"], ["revoke-device", "test1"], ["list-devices"],
     ]
 
 
@@ -1321,11 +1343,21 @@ def test_revoke_device_finishes_a_revocation_that_was_cut_short(box):
     assert cut_short.stderr == _revoke_warnings(box, "test1", "stand-in: deliberate failure")
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is None and box.map_lines("new") == []
+    box.cli_log.unlink()
     done = box.run("new", "revoke-device", "test1")
     assert done.returncode == 0 and done.stderr == ""
-    assert done.stdout == "Device 'test1' had no certificate on the list; its ring token is revoked.\n"
+    assert done.stdout == "Device 'test1' had no certificate on the list; this run revoked its ring token.\n"
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is not None
+    assert box.ring_calls() == [LIST, REVOKE]
+    # Once more: the list shows the token revoked, so nothing is revoked and the message says so.
+    box.cli_log.unlink()
+    again = box.run("new", "revoke-device", "test1")
+    assert (again.returncode, again.stderr) == (0, "")
+    assert again.stdout == (
+        "Device 'test1' had no certificate on the list; its ring token was revoked already, so nothing was changed.\n"
+    )
+    assert box.ring_calls() == [LIST] and box.token("test1")["revoked_at"] == entry["revoked_at"]
     # With neither a certificate nor a failing check, an unknown name is still an error.
     failing = box.run("new", "revoke-device", "nobody", FAKE_CLI_MODE="fail")
     assert failing.returncode == 1 and "no device named 'nobody'" in failing.stderr

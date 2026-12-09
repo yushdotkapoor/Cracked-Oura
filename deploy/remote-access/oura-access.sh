@@ -21,17 +21,21 @@
 # revoke-device <name> takes the certificate off the device list and also revokes the ring token
 # of that name (only app devices have one). It ends in one of these ways:
 #   - a name on the device list: "Device '<name>' revoked. ..." and exit code 0;
-#   - a name not on the list whose ring token it revoked: "... its ring token is revoked." and 0;
+#   - a name not on the list whose ring token `ring list-devices` shows as active: this run
+#     revokes it, "... this run revoked its ring token." and 0;
+#   - a name not on the list whose ring token is shown as revoked: nothing is changed, "... its ring
+#     token was revoked already, so nothing was changed." and 0;
 #   - any other name: "error: no device named '<name>'" and exit code 1;
 #   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
 # Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
 # was not revoked (or could not be looked up) and which command revokes it, in two cases:
 #   - run as root (sudo), for a name on the device list: the ring commands never run as root;
-#   - not run as root, when the ring command fails or cannot be started (no backend interpreter, a
+#   - not run as root, when a ring command fails or cannot be started (no backend interpreter, a
 #     backend without the `ring` commands), for a name on the device list or not.
 # In every other case there is no warning line: as root for a name not on the list (no token is
 # looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
-# looked up), and when the ring command revokes the token or finds none of that name.
+# looked up), and when the ring commands revoke the token, find it revoked already or find none of
+# that name.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
@@ -472,10 +476,19 @@ ring_revoke_hint() {
     printf '(cd %q && backend/venv/bin/python -m backend.src.cli ring revoke-device %q)' "$REPO_ROOT" "$1"
 }
 
-# Revokes the ring token called <name>, if there is one. Returns 0 when it was revoked, 3 when no
-# token has that name (the usual case: only app devices have one), anything else on failure.
-# Prints nothing itself; on failure RING_FAILURE holds one line saying why.
+# Sets RING_FAILURE to one line saying why a ring command failed, from what it wrote (<output>), or
+# to <fallback> when it wrote nothing. The last line says the most (the end of a traceback, the
+# usage error).
 RING_FAILURE=""
+ring_failure_from() {
+    RING_FAILURE=$(printf '%s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
+    RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
+    [ -n "$RING_FAILURE" ] || RING_FAILURE=$2
+}
+
+# Revokes the ring token called <name>, if there is one. Returns 0 when it is revoked (also when it
+# was already), 3 when no token has that name (the usual case: only app devices have one), anything
+# else on failure. Prints nothing itself; on failure RING_FAILURE holds one line saying why.
 revoke_ring_token() {
     local name=$1 out rc=0
     RING_FAILURE=""
@@ -484,12 +497,7 @@ revoke_ring_token() {
     out=$(ring_cli revoke-device "$name" 2>&1 >/dev/null) || rc=$?
     case $rc in
         0|3) ;;
-        *)
-            # The last line the command wrote says the most (the end of a traceback, the usage error).
-            RING_FAILURE=$(printf '%s\n' "$out" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
-            RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
-            [ -n "$RING_FAILURE" ] || RING_FAILURE="the ring command ended with exit code $rc"
-            ;;
+        *) ring_failure_from "$out" "the ring command ended with exit code $rc" ;;
     esac
     return "$rc"
 }
@@ -688,22 +696,40 @@ cmd_revoke_device() {
     # No device can have a name outside the pattern, so nothing is looked up for one: the name
     # reaches neither devices.map, nor a file name, nor the ring command.
     valid_device_name "$name" || die "no device named '$name'"
-    local token_rc=0 lines
+    local token_rc=0 lines state
     # Held from the look-up of the lines until the device's files are moved away.
     state_lock || die "nothing was changed and '$name' is NOT revoked"
     lines=$(map_lines_of "$name") || die "could not read $DEVICES_MAP"
     if [ -z "$lines" ]; then
         state_unlock
         # No certificate by that name. A ring token may still be left from a revoke that was cut
-        # short, so it gets its chance (not as root, which never runs the ring commands).
+        # short, so it gets its chance (not as root, which never runs the ring commands). The list
+        # comes first: `ring revoke-device` succeeds on a token revoked before as well, so only the
+        # list tells whether this run revoked it. What the list command says on failure is kept
+        # for the warning, which must come first on standard error.
         [ "$(id -u)" != 0 ] || die "no device named '$name'"
-        revoke_ring_token "$name" || token_rc=$?
-        case $token_rc in
-            0) echo "Device '$name' had no certificate on the list; its ring token is revoked."; return 0 ;;
-            3) ;;
-            *)
-                echo "warning: could not check whether '$name' has a ring token: $RING_FAILURE" >&2
-                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+        # The state goes on a line of its own, after anything the list command wrote to stderr.
+        if ! state=$( { ring_token_state "$name" && printf '\n%s\n' "$TOKEN_STATE"; } 2>&1 ); then
+            ring_failure_from "$state" "'ring list-devices' gave no list this script can read"
+            echo "warning: could not check whether '$name' has a ring token: $RING_FAILURE" >&2
+            echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+            die "no device named '$name'"
+        fi
+        case ${state##*$'\n'} in
+            revoked)
+                echo "Device '$name' had no certificate on the list; its ring token was revoked already, so nothing was changed."
+                return 0
+                ;;
+            active)
+                revoke_ring_token "$name" || token_rc=$?
+                case $token_rc in
+                    0) echo "Device '$name' had no certificate on the list; this run revoked its ring token."; return 0 ;;
+                    3) ;;
+                    *)
+                        echo "warning: the ring token of '$name' was NOT revoked: $RING_FAILURE" >&2
+                        echo "warning: revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+                        ;;
+                esac
                 ;;
         esac
         die "no device named '$name'"
@@ -886,5 +912,5 @@ case "${1:-}" in
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
