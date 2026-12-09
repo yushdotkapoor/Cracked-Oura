@@ -191,6 +191,34 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok, "the ring's next session runs")
     }
 
+    /// One engine has one transport and runs one session at a time, whatever the ring: a call for another
+    /// ring while one runs is skipped with no transport call and never reaches the gate.
+    func testAnEngineRunsOneSessionAtATime() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
+        let other = "RING0002"
+        _ = w.addRing(serial: other)
+        let engine = w.engine, serial = w.serial
+        let first = ResultBox<SessionOutcome>()
+        w.sim.spawn { first.set(await engine.runSession(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 10_000)
+        let calls = w.ring.totalCalls
+        for fromPairing in [false, true] {
+            let second = ResultBox<SessionOutcome>()
+            w.sim.spawn { second.set(await engine.runSession(serial: other, fromPairing: fromPairing)) }
+            XCTAssertEqual(second.value, .skipped)
+            XCTAssertFalse(w.gate.sessionRunning(serial: other))
+        }
+        XCTAssertEqual(w.ring.totalCalls, calls, "no call by the sessions that did not start")
+        XCTAssertEqual(w.log.count(containing: "skipped: a session is already running"), 2)
+        w.sim.runUntil(ms: w.now + 600_000)
+        XCTAssertEqual(first.value, .ok)
+        let returned: SessionOutcome? = w.sim.run { await engine.runSession(serial: other) }
+        XCTAssertNotNil(returned)
+        XCTAssertNotEqual(returned, .skipped, "the engine is free again")
+    }
+
     /// A retry of R16 calls `enterPairing()` again after `leavePairing()`: it waits for a background
     /// session that started in between, then the wizard's session runs.
     func testARetryOfR16WaitsForABackgroundSession() {
