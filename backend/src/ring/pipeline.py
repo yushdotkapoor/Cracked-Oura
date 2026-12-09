@@ -13,7 +13,7 @@ F-3 (0x76 loaded two days each side), F-4 (`undated_windows`), F-5 (the interval
 import guard), N16-2 (`intervals.ring_interval`); amendment 14 F-2 (the time-zone clause; the zone data version),
 F-6 (re-decode requests are counted), F-7 (`stopped_on_interval`), P-2 (`far_windows`), P-4
 (`IMPORT_GUARDS_RING_ROWS`); amendment 15 F-2 parts 1 to 4; amendment 16 F-2 rule (c); amendment 17 F-2 rules
-(a) and (b) of the end of the re-emit range.
+(a) and (b) of the end of the re-emit range, with amendment 19 F-2 (the cap's vector, the one-bin limit).
 
 The steps of one run, as built here:
 
@@ -48,8 +48,8 @@ Readings of the text where it leaves room, and the choice made here (each is one
 - Rule (a) needs the greatest local date, which after a westward zone change of more than a day is not the date of
   the newest record. It is found by locating the newest dated record inside I (windows of two days, walking back
   from the newest seen time plus ten minutes, which bounds every date by rule 1 of the clock) and then taking the
-  greatest local date over the two days before it: an older record cannot have a later local date, because a zone
-  offset is less than a day.
+  greatest local date over the two days before it: an older record cannot have a later local date, because two
+  zone offsets differ by at most 26 hours.
 - The chunk grid starts at G, the local date of `cutover_utc_ms` under the run's zone map. That is how a time-zone
   entry at or before the cutover moves the grid (amendment 15 F-2 part 1), which forces "everything".
 - A chunk's widened window is in local dates; records are found through each segment's `ring_ms` range of that
@@ -63,12 +63,12 @@ Readings of the text where it leaves room, and the choice made here (each is one
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
   an exception in a chunk. It cannot fire on stored data (a10 F-7) and guards a later change of the layouts.
 
-Known limits (amendment 15 "Known limits", G-1 of the generator; amendment 17 section 2): records written just
-before a stalled counter are dated late; a session's heart-rate series can hold fewer pairs than one decode over
-everything when a zone change of 6 hours or more lies in or next to a long window; a 5-minute bin containing a
-westward zone change of more than 24 hours can lose its heart_rate row. Labels near a chunk edge can depend on the
-grid when `far_windows` is above zero. None of these touches the equality of an incremental run and a decode from
-scratch.
+Known limits (amendment 15 "Known limits", G-1 of the generator; amendment 17 section 2; amendment 19 F-2):
+records written just before a stalled counter are dated late; a session's heart-rate series can hold fewer pairs
+than one decode over everything when a zone change of 6 hours or more lies in or next to a long window; a 5-minute
+bin containing a zone change of more than 24 hours, in either direction, can lose its heart_rate row. Labels near a
+chunk edge can depend on the grid when `far_windows` is above zero. None of these touches the equality of an
+incremental run and a decode from scratch.
 
 Nothing here comes from Oura's models or scoring: the rows are the derivations of `derive.py`.
 """
