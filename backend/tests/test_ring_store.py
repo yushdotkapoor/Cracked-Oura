@@ -1190,13 +1190,27 @@ def test_last_record_utc_follows_the_zone_history(env):
     ingest([], tz_log=[{"at_ms": ms(2027, 2, 12), "tz": "Asia/Tokyo", "utc_offset_s": 32400}], now=ms(2027, 2, 20))
     add_reading("heart_rate", datetime(2027, 2, 13, 21, 0, 0), ring_id=ring_id)   # written in Tokyo
     assert ring_object()["last_record_utc_ms"] == ms(2027, 2, 13, 12)
-    # A local time that the history maps to no instant (it was skipped by the flight east) gives null.
+    # A local time that the history skips (the flight east at 14:30Z jumps from 09:30 New York time to
+    # 23:30 Tokyo time) still has an instant (a16 S: null only when there is no row): the first one after
+    # the gap, the switch to Tokyo.
     add_reading("heart_rate", datetime(2027, 2, 13, 23, 0, 0), ring_id=ring_id)
     with tx() as conn:
         conn.execute("UPDATE ring_timezone SET at_ms = ? WHERE tz_name = 'Asia/Tokyo'", (ms(2027, 2, 13, 14, 30),))
     obj = ring_object()
     assert obj["last_record_local"] == "2027-02-13T23:00:00"
-    assert obj["last_record_utc_ms"] is None
+    assert obj["last_record_utc_ms"] == ms(2027, 2, 13, 14, 30)
+
+
+def test_a_local_time_skipped_by_daylight_saving_maps_to_the_instant_after_the_gap(env):
+    """2027-03-14 02:30 does not exist in New York: like the cutover rule (a14 A-4), 03:30 EDT."""
+    ring_id = register(tz=NEW_YORK, now=ms(2027, 3, 1, 12), offset=-18000, created=ms(2027, 2, 20))
+    add_reading("heart_rate", datetime(2027, 3, 14, 2, 30, 0), ring_id=ring_id)
+    obj = ring_object()
+    assert obj["last_record_local"] == "2027-03-14T02:30:00"
+    assert obj["last_record_utc_ms"] == ms(2027, 3, 14, 7, 30)
+    # 03:00 exists again (03:00 EDT, the first instant after the gap) and is newer, so it is the last record.
+    add_reading("heart_rate", datetime(2027, 3, 14, 3, 0, 0), ring_id=ring_id)
+    assert ring_object()["last_record_utc_ms"] == ms(2027, 3, 14, 7, 0)
 
 
 def test_a_repeated_local_time_maps_to_its_later_occurrence(env):

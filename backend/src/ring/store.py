@@ -523,25 +523,44 @@ def _export_rows_after_cutover(conn: sqlite3.Connection, ring: Dict[str, Any]) -
     return total
 
 
+def _history_instant(changes: List[Tuple[datetime, tzinfo]], local: datetime) -> int:
+    """
+    The UTC instant of a naive local time under a ring's zone history (amendment 16 S):
+
+    - the latest instant the history maps to exactly `local` (a local time that occurs twice, by daylight
+      saving or by a flight west, gives its later occurrence);
+    - for a local time the history skips (a gap: clocks forward, a flight east, or rows written before a
+      zone entry arrived), the first instant after the gap: the earliest candidate whose local time is
+      later than `local`. Candidates are `local` read in each zone of the history (both folds) and the
+      instants at which the history changes zone. Around a change the result can be off by the change's
+      size, the stated limit of amendment 16.
+    """
+    tzmap = TimezoneMap(changes)
+
+    def local_of(utc_ms: int) -> datetime:
+        return tzmap.to_local(_utc(utc_ms))
+
+    readings = {(local.replace(tzinfo=zone, fold=fold) - _EPOCH) // _ONE_MS for _, zone in changes for fold in (0, 1)}
+    exact = [utc_ms for utc_ms in readings if local_of(utc_ms) == local]
+    if exact:
+        return max(exact)
+    switches = {(at - _EPOCH) // _ONE_MS for at, _ in changes}
+    after = [utc_ms for utc_ms in readings | switches if local_of(utc_ms) > local]
+    return min(after) if after else max(readings)
+
+
 def _last_record(conn: sqlite3.Connection, ring_id: int) -> Tuple[Optional[str], Optional[int]]:
     """
     (`last_record_local`, `last_record_utc_ms`): the newest heart_rate timestamp carrying this ring's id,
-    and the UTC instant that the ring's zone history maps to that local time (the latest one when
-    several do; None when none does).
+    and its UTC instant under the ring's zone history (`_history_instant`). Both are None when the ring has
+    no heart_rate row, and only then.
     """
     row = conn.execute("SELECT timestamp FROM heart_rate WHERE ring_id = ? ORDER BY timestamp DESC LIMIT 1",
                        (ring_id,)).fetchone()
     if row is None:
         return None, None
-    local = _parse_stored(row[0])
     changes = _zone_changes(conn, ring_id) or [(_EPOCH, timezone.utc)]
-    candidates = []
-    for _, zone in changes:
-        for fold in (0, 1):
-            utc_ms = (local.replace(tzinfo=zone, fold=fold) - _EPOCH) // _ONE_MS
-            if _to_local(changes, utc_ms) == local:
-                candidates.append(utc_ms)
-    return _iso_seconds(row[0]), max(candidates, default=None)
+    return _iso_seconds(row[0]), _history_instant(changes, _parse_stored(row[0]))
 
 
 def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
