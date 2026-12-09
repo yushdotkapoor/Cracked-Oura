@@ -787,9 +787,9 @@ final class DrainGateTests: XCTestCase {
         let token = w.gate.addObserver { seen.set(seen.value! + [$0]) }
         w.gate.leavePairing()
         w.enterPairing()
-        w.enterPairing()
         w.gate.leavePairing()
         w.gate.leavePairing()
+        // A second `enterPairing()` while the gate is set now waits (GateSecondEnterTests), so it is not here.
         XCTAssertEqual(seen.value!, [true, false])
         w.gate.removeObserver(token)
         w.enterPairing()
@@ -852,7 +852,8 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "gate set and running")
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set")
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .alreadyRunning, "fromPairing, running")
-        // A second `enterPairing()` waits for that session while the gate is set: the gate is tested first.
+        // A second `enterPairing()` waits for that session and for the gate while the gate is set: the gate is
+        // tested first.
         let second = ResultBox<Bool>()
         w.sim.spawn {
             await gate.enterPairing()
@@ -863,6 +864,9 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set and waiting")
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "gate set, waiting, running")
         gate.endSession(serial: a)
+        w.sim.runUntil(ms: w.now + 1)
+        XCTAssertNil(second.value, "the first call still holds the gate (the WP5b review minor)")
+        gate.leavePairing()
         w.sim.runUntil(ms: w.now + 1)
         XCTAssertEqual(second.value, true)
         gate.leavePairing()

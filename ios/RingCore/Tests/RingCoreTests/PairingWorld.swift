@@ -615,8 +615,12 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     var appRecordsPeripheral = true
     private(set) var launches = 1
 
-    init(keyedProbeReply: KeyedProbeReply = .unknown) {
+    /// The app's executor hop given to every `PairingFlow` of this world (T rule 10).
+    let onAppExecutor: PairingFlow.AppExecutorHop
+
+    init(keyedProbeReply: KeyedProbeReply = .unknown, onAppExecutor: @escaping PairingFlow.AppExecutorHop = { $0() }) {
         PairingFlow.processEnded()   // each world is a new process: a run an earlier test left frozen is gone
+        self.onAppExecutor = onAppExecutor   // T G-5 rule 10: the app executor hop
         self.keyedProbeReply = keyedProbeReply
         sim = Sim(nowMs: Self.start)
         server = FakeServer(clock: sim.clock, trace: trace)
@@ -633,7 +637,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
                                  sink: sink, notifier: notifier, log: log)
         flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
-                           log: log, gate: gate, keyedProbeReply: keyedProbeReply)
+                           log: log, gate: gate, keyedProbeReply: keyedProbeReply, onAppExecutor: onAppExecutor)
         owner.clock = sim.clock
         owner.onShow = { [unowned self] step in
             if step == .r5, appRecordsPeripheral {
@@ -673,9 +677,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     }
 
     var now: UInt64 { sim.clock.nowMs() }
-    /// Amendment 17 rule 6: the serial whose connection the wizard holds (`gate.pairingSerial` once WP5b's
-    /// fix is merged).
-    var pairingSerial: String? { flow.serialHolder.pairingSerial }
+    /// T G-5 rule 6: the serial whose connection the wizard holds.
+    var pairingSerial: String? { gate.pairingSerial }
     var state: AppState { try! store.read() }
     var wizard: WizardState? { state.wizard }
     var key: [UInt8]? { try? keys.key(serial: serial) }
@@ -699,7 +702,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
                                  sink: sink, notifier: notifier, log: log)
         flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
-                           log: log, gate: gate, keyedProbeReply: keyedProbeReply)
+                           log: log, gate: gate, keyedProbeReply: keyedProbeReply, onAppExecutor: onAppExecutor)
     }
 
     /// Runs `flow.run` to its end and checks what must hold after every run.

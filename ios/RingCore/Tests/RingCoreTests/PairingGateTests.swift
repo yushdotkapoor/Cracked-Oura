@@ -487,26 +487,137 @@ final class PairingGateTests: XCTestCase {
         XCTAssertNil(w.wizard)
     }
 
-    /// Review m1: `run` leaves only a gate its own `enterPairing()` call set. With the gate already set when it
-    /// starts, the wizard runs and leaves that gate set, and the observer hears nothing from it. A run that set
-    /// the gate leaves it once, and its log says so.
-    func testRunLeavesOnlyAGateItsOwnCallSet() {
+    /// Review m1, as the WP5b minor's fix (resume order 0ce424e8 item 3) changes it: with the gate already set
+    /// by another call, `run` waits on the syncWait page and uses no transport; that call's `leavePairing()`
+    /// wakes it, it sets the gate itself, and leaves it once (rule 8). A run that set the gate leaves it once,
+    /// and its log says so.
+    func testRunWaitsForAGateAnotherCallSetAndLeavesOnlyItsOwn() {
         let w = PairingWorld()
         let gate = w.gate
         XCTAssertEqual(w.sim.run { await gate.enterPairing(); return true }, true)
         w.gate.addObserver { active in w.trace.add("gate \(active)") }
         let flow = w.flow, serial = w.serial
-        XCTAssertEqual(w.sim.run { await flow.run(serial: serial) }, .finished)
-        XCTAssertTrue(w.gate.pairingActive, "the gate it did not set is still set")
+        let ended = ResultBox<PairingOutcome>()
+        w.sim.spawn { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
+        XCTAssertNil(ended.value, "waits while the other call holds the gate")
+        XCTAssertEqual(w.owner.shown, [.syncWait])
+        XCTAssertTrue(gate.pairingWaits)
+        XCTAssertEqual(w.wizardTransport.calls, 0)
         XCTAssertFalse(w.trace.lines.contains { $0.hasPrefix("gate ") })
-        XCTAssertEqual(w.log.count(containing: "left the gate"), 0)
-        w.gate.leavePairing()
+        gate.leavePairing()   // the other call's exit
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertEqual(ended.value, .finished)
+        XCTAssertFalse(gate.pairingActive)
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate false", "gate true", "gate false"])
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 1)
 
         let v = PairingWorld()
         v.gate.addObserver { active in v.trace.add("gate \(active)") }
         XCTAssertEqual(v.run(), .finished)
         XCTAssertEqual(v.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
         XCTAssertEqual(v.log.count(containing: "left the gate"), 1)
+    }
+
+    /// A23 §2 (WP5c's test of rule 8) and A28 §7.10: `run`'s task is cancelled right after the grant (from the
+    /// observer's `true`): it calls `leavePairing()` once, the observer hears `false` once, the gate is clear,
+    /// no page is shown, no transport call is made, and it stops at the waiting step with the interrupted text.
+    func testRunCancelledRightAfterTheGrantLeavesOnceAndSendsNothing() {
+        let w = PairingWorld()
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        let task = Box<Task<Void, Never>?>(nil)
+        w.gate.addObserver { active in
+            w.trace.add("gate \(active)")
+            if active { task.value?.cancel() }
+        }
+        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 1)
+        XCTAssertFalse(w.gate.pairingActive)
+        XCTAssertEqual(w.owner.shown, [])
+        XCTAssertEqual(w.wizardTransport.calls, 0)
+        XCTAssertNil(w.wizard)
+        XCTAssertNil(w.pairingSerial)
+    }
+
+    /// A28 §7.10: a cancel after the grant while the wizard holds the connection (on R6's page) writes nothing
+    /// more, makes one disconnect, leaves the gate once, and stops at the last step shown.
+    func testACancelAtR6StopsThereWithOneDisconnectAndOneLeave() throws {
+        let w = PairingWorld()
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let task = Box<Task<Void, Never>?>(nil)
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .r6 { task.value?.cancel() }
+        }
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertEqual(ended.value, .stopped(at: .r6, reason: PairingFlow.interruptedText))
+        let lines = w.trace.lines
+        let page = try XCTUnwrap(lines.firstIndex(of: "show r6"))
+        XCTAssertEqual(lines[page...].filter { $0.hasPrefix("wizard: ") }, ["wizard: disconnect"])
+        XCTAssertEqual(lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 1)
+        XCTAssertEqual(w.owner.shown.last, .r6)
+        XCTAssertFalse(w.gate.pairingActive)
+        XCTAssertNil(w.pairingSerial)
+    }
+
+    /// A28 §7.10: a Retry of R16 is a run of its own: it enters the gate again and leaves it once, right after
+    /// R16's session and before R17's page.
+    func testARetryOfR16EntersAndLeavesTheGateItself() throws {
+        let w = PairingWorld()
+        w.ring.dropOnFetch = { $0 == 1 }
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        guard case .stopped(.r16, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        let mark = w.trace.lines.count
+        XCTAssertEqual(w.run(), .finished)
+        let lines = Array(w.trace.lines.dropFirst(mark))
+        XCTAssertEqual(lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertLessThan(try XCTUnwrap(lines.firstIndex(of: "gate true")), try XCTUnwrap(lines.firstIndex(of: "show r16")))
+        let off = try XCTUnwrap(lines.firstIndex(of: "gate false"))
+        XCTAssertLessThan(try XCTUnwrap(lines.lastIndex { $0.hasPrefix("r16: ") }), off)
+        XCTAssertLessThan(off, try XCTUnwrap(lines.firstIndex(of: "show r17")))
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 2)
+    }
+
+    /// T G-5 rule 10: `pairingSerial` is set only through the app's executor hop, and `run` waits for the hop
+    /// before it goes on: set at R5's connection, nil at the hand-over before R16, and nil on an exit.
+    func testPairingSerialIsSetOnlyThroughTheAppsExecutor() {
+        let gateBox = Box<SessionGate?>(nil)
+        let hops = Trace()
+        let hop: PairingFlow.AppExecutorHop = { body in
+            await Task.yield()   // the hop runs later, on another task's turn
+            let before = gateBox.value?.pairingSerial
+            body()
+            hops.add("\(before ?? "nil") -> \(gateBox.value?.pairingSerial ?? "nil")")
+        }
+        let w = PairingWorld(onAppExecutor: hop)
+        gateBox.value = w.gate
+        let atR6 = Box<String?>(nil)
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .r6 { atR6.value = w.pairingSerial }
+        }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(hops.lines, ["nil -> \(w.serial)", "\(w.serial) -> nil"])
+        XCTAssertEqual(atR6.value, w.serial, "set before R6's page")
+
+        let v = PairingWorld(onAppExecutor: hop)
+        gateBox.value = v.gate
+        let mark = hops.lines.count
+        v.ring.installMode = { _ in .status(0x01) }
+        guard case .stopped(.r9, _) = v.run() else { return XCTFail() }
+        XCTAssertEqual(Array(hops.lines.dropFirst(mark)), ["nil -> \(v.serial)", "\(v.serial) -> nil"])
+        XCTAssertNil(v.pairingSerial)
     }
 
     /// Review MR58: with a pairing for another ring open, `run` refuses before the gate: no observer call, no
