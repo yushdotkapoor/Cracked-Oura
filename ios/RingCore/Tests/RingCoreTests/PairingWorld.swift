@@ -594,6 +594,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     private(set) var launches = 1
 
     init(keyedProbeReply: KeyedProbeReply = .unknown) {
+        PairingFlow.processEnded()   // each world is a new process: a run an earlier test left frozen is gone
         self.keyedProbeReply = keyedProbeReply
         sim = Sim(nowMs: Self.start)
         server = FakeServer(clock: sim.clock, trace: trace)
@@ -659,6 +660,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// The app is killed and launched again: the link drops, memory (gate, flow, engine) is gone, the files,
     /// Keychain, server, ring and owner remain. The old process's tasks are never run again.
     func relaunch() {
+        PairingFlow.processEnded()   // the killed process's run never ends; the new process's slot is free
         ring.dropLink()
         sim = Sim(nowMs: sim.clock.nowMs())
         ring.clock = sim.clock

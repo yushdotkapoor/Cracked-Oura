@@ -38,10 +38,12 @@
 // The session gate (amendment 14 G-5, amendment 16 G-5, amendment 17 G-5, ruling S2): `run` awaits
 // `gate.enterPairing()` at its start, so the wizard touches no ring while a session runs, and calls
 // `gate.leavePairing()` on every exit, and at once after R16's session, before R17's page or the "Retry"
-// page (amendment 15 G-5). While a session runs the owner sees `finishingSyncText` until `enterPairing()`
-// returns; if the owner left that page (the app cancelled `run`'s task) `run` leaves the gate and exits
-// (amendment 17 rule 8). A "Retry" of R16 is a new call of `run`, which again awaits `enterPairing()` first
-// and then runs only R16.
+// page (amendment 15 G-5). It leaves only a gate its own call set. One wizard runs at a time in the
+// process, whatever the number of `PairingFlow` values, so no wizard can clear another's gate. While
+// `enterPairing()` waits the owner sees `finishingSyncText`; if the owner left that page (the app cancelled `run`'s task) `run` exits as soon
+// as `enterPairing()` returns, leaving the gate only if that call set it (amendment 17 rule 8 as amendment
+// 19 changed it: with WP5b's withdrawal the call sets nothing, and `run` calls no `leavePairing()`). A
+// "Retry" of R16 is a new call of `run`, which again awaits `enterPairing()` first and then runs only R16.
 //
 // Logging follows G2 "Logging": tags, counts, lengths, status codes, never a key, nonce, block or serial.
 
@@ -64,6 +66,26 @@ final class PairingSerialStub: PairingSerialHolder, @unchecked Sendable {
         get { lock.withLock { value } }
         set { lock.withLock { value = newValue } }
     }
+}
+
+/// The process's one wizard slot: `state.json` holds one wizard and the app has one gate, so at most one
+/// `PairingFlow.run` runs in the process, whichever `PairingFlow` value it is called on.
+final class WizardSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+
+    /// Takes the slot; false when a wizard runs.
+    func take() -> Bool {
+        lock.withLock {
+            if taken { return false }
+            taken = true
+            return true
+        }
+    }
+
+    func release() { lock.withLock { taken = false } }
+
+    var isTaken: Bool { lock.withLock { taken } }
 }
 
 /// How a call of `PairingFlow.run` ended (C3-G4).
@@ -136,8 +158,16 @@ public final class PairingFlow: @unchecked Sendable {
     /// Internal so that tests can replace its encoder to show a guard refusal.
     let sender: CommandSender
 
+    /// The process's wizard slot (one `run` at a time across every `PairingFlow`).
+    static let slot = WizardSlot()
+
+    /// Tests only: the app's process ended (a crash), and with it the run that held the slot. A test that
+    /// launches the app again in the same process calls this, as the new process starts with a free slot.
+    static func processEnded() { slot.release() }
+
     private let lock = NSLock()
-    private var running = false
+    /// True while this run's own `enterPairing()` call set the gate and it was not left yet.
+    private var gateSet = false
     /// Authentications that ended with no result (silence or a lost link), per serial, since the last 00. In
     /// memory: the wizard has no persisted counter before R12 creates the ring's entry.
     private var authFailures: [String: Int] = [:]
@@ -172,25 +202,21 @@ public final class PairingFlow: @unchecked Sendable {
     // MARK: Public API
 
     /// Runs the wizard for `serial` from its persisted state until it finishes, stops or latches. Awaits the
-    /// session gate first (showing `finishingSyncText` while a session runs) and releases it on every exit;
-    /// when the task was cancelled while it waited (the owner left that page) it exits as soon as the gate
-    /// is set. A second call while one runs returns at once.
+    /// session gate first (showing `finishingSyncText` while `enterPairing()` waits) and releases the gate
+    /// its call set on every exit; when the task was cancelled while it waited (the owner left that page) it
+    /// exits as soon as `enterPairing()` returns. A call while a wizard runs in this process, on this
+    /// `PairingFlow` or another, returns at once and leaves the gate as it found it.
     public func run(serial: String) async -> PairingOutcome {
-        let started: Bool = lock.withLock {
-            if running { return false }
-            running = true
-            return true
-        }
-        guard started else { return .stopped(at: .p1, reason: "The pairing wizard is already running.") }
-        defer { lock.withLock { running = false } }
+        guard Self.slot.take() else { return .stopped(at: .p1, reason: "The pairing wizard is already running.") }
+        defer { Self.slot.release() }
         // One wizard at a time (state.json holds one). Checked before the gate, so that a refused call leaves
         // the gate as it found it.
         if let open = try? state.read().wizard, open.serial != serial {
             return .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first.")
         }
-        if sessionRunning() { await owner.show(step: .p1, message: Self.finishingSyncText) }
-        await gate.enterPairing()
-        defer { gate.leavePairing() }
+        let setHere = await enterGate()
+        lock.withLock { gateSet = setHere }
+        defer { leaveGate() }
         if Task.isCancelled { return .stopped(at: .p1, reason: Self.leftText) }   // the owner left the page
         lock.withLock { holding = false }
         do {
@@ -208,12 +234,12 @@ public final class PairingFlow: @unchecked Sendable {
     /// "Start over" (a1 G1-2): back to R2 after a refusal (`install_state` "refused", which a failed R10 also
     /// sets) or a `KEYED` probe at R6 or R8, clearing every flag from `owner_reset_confirmed` on; otherwise
     /// back to R5, clearing the bond and probe flags and the install counters. The next `run` resumes there
-    /// (R2 by way of R1's read-only server checks). Refused (`GuardError.notAllowed`) while `run` is active and
-    /// once the ring has acknowledged our key (`install_state` "acked"): from then on the Oura app can no
-    /// longer reset the ring, so the wizard only goes forward. No change without an open wizard in part
-    /// "reset".
+    /// (R2 by way of R1's read-only server checks). Refused (`GuardError.notAllowed`) while a wizard runs in
+    /// this process and once the ring has acknowledged our key (`install_state` "acked"): from then on the
+    /// Oura app can no longer reset the ring, so the wizard only goes forward. No change without an open
+    /// wizard in part "reset".
     public func startOver() throws {
-        guard !lock.withLock({ running }) else { throw GuardError.notAllowed }
+        guard !Self.slot.isTaken else { throw GuardError.notAllowed }
         try state.update { s in
             guard var w = s.wizard, w.part == Self.partReset else { return }
             guard w.installState != .acked, !w.authOk else { throw GuardError.notAllowed }
@@ -892,7 +918,7 @@ public final class PairingFlow: @unchecked Sendable {
         if let latch = try current(at: .r16).syncLatch { throw Halt(.latched(reason: latch.reason)) }
         await owner.show(step: .r16, message: "Reading the ring for the first time.")
         let outcome = await drain.runSession(serial: serial, fromPairing: true)
-        gate.leavePairing()
+        leaveGate()
         log.note("pairing", "R16 session: \(DrainEngine.describe(outcome))")
         switch outcome {
         case .ok:
@@ -909,7 +935,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// R17: the closing page, then the wizard is cleared.
     private func r17(_ serial: String) async throws -> PairingOutcome {
-        gate.leavePairing()
+        leaveGate()
         await owner.show(step: .r17, message: "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access, or it may set the ring up again with its own key.")
         try commit(at: .r17) { s in
             if s.wizard?.serial == serial { s.wizard = nil }
@@ -1277,6 +1303,28 @@ public final class PairingFlow: @unchecked Sendable {
     /// Sets `pairingSerial` (the gate's, once WP5b's fix is merged).
     private func setPairingSerial(_ serial: String?) {
         serialHolder.pairingSerial = serial
+    }
+
+    // MARK: The gate (amendment 17 G-5 rule 8, amendment 19)
+
+    /// Awaits `gate.enterPairing()`, showing `finishingSyncText` when a session runs. True when this call
+    /// set the gate: the gate was clear before it and is set after it. WP5b's fix is to report this itself.
+    private func enterGate() async -> Bool {
+        let wasSet = gate.pairingActive
+        if sessionRunning() { await owner.show(step: .p1, message: Self.finishingSyncText) }
+        await gate.enterPairing()
+        return !wasSet && gate.pairingActive
+    }
+
+    /// Leaves the gate if this run's call set it and it was not left yet, once.
+    private func leaveGate() {
+        let mine: Bool = lock.withLock {
+            defer { gateSet = false }
+            return gateSet
+        }
+        guard mine else { return }
+        gate.leavePairing()
+        log.note("pairing", "left the gate")
     }
 
     /// A session runs for a ring this app knows: `enterPairing()` will wait for it.

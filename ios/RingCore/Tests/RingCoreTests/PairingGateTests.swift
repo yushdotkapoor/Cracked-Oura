@@ -417,6 +417,92 @@ final class PairingGateTests: XCTestCase {
         XCTAssertNil(v.pairingSerial)
     }
 
+    /// Review m1: one wizard runs in the process. A second `PairingFlow` (for another ring, sharing the gate),
+    /// called while the first shows P1, returns at once: it neither enters nor leaves the gate, shows no page
+    /// and touches no ring; its `startOver()` is refused while the first runs. The first wizard keeps the gate
+    /// to R16, so a background session of its ring at R13 makes no transport call.
+    func testASecondPairingFlowDoesNotRunWhileAWizardRuns() {
+        let w = PairingWorld()
+        let serialB = "RING0003"
+        w.server.rings[serialB] = FakeServer.ring(serialB)
+        let ringB = WizRing(clock: w.sim.clock, trace: w.trace, name: "ringB", serial: serialB)
+        let ownerB = ScriptedOwner(trace: w.trace)
+        ownerB.clock = w.sim.clock
+        ownerB.holdMs[.p1] = 2_000   // with two wizards running, B's P1 commit would come after A's
+        let (engineB, _) = w.backgroundEngine(ringB, tag: "r16-B")
+        let transportB = Tagged(ringB, tag: "wizardB")
+        let flowB = PairingFlow(transport: transportB, cipher: XorCipher(), digest: TestSHA256(), clock: w.sim.clock,
+                                zone: w.zone, server: w.server, keys: w.keys, owner: ownerB, state: w.store, drain: engineB,
+                                notifier: w.notifier, log: w.log, gate: w.gate, keyedProbeReply: .unknown)
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let (bgSame, bgSameT) = w.backgroundEngine(w.ring, tag: "bg-A")
+        let gateAt = Box<[PairingStep: Bool]>([:])
+        let bOutcome = Box<PairingOutcome?>(nil)
+        let bgOutcome = Box<SessionOutcome?>(nil)
+        let startOverRefused = Box<Bool?>(nil)
+        let wizardAtR6 = Box<WizardState?>(nil)
+        let serial = w.serial
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            gateAt.value[step] = w.gate.pairingActive
+            switch step {
+            case .p1:
+                w.detach { bOutcome.value = await flowB.run(serial: serialB) }
+            case .r6:
+                wizardAtR6.value = w.wizard
+                do {
+                    try flowB.startOver()
+                    startOverRefused.value = false
+                } catch {
+                    startOverRefused.value = (error as? GuardError) == .notAllowed
+                }
+            case .r13:
+                w.detach { bgOutcome.value = await bgSame.runSession(serial: serial) }
+            default:
+                break
+            }
+        }
+        w.owner.holdMs[.p1] = 1_000
+        w.owner.holdMs[.r13] = 1_000
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(bOutcome.value, .stopped(at: .p1, reason: "The pairing wizard is already running."))
+        XCTAssertTrue(ownerB.pages.isEmpty)
+        XCTAssertEqual(transportB.calls, 0)
+        XCTAssertEqual(ringB.totalCalls, 0)
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"], "only the first wizard's gate")
+        for step in PairingFlowTests.allSteps where step != .r17 {
+            XCTAssertEqual(gateAt.value[step], true, "the gate is set at \(step)")
+        }
+        XCTAssertEqual(startOverRefused.value, true)
+        XCTAssertEqual(wizardAtR6.value?.ownerResetConfirmed, true, "Start over did not run")
+        XCTAssertEqual(bgOutcome.value, .skipped)
+        XCTAssertEqual(bgSameT.calls, 0)
+        XCTAssertNil(w.wizard)
+    }
+
+    /// Review m1: `run` leaves only a gate its own `enterPairing()` call set. With the gate already set when it
+    /// starts, the wizard runs and leaves that gate set, and the observer hears nothing from it. A run that set
+    /// the gate leaves it once, and its log says so.
+    func testRunLeavesOnlyAGateItsOwnCallSet() {
+        let w = PairingWorld()
+        let gate = w.gate
+        XCTAssertEqual(w.sim.run { await gate.enterPairing(); return true }, true)
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let flow = w.flow, serial = w.serial
+        XCTAssertEqual(w.sim.run { await flow.run(serial: serial) }, .finished)
+        XCTAssertTrue(w.gate.pairingActive, "the gate it did not set is still set")
+        XCTAssertFalse(w.trace.lines.contains { $0.hasPrefix("gate ") })
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 0)
+        w.gate.leavePairing()
+
+        let v = PairingWorld()
+        v.gate.addObserver { active in v.trace.add("gate \(active)") }
+        XCTAssertEqual(v.run(), .finished)
+        XCTAssertEqual(v.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertEqual(v.log.count(containing: "left the gate"), 1)
+    }
+
     /// Every way out of `run` releases the gate: a stop at P1, at R5, at R16, and a latch.
     func testEveryExitReleasesTheGate() {
         let cases: [(String, (PairingWorld) -> Void)] = [
