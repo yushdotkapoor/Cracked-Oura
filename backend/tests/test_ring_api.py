@@ -1072,12 +1072,12 @@ def kept(api, tmp_path, monkeypatch):
 
 def retry_status(api, client):
     """The import_retry object for a device and for the owner, which must agree, after checking that its
-    three documented keys are WP4's own answer, unchanged."""
+    four documented keys are WP4's own answer, unchanged."""
     body = client.get(f"{BASE}/status").json()["import_retry"]
     assert api.owner().get(f"{BASE}/status").json()["import_retry"] == body
     from backend.src import sync
 
-    assert {k: v for k, v in body.items() if k != "retryable_age_s"} == sync.import_retry_status(api.clock.now)
+    assert body == sync.import_retry_status(api.clock.now)
     return body
 
 

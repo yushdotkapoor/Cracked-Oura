@@ -326,16 +326,13 @@ def _backup_last_ok_at_ms() -> Optional[int]:
 def _import_retry_status(now_ms: int) -> Dict[str, Any]:
     """
     The `import_retry` object of the status (amendment 15 D-1 point 7; amendment 16 S): what WP4's
-    `sync.import_retry_status(now_ms)` returns (`count`, `oldest_age_s`, `retryable_sha256`), plus
-    `retryable_age_s`, the age in whole seconds of the newest kept copy, null when none is kept. Both
-    come from WP4's helpers, called directly: the kept copies are read by sync.py only, never here.
+    `sync.import_retry_status(now_ms)` returns, unchanged: `count`, `oldest_age_s`, `retryable_sha256`
+    and `retryable_age_s` (the age in whole seconds of the newest kept copy, null when none is kept).
+    The kept copies are read by sync.py only, never here.
     """
     from .. import sync  # late import: sync builds the sync service, which ring tools do not need
 
-    out = dict(sync.import_retry_status(now_ms))
-    copies = sync.import_retry_copies(now_ms)  # oldest first; the last one is the newest
-    out["retryable_age_s"] = max(0, (now_ms - copies[-1]["made_at_ms"]) // 1000) if copies else None
-    return out
+    return dict(sync.import_retry_status(now_ms))
 
 
 def _device_rows() -> List[Dict[str, Any]]:
