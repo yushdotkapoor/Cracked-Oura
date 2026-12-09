@@ -125,6 +125,11 @@ public final class WizardModel: @unchecked Sendable {
     /// tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
     private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, page: WizardPage,
                          startedOver: Bool)?
+    /// Which outcome the page is about: moved on when a run claims, when it ends, and on Done. An owner's
+    /// action keeps the epoch of the page it was tapped on; whatever it would change after a pause (an
+    /// `await`, or its thread descheduled) it drops once the epoch has moved, as a stale answer is dropped
+    /// by its question's id.
+    private var epoch = 0
     private var changed: @Sendable () -> Void = {}
     /// Runs this model started (tests).
     private(set) var runsStarted = 0
@@ -155,9 +160,15 @@ public final class WizardModel: @unchecked Sendable {
 
     public var page: WizardPage { page(nowMs: clock.nowMs()) }
 
-    func page(nowMs: UInt64) -> WizardPage {
-        let (running, result) = lock.withLock { (running, result) }
-        guard running else { return result?.page ?? startPage() }
+    func page(nowMs: UInt64) -> WizardPage { pageAndEpoch(nowMs: nowMs).page }
+
+    private func pageAndEpoch(nowMs: UInt64) -> (page: WizardPage, epoch: Int) {
+        let (running, result, epoch) = lock.withLock { (running, result, epoch) }
+        return (page(nowMs: nowMs, running: running, result: result?.page), epoch)
+    }
+
+    private func page(nowMs: UInt64, running: Bool, result: WizardPage?) -> WizardPage {
+        guard running else { return result ?? startPage() }
         if let open = prompt.question {
             var page = Self.questionPage(open, text: prompt.lastShown?.message ?? "")
             page.step = prompt.lastShown?.step
@@ -253,7 +264,7 @@ public final class WizardModel: @unchecked Sendable {
     /// A button of `page`. A tap on a button the page no longer has, or an answer to a question that is no
     /// longer open (`questionId`), does nothing. `text` is what the page's entry holds.
     public func perform(_ action: WizardPage.Action, questionId: Int? = nil, text: String = "") async {
-        let now = page
+        let (now, mine) = pageAndEpoch(nowMs: clock.nowMs())
         guard now.actions.contains(action), now.questionId == questionId else { return }
         switch action {
         case .yes, .no, .submit, .cancel:
@@ -261,16 +272,20 @@ public final class WizardModel: @unchecked Sendable {
             let answer: OwnerAnswer = action == .yes ? .yes : action == .no ? .no : action == .submit ? .text(text) : .cancelled
             prompt.answer(questionId, answer)
         case .start:
-            await start(serial: text.trimmingCharacters(in: .whitespaces))
+            await start(serial: text.trimmingCharacters(in: .whitespaces), epoch: mine)
         case .retry:
-            guard let serial = lock.withLock({ result?.serial }) else { return }
-            await start(serial: serial)
+            guard let serial = lock.withLock({ epoch == mine ? result?.serial : nil }) else { return }
+            await start(serial: serial, epoch: mine)
         case .startOver:
-            await startOver()
+            await startOver(epoch: mine)
         case .clearStop:
-            await clearStop()
+            await clearStop(epoch: mine)
         case .done:
-            lock.withLock { if !running { result = nil } }
+            lock.withLock {
+                guard epoch == mine, !running else { return }
+                result = nil
+                epoch += 1
+            }
             notify()
         }
     }
@@ -287,12 +302,19 @@ public final class WizardModel: @unchecked Sendable {
 
     // MARK: Runs
 
-    /// One `run` for `serial`, unless one is in flight. Returns once it has returned and its page is up.
-    func start(serial: String) async {
+    /// One `run` for `serial`, unless one is in flight or, for an owner's action, its page's `epoch` has
+    /// moved on. Returns once it has returned and its page is up.
+    func start(serial: String, epoch from: Int? = nil) async {
         guard ServerClient.isSerial(serial) else { return }
+        var stale = false
         let claimed: (flow: PairingFlow, leave: Leave)? = lock.withLock {
             guard !running else { return nil }
+            guard from == nil || from == epoch else {
+                stale = true
+                return nil
+            }
             running = true
+            epoch += 1
             runsStarted += 1
             runSerial = serial
             result = nil
@@ -304,7 +326,7 @@ public final class WizardModel: @unchecked Sendable {
             return (made.flow, leave)
         }
         guard let claimed else {
-            log.note("pairing", "wizard: start ignored, a run is in flight")
+            log.note("pairing", stale ? "wizard: start dropped, its page is gone" : "wizard: start ignored, a run is in flight")
             return
         }
         notify()
@@ -330,8 +352,9 @@ public final class WizardModel: @unchecked Sendable {
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown
         let page = Self.outcomePage(outcome, serial: serial, lastShown: shown, state: try? state.read())
-        lock.withLock {
+        lock.withLock {   // `running` kept every other writer out since the claim: this run's epoch is current
             result = (serial, outcome, shown, page, false)
+            epoch += 1
             leaving = nil
             running = false
         }
@@ -341,10 +364,11 @@ public final class WizardModel: @unchecked Sendable {
 
     /// "Start over" (`PairingFlow.startOver()`), then a run from where it leads; while the latch is set, the
     /// run waits for "Clear the stop" (run connects only once the latch is cleared).
-    private func startOver() async {
+    private func startOver(epoch mine: Int) async {
         let open = (try? state.read())?.wizard?.serial   // `startOver()` resets this ring's wizard: only the page's own
         let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
-            guard !running, let serial = result?.serial, open == serial, let made = flow, made.serial == serial else { return nil }
+            guard !running, epoch == mine, let serial = result?.serial, open == serial, let made = flow, made.serial == serial
+            else { return nil }
             return (serial, made.made.flow)
         }
         guard let claim else { return }
@@ -355,12 +379,12 @@ public final class WizardModel: @unchecked Sendable {
             return
         }
         // A new flow from what the state now holds: a Start over to R2 clears the ring's identifier.
-        lock.withLock { if !running { flow = nil } }
+        lock.withLock { if epoch == mine { flow = nil } }
         log.note("pairing", "wizard: start over")
         let now = try? state.read()
         guard now?.syncLatch == nil, now != nil else {
             lock.withLock {
-                guard !running, let done = result, done.serial == claim.serial else { return }
+                guard epoch == mine, let done = result else { return }
                 result?.startedOver = true
                 result?.page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: now,
                                                 startedOver: true)
@@ -368,13 +392,13 @@ public final class WizardModel: @unchecked Sendable {
             notify()
             return
         }
-        await start(serial: claim.serial)
+        await start(serial: claim.serial, epoch: mine)
     }
 
     /// "Clear the stop": `StateStore.clearLatch()`, then the same outcome's page without the latch, or the
     /// run of a Start over tapped while the latch was set.
-    private func clearStop() async {
-        guard let done = lock.withLock({ running ? nil : result }) else { return }
+    private func clearStop(epoch mine: Int) async {
+        guard let done = lock.withLock({ running || epoch != mine ? nil : result }) else { return }
         do {
             try state.clearLatch()
         } catch {
@@ -382,9 +406,9 @@ public final class WizardModel: @unchecked Sendable {
             return
         }
         log.note("pairing", "wizard: the stop was cleared")
-        if done.startedOver { return await start(serial: done.serial) }
+        if done.startedOver { return await start(serial: done.serial, epoch: mine) }
         let page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: try? state.read())
-        lock.withLock { if !running, result?.serial == done.serial { result?.page = page } }
+        lock.withLock { if epoch == mine { result?.page = page } }
         notify()
     }
 

@@ -431,6 +431,8 @@ final class WizardWorld: @unchecked Sendable {
     let gate = SessionGate()
     let keys = MemoryKeys()
     let log = RecordingLog()
+    /// The model's own log (not the flows'): `log`, after `ModelLog.hold`.
+    let modelLog: ModelLog
     let ring: UIRing
     let server: UIServer
     let prompt: OwnerPromptAdapter
@@ -462,7 +464,8 @@ final class WizardWorld: @unchecked Sendable {
                                         confirmedCopies: 0)
         server.backupLastOkMs = Self.start - 3_600_000
         prompt = OwnerPromptAdapter(clock: clock)
-        model = WizardModel(prompt: prompt, state: store, clock: clock, log: log,
+        modelLog = ModelLog(base: log)
+        model = WizardModel(prompt: prompt, state: store, clock: clock, log: modelLog,
                             makeFlow: { [unowned self] _ in makeFlow() },
                             recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } })
         model.onChange { [unowned self] in note(model.page) }
@@ -577,6 +580,56 @@ final class WizardWorld: @unchecked Sendable {
             change(&w)
             s.wizard = w
         }
+    }
+}
+
+/// The model's log. `hold(line)` stops the next action of the model that notes `line`, on that action's
+/// own thread, until `release()`: a test runs the simulation meanwhile, as if that thread had paused there.
+final class ModelLog: Log, @unchecked Sendable {
+    private let base: Log
+    private let lock = NSLock()
+    private var held: String?
+    private let reached = DispatchSemaphore(value: 0)
+    private let gate = DispatchSemaphore(value: 0)
+
+    init(base: Log) { self.base = base }
+
+    func note(_ category: String, _ message: String) {
+        let line = "[\(category)] \(message)"
+        let hold: Bool = lock.withLock {
+            guard held == line else { return false }
+            held = nil
+            return true
+        }
+        if hold {
+            reached.signal()
+            _ = gate.wait(timeout: .now() + 10)   // bounded: a test that never releases fails, it does not hang
+        }
+        base.note(category, message)
+    }
+
+    func hold(_ line: String) { lock.withLock { held = line } }
+    /// Waits (at most 10 s) until an action is held.
+    func waitHeld() -> Bool { reached.wait(timeout: .now() + 10) == .success }
+    func release() { gate.signal() }
+}
+
+/// Runs `body` on its own thread, off the simulation (an action a test holds with `ModelLog.hold`).
+func offSimulation(_ body: @escaping @Sendable () async -> Void) -> ResultFlag {
+    let done = ResultFlag()
+    Task.detached {
+        await body()
+        done.set()
+    }
+    return done
+}
+
+extension ResultFlag {
+    /// Waits (at most 10 s, wall clock) until it is set.
+    func waitSet() -> Bool {
+        let deadline = Date() + 10
+        while !isSet, Date() < deadline { usleep(1_000) }
+        return isSet
     }
 }
 

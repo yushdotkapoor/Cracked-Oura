@@ -13,6 +13,7 @@ final class UILogTests: XCTestCase {
         var messages = [
             "wizard: the owner left the waiting page",
             "wizard: start ignored, a run is in flight",
+            "wizard: start dropped, its page is gone",
             "wizard: run started",
             "wizard: start over refused",
             "wizard: start over",

@@ -310,5 +310,56 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(w.state.wizard, saved, "the saved ring's wizard is untouched")
         XCTAssertEqual(w.model.runsStarted, runs, "no run")
     }
+
+    // MARK: Stale actions
+
+    /// The reviewer's repro: "Clear the stop" clears the latch, and its thread pauses before it puts up the
+    /// page without the latch. Meanwhile the owner taps Start over on the latch page, and that run stops at
+    /// R5. The paused Clear then belongs to an outcome no longer shown: it must not put the old R10 page
+    /// back over the R5 stop.
+    func testAStaleClearDoesNotOverwriteALaterRunsPage() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let latched = w.run()
+        XCTAssertEqual(latched.step, .r10)
+        XCTAssertEqual(latched.actions, [.clearStop, .startOver])
+        w.modelLog.hold("[pairing] wizard: the stop was cleared")
+        let cleared = offSimulation { [model = w.model!] in await model.perform(.clearStop) }
+        XCTAssertTrue(w.modelLog.waitHeld(), "the Clear never cleared the latch")
+        XCTAssertNil(w.state.syncLatch)
+        w.ring.connectFails = { _ in true }
+        let r5 = w.run(.startOver)
+        XCTAssertEqual(r5.kind, .stopped)
+        XCTAssertEqual(r5.step, .r5)
+        w.modelLog.release()
+        XCTAssertTrue(cleared.waitSet(), "the Clear never returned")
+        XCTAssertEqual(w.model.page, r5, "the stale Clear's page was dropped")
+    }
+
+    /// The same for Start over's continuation: Start over on the latch page pauses after
+    /// `PairingFlow.startOver()`. Meanwhile the owner clears the stop and taps Retry, and that run stops at
+    /// R5. The paused Start over must not start a run of its own over the R5 stop, nor change its page.
+    func testAStaleStartOverDoesNotStartARunOverALaterRunsPage() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        XCTAssertEqual(w.run().actions, [.clearStop, .startOver])
+        w.modelLog.hold("[pairing] wizard: start over")
+        let startedOver = offSimulation { [model = w.model!] in await model.perform(.startOver) }
+        XCTAssertTrue(w.modelLog.waitHeld(), "Start over never reached PairingFlow.startOver()")
+        w.tap(.clearStop)
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
+        w.ring.connectFails = { _ in true }
+        let r5 = w.run(.retry)
+        XCTAssertEqual(r5.kind, .stopped)
+        XCTAssertEqual(r5.step, .r5)
+        let runs = w.model.runsStarted
+        w.modelLog.release()
+        // A run it started would run on its own thread, with real time: give it the patience of one.
+        XCTAssertTrue(startedOver.waitSet(), "Start over never returned")
+        XCTAssertEqual(w.model.runsStarted, runs, "the stale Start over started no run")
+        XCTAssertTrue(w.log.lines.contains("[pairing] wizard: start dropped, its page is gone"))
+        XCTAssertEqual(w.model.page, r5, "the stale Start over's page was dropped")
+    }
 }
 
