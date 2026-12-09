@@ -641,10 +641,10 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(gate.pairingWaits)
     }
 
-    /// Amendment 17 addendum 3 G-5 (a): `beginSession` tests the gate, then a waiting `enterPairing()`, then
-    /// the ring's running session; a `fromPairing` call only the last. Every refusal gives its own reason
-    /// (amendment 18 G-5 (d)).
-    func testBeginSessionDecidesInAddendum3sOrder() {
+    /// The built order, which amendment 20 section 3 accepts: `beginSession` tests the ring's running
+    /// session, then the gate, then a waiting `enterPairing()`; a `fromPairing` call only the first. Every
+    /// refusal gives its own reason (amendment 18 G-5 (d)).
+    func testBeginSessionDecidesInTheBuiltOrder() {
         let w = DrainWorld()
         let gate = w.gate, a = "RING0001", b = "RING0002"
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .started)
@@ -656,16 +656,16 @@ final class DrainGateTests: XCTestCase {
             entered.set(true)
         }
         XCTAssertTrue(gate.pairingWaits)
-        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .pairingWaits, "waiting and running")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "waiting and running")
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .pairingWaits, "waiting")
         gate.endSession(serial: a)
         w.sim.runUntil(ms: w.now + 1)
         XCTAssertEqual(entered.value, true)
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .started)
-        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .gateHeld, "gate set and running")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "gate set and running")
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set")
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .alreadyRunning, "fromPairing, running")
-        // A second `enterPairing()` waits for that session while the gate is set: the gate still decides.
+        // A second `enterPairing()` waits for that session while the gate is set: the gate is tested first.
         let second = ResultBox<Bool>()
         w.sim.spawn {
             await gate.enterPairing()
@@ -674,7 +674,7 @@ final class DrainGateTests: XCTestCase {
         XCTAssertTrue(gate.pairingActive)
         XCTAssertTrue(gate.pairingWaits)
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set and waiting")
-        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .gateHeld, "gate set, waiting, running")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "gate set, waiting, running")
         gate.endSession(serial: a)
         w.sim.runUntil(ms: w.now + 1)
         XCTAssertEqual(second.value, true)
@@ -762,8 +762,9 @@ final class DrainGateTests: XCTestCase {
             }
             w.sim.runUntil(ms: w.now + 600_000)
             XCTAssertEqual(ow.value, .ok, "order \(order)")
-            // The gate is tested first (amendment 17 addendum 3 G-5 (a)), so both orders give `.gateHeld`.
-            XCTAssertEqual(ob.value, .skipped(.gateHeld), "order \(order)")
+            // Background first: the gate refuses it. The wizard's session first: it runs, and that is tested
+            // before the gate (amendment 20 section 3).
+            XCTAssertEqual(ob.value, .skipped(order == 0 ? .gateHeld : .alreadyRunning), "order \(order)")
             XCTAssertEqual(bgCalls.all, [], "order \(order)")
         }
     }

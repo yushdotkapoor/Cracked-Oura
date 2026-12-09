@@ -22,9 +22,8 @@ public enum SkipReason: Equatable, Sendable {
     /// `enterPairing()` is waiting for the running sessions. `beginSession` refused: no transport call, no
     /// state change (amendment 17 G-5 rule 1).
     case pairingWaits
-    /// A session of this ring is running (`beginSession` refused, the gate being clear and no
-    /// `enterPairing()` waiting), or this engine is running one: that session owns the link. No transport
-    /// call, no state change.
+    /// A session of this ring is running (`beginSession` refused; it tests this first), or this engine is
+    /// running one (T G-5): that session owns the link. No transport call, no state change.
     case alreadyRunning
     /// A START row (a3:299-300): the state, the ring entry or the ring key cannot be read, or a sync latch or
     /// a drain pause is set. END(skipped): one `disconnect()` and nothing else (Project Agent ruling S1).
@@ -231,13 +230,14 @@ public final class SessionGate: @unchecked Sendable {
     /// path; nothing else does (internal, as amendment 17 addendum 3 declares it).
     func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
-            // Amendment 17 addendum 3 G-5 (a)'s order: the gate, a waiting `enterPairing()`, then this ring's
-            // running session. A `fromPairing` call skips the first two.
+            // The built order, which amendment 20 section 3 accepts: this ring's running session, the gate, a
+            // waiting `enterPairing()`. A `fromPairing` call skips the last two. No rule reads which refusal
+            // applies when two do.
+            if running.contains(serial) { return .alreadyRunning }
             if !fromPairing {
                 if active { return .gateHeld }
                 if requests > 0 { return .pairingWaits }
             }
-            if running.contains(serial) { return .alreadyRunning }
             running.insert(serial)
             return .started
         }

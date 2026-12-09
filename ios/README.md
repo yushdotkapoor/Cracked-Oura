@@ -104,13 +104,14 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   seals its records first. No fetch is sent after the call beyond the one in
   flight. The FINAL carries no anchor and never clears `replaying`. R16's own
   session (`fromPairing: true`) never yields.
-- `runSession` asks the gate first. When it refuses (in this order: the gate
-  is set, `enterPairing` waits, a session of that ring runs; R16's
-  `fromPairing` call is refused only by the last) the session returns
-  `.skipped(.gateHeld)`, `.skipped(.pairingWaits)` or
-  `.skipped(.alreadyRunning)` with no transport call and no state change
-  (rule 1; amendment 17 addendum 3 G-5 (a)). An engine already running a
-  session returns `.skipped(.alreadyRunning)` the same way. A START row's skip
+- `runSession` asks the gate first. When it refuses (in this order: a session
+  of that ring runs, the gate is set, `enterPairing` waits; R16's
+  `fromPairing` call is refused only by the first) the session returns
+  `.skipped(.alreadyRunning)`, `.skipped(.gateHeld)` or
+  `.skipped(.pairingWaits)` with no transport call and no state change
+  (rule 1; the order is the built one, which amendment 20 section 3 accepts).
+  An engine already running a session returns `.skipped(.alreadyRunning)` the
+  same way (T G-5). A START row's skip
   (state or key unreadable, latch, drain pause) is `.skipped(.other)` and
   calls `disconnect()` once. No rule reads the reason (amendment 18 G-5 (d)):
   it is for the log and the tests.
