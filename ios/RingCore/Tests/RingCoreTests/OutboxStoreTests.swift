@@ -342,8 +342,9 @@ final class OutboxStoreTests: XCTestCase {
         XCTAssertEqual(try store.uploadable(nowMs: 100), [])
     }
 
-    /// The Retry-After clamp (amendment 16 Z K point 3): 1 to 3,600 seconds, here and only here. Its test
-    /// values 0, 30 and 100,000 give 1, 30 and 3,600; Int.max waits 3,600 s with no overflow.
+    /// The Retry-After clamp (amendment 18 K): 1 to 3,600 seconds, here and only here. Its test values 0, -5,
+    /// 30 and 100,000 pass through `uploadAction` unchanged and wait 1, 1, 30 and 3,600 s; Int.max waits
+    /// 3,600 s with no overflow.
     func testRetryAfterIsClampedWithoutOverflow() throws {
         try withRing()
         try seal("a")
@@ -360,6 +361,13 @@ final class OutboxStoreTests: XCTestCase {
         for seconds in [0, -1, Int.min] {
             state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: seconds), newCount: nil, nowMs: 50)
             XCTAssertEqual(state.outbox[0].nextTryMs, 1050, "\(seconds)")
+        }
+        // Amendment 18 K's test: through `uploadAction` unchanged, then the stored wait.
+        for (seconds, waitMs) in [(0, 1000), (-5, 1000), (30, 30_000), (100_000, 3_600_000)] {
+            let action = uploadAction(status: 429, code: "rate", retryAfter: seconds)
+            XCTAssertEqual(action, .retryAfter(seconds: seconds))
+            state = try store.recordUploadResult(batchId: "a", action: action, newCount: nil, nowMs: 0)
+            XCTAssertEqual(state.outbox[0].nextTryMs, UInt64(waitMs), "\(seconds)")
         }
         // Through the table of A3: a 429 carrying Int.max, and one carrying 0.
         state = try store.recordUploadResult(batchId: "a", action: uploadAction(status: 429, code: "byte_budget", retryAfter: Int.max),

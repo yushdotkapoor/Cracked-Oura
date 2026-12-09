@@ -24,7 +24,7 @@ public final class StateStore: @unchecked Sendable {
     /// Upload back-off after the n-th failure of one batch: 1, 5, 15, 60 minutes, then every 6 hours (A3).
     static let uploadBackoffMs: [UInt64] = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000]
     static let uploadBackoffLastMs: UInt64 = 6 * 3_600_000
-    /// `Retry-After` is clamped here, once, to 1 to 3,600 seconds (amendment 16 Z K point 3): below 1 it
+    /// `Retry-After` is clamped here, once, to 1 to 3,600 seconds (amendment 18 K): below 1 it
     /// waits 1 s, above 3,600 (up to `Int.max`) it waits 3,600 s, with no overflow.
     static let minRetryAfterSeconds = 1
     static let maxRetryAfterSeconds = 3_600

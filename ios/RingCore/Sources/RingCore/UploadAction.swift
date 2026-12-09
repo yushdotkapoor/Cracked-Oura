@@ -11,7 +11,7 @@ public enum UploadAction: Equatable, Sendable {
     /// Credentials refused: stop uploading, keep the outbox, show "reconnect to server".
     case stopAuth(code: String)
     /// Wait this many seconds, then retry the same request. The server's value, unchanged; `StateStore`
-    /// clamps it to 1 to 3,600 seconds (amendment 16 Z K point 3).
+    /// clamps it to 1 to 3,600 seconds (amendment 18 K).
     case retryAfter(seconds: Int)
     /// Keep the file; back off 1, 5, 15, 60 minutes, then every 6 hours.
     case backoff
@@ -23,7 +23,7 @@ public enum UploadAction: Equatable, Sendable {
 /// TLS failure, or a connection closed without a response, as nginx's 444). `code` is the `code` of the
 /// JSON error body when there is one; a response without one (from a proxy) uses the status as text
 /// (C3-A3). `retryAfter` is the `Retry-After` header in seconds. It is passed through unchanged, zero or
-/// less included; `StateStore` clamps it, once, where it becomes a wait (amendment 16 Z K point 3).
+/// less included; `StateStore` clamps it, once, where it becomes a wait (amendment 18 K).
 ///
 /// Answers outside the table are handled conservatively, so that no file is ever moved or deleted on an
 /// answer the table does not name: any other 401 stops like the 401 row, any other 5xx backs off, and

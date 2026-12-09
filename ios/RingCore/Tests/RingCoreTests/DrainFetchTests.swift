@@ -175,9 +175,9 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertNil(w.state.drainPause, "two damaged fetches, not in a row")
     }
 
-    /// C3-G2 (ruling m4): only a non-empty ACCEPT zeroes `damaged_streak`. Clean fetches that accept nothing,
-    /// an empty ACCEPT or a result ff on an empty buffer, leave the row standing, so a ring that sends damaged
-    /// and such fetches in turn is paused at the second damaged one.
+    /// C3-G2 (ruling m4, amendment 18 G-5 (d)): only a non-empty ACCEPT zeroes `damaged_streak`. Clean fetches
+    /// that accept nothing, an empty ACCEPT or a result ff on an empty buffer, leave the row standing, so a
+    /// ring that sends damaged and such fetches in turn is paused at the second damaged one.
     func testCleanFetchesThatAcceptNothingDoNotEndTheRow() {
         for emptyIsFF in [false, true] {
             let w = DrainWorld()
