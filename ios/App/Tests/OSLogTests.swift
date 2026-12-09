@@ -305,6 +305,38 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    // MARK: Cost (finding: 10 KB of `Gh-` took 9 s)
+
+    /// Long lines of near misses, the reviewer's units among them. Each word start inside a base64 run that
+    /// fails rule 6 scanned the rest of the run again: 40 KB of `Gh-` took 91 s, of `gh/` 76 s. Now a debug
+    /// build takes 6 to 33 ms for any of them; the bound allows 25 ms per KB.
+    func testLongLinesScrubInLinearTime() {
+        let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
+                     "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
+                     "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-"]
+        for unit in units {
+            // The small size first: a quadratic scrub fails there within a second or so instead of holding
+            // the run for minutes on the large one.
+            for size in [4_000, 40_000] {
+                let line = String(repeating: unit, count: size / unit.utf8.count)
+                let limit = Double(size) / 40_000
+                let started = Date()
+                _ = LogScrubber.scrub(line)
+                let seconds = Date().timeIntervalSince(started)
+                XCTAssertLessThan(seconds, limit, "\(size) bytes of \(unit.debugDescription)")
+                if seconds >= limit { break }
+            }
+        }
+    }
+
+    func testARunTooWeakForRule6DoesNotShieldTheNextOne() {
+        // What the scrub skips is the rest of a run already found too weak; the next run is judged anew.
+        XCTAssertEqual(LogScrubber.scrub("peripheralIdentifierChanged RDGWfYuswmWXQxQraDkdmg"),
+                       "peripheralIdentifierChanged <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("gh/gh/gh/gh/gh/gh/ RDGWfYuswmWXQxQraDkdmg"), "gh/gh/gh/gh/gh/gh/ <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("Gh-Gh-Gh-Gh-Gh-Gh-Gh-Gh-RDGWfYuswmWXQxQraDkdmg ok"), "<redacted> ok")
+    }
+
     func testLineBreaksAndLength() {
         XCTAssertEqual(LogScrubber.scrub("a\nb\r\nc"), "a b  c")
         let long = String(repeating: "x", count: 5000)

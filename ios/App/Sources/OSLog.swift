@@ -31,7 +31,7 @@
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
 //      the closing quote or, when there is none, the end of the line. Looked for before anything is kept.
-// Line breaks become spaces.
+// Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
 // Kept as they are, and never counted into a group run:
 //   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
@@ -77,6 +77,7 @@ public enum LogScrubber {
         let bytes = Array(message.utf8)
         var out: [UInt8] = []
         var index = 0
+        var weakRunEnd = 0  // see `base64End`
         while index < bytes.count {
             if let literal = bytesLiteral(bytes, at: index) {
                 // The `b` and the quotes stay, so that the line still shows what was there.
@@ -90,7 +91,7 @@ public enum LogScrubber {
                 index = end
                 continue
             }
-            if let end = redactedEnd(bytes, from: index) {
+            if let end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
                 out += Array(placeholder.utf8)
                 index = end
                 continue
@@ -235,7 +236,7 @@ public enum LogScrubber {
     // MARK: Replaced
 
     /// The end of what is to be replaced from `start` on, or nil.
-    private static func redactedEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+    private static func redactedEnd(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
         // Rule 1: a long unbroken run of hex digits, wherever it starts.
         let runEnd = hexRunEnd(bytes, from: start)
         if runEnd - start >= 16 { return runEnd }
@@ -243,8 +244,8 @@ public enum LogScrubber {
         if let end = escapesEnd(bytes, from: start) { return end }
         // Everything else only at the start of a word, so that ordinary words and numbers pass.
         guard startsWord(bytes, start) else { return nil }
-        return groupsEnd(bytes, from: start) ?? shortHexEnd(bytes, from: start, runEnd: runEnd)
-            ?? base64End(bytes, from: start)
+        if let end = groupsEnd(bytes, from: start) ?? shortHexEnd(bytes, from: start, runEnd: runEnd) { return end }
+        return base64End(bytes, from: start, weakRunEnd: &weakRunEnd)
     }
 
     /// The number of hex digits of the group that starts at `start` (without a `0x`), and its end.
@@ -366,15 +367,23 @@ public enum LogScrubber {
         return run.contains(where: isDigit) && !run.allSatisfy(isDigit) ? runEnd : nil
     }
 
-    /// Rule 6.
-    private static func base64End(_ bytes: [UInt8], from start: Int) -> Int? {
+    /// Rule 6. `weakRunEnd` is where the last run that failed the rule ended. A word start before it lies
+    /// inside that run, and its run is a tail of that run with the same end; a tail fails as well, as every
+    /// condition only gets harder for it (fewer characters, no kind of character the run lacked, the same
+    /// padding, no capital followed by anything new). So it is not scanned again: without this each word
+    /// start in a long run (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
+    private static func base64End(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
+        guard start >= weakRunEnd else { return nil }
         var end = start
         // A kept item after a `-` or `_` (`batch-<uuid>`) is not taken into the run.
         while end < bytes.count, isBase64Byte(bytes[end]), end == start || readableEnd(bytes, from: end) == nil {
             end += 1
         }
         let run = bytes[start ..< end]
-        guard run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) else { return nil }
+        guard run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) else {
+            weakRunEnd = end
+            return nil
+        }
         let bodyEnd = end
         while end < bytes.count, end - bodyEnd < 2, bytes[end] == 0x3d { end += 1 }
         let padded = end > bodyEnd
@@ -382,7 +391,9 @@ public enum LogScrubber {
         // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
         // random bytes almost never do.
         let notCamelCase = zip(run, run.dropFirst()).contains { isUpper($0.0) && !isLower($0.1) }
-        return run.count >= 22 && notCamelCase ? end : nil
+        if run.count >= 22 && notCamelCase { return end }
+        weakRunEnd = bodyEnd
+        return nil
     }
 }
 
