@@ -440,6 +440,35 @@ def test_vector_cost_a_corrupt_window_does_not_stretch_the_range(env, start, end
     assert snap["counters"]["far_windows"] == far
 
 
+def jittered_anchors(origin_ms: int, first_ms: int, last_ms: int, rnd: random.Random) -> list:
+    """Like `anchors_every`, but each anchor (whole Unix seconds) written 0 to 999 ms after its second."""
+    return [anchor(t - origin_ms + rnd.randrange(1000), t) for t in range(first_ms, last_ms + 1, 10 * MIN)]
+
+
+@pytest.mark.parametrize("start, end, end_ds", [
+    (ms(2026, 2, 2, 23), None, 0xFFFFFFFF),
+    (ms(2026, 2, 2, 23) + 400 * DAY, ms(2026, 2, 2, 23) + 400 * DAY + 8 * HOUR, None),
+])
+def test_the_cost_vectors_stay_bounded_when_anchors_carry_sub_second_jitter(env, start, end, end_ds):
+    """The cost and cap vectors over five weeks with real anchors: the corrupt window's bounds lie above the newest
+    anchor, so every upload moves them by up to a second. They feed no row (the window is longer than 20 hours, or
+    lies beyond every chunk that loads its record), so they must not re-emit from the record's date on every run
+    (the review measured 2, 2, 2, 2, 3, ... 7 chunks a run)."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    rnd = random.Random(1)
+    records = jittered_anchors(cut, cut + 10 * MIN, ms(2026, 2, 4), rnd)
+    records.append(bedtime(cut, ms(2026, 2, 3, 7, 0, 1), start, end, end_ds=end_ds))
+    ring.upload(ordered(records), received_ms=ms(2026, 2, 4, 0, 5))
+    chunks = [ring.run().chunks_written]
+    for day in range(3, 38):
+        ring.upload(jittered_anchors(cut, cut + (day - 1) * DAY + 10 * MIN, cut + day * DAY, rnd),
+                    received_ms=cut + day * DAY + 5 * MIN)
+        chunks.append(ring.run().chunks_written)
+    assert max(chunks[1:]) <= 2, chunks
+    ring.check()
+
+
 def test_vector_session_in_the_chunk_after_the_newest_record(env):
     """Amendment 15 F-2 part 4: the window ends in the next chunk; that chunk is emitted and holds the session."""
     cut = ms(2026, 2, 2)
@@ -465,6 +494,35 @@ def test_rule_a_reaches_the_next_date_for_beats_after_midnight(env):
     assert ring.run().chunks_written == 3                 # chunks -1, 0 and 1
     got = assert_equals_one_derive(ring)
     assert [(t, bpm) for t, bpm, _ in got.heart_rate] == [(datetime(2026, 2, 9), 75)]
+    ring.check()
+
+
+def test_rule_a_walks_back_over_empty_windows_to_the_newest_record(env):
+    """Rule (a)'s search: the batch arrives two and a half days after its newest record, so the first two-day window
+    below the newest seen time is empty and the newest record (23:59:59 on the last day of chunk 0, its beats
+    reaching 00:00 of chunk 1) is in the second."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    records = anchors_every(cut, cut + 10 * MIN, ms(2026, 2, 8, 23, 50))
+    records.append(beats_record(cut, ms(2026, 2, 8, 23, 59, 59), count=30))
+    ring.upload(ordered(records), received_ms=ms(2026, 2, 11, 12))
+    assert ring.run().chunks_written == 3                 # chunks -1, 0 and 1
+    got = assert_equals_one_derive(ring)
+    assert [(t, bpm) for t, bpm, _ in got.heart_rate] == [(datetime(2026, 2, 9), 75)]
+    ring.check()
+
+
+def test_rule_a_finds_records_dated_up_to_ten_minutes_after_their_batch_arrived(env):
+    """Rule (a)'s search ends at the newest seen time plus ten minutes (rule 1 of the clock): a ring clock a few
+    minutes ahead of the server dates every record of this batch after the batch arrived; they are decoded."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    records = [anchor(HOUR + MIN, cut + HOUR + MIN), anchor(HOUR + 5 * MIN, cut + HOUR + 5 * MIN),
+               sleep_temp(cut, cut + HOUR + 3 * MIN)]
+    ring.upload(ordered(records), received_ms=cut + HOUR)
+    assert ring.run().chunks_written == 2                 # chunks -1 and 0
+    assert ring.temperature() == [("2026-02-02 01:03:00.000000", 35.5)]
+    assert_equals_one_derive(ring)
     ring.check()
 
 
@@ -506,6 +564,25 @@ def test_vector_a_stale_session_row(env):
     report = ring.run()
     assert not report.full and report.dirty_from_ms == T0 + 3_600_000
     assert [(s, e) for s, e, _ in session_bounds(ring)] == [(1770080400, 1770109203)]
+    ring.check()
+
+
+def test_a_window_after_its_record_follows_an_inserted_anchor(env):
+    """Vector A with the record dated before its window: an inserted phone anchor moves the window's bounds and not
+    the record's date. The record then adds only its bounds to dirty_from (review r1), and the session follows."""
+    ring = Ring(T0 - DAY)
+    ring.upload([], received_ms=T0 + 2000, phone_anchor=(1000, T0 + 1000))
+    ring.upload([], received_ms=T0 + 3 * HOUR + 5000, phone_anchor=(3 * HOUR, T0 + 3 * HOUR + 3000))
+    window = wrec(2 * HOUR, layouts.TAG_BEDTIME, layouts.encode_bedtime(144_000, 324_000))   # ring 4 h to 9 h
+    ring.upload([window], received_ms=T0 + 10 * HOUR + 5000, phone_anchor=(10 * HOUR, T0 + 10 * HOUR + 3000))
+    ring.run()
+    assert session_bounds(ring) == [(1770091203, 1770109203, "2026-02-03")]
+    assert state(ring.id)["far_windows"] == 1
+    ring.check()
+    ring.upload([], received_ms=T0 + 10 * HOUR + 60_000, phone_anchor=(9 * HOUR + 30 * MIN, T0 + 9 * HOUR + 30 * MIN))
+    report = ring.run()
+    assert not report.full and report.dirty_from_ms == T0 + 4 * HOUR
+    assert session_bounds(ring) == [(1770091200, 1770109200, "2026-02-03")]
     ring.check()
 
 
@@ -658,6 +735,27 @@ def test_incremental_equals_the_reference_after_every_batch(env, name, order, se
     ring = synthetic_ring(name)
     replay(syn, ring, planned(syn, order, seed))
     assert ring.snapshot()["heart_rate"], "the series decoded to nothing"
+
+
+def jittered(body: bytes) -> bytes:
+    """The batch with each ring anchor (whole Unix seconds) written 0 to 999 ms after its second; the same record
+    always gets the same jitter, so a re-uploaded record stays a duplicate."""
+    batch = wire.parse_batch(body)
+    records = [wire.WireRecord(r.ring_ms + (r.ring_ms * 7919 + sum(r.body)) % 1000, r.tag, r.ctl, r.flags, r.body)
+               if r.tag in pipeline.ANCHOR_TAGS else r for r in batch.records]
+    return wire.encode_batch(batch.header_json, records)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("name", ["everything_late", "late_session", "reboot_and_zone_change", "second_device",
+                                  "unfinished_session", "upload_delay"])
+def test_incremental_equals_the_reference_with_sub_second_anchor_jitter(env, name, seed):
+    """With real anchors an upload moves the bounds of a window above the newest anchor by up to a second while its
+    record's date stays: the case in which a 0x76 record adds only its bounds to dirty_from (review r1)."""
+    syn = synthetic(name, seed)
+    ring = synthetic_ring(name)
+    replay(syn, ring, [(s, jittered(body), received) for s, body, received in planned(syn, "shuffled", seed)])
+    assert ring.snapshot()["sessions"], "the series decoded to no session"
 
 
 @pytest.mark.parametrize("seed", SEEDS[:1])
@@ -977,7 +1075,9 @@ def test_a_batch_stored_during_a_run_is_left_to_the_next_run(env, monkeypatch):
 @pytest.mark.parametrize("first_run", [True, False])
 def test_a_run_killed_between_chunks_is_finished_by_the_next(env, monkeypatch, first_run):
     """v3 F3: a run killed inside its second chunk's transaction leaves that chunk as it was (the transaction rolls
-    back) and step 6 undone; the next run re-does the run and equals the reference."""
+    back) and step 6 undone; the next run re-does the run and equals the reference. The first chunk also left a
+    request from the cutover, so the next run decodes everything (review r1; see
+    test_a_run_stopped_after_a_chunk_then_a_new_batch_equals_the_reference)."""
     ring = weeks_ring(18)
     if not first_run:
         ring.run()
@@ -997,9 +1097,9 @@ def test_a_run_killed_between_chunks_is_finished_by_the_next(env, monkeypatch, f
     with pytest.raises(Killed):
         ring.run()
     after = state(ring.id)
-    for key in ("last_batch_pk", "decoder_version", "pending", "redecode_from_ms", "fail_count", "lock_stops",
-                "last_error") + COUNTERS:
+    for key in ("last_batch_pk", "decoder_version", "pending", "fail_count", "lock_stops", "last_error") + COUNTERS:
         assert after[key] == before[key], key
+    assert (before["redecode_from_ms"], after["redecode_from_ms"]) == (None, WEEKS_CUT)
     if first_run:
         assert temps_between(ring, "2026-02-09", "2026-02-16") == []
         assert len(temps_between(ring, "2026-02-02", "2026-02-09")) == 7 * 24 - 1
@@ -1010,7 +1110,8 @@ def test_a_run_killed_between_chunks_is_finished_by_the_next(env, monkeypatch, f
 
     monkeypatch.setattr(pipeline, "_insert_readings", real)
     report = ring.run()
-    assert report.full is first_run and report.chunks_written == 4
+    assert report.full and report.chunks_written == 4
+    assert state(ring.id)["redecode_from_ms"] is None
     snap, _ = ring.check()
     assert len(snap["temperature"]) == 18 * 24 - 1
 
@@ -1179,6 +1280,161 @@ def test_a_request_written_after_the_last_chunk_survives_the_run(env, monkeypatc
     assert ring.temperature()[0][0] == "2026-02-10 06:00:30.000000"
     assert rows("SELECT COUNT(*) FROM heart_rate WHERE ring_id = ? AND timestamp < ?",
                 (ring.id, "2026-02-10 06:00:00"))[0][0] == 0
+    ring.check()
+
+
+def _lock_error(*_args):
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.parametrize("stop", ["killed", "locked"])
+def test_a_run_stopped_after_a_chunk_then_a_new_batch_equals_the_reference(env, monkeypatch, stop):
+    """A run that commits a chunk and stops before step 6 has written rows of records whose batch it did not mark
+    decoded (v3:869 assumes the next run starts from the same dirty_from). A batch then arrives whose anchor leaves
+    such a record undated; the next run sees it as new with no result before or after. Its row must still go: the
+    stopped run left a re-decode request, so the next run decodes everything (review r1)."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    ring.upload(ordered([anchor(10 * MIN, cut + 10 * MIN), anchor(HOUR, cut + HOUR), sleep_temp(cut, cut + 30 * MIN)]),
+                received_ms=cut + HOUR + MIN)
+    ring.run()
+    ring.upload([sleep_temp(cut, cut + 3 * DAY)], received_ms=ms(2026, 2, 5, 0, 1))
+    real = pipeline._Run.finish
+
+    def killed(self, last_error):
+        raise Killed()
+
+    monkeypatch.setattr(pipeline._Run, "finish", killed if stop == "killed" else _lock_error)
+    if stop == "killed":
+        with pytest.raises(Killed):
+            ring.run()
+    else:
+        assert ring.run().stopped_on_lock
+    assert [t for t, _ in ring.temperature()] == ["2026-02-02 00:30:00.000000", "2026-02-05 00:00:00.000000"]
+    monkeypatch.setattr(pipeline._Run, "finish", real)
+    ring.upload([anchor(17 * DAY, cut + 17 * DAY + 6 * HOUR)], received_ms=ms(2026, 2, 19, 6, 1))
+    report = ring.run()
+    assert [t for t, _ in ring.temperature()] == ["2026-02-02 00:30:00.000000"]
+    assert report.full and state(ring.id)["redecode_from_ms"] is None
+    ring.check()
+
+
+def test_a_lock_at_step_6_reports_the_chunks_the_run_wrote(env, monkeypatch):
+    """Amendment 1 F3-3: a lock at the final update stops the run; its report still says what it wrote."""
+    ring = weeks_ring(10)
+    monkeypatch.setattr(pipeline._Run, "finish", _lock_error)
+    assert ring.run() == pipeline.DecodeReport(WEEKS_CUT, 3, 0, True, True, False)
+    assert state(ring.id)["lock_stops"] == 1
+
+
+def test_a_row_at_a_chunks_first_instant_is_replaced_when_the_chunk_is_emitted_again(env):
+    """Step 5d deletes the chunk's rows from its first instant on: a reading at 00:00:00 of chunk 1 is replaced,
+    not counted as a collision."""
+    ring = Ring(WEEKS_CUT)
+    end = WEEKS_CUT + 10 * DAY
+    ring.upload(ordered(weeks_records(WEEKS_CUT + 10 * MIN, end) + [sleep_temp(WEEKS_CUT, ms(2026, 2, 9))]),
+                received_ms=end + 5 * MIN)
+    ring.run()
+    assert ("2026-02-09 00:00:00.000000", 35.5) in ring.temperature()
+    ring.upload([sleep_temp(WEEKS_CUT, ms(2026, 2, 10, 12, 15, 1))], received_ms=ring.now + 1000)
+    report = ring.run()
+    assert not report.full and report.chunks_written == 2               # chunks 0 and 1
+    snap, _ = ring.check()
+    assert snap["collided_by_chunk"] == {} and snap["counters"]["collided_rows"] == 0
+
+
+def test_a_chunk_waits_for_the_data_write_lock(env):
+    """Step 5d: a chunk is written only under the data-write lock (an import holds it for its whole body)."""
+    from backend.src.datalock import data_write_lock
+    ring = weeks_ring(3)
+    reports = []
+    with data_write_lock:
+        worker = threading.Thread(target=lambda: reports.append(ring.run()))
+        worker.start()
+        worker.join(1.0)
+        assert worker.is_alive() and ring.temperature() == []
+    worker.join(30)
+    assert reports[0].chunks_written == 2 and len(ring.temperature()) == 3 * 24 - 1
+
+
+def _fail_chunk_1(monkeypatch):
+    real = pipeline._Run.derive_chunk
+
+    def failing(self, k):
+        if self.chunk_start(k) == date(2026, 2, 9):
+            raise RuntimeError("injected")
+        return real(self, k)
+
+    monkeypatch.setattr(pipeline._Run, "derive_chunk", failing)
+
+
+def test_a_failed_chunk_not_yet_due_is_skipped_inside_the_range(env, monkeypatch):
+    """v3 step 5: a failed chunk whose retry is not due is skipped even when the run's range holds it."""
+    ring = weeks_ring(18)
+    _fail_chunk_1(monkeypatch)
+    t1 = ring.now + 1000
+    ring.run(t1)
+    monkeypatch.undo()
+    monkeypatch.setattr(pipeline, "CHUNK_PAUSE_S", 0)
+    ring.upload([sleep_temp(WEEKS_CUT, ms(2026, 2, 10, 12, 15, 1))], received_ms=t1 + 1000)
+    report = ring.run(t1 + HOUR)
+    assert (report.chunks_written, report.chunks_failed) == (2, 0)      # chunks 0 and 2; chunk 1 waits
+    assert temps_between(ring, "2026-02-09", "2026-02-16") == []
+    assert list(json.loads(state(ring.id)["failed_chunks"])) == ["2026-02-09"]
+
+
+def test_an_everything_run_keeps_the_collided_count_of_a_waiting_failed_chunk(env, monkeypatch):
+    """C3-F2 step 4: an "everything" run empties collided_by_chunk but keeps the entry of a failed chunk it skips;
+    that chunk keeps its rows, so its count stays true and collided_rows stays the sum."""
+    ring = weeks_ring(18)
+    with tx() as c:
+        c.execute("INSERT INTO temperature (timestamp, skin_temp, ring_id) VALUES (?, 1.0, NULL)",
+                  ("2026-02-10 12:00:30.000000",))
+    ring.run()
+    assert json.loads(state(ring.id)["collided_by_chunk"]) == {"2026-02-09": 1}
+    _fail_chunk_1(monkeypatch)
+    ring.upload([sleep_temp(WEEKS_CUT, ms(2026, 2, 10, 12, 15, 1))], received_ms=ring.now + 1000)
+    t1 = ring.now + 1000
+    assert ring.run(t1).chunks_failed == 1
+    with tx() as c:
+        store.request_redecode(c, ring.id, WEEKS_CUT)
+    report = ring.run(t1 + HOUR)
+    assert report.full and (report.chunks_written, report.chunks_failed) == (3, 0)
+    s = state(ring.id)
+    assert (json.loads(s["collided_by_chunk"]), s["collided_rows"]) == ({"2026-02-09": 1}, 1)
+
+
+def test_the_examined_records_are_not_all_held_at_once(env, monkeypatch):
+    """Step 3 after a backlog: an append reaches every batch received since the old last anchor less W; the run
+    examines them one at a time (keeping ids), so its memory does not grow with the backlog (review r1)."""
+    ring = weeks_ring(2)
+    ring.run()
+    for day in range(3, 13):
+        ring.upload(weeks_records(WEEKS_CUT + (day - 1) * DAY + 10 * MIN, WEEKS_CUT + day * DAY),
+                    received_ms=WEEKS_CUT + day * DAY + 5 * MIN)
+    live, peak = [0], [0]
+
+    class Counted(pipeline._Rec):
+        def __init__(self, *args):
+            super().__init__(*args)
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+
+        def __del__(self):
+            live[0] -= 1
+
+    real = pipeline._Run.decide
+
+    def decide(self):
+        peak[0] = live[0]
+        real(self)
+        decide.peak = peak[0]
+
+    monkeypatch.setattr(pipeline, "_Rec", Counted)
+    monkeypatch.setattr(pipeline._Run, "decide", decide)
+    assert not ring.run().full
+    examined = rows("SELECT COUNT(*) FROM ring_record WHERE ring_id = ?", (ring.id,))[0][0]
+    assert examined > 2000 and decide.peak < 50, decide.peak
     ring.check()
 
 
@@ -1617,7 +1873,7 @@ def test_the_decode_loop_decodes_skips_a_tick_under_the_lock_and_stops_when_canc
     real_run = pipeline.run_decode
 
     def counted(ring_id, now_ms):
-        calls.append(ring_id)
+        calls.append((ring_id, threading.current_thread()))
         return real_run(ring_id, now_ms)
 
     monkeypatch.setattr(pipeline, "run_decode", counted)
@@ -1655,7 +1911,8 @@ def test_the_decode_loop_decodes_skips_a_tick_under_the_lock_and_stops_when_canc
         holder.join(10)
     s = state(ring.id)
     assert (s["pending"], s["last_error"]) == (0, None) and len(ring.temperature()) == 3 * 24 - 1
-    assert calls and set(calls) == {ring.id}
+    assert calls and {ring_id for ring_id, _ in calls} == {ring.id}
+    assert threading.main_thread() not in {thread for _, thread in calls}     # never on the event loop
     ring.check()
 
 

@@ -26,8 +26,9 @@ The steps of one run, as built here:
    change is full, a new batch brought a time-zone entry earlier than every entry stored before or dated at or
    before the cutover, or the zone data version changed. Otherwise the examined set (records of new batches;
    insert ranges; the batches an append can reach; every 0x76 record on a local change) is dated under both
-   tables and dirty_from is the smallest time, old or new (for a 0x76 record also its old and new bounds), of a
-   record whose result differs; then the minimum with every time-zone entry a new batch brought.
+   tables, one record at a time, and dirty_from is the smallest time, old or new (for a 0x76 record also its old
+   and new bounds, read as below), of a record whose result differs; then the minimum with every time-zone entry
+   a new batch brought.
 4. Record counters: recounted in a paged pass on "everything", otherwise adjusted by each examined record.
 5. Re-emit every chunk from the one holding the UTC date of dirty_from less three days to the one holding the latest
    of (a) the greatest local date of a dated record inside I, plus one day; (b) for each 0x76 record dated inside I
@@ -35,7 +36,8 @@ The steps of one run, as built here:
    date plus two days; (c) the newest row of this ring in the reading tables or among its sessions. Each chunk:
    load (one day each side, two for 0x76), decode, derive over the whole widened window with I, keep the rows
    whose local timestamp (sessions: `day`) is in the chunk, then under the data-write lock and in one
-   `BEGIN IMMEDIATE` transaction re-read I, delete this ring's rows of the chunk and insert the new ones.
+   `BEGIN IMMEDIATE` transaction re-read I, delete this ring's rows of the chunk and insert the new ones (and, in
+   a run with new batches, request a re-decode from the cutover, as below).
 6. One transaction: `last_batch_pk = B`, the counters, the version, the zone data version; Q cleared only when no
    request arrived during the run.
 
@@ -59,7 +61,20 @@ Readings of the text where it leaves room, and the choice made here (each is one
 - A changed zone data version (amendment 14 F-2) also empties `ZoneInfo`'s cache before the run builds its zone
   map: a process that loaded a zone before the system's zone data was updated would otherwise re-decode everything
   with the old rules and record the new version, and no later run would correct the rows.
-- A run that fails outside a chunk records the failure and re-raises; `decode_loop` logs the class name.
+- A run that fails outside a chunk records the failure and re-raises; `decode_loop` logs the class name. A run
+  stopped by a lock reports the chunks it wrote before the stop.
+- A 0x76 record whose result differs (amendment 15 F-2 part 3) adds its old and new date only when the two differ,
+  and the bounds only of a window derive keeps (20 minutes to 20 hours). A window derive drops feeds no row; with
+  equal dates the same chunks load the record and only its window's rows change, all of them at or after the
+  window's start less 21 hours (a 20-hour merge chain and a 60-minute gap), which the three days of step 5 cover.
+  Without this, a window above the newest anchor (a corrupt end field, or a start 400 days on), whose bounds move
+  by up to a second with each upload of real anchors, re-emitted from its record's date on every run (review r1).
+- A run with new batches writes, in each chunk's transaction, `redecode_from_ms = the cutover` when it is unset;
+  step 6 clears it unless a request came during the run (amendment 14 F-6). v3:869 says a stopped run's successor
+  starts again from the same dirty_from, but a batch stored in between can hide a row the stopped run wrote from a
+  record of a batch it never marked decoded (a later anchor leaves that record undated: no result before or after),
+  and a full clock change need not stay full once more anchors arrive. So a run that stops after a chunk, by a
+  kill, a lock or a failure, is followed by "everything". A run without new batches writes the same rows again.
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
   an exception in a chunk. It cannot fire on stored data (a10 F-7) and guards a later change of the layouts.
 
@@ -85,7 +100,7 @@ import zoneinfo
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from ..datalock import data_write_lock
 from ..ingestion import base as ingestion_base
@@ -244,6 +259,31 @@ def _bound_ms(table: clock.Table, segment: int, record_id: int, ds: int) -> Opti
     return clock.convert(table.segments[segment], ds * derive.MS_PER_DECISECOND)
 
 
+def _feeds_a_session(bounds: Optional[Tuple[Optional[int], Optional[int]]]) -> bool:
+    """derive keeps a 0x76 window only when it is 20 minutes to 20 hours long (derive._session_windows)."""
+    return (bounds is not None and None not in bounds
+            and derive.SESSION_MIN_MS <= bounds[1] - bounds[0] <= derive.SESSION_MAX_MS)
+
+
+def _dirty_times(old: Optional["_Result"], new: "_Result") -> List[int]:
+    """
+    The times a record whose result differs adds to dirty_from (amendment 15 F-2 part 3, read narrowly; see the
+    module docstring): its old and new date, unless the two are equal; and the bounds of each window that derive
+    keeps. Equal dates mean the same chunks load the record, so only its window's rows can change, and those lie
+    no earlier than the window's start less 21 hours (a merge chain), inside the three days step 5 adds.
+    """
+    out: List[int] = []
+    same_date = old is not None and old.dated == new.dated
+    for res in (old, new):
+        if res is None or res.dated is None:
+            continue
+        if not same_date:
+            out.append(res.dated.unix_ms)
+        if _feeds_a_session(res.bounds):
+            out += res.bounds
+    return out
+
+
 def _sql_value(value):
     if isinstance(value, datetime):
         return db.sql_datetime(value)
@@ -302,6 +342,13 @@ class _Run:
         self.now_ms = now_ms
         self._batches: "OrderedDict[int, Dict[int, Optional[frozenset]]]" = OrderedDict()
         self._dates: Dict[int, Optional[clock.Dated]] = {}
+        self.dirty_from: Optional[int] = None       # what the report says, also when the run stops early
+        self.full = False
+        self.written = self.failed = 0
+
+    def report(self, stopped_on_lock: bool = False, stopped_on_interval: bool = False) -> DecodeReport:
+        return DecodeReport(self.dirty_from, self.written, self.failed, stopped_on_lock, self.full,
+                            stopped_on_interval)
 
     # -- reads --
 
@@ -373,19 +420,20 @@ class _Run:
     def chunk_start(self, k: int) -> date:
         return self.grid_start + timedelta(days=DECODE_DAYS_PER_TXN * k)
 
-    def _records(self, where: str, args: Sequence) -> List[_Rec]:
-        rows = self.conn.execute(
-            f"SELECT id, tag, ring_ms, body, batch_pk FROM ring_record WHERE {where}", tuple(args)).fetchall()
-        return [_Rec(*row) for row in rows]
+    def _iter_records(self, where: str, args: Sequence) -> Iterator[_Rec]:
+        for row in self.conn.execute(f"SELECT id, tag, ring_ms, body, batch_pk FROM ring_record WHERE {where}",
+                                     tuple(args)):
+            yield _Rec(*row)
 
-    def _tag_range(self, tags: Iterable[int], lo: int, hi: int, inclusive: bool = True) -> List[_Rec]:
+    def _records(self, where: str, args: Sequence) -> List[_Rec]:
+        return list(self._iter_records(where, args))
+
+    def _tag_range(self, tags: Iterable[int], lo: int, hi: int, inclusive: bool = True) -> Iterator[_Rec]:
         """Records of these tags with lo <= ring_ms <= hi (or lo < ring_ms < hi), through the unique index."""
         cmp_lo, cmp_hi = (">=", "<=") if inclusive else (">", "<")
-        out: List[_Rec] = []
         for tag in tags:
-            out += self._records(f"ring_id = ? AND tag = ? AND ring_ms {cmp_lo} ? AND ring_ms {cmp_hi} ? "
-                                 "AND batch_pk <= ?", (self.ring_id, tag, lo, hi, self.B))
-        return out
+            yield from self._iter_records(f"ring_id = ? AND tag = ? AND ring_ms {cmp_lo} ? AND ring_ms {cmp_hi} ? "
+                                          "AND batch_pk <= ?", (self.ring_id, tag, lo, hi, self.B))
 
     # -- dating --
 
@@ -479,37 +527,30 @@ class _Run:
             self._recount()
             return
 
-        examined: Dict[int, _Rec] = {}
-        for rec in self._records("batch_pk > ? AND batch_pk <= ? AND ring_id = ?", (self.last, self.B, self.ring_id)):
-            examined[rec.id] = rec
-        for n0, n1 in self.change.inserts:
-            for rec in self._tag_range(DECODED_TAGS, n0, n1, inclusive=False):
-                examined[rec.id] = rec
+        sources = [self._iter_records("batch_pk > ? AND batch_pk <= ? AND ring_id = ?",
+                                      (self.last, self.B, self.ring_id))]
+        sources += [self._tag_range(DECODED_TAGS, n0, n1, inclusive=False) for n0, n1 in self.change.inserts]
         if self.change.appends:
             threshold = min(a.unix_ms - clock.SEEN_SLACK_MS - w for a, w in self.change.appends)
             batches = [pk for pk, received in self.received.items() if received >= threshold]
-            for pk in sorted(batches):
-                for rec in self._records("batch_pk = ?", (pk,)):
-                    examined[rec.id] = rec
+            sources += [self._iter_records("batch_pk = ?", (pk,)) for pk in sorted(batches)]
         if self.change.kind == "local":
-            for rec in self._records("ring_id = ? AND tag = ? AND batch_pk <= ?", (self.ring_id, BEDTIME_TAG, self.B)):
-                examined[rec.id] = rec
+            sources.append(self._iter_records("ring_id = ? AND tag = ? AND batch_pk <= ?",
+                                              (self.ring_id, BEDTIME_TAG, self.B)))
 
+        seen = set()            # ids only: one record at a time is held, however long the backlog
         dirty: List[int] = []
-        for rec in examined.values():
-            if rec.tag not in layouts.DECODED_TAGS:
-                continue
-            old = self.result(self.t_old, rec) if rec.batch_pk <= self.last else None
-            new = self.result(self.t_new, rec)
-            if old != new:
-                for res in (old, new):
-                    if res is None or res.dated is None:
-                        continue
-                    dirty.append(res.dated.unix_ms)
-                    if res.bounds is not None:
-                        dirty += [b for b in res.bounds if b is not None]
-            for name, before, after in zip(_COUNTERS, self.counts(rec, old), self.counts(rec, new)):
-                self.counters[name] += after - before
+        for source in sources:
+            for rec in source:
+                if rec.id in seen or rec.tag not in layouts.DECODED_TAGS:
+                    continue
+                seen.add(rec.id)
+                old = self.result(self.t_old, rec) if rec.batch_pk <= self.last else None
+                new = self.result(self.t_new, rec)
+                if old != new:
+                    dirty += _dirty_times(old, new)
+                for name, before, after in zip(_COUNTERS, self.counts(rec, old), self.counts(rec, new)):
+                    self.counters[name] += after - before
         dirty += new_entries
         self.dirty_from = min(dirty) if dirty else None
 
@@ -706,6 +747,12 @@ class _Run:
         c.execute("UPDATE ring_decode_state SET collided_by_chunk = ?, collided_rows = ?, failed_chunks = ? "
                   "WHERE ring_id = ?", (json.dumps(by_chunk, sort_keys=True), sum(by_chunk.values()),
                                         json.dumps(failed, sort_keys=True), self.ring_id))
+        if self.B > self.last:
+            # This chunk holds rows of batches step 6 has not marked decoded. Should the run stop before step 6 and
+            # a batch arrive, the next run could not see those rows from dirty_from (v3:869 fails): it decodes
+            # everything instead. Step 6 clears the request when no other came (amendment 14 F-6).
+            c.execute("UPDATE ring_decode_state SET redecode_from_ms = COALESCE(redecode_from_ms, ?) WHERE ring_id = ?",
+                      (self.interval[0], self.ring_id))
 
     def emit(self, k: int) -> None:
         """One chunk, steps a to d. Raises what the chunk raised; the caller decides (step 5e)."""
@@ -811,7 +858,7 @@ class _Run:
 
     def run(self) -> DecodeReport:
         if not self._read_start():
-            return DecodeReport(None, 0, 0, False, False, False)
+            return self.report()
         self.decide()
         error_rows = self.conn.execute(
             "SELECT e.record_id FROM ring_decode_error e JOIN ring_record r ON r.id = e.record_id WHERE r.ring_id = ?",
@@ -826,29 +873,26 @@ class _Run:
         if self.full:
             self.reset_for_everything(waiting)
 
-        written = failed = 0
         last_error = None
         for k in chunks:
             try:
                 self.emit(k)
             except _IntervalChanged:
                 logger.info("Ring decode stopped: the ring's interval changed during the run.")
-                return DecodeReport(self.dirty_from, written, failed, False, self.full, True)
+                return self.report(stopped_on_interval=True)
             except Exception as e:
                 if db.is_lock_error(e):
-                    _record_lock_stop(self.ring_id)
-                    logger.info("Ring decode stopped on a database lock; the next tick retries.")
-                    return DecodeReport(self.dirty_from, written, failed, True, self.full, False)
-                failed += 1
+                    raise                               # run_decode records the lock stop
+                self.failed += 1
                 last_error = e.__class__.__name__
                 logger.warning("Ring decode: chunk %s failed (%s).", self.chunk_start(k).isoformat(), last_error)
                 self.record_chunk_failure(self.chunk_start(k).isoformat(), e)
                 continue
-            written += 1
+            self.written += 1
             if CHUNK_PAUSE_S:
                 time.sleep(CHUNK_PAUSE_S)
         self.finish(last_error)
-        return DecodeReport(self.dirty_from, written, failed, False, self.full, False)
+        return self.report()
 
 
 def _json_dict(value) -> dict:
@@ -932,8 +976,9 @@ def run_decode(ring_id: int, now_ms: Callable[[], int] = store.clock_ms) -> Deco
         logger.error("Ring decode refused: the import of this build does not guard ring rows.")
         return DecodeReport(None, 0, 0, False, False, False)
     conn = db.connect()
+    run = _Run(conn, ring_id, now_ms)
     try:
-        return _Run(conn, ring_id, now_ms).run()
+        return run.run()
     except Exception as e:
         if conn.in_transaction:
             try:
@@ -943,7 +988,7 @@ def run_decode(ring_id: int, now_ms: Callable[[], int] = store.clock_ms) -> Deco
         if db.is_lock_error(e):
             _record_lock_stop(ring_id)
             logger.info("Ring decode stopped on a database lock; the next tick retries.")
-            return DecodeReport(None, 0, 0, True, False, False)
+            return run.report(stopped_on_lock=True)
         _record_run_failure(ring_id, e, now_ms())
         raise
     finally:
