@@ -203,6 +203,40 @@ final class DrainFetchTests: XCTestCase {
         }
     }
 
+    /// v3 G1 "Summary" [M 9], ruling m7: the summary's `n` is logged against the parsed count, one line for
+    /// each fetch where they differ, with the two numbers only; the mismatch changes nothing else.
+    func testASummaryCountMismatchIsLoggedAndHasNoEffect() {
+        let clean = DrainWorld()
+        clean.ring.add(20)
+        clean.ring.perFetch = 8
+        XCTAssertEqual(clean.session(), .ok)
+        XCTAssertEqual(clean.log.count(containing: "fetch summary"), 0)
+        for delta in [1, 300] {
+            let w = DrainWorld()
+            w.ring.add(20)
+            w.ring.perFetch = 8
+            w.ring.summaryCountDelta = delta
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.ring.writes, clean.ring.writes, "delta \(delta)")
+            XCTAssertEqual(w.sealedRecords(), clean.sealedRecords(), "delta \(delta)")
+            XCTAssertEqual(w.ringState, clean.ringState, "delta \(delta)")
+            let lines = w.log.lines.filter { $0.contains("fetch summary") }
+            XCTAssertEqual(lines.count, w.ring.fetchStarts.count, "one line a fetch, delta \(delta)")
+            var parsed = 0
+            for line in lines {
+                let words = line.split(separator: " ")
+                guard words.count == 9, let n = Int(words[5].dropLast()), let count = Int(words[6]),
+                      line == "drain: fetch summary n = \(n), \(count) records parsed" else {
+                    XCTFail("not the two numbers alone: \(line)")
+                    continue
+                }
+                XCTAssertEqual(n, count + delta, line)
+                parsed += count
+            }
+            XCTAssertGreaterThanOrEqual(parsed, 20, "the records of every fetch, delta \(delta)")
+        }
+    }
+
     func testResult00WithoutAMarkerAcceptsEveryRecord() {
         let w = DrainWorld()
         w.ring.add(5)

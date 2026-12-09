@@ -494,6 +494,11 @@ public final class DrainEngine: @unchecked Sendable {
             }) { return end }
             return .end(.error(reason: "damaged fetch"))
         }
+        // v3 G1 "Summary" [M 9]: `n` is logged against the parsed count; a mismatch has no effect. Two
+        // numbers, no record bytes.
+        if Int(summary.count) != parse.records.count {
+            deps.log.note("drain", "fetch summary n = \(summary.count), \(parse.records.count) records parsed")
+        }
         if let end = refreshRing(s) { return end }
         // `damaged_streak` is zeroed only by a non-empty ACCEPT (C3-G2, Project Agent ruling m4): a clean fetch
         // that accepts nothing leaves the row of damaged fetches standing, so damaged and clean-but-empty

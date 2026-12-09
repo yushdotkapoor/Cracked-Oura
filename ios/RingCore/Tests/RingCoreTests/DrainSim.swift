@@ -275,6 +275,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var stray: [UInt8]?
     /// When set, the stray goes only after this write (from 1).
     var strayAfterWrite: Int?
+    /// Added to the record count that every summary states (v3 G1 "Summary": `n`).
+    var summaryCountDelta = 0
 
     // The ring's data.
     private(set) var store: [Stored] = []
@@ -543,8 +545,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
 
     private func fetch(start: UInt64, mode: FetchMode) {
         let records = selected(from: start)
-        func summary(_ result: UInt8, count: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
-            [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
+        func summary(_ result: UInt8, count records: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
+            let count = max(records + summaryCountDelta, 0)
+            return [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
                 + littleEndianBytes(UInt64(bytesLeft), count: 4) + [0x00, result]
         }
         switch mode {
