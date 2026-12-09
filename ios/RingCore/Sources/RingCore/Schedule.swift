@@ -114,16 +114,16 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
 /// runs. The gate is set only once none runs, so a background session never uses the transport while the
 /// gate is set.
 ///
-/// What the app (WP6d) does with it (amendment 17 G-5 rules 3 to 5):
-/// - It arms a pending connect for a ring only when `due` is true, `sessionRunning(serial:)` is false and
-///   `pairingActive` is false.
+/// What the app (WP6d) does with it (amendment 17 G-5 rules 3 to 5, and the Project Agent's addendum 2):
+/// - It arms a pending connect for a ring only when `due` is true, `sessionRunning(serial:)` is false, and
+///   `pairingActive` and `pairingWaits` are false.
 /// - After `.skipped(reason)` it cancels that peripheral's connection, unless the reason is `.alreadyRunning`,
 ///   a session for that serial is running when it cancels, or `pairingSerial` equals that serial.
 /// - Its observer cancels every pending connect on `true` and re-checks the arming rule for every ring on
 ///   `false`.
 public final class SessionGate: @unchecked Sendable {
     /// What `beginSession` decided.
-    public enum Begin: Equatable, Sendable {
+    enum Begin: Equatable, Sendable {
         case started
         /// A session for this ring runs; it owns the link.
         case alreadyRunning
@@ -149,17 +149,19 @@ public final class SessionGate: @unchecked Sendable {
     /// True while the gate is set.
     public var pairingActive: Bool { lock.withLock { active } }
 
-    /// The ring whose connection `PairingFlow.run` holds (amendment 17 G-5 rule 6): set to the ring's serial
-    /// when it takes the connection (R5, or R13 on a resume), and to nil at the hand-over before R16 and at
-    /// every exit. `leavePairing()` also sets it to nil. The app leaves this ring's link up after a skip.
-    public var pairingSerial: String? {
-        get { lock.withLock { serialInPairing } }
-        set { lock.withLock { serialInPairing = newValue } }
+    /// The ring whose connection `PairingFlow.run` holds (amendment 17 G-5 rule 6), and only that: nil when
+    /// it holds none. The app leaves this ring's link up after a skip (rule 4).
+    public var pairingSerial: String? { lock.withLock { serialInPairing } }
+
+    /// Called by `PairingFlow.run` only: with the ring's serial when it takes the connection (R5, or R13 on
+    /// a resume), and with nil at the hand-over before R16 and at every exit. `leavePairing()` also clears it.
+    public func setPairingSerial(_ serial: String?) {
+        lock.withLock { serialInPairing = serial }
     }
 
     /// True while an `enterPairing()` call is waiting for the running sessions to end. A background session
-    /// then yields (amendment 17 G-5 rule 7): FINAL in place of the FLUSH after a non-empty ACCEPT.
-    public var pairingRequested: Bool { lock.withLock { requests > 0 } }
+    /// then yields (amendment 17 addendum 3 G-5 (b)), and the app arms no connect.
+    public var pairingWaits: Bool { lock.withLock { requests > 0 } }
 
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
@@ -225,8 +227,8 @@ public final class SessionGate: @unchecked Sendable {
     /// START's first step (amendment 17 G-5 rule 1): registers a session for `serial`, or says why it does not
     /// start. One decision under the lock, so a session either registers before `enterPairing()` looks or
     /// sees its request. `DrainEngine.runSession` calls it first and, for `.started`, `endSession` on every
-    /// path; nothing else needs to.
-    public func beginSession(serial: String, fromPairing: Bool) -> Begin {
+    /// path; nothing else does (internal, as amendment 17 addendum 3 declares it).
+    func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
             if running.contains(serial) { return .alreadyRunning }
             if !fromPairing {
@@ -239,7 +241,7 @@ public final class SessionGate: @unchecked Sendable {
     }
 
     /// END of a session that `beginSession` started; wakes `enterPairing()` when none runs.
-    public func endSession(serial: String) {
+    func endSession(serial: String) {
         let waiting: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = lock.withLock {
             running.remove(serial)
             guard running.isEmpty else { return [] }

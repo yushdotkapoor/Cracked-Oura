@@ -5,8 +5,10 @@
 //   disconnects once, so a ring the system connected is not left connected with no session (S1);
 // - sessions of one ring are exclusive; `enterPairing()` (and a retry of R16) waits for the running
 //   sessions of every ring and sets the gate only then; the observers are told before it returns (rule 2);
-// - while `enterPairing()` waits, a background session takes FINAL in place of the FLUSH after a non-empty
-//   ACCEPT (rule 7).
+// - while `enterPairing()` waits, every row of a background session whose Next is FLUSH or FETCH takes
+//   FINAL instead with no action, except a non-empty ACCEPT, which seals first (amendment 17 addendum 3
+//   G-5 (b), which replaces rule 7, and the Project Agent's final ruling: no REBASE, no cursor reset, and
+//   a yielding FINAL never clears `replaying`).
 // The last test runs random interleavings of an app around the engine (WP6d's rules 3 to 6, modelled here)
 // and checks: no transport call by a background session while the gate is set, nothing armed while the
 // gate is set, the wizard's link never cut by the app, no ring left connected with no session, no wizard
@@ -263,12 +265,43 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(w.gate.pairingActive)
     }
 
-    // MARK: The yield (amendment 17 G-5 rule 7)
+    // MARK: The yield (amendment 17 addendum 3 G-5 (b), which replaces V G-5 rule 7)
 
-    /// The reviewer's case: 400 records, 8 a fetch, slow fetches, the wizard asks about 5 s in, once inside a
-    /// fetch and once inside a FLUSH. The step in flight ends whole and the first non-empty ACCEPT after the
-    /// ask takes FINAL in place of FLUSH: asked in a fetch, no fetch follows; asked in a FLUSH, that FLUSH's
-    /// fetch follows. Every fetch is accepted whole; FINAL carries no anchor; the gate is set at the end.
+    /// Runs the sim a millisecond at a time until `condition` holds (at most `limitMs`).
+    private func step(_ w: DrainWorld, limitMs: Int = 600_000, until condition: () -> Bool,
+                      file: StaticString = #filePath, line: UInt = #line) {
+        var ms = 0
+        while !condition(), ms < limitMs {
+            w.sim.runUntil(ms: w.now + 1)
+            ms += 1
+        }
+        XCTAssertTrue(condition(), "the awaited step never came", file: file, line: line)
+    }
+
+    /// The wizard calls `enterPairing()` now; the box gets the time it returns.
+    private func ask(_ w: DrainWorld) -> ResultBox<UInt64> {
+        let gate = w.gate, clock = w.sim.clock
+        let entered = ResultBox<UInt64>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(clock.nowMs())
+        }
+        XCTAssertTrue(gate.pairingWaits)
+        return entered
+    }
+
+    /// Starts a background session; the box gets its outcome.
+    private func start(_ w: DrainWorld) -> ResultBox<SessionOutcome> {
+        let engine = w.engine, serial = w.serial
+        let outcome = ResultBox<SessionOutcome>()
+        w.sim.spawn { outcome.set(await engine.runSession(serial: serial)) }
+        return outcome
+    }
+
+    /// add3's first WP5b test, and FLUSH_WAIT's row to FETCH. 400 records, 8 a fetch, slow fetches; the
+    /// wizard asks about 5 s in, once inside a fetch (COLLECT) and once inside a FLUSH. Asked in a fetch:
+    /// that fetch completes, its records are sealed, and no FLUSH or fetch is written after the ask. Asked in
+    /// a FLUSH: no fetch is written after the ask. FINAL carries no anchor; the gate is set at the end.
     func testASessionYieldsWhilePairingWaits() {
         for askInFlush in [false, true] {
             let w = DrainWorld()
@@ -296,57 +329,194 @@ final class DrainGateTests: XCTestCase {
             XCTAssertGreaterThan(fetchesAtAsk, 1)
             XCTAssertEqual(flushesAtAsk, fetchesAtAsk + (askInFlush ? 1 : 0))
             XCTAssertNil(outcome.value)
-            XCTAssertFalse(gate.pairingRequested)
+            XCTAssertFalse(gate.pairingWaits)
             let entered = ResultBox<UInt64>()
             w.sim.spawn {
                 await gate.enterPairing()
                 entered.set(clock.nowMs())
             }
-            XCTAssertTrue(gate.pairingRequested)
+            XCTAssertTrue(gate.pairingWaits)
             w.sim.runUntil(ms: w.now + 3_600_000)
             let label = askInFlush ? "asked in a FLUSH" : "asked in a fetch"
             let fetches = w.ring.fetchStarts.count
             XCTAssertEqual(outcome.value, .ok, label)
-            XCTAssertEqual(fetches, fetchesAtAsk + (askInFlush ? 1 : 0), "at most one more fetch; " + label)
+            XCTAssertEqual(fetches, fetchesAtAsk, "no fetch is written after the ask; " + label)
             XCTAssertEqual(flushes(), flushesAtAsk, "no FLUSH starts after the ask; " + label)
             XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
             w.noteSealed()
             XCTAssertEqual(w.sealedRecords().count, 8 + 7 * (fetches - 1), "every fetch accepted whole; " + label)
+            XCTAssertEqual(w.sealedRecords().last?.ringMs, w.ring.selected(from: w.ring.fetchStarts.last!).last?.ringMs,
+                           "the last fetch's records are sealed; " + label)
             let final = w.batches().last!
             XCTAssertTrue(final.isFinal, label)
             XCTAssertNil(final.anchor, "as at 200 passes; " + label)
             XCTAssertEqual(entered.value, ended.value, "the gate is set when the session ends; " + label)
-            XCTAssertFalse(gate.pairingRequested, label)
+            XCTAssertFalse(gate.pairingWaits, label)
             XCTAssertEqual(w.ringState.cursorMs, w.sealedRecords().last!.ringMs, "the next session goes on; " + label)
         }
     }
 
-    /// Only the ACCEPT row "new is not empty" yields: a fetch that ACCEPT does not take (the marker is
-    /// missing, so the next row is a back-off FETCH) goes on as the table says after the ask.
-    func testOnlyANonEmptyAcceptYields() {
-        let w = DrainWorld()
-        w.ring.add(5)
+    /// The drain-table fields a skipped row could change.
+    private struct TableState: Equatable {
+        let cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool, clockRecordKnown: Bool
+        let ownClockMissed: Bool, replaying: Bool, unreachableSuspected: Bool, lastEvidenceMs: UInt64, damagedStreak: Int
+        init(_ r: RingState) {
+            cursorMs = r.cursorMs; marker = r.marker; fetchBackMs = r.fetchBackMs; ffAtTop = r.ffAtTop
+            clockRecordKnown = r.clockRecordKnown; ownClockMissed = r.ownClockMissed; replaying = r.replaying
+            unreachableSuspected = r.unreachableSuspected; lastEvidenceMs = r.lastEvidenceMs; damagedStreak = r.damagedStreak
+        }
+    }
+
+    /// add3's second WP5b test: `pairingWaits` set before FLUSH: during AUTH, and during PREP with the
+    /// battery answering or silent (both of PREP's rows lead to FLUSH). No `28 01 00` and no fetch is
+    /// written at all. Asked during AUTH, PREP's row is not performed either: no clock and no battery
+    /// command. The session ends ok with a FINAL batch without an anchor and the table state unchanged.
+    func testAYieldBeforeFlushWritesNoFetch() {
+        let flush = "write " + hexString([0x28, 0x01, 0x00])
+        let auth = "write " + hexString([0x2f, 0x11, 0x2d])
+        let battery = "write " + hexString([0x0c, 0x00])
+        for phase in ["AUTH", "PREP", "PREP, battery silent"] {
+            let label = "asked during " + phase
+            let duringAuth = phase == "AUTH"
+            let w = DrainWorld()
+            w.ring.add(50)
+            if phase == "PREP, battery silent" { w.ring.batteryMode = .silence }
+            let before = TableState(w.ringState)
+            let outcome = start(w)
+            step(w) { w.ring.events.contains(duringAuth ? auth : battery) }   // its reply comes 20 ms later
+            XCTAssertEqual(w.ring.clockCommands, duringAuth ? 0 : 1, label)
+            let entered = ask(w)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertFalse(w.ring.events.contains(flush), "no FLUSH; " + label)
+            XCTAssertEqual(w.ring.fetchStarts, [], "no fetch; " + label)
+            XCTAssertEqual(w.ring.clockCommands, duringAuth ? 0 : 1, label)
+            XCTAssertEqual(w.ring.events.contains(battery), !duringAuth, label)
+            XCTAssertEqual(w.ring.events.last, "disconnect", label)
+            XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
+            w.noteSealed()
+            XCTAssertEqual(w.batches().count, 1, label)
+            XCTAssertTrue(w.batches()[0].isFinal, label)
+            XCTAssertNil(w.batches()[0].anchor, label)
+            XCTAssertEqual(w.sealedRecords().count, 0, label)
+            XCTAssertEqual(TableState(w.ringState), before, label)
+            XCTAssertNotNil(entered.value, "the gate is set when the session ends; " + label)
+        }
+    }
+
+    /// add3: EVAL's rows that lead to FETCH take FINAL once `pairingWaits` is true, and their action is not
+    /// performed: the `fetch_back_ms` step (the marker is missing from the fetch), the REBASE "marker lost"
+    /// (after both steps) and the cursor reset (ff without a marker). The wizard asks while the fetch whose
+    /// EVAL takes that row is in flight: no fetch is written after it, and the ring's table state is as
+    /// before the session.
+    func testEvalRowsToFetchYieldWithNoStateChange() {
         let lost = Marker(tag: 0x42, ringMs: 4500, bodySha256: String(repeating: "0", count: 64))
-        w.setRing { $0.cursorMs = 4500; $0.marker = lost }
-        w.ring.fetchMode = { n, _ in n == 1 ? .slow(ms: 1000) : .normal }
-        let engine = w.engine, serial = w.serial, gate = w.gate
-        let outcome = ResultBox<SessionOutcome>()
-        w.sim.spawn { outcome.set(await engine.runSession(serial: serial)) }
-        w.sim.runUntil(ms: w.now + 1_500)
-        XCTAssertEqual(w.ring.fetchStarts, [4500])
-        w.sim.spawn { await gate.enterPairing() }
-        XCTAssertTrue(gate.pairingRequested)
-        w.sim.runUntil(ms: w.now + 600_000)
+        let cases: [(row: String, marker: Marker?, mode: SimRing.FetchMode, fetches: [UInt64], skipped: String)] = [
+            ("the fetch_back_ms step", lost, .normal, [4500], "drain: rebase"),
+            ("REBASE marker lost", lost, .normal, [4500, 4400, 3500], "drain: rebase"),
+            ("the cursor reset", nil, .ff, [4500], "drain: cursor reset"),
+        ]
+        for c in cases {
+            let w = DrainWorld()
+            w.ring.add(5)
+            w.setRing { $0.cursorMs = 4500; $0.marker = c.marker }
+            let mode = c.mode
+            w.ring.fetchMode = { _, _ in mode }
+            let before = TableState(w.ringState)
+            let outcome = start(w)
+            step(w) { w.ring.fetchStarts.count == c.fetches.count }
+            let entered = ask(w)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertEqual(outcome.value, .ok, c.row)
+            XCTAssertEqual(w.ring.fetchStarts, c.fetches, "no fetch after the ask; " + c.row)
+            XCTAssertEqual(w.log.count(containing: c.skipped), 0, "the row's action is not performed; " + c.row)
+            XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, c.row)
+            XCTAssertEqual(TableState(w.ringState), before, c.row)
+            w.noteSealed()
+            XCTAssertEqual(w.batches().count, 1, c.row)
+            XCTAssertTrue(w.batches()[0].isFinal, c.row)
+            XCTAssertNil(w.batches()[0].anchor, c.row)
+            XCTAssertNotNil(entered.value, c.row)
+        }
+    }
+
+    /// add3's third WP5b test: an empty ACCEPT with `pairingWaits` set and a REBASE row's conditions true
+    /// takes FINAL, and the skipped row changes nothing: `own_clock_missed`, `unreachable_suspected`,
+    /// `cursor_ms`, `last_evidence_ms` and `replaying` are as before. Both REBASE rows of FRESH; the first
+    /// also with `replaying` set from an earlier session, which the yielding FINAL must not clear although
+    /// the fetch reached the top (review of amendment 17, C-1).
+    func testAnEmptyAcceptWithARebaseRowDueYieldsWithNoStateChange() {
+        for (row, replaying) in [("own clock record missing", false), ("own clock record missing", true),
+                                 ("nothing for 6 hours", false)] {
+            let label = "\(row), replaying \(replaying)"
+            let w: DrainWorld
+            if row == "nothing for 6 hours" {
+                w = DrainWorld(lastEvidenceMs: DrainWorld.start - 6 * 3_600_000)
+                w.ring.logsClock = { _ in false }
+                w.ring.add(3)
+                w.setRing { $0.cursorMs = 3000; $0.marker = w.marker(of: w.ring.store[2]) }
+            } else {
+                w = DrainWorld()
+                w.ring.add(3)
+                w.session()
+                XCTAssertTrue(w.ringState.clockRecordKnown, label)
+                w.sim.clock.pass(3_600_000)
+                w.ring.logsClock = { _ in false }
+            }
+            w.setRing { $0.replaying = replaying }
+            w.noteSealed()
+            let before = TableState(w.ringState), fetchesBefore = w.ring.fetchStarts.count, sealedBefore = w.batches().count
+            let outcome = start(w)
+            step(w) { w.ring.fetchStarts.count == fetchesBefore + 1 }
+            let entered = ask(w)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(w.ring.fetchStarts.count, fetchesBefore + 1, "no fetch after the ask; " + label)
+            XCTAssertEqual(w.log.count(containing: "drain: rebase"), 0, "no REBASE; " + label)
+            XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
+            XCTAssertEqual(TableState(w.ringState), before, label)
+            XCTAssertEqual(w.ringState.replaying, replaying, label)
+            w.noteSealed()
+            let batches = w.batches(since: sealedBefore)
+            XCTAssertEqual(batches.count, 1, "FINAL only; " + label)
+            XCTAssertTrue(batches[0].isFinal, label)
+            XCTAssertNil(batches[0].anchor, label)
+            XCTAssertNotNil(entered.value, label)
+        }
+    }
+
+    /// The review of amendment 17, C-1, as the Project Agent put it: an empty fetch, FRESH's REBASE sets
+    /// `replaying`, then an `enterPairing()` call waits; the session ends, and `replaying` is still set. The
+    /// REBASE ran before the ask, so the re-read it started (the fetch from 0 in flight at the ask) is
+    /// sealed and no fetch follows. The next session carries the re-read on and only then clears `replaying`.
+    func testAYieldAfterARebaseLeavesReplayingSet() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.session()
+        w.sim.clock.pass(3_600_000)
+        w.ring.logsClock = { _ in false }
+        XCTAssertFalse(w.ringState.replaying)
+        let fetchesBefore = w.ring.fetchStarts.count, sealedBefore = w.batches().count
+        let outcome = start(w)
+        step(w) { w.ring.fetchStarts.count == fetchesBefore + 2 }
+        XCTAssertEqual(w.ring.fetchStarts.last, 0, "the REBASE's re-read")
+        XCTAssertEqual(w.log.count(containing: "drain: rebase: own clock record missing"), 1)
+        XCTAssertTrue(w.ringState.replaying, "set by the REBASE")
+        _ = ask(w)
+        w.sim.runUntil(ms: w.now + 3_600_000)
         XCTAssertEqual(outcome.value, .ok)
-        // Back-offs at 100 and 1000 ms, then the rebase's full re-read (fetch at 0): its ACCEPT is the first
-        // non-empty one, and it yields.
-        XCTAssertEqual(w.ring.fetchStarts, [4500, 4400, 3500, 0], "the back-offs and the rebase go on after the ask")
-        XCTAssertEqual(w.log.count(containing: "drain: rebase: marker lost"), 1)
-        XCTAssertEqual(w.log.count(containing: "drain: yield: the wizard is waiting"), 1)
+        XCTAssertEqual(w.ring.fetchStarts.count, fetchesBefore + 2, "no fetch after the ask")
+        XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1)
+        XCTAssertTrue(w.ringState.replaying, "a yielding FINAL never clears replaying")
         w.noteSealed()
-        XCTAssertNil(w.batches().last!.anchor)
+        XCTAssertEqual(w.sealedRecords(since: sealedBefore).count, 4, "the re-read is sealed")
         XCTAssertTrue(w.batches().last!.isFinal)
-        XCTAssertTrue(gate.pairingActive)
+        XCTAssertNil(w.batches().last!.anchor)
+        w.gate.leavePairing()
+        let sealedAfter = w.batches().count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertFalse(w.ringState.replaying, "the re-read reached the top in the next session")
+        XCTAssertNil(w.batches(since: sealedAfter).last!.anchor, "a replay carries no anchor")
     }
 
     /// The wizard's own session never yields, also while another `enterPairing()` waits for it.
@@ -366,7 +536,7 @@ final class DrainGateTests: XCTestCase {
             await gate.enterPairing()
             entered.set(true)
         }
-        XCTAssertTrue(gate.pairingRequested)
+        XCTAssertTrue(gate.pairingWaits)
         w.sim.runUntil(ms: w.now + 3_600_000)
         XCTAssertEqual(outcome.value, .ok)
         XCTAssertEqual(w.log.count(containing: "yield"), 0)
@@ -383,12 +553,12 @@ final class DrainGateTests: XCTestCase {
         XCTAssertNil(gate.pairingSerial)
         w.enterPairing()
         XCTAssertNil(gate.pairingSerial, "enterPairing does not set it")
-        gate.pairingSerial = w.serial   // R5: the wizard takes the connection
+        gate.setPairingSerial(w.serial)   // R5: the wizard takes the connection
         XCTAssertEqual(gate.pairingSerial, w.serial)
-        gate.pairingSerial = nil        // the hand-over before R16
+        gate.setPairingSerial(nil)        // the hand-over before R16
         XCTAssertNil(gate.pairingSerial)
         XCTAssertTrue(gate.pairingActive, "the gate is not touched")
-        gate.pairingSerial = w.serial
+        gate.setPairingSerial(w.serial)
         gate.leavePairing()
         XCTAssertNil(gate.pairingSerial, "leavePairing clears it")
         XCTAssertFalse(gate.pairingActive)
@@ -432,14 +602,14 @@ final class DrainGateTests: XCTestCase {
             entered.set(true)
         }
         XCTAssertNil(entered.value)
-        XCTAssertTrue(gate.pairingRequested)
+        XCTAssertTrue(gate.pairingWaits)
         XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: false), .pairingRequested)
         XCTAssertEqual(gate.beginSession(serial: "RING0004", fromPairing: true), .started)
         for serial in serials + ["RING0004"] { gate.endSession(serial: serial) }
         w.sim.runUntil(ms: w.now + 1)
         XCTAssertEqual(entered.value, true)
         XCTAssertTrue(gate.pairingActive)
-        XCTAssertFalse(gate.pairingRequested)
+        XCTAssertFalse(gate.pairingWaits)
     }
 
     /// `enterPairing()` for ring A does not return while a session of ring B runs.
@@ -814,7 +984,7 @@ private final class GateRun: @unchecked Sendable {
             await gate.enterPairing()
             guard wizard == .waiting else { return }
             wizard = .holding
-            gate.pairingSerial = serials[0]   // rule 6: it takes the connection
+            gate.setPairingSerial(serials[0])   // rule 6: it takes the connection
             rings[0].didConnect()             // the wizard's own connection (R5 to R15)
             wizardLink = true
         }
@@ -827,7 +997,7 @@ private final class GateRun: @unchecked Sendable {
         w.sim.spawn { [unowned self] in
             await rings[0].disconnect()   // the hand-over (X G-6)
             wizardLink = false
-            gate.pairingSerial = nil      // rule 6: at the hand-over
+            gate.setPairingSerial(nil)      // rule 6: at the hand-over
             let outcome = await engine.runSession(serial: serial, fromPairing: true)
             trace.append("r16 \(outcome)")
             setTimer(0)
@@ -854,7 +1024,7 @@ private final class GateRun: @unchecked Sendable {
     func closeWizard() {
         switch wizard {
         case .holding:
-            w.gate.pairingSerial = nil
+            w.gate.setPairingSerial(nil)
             rings[0].dropLinkIfUp()
             wizardLink = false
             w.gate.leavePairing()

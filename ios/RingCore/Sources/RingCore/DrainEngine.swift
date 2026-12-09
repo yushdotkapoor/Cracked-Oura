@@ -222,9 +222,29 @@ public final class DrainEngine: @unchecked Sendable {
 
     private enum Next {
         case prep, flush, fetch, fresh
-        /// `withoutAnchor`: at `passes` = 200, or yielding to the wizard (amendment 17 G-5 rule 7).
-        case final(withoutAnchor: Bool)
+        case final(FinalEntry)
         case end(SessionOutcome)
+    }
+
+    /// How FINAL was entered.
+    private enum FinalEntry {
+        /// By a FRESH row: the anchor when the session earned one.
+        case normal
+        /// At `passes` = 200: no anchor.
+        case passLimit
+        /// A yield to the wizard: no anchor, and `replaying` is never cleared.
+        case yield
+    }
+
+    /// The yield (amendment 17 addendum 3 G-5 (b), the Project Agent's final ruling on ORDER 3): for a session
+    /// that is not `fromPairing`, once an `enterPairing()` call waits, every row whose Next is FLUSH or FETCH
+    /// takes FINAL instead and its action is not performed: no REBASE, no cursor reset, no back-off step. The
+    /// one exception, the ACCEPT row "new is not empty", seals first. So no fetch is sent after the call
+    /// beyond the one already in flight. Each such row asks this before its action; nil: the row goes on.
+    private func yieldToWizard(_ s: Session) -> Next? {
+        guard !s.fromPairing, deps.gate.pairingWaits else { return nil }
+        deps.log.note("drain", "yield: the wizard is waiting")
+        return .final(.yield)
     }
 
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
@@ -235,7 +255,7 @@ public final class DrainEngine: @unchecked Sendable {
             case .flush: next = await flush(s, link)
             case .fetch: next = await fetchAndCollect(s, link)
             case .fresh: next = fresh(s)
-            case .final(let withoutAnchor): next = final(s, withoutAnchor: withoutAnchor)
+            case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
                 return outcome
@@ -332,6 +352,8 @@ public final class DrainEngine: @unchecked Sendable {
     // MARK: PREP
 
     private func prep(_ s: Session, _ link: RingLink) async -> Next {
+        // PREP's row leads to FLUSH: asked before it, no clock and no battery command is sent.
+        if let yield = yieldToWizard(s) { return yield }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
         if let end = await send(.setClock(unixSeconds: s.sentClockS, tzByte: 0), s) { return end }
@@ -359,11 +381,11 @@ public final class DrainEngine: @unchecked Sendable {
                     if let battery = Replies.battery(frame, atMs: deps.clock.nowMs()) {
                         s.battery = battery
                         link.disarm(wait)
-                        return .flush
+                        return yieldToWizard(s) ?? .flush
                     }
                 }
                 s.ignored += max(frames.count, 1)
-            case .timeout(let id) where id == wait: return .flush   // battery null
+            case .timeout(let id) where id == wait: return yieldToWizard(s) ?? .flush   // battery null
             case .lost: return .end(.error(reason: "link lost"))
             default: continue
             }
@@ -391,7 +413,7 @@ public final class DrainEngine: @unchecked Sendable {
                 for frame in frames {
                     if frame.tag == 0x29 {
                         link.disarm(quiet)
-                        return .fetch
+                        return yieldToWizard(s) ?? .fetch
                     }
                     if frame.tag >= 0x41 { counted += 1 } else { s.ignored += 1 }   // [M 9]
                 }
@@ -505,6 +527,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if marker != nil, result == 0x00 || result == 0xff {
             if s.fetchBackMs < 1000 {
+                if let yield = yieldToWizard(s) { return yield }
                 s.fetchBackMs = s.fetchBackMs < 100 ? 100 : 1000   // in memory until a fetch is accepted
                 return .fetch
             }
@@ -516,6 +539,7 @@ public final class DrainEngine: @unchecked Sendable {
                 return .fresh
             }
             if !s.rebaseUsed {
+                if let yield = yieldToWizard(s) { return yield }
                 deps.log.note("drain", "rebase: marker lost")
                 return rebase(s, restartSignal: false)
             }
@@ -523,6 +547,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if result == 0xff, marker == nil {
             if s.ring.cursorMs > 0 {
+                if let yield = yieldToWizard(s) { return yield }
                 deps.log.note("drain", "cursor reset: ff without a marker")
                 if let end = persist(s, { ring in
                     ring.cursorMs = 0
@@ -643,15 +668,8 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = (new.last!.ringMs, summaryAtMs)
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
-        if s.passes >= Self.maxPasses { return .final(withoutAnchor: true) }
-        // Amendment 17 G-5 rule 7: while an `enterPairing()` call waits, a background session takes FINAL in
-        // place of this FLUSH, without an anchor as at 200 passes. The fetch it ends on was delivered and
-        // accepted whole. Only this row yields: an empty ACCEPT still goes to FRESH, which may fetch once more.
-        if !s.fromPairing, deps.gate.pairingRequested {
-            deps.log.note("drain", "yield: the wizard is waiting")
-            return .final(withoutAnchor: true)
-        }
-        return .flush
+        if s.passes >= Self.maxPasses { return .final(.passLimit) }
+        return yieldToWizard(s) ?? .flush   // the records are sealed first
     }
 
     // MARK: FRESH
@@ -659,33 +677,35 @@ public final class DrainEngine: @unchecked Sendable {
     private func fresh(_ s: Session) -> Next {
         if let end = refreshRing(s) { return end }
         let r = s.ring
-        if s.ownClockSeen { return .final(withoutAnchor: false) }
+        if s.ownClockSeen { return .final(.normal) }
         if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
+            if let yield = yieldToWizard(s) { return yield }   // not `own_clock_missed`, no REBASE
             deps.log.note("drain", "rebase: own clock record missing")
             return rebase(s, restartSignal: true, setOwnClockMissed: true)
         }
         if r.clockRecordKnown, !r.ownClockMissed {
             if let end = persist(s, { $0.ownClockMissed = true }) { return end }
-            return .final(withoutAnchor: false)
+            return .final(.normal)
         }
         let now = deps.clock.nowMs()
         if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
            !r.unreachableSuspected {
+            if let yield = yieldToWizard(s) { return yield }   // no REBASE, no `unreachable_suspected`
             deps.log.note("drain", "rebase: nothing for 6 hours")
             return rebase(s, restartSignal: true)
         }
-        return .final(withoutAnchor: false)
+        return .final(.normal)
     }
 
     // MARK: FINAL
 
-    private func final(_ s: Session, withoutAnchor: Bool) -> Next {
+    private func final(_ s: Session, entered: FinalEntry) -> Next {
         let now = deps.clock.nowMs()
         let snapshot: AppState
         do { snapshot = try deps.state.read() } catch { return .end(.error(reason: "state unreadable")) }
         guard let ring = snapshot.rings[s.serial] else { return .end(.error(reason: "state unreadable")) }
         var anchor: BatchHeader.Anchor?
-        if s.acceptedAny, !s.replayed, !withoutAnchor, let last = s.lastAccepted {
+        if s.acceptedAny, !s.replayed, entered == .normal, let last = s.lastAccepted {
             anchor = BatchHeader.Anchor(ringMs: last.ringMs, unixMs: last.summaryAtMs)
         }
         let id = deps.ids.uuid()
@@ -693,7 +713,9 @@ public final class DrainEngine: @unchecked Sendable {
                                 cursorEndMs: ring.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
         let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
                                 ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
-        let clearReplaying = s.freshAfterEmpty
+        // A yielding FINAL never clears `replaying` (the Project Agent's final ruling; review of amendment 17,
+        // C-1): the re-read it would end may have been started by a REBASE of this session and not be done.
+        let clearReplaying = s.freshAfterEmpty && entered != .yield
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }

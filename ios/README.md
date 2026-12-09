@@ -92,15 +92,19 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   once no session of any ring runs, and sets the gate in that same step, so a
   background session never uses a transport while the gate is set.
   `leavePairing()` at once after R16's session, and on every exit.
-- `gate.pairingSerial`: `PairingFlow.run` sets it to the ring's serial when it
-  takes the connection (R5, or R13 on a resume) and to nil at the hand-over
-  before R16 and at every exit (rule 6). `leavePairing()` also clears it.
-- While `enterPairing` waits (`gate.pairingRequested`), a running background
-  session takes FINAL, without an anchor as at 200 passes, in place of the
-  FLUSH after its next non-empty ACCEPT (rule 7). Other rows are unchanged:
-  a back-off, a rebase or an empty ACCEPT's FRESH may fetch once more. R16's
-  own session (`fromPairing: true`) never yields.
-- `runSession` asks `beginSession` first. When it refuses (the gate is set,
+- `gate.pairingSerial` is the ring whose connection the wizard holds.
+  `PairingFlow.run`, and nothing else, calls `gate.setPairingSerial(serial)`
+  when it takes the connection (R5, or R13 on a resume) and
+  `setPairingSerial(nil)` at the hand-over before R16 and at every exit
+  (rule 6). `leavePairing()` also clears it.
+- While `enterPairing` waits (`gate.pairingWaits`), a running background
+  session yields (amendment 17 addendum 3, as the Project Agent ruled): every
+  row that would go to FLUSH or FETCH takes FINAL instead, without its action
+  (no REBASE, cursor reset or back-off step), except a non-empty ACCEPT, which
+  seals its records first. No fetch is sent after the call beyond the one in
+  flight. The FINAL carries no anchor and never clears `replaying`. R16's own
+  session (`fromPairing: true`) never yields.
+- `runSession` asks the gate first. When it refuses (the gate is set,
   `enterPairing` waits, or a session of that ring runs) the session returns
   `.skipped(.gateHeld)`, `.skipped(.pairingRequested)` or
   `.skipped(.alreadyRunning)` with no transport call and no state change
@@ -114,7 +118,8 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
 What the app (WP6d) does with it (rules 3 to 5):
 
 - It arms a pending connect for a ring only when `due` is true,
-  `gate.sessionRunning(serial:)` is false and `gate.pairingActive` is false.
+  `gate.sessionRunning(serial:)` is false, and `gate.pairingActive` and
+  `gate.pairingWaits` are false.
 - After `.skipped(reason)` it cancels that peripheral's connection, unless the
   reason is `.alreadyRunning`, a session for that serial is running when it
   cancels, or `gate.pairingSerial` equals that serial.
