@@ -154,8 +154,15 @@ final class DarwinFileStoreTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: outside))
         // The root itself is not a file.
-        for path in ["", ".", "/", root] where path != "/" {
-            XCTAssertThrowsError(try store.writeDurably(path, [1]), path)
+        let store = self.store!
+        for path in ["", ".", "./", root, root + "/", root + "/."] {
+            for call in [{ try store.writeDurably(path, [1]) }, { _ = try store.read(path) },
+                         { _ = try store.size(path) }, { try store.remove(path) },
+                         { try store.rename(path, "elsewhere") }, { try store.rename("state.json", path) }] {
+                XCTAssertThrowsError(try call(), path) {
+                    XCTAssertEqual($0 as? FileStoreError, .badPath(path))
+                }
+            }
         }
         // Absolute paths under the root, doubled slashes and "." name the same file as the relative path.
         try store.writeDurably(root + "/Outbox/d.orb", [4])
@@ -219,8 +226,77 @@ final class DarwinFileStoreTests: XCTestCase {
 
     func testAFileWhereADirectoryIsNeededIsAnError() throws {
         try store.writeDurably("Outbox", [1])
-        XCTAssertThrowsError(try store.writeDurably("Outbox/a.orb", [1]))
-        XCTAssertThrowsError(try store.syncDirectory("Outbox"))
+        // Refused where the directories are made, before anything is opened.
+        XCTAssertThrowsError(try store.writeDurably("Outbox/a.orb", [1])) {
+            XCTAssertEqual($0 as? FileStoreError, .io(operation: "mkdir", code: ENOTDIR))
+        }
+        XCTAssertThrowsError(try store.writeDurably("Outbox/deeper/a.orb", [1])) {
+            XCTAssertEqual($0 as? FileStoreError, .io(operation: "mkdir", code: ENOTDIR))
+        }
+        XCTAssertThrowsError(try store.syncDirectory("Outbox")) {
+            XCTAssertEqual($0 as? FileStoreError, .io(operation: "mkdir", code: ENOTDIR))
+        }
+        XCTAssertEqual(try store.read("Outbox"), [1])
+    }
+
+    func testSizeIsOnlyForRegularFiles() throws {
+        try store.writeDurably("Outbox/a.orb", [1, 2, 3])
+        XCTAssertEqual(try store.size("Outbox/a.orb"), 3)
+        // A directory has a size of its own on most file systems; it is not a file's.
+        XCTAssertThrowsError(try store.size("Outbox")) {
+            XCTAssertEqual($0 as? FileStoreError, .badPath("Outbox"))
+        }
+        XCTAssertEqual(mkfifo(root + "/pipe", 0o600), 0)
+        XCTAssertThrowsError(try store.size("pipe")) {
+            XCTAssertEqual($0 as? FileStoreError, .badPath("pipe"))
+        }
+        XCTAssertEqual(try store.list(""), [], "nor are they listed")
+    }
+
+    func testAPathWithANulIsRefused() throws {
+        // A C call would stop at the NUL and write `a` instead.
+        for path in ["a\u{0}b", "Outbox/\u{0}", "\u{0}"] {
+            XCTAssertThrowsError(try store.writeDurably(path, [1])) {
+                XCTAssertEqual($0 as? FileStoreError, .badPath(path))
+            }
+        }
+        XCTAssertThrowsError(try DarwinFileStore(root: root + "/x\u{0}y"))
+        XCTAssertEqual(try store.list(""), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/a"))
+    }
+
+    func testDotsAndDoubledSlashesAreDroppedFromTheNames() throws {
+        XCTAssertEqual(try store.resolve("./Outbox//./d.orb"), root + "/Outbox/d.orb")
+        XCTAssertEqual(try store.resolve(root + "/./Outbox/"), root + "/Outbox")
+        XCTAssertEqual(try store.resolve("."), root)
+        XCTAssertEqual(try DarwinFileStore(root: root + "/./").root, root)
+        XCTAssertEqual(try DarwinFileStore(root: "/" + root + "//").root, root)
+    }
+
+    func testTheFileSystemRootCannotBeTheStoresRoot() {
+        for path in ["/", "//", "/./"] {
+            XCTAssertThrowsError(try DarwinFileStore(root: path)) {
+                XCTAssertEqual($0 as? FileStoreError, .badPath(path))
+            }
+        }
+    }
+
+    func testDirectoriesMadeAtTheSameTimeByOthersAreNotAnError() throws {
+        // Two writers that both find a parent missing both try to make it; the second finds it made.
+        // Repeated so that the two meet between the check and the mkdir at least once.
+        let failures = Counter()
+        let store = self.store!
+        for round in 0 ..< 40 {
+            DispatchQueue.concurrentPerform(iterations: 8) { writer in
+                do {
+                    try store.writeDurably("Race/\(round)/a/b/c/\(writer).bin", [UInt8(writer)])
+                } catch {
+                    failures.add()
+                }
+            }
+        }
+        XCTAssertEqual(failures.value, 0)
+        XCTAssertEqual(try store.list("Race/0/a/b/c").count, 8)
     }
 
     /// The commit of G2, stopped after each step. A stop is modelled by opening a second store on the
