@@ -1,5 +1,6 @@
 // "Start over" (amendment 1 G1-2, amendment 3 C3-G4: to R2 after a refusal, a `KEYED` probe at R6 or R8,
-// or a failed R10; to R5 otherwise) and the app killed at every step (v3 G1's interruption table).
+// or a failed R10, while `install_sent_before` is false, amendment 28 §3.1; to R5 otherwise) and the app
+// killed at every step (v3 G1's interruption table).
 
 import XCTest
 @testable import RingCore
@@ -28,15 +29,39 @@ final class PairingRecoveryTests: XCTestCase {
 
     // MARK: Start over to R2
 
-    /// After a refused install: back to R2. The owner resets the ring in the Oura app again; the next run passes
-    /// R1's checks, asks R2 to R4 again and finishes.
-    func testStartOverAfterARefusalGoesToR2() {
+    /// After a refused install: the install set `install_sent_before`, so "Start over" leads to R5, with
+    /// `owner_reset_confirmed` and the ring's recorded identity kept (amendment 28 §3.1). The next run starts
+    /// at R5 and finishes.
+    func testStartOverAfterARefusedInstallGoesToR5WhileTheFlagIsTrue() {
         let w = PairingWorld()
         w.ring.installMode = { n in n == 1 ? .status(0x01) : .ack }
         XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText))
-        let sha = w.wizard?.keySha256
+        XCTAssertEqual(w.wizard?.installSentBefore, true)
         XCTAssertNoThrow(try w.flow.startOver())
-        assertBackAtR2(w, keySha256: sha, "refused")
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
+        XCTAssertNotNil(w.wizard?.peripheralId)
+        XCTAssertEqual(w.wizard?.installState, InstallState.none)
+        XCTAssertEqual(w.wizard?.installAttempts, 0)
+        let from = w.owner.shown.count
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(w.shown(from: from), Self.fromR5)
+        XCTAssertEqual(w.ring.installs, 2)
+        XCTAssertEqual(w.ring.key, w.key)
+    }
+
+    /// After R10's result 01 (another host's key): latch, "refused", the flag cleared; once the latch is
+    /// cleared "Start over" leads to R2 (a1 G1-2; amendment 28 §3.1, §4.3). The owner resets the ring in the
+    /// Oura app again; the next run passes R1's checks, asks R2 to R4 again and finishes.
+    func testStartOverAfterAResult01GoesToR2() throws {
+        let w = PairingWorld()
+        w.ring.authMode = { $0 == 1 ? .result(0x01) : .normal }
+        XCTAssertEqual(w.run(), .latched(reason: "authentication refused (result 01)"))
+        XCTAssertEqual(w.wizard?.installSentBefore, false)
+        let sha = w.wizard?.keySha256
+        try w.store.clearLatch()
+        XCTAssertNoThrow(try w.flow.startOver())
+        assertBackAtR2(w, keySha256: sha, "result 01")
+        w.ring.key = nil   // reset again in the Oura app
         let from = w.owner.shown.count
         XCTAssertEqual(w.run(), .finished)
         XCTAssertEqual(w.shown(from: from), Self.fromR1)

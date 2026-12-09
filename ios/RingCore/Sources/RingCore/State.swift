@@ -240,6 +240,9 @@ public struct WizardState: Codable, Equatable, Sendable {
     /// Authentications of the wizard that ended without a result since the last 00 (amendment 22 item 4); 0
     /// when the key is absent.
     public var authNoResult: Int
+    /// An install of this wizard was sent (amendment 25): set with every "sent", cleared only by an
+    /// authentication result other than 00; false when the key is absent.
+    public var installSentBefore: Bool
 
     public init(serial: String, part: String, keySha256: String?,
                 escrowConfirmed: Bool, offlineCopyConfirmed: Bool, ownerResetConfirmed: Bool,
@@ -247,7 +250,7 @@ public struct WizardState: Codable, Equatable, Sendable {
                 promptSeen: Bool, probeClass: String?, bondProven: Bool, resetEvidence: String?,
                 installState: InstallState, installAttempts: Int, installAckInferred: Bool,
                 authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool,
-                authNoResult: Int = 0) {
+                authNoResult: Int = 0, installSentBefore: Bool = false) {
         self.serial = serial
         self.part = part
         self.keySha256 = keySha256
@@ -271,6 +274,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         self.reconnectOk = reconnectOk
         self.bundlingApproved = bundlingApproved
         self.authNoResult = authNoResult
+        self.installSentBefore = installSentBefore
     }
 
     enum CodingKeys: String, CodingKey {
@@ -282,11 +286,11 @@ public struct WizardState: Codable, Equatable, Sendable {
         case resetEvidence = "reset_evidence", installState = "install_state", installAttempts = "install_attempts"
         case installAckInferred = "install_ack_inferred", authOk = "auth_ok", verifiedReported = "verified_reported"
         case reconnectOk = "reconnect_ok", bundlingApproved = "bundling_approved"
-        case authNoResult = "auth_no_result"
+        case authNoResult = "auth_no_result", installSentBefore = "install_sent_before"
     }
 
-    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4) default when absent, so a record
-    /// written by an earlier build still decodes.
+    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25) default when
+    /// absent, so a record written by an earlier build still decodes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         serial = try c.decode(String.self, forKey: .serial)
@@ -312,6 +316,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         reconnectOk = try c.decode(Bool.self, forKey: .reconnectOk)
         bundlingApproved = try c.decode(Bool.self, forKey: .bundlingApproved)
         authNoResult = try c.decodeIfPresent(Int.self, forKey: .authNoResult) ?? 0
+        installSentBefore = try c.decodeIfPresent(Bool.self, forKey: .installSentBefore) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -339,6 +344,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         try c.encode(reconnectOk, forKey: .reconnectOk)
         try c.encode(bundlingApproved, forKey: .bundlingApproved)
         try c.encode(authNoResult, forKey: .authNoResult)
+        try c.encode(installSentBefore, forKey: .installSentBefore)
     }
 }
 

@@ -79,6 +79,14 @@ final class WizRing: RingTransport, @unchecked Sendable {
     var connectMs: UInt64 = 100
     /// Called after each write is recorded, before the ring answers.
     var onWrite: (([UInt8]) -> Void)?
+    /// Whether the wizard's "sent" persist (with `install_sent_before`) was in the store when the first
+    /// authentication block was written; nil before it (v3:1602 as amendment 28 §7.6 reads it).
+    private(set) var firstBlockSeen: Bool?
+    /// Reads the store's `install_sent_before`; set by the world.
+    var flagSetNow: () -> Bool = { false }
+    /// A write for which this is true never returns, and its bytes are neither recorded nor answered.
+    var hangBeforeWrite: ([UInt8]) -> Bool = { _ in false }
+    private(set) var hungAtWrite = false
 
     // What the transport saw.
     private(set) var writes: [[UInt8]] = []
@@ -154,6 +162,11 @@ final class WizRing: RingTransport, @unchecked Sendable {
     }
 
     func write(_ bytes: [UInt8]) async throws {
+        if hangBeforeWrite(bytes) {
+            hungAtWrite = true
+            await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }   // never resumed: the app is killed here
+        }
+        if firstBlockSeen == nil, bytes.count == 19, bytes.starts(with: [0x2f, 0x11, 0x2d]) { firstBlockSeen = flagSetNow() }
         writes.append(bytes)
         trace.add("\(name) write \(Self.hex(Array(bytes.prefix(3))))")
         onWrite?(bytes)
@@ -627,6 +640,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
                 try! store.update { $0.wizard?.peripheralId = self.peripheralId }
             }
         }
+        ring.flagSetNow = { [unowned self] in self.wizard?.installSentBefore == true }
     }
 
     private static func makeEngine(transport: RingTransport, sim: Sim, store: StateStore, gate: SessionGate, zone: SimZone,
@@ -761,11 +775,12 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
 
     /// No frame derived from the key (the authentication block) is written before the first install frame.
     func assertNoKeyFrameBeforeInstall(file: StaticString = #filePath, line: UInt = #line) {
-        if let auth = ring.firstWrite([0x2f, 0x11, 0x2d], count: 19) {
-            let install = ring.firstWrite([0x24, 0x10], count: 18)
-            XCTAssertNotNil(install, "an authentication block with no install before it", file: file, line: line)
-            if let install { XCTAssertLessThan(install, auth, "an authentication block before the install", file: file, line: line) }
-        }
+        // v3:1602 as amendment 28 §7.6 reads it: no frame derived from the key before the install frame or its
+        // "sent" persist (which sets install_sent_before).
+        guard let auth = ring.firstWrite([0x2f, 0x11, 0x2d], count: 19), ring.firstBlockSeen != true else { return }
+        let install = ring.firstWrite([0x24, 0x10], count: 18)
+        XCTAssertNotNil(install, "an authentication block with no install or \"sent\" persist before it", file: file, line: line)
+        if let install { XCTAssertLessThan(install, auth, "an authentication block before the install", file: file, line: line) }
     }
 
     /// The steps the owner saw since the `from`-th page.
@@ -782,6 +797,37 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
 
     /// Writes of the ring after the `from`-th, as hex prefixes.
     func writes(from: Int = 0) -> [[UInt8]] { Array(ring.writes.dropFirst(from)) }
+
+    /// The install frames written so far.
+    var installFrames: [[UInt8]] { ring.writes.filter { $0.count == 18 && $0.starts(with: Frames.installPrefix) } }
+
+    /// The wizard and the ring's authentication count when the owner first sees `step` from now on.
+    func firstSight(of step: PairingStep) -> Box<(wizard: WizardState?, auths: Int)?> {
+        let box = Box<(wizard: WizardState?, auths: Int)?>(nil)
+        let base = owner.onShow
+        owner.onShow = { [unowned self] shown in
+            base?(shown)
+            if shown == step, box.value == nil { box.value = (self.wizard, self.ring.auths) }
+        }
+        return box
+    }
+
+    /// Runs until the first install frame has been written (the wizard then waits for its reply), and kills
+    /// the app there.
+    func killAfterTheInstallFrame(file: StaticString = #filePath, line: UInt = #line) {
+        crash(when: { [unowned self] in self.ring.installs == 1 }, file: file, line: line)
+        XCTAssertEqual(wizard?.installState, .sent, file: file, line: line)
+    }
+
+    /// Runs until the wizard writes its first install frame and kills the app between the "sent" persist and
+    /// the frame: the frame is never written.
+    func killBeforeTheInstallFrame(file: StaticString = #filePath, line: UInt = #line) {
+        ring.hangBeforeWrite = { $0.count == 18 && $0.starts(with: Frames.installPrefix) }
+        crash(when: { [unowned self] in self.ring.hungAtWrite }, file: file, line: line)
+        ring.hangBeforeWrite = { _ in false }
+        XCTAssertEqual(installFrames.count, 0, "no install frame was written", file: file, line: line)
+        XCTAssertEqual(ring.installs, 0, "the ring never saw the frame", file: file, line: line)
+    }
 }
 
 /// The frames the wizard writes, by name.

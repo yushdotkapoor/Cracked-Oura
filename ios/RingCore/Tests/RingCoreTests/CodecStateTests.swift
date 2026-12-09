@@ -20,6 +20,7 @@ final class CodecStateTests: XCTestCase {
         "peripheral_id", "hardware_id", "firmware", "bootloader", "api", "prompt_seen", "probe_class",
         "bond_proven", "reset_evidence", "install_state", "install_attempts", "install_ack_inferred",
         "auth_ok", "verified_reported", "reconnect_ok", "bundling_approved", "auth_no_result",
+        "install_sent_before",
     ]
     static let appKeys: Set<String> = [
         "v", "rings", "outbox", "tz_log", "last_tz", "rejections_in_a_row", "sync_latch", "upload_pause",

@@ -1,6 +1,6 @@
 // The pairing wizard's logic (design v3 G1 with amendment 1 G1-1, G1-2; amendment 3 C3-G4 (the WP5c block),
 // C3-G6, C3-A2; amendment 14 G-3, G-4, G-5, G-6; amendment 15 G-5; amendment 16 G-5; the Project Agent's
-// rulings S1 and S2 on amendment 15).
+// rulings S1 and S2 on amendment 15; amendments 22, 25, 26 and 28 as amendment 28 §2's WP5c row reads them).
 //
 // `PairingFlow` runs the steps P1 to P5 and R1 to R17 behind injected protocols; the app supplies the pages
 // (`OwnerPrompt`). Every step persists what it learned through `StateStore.update` before it moves on, and
@@ -9,13 +9,20 @@
 //   P1-P5   the first step whose flag is not set
 //   R1-R4   R1 while `owner_reset_confirmed` is not set, else R5
 //   R5-R8   R5, with `bond_proven`, `probe_class` and `reset_evidence` cleared (a `KEYED` probe is kept: the
-//           wizard then stops without touching the ring until "Start over")
+//           wizard then stops without touching the ring until "Start over"; unless an install of this wizard
+//           was sent before, amendment 25: then R6's probe runs again)
 //   R9      `install_state` "sent" is "unknown": reconnect, probe, decide (a1 G1-2)
 //   R10     R10 (the install was acknowledged)
 //   R11     R11; once R12 passed, `retryPending` also retries it
 //   R12     R12
 //   R13-R15 R13 (nothing persisted tells R13, R14 and R15 apart; all three are safe to repeat)
 //   R16     R16 when this flow saw R16 fail since it was made (the owner's "Retry"), else R13
+//
+// Our key may be on the ring once an install of this wizard was sent (`install_sent_before`, amendment 25 as
+// amendment 28 changes it). While the flag is true a `.keyed` probe at R6 or R8 does not stop: the
+// acknowledgement is inferred and R10 authenticates once, without R7 or R8's server checks; "Start over"
+// leads to R5. Only a result 01 or 03 (after the block, or refusing the nonce request) clears the flag; it
+// latches and sets "refused", and Start over then leads to R2.
 //
 // The wizard sends every command through its own `CommandSender` with `SendContext(inPairing: true, wizard:)`
 // carrying the wizard state as last committed, so the Allowlist checks each install and authentication frame
@@ -137,6 +144,9 @@ public final class PairingFlow: @unchecked Sendable {
     public static let reconnectFailureText = "The key is installed and saved on this phone, on the server and in your written copy. The phone could not reconnect to the ring. Do not use Forget This Device. Put the ring on its charger next to the phone and tap Retry. If this keeps failing, the ring may no longer accept this phone, and no way to reset a Ring 5 without a working connection is known."
     static let startOverToR2Text = "Tap Start over. Turn the Oura app's Bluetooth access back on, reset the ring in the Oura app again, then repeat the steps."
     static let keyedText = "The ring answered that it holds a key, so it is not reset. Nothing more was sent to the ring. " + startOverToR2Text
+    /// Amendment 22 item 1: the page in a state where the probe said `KEYED` while an install of this wizard
+    /// was outstanding. It never advises a reset.
+    static let keyedAfterOurInstallText = "The ring holds a key and this app sent one. Tap Retry to check that it is ours."
     static let refusedText = "The ring refused the key; it probably holds another one. No authentication is attempted. " + startOverToR2Text
     static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
@@ -235,19 +245,25 @@ public final class PairingFlow: @unchecked Sendable {
         }
     }
 
-    /// "Start over" (a1 G1-2): back to R2 after a refusal (`install_state` "refused", which a failed R10 also
-    /// sets) or a `KEYED` probe at R6 or R8, clearing every flag from `owner_reset_confirmed` on; otherwise
-    /// back to R5, clearing the bond and probe flags and the install counters. The next `run` resumes there
-    /// (R2 by way of R1's read-only server checks). Refused (`GuardError.notAllowed`) while a wizard runs in
-    /// this process and once the ring has acknowledged our key (`install_state` "acked"): from then on the
-    /// Oura app can no longer reset the ring, so the wizard only goes forward. No change without an open
-    /// wizard in part "reset".
+    /// "Start over" (a1 G1-2): back to R5, clearing the bond and probe flags and the install counters; back
+    /// to R2 instead, clearing every flag from `owner_reset_confirmed` on, after a refusal (`install_state`
+    /// "refused", which a failed R10 also sets) or a `.keyed` probe at R6 or R8, but only while
+    /// `install_sent_before` is false (amendment 28 §3.1: with it true our key may be on the ring, and R6's
+    /// inferred row checks once which key it holds). The next `run` resumes there (R2 by way of R1's read-only
+    /// server checks). Refused (`GuardError.notAllowed`) while a wizard runs in this process; once the ring
+    /// has acknowledged our key (`install_state` "acked"): from then on the Oura app can no longer reset the
+    /// ring, so the wizard only goes forward; and while an install of this wizard is outstanding ("sent" or
+    /// "unknown" with an attempt) and the probe said `.keyed` (amendment 22 item 1: "Retry" checks that the
+    /// key is ours). Allowed while the sync latch is set, which it leaves set (amendment 28 §3.2).
+    /// `install_sent_before` is kept (amendment 25). No change without an open wizard in part "reset".
     public func startOver() throws {
         guard !Self.slot.isTaken else { throw GuardError.notAllowed }
         try state.update { s in
             guard var w = s.wizard, w.part == Self.partReset else { return }
             guard w.installState != .acked, !w.authOk else { throw GuardError.notAllowed }
-            if w.installState == .refused || w.probeClass == ProbeClass.keyed.rawValue {
+            let outstanding = (w.installState == .sent || w.installState == .unknown) && w.installAttempts >= 1
+            guard !(outstanding && w.probeClass == ProbeClass.keyed.rawValue) else { throw GuardError.notAllowed }
+            if !w.installSentBefore, w.installState == .refused || w.probeClass == ProbeClass.keyed.rawValue {
                 w.ownerResetConfirmed = false
                 w.peripheralId = nil
                 w.hardwareId = nil
@@ -333,6 +349,9 @@ public final class PairingFlow: @unchecked Sendable {
         case silent
         /// The link was lost.
         case lost
+        /// `25 01 01` to an install sent while `install_sent_before` was already true (amendment 22 item 2 as
+        /// amendment 28 §3.3 keys it): one probe decides.
+        case refusedAfterAnEarlierInstall
     }
 
     private func flow(_ serial: String) async throws -> PairingOutcome {
@@ -377,7 +396,8 @@ public final class PairingFlow: @unchecked Sendable {
             if !w.reconnectOk { return .r12 }
             return lock.withLock({ r16Retry.contains(serial) }) ? .r16 : .r13
         case .none:
-            if w.probeClass == ProbeClass.keyed.rawValue { throw stop(.r6, Self.keyedText) }
+            // With an install of this wizard sent before, R6's probe takes the inferred-ack row (amendment 25).
+            if w.probeClass == ProbeClass.keyed.rawValue && !Self.anInstallWasSent(w) { throw stop(.r6, Self.keyedText) }
             return .r5
         }
     }
@@ -523,7 +543,7 @@ public final class PairingFlow: @unchecked Sendable {
         guard let first = try await onLink(.r5, serial, { link in try await self.r5r6(serial) }) else {
             throw stopAfterLink(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.notResetBeforeInstallText)
         }
-        guard case .retry = first else { throw stopAfterLink(.r5, Self.saveFailedText) }
+        if case .next(let phase) = first { return phase }   // R6 took the inferred-ack row and R10 passed
 
         // R7: the deliberate disconnect was the end of that connection.
         await owner.show(step: .r7, message: "Checking that the phone and the ring stay paired.")
@@ -574,6 +594,12 @@ public final class PairingFlow: @unchecked Sendable {
         }
         let probe = ProbeClass.classify(frame)
         log.note("pairing", "R6 probe: \(probe.rawValue)")
+        if probe == .keyed, Self.anInstallWasSent(try wizard(serial, at: .r6)) {
+            // Amendment 25: our key, until one authentication says otherwise. R7 and R8 are not repeated.
+            try inferAcknowledgement(serial, at: .r6)
+            try await r10(serial)
+            return .next(.r11)
+        }
         try updateWizard(serial, at: .r6) { $0.probeClass = probe.rawValue }
         switch probe {
         case .keyed:
@@ -612,10 +638,13 @@ public final class PairingFlow: @unchecked Sendable {
         return .next(try await installChain(serial, link))
     }
 
-    /// R8, R9 and what R9's outcome leads to, on one link (a1 G1-2).
+    /// R8, R9 and what R9's outcome leads to, on one link (a1 G1-2; amendment 22 items 1 and 2, amendment 25).
     private func installChain(_ serial: String, _ link: RingLink) async throws -> Phase {
         while true {
-            try await r8(serial)
+            if try await r8(serial) {
+                try await r10(serial)   // R8's probe took the inferred-ack row
+                return .r11
+            }
             switch try await r9(serial, link) {
             case .acked:
                 try await r10(serial)
@@ -628,12 +657,18 @@ public final class PairingFlow: @unchecked Sendable {
                     return .r11
                 }
                 // The ring is still reset: R8 again, while install_attempts is below 2.
+            case .refusedAfterAnEarlierInstall:
+                try await probeAfterARefusal(serial)
+                try await r10(serial)
+                return .r11
             }
         }
     }
 
-    /// R8: the last checks, immediately before the install.
-    private func r8(_ serial: String) async throws {
+    /// R8: the last checks, immediately before the install. True when the probe said `KEYED` after an install
+    /// of this wizard was sent (amendment 25; amendment 22 item 1): the acknowledgement is inferred and R10
+    /// is next, without R8's server checks.
+    private func r8(_ serial: String) async throws -> Bool {
         await owner.show(step: .r8, message: "Last checks before the key is installed. If the phone cannot reconnect to the ring after the install, no way to reset a Ring 5 without a working connection is known.")
         let w = try wizard(serial, at: .r8)
         // Not in the design's list: R12 copies `peripheral_id` into the ring's entry and RingCore cannot read
@@ -648,6 +683,10 @@ public final class PairingFlow: @unchecked Sendable {
         }
         let probe = ProbeClass.classify(frame)
         log.note("pairing", "R8 probe: \(probe.rawValue)")
+        if probe == .keyed, Self.anInstallWasSent(w) {
+            try inferAcknowledgement(serial, at: .r8)
+            return true
+        }
         if probe == .keyed {
             try updateWizard(serial, at: .r8) { $0.probeClass = probe.rawValue }
             throw stop(.r8, Self.keyedText)
@@ -658,18 +697,24 @@ public final class PairingFlow: @unchecked Sendable {
         let key = try ringKey(serial, at: .r8)
         try await serverChecks(serial, at: .r8, backup: false, fingerprint: KeyHash.fingerprint(key: key, digest: digest))
         try updateWizard(serial, at: .r8) { $0.resetEvidence = evidence }
+        return false
     }
 
     /// R9: persist "sent" and the attempt, then send `24 10 <key>` and wait 5 s. `25 01 00` is the
     /// acknowledgement; a 0x25 frame with another status, or `2f 02 2f xx`, a refusal. A 0x25 frame whose
     /// status is 00 but whose length is not 1, or that has no status byte, is neither (review m4): the outcome
-    /// is "unknown", as with no reply, and the probe decides.
+    /// is "unknown", as with no reply, and the probe decides. Exactly `25 01 01` is not a refusal yet when the
+    /// flag was already true before this install's "sent" persist (amendment 22 item 2, keyed on the flag by
+    /// amendment 28 §3.3): "unknown", and one probe decides. `install_sent_before` is set in the commit of
+    /// "sent", before the frame is written (amendment 25).
     private func r9(_ serial: String, _ link: RingLink) async throws -> InstallReply {
         await owner.show(step: .r9, message: "Installing the key.")
         let key = try ringKey(serial, at: .r9)
+        let sentBefore = Self.anInstallWasSent(try wizard(serial, at: .r9))   // read before this install's persist
         try updateWizard(serial, at: .r9) { w in
             w.installState = .sent
             w.installAttempts += 1
+            w.installSentBefore = true
         }
         let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, accept: { frame in
             frame.tag == 0x25 || (frame.tag == 0x2f && frame.payload.first == 0x2f)
@@ -682,6 +727,10 @@ public final class PairingFlow: @unchecked Sendable {
             return .acked
         case .frame(let frame) where frame.tag == 0x25 && frame.payload.first ?? 0x00 == 0x00:
             unread = "a 25 reply of \(frame.payload.count) bytes, no other status"
+        case .frame(let frame) where frame.tag == 0x25 && frame.payload == [0x01] && sentBefore:
+            log.note("pairing", "R9 install refused with 25 01 01 after an earlier install: one probe decides")
+            try updateWizard(serial, at: .r9) { $0.installState = .unknown }
+            return .refusedAfterAnEarlierInstall
         case .frame:
             log.note("pairing", "R9 install refused")
             try updateWizard(serial, at: .r9) { $0.installState = .refused }
@@ -710,7 +759,8 @@ public final class PairingFlow: @unchecked Sendable {
             }
             return .next(try await self.installChain(serial, link))
         }) else {
-            throw stopAfterLink(.r9, "The phone could not connect to the ring to check whether the key arrived. Put the ring next to the phone and try again.")
+            throw stopAfterLink(.r9, try keyedAfterOurInstall(serial) ? Self.keyedAfterOurInstallText
+                : "The phone could not connect to the ring to check whether the key arrived. Put the ring next to the phone and try again.")
         }
         return phase
     }
@@ -721,7 +771,8 @@ public final class PairingFlow: @unchecked Sendable {
     private func unknownProbe(_ serial: String) async throws -> Bool {
         let reply = try await exchange(.battery, serial, at: .r9, accept: Self.probeReply)
         guard case .frame(let frame) = reply else {
-            throw stop(.r9, "The ring did not answer the check whether the key arrived. Put the ring next to the phone and try again.")
+            throw stop(.r9, try keyedAfterOurInstall(serial) ? Self.keyedAfterOurInstallText
+                : "The ring did not answer the check whether the key arrived. Put the ring next to the phone and try again.")
         }
         let probe = ProbeClass.classify(frame)
         log.note("pairing", "R9 probe after a lost install: \(probe.rawValue)")
@@ -737,6 +788,52 @@ public final class PairingFlow: @unchecked Sendable {
         }
         guard try wizard(serial, at: .r9).installAttempts < Self.maxInstalls else { throw stop(.r9, Self.twoInstallsText) }
         return false
+    }
+
+    /// Amendment 22 item 2: `25 01 01` to a second install, on the same link. One keyless probe: `KEYED` takes
+    /// the inferred-ack row (R10 is next); another answer sets "refused" and stops. No answer, or the link
+    /// lost, leaves "unknown" (R9's rule for no reply), so the next run probes again.
+    private func probeAfterARefusal(_ serial: String) async throws {
+        let reply = try await exchange(.battery, serial, at: .r9, accept: Self.probeReply)
+        guard case .frame(let frame) = reply else {
+            throw stop(.r9, "The ring did not answer the check whether the key arrived. Put the ring next to the phone and try again.")
+        }
+        let probe = ProbeClass.classify(frame)
+        log.note("pairing", "R9 probe after 25 01 01: \(probe.rawValue)")
+        guard probe == .keyed else {
+            try updateWizard(serial, at: .r9) { $0.installState = .refused }
+            throw stop(.r9, Self.refusedText)
+        }
+        try updateWizard(serial, at: .r9) { w in
+            w.installState = .acked
+            w.installAckInferred = true
+        }
+    }
+
+    /// An install of this wizard was sent (amendment 25's `install_sent_before`), or, in a record of an
+    /// earlier build, is outstanding ("sent" or "unknown" with an attempt; amendment 22 item 1). A `KEYED`
+    /// probe at R6 or R8 then takes the inferred-ack row.
+    static func anInstallWasSent(_ w: WizardState) -> Bool {
+        w.installSentBefore || ((w.installState == .sent || w.installState == .unknown) && w.installAttempts >= 1)
+    }
+
+    /// The inferred-ack row of a1 G1-2 at R6 or R8 (amendment 25): `probe_class` `KEYED`, "acked" and
+    /// `install_ack_inferred`, in one commit, before the one authentication of R10.
+    private func inferAcknowledgement(_ serial: String, at step: PairingStep) throws {
+        log.note("pairing", "\(step.rawValue) keyed after an install of this wizard: acknowledgement inferred")
+        try updateWizard(serial, at: step) { w in
+            w.probeClass = ProbeClass.keyed.rawValue
+            w.installState = .acked
+            w.installAckInferred = true
+        }
+    }
+
+    /// Amendment 22 item 1's state: an install outstanding and the probe class `KEYED` (only a record of an
+    /// earlier build, or a kill, can hold it). Its pages never advise a reset.
+    private func keyedAfterOurInstall(_ serial: String) throws -> Bool {
+        let w = try wizard(serial, at: .r9)
+        return (w.installState == .sent || w.installState == .unknown) && w.installAttempts >= 1
+            && w.probeClass == ProbeClass.keyed.rawValue
     }
 
     /// R10 on the install's link: the nonce, the block; result 00 sets `auth_ok`.
@@ -1006,13 +1103,14 @@ public final class PairingFlow: @unchecked Sendable {
     // MARK: Authentication
 
     /// The nonce and the block (v3 G "Replies used below"). 00 returns. Another result latches; at R10 it also
-    /// sets `install_state` "refused", so that nothing authenticates again and "Start over" leads to R2
-    /// (a1 G1-2). The nonce request refused (`2f 02 2f xx`, xx not 00) counts like another result, with no
-    /// block computed or sent and `auth_no_result` unchanged (amendment 22 item 3). No result counts in the
-    /// persisted `auth_no_result` (amendment 22 item 4): silence or a lost link after the block, and, by the
-    /// Project Agent's ruling on item 3, a `2f 02 2f 00` or a nonce of another length instead of the nonce (no
-    /// block is sent then). The second in a row latches; the first stops with `failureText`. A nonce request
-    /// with no reply at all stops and is not counted.
+    /// sets `install_state` "refused", so that nothing authenticates again (a1 G1-2). A result 01 or 03 also
+    /// clears `install_sent_before`; 02 and other bytes keep it (amendment 28 §4). The nonce request refused
+    /// (`2f 02 2f xx`, xx not 00) counts like that result byte, with no block computed or sent and
+    /// `auth_no_result` unchanged (amendment 22 item 3, amendment 28 §4.4). No result counts in the persisted
+    /// `auth_no_result` (amendment 22 item 4): silence or a lost link after the block, and a `2f 02 2f 00` or
+    /// a nonce of another length instead of the nonce (amendment 26 §1; no block is sent then). The second in
+    /// a row latches; the first stops with `failureText`. A nonce request with no reply at all stops and is
+    /// not counted.
     private func authenticate(_ serial: String, at step: PairingStep, failureText: String) async throws {
         let key = try ringKey(serial, at: step)
         guard case .frame(let nonceFrame) = try await exchange(.nonce, serial, at: step, accept: Self.replyTagged(0x2c)) else {
@@ -1022,7 +1120,7 @@ public final class PairingFlow: @unchecked Sendable {
         if p.count == 2, p[0] == 0x2f, p[1] != 0x00 {
             log.note("pairing", "\(step.rawValue) nonce request refused (2f 02 2f \(Self.hexByte(p[1])))")
             throw latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
-                        refuseInstall: step == .r10)
+                        refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1]))
         }
         guard p.count == 16, p[0] == 0x2c else {
             log.note("pairing", "\(step.rawValue) nonce request: a reply of \(p.count) bytes, no nonce")
@@ -1041,12 +1139,18 @@ public final class PairingFlow: @unchecked Sendable {
         let result = frame.payload[1]
         guard result == 0x00 else {
             log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
-            throw latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))", refuseInstall: step == .r10)
+            throw latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))", refuseInstall: step == .r10,
+                        clearInstallSentBefore: Self.clearsTheFlag(result))
         }
         if try wizard(serial, at: step).authNoResult != 0 {
             try updateWizard(serial, at: step) { $0.authNoResult = 0 }
         }
     }
+
+    /// A result byte that clears `install_sent_before` (amendment 28 §4.1, §4.4): 01 or 03, a keyed ring's
+    /// answer to a host that is not its own (v3:919). 02 says the ring is reset (v3:911), so a key of ours
+    /// stored late can still land: it and every other byte keep the flag (§4.2).
+    static func clearsTheFlag(_ result: UInt8) -> Bool { result == 0x01 || result == 0x03 }
 
     /// An authentication without a result (amendment 22 item 4): `auth_no_result` + 1, persisted before the
     /// stop is shown. The second in a row latches instead, and the count goes back to 0 in the latch's commit.
@@ -1133,10 +1237,10 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// Sets the sync latch in one commit with the wizard's changes that go with it (`install_state` "refused"
-    /// for a failed R10; `auth_no_result` back to 0 when two authentications without a result latch), and
-    /// notifies.
+    /// for a failed R10; `auth_no_result` back to 0 when two authentications without a result latch;
+    /// `install_sent_before` cleared by a result other than 00, amendment 25), and notifies.
     private func latch(_ serial: String, at step: PairingStep, reason: String, refuseInstall: Bool = false,
-                       resetNoResult: Bool = false) -> Halt {
+                       resetNoResult: Bool = false, clearInstallSentBefore: Bool = false) -> Halt {
         let now = clock.nowMs()
         do {
             try state.update { s in
@@ -1144,6 +1248,7 @@ public final class PairingFlow: @unchecked Sendable {
                 if var w = s.wizard, w.serial == serial {
                     if refuseInstall { w.installState = .refused }
                     if resetNoResult { w.authNoResult = 0 }
+                    if clearInstallSentBefore { w.installSentBefore = false }
                     s.wizard = w
                 }
             }

@@ -288,7 +288,8 @@ final class PairingInstallTests: XCTestCase {
 
     /// a22 item 3, the review's R8 schedule: the install is acknowledged but the nonce request is answered
     /// `2f 02 2f 02`. That counts like a result other than 00: latch and "refused" at the first run, no block,
-    /// and `auth_no_result` unchanged. After `clearLatch` "Start over" is allowed and leads to R2.
+    /// and `auth_no_result` unchanged. After `clearLatch` "Start over" is allowed and, with the flag kept
+    /// (02, amendment 28 §4.4), leads to R5 (amendment 28 §1.1 on U:51).
     func testANonceRequestRefusedAtR10LatchesAndRefusesTheInstall() throws {
         let w = PairingWorld()
         w.ring.nonceAnswer = { $0 == 1 ? .status(0x02) : nil }
@@ -299,7 +300,7 @@ final class PairingInstallTests: XCTestCase {
         XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
         try w.store.clearLatch()
         XCTAssertNoThrow(try w.flow.startOver())
-        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "back to R2")
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true, "back to R5")
         XCTAssertEqual(w.wizard?.installState, InstallState.none)
     }
 
