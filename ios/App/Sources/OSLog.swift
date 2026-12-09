@@ -21,9 +21,15 @@
 //      byte by byte with any separator of up to three characters (`44 | 31 | ...`) and with or without a
 //      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array, a list of quoted bytes
 //      (`["44", "31", ...]`). So any 16 linked groups. A chain with a group of three or four digits is read
-//      as 16-bit words: each group counts 2 bytes at least (`68c0:47ef:71a7:e:...`). A date or a time of
-//      day linked into the chain counts with its fields and goes with the chain (`44:1:...:8:12:34:56`); a
-//      UUID ends the chain.
+//      as 16-bit words, each group counting 2 bytes at least (`68c0:47ef:71a7:e:...`), and one with a group
+//      of five to eight digits as 32-bit words, each counting 4 (`47f2a597 2e9cc2 ...`). A date or a time
+//      of day linked into the chain counts with its fields and goes with the chain (`44:1:...:8:12:34:56`);
+//      a UUID ends the chain. Hex digits glued to letters, as `f"key{k.hex(' ')}"` writes a key, count as
+//      well: the hex tail of the word before the chain (`key7f 37 ...`) and the hex head of the word after
+//      it (`... 1c f0ms`), each only when the chain is short of 16 bytes without it (so `write 44 31 ...`
+//      keeps `write` and `... 1d 9a end` keeps `end`), and neither toward a frame (rule 3). So a word whose
+//      head is hex can be taken after 15 bytes (`counts 1 2 ... 5 end`), and a group of five to eight
+//      digits takes three numbers with it (`ids 1 2 3 12345`).
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
@@ -335,56 +341,81 @@ public enum LogScrubber {
         if runEnd - start >= 16 { return runEnd }
         // Rule 4.
         if let end = escapesEnd(bytes, from: start) { return end }
-        // Everything else only at the start of a word, so that ordinary words and numbers pass.
-        guard startsWord(bytes, start) else { return nil }
+        // Everything else only at the start of a word, so that ordinary words and numbers pass; but the hex
+        // tail of a word glued to letters may head linked groups (`key7f 37 b9 ...`, rules 2 and 3).
+        guard startsWord(bytes, start) else {
+            return isHex(bytes[start]) && !isHex(bytes[start - 1]) ? groupsEnd(bytes, from: start) : nil
+        }
         if let end = groupsEnd(bytes, from: start) ?? shortHexEnd(bytes, from: start, runEnd: runEnd) { return end }
         return base64End(bytes, from: start, weakRunEnd: &weakRunEnd)
     }
 
-    /// The number of hex digits of the group that starts at `start` (without a `0x`), and its end.
-    private static func group(_ bytes: [UInt8], at start: Int) -> (digits: Int, end: Int)? {
-        guard start < bytes.count, startsWord(bytes, start) else { return nil }
+    /// The number of hex digits of the group that starts at `start` (without a `0x`), its end, and whether
+    /// letters are glued after it. A group is a word of hex digits, or such digits glued to letters beyond
+    /// `f`, as `f"key{k.hex(' ')}"` writes a key: the tail of a word (`key7f`) or its head (`f0ms`).
+    private static func group(_ bytes: [UInt8], at start: Int) -> (digits: Int, end: Int, glued: Bool)? {
+        guard start < bytes.count, startsWord(bytes, start) || !isHex(bytes[start - 1]) else { return nil }
         var first = start
         if start + 2 < bytes.count, bytes[start] == 0x30, bytes[start + 1] == 0x78 || bytes[start + 1] == 0x58 {
             first = start + 2
         }
         let end = hexRunEnd(bytes, from: first)
-        guard end > first, endsWord(bytes, end) else { return nil }
-        return (end - first, end)
+        guard end > first else { return nil }
+        return (end - first, end, !endsWord(bytes, end))
     }
 
     /// Rules 2 and 3: linked groups from `start` on.
     private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
         var held = 0  // bytes, a group of n digits counting n/2 rounded up
-        // The same with each group counting 2 bytes at least: when a group of three or four digits shows
-        // that the chain is in 16-bit words, a shorter group is a word without its leading zeros
-        // (`68c0:47ef:71a7:e:...`).
-        var heldAsWords = 0
-        var inWords = false
+        // The same with each group counting 2 bytes at least, or 4: a group of three or four digits shows that
+        // the chain is in 16-bit words, one of five to eight digits that it is in 32-bit words, and a shorter
+        // group is then a word without its leading zeros (`68c0:47ef:71a7:e:...`, `47f2a597 2e9cc2 ...`).
+        var heldAs16 = 0, heldAs32 = 0
+        var in16 = false, in32 = false
         var lastEnd: Int?
         // Rule 3 looks at the groups of 2 to 8 digits at the head of the run.
         var frameGroups = 0
         var frameAllTwo = true
         var frameEnd: Int?
         var inFrame = true
+        // What the first link holds, and how the groups after it read: a chain that starts in the hex tail
+        // of a word glued to letters (`key7f 37 ...`) counts that tail only when it needs it (below).
+        var first: (held: Int, as16: Int, as32: Int)?
+        var in16Later = false, in32Later = false
+        var full: Bool { held >= 16 || (in16 && heldAs16 >= 16) || (in32 && heldAs32 >= 16) }
         var cursor = start
         while true {
             let linkEnd: Int
-            // (Never at `start`: the scrub keeps a date or time found there before it looks for groups.)
+            var gluedAfter = false
+            // (At `start` only in the hex tail of a word: the scrub keeps a date or time that starts a word
+            // before it looks for groups.)
             if let kept = dateTimeEnd(bytes, from: cursor) {
                 // A date or a time of day linked into the chain counts with its fields, so that it cannot
                 // cut a key short (`44:1:...:8:12:34:56`); it is kept unless the chain makes 16 bytes.
                 // It ends a frame.
                 let fields = heldBytes(bytes, from: cursor, to: kept)
                 held += fields
-                heldAsWords += fields
+                heldAs16 += fields
+                heldAs32 += fields
                 inFrame = false
                 linkEnd = kept
-            } else if let found = group(bytes, at: cursor) {
-                held += (found.digits + 1) / 2
-                heldAsWords += max(2, (found.digits + 1) / 2)
-                if (3 ... 4).contains(found.digits) { inWords = true }
-                if inFrame, (2 ... 8).contains(found.digits) {
+            } else if let found = group(bytes, at: cursor),
+                      // Letters glued after it (`... 1c f0ms`) end the chain, and it counts only when the chain
+                      // is short of 16 bytes without it, so that a word after a key stays (`... 1d 9a end`).
+                      !found.glued || !full {
+                let count = (found.digits + 1) / 2
+                held += count
+                heldAs16 += max(2, count)
+                heldAs32 += max(4, count)
+                if (3 ... 4).contains(found.digits) {
+                    in16 = true
+                    if cursor != start { in16Later = true }
+                } else if (5 ... 8).contains(found.digits) {
+                    in32 = true
+                    if cursor != start { in32Later = true }
+                }
+                // Glued to letters, a group counts toward 16 bytes only, not toward a frame.
+                if inFrame, !found.glued, (2 ... 8).contains(found.digits) {
                     frameGroups += 1
                     if found.digits != 2 { frameAllTwo = false }
                     frameEnd = found.end
@@ -392,13 +423,16 @@ public enum LogScrubber {
                     inFrame = false
                 }
                 linkEnd = found.end
+                gluedAfter = found.glued
             } else {
                 break
             }
             lastEnd = linkEnd
+            if first == nil { first = (held, heldAs16, heldAs32) }
+            if gluedAfter { break }
             // The separator: no letter or digit, and at most three characters that are not a space, a tab,
-            // a quote or a backslash (`"44", "31"`, `\"44\", \"31\"`, `2f -> 11`). A group ends a word,
-            // so the separator is never empty.
+            // a quote or a backslash (`"44", "31"`, `\"44\", \"31\"`, `2f -> 11`). The link before it ends
+            // a word, so the separator is never empty.
             var next = linkEnd
             var characters = 0
             while next < bytes.count, !isWordByte(bytes[next]) {
@@ -412,7 +446,16 @@ public enum LogScrubber {
             guard characters <= 3, next < bytes.count, uuidEnd(bytes, from: next) == nil else { break }
             cursor = next
         }
-        if held >= 16 || (inWords && heldAsWords >= 16), let lastEnd { return lastEnd }
+        if !startsWord(bytes, start) {
+            // From the hex tail of a word, only toward 16 bytes, and only when the chain makes them with the tail
+            // and not without it; otherwise the scrub takes the chain from its next group on and keeps the word
+            // whole (`write 44 31 ...`, `id 6f1c2a34-...`).
+            guard full, let first else { return nil }
+            let fullWithout = held - first.held >= 16 || (in16Later && heldAs16 - first.as16 >= 16)
+                || (in32Later && heldAs32 - first.as32 >= 16)
+            return fullWithout ? nil : lastEnd
+        }
+        if full, let lastEnd { return lastEnd }
         if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
         return nil
     }

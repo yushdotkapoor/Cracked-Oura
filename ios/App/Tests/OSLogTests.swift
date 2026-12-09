@@ -134,13 +134,14 @@ final class OSLogTests: XCTestCase {
         }
         XCTAssertEqual(LogScrubber.scrub("key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 9a"), "key <redacted>")
         // Sixteen groups hold 16 bytes, whatever their size; fifteen groups of one digit hold 15 and pass.
+        // (A word after them whose head is a hex digit would be the 16th, glued to letters: `... 5 end`.)
         let fifteen = (1 ... 15).map { String($0 % 10) }.joined(separator: " ")
-        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " end"), "counts " + fifteen + " end")
+        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " ok"), "counts " + fifteen + " ok")
         XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " 6 end"), "counts <redacted> end")
         // A group of nine digits (too long for a frame) holds five bytes: three are 15 and pass, one more
         // group of one digit makes 16.
-        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 end"), "n 123456789 123456789 123456789 end")
-        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 end"), "n <redacted> end")
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 ok"), "n 123456789 123456789 123456789 ok")
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 ok"), "n <redacted> ok")
     }
 
     func testQuotedBytesLongSeparatorsAndWordsWithoutLeadingZerosAreRedacted() {
@@ -181,7 +182,7 @@ final class OSLogTests: XCTestCase {
             // A fraction of three digits holds two bytes: 11 + 3 + 2.
             ("key 44 1 96 d 8b ac 2 65 97 3 14 18:25:48.364 end", "key <redacted> end"),
             // Short of 16 bytes the date or time is kept, and still ends a frame.
-            ("key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 end", "key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 end"),
+            ("key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 ok", "key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 ok"),
             ("write 2f 11 2d 12:34:56 ok", "write <redacted> 12:34:56 ok"),
             ("write 2f 11 12:34:56 2d 3c ok", "write 2f 11 12:34:56 2d 3c ok"),
             ("at 3 4 2026-12-08 18:25:48", "at 3 4 2026-12-08 18:25:48"),
@@ -191,6 +192,71 @@ final class OSLogTests: XCTestCase {
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
+    }
+
+    // MARK: Rule 2 glued to letters (round 4: `f"key{k.hex(' ')}"` writes `key7f 37 b9 ...`)
+
+    func testGroupsGluedToLettersAreCounted() {
+        for (line, expected) in [
+            // The hex tail of the word before (the chain after it holds 15 bytes) and the hex head of the word
+            // after, standing for the key's first and last bytes.
+            ("key7f 37 b9 2 b4 8 b2 6 37 e3 bb 6 cf 10 1c f0 end", "key<redacted> end"),
+            ("eb 8 26 19 4 9c 9f c 85 d1 b1 3d f1 a0 62 f2x ok", "<redacted> ok"),
+            ("x5ed3:8a9c:e73:aec6:7:418c:160:f72ay ok", "x<redacted> ok"),
+            // 32-bit words without their leading zeros: `2e9cc2` holds 4 bytes.
+            ("keyef3bca89 65574944 b982b901 6a6f6119 ok", "key<redacted> ok"),
+            ("47f2a597 841a92e2 73a022 a68dbdffx ok", "<redacted> ok"),
+            ("68e7ef15 2e9cc2 77b3edea ebf536e9 1 ok", "<redacted> ok"),
+            // The 24 frame of the key, glued: the chain after `key24` holds 17 bytes, so the `24` stays.
+            ("key24 10 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a ok", "key24 <redacted> ok"),
+            // A word whose tail or head the chain does not need stays whole.
+            ("write 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a end", "write <redacted> end"),
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-44-31 end", "id <redacted> end"),
+            // Read as words, the chain after the tail holds 16 bytes without it; read as bytes it does not.
+            ("xab 5ed3:8a9c:e73:aec6:7:418c:160:f72a ok", "xab <redacted> ok"),
+            ("xab 47f2a597 841a92e2 73a022 a68dbdff ok", "xab <redacted> ok"),
+            // Only the tail reads as a 32-bit word; the fifteen groups after it are bytes.
+            ("xab12345 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 ok", "x<redacted> ok"),
+            // Glued groups count toward 16 bytes only, not toward a frame.
+            ("x2f 11 2d", "x2f 11 2d"),
+            ("11 2d 2fold", "11 2d 2fold"),
+            // What this costs: a word whose head is hex after 15 bytes is the 16th, and a group of five to
+            // eight digits reads the chain as 32-bit words.
+            ("counts 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 end", "counts <redacted>"),
+            ("ids 1 2 3 12345 ok", "ids <redacted> ok"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 500 keys each run, in each grouping, glued in each of the six ways.
+        var random = SplitMix(state: 0x61ce_d6e0_0b17_e5a1)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 500 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let words16 = stride(from: 0, to: 16, by: 2).map {
+                String(UInt16(key[$0]) << 8 | UInt16(key[$0 + 1]), radix: 16)
+            }
+            let words32 = stride(from: 0, to: 16, by: 4).map { i in
+                String(UInt32(key[i]) << 24 | UInt32(key[i + 1]) << 16 | UInt32(key[i + 2]) << 8 | UInt32(key[i + 3]),
+                       radix: 16)
+            }
+            let shown: [(pieces: [String], separator: String, perPiece: Int)] = [
+                (key.map { String($0, radix: 16) }, " ", 1), (key.map { String(format: "%02x", $0) }, ":", 1),
+                (key.map { String($0, radix: 16) }, "-", 1), (key.map { String($0) }, ":", 1),
+                (words16, ":", 2), (words32, " ", 4), (["24", "10"] + key.map { String(format: "%02x", $0) }, " ", 1),
+            ]
+            for (pieces, separator, perPiece) in shown {
+                for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                    let line = "got " + before + pieces.joined(separator: separator) + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    if showsEightKeyBytes(out, pieces, separator, perPiece: perPiece) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
     }
 
     // MARK: Rule 4, escapes (finding: `\x44\x31...` passed)
@@ -947,6 +1013,13 @@ func pythonRepr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
     }
     let mark = String(UnicodeScalar(quote))
     return ("b" + mark + inside + mark, mark)
+}
+
+/// Whether `out` still shows 8 bytes of the key or more, as consecutive pieces of it (each `perPiece` bytes)
+/// joined by `separator`.
+func showsEightKeyBytes(_ out: String, _ pieces: [String], _ separator: String, perPiece: Int) -> Bool {
+    let width = (8 + perPiece - 1) / perPiece
+    return (0 ... (pieces.count - width)).contains { out.contains(pieces[$0 ..< $0 + width].joined(separator: separator)) }
 }
 
 /// SplitMix64, for seeded fuzzing.
