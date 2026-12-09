@@ -82,9 +82,9 @@ final class PairingPendingTests: XCTestCase {
         XCTAssertEqual(w.ring.totalCalls, ringCalls)
     }
 
-    /// R11 failing with the wizard still open (R12 then failed): `retryPending` reports the verification from
-    /// the wizard's state and sets `verified_reported`; the next run does not call R11 again.
-    func testRetryPendingReportsTheVerificationOfAnOpenWizard() {
+    /// Review m2: R11 failing with the wizard still open and R12 not passed: `retryPending` makes no server
+    /// call; the next run reports the verification at R11 ("retried at every launch", v3 R11) and finishes.
+    func testRetryPendingWaitsForR12OfAnOpenWizardWhoseR11Failed() {
         let w = PairingWorld()
         w.server.unreachable = ["markKeyVerified"]
         w.ring.connectFails = { $0 == 3 }
@@ -94,14 +94,48 @@ final class PairingPendingTests: XCTestCase {
 
         w.server.unreachable = []
         let ringCalls = w.ring.totalCalls
+        let serverCalls = w.server.calls.count
         retryPending(w)
-        XCTAssertEqual(w.wizard?.verifiedReported, true)
-        XCTAssertEqual(w.server.verified.count, 1)
+        XCTAssertEqual(w.server.calls.count, serverCalls)
+        XCTAssertEqual(w.wizard?.verifiedReported, false)
         XCTAssertEqual(w.ring.totalCalls, ringCalls)
+        XCTAssertEqual(w.log.count(containing: "pending retries skipped"), 1)
 
+        let from = w.owner.shown.count
         XCTAssertEqual(w.run(), .finished)
-        XCTAssertEqual(w.server.calls.filter { $0 == "markKeyVerified" }.count, 2, "the failed R11 and the retry; none after")
+        XCTAssertEqual(w.shown(from: from).first, .r11)
+        XCTAssertEqual(w.server.verified.count, 1, "the run's R11")
+        XCTAssertEqual(w.server.calls.filter { $0 == "markKeyVerified" }.count, 2, "the failed R11 and the run's; none after")
         XCTAssertFalse(w.state.rings[w.serial]!.verificationPending, "R12 copies verified_reported")
+    }
+
+    /// Review m2 (the reviewer's R6): a pairing of a serial that has an entry from an earlier pairing, with
+    /// both retries pending, stopped before R10 passed. `retryPending` acts on neither the old entry nor the
+    /// wizard: no server call. After R12 has replaced the entry the retries run again.
+    func testRetryPendingIgnoresAnOldEntryWhileTheSameSerialIsPairedAgain() {
+        let w = PairingWorld()
+        w.ring.authMode = { $0 == 1 ? .silence : .normal }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        try! w.store.update { s in
+            var r = newRingState(peripheralId: "OLD", lastEvidenceMs: 1, registrationPending: true)
+            r.verificationPending = true
+            s.rings[w.serial] = r
+        }
+        let serverCalls = w.server.calls.count
+        retryPending(w)
+        XCTAssertEqual(Array(w.server.calls.dropFirst(serverCalls)), [])
+        XCTAssertTrue(w.server.verified.isEmpty)
+        XCTAssertTrue(w.server.registrations.isEmpty)
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, "OLD")
+
+        // R12 replaces the entry and R15 registers. With R15 failing, the retry registers the new entry.
+        w.server.unreachable = ["register"]
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
+        XCTAssertEqual(w.state.rings[w.serial]?.registrationPending, true)
+        w.server.unreachable = []
+        retryPending(w)
+        XCTAssertEqual(w.state.rings[w.serial]?.registrationPending, false)
     }
 
     /// Before R10 has passed nothing is reported: `PUT key/verified` waits for the ring's own proof.

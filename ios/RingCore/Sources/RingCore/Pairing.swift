@@ -11,7 +11,8 @@
 //   R5-R8   R5, with `bond_proven`, `probe_class` and `reset_evidence` cleared (a `KEYED` probe is kept: the
 //           wizard then stops without touching the ring until "Start over")
 //   R9      `install_state` "sent" is "unknown": reconnect, probe, decide (a1 G1-2)
-//   R10     R10 (the install was acknowledged); R11 is also retried by `retryPending`
+//   R10     R10 (the install was acknowledged)
+//   R11     R11; once R12 passed, `retryPending` also retries it
 //   R12     R12
 //   R13-R15 R13 (nothing persisted tells R13, R14 and R15 apart; all three are safe to repeat)
 //   R16     R16 when this flow saw R16 fail since it was made (the owner's "Retry"), else R13
@@ -269,9 +270,10 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// The retries of R11 (`PUT key/verified`) and R15 (`PUT rings/{serial}`) for `serial`, at launch and after
-    /// every sync session (a1 G1-2, C3-G5, a14 G-1). No ring traffic. Gives up after 10 s: the server call in
-    /// flight is cancelled, so the app's `ServerAPI` must end promptly when its task is cancelled (URLSession's
-    /// async calls do).
+    /// every sync session (a1 G1-2, C3-G5, a14 G-1). No ring traffic. Neither runs while a pairing of `serial`
+    /// is open and has not passed R12 (review m2). Gives up after 10 s: the server call in flight is
+    /// cancelled, so the app's `ServerAPI` must end promptly when its task is cancelled (URLSession's async
+    /// calls do).
     public func retryPending(serial: String) async {
         let finished = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
             group.addTask {
@@ -747,7 +749,8 @@ public final class PairingFlow: @unchecked Sendable {
 
     // MARK: R11
 
-    /// R11: `PUT key/verified`. Not required for R12; `retryPending` retries it until 204.
+    /// R11: `PUT key/verified`. Not required for R12; the next run retries it until 204, and after R12
+    /// `retryPending` does (from the ring entry's `verification_pending`).
     private func r11(_ serial: String) async throws -> Phase {
         await owner.show(step: .r11, message: "Telling your server that the ring accepted the key.")
         let w = try wizard(serial, at: .r11)
@@ -949,8 +952,14 @@ public final class PairingFlow: @unchecked Sendable {
     private func retryPendingNow(_ serial: String) async {
         guard let s = try? state.read() else { return }
         let open = s.wizard?.serial == serial ? s.wizard : nil
-        let wizardWaits = open.map { $0.authOk && !$0.verifiedReported } ?? false
-        if wizardWaits || s.rings[serial]?.verificationPending == true {
+        // A pairing of this serial before R12 (review m2): any entry in `rings` is an earlier pairing's, and
+        // the new key has not passed the reconnect test. Neither retry runs; the wizard's own R11 and R15 run
+        // when it resumes ("retried at every launch", v3 R11).
+        if let open, !open.reconnectOk {
+            log.note("pairing", "pending retries skipped: the pairing of this ring has not passed R12")
+            return
+        }
+        if open.map({ $0.authOk && !$0.verifiedReported }) == true || s.rings[serial]?.verificationPending == true {
             let hash: String? = open?.keySha256 ?? (try? keys.key(serial: serial)).flatMap { key in
                 key.map { KeyHash.sha256Hex(key: $0, digest: digest) }
             }
