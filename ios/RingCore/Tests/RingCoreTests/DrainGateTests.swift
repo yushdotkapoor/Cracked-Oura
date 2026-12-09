@@ -641,6 +641,36 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(gate.pairingWaits)
     }
 
+    /// Amendment 17 addendum 3 G-5 (a): `beginSession` tests the gate, then a waiting `enterPairing()`, then
+    /// the ring's running session; a `fromPairing` call only the last. Every refusal gives its own reason
+    /// (amendment 18 G-5 (d)).
+    func testBeginSessionDecidesInAddendum3sOrder() {
+        let w = DrainWorld()
+        let gate = w.gate, a = "RING0001", b = "RING0002"
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .started)
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .alreadyRunning, "running only")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .alreadyRunning, "fromPairing, running")
+        let entered = ResultBox<Bool>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            entered.set(true)
+        }
+        XCTAssertTrue(gate.pairingWaits)
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .pairingRequested, "waiting and running")
+        XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .pairingRequested, "waiting")
+        gate.endSession(serial: a)
+        w.sim.runUntil(ms: w.now + 1)
+        XCTAssertEqual(entered.value, true)
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .started)
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .gateHeld, "gate set and running")
+        XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .alreadyRunning, "fromPairing, running")
+        gate.endSession(serial: a)
+        gate.leavePairing()
+        XCTAssertFalse(gate.sessionRunning(serial: a))
+        XCTAssertFalse(gate.sessionRunning(serial: b))
+    }
+
     /// `enterPairing()` for ring A does not return while a session of ring B runs.
     func testEnterPairingWaitsForAnotherRingsSession() {
         let w = DrainWorld()
@@ -720,16 +750,15 @@ final class DrainGateTests: XCTestCase {
             }
             w.sim.runUntil(ms: w.now + 600_000)
             XCTAssertEqual(ow.value, .ok, "order \(order)")
-            // Background first: the gate refuses it. The wizard's session first: it owns the ring's link, and
-            // that reason wins over the gate's, so the app leaves the link up whatever `pairingSerial` says.
-            XCTAssertEqual(ob.value, .skipped(order == 0 ? .gateHeld : .alreadyRunning), "order \(order)")
+            // The gate is tested first (amendment 17 addendum 3 G-5 (a)), so both orders give `.gateHeld`.
+            XCTAssertEqual(ob.value, .skipped(.gateHeld), "order \(order)")
             XCTAssertEqual(bgCalls.all, [], "order \(order)")
         }
     }
 
     /// A second `didConnect` while a session of that serial runs: the second `runSession` is skipped
-    /// (`.alreadyRunning`) with no transport call, the app's rule 4 leaves the link up, and the first
-    /// session is not cut.
+    /// (`.alreadyRunning`) with no transport call, the app's rule 4 leaves the link up because that session
+    /// runs, and the first session is not cut.
     func testASecondDidConnectDoesNotCutTheRunningSession() {
         let w = DrainWorld()
         w.ring.add(400)
@@ -750,7 +779,7 @@ final class DrainGateTests: XCTestCase {
             // The app's rule 4 (amendment 17 G-5).
             let running = gate.sessionRunning(serial: serial)
             runningAtSkip.set(running)
-            if case .skipped(let reason) = outcome, reason != .alreadyRunning, !running, gate.pairingSerial != serial {
+            if case .skipped = outcome, !running, gate.pairingSerial != serial {
                 appCancelled.set(true)
                 ring.dropLink()
             } else {
@@ -863,12 +892,14 @@ extension DrainWorld {
 }
 
 /// One random run: two rings (A, whose wizard runs, and B), the engine for each, the wizard, and the app as
-/// amendment 17 G-5 describes it (WP6d; modelled here): a pending connect is armed at an arming moment only
-/// when `due` is true, no session of that ring runs and the gate is clear (rule 3); after `.skipped` the
-/// app cancels the ring's connection unless a session of that ring runs or `pairingSerial` is that ring's
-/// (rule 4); the gate's observer cancels every pending connect when the gate is set and re-arms when it is
-/// cleared (rule 5); after each session the app arms again at `next_attempt_ms`. The wizard sets
-/// `pairingSerial` while it holds ring A's connection (rule 6).
+/// amendment 17 G-5 describes it, with the Project Agent's answers (WP6d; modelled here): a pending connect
+/// is armed at an arming moment only when the gate is clear, no `enterPairing()` waits, `due` is true and
+/// no session of that ring runs (rule 3); after `.skipped`, whatever the reason, the app cancels the
+/// ring's connection unless a session of that ring runs or `pairingSerial` is that ring's (rule 4); the
+/// gate's observer cancels every pending connect when the gate is set, and when it is cleared cancels every
+/// connected ring with no running session (the release step) and re-arms (rule 5); after each session the
+/// app arms again at `next_attempt_ms`. The wizard sets `pairingSerial` while it holds ring A's connection
+/// (rule 6).
 private final class GateRun: @unchecked Sendable {
     enum Wizard: Equatable { case idle, waiting, holding, r16, r17, r16retry }
 
@@ -919,6 +950,7 @@ private final class GateRun: @unchecked Sendable {
             if active {
                 pending = [false, false]   // a15 G-5: enterPairing cancels every pending connect
             } else {
+                release()
                 armAll()                    // leavePairing is an arming moment
             }
         }
@@ -943,8 +975,8 @@ private final class GateRun: @unchecked Sendable {
     }
 
     func arm(_ r: Int) {
-        guard let state = try? w.store.read(), Schedule.due(state, serial: serials[r], nowMs: w.now),
-              !w.gate.pairingActive, !w.gate.sessionRunning(serial: serials[r])
+        guard !w.gate.pairingActive, !w.gate.pairingWaits, let state = try? w.store.read(),
+              Schedule.due(state, serial: serials[r], nowMs: w.now), !w.gate.sessionRunning(serial: serials[r])
         else { return }
         pending[r] = true
     }
@@ -969,15 +1001,24 @@ private final class GateRun: @unchecked Sendable {
         }
     }
 
-    /// Rule 4: after `.skipped` the app cancels that ring's connection, unless a session of that ring runs
-    /// (the reason says so, or `sessionRunning` when it cancels) or the wizard holds that ring's link.
+    /// Rule 4: after `.skipped`, whatever the reason, the app cancels that ring's connection, unless a
+    /// session of that ring runs when it cancels or the wizard holds that ring's link (`pairingSerial`).
     func afterSkip(_ r: Int, _ outcome: SessionOutcome) {
-        guard case .skipped(let reason) = outcome, reason != .alreadyRunning,
-              !w.gate.sessionRunning(serial: serials[r]), w.gate.pairingSerial != serials[r]
+        guard case .skipped = outcome, !w.gate.sessionRunning(serial: serials[r]), w.gate.pairingSerial != serials[r]
         else { return }
         if r == 0 && wizardLink { violations.append("W the app cut the wizard's link: \(context)") }
         if rings[r].connected { trace.append("cancel\(r)") }
         rings[r].dropLinkIfUp()
+    }
+
+    /// The release step (rule 5, as the Project Agent answered it): when the gate is cleared, the app
+    /// cancels every connected ring with no running session.
+    func release() {
+        for r in 0 ..< 2 where rings[r].connected && !w.gate.sessionRunning(serial: serials[r]) {
+            if r == 0 && wizardLink { violations.append("W the release step cut the wizard's link: \(context)") }
+            trace.append("release\(r)")
+            rings[r].dropLink()
+        }
     }
 
     /// After every session, the wizard's too, the app's timer arms again at `next_attempt_ms` (a1 G5-1).

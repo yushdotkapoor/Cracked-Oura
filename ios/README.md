@@ -104,27 +104,32 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   seals its records first. No fetch is sent after the call beyond the one in
   flight. The FINAL carries no anchor and never clears `replaying`. R16's own
   session (`fromPairing: true`) never yields.
-- `runSession` asks the gate first. When it refuses (the gate is set,
-  `enterPairing` waits, or a session of that ring runs) the session returns
+- `runSession` asks the gate first. When it refuses (in this order: the gate
+  is set, `enterPairing` waits, a session of that ring runs; R16's
+  `fromPairing` call is refused only by the last) the session returns
   `.skipped(.gateHeld)`, `.skipped(.pairingRequested)` or
   `.skipped(.alreadyRunning)` with no transport call and no state change
-  (rule 1). An engine already running a session returns
-  `.skipped(.alreadyRunning)` the same way. A START row's skip (state or key
-  unreadable, latch, drain pause) is `.skipped(.other)` and calls
-  `disconnect()` once.
+  (rule 1; amendment 17 addendum 3 G-5 (a)). An engine already running a
+  session returns `.skipped(.alreadyRunning)` the same way. A START row's skip
+  (state or key unreadable, latch, drain pause) is `.skipped(.other)` and
+  calls `disconnect()` once. No rule reads the reason (amendment 18 G-5 (d)):
+  it is for the log and the tests.
 - `gate.addObserver` is called with `true` when the gate is set and `false`
   when it is cleared, before `enterPairing` or `leavePairing` returns.
 
-What the app (WP6d) does with it (rules 3 to 5):
+What the app (WP6d) does with it (rules 3 to 5, as the Project Agent
+answered them):
 
-- It arms a pending connect for a ring only when `due` is true,
-  `gate.sessionRunning(serial:)` is false, and `gate.pairingActive` and
-  `gate.pairingWaits` are false.
-- After `.skipped(reason)` it cancels that peripheral's connection, unless the
-  reason is `.alreadyRunning`, a session for that serial is running when it
-  cancels, or `gate.pairingSerial` equals that serial.
-- Its observer cancels every pending connect on `true`, and re-checks the
-  arming rule for every ring on `false`.
+- Arming: no pending connect while `gate.pairingActive` or
+  `gate.pairingWaits` is true; otherwise one for a ring only when `due` is
+  true and `gate.sessionRunning(serial:)` is false.
+- After `.skipped` (whatever the reason) it cancels that peripheral's
+  connection, unless a session for that serial is running when it cancels or
+  `gate.pairingSerial` equals that serial. This holds while the gate is set
+  too.
+- Its observer cancels every pending connect on `true`. On `false`, the
+  release step: it cancels every connected peripheral with no running
+  session, then re-checks the arming rule for every ring.
 
 `DrainGateTests` models this app around the engine and checks the rules over
 random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).

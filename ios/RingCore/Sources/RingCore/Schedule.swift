@@ -14,8 +14,7 @@ public enum SessionOutcome: Equatable, Sendable {
     case error(reason: String)
 }
 
-/// Why a session was skipped, so that the app (WP6d) need not ask `SessionGate.sessionRunning(serial:)`
-/// afterwards, when the answer may already have changed (Project Agent addendum to ORDER 3).
+/// Why a session was skipped (amendment 18 G-5 (d)). No rule reads it: it is for the log and the tests.
 public enum SkipReason: Equatable, Sendable {
     /// The wizard holds the gate. `beginSession` refused: no transport call, no state change (amendment 17
     /// G-5 rule 1).
@@ -23,8 +22,9 @@ public enum SkipReason: Equatable, Sendable {
     /// `enterPairing()` is waiting for the running sessions. `beginSession` refused: no transport call, no
     /// state change (amendment 17 G-5 rule 1).
     case pairingRequested
-    /// A session of this ring is running (`beginSession` refused; this reason wins over the gate's), or this
-    /// engine is running one: that session owns the link. No transport call, no state change.
+    /// A session of this ring is running (`beginSession` refused, the gate being clear and no
+    /// `enterPairing()` waiting), or this engine is running one: that session owns the link. No transport
+    /// call, no state change.
     case alreadyRunning
     /// A START row (a3:299-300): the state, the ring entry or the ring key cannot be read, or a sync latch or
     /// a drain pause is set. END(skipped): one `disconnect()` and nothing else (Project Agent ruling S1).
@@ -114,13 +114,14 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
 /// runs. The gate is set only once none runs, so a background session never uses the transport while the
 /// gate is set.
 ///
-/// What the app (WP6d) does with it (amendment 17 G-5 rules 3 to 5, and the Project Agent's addendum 2):
-/// - It arms a pending connect for a ring only when `due` is true, `sessionRunning(serial:)` is false, and
-///   `pairingActive` and `pairingWaits` are false.
-/// - After `.skipped(reason)` it cancels that peripheral's connection, unless the reason is `.alreadyRunning`,
-///   a session for that serial is running when it cancels, or `pairingSerial` equals that serial.
-/// - Its observer cancels every pending connect on `true` and re-checks the arming rule for every ring on
-///   `false`.
+/// What the app (WP6d) does with it (amendment 17 G-5 rules 3 to 5, as the Project Agent answered them):
+/// - Arming: no pending connect while `pairingActive` or `pairingWaits` is true; otherwise one for a ring
+///   only when `due` is true and `sessionRunning(serial:)` is false.
+/// - After `.skipped` (whatever the reason) it cancels that peripheral's connection, unless a session for
+///   that serial is running when it cancels or `pairingSerial` equals that serial. This holds while the gate
+///   is set too.
+/// - Its observer cancels every pending connect on `true`. On `false` (the release step) it cancels every
+///   connected peripheral with no running session, then re-checks the arming rule for every ring.
 public final class SessionGate: @unchecked Sendable {
     /// What `beginSession` decided.
     enum Begin: Equatable, Sendable {
@@ -230,11 +231,13 @@ public final class SessionGate: @unchecked Sendable {
     /// path; nothing else does (internal, as amendment 17 addendum 3 declares it).
     func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
-            if running.contains(serial) { return .alreadyRunning }
+            // Amendment 17 addendum 3 G-5 (a)'s order: the gate, a waiting `enterPairing()`, then this ring's
+            // running session. A `fromPairing` call skips the first two.
             if !fromPairing {
                 if active { return .gateHeld }
                 if requests > 0 { return .pairingRequested }
             }
+            if running.contains(serial) { return .alreadyRunning }
             running.insert(serial)
             return .started
         }
