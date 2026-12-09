@@ -6,8 +6,11 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
   pairing). It must build and pass its tests on Linux as well as on the Mac,
   so Apple-only imports (CoreBluetooth, UIKit, SwiftUI, BackgroundTasks,
   Security, CryptoKit) are guarded with `#if canImport(...)`.
-- `ios/App/` - the iPhone app target (XcodeGen `ios/project.yml`). It only
-  compiles with Xcode on a Mac and is kept thin over RingCore.
+- `ios/App/` - the iPhone app target (XcodeGen `ios/project.yml`), kept thin
+  over RingCore. The app itself is built with Xcode on a Mac. Its system
+  adapters (`ios/App/Sources`) are also a SwiftPM package (`ios/App/Package.swift`)
+  so that their logic builds and is tested on Linux; the parts inside
+  `#if canImport(CoreBluetooth / Security / os)` compile only with Apple's SDK.
 
 ## Swift toolchain on the Linux server
 

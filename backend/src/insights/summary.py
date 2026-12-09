@@ -56,6 +56,16 @@ class _Week:
         week = snap.series(mid, start, end)
         prev = snap.series(mid, start - timedelta(days=7), start - timedelta(days=1))
         window = snap.series(mid, start - timedelta(days=C.BASELINE_WINDOW_DAYS), start - timedelta(days=1))
+        # This baseline is built here, not by Snapshot.baseline: for a metric whose method changes with the
+        # source, values from another era than the week's last day are left out of every statistic.
+        for values, first, last in (
+            (week, start, end),
+            (prev, start - timedelta(days=7), start - timedelta(days=1)),
+            (window, start - timedelta(days=C.BASELINE_WINDOW_DAYS), start - timedelta(days=1)),
+        ):
+            mask = snap.era_mask(mid, first, last, of=end)
+            if mask is not None:
+                values[mask] = np.nan
         st = stats.window_stats(window[None, :], C.MIN_SCALE.get(mid, 0.0))
         self.n = int((~np.isnan(week)).sum())
         self.mean = nanmean(week)

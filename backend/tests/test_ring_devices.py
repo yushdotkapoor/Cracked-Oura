@@ -308,6 +308,7 @@ def test_verify_sees_a_revocation_written_by_another_process(scratch):
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff\xfe", b"[]", b'{"version": 2, "devices": {}}', b'{"version": 1, "devices": []}',
     b'{"version": 1, "devices": {"abcd1234": {"name": "x"}}}',
+    b'{"version": true, "devices": {}}', b'{"version": 1.0, "devices": {}}', b'{"version": "1", "devices": {}}',
 ])
 def test_an_unreadable_file_fails_closed_and_is_not_overwritten(scratch, content):
     device_id, token = devices.create_device("phone")
@@ -321,6 +322,93 @@ def test_an_unreadable_file_fails_closed_and_is_not_overwritten(scratch, content
     with pytest.raises(devices.DeviceFileError):
         devices.list_devices()
     assert _file(scratch).read_bytes() == content
+
+
+def _valid_entry(**changes) -> dict:
+    entry = {
+        "name": "phone", "scope": "ring", "token_sha256": "0" * 64, "cert_sha1": None,
+        "created_at": "2027-01-01T00:00:00+00:00", "first_used_at": None, "revoked_at": None,
+    }
+    entry.update(changes)
+    return entry
+
+
+@pytest.mark.parametrize("field, value", [
+    ("name", 7), ("name", None), ("name", ["phone"]),
+    ("scope", None), ("token_sha256", 0), ("created_at", None),
+    ("cert_sha1", 5), ("first_used_at", 1), ("revoked_at", False), ("revoked_at", {}),
+])
+def test_a_wrongly_typed_entry_is_a_malformed_file(scratch, field, value):
+    """A hand-edited file: every reader and writer refuses it with DeviceFileError, never another error."""
+    device_id, token = devices.create_device("phone")
+    data = _read(scratch)
+    data["devices"]["abcd1234"] = _valid_entry(**{"name": "other", field: value})
+    content = json.dumps(data).encode()
+    _file(scratch).write_bytes(content)
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
+    assert devices.verify(token, None) is None
+    with pytest.raises(devices.DeviceFileError):
+        devices.create_device("third")
+    with pytest.raises(devices.DeviceFileError):
+        devices.revoke_device("phone")
+    assert _file(scratch).read_bytes() == content
+
+
+def test_a_name_that_is_a_number_does_not_break_list_devices(scratch):
+    """
+    Two entries, one with an integer name: sorting by name used to raise TypeError, which
+    auth.request_device (it catches DeviceFileError only) would have let through.
+    """
+    devices.create_device("phone")
+    data = _read(scratch)
+    data["devices"]["abcd1234"] = _valid_entry(name=7)
+    _file(scratch).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
+
+
+def test_the_valid_entry_used_above_is_accepted(scratch):
+    """The entry the malformed-file tests start from is itself valid, so each of them tests one field."""
+    _file(scratch).write_text(json.dumps({"version": 1, "devices": {"abcd1234": _valid_entry()}}), encoding="utf-8")
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
+
+
+# --- the lock file ---------------------------------------------------------------------------------
+
+def test_a_symlink_in_place_of_the_lock_file_is_not_followed(scratch, tmp_path):
+    device_id, token = devices.create_device("phone")
+    lock = Path(str(_file(scratch)) + ".lock")
+    assert lock.is_file() and not lock.is_symlink()
+    target = tmp_path / "elsewhere" / "planted"
+    target.parent.mkdir()
+    lock.unlink()
+    lock.symlink_to(target)
+    try:
+        before = _file(scratch).read_bytes()
+        with pytest.raises(OSError) as raised:
+            devices.revoke_device("phone")
+        assert raised.value.errno == errno.ELOOP
+        with pytest.raises(OSError):
+            devices.create_device("other")
+        # The first use cannot be recorded, but the token is valid: it verifies, and nothing is created.
+        assert devices.verify(token, None) == device_id
+        assert not target.exists() and list(target.parent.iterdir()) == []
+        assert lock.is_symlink()
+        assert _file(scratch).read_bytes() == before
+    finally:
+        lock.unlink()  # the ring_env fixture removes the data files, not the lock files
+
+
+def test_the_old_private_names_still_work(scratch):
+    assert devices._file_lock is devices.file_lock
+    assert devices._write_private is devices.write_private
+    path = Path(scratch.data_dir) / "scratch-file.json"
+    with devices._file_lock(path):
+        devices._write_private(path, "{}\n")
+    assert path.read_text() == "{}\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.unlink()
+    Path(str(path) + ".lock").unlink()
 
 
 # --- list and revoke -------------------------------------------------------------------------------
@@ -424,3 +512,100 @@ def test_two_processes_lose_no_update(scratch, tmp_path):
     assert names == sorted([f"p-{i}" for i in range(50)] + [f"q-{i}" for i in range(50)])
     assert stat.S_IMODE(_file(scratch).stat().st_mode) == 0o600
     assert not [p for p in Path(scratch.data_dir).iterdir() if p.name.endswith(".tmp")]
+
+
+# --- temporary files left by a killed writer -------------------------------------------------------
+
+_STALLED_WRITER = r"""
+import os, sys, time
+from pathlib import Path
+from backend.src.ring import devices
+
+ready = Path(sys.argv[1])
+
+def stall(src, dst):
+    ready.write_text(str(src))
+    time.sleep(600)
+
+os.replace = stall
+devices.create_device("killed")
+"""
+
+
+def test_a_temporary_file_left_by_a_killed_writer_is_removed_by_the_next_write(scratch, tmp_path):
+    import signal
+
+    ready = tmp_path / "ready"
+    child = subprocess.Popen([sys.executable, "-c", _STALLED_WRITER, str(ready)], cwd=REPO_ROOT,
+                             env=_child_env(scratch), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert child.poll() is None, child.communicate()
+            assert time.monotonic() < deadline, "the writer did not reach os.replace"
+            time.sleep(0.01)
+        temp = Path(ready.read_text())
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == -signal.SIGKILL
+    assert temp.parent == Path(scratch.data_dir) and temp.exists() and "killed" in temp.read_text()
+
+    devices.create_device("phone")
+    assert not temp.exists()
+    assert [p.name for p in Path(scratch.data_dir).iterdir() if p.name.startswith(".ring_devices.json.")] == []
+    assert [d["name"] for d in devices.list_devices()] == ["phone"]
+
+
+def test_the_sweep_removes_only_regular_files_named_like_that_files_temporary_files(scratch, tmp_path):
+    data = Path(scratch.data_dir)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not ours")
+    swept = [".ring_devices.json.abcd_123.tmp", ".ring_devices.json.0123456789abcdef.tmp"]
+    kept_files = [
+        ".ring_keys.json.abcd_123.tmp",            # another file's temporary file
+        ".ring_devices.json.abc.tmp",               # not the pattern
+        ".ring_devices.json.ABCD1234.tmp",
+        ".ring_devices.json.abcd1234.tmp.bak",
+        "ring_devices.json.abcd1234.tmp",
+        ".ring_devices.json.abcd1234",
+    ]
+    for name in swept + kept_files:
+        (data / name).write_text("x")
+    link = data / ".ring_devices.json.link0000.tmp"
+    link.symlink_to(outside)
+    directory = data / ".ring_devices.json.dir00000.tmp"
+    directory.mkdir()
+    try:
+        with devices.file_lock(data / "ring_devices.json"):
+            removed = devices.remove_stale_temp_files(data / "ring_devices.json")
+        assert removed == 2
+        assert [n for n in swept if (data / n).exists()] == []
+        assert [n for n in kept_files if not (data / n).exists()] == []
+        assert link.is_symlink() and outside.read_text() == "not ours"   # neither removed nor followed
+        assert directory.is_dir()
+    finally:
+        for name in kept_files:
+            (data / name).unlink(missing_ok=True)
+        link.unlink(missing_ok=True)
+        directory.rmdir()
+
+
+# --- a failed write (review mutant D03) -------------------------------------------------------------
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_a_failed_write_removes_its_temporary_file_and_keeps_the_file(scratch, monkeypatch, failing):
+    devices.create_device("phone")
+    before = _file(scratch).read_bytes()
+
+    def broken(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, failing, broken)
+    with pytest.raises(OSError):
+        devices.create_device("other")
+    monkeypatch.undo()
+    assert [p.name for p in Path(scratch.data_dir).iterdir() if p.name.startswith(".ring_devices.json.")] == []
+    assert _file(scratch).read_bytes() == before

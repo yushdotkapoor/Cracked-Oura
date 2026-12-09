@@ -1,0 +1,33 @@
+# Cracked Oura: one encrypted backup of the data directory (deploy/backup-data.sh).
+# Started daily by cracked-oura-backup.timer. Setup, restore and checks: docs/backup.md.
+#
+# Install (from the checkout the service runs from, e.g. ~/Oura-live, as the user who owns the data):
+#   mkdir -p ~/.config/systemd/user
+#   for u in cracked-oura-backup.service cracked-oura-backup.timer; do
+#       sed "s|@REPO@|$PWD|g" deploy/systemd/$u > ~/.config/systemd/user/$u
+#   done
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cracked-oura-backup.timer
+#
+# Logs: journalctl --user -u cracked-oura-backup
+#
+# It uses the same data directory as cracked-oura.service (the default, ~/.local/share/CrackedOura,
+# unless CRACKED_OURA_DATA_DIR is set below) and this account's GnuPG keyring (~/.gnupg), which must
+# hold the owner's backup PUBLIC key. Recipient and destination are read from <data dir>/backup.conf.
+
+[Unit]
+Description=Cracked Oura encrypted backup of the data directory
+
+[Service]
+Type=oneshot
+ExecStart=@REPO@/deploy/backup-data.sh
+UMask=0077
+# A backup is background work: lowest CPU and I/O priority.
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening that works for user services (as in cracked-oura.service)
+NoNewPrivileges=true
+PrivateTmp=true
+LockPersonality=true
+RestrictSUIDSGID=true

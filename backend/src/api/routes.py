@@ -303,6 +303,9 @@ def get_schema():
                 for col in model.__table__.columns:
                     if col.name == "id":
                         continue
+                    # Which ring's decoder wrote a reading is bookkeeping, not a measurement.
+                    if col.name == "ring_id" and name in ("heart_rate", "temperature", "ring_battery"):
+                        continue
                     
                     # Naive check for JSON columns
                     is_json = False
