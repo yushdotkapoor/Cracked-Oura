@@ -3,6 +3,17 @@
 // scanning transport before the ring has been seen; the background's `retryPending` is the wizard's
 // (A23:28: the same one PairingFlow), and `.stopped(at: .syncWait)` calls the coordinator's rule-3 re-check
 // (A28 §7.11). Platform independent: OuraRingApp makes one of these and launches it.
+//
+// Two engines of one ring (a14 G-4; PA ruling on 2a): a fresh pairing's R16 drains through an engine of its
+// own, and once R12 has made the ring's entry the background makes another (`AppServices.engine`). Both
+// use `services.gate` and `services.state`, and an engine keeps nothing of a ring between sessions, so they
+// never run at once and end exactly as one engine does (WizardEngineTests: testTheTwoEnginesNeverRunAtOnce,
+// testAlternatingEnginesEndAsOneEngineDoes).
+//
+// A fresh pairing's transport (PA ruling on 2b): the flow is kept for Retry, so its transport must not stay
+// the raw scanning BLETransport once the scan has found the ring: that one is then the base of the
+// background's LinkedTransport, and a connect on the raw base skips LinkedTransport's wait for a cleanup
+// (the WP6d reviewer's R13 failure). `RoutedTransport` connects through the LinkedTransport from then on.
 
 import Foundation
 import RingCore
@@ -66,7 +77,7 @@ public final class AppScreens: @unchecked Sendable {
             (transport, ble) = (linked, linked.base)
         } else {
             let scanning = parts.central.transport(peripheralId: nil, log: parts.log)
-            (transport, ble) = (scanning, scanning)
+            (transport, ble) = (RoutedTransport(serial: serial, scanning: scanning, links: services.links, log: parts.log), scanning)
         }
         let drain = services.engine(serial: serial) ?? DrainEngine(DrainDependencies(
             transport: transport, cipher: parts.cipher, digest: parts.digest, clock: parts.clock, zone: parts.zone,
@@ -77,8 +88,55 @@ public final class AppScreens: @unchecked Sendable {
                                server: CurrentServerAPI(credentials: services.credentials, connections: parts.connections),
                                keys: parts.keychain, owner: owner, state: services.state, drain: drain,
                                notifier: parts.notifier, log: parts.log, gate: services.gate)
-        return WizardFlow(flow: flow, peripheralId: { ble.peripheralId })
+        var made = WizardFlow(flow: flow, peripheralId: { ble.peripheralId })
+        made.transport = transport
+        return made
     }
+}
+
+/// A fresh pairing's transport: each `connect()` goes through the ring's LinkedTransport once the scan has
+/// found the ring (whose base is then this same scanning transport), and through the scanning transport
+/// before that. The transport that made the current connection also gets its `disconnect()`; writes and
+/// notifications go to the base, as LinkedTransport sends them there too.
+final class RoutedTransport: RingTransport, @unchecked Sendable {
+    static let mismatchNote = "wizard: the ring's link has another transport; connecting directly"
+
+    private let serial: String
+    let scanning: BLETransport
+    private let links: BLERingLinks
+    private let log: Log
+    private let lock = NSLock()
+    private var side: RingTransport
+
+    init(serial: String, scanning: BLETransport, links: BLERingLinks, log: Log) {
+        self.serial = serial
+        self.scanning = scanning
+        self.links = links
+        self.log = log
+        side = scanning
+    }
+
+    /// The transport of the current (or last) connection.
+    var current: RingTransport { lock.withLock { side } }
+
+    func connect() async throws {
+        let next = route()
+        lock.withLock { side = next }
+        try await next.connect()
+    }
+
+    private func route() -> RingTransport {
+        guard let id = scanning.peripheralId else { return scanning }
+        let linked = links.transport(serial: serial, peripheralId: id)
+        if linked.base === scanning { return linked }
+        log.note("ble", Self.mismatchNote)
+        return scanning
+    }
+
+    func disconnect() async { await current.disconnect() }
+    func write(_ bytes: [UInt8]) async throws { try await scanning.write(bytes) }
+    func notifications() -> AsyncStream<[UInt8]> { scanning.notifications() }
+    var lastAttErrorWasInsufficientSecurity: Bool { scanning.lastAttErrorWasInsufficientSecurity }
 }
 
 /// RingCore's `ServerAPI` with the credentials in force at each call. With none, a call fails as one

@@ -94,6 +94,8 @@ extension WizardModel {
 public struct WizardFlow: Sendable {
     public let flow: PairingFlow
     public let peripheralId: @Sendable () -> String?
+    /// The flow's transport, when AppScreens made it (tests).
+    var transport: RingTransport?
 
     public init(flow: PairingFlow, peripheralId: @escaping @Sendable () -> String?) {
         self.flow = flow
