@@ -395,6 +395,24 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    func testEscapesLinkedToTheEndOfARedactionGoWithIt() {
+        // Finding F3(b): rule 2 took the `22` of `%22`, and the two escapes after it passed.
+        for (line, expected) in [
+            (#"x 9001-01-01.263767651->A0A6BFA 6708=%22\x3c\x42 ok"#, "x <redacted> ok"),
+            (#"write 2f 11 2d=%22\x3c\x42 ok"#, "write <redacted> ok"),
+            (#"key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d %9a ok"#, "key <redacted> ok"),
+            // After the other rules as well: 16 hex digits, a short frame, base64.
+            (#"key 4431967d8bacc2659743142b68391d9a\x41 ok"#, "key <redacted> ok"),
+            (#"frame 2f112d0102 \x41\x42 ok"#, "frame <redacted> ok"),
+            (#"key RDGWfYuswmWXQxQraDkdmg==, %41 ok"#, "key <redacted> ok"),
+            // Not linked: four characters or a line break between.
+            (#"frame 2f112d0102 abc\x41 ok"#, #"frame <redacted> abc\x41 ok"#),
+            ("frame 2f112d0102\n\\x41 ok", #"frame <redacted> \x41 ok"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
     func testEscapesOnSeparateLinesAreNotLinked() {
         // Rule 4 links escapes across anything but a line break; the line breaks become spaces.
         XCTAssertEqual(LogScrubber.scrub("write \\x2f\n\\x11\r\n\\x2d"), #"write \x2f \x11  \x2d"#)

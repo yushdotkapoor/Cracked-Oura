@@ -37,6 +37,7 @@
 //      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in
 //      rule 4, counting from its closing quote or up to its `b`) go with it, however few: `b'\x01'\x02`
 //      becomes `b'<redacted>'<redacted>`, and `\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
+// Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few.
 // Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
 // Kept as they are (a date or time inside a chain of 16 bytes goes with it, rule 2):
@@ -137,7 +138,10 @@ public enum LogScrubber {
                 index = end
                 continue
             }
-            if let end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
+            if var end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
+                // Escapes linked to its end go with it, however few (`... 6708=%22\x3c\x42`, whose `22`
+                // ended a chain of groups).
+                while let next = nextEscape(bytes, from: end) { end = next.end }
                 out += Array(placeholder.utf8)
                 index = end
                 continue
