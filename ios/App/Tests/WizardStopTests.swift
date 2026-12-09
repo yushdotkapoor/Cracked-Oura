@@ -79,7 +79,7 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.step, .r10)
         XCTAssertEqual(page.latchReason, reason)
         XCTAssertEqual(page.text, "The ring's sync is stopped: \(reason). " + PairingFlow.latchedStartOverToR2Text)
-        XCTAssertEqual(page.actions, [.clearStop])
+        XCTAssertEqual(page.actions, [.clearStop, .startOver])
         w.tap(.clearStop)
         XCTAssertNil(w.state.syncLatch)
         XCTAssertNil(w.model.page.latchReason)
@@ -190,11 +190,76 @@ final class WizardStopTests: XCTestCase {
                 + (flag ? PairingFlow.flagLatchedText : PairingFlow.latchedStartOverToR2Text))
             XCTAssertTrue(page.text.contains("Clear the stop on this page"))
             XCTAssertEqual(page.latchReason, reason, "the latch is on the page")
-            XCTAssertEqual(page.actions, [.clearStop])
+            XCTAssertEqual(page.actions, [.clearStop, .startOver])
             w.tap(.clearStop)
             XCTAssertNil(w.state.syncLatch)
             XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
             XCTAssertEqual(w.model.page.text, page.text)
+        }
+    }
+
+    // MARK: Start over while the latch is set
+
+    /// A28 §3.2: on a latched page where `startOver()` is allowed, "Clear the stop" and "Start over" go in
+    /// either order. Start over keeps the latch and nothing connects until it is cleared; both orders end
+    /// in the same run from where Start over leads (R1 and R2 with the flag false, R5 with it true).
+    func testOnALatchedPageStartOverAndClearTheStopGoInEitherOrder() throws {
+        // The flag false: R10's refusal (result 01) latches and clears the flag. The flag true: a cancelled
+        // latch on R10's "refused" path, whose next run stops at R9 with the latch on the page.
+        let cases: [(name: String, flag: Bool, setUp: (WizardWorld) throws -> Void)] = [
+            ("R10 refused, flag false", false, { w in w.ring.authMode = { _ in .result(0x01) } }),
+            ("R9 after a cancelled latch, flag true", true, { [unowned self] w in
+                try latched(w, reason: "authentication refused (result 02)") { wizard in
+                    wizard.installState = .refused
+                    wizard.installSentBefore = true
+                }
+            }),
+        ]
+        for c in cases {
+            var ends: [(page: WizardPage, steps: [PairingStep])] = []
+            for startOverFirst in [false, true] {
+                let context = "\(c.name), \(startOverFirst ? "Start over first" : "Clear the stop first")"
+                let w = try WizardWorld()
+                try c.setUp(w)
+                let latchedPage = w.run()
+                XCTAssertNotNil(latchedPage.latchReason, context)
+                XCTAssertEqual(latchedPage.actions, [.clearStop, .startOver], context)
+                let reason = try XCTUnwrap(w.state.syncLatch?.reason, context)
+                XCTAssertEqual(w.state.wizard?.installSentBefore, c.flag, context)
+                w.ring.authMode = { _ in .normal }
+                let runs = w.model.runsStarted
+                let connects = w.ring.connectCalls
+                let before = w.pages.count
+                let end: WizardPage
+                if startOverFirst {
+                    let done = w.tap(.startOver)
+                    XCTAssertTrue(w.drive(until: { done.isSet }), context)
+                    XCTAssertEqual(w.state.syncLatch?.reason, reason, "\(context): Start over keeps the latch")
+                    XCTAssertTrue(w.log.lines.contains("[pairing] wizard: start over"), context)
+                    XCTAssertEqual(w.model.runsStarted, runs, "\(context): no run while the latch is set")
+                    XCTAssertEqual(w.ring.connectCalls, connects, context)
+                    XCTAssertEqual(w.model.page.actions, [.clearStop], "\(context): Start over is done")
+                    XCTAssertEqual(w.model.page.text, latchedPage.text, "\(context): RingCore's text stays")
+                    end = w.run(.clearStop)
+                } else {
+                    w.run(.clearStop)
+                    XCTAssertNil(w.state.syncLatch, context)
+                    XCTAssertEqual(w.model.runsStarted, runs, "\(context): clearing alone does not run")
+                    XCTAssertEqual(w.model.page.actions, [.retry, .startOver], context)
+                    end = w.run(.startOver)
+                }
+                XCTAssertNil(w.state.syncLatch, context)
+                XCTAssertEqual(w.model.runsStarted, runs + 1, context)
+                let steps = w.pages.dropFirst(before).compactMap { [.working, .question].contains($0.kind) ? $0.step : nil }
+                // The flag false: from the first pages (R1's page, then R2); true: from R5, no R1 to R4 page.
+                XCTAssertEqual(steps.first, c.flag ? .r5 : .r1, "\(context): \(steps)")
+                XCTAssertEqual(steps.contains(.r2), !c.flag, "\(context): \(steps)")
+                ends.append((end, steps))
+                assertNoAdviceOfItsOwn(w.pages)
+            }
+            XCTAssertEqual(ends[0].page, ends[1].page, "\(c.name): the same end in either order")
+            XCTAssertEqual(ends[0].steps.reduce(into: [PairingStep]()) { if $0.last != $1 { $0.append($1) } },
+                           ends[1].steps.reduce(into: [PairingStep]()) { if $0.last != $1 { $0.append($1) } }, c.name)
         }
     }
 }

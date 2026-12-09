@@ -1,6 +1,6 @@
 // The pairing wizard's pages as data (design v3 WP6c and G1; amendment 22 item 5 as amendment 28 §7.5
 // changes it; amendment 23 §2; amendment 28 §3.2, §3.4, §7.11). Platform independent and tested on Linux;
-// the SwiftUI views (WizardViews.swift) draw `page` and pass the owner's taps to `perform`.
+// the SwiftUI views (OuraRingApp.swift) draw `page` and pass the owner's taps to `perform`.
 //
 // - Which page shows. While a run is in flight: RingCore's last page (`OwnerPromptAdapter.lastShown`) with
 //   its open question. Once `run` returned: the page of its outcome. Before the first run: the start page.
@@ -14,8 +14,10 @@
 //   in flight does nothing. The flow is made for the wizard's ring and kept; a new one is made only for
 //   another serial or after a Start over (which empties the old one's memory anyway).
 // - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
-//   sync latch is set they show its reason and offer only "Clear the stop"; "Start over" is offered only
-//   where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch (A28 §3.2).
+//   sync latch is set they show its reason and offer "Clear the stop" in place of Retry; "Start over" is
+//   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
+//   latched page in either order with "Clear the stop": a Start over keeps the latch, and the run it leads
+//   to starts once the stop is cleared (A28 §3.2).
 // - A stop is not retried by the wizard itself: WP6d's connect already waits for a background cleanup.
 // - R5 records the ring's Bluetooth identifier in the wizard state (v3 R5's `peripheral_id`; R8 and R12 need
 //   it) when bond question 1 is asked: by then R5 has connected and checked the serial.
@@ -117,8 +119,10 @@ public final class WizardModel: @unchecked Sendable {
     private var running = false
     private var runSerial: String?
     private var leaving: Leave?
-    /// The last run's outcome and its page, until the next start or Done.
-    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, page: WizardPage)?
+    /// The last run's outcome and its page, until the next start or Done. `startedOver`: Start over was
+    /// tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
+    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, page: WizardPage,
+                         startedOver: Bool)?
     private var changed: @Sendable () -> Void = {}
     /// Runs this model started (tests).
     private(set) var runsStarted = 0
@@ -204,7 +208,8 @@ public final class WizardModel: @unchecked Sendable {
     }
 
     /// The page of a run's outcome: RingCore's text, the latch while it is set, and the buttons it allows.
-    static func outcomePage(_ outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, state: AppState?) -> WizardPage {
+    static func outcomePage(_ outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, state: AppState?,
+                            startedOver: Bool = false) -> WizardPage {
         var page: WizardPage
         switch outcome {
         case .finished:
@@ -220,11 +225,12 @@ public final class WizardModel: @unchecked Sendable {
             page = WizardPage(kind: .latched, step: lastShown?.step, text: own ? lastShown?.message ?? "" : "")
             page.latchReason = state.map { $0.syncLatch?.reason } ?? reason
         }
-        if page.latchReason != nil {
-            page.buttons = [WizardPage.Button(action: .clearStop, title: "Clear the stop")]
-        } else {
-            page.buttons = [WizardPage.Button(action: .retry, title: "Retry")]
-            if startOverAllowed(state?.wizard) { page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over")) }
+        // While the latch is set nothing connects, so no Retry; Start over is allowed and keeps the latch, and
+        // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
+        let latched = page.latchReason != nil
+        page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
+        if !startedOver, startOverAllowed(state?.wizard) {
+            page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over"))
         }
         return page
     }
@@ -258,7 +264,7 @@ public final class WizardModel: @unchecked Sendable {
         case .startOver:
             await startOver()
         case .clearStop:
-            clearStop()
+            await clearStop()
         case .done:
             lock.withLock { if !running { result = nil } }
             notify()
@@ -321,7 +327,7 @@ public final class WizardModel: @unchecked Sendable {
         let shown = prompt.lastShown
         let page = Self.outcomePage(outcome, lastShown: shown, state: try? state.read())
         lock.withLock {
-            result = (serial, outcome, shown, page)
+            result = (serial, outcome, shown, page, false)
             leaving = nil
             running = false
         }
@@ -329,7 +335,8 @@ public final class WizardModel: @unchecked Sendable {
         notify()
     }
 
-    /// "Start over" (`PairingFlow.startOver()`), then a run from where it leads.
+    /// "Start over" (`PairingFlow.startOver()`), then a run from where it leads; while the latch is set, the
+    /// run waits for "Clear the stop" (run connects only once the latch is cleared).
     private func startOver() async {
         let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
             guard !running, let serial = result?.serial, let made = flow, made.serial == serial else { return nil }
@@ -345,11 +352,22 @@ public final class WizardModel: @unchecked Sendable {
         // A new flow from what the state now holds: a Start over to R2 clears the ring's identifier.
         lock.withLock { if !running { flow = nil } }
         log.note("pairing", "wizard: start over")
+        let now = try? state.read()
+        guard now?.syncLatch == nil, now != nil else {
+            lock.withLock {
+                guard !running, let done = result, done.serial == claim.serial else { return }
+                result?.startedOver = true
+                result?.page = Self.outcomePage(done.outcome, lastShown: done.lastShown, state: now, startedOver: true)
+            }
+            notify()
+            return
+        }
         await start(serial: claim.serial)
     }
 
-    /// "Clear the stop": `StateStore.clearLatch()`, then the same outcome's page without the latch.
-    private func clearStop() {
+    /// "Clear the stop": `StateStore.clearLatch()`, then the same outcome's page without the latch, or the
+    /// run of a Start over tapped while the latch was set.
+    private func clearStop() async {
         guard let done = lock.withLock({ running ? nil : result }) else { return }
         do {
             try state.clearLatch()
@@ -357,9 +375,10 @@ public final class WizardModel: @unchecked Sendable {
             log.note("pairing", "wizard: the stop could not be cleared")
             return
         }
+        log.note("pairing", "wizard: the stop was cleared")
+        if done.startedOver { return await start(serial: done.serial) }
         let page = Self.outcomePage(done.outcome, lastShown: done.lastShown, state: try? state.read())
         lock.withLock { if !running, result?.serial == done.serial { result?.page = page } }
-        log.note("pairing", "wizard: the stop was cleared")
         notify()
     }
 
