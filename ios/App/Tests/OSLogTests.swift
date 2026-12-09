@@ -143,6 +143,29 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 end"), "n <redacted> end")
     }
 
+    func testADateOrTimeInsideTheChainCountsAndGoesWithIt() {
+        // Finding F2: the last three bytes read as 12:34:56 and were kept, which left 13 groups.
+        for (line, expected) in [
+            ("key 44:1:96:d:8b:ac:2:65:97:3:14:2b:8:12:34:56 end", "key <redacted> end"),
+            ("key 44:31:96:7d:8b:ac:c2:65:97:43:14:2b:8:12:34:56 end", "key <redacted> end"),
+            ("key 44 1 96 d 8b ac 2 12:34:56 65 97 3 14 2b 8 39 end", "key <redacted> end"),
+            // A date with its time counts with each field: 9 + 4 + 3 bytes.
+            ("key 44 1 96 d 8b ac 2 65 97 2026-12-08 18:25:48 end", "key <redacted> end"),
+            // A fraction of three digits holds two bytes: 11 + 3 + 2.
+            ("key 44 1 96 d 8b ac 2 65 97 3 14 18:25:48.364 end", "key <redacted> end"),
+            // Short of 16 bytes the date or time is kept, and still ends a frame.
+            ("key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 end", "key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 end"),
+            ("write 2f 11 2d 12:34:56 ok", "write <redacted> 12:34:56 ok"),
+            ("write 2f 11 12:34:56 2d 3c ok", "write 2f 11 12:34:56 2d 3c ok"),
+            ("at 3 4 2026-12-08 18:25:48", "at 3 4 2026-12-08 18:25:48"),
+            // A UUID still ends the chain: 15 groups before it pass, and it stays.
+            ("key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab",
+             "key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
     // MARK: Rule 4, escapes (finding: `\x44\x31...` passed)
 
     func testEscapedBytesAreRedacted() {
@@ -454,7 +477,8 @@ final class OSLogTests: XCTestCase {
     func testLongLinesScrubInLinearTime() {
         let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
-                     "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-"]
+                     "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
+                     #"\x41 b'\x42' "#]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.

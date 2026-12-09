@@ -19,6 +19,8 @@
 //      as n/2 bytes rounded up, however they are grouped: the key as shown to the owner (`4431 967d ...`),
 //      byte by byte with any separator of up to three characters (`44 | 31 | ...`) and with or without a
 //      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array. So any 16 linked groups.
+//      A date or a time of day linked into the chain counts with its fields and goes with the chain
+//      (`44:1:...:8:12:34:56`); a UUID ends the chain.
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
@@ -37,7 +39,7 @@
 //      becomes `b'<redacted>'<redacted>`, and `\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
 // Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
-// Kept as they are, and never counted into a group run:
+// Kept as they are (a date or time inside a chain of 16 bytes goes with it, rule 2):
 //   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
 //     either case): the batch and session ids the app makes. A UUID of another version is 16 bytes like
 //     any other and is replaced (rule 2);
@@ -313,31 +315,62 @@ public enum LogScrubber {
         var frameEnd: Int?
         var inFrame = true
         var cursor = start
-        while let found = group(bytes, at: cursor) {
-            held += (found.digits + 1) / 2
-            lastEnd = found.end
-            if inFrame, (2 ... 8).contains(found.digits) {
-                frameGroups += 1
-                if found.digits != 2 { frameAllTwo = false }
-                frameEnd = found.end
-            } else {
+        while true {
+            let linkEnd: Int
+            // (Never at `start`: the scrub keeps a date or time found there before it looks for groups.)
+            if let kept = dateTimeEnd(bytes, from: cursor) {
+                // A date or a time of day linked into the chain counts with its fields, so that it cannot
+                // cut a key short (`44:1:...:8:12:34:56`); it is kept unless the chain makes 16 bytes.
+                // It ends a frame.
+                held += heldBytes(bytes, from: cursor, to: kept)
                 inFrame = false
+                linkEnd = kept
+            } else if let found = group(bytes, at: cursor) {
+                held += (found.digits + 1) / 2
+                if inFrame, (2 ... 8).contains(found.digits) {
+                    frameGroups += 1
+                    if found.digits != 2 { frameAllTwo = false }
+                    frameEnd = found.end
+                } else {
+                    inFrame = false
+                }
+                linkEnd = found.end
+            } else {
+                break
             }
+            lastEnd = linkEnd
             // The separator: one to three characters, none of them a letter or a digit.
-            var next = found.end
+            var next = linkEnd
             var characters = 0
             while next < bytes.count, !isWordByte(bytes[next]) {
                 if startsCharacter(bytes[next]) { characters += 1 }
                 if characters > 3 { break }
                 next += 1
             }
-            guard characters >= 1, characters <= 3, next < bytes.count, readableEnd(bytes, from: next) == nil
+            // A UUID ends the chain: it is 16 bytes on its own, and the app's ids are kept.
+            guard characters >= 1, characters <= 3, next < bytes.count, uuidEnd(bytes, from: next) == nil
             else { break }
             cursor = next
         }
         if held >= 16, let lastEnd { return lastEnd }
         if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
         return nil
+    }
+
+    /// The bytes that `bytes[start ..< end]` holds by rule 2's count, each run of hex digits a group.
+    private static func heldBytes(_ bytes: [UInt8], from start: Int, to end: Int) -> Int {
+        var held = 0
+        var index = start
+        while index < end {
+            let runEnd = min(hexRunEnd(bytes, from: index), end)
+            if runEnd > index {
+                held += (runEnd - index + 1) / 2
+                index = runEnd
+            } else {
+                index += 1
+            }
+        }
+        return held
     }
 
     /// The end of one escape (`\xHH`, `%HH`) at `start`, or nil.
