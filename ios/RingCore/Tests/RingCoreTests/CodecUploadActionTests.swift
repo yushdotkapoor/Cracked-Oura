@@ -61,8 +61,11 @@ final class CodecUploadActionTests: XCTestCase {
         XCTAssertEqual(action(429, "rate", 120), .retryAfter(seconds: 120))
         XCTAssertEqual(action(429, "byte_budget", 3600), .retryAfter(seconds: 3600))
         XCTAssertEqual(action(429, "rate", nil), .backoff)
-        XCTAssertEqual(action(429, "rate", 0), .backoff)
-        XCTAssertEqual(action(429, "rate", -5), .backoff)
+        // Z K point 3: passed through unchanged; StateStore clamps it.
+        XCTAssertEqual(action(429, "rate", 0), .retryAfter(seconds: 0))
+        XCTAssertEqual(action(429, "rate", -5), .retryAfter(seconds: -5))
+        XCTAssertEqual(action(429, "rate", 100_000), .retryAfter(seconds: 100_000))
+        XCTAssertEqual(action(429, "rate", Int.max), .retryAfter(seconds: Int.max))
     }
 
     func testRow503() {
