@@ -665,7 +665,19 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .gateHeld, "gate set and running")
         XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set")
         XCTAssertEqual(gate.beginSession(serial: a, fromPairing: true), .alreadyRunning, "fromPairing, running")
+        // A second `enterPairing()` waits for that session while the gate is set: the gate still decides.
+        let second = ResultBox<Bool>()
+        w.sim.spawn {
+            await gate.enterPairing()
+            second.set(true)
+        }
+        XCTAssertTrue(gate.pairingActive)
+        XCTAssertTrue(gate.pairingWaits)
+        XCTAssertEqual(gate.beginSession(serial: b, fromPairing: false), .gateHeld, "gate set and waiting")
+        XCTAssertEqual(gate.beginSession(serial: a, fromPairing: false), .gateHeld, "gate set, waiting, running")
         gate.endSession(serial: a)
+        w.sim.runUntil(ms: w.now + 1)
+        XCTAssertEqual(second.value, true)
         gate.leavePairing()
         XCTAssertFalse(gate.sessionRunning(serial: a))
         XCTAssertFalse(gate.sessionRunning(serial: b))
