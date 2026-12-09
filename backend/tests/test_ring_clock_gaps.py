@@ -38,6 +38,16 @@ def test_segments_with_the_same_first_unix_and_kind_are_ordered_by_first_anchor_
     assert dict(phone.placed) == {("P", 4): ("kept", 0), ("P", 8): ("kept", 1)}
 
 
+def test_segments_with_the_same_first_unix_are_ordered_by_their_first_anchors_id_not_their_last():
+    # Two boots of two anchors each, both starting at U0. By the first anchor's id [2, 9] comes first; the ids of
+    # the last anchors (9 and 6) order them the other way, so a tie-break on the last anchor shows.
+    table = clock.build_segments([R(0, U0, 2), R(1, U0, 9), R(5 * HOUR, U0, 5), R(6 * HOUR, U0 + HOUR, 6)])
+    assert [s.first_unix for s in table.segments] == [U0, U0]
+    assert shape(table) == [("R", [2, 9]), ("R", [5, 6])]
+    assert dict(table.placed) == {("R", 2): ("kept", 0), ("R", 9): ("kept", 0), ("R", 5): ("kept", 1),
+                                  ("R", 6): ("kept", 1)}
+
+
 def test_segments_are_ordered_by_their_first_anchor_not_their_last():
     # A ring segment from U0 to U0 + 10 h, and a phone anchor 4 h late against it (not absorbed) at U0 + 5 h: the
     # ring segment starts first and ends last. Ordered by the first anchor it comes first.

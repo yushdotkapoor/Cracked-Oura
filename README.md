@@ -119,6 +119,10 @@ Run the backend tests from the repository root:
 ```bash
 backend/venv/bin/python -m pytest backend/tests
 ```
+One migrations test reads `backend/src/models.py` at an earlier commit, so it needs git and the repository's history; without them (a source archive, a shallow clone) it fails. To skip that one test on purpose, set `CRACKED_OURA_ALLOW_NO_GIT=1`:
+```bash
+CRACKED_OURA_ALLOW_NO_GIT=1 backend/venv/bin/python -m pytest backend/tests
+```
 
 ### Build for Production
 To create a standalone application installer:
