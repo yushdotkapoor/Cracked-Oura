@@ -100,8 +100,8 @@ export interface RingObject {
      * other than 0x42, the clock record of every sync (amendment 19 S). The 36-hour warning comes from
      * this field alone. Null: no such batch yet. Absent: a server older than the field; no warning.
      *
-     * (`last_record_utc_ms`, which servers on main still send, was withdrawn by amendment 17 S and is
-     * not read.)
+     * (`last_record_utc_ms`, withdrawn by amendment 17 S, is not read; only servers older than this
+     * field still send it.)
      */
     last_new_records_received_ms?: number | null;
     /** Oura readings stored after this ring's start (and before its end). */

@@ -1,33 +1,33 @@
 {
     "contract": 1,
     "role": "scratch",
-    "server_time_ms": 1796783742225,
+    "server_time_ms": 1796805193430,
     "rings": [
         {
             "serial": "SYNTHETIC0001",
             "hardware_id": "synthetic-hw",
             "firmware": "0.0.1-synthetic",
             "state": "registered",
-            "registered_at_ms": 1796783741569,
-            "cutover_at": "2026-12-09T02:35:41",
-            "cutover_utc_ms": 1796783741569,
+            "registered_at_ms": 1796805192874,
+            "cutover_at": "2026-12-09T08:33:12",
+            "cutover_utc_ms": 1796805192874,
             "cutover_clamped_from_ms": null,
             "end_at": null,
             "end_utc_ms": null,
             "battery": {
-                "percent": 82,
-                "at_ms": 1796370027074
+                "percent": 70,
+                "at_ms": 1796715627074
             },
-            "records_total": 13516,
-            "resume_cursor_ms": 157241963,
+            "records_total": 15906,
+            "resume_cursor_ms": 200441963,
             "last_upload": {
-                "at_ms": 1796783742175,
+                "at_ms": 1796805193389,
                 "device": "phone",
                 "records": 0
             },
+            "last_new_records_received_ms": 1796805193348,
             "last_record_local": null,
-            "last_record_utc_ms": null,
-            "records_24h": 13516,
+            "records_24h": 15906,
             "volume_warning": false,
             "export_rows_after_cutover": 0,
             "decode": {
@@ -66,10 +66,10 @@
     },
     "devices": [
         {
-            "id": "d7b2ef27",
+            "id": "0a27accd",
             "name": "phone",
-            "created_at": "2026-12-09T02:35:25+00:00",
-            "first_used_at": "2026-12-09T02:35:41+00:00",
+            "created_at": "2026-12-09T08:33:10+00:00",
+            "first_used_at": "2026-12-09T08:33:12+00:00",
             "revoked": false
         }
     ]
