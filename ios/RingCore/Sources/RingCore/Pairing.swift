@@ -21,8 +21,10 @@
 // Our key may be on the ring once an install of this wizard was sent (`install_sent_before`, amendment 25 as
 // amendment 28 changes it). While the flag is true a `.keyed` probe at R6 or R8 does not stop: the
 // acknowledgement is inferred and R10 authenticates once, without R7 or R8's server checks; "Start over"
-// leads to R5. Only a result 01 or 03 (after the block, or refusing the nonce request) clears the flag; it
-// latches and sets "refused", and Start over then leads to R2.
+// leads to R5; a "no" to bond question 1 goes on to R6 (R7 still precedes every install); and no page or
+// stop advises a reset or Forget This Device (§3.2's text replaces such advice). Only a result 01 or 03
+// (after the block, or refusing the nonce request) clears the flag; it latches and sets "refused", and Start
+// over then leads to R2.
 //
 // The wizard sends every command through its own `CommandSender` with `SendContext(inPairing: true, wizard:)`
 // carrying the wizard state as last committed, so the Allowlist checks each install and authentication frame
