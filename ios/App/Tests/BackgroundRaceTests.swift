@@ -253,6 +253,25 @@ final class BackgroundRaceTests: XCTestCase {
         await waitUntil("the old pending connect's cleanup") { log.all.contains("background: stale connect ended") }
     }
 
+    /// Only a cancelled pending connect is waited for: with a live one (not reachable while the gate cancels
+    /// every pending connect before the wizard runs) the owner's connect fails at once, as before.
+    func testAnOwnersConnectDoesNotWaitForALivePendingConnect() async throws {
+        let driver = FakeDriver(), clock = SteppedClock(BackgroundWorld.start)
+        let links = BLERingLinks(central: BLECentral(driver: driver), log: RecordingLog(), clock: clock)
+        let id = BackgroundLinksTests.ringA
+        let transport = links.transport(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id)
+        await waitUntil("the pending connect to start") { driver.starts.count == 1 }
+        let owner = Task { try await transport.connect() }
+        do {
+            try await value(of: owner, "the owner's connect")
+            XCTFail("connected")
+        } catch BLEError.busy {}
+        XCTAssertEqual(transport.waitingForPendingConnects, 0)
+        XCTAssertEqual(links.pending, ["RINGA"], "the live pending connect is left")
+        links.cancel(serial: "RINGA")
+    }
+
     /// A pending connect that completed and was cancelled before its LinkedTransport saw it: the old link is
     /// up, its cleanup is paused (until `log.resume`).
     private func staleLinkStillUp() async throws
