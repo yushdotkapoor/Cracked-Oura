@@ -233,6 +233,59 @@ final class DrainGateTests: XCTestCase {
         if case .skipped = returned { XCTFail("the engine is not free again") }
     }
 
+    /// T G-5 rule 1 (ORDER 4 ruling 3): each refusal by `beginSession`, and the engine's own one-session-at-a-
+    /// time skip, returns `.skipped` with its reason, makes 0 transport calls and changes no state of that
+    /// ring. The refused call's engine has its own counting transport, except for the engine's own skip,
+    /// whose engine is busy with a session blocked on a slow fetch: no call happens in that instant.
+    func testEveryRefusalAndTheEnginesSkipMakeNoTransportCall() {
+        let other = "RING0002"
+        for refusal in ["gateHeld", "pairingWaits", "alreadyRunning (gate)", "alreadyRunning (engine)"] {
+            let w = DrainWorld()
+            w.ring.add(400)
+            let b = w.addRing(serial: other)
+            b.add(400)
+            let calls = CallList()
+            let tagged = TaggedTransport(w.ring, tag: "refused") { _, c in calls.append(c) }
+            var refused = w.engine(transport: tagged)
+            var serial = w.serial
+            switch refusal {
+            case "gateHeld":
+                w.enterPairing()
+            case "pairingWaits":
+                // Ring B's session runs, and an `enterPairing()` call waits for it.
+                b.fetchMode = { _, _ in .slow(ms: 1000) }
+                let engineB = w.engine(transport: b)
+                w.sim.spawn { _ = await engineB.runSession(serial: other) }
+                w.sim.runUntil(ms: w.now + 10_000)
+                _ = ask(w)
+            case "alreadyRunning (gate)":
+                // Another engine runs a session of this ring.
+                w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+                let first = w.engine(transport: w.ring), mine = w.serial
+                w.sim.spawn { _ = await first.runSession(serial: mine) }
+                w.sim.runUntil(ms: w.now + 10_000)
+            default:
+                // The refused engine itself runs a session of this ring; it is asked for ring B.
+                w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+                refused = w.engine
+                serial = other
+                let busy = w.engine, mine = w.serial
+                w.sim.spawn { _ = await busy.runSession(serial: mine) }
+                w.sim.runUntil(ms: w.now + 10_000)
+            }
+            let before = w.state.rings[serial], callsBefore = w.ring.totalCalls + b.totalCalls
+            let outcome = ResultBox<SessionOutcome>()
+            let engine = refused, asked = serial
+            w.sim.spawn { outcome.set(await engine.runSession(serial: asked)) }
+            let reason: SkipReason = refusal == "gateHeld" ? .gateHeld : refusal == "pairingWaits" ? .pairingWaits : .alreadyRunning
+            XCTAssertEqual(outcome.value, .skipped(reason), refusal)
+            XCTAssertEqual(calls.all, [], refusal)
+            XCTAssertEqual(w.ring.totalCalls + b.totalCalls, callsBefore, refusal)
+            XCTAssertEqual(w.state.rings[serial], before, "no state change; " + refusal)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+        }
+    }
+
     /// A retry of R16 calls `enterPairing()` again after `leavePairing()`: it waits for a background
     /// session that started in between, then the wizard's session runs.
     func testARetryOfR16WaitsForABackgroundSession() {
