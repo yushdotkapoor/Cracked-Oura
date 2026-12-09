@@ -27,7 +27,7 @@ final class PairingInstallTests: XCTestCase {
             XCTAssertEqual(w.ring.auths, 1, "\(name): R10 authenticates once")
             XCTAssertEqual(w.ring.probes, 3, "\(name): R6, R8, and the probe after the lost install")
             XCTAssertEqual(w.trace.count(prefix: "wizard: connect"), 3, "\(name): the probe ran on a new connection")
-            XCTAssertEqual(Array(w.owner.shown.suffix(3)), [.r9, .r9, .r10], name)
+            XCTAssertEqual(Array(w.owner.shown.suffix(4)), [.r9, .r9, .r10, .r10], "\(name): R10's page, then the latch's")
             let wz = w.wizard!
             XCTAssertTrue(wz.installAckInferred, name)
             XCTAssertEqual(wz.installState, .refused, "\(name): a failed R10 leaves nothing to authenticate (Start over leads to R2)")
@@ -36,11 +36,13 @@ final class PairingInstallTests: XCTestCase {
             XCTAssertEqual(w.notifier.kinds, ["sync_latch"], name)
             XCTAssertNil(w.state.rings[w.serial], name)
 
+            // A result 01 cleared `install_sent_before`; 02 kept it, so §3.2's latched form replaces the reset advice.
+            let text = result == 0x01 ? PairingFlow.refusedText : PairingFlow.flagLatchedText
             let calls = w.ring.totalCalls
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): nothing is sent after the latch")
             w.relaunch()
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): nor after a relaunch")
         }
     }
@@ -226,14 +228,14 @@ final class PairingInstallTests: XCTestCase {
         for (name, mode) in cases {
             let w = PairingWorld()
             w.ring.installMode = { _ in mode }
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText), name)
             XCTAssertEqual(w.wizard?.installState, .refused, name)
             XCTAssertEqual(w.wizard?.installAttempts, 1, name)
             XCTAssertEqual(w.ring.writes.auths, 0, name)
             XCTAssertFalse(w.ring.writes.contains(Frames.nonce), "\(name): no nonce request")
             let calls = w.ring.totalCalls
             w.relaunch()
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): the ring is not touched again")
             XCTAssertNil(w.state.syncLatch, name)
         }

@@ -133,6 +133,14 @@ public final class PairingFlow: @unchecked Sendable {
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
     static let notResetBeforeInstallText = "Nothing has been changed on the ring."
+    /// Amendment 28 §3.2: what a page or stop says, while `install_sent_before` is true, where the text in force
+    /// would advise a reset or Forget This Device, or say that nothing has been changed on the ring.
+    static let flagText = "This app has sent its key to the ring, so the ring may hold it now. Do not reset the ring in the Oura app and do not use Forget This Device. Tap Start over: the app connects again and checks once which key the ring holds."
+    /// §3.2's form on a stop that set the sync latch where Start over is allowed (R10, `"refused"`).
+    static let flagLatchedText = "This app has sent its key to the ring, so the ring may hold it now. Do not reset the ring in the Oura app and do not use Forget This Device. Clear the stop on this page, then tap Start over: the app connects again and checks once which key the ring holds."
+    /// The advice §3.2 forbids while the flag is true (its test 4's phrases, and "nothing has been changed").
+    static let resetAdvice = ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app",
+                              "Forget This Device", "forget the ring", "Nothing has been changed"]
     /// Amendment 17 G-5 rule 8: shown while `enterPairing()` waits for a running session, with step `syncWait`
     /// (amendment 22 item 5); the app tells the page by that step.
     public static let finishingSyncText = "Finishing a sync with your ring…"
@@ -1049,7 +1057,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// R17: the closing page, then the wizard is cleared.
     private func r17(_ serial: String) async throws -> PairingOutcome {
         leaveGate()
-        try await show(.r17, "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access, or it may set the ring up again with its own key.")
+        try await show(.r17, "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own.")
         try commit(at: .r17) { s in
             if s.wizard?.serial == serial { s.wizard = nil }
         }
@@ -1122,8 +1130,8 @@ public final class PairingFlow: @unchecked Sendable {
         let p = nonceFrame.payload
         if p.count == 2, p[0] == 0x2f, p[1] != 0x00 {
             log.note("pairing", "\(step.rawValue) nonce request refused (2f 02 2f \(Self.hexByte(p[1])))")
-            throw latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
-                        refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1]))
+            throw try await latchPage(latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
+                                            refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1])), at: step)
         }
         guard p.count == 16, p[0] == 0x2c else {
             log.note("pairing", "\(step.rawValue) nonce request: a reply of \(p.count) bytes, no nonce")
@@ -1142,8 +1150,8 @@ public final class PairingFlow: @unchecked Sendable {
         let result = frame.payload[1]
         guard result == 0x00 else {
             log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
-            throw latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))", refuseInstall: step == .r10,
-                        clearInstallSentBefore: Self.clearsTheFlag(result))
+            throw try await latchPage(latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))",
+                                            refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(result)), at: step)
         }
         if try wizard(serial, at: step).authNoResult != 0 {
             try updateWizard(serial, at: step) { $0.authNoResult = 0 }
@@ -1523,12 +1531,39 @@ public final class PairingFlow: @unchecked Sendable {
     // MARK: Helpers
 
     private func stop(_ step: PairingStep, _ reason: String) -> Halt {
-        Halt(.stopped(at: step, reason: reason))
+        Halt(.stopped(at: step, reason: withoutResetAdvice(reason)))
     }
 
     /// A stop right after a connection scope ended (its `disconnect()` is this exit's).
     private func stopAfterLink(_ step: PairingStep, _ reason: String) -> Halt {
-        Halt(.stopped(at: step, reason: reason), linkClosed: true)
+        Halt(.stopped(at: step, reason: withoutResetAdvice(reason)), linkClosed: true)
+    }
+
+    /// Amendment 28 §3.2: while `install_sent_before` is true, a stop text that advises a reset or Forget This
+    /// Device, or says nothing has been changed, reads `flagText` instead as a whole (`flagLatchedText` while
+    /// the sync latch is set). R12's failure text, which says "Do not use Forget This Device", stays. A state
+    /// that cannot be read counts as the flag true: no reset advice when in doubt.
+    private func withoutResetAdvice(_ text: String) -> String {
+        guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: text.contains) else { return text }
+        guard let s = try? state.read() else { return Self.flagText }
+        guard s.wizard?.installSentBefore == true else { return text }
+        return s.syncLatch == nil ? Self.flagText : Self.flagLatchedText
+    }
+
+    /// The page of a latch that a result other than 00, or a refused nonce request, set at R10, R12 or R13
+    /// (amendment 28 §3.2): the latch's reason, then at R10 with `"refused"` the Start over advice (§3.2's
+    /// latched form while the flag is kept; a1:390's text once a result 01 or 03 cleared it), and at R12 or
+    /// R13 R12's failure text (v3:1000), which offers no Start over: `startOver()` is refused there.
+    private func latchPage(_ halt: Halt, at step: PairingStep) async throws -> Halt {
+        guard case .latched(let reason) = halt.outcome, let w = try current(at: step).wizard else { return halt }
+        let advice: String
+        switch step {
+        case .r10 where w.installState == .refused: advice = w.installSentBefore ? Self.flagLatchedText : Self.startOverToR2Text
+        case .r12, .r13: advice = Self.reconnectFailureText
+        default: return halt
+        }
+        try await show(step, "The ring's sync is stopped: \(reason). " + advice)
+        return halt
     }
 
     /// 32 hex characters, upper or lower case, with any spaces or dashes between them.

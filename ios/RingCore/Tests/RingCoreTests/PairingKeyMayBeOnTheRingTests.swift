@@ -38,6 +38,90 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         XCTAssertEqual(atR11.value?.wizard?.installAckInferred, true)
     }
 
+    // MARK: §3.2
+
+    /// §3 test 3, the common case: a ring keyed by another host refuses our first install with `25 01 02` →
+    /// "refused", the flag true, §3.2's text. Start over → R5 (no R1 to R4); R6 `.keyed` → exactly one
+    /// authentication; result 01 → latch, "refused", the flag false, and the latch's page gives a1:390's text.
+    /// `clearLatch`, Start over → R2; a new run whose R6 answers `.keyed` stops and writes no block.
+    func testAForeignKeyCostsOneResultThenStartOverLeadsToR2() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { _ in .status(0x02) }
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.installSentBefore, true)
+        w.ring.key = Self.foreign   // the other host's key, behind the refusal
+
+        try w.flow.startOver()
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true, "to R5")
+        let from = w.owner.shown.count
+        XCTAssertEqual(w.run(), .latched(reason: "authentication refused (result 01)"))
+        XCTAssertFalse(w.owner.shown.dropFirst(from).contains { [.r1, .r2, .r3, .r4].contains($0) })
+        XCTAssertEqual(w.ring.auths, 1)
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.installSentBefore, false)
+        XCTAssertEqual(w.owner.pages.last?.step, .r10)
+        XCTAssertEqual(w.owner.pages.last?.message,
+                       "The ring's sync is stopped: authentication refused (result 01). " + PairingFlow.startOverToR2Text)
+
+        try w.store.clearLatch()
+        try w.flow.startOver()
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "to R2")
+        XCTAssertEqual(w.run(), .stopped(at: .r6, reason: PairingFlow.keyedText))
+        XCTAssertEqual(w.ring.writes.auths, 1, "no second block")
+        XCTAssertEqual(w.ring.installs, 1)
+    }
+
+    /// §3 test 3 with R10's nonce request answered `2f 02 2f 03` in place of the result 01 (§4.4): latch,
+    /// "refused", the flag false, no `2f 11 2d` written; `clearLatch`, Start over → R2.
+    func testAForeignKeysNonceRefusal03ClearsTheFlagAndStartOverLeadsToR2() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { _ in .status(0x02) }
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
+        w.ring.key = Self.foreign
+        w.ring.nonceAnswer = { _ in .status(0x03) }
+        try w.flow.startOver()
+        XCTAssertEqual(w.run(), .latched(reason: "the ring refused the nonce request (2f 02 2f 03)"))
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.installSentBefore, false)
+        XCTAssertEqual(w.ring.writes.auths, 0, "no 2f 11 2d")
+        try w.store.clearLatch()
+        try w.flow.startOver()
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "to R2")
+    }
+
+    /// Resume order item 4 (§3.2's R12/R13 point; §3 test 4 does not catch it): the latched-stop page at R12
+    /// or R13 shows the latch's reason with R12's failure text (v3:1000) and never mentions Start over, which
+    /// is refused there. For a byte that keeps the flag (02) and one that clears it (01), after the block and
+    /// as the nonce request's refusal.
+    func testTheR12AndR13LatchedPageNeverOffersStartOver() {
+        for byte: UInt8 in [0x01, 0x02] {
+            for nonce in [false, true] {
+                for step in [PairingStep.r12, .r13] {
+                    let name = "\(step.rawValue), \(nonce ? "nonce refused" : "result") \(PairingFlow.hexByte(byte))"
+                    let w = PairingWorld()
+                    if step == .r13 { w.crash(at: .r14) }
+                    let n = step == .r12 ? 2 : 3   // R10 is the 1st; R13 authenticates only on a resume (v3:996)
+                    if nonce {
+                        w.ring.nonceAnswer = { $0 == n ? .status(byte) : nil }
+                    } else {
+                        w.ring.authMode = { $0 == n ? .result(byte) : .normal }
+                    }
+                    guard case .latched = w.run() else {
+                        XCTFail("\(name): no latch")
+                        continue
+                    }
+                    XCTAssertEqual(w.log.count(containing: "latched at \(step.rawValue)"), 1, name)
+                    XCTAssertEqual(w.owner.pages.last?.step, step, name)
+                    XCTAssertEqual(w.owner.pages.last.map { $0.message.hasSuffix(PairingFlow.reconnectFailureText) }, true, name)
+                    XCTAssertFalse(w.owner.pages.contains { $0.message.contains("Start over") }, name)
+                    XCTAssertEqual(w.wizard?.installState, .acked, name)
+                    XCTAssertThrowsError(try w.flow.startOver(), name)
+                }
+            }
+        }
+    }
+
     // MARK: §4
 
     /// §4 test 1, B-2's schedule: install 1 is stored late, install 2 is acked but not kept; R10 is answered
@@ -51,6 +135,8 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         XCTAssertEqual(w.run(), .latched(reason: "authentication refused (result 02)"))
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.installSentBefore, true)
+        XCTAssertEqual(w.owner.pages.last?.message, "The ring's sync is stopped: authentication refused (result 02). " + PairingFlow.flagLatchedText,
+                       "§3.2's latched form")
 
         w.ring.key = w.key   // install 1 lands
         try w.store.clearLatch()

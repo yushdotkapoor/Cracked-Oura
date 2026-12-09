@@ -518,6 +518,11 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
     private(set) var frozen: PairingStep?
     /// Called at each page, before it returns.
     var onShow: ((PairingStep) -> Void)?
+    /// Whether the stored wizard's `install_sent_before` is true now (A28 §3 test 4).
+    var flagNow: () -> Bool = { false }
+    private var _pagesWhileFlag: [String] = []
+    /// The text of every page shown while the flag was true.
+    var pagesWhileFlag: [String] { lock.withLock { _pagesWhileFlag } }
     /// Each answer takes this long, on `clock` (the interleaving test).
     var thinkMs: (() -> UInt64)?
     /// The page of this step stays open this long, on `clock`, before `show` returns.
@@ -540,6 +545,7 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
             _messages[step] = message
             _pages.append((step, message))
         }
+        if flagNow() { lock.withLock { _pagesWhileFlag.append(message) } }
         // The page shown while enterPairing() waits (a17 G-5 rule 8, a22 item 5) is traced by name.
         trace.add(step == .syncWait ? "show waiting" : "show \(step.rawValue)")
         onShow?(step)
@@ -645,6 +651,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
             }
         }
         ring.flagSetNow = { [unowned self] in self.wizard?.installSentBefore == true }
+        owner.flagNow = ring.flagSetNow
     }
 
     private static func makeEngine(transport: RingTransport, sim: Sim, store: StateStore, gate: SessionGate, zone: SimZone,
@@ -714,7 +721,19 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
             return .stopped(at: .p1, reason: "deadlock")
         }
         checkAfterRun(file: file, line: line)
+        if case .stopped(_, let reason) = outcome, wizard?.installSentBefore == true {
+            XCTAssertFalse(Self.advisesAReset(reason), "A28 §3.2: a stop advises a reset while the flag is true: \(reason)",
+                           file: file, line: line)
+        }
         return outcome
+    }
+
+    /// A28 §3 test 4: a text that is neither §3.2's text (either form) nor R12's failure text (v3:1000), and
+    /// holds one of the phrases §3.2 forbids while `install_sent_before` is true.
+    static func advisesAReset(_ text: String) -> Bool {
+        if [PairingFlow.flagText, PairingFlow.flagLatchedText, PairingFlow.reconnectFailureText].contains(where: text.contains) { return false }
+        return ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app", "Forget This Device",
+                "forget the ring", "Nothing has been changed"].contains(where: text.contains)
     }
 
     /// Runs `flow.run` until the owner sees `step` (where the app is then killed), then launches again.
@@ -774,6 +793,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         XCTAssertFalse(gate.pairingActive, "the gate is still set after run", file: file, line: line)
         XCTAssertEqual(sim.clock.sleeping, 0, "a task still sleeps after run", file: file, line: line)
         assertNoKeyFrameBeforeInstall(file: file, line: line)
+        XCTAssertEqual(owner.pagesWhileFlag.filter(Self.advisesAReset), [], "A28 §3.2: a page advises a reset while the flag is true",
+                       file: file, line: line)
     }
 
     /// No frame derived from the key (the authentication block) is written before the first install frame.

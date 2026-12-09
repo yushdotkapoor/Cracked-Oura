@@ -35,7 +35,7 @@ final class PairingRecoveryTests: XCTestCase {
     func testStartOverAfterARefusedInstallGoesToR5WhileTheFlagIsTrue() {
         let w = PairingWorld()
         w.ring.installMode = { n in n == 1 ? .status(0x01) : .ack }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
         XCTAssertEqual(w.wizard?.installSentBefore, true)
         XCTAssertNoThrow(try w.flow.startOver())
         XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)

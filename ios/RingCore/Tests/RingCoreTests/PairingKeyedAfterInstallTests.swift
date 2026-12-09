@@ -120,7 +120,7 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
         let w = PairingWorld()
         w.ring.installMode = { _ in .silent }
         w.ring.probeAnswer = { (3 ... 5).contains($0) ? .status(0x02) : nil }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.ring.probes, 5)
         XCTAssertEqual(w.ring.auths, 0)
@@ -136,7 +136,7 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
         for (name, mode, probes) in cases {
             let w = PairingWorld()
             w.ring.installMode = mode
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText), name)
             XCTAssertEqual(w.wizard?.installState, .refused, name)
             XCTAssertEqual(w.ring.probes, probes, "\(name): none after the refusal")
             XCTAssertEqual(w.ring.auths, 0, name)
