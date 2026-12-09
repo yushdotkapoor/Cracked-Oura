@@ -319,6 +319,36 @@ final class PairingGateTests: XCTestCase {
         XCTAssertTrue(w.server.calls.isEmpty)
     }
 
+    /// A28 §7.5: leaving the waiting page of a Retry of R16 returns `.stopped(at: .syncWait, …)` with the
+    /// text "You left while a sync was finishing. Nothing more was sent to the ring.", without
+    /// `leavePairing()`; the wizard stays open for the next Retry.
+    func testLeavingTheWaitingPageOfARetryOfR16() {
+        let w = PairingWorld()
+        w.ring.dropOnFetch = { $0 == 1 }
+        guard case .stopped(.r16, _) = w.run() else { return XCTFail() }
+        w.ring.latencyMs = 300
+        let (bg, _) = w.backgroundEngine(w.ring, tag: "bg-A")
+        let bgOutcome = ResultBox<SessionOutcome>()
+        let serial = w.serial
+        w.sim.spawn { bgOutcome.set(await bg.runSession(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { w.ring.connected }))
+        let pages = w.owner.pages.count
+        let left = w.log.count(containing: "left the gate")
+        let flow = w.flow
+        let ended = ResultBox<PairingOutcome>()
+        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { w.owner.pages.count > pages }))
+        XCTAssertEqual(w.owner.pages.last?.step, .syncWait)
+        task.cancel()
+        w.sim.executor.runUntilIdle()
+        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: "You left while a sync was finishing. Nothing more was sent to the ring."))
+        XCTAssertEqual(w.log.count(containing: "left the gate"), left, "no leavePairing()")
+        XCTAssertFalse(w.gate.pairingActive)
+        XCTAssertFalse(w.gate.pairingWaits)
+        XCTAssertTrue(w.advance(until: { bgOutcome.value != nil }))
+        XCTAssertNotNil(w.wizard, "the wizard stays open for Retry")
+    }
+
     /// a17 G-5 rule 6, test line "exit between R5 and R15 makes one disconnect()": every stop while the wizard
     /// holds the connection makes exactly one `disconnect()` after the last connect or page: the end of the
     /// scope it leaves (inside a connection, or right after a failed connect), or one call of its own between

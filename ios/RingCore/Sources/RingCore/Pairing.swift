@@ -144,8 +144,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// Amendment 17 G-5 rule 8: shown while `enterPairing()` waits for a running session, with step `syncWait`
     /// (amendment 22 item 5); the app tells the page by that step.
     public static let finishingSyncText = "Finishing a sync with your ring…"
-    /// The outcome's text when the owner left the waiting page: `.stopped(at: .syncWait, …)`.
-    static let leftText = "The pairing was left before it started. Nothing was sent to the ring."
+    /// The outcome's text when the owner left the waiting page: `.stopped(at: .syncWait, …)`, at the start of
+    /// `run` and before a Retry of R16 (amendment 28 §7.5).
+    static let leftText = "You left while a sync was finishing. Nothing more was sent to the ring."
     /// A28 §7.10: the stop after the run's task was cancelled once the gate was entered.
     static let interruptedText = "The pairing was interrupted. Tap Retry to go on."
 
