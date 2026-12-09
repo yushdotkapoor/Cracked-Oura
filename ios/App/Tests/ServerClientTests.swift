@@ -287,42 +287,69 @@ final class ServerClientTests: XCTestCase {
 
     // MARK: The server address
 
+    /// The rules of main's backend/src/cli.py `_base_url` (BundleCLICrossCheckTests compares the two over
+    /// thousands of addresses; these are the cases worth reading).
     func testServerAddressesThatAreAccepted() {
-        let cases: [(String, String, Int, String)] = [
-            ("https://ring.example.test:27443", "ring.example.test", 27443, "ring.example.test:27443"),
-            ("https://Ring.Example.TEST", "ring.example.test", 443, "ring.example.test"),
-            ("https://10.0.0.5:8443", "10.0.0.5", 8443, "10.0.0.5:8443"),
-            ("https://[::1]:8443", "::1", 8443, "[::1]:8443"),
-            ("https://[FE80::1]", "fe80::1", 443, "[fe80::1]"),
-            ("https://host:08443", "host", 8443, "host:8443"),
-            ("https://a-b.c:1", "a-b.c", 1, "a-b.c:1"),
-            ("https://h:65535", "h", 65535, "h:65535"),
+        let cases: [(String, String, String, Int, String)] = [
+            ("https://ring.example.test:27443", "https://ring.example.test:27443", "ring.example.test", 27443,
+             "ring.example.test:27443"),
+            ("https://Ring.Example.TEST", "https://Ring.Example.TEST", "ring.example.test", 443, "ring.example.test"),
+            ("HTTPS://h/", "https://h", "h", 443, "h"),
+            ("hTTps://h:8443/", "https://h:8443", "h", 8443, "h:8443"),
+            ("https://10.0.0.5:8443", "https://10.0.0.5:8443", "10.0.0.5", 8443, "10.0.0.5:8443"),
+            ("https://0.0.0.0", "https://0.0.0.0", "0.0.0.0", 443, "0.0.0.0"),
+            ("https://1.2.3.4a", "https://1.2.3.4a", "1.2.3.4a", 443, "1.2.3.4a"),
+            ("https://[::1]:8443", "https://[::1]:8443", "::1", 8443, "[::1]:8443"),
+            ("https://[FE80::1]", "https://[FE80::1]", "fe80::1", 443, "[fe80::1]"),
+            ("https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.4]", "::ffff:1.2.3.4", 443, "[::ffff:1.2.3.4]"),
+            ("https://a-b.c:1", "https://a-b.c:1", "a-b.c", 1, "a-b.c:1"),
+            ("https://h:65535", "https://h:65535", "h", 65535, "h:65535"),
         ]
-        for (text, host, port, display) in cases {
+        for (text, baseURL, host, port, display) in cases {
             let address = ServerAddress.parse(text)
+            XCTAssertEqual(address?.baseURL, baseURL, text)
             XCTAssertEqual(address?.host, host, text)
             XCTAssertEqual(address?.port, port, text)
             XCTAssertEqual(address?.displayHost, display, text)
-            XCTAssertEqual(address?.baseURL, text, text)
         }
         XCTAssertEqual(ServerAddress.parse("https://[::1]:8443")?.url(path: "/api/ring/v1/status")?.absoluteString,
                        "https://[::1]:8443/api/ring/v1/status")
         XCTAssertEqual(ServerAddress.parse("https://Ring.Example.TEST")?.url(path: "/x")?.absoluteString,
                        "https://ring.example.test:443/x")
+        let name253 = Array(repeating: String(repeating: "a", count: 63), count: 3).joined(separator: ".") + "."
+            + String(repeating: "b", count: 61)
+        XCTAssertNotNil(ServerAddress.parse("https://" + name253))
+        XCTAssertNil(ServerAddress.parse("https://" + name253 + "c"))
     }
 
     func testServerAddressesThatAreRefused() {
         let label64 = String(repeating: "a", count: 64)
-        for text in ["", "http://h", "HTTPS://h", "Https://h", "https://", "https:/h", "https//h", "ftp://h", "https://h/",
-                     "https://h:8443/", "https://h/path", "https://user@h", "https://user:pw@h", "https://h?x=1",
-                     "https://h#f", "https://h:0", "https://h:65536", "https://h:123456", "https://h:", "https://h:abc",
-                     "https://h:+1", "https://h:-1", "https://-h", "https://h-", "https://a..b", "https://.h", "https://h.",
-                     "https://h_x", "https://h%20", " https://h", "https://h ", "https://h\n", "https://hé",
+        for text in ["", "http://h", "https://", "https:/h", "https//h", "ftp://h", "https:://h", " https://h",
+                     "https://h//", "https://h/path", "https://user@h", "https://user:pw@h", "https://h?x=1", "https://h#f",
+                     "https://h:0", "https://h:08443", "https://h:65536", "https://h:123456", "https://h:", "https://h:abc",
+                     "https://h:+1", "https://h:-1", "https://-h", "https://h-", "https://a..b", "https://.h",
+                     "https://h.", "https://h_x", "https://h%20", "https://h ", "https://h\n", "https://hé",
+                     "https://01.2.3.4", "https://1.2.3", "https://256.1.1.1", "https://123",
                      "https://[::1", "https://[::1]x", "https://[zz::1]", "https://[]", "https://[1.2.3.4]",
+                     "https://[fe80::1%en0]", "https://[1::2::3]", "https://[::ffff:1.2.3.04]", "https://::1",
                      "https://\(label64).test", "https://h:8443:1", "https://h\\x",
                      "https://" + String(repeating: "a.", count: 1100) + "a"] {
             XCTAssertNil(ServerAddress.parse(text), text)
         }
+    }
+
+    func testIPv6AddressesAreComparedByValue() {
+        let address = ServerAddress.parse("https://[fe80::1]:27443")!
+        for same in ["fe80::1", "[fe80::1]", "FE80::1", "fe80:0:0:0:0:0:0:1", "fe80::0001"] {
+            XCTAssertTrue(address.matchesHost(same), same)
+        }
+        for other in ["fe80::2", "ring.example.test", "", "[fe80::1", "fe80::1%en0"] {
+            XCTAssertFalse(address.matchesHost(other), other)
+        }
+        XCTAssertTrue(testAddress.matchesHost("RING.example.test"))
+        XCTAssertFalse(testAddress.matchesHost("ring.example.test."))
+        XCTAssertEqual(IPAddressText.ipv6(Array("::ffff:1.2.3.4".utf8)[...]),
+                       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4])
     }
 
     func testTokenForm() {

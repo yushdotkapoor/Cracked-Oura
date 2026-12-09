@@ -6,8 +6,12 @@
 //     RINGCORE_PYTHON=/path/to/backend/venv/bin/python OURARING_BACKEND_ROOT=/path/to/checkout \
 //         swift test --filter BundleCLICrossCheckTests
 //
-// OURARING_BACKEND_ROOT is a directory holding backend/src/cli.py (default: this repository). The test is
-// skipped when there is no Python, or when that cli.py has no `ring add-device`. Python runs with
+// A second test runs that cli.py's own `_base_url` (and Python's `ipaddress`) and the Swift address
+// parser over the same few thousand addresses: they must accept and refuse the same ones, and give the
+// same text and the same IPv6 address for those they accept.
+//
+// OURARING_BACKEND_ROOT is a directory holding backend/src/cli.py (default: this repository). The tests are
+// skipped when there is no Python, or when that cli.py has no `ring add-device` (or no `_ipv6_ok`). Python runs with
 // -E -s -B (no PYTHON* variables, no user site, no bytecode written). Nothing it prints is shown when it
 // could hold the token, and the scratch directory is removed.
 
@@ -27,6 +31,122 @@ final class BundleCLICrossCheckTests: XCTestCase {
 
     /// The output, unless it could hold a token.
     private func shown(_ output: String) -> String { output.contains("cor1_") ? "<output withheld>" : output }
+
+    /// Addresses for the parser comparison: every combination of a few schemes, hosts, ports and
+    /// suffixes, and strings drawn at random from the characters that matter.
+    static func addressCorpus() -> [String] {
+        let label63 = String(repeating: "a", count: 63), label64 = String(repeating: "a", count: 64)
+        let name253 = Array(repeating: label63, count: 3).joined(separator: ".") + "." + String(repeating: "b", count: 61)
+        let name254 = name253 + "c"
+        let schemes = ["https://", "HTTPS://", "hTTpS://", "http://", "https:/", "https//", "", "https:///", " https://",
+                       "ftp://", "https:://"]
+        let hosts = ["h", "ring.example.test", "Ring.Example.TEST", "a-b.c", "a--b", "-a", "a-", "a_b", "a..b", ".a", "a.",
+                     "1.2.3.4", "01.2.3.4", "1.2.3", "1.2.3.4.5", "256.1.1.1", "255.255.255.255", "0.0.0.0", "1.2.3.4a",
+                     "123", "1e100", "0x7f.1", "1..2.3", label63, label64, "x." + label63, name253, name254,
+                     "[::1]", "[::]", "[1::]", "[::1.2.3.4]", "[::ffff:1.2.3.04]", "[::ffff:1.2.3.4]", "[fe80::1%en0]",
+                     "[1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7:8:9]", "[1:2:3:4:5:6:7::]", "[::1:2:3:4:5:6:7]",
+                     "[1:2:3:4:5:6::7:8]", "[1::2::3]", "[:1::2]", "[1::2:]", "[:1:2:3:4:5:6:7:8]", "[12345::]",
+                     "[g::1]", "[FE80::ABCD]", "[0000:0:0:0:0:0:0:1]", "[1:2:3:4:5:6:1.2.3.4]",
+                     "[1:2:3:4:5:6:7:1.2.3.4]", "[::1.2.3]", "[]", "[::1", "::1", "[1.2.3.4]", "[::1]x", "[[::1]]",
+                     "é", "h%20", "a b", "user@h", "", "h\\x", "a/b"]
+        let ports = ["", ":443", ":1", ":0", ":65535", ":65536", ":08443", ":", ":abc", ":+1", ":123456", ":99999", ":1:2",
+                     ": 1", ":1 "]
+        let suffixes = ["", "/", "//", "/x", "?q", "#f", " ", "\t"]
+        var corpus: [String] = []
+        for scheme in schemes {
+            for host in hosts {
+                for port in ports { corpus.append(scheme + host + port) }
+            }
+        }
+        for host in hosts {
+            for port in ["", ":27443", ":0"] {
+                for suffix in suffixes { corpus.append("https://" + host + port + suffix) }
+            }
+        }
+        // Random strings from the characters that matter.
+        let alphabet = Array("hs:/[].:0123456789abcdefABCDEF-_@?#% xé\\")
+        var state: UInt64 = 0x2545_f491_4f6c_dd1d
+        func next(_ bound: Int) -> Int {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return Int(state % UInt64(bound))
+        }
+        for _ in 0 ..< 4000 {
+            let tail = String((0 ..< (1 + next(24))).map { _ in alphabet[next(alphabet.count)] })
+            corpus.append([("https://" + tail), ("https://[" + tail), tail][next(3)])
+        }
+        return corpus
+    }
+
+    func testTheAddressRulesAreTheCLIs() throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let root = Self.backendRoot()
+        let cli = root.appendingPathComponent("backend/src/cli.py")
+        guard let cliText = try? String(contentsOf: cli, encoding: .utf8), cliText.contains("def _ipv6_ok") else {
+            throw XCTSkip("\(cli.path) has no `_ipv6_ok`; set OURARING_BACKEND_ROOT to a checkout of main")
+        }
+        let scratch = try CrossCheck.scratchDirectory("wp6b-url")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let data = scratch.appendingPathComponent("data"), home = scratch.appendingPathComponent("home")
+        for directory in [data, home] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let corpus = Self.addressCorpus()
+        let ipv6 = corpus.compactMap { text -> String? in
+            guard let open = text.firstIndex(of: "["), let close = text.firstIndex(of: "]"), open < close else { return nil }
+            return String(text[text.index(after: open) ..< close])
+        }
+        let check = """
+        import ipaddress, json, sys
+        from backend.src import cli
+        given = json.loads(sys.stdin.read())
+        def url(text):
+            try:
+                return cli._base_url(text)
+            except cli._BundleError:
+                return None
+        def v6(text):
+            if "%" in text:
+                return None
+            try:
+                return ipaddress.IPv6Address(text).packed.hex()
+            except ValueError:
+                return None
+        print(json.dumps({"urls": [url(t) for t in given["urls"]], "v6": [v6(t) for t in given["v6"]]}))
+        """
+        let input = try JSONSerialization.data(withJSONObject: ["urls": corpus, "v6": ipv6])
+        let result = try CrossCheck.run(python, ["-E", "-s", "-B", "-c", check],
+                                        environment: ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path,
+                                                      "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
+                                        directory: root, input: [UInt8](input))
+        XCTAssertEqual(result.status, 0, result.output)
+        let line = try XCTUnwrap(result.output.split(separator: "\n").last)
+        let answer = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: [Any]])
+        let urls = try XCTUnwrap(answer["urls"]), v6 = try XCTUnwrap(answer["v6"])
+        XCTAssertEqual(urls.count, corpus.count)
+        var accepted = 0, differences: [String] = []
+        for (text, expected) in zip(corpus, urls) {
+            let python = expected as? String
+            let swift = ServerAddress.parse(text)?.baseURL
+            if python != nil { accepted += 1 }
+            if python != swift { differences.append("\(text.debugDescription): python \(python ?? "-"), swift \(swift ?? "-")") }
+        }
+        for (text, expected) in zip(ipv6, v6) {
+            let swift = IPAddressText.ipv6(Array(text.utf8)[...]).map { hexString($0) }
+            if (expected as? String) != swift {
+                differences.append("[\(text)]: python \(expected as? String ?? "-"), swift \(swift ?? "-")")
+            }
+        }
+        XCTAssertEqual(differences.count, 0, differences.prefix(20).joined(separator: "\n"))
+        // The comparison means something only if both answers occur often.
+        XCTAssertGreaterThan(accepted, 400)
+        XCTAssertGreaterThan(corpus.count - accepted, 5000)
+        XCTAssertGreaterThan(v6.compactMap { $0 as? String }.count, 100)
+    }
 
     func testABundleFromTheCLIImports() async throws {
         guard let python = CrossCheck.python() else {

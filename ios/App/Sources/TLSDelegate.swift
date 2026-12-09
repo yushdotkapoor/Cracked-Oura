@@ -105,7 +105,7 @@ public struct TLSPolicy: Sendable {
     }
 
     func isServer(host: String, port: Int) -> Bool {
-        ServerAddress.normalisedHost(host) == address.host && port == address.port
+        address.matchesHost(host) && port == address.port
     }
 }
 

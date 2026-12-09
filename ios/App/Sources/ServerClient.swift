@@ -34,14 +34,13 @@ import Security
 
 /// `https://host[:port]`: the `base_url` of a pairing bundle (design v3 B2), checked by `parse`.
 public struct ServerAddress: Equatable, Sendable, CustomStringConvertible {
-    /// The bundle's text as given.
+    /// The address as `cli ring add-device` writes it: `https://` and the rest as given, without a
+    /// trailing `/`.
     public let baseURL: String
     /// Lower case; an IPv6 literal without its brackets.
     public let host: String
     /// The explicit port, or 443.
     public let port: Int
-
-    public static let maxLength = 2048
 
     /// What the owner is asked to confirm at import (design v3 B2 step 2).
     public var displayHost: String { port == 443 ? hostForURL : hostForURL + ":" + String(port) }
@@ -55,53 +54,57 @@ public struct ServerAddress: Equatable, Sendable, CustomStringConvertible {
         URL(string: "https://" + hostForURL + ":" + String(port) + path)
     }
 
-    /// Accepts exactly `https://` followed by a host and an optional `:port`, and nothing else: no user
-    /// name, path (not even `/`), query, fragment, percent sign, space or non-ASCII byte. The host is a DNS
-    /// name of letters, digits, `-` and `.` (labels of 1 to 63 characters, not starting or ending with `-`),
-    /// or an IPv6 literal in brackets. The port is 1 to 65535. This is narrower than what `cli ring add-device
-    /// --url` accepts (it takes any `urlsplit` host); a name outside it, such as one with `_`, is refused.
+    /// Accepts exactly what `_base_url` of backend/src/cli.py (main) accepts, and refuses what it refuses:
+    /// printable ASCII; a scheme of `https` in any case, then `://`; one trailing `/` dropped; then no
+    /// `/ ? # @ \` or space; a host that is a DNS name (labels of 1 to 63 letters, digits and inner `-`, at
+    /// most 253 characters), a dotted IPv4 address (Python's `ipaddress` rules: four decimal octets of at
+    /// most 255, no leading zeros) or an IPv6 address in brackets (Python's `ipaddress` rules, no zone
+    /// id); then nothing, or `:` and a port of 1 to 65535 without leading zeros. Tests compare it with the
+    /// Python function itself.
     public static func parse(_ text: String) -> ServerAddress? {
         let bytes = Array(text.utf8)
-        let scheme = Array("https://".utf8)
-        guard bytes.count <= maxLength, bytes.allSatisfy({ $0 > 0x20 && $0 < 0x7f }),
-              bytes.starts(with: scheme) else { return nil }
-        let authority = bytes[scheme.count...]
+        guard bytes.allSatisfy({ (0x20 ... 0x7e).contains($0) }),
+              let separator = firstIndex(of: Array("://".utf8), in: bytes[...]),
+              String(decoding: bytes[..<separator], as: UTF8.self).lowercased() == "https" else { return nil }
+        var rest = bytes[(separator + 3)...]
+        if rest.last == UInt8(ascii: "/") { rest = rest.dropLast() }
+        guard !rest.isEmpty, !rest.contains(where: { Array("/?#@\\ ".utf8).contains($0) }) else { return nil }
         let hostBytes: ArraySlice<UInt8>
-        var portBytes: ArraySlice<UInt8>?
-        if authority.first == UInt8(ascii: "[") {
-            guard let close = authority.firstIndex(of: UInt8(ascii: "]")) else { return nil }
-            hostBytes = authority[(authority.startIndex + 1) ..< close]
-            let rest = authority[(close + 1)...]
-            if !rest.isEmpty {
-                guard rest.first == UInt8(ascii: ":") else { return nil }
-                portBytes = rest.dropFirst()
-            }
-            guard (2 ... 45).contains(hostBytes.count), hostBytes.contains(UInt8(ascii: ":")),
-                  hostBytes.allSatisfy({ isHexDigit($0) || $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: ".") })
-            else { return nil }
+        let portPart: ArraySlice<UInt8>
+        if rest.first == UInt8(ascii: "[") {
+            let inner = rest.dropFirst()
+            guard let close = inner.firstIndex(of: UInt8(ascii: "]")) else { return nil }
+            hostBytes = inner[..<close]
+            portPart = inner[(close + 1)...]
+            guard !hostBytes.contains(UInt8(ascii: "%")), IPAddressText.ipv6(hostBytes) != nil else { return nil }
         } else {
-            if let colon = authority.firstIndex(of: UInt8(ascii: ":")) {
-                hostBytes = authority[authority.startIndex ..< colon]
-                portBytes = authority[(colon + 1)...]
-            } else {
-                hostBytes = authority
-            }
-            guard (1 ... 253).contains(hostBytes.count),
-                  hostBytes.allSatisfy({ isAlphanumeric($0) || $0 == UInt8(ascii: "-") || $0 == UInt8(ascii: ".") })
-            else { return nil }
-            let labels = hostBytes.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
-            guard labels.allSatisfy({
-                (1 ... 63).contains($0.count) && $0.first != UInt8(ascii: "-") && $0.last != UInt8(ascii: "-")
-            }) else { return nil }
+            let colon = rest.firstIndex(of: UInt8(ascii: ":")) ?? rest.endIndex
+            hostBytes = rest[..<colon]
+            portPart = rest[colon...]
+            guard isHost(hostBytes) else { return nil }
         }
         var port = 443
-        if let portBytes {
-            guard (1 ... 5).contains(portBytes.count), portBytes.allSatisfy(isDecimalDigit),
-                  let value = Int(String(decoding: portBytes, as: UTF8.self)), (1 ... 65535).contains(value)
-            else { return nil }
+        if !portPart.isEmpty {
+            let digits = portPart.dropFirst()
+            guard portPart.first == UInt8(ascii: ":"), (1 ... 5).contains(digits.count),
+                  digits.first != UInt8(ascii: "0"), digits.allSatisfy(isDecimalDigit),
+                  let value = Int(String(decoding: digits, as: UTF8.self)), value <= 65535 else { return nil }
             port = value
         }
-        return ServerAddress(baseURL: text, host: String(decoding: hostBytes, as: UTF8.self).lowercased(), port: port)
+        return ServerAddress(baseURL: "https://" + String(decoding: rest, as: UTF8.self),
+                             host: String(decoding: hostBytes, as: UTF8.self).lowercased(), port: port)
+    }
+
+    /// `_host_ok`: a dotted IPv4 address when the host is only digits and dots, else a DNS name.
+    static func isHost(_ host: ArraySlice<UInt8>) -> Bool {
+        if !host.isEmpty, host.allSatisfy({ isDecimalDigit($0) || $0 == UInt8(ascii: ".") }) {
+            return IPAddressText.ipv4(host) != nil
+        }
+        guard (1 ... 253).contains(host.count) else { return false }
+        return host.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false).allSatisfy { label in
+            (1 ... 63).contains(label.count) && isAlphanumeric(label.first!) && isAlphanumeric(label.last!)
+                && label.allSatisfy { isAlphanumeric($0) || $0 == UInt8(ascii: "-") }
+        }
     }
 
     /// A host as a challenge's protection space gives it: lower case, an IPv6 literal without brackets.
@@ -109,6 +112,91 @@ public struct ServerAddress: Equatable, Sendable, CustomStringConvertible {
         var text = host.lowercased()
         if text.hasPrefix("["), text.hasSuffix("]"), text.count >= 2 { text = String(text.dropFirst().dropLast()) }
         return text
+    }
+
+    /// True when the host of a challenge is this address's host: the same IPv6 address however it is
+    /// written, otherwise the same text without regard to case.
+    func matchesHost(_ other: String) -> Bool {
+        let normalised = Self.normalisedHost(other)
+        if let mine = IPAddressText.ipv6(Array(host.utf8)[...]) {
+            return IPAddressText.ipv6(Array(normalised.utf8)[...]) == mine
+        }
+        return normalised == host
+    }
+
+    private static func firstIndex(of needle: [UInt8], in haystack: ArraySlice<UInt8>) -> Int? {
+        guard haystack.count >= needle.count else { return nil }
+        for start in haystack.startIndex ... (haystack.endIndex - needle.count)
+        where haystack[start ..< start + needle.count].elementsEqual(needle) {
+            return start
+        }
+        return nil
+    }
+}
+
+/// IPv4 and IPv6 address text as Python's `ipaddress` (3.9.5 and later) reads it, so that the app and
+/// the CLI agree on every address.
+enum IPAddressText {
+    /// `IPv4Address`: exactly four decimal octets of 1 to 3 digits, no leading zero, at most 255.
+    static func ipv4(_ text: ArraySlice<UInt8>) -> [UInt8]? {
+        let octets = text.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return nil }
+        var out: [UInt8] = []
+        for octet in octets {
+            guard (1 ... 3).contains(octet.count), octet.allSatisfy(isDecimalDigit),
+                  octet.count == 1 || octet.first != UInt8(ascii: "0"),
+                  let value = Int(String(decoding: octet, as: UTF8.self)), value <= 255 else { return nil }
+            out.append(UInt8(value))
+        }
+        return out
+    }
+
+    /// `IPv6Address` without a zone id: the 16 bytes, or nil. The steps of CPython's
+    /// `_BaseV6._ip_int_from_string`, in its order.
+    static func ipv6(_ text: ArraySlice<UInt8>) -> [UInt8]? {
+        guard !text.isEmpty, !text.contains(UInt8(ascii: "%")) else { return nil }
+        var parts = text.split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false).map { Array($0) }
+        guard parts.count >= 3 else { return nil }
+        if parts[parts.count - 1].contains(UInt8(ascii: ".")) {
+            guard let v4 = ipv4(parts.removeLast()[...]) else { return nil }
+            parts.append(Array(String(Int(v4[0]) << 8 | Int(v4[1]), radix: 16).utf8))
+            parts.append(Array(String(Int(v4[2]) << 8 | Int(v4[3]), radix: 16).utf8))
+        }
+        guard parts.count <= 9 else { return nil }
+        var skipIndex: Int?
+        for index in 1 ..< max(1, parts.count - 1) where parts[index].isEmpty {
+            guard skipIndex == nil else { return nil }
+            skipIndex = index
+        }
+        var high: Int, low: Int, skipped: Int
+        if let skipIndex {
+            high = skipIndex
+            low = parts.count - skipIndex - 1
+            if parts[0].isEmpty {
+                high -= 1
+                guard high == 0 else { return nil }
+            }
+            if parts[parts.count - 1].isEmpty {
+                low -= 1
+                guard low == 0 else { return nil }
+            }
+            skipped = 8 - (high + low)
+            guard skipped >= 1 else { return nil }
+        } else {
+            guard parts.count == 8, !parts[0].isEmpty, !parts[7].isEmpty else { return nil }
+            high = 8
+            low = 0
+            skipped = 0
+        }
+        var hextets: [Int] = []
+        for part in parts[0 ..< high] + Array(repeating: [UInt8(ascii: "0")], count: skipped)
+            + parts[(parts.count - low)...] {
+            guard (1 ... 4).contains(part.count), part.allSatisfy(isHexDigit),
+                  let value = Int(String(decoding: part, as: UTF8.self), radix: 16) else { return nil }
+            hextets.append(value)
+        }
+        guard hextets.count == 8 else { return nil }
+        return hextets.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xff)] }
     }
 }
 

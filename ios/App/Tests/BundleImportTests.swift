@@ -102,15 +102,21 @@ final class BundleImportTests: XCTestCase {
         }
     }
 
-    func testTheAddress() {
-        for url in ["http://ring.example.test:27443", "https://ring.example.test:27443/", "https://ring.example.test/x",
+    func testTheAddress() throws {
+        for url in ["http://ring.example.test:27443", "https://ring.example.test/x", "https://ring.example.test:",
                     "https://user@ring.example.test", "https://ring.example.test:0", "https://ring.example.test:65536",
-                    "ftp://ring.example.test", "https://", "", "https://ring.example.test?x", "ring.example.test",
-                    "HTTPS://ring.example.test"] {
+                    "https://ring_example.test", "ftp://ring.example.test", "https://", "", "https://ring.example.test?x",
+                    "ring.example.test", "https://ring.example.test:027443"] {
             var parts = BundleParts()
             parts.baseURL = url
             assertRefused(parts.text, .badBaseURL, url)
         }
+        // What the CLI accepts, the app accepts (in the form the CLI writes).
+        var parts = BundleParts()
+        parts.baseURL = "HTTPS://Ring.Example.Test:27443/"
+        let address = try PairingBundleParser.parse(parts.bytes).address
+        XCTAssertEqual(address.baseURL, "https://Ring.Example.Test:27443")
+        XCTAssertEqual(address.host, "ring.example.test")
     }
 
     func testStrictBase64() {
