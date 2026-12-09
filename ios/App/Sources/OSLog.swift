@@ -44,17 +44,18 @@
 //          (`peripheralIsConnecting`), a camel-case word whose last 22 letters end so and hold three
 //          capitals (`centralManagerIsScanning`) and a path whose last 22 characters end so and hold a
 //          digit (`/api/v2/ring/upload-pending`) are replaced as well.
-//   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
-//      `\x` escape or 8 or more characters (a literal of 8 bytes has at least 8, so a key of printable
-//      bytes goes too): all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` and `b'5I_?iu+~wgzUANe}'`
-//      become `b'<redacted>'`), up to the closing quote or, when there is none, the end of the line.
-//      Also such a literal escaped once more, as JSON or a debug description writes it, each backslash
-//      doubled and `"` written `\"` (`b'\\x96\\'...'`, `b\"\\x96...\"`): `\\xHH` is its escape. Literals
-//      are looked for first, over the whole message, and the other rules work on the stretches between
-//      them, so no other rule takes a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes
-//      linked to a literal (as in rule 4, counting from its closing quote or up to its `b`, and with rule
-//      4's lead before them) go with it, however few: `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and
-//      `D1\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
+//   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, also glued to a word as `f"key{k!r}"`
+//      writes it: `keyb'...'`) that holds a `\x` escape or 8 or more characters (a literal of 8 bytes has
+//      at least 8, so a key of printable bytes goes too): all of it, printable bytes too
+//      (`b'\x96\x8b\x14+h9D1'` and `b'5I_?iu+~wgzUANe}'` become `b'<redacted>'`), up to the closing quote
+//      or, when there is none, the end of the line. Also such a literal escaped once more, as JSON or a
+//      debug description writes it, each backslash doubled and `"` written `\"` (`b'\\x96\\'...'`,
+//      `b\"\\x96...\"`): `\\xHH` is its escape. Literals are looked for first, over the whole message, and
+//      the other rules work on the stretches between them, so no other rule takes a literal's `b` or quote
+//      (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in rule 4, counting from its
+//      closing quote or up to its `b`, and with rule 4's lead before them) go with it, however few:
+//      `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and `D1\x02(b'\x01'` becomes
+//      `<redacted>(b'<redacted>'`. Quoted text after a word that ends in `b` (`'web' ...`) may be taken.
 // Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few;
 // and when it ends on a letter or digit inside a base64 run, so is the rest of the run with its padding
 // (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). So an IP address with a port
@@ -511,8 +512,7 @@ public enum LogScrubber {
     /// as where its inside starts and where it ends (at the closing quote, a line break or the end of the
     /// message).
     private static func bytesLiteral(_ bytes: [UInt8], at start: Int) -> (inside: Int, end: Int)? {
-        guard start + 1 < bytes.count, bytes[start] == 0x62 || bytes[start] == 0x42, startsWord(bytes, start)
-        else { return nil }
+        guard start + 1 < bytes.count, bytes[start] == 0x62 || bytes[start] == 0x42 else { return nil }
         // `b'` or `b"`, or `b\"` as JSON writes the second (its inside escaped once more, closed by `\"`).
         let escapedQuote = start + 2 < bytes.count && bytes[start + 1] == 0x5c && bytes[start + 2] == 0x22
         let quote = escapedQuote ? 0x22 : bytes[start + 1]

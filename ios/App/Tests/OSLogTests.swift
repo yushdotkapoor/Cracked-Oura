@@ -234,7 +234,7 @@ final class OSLogTests: XCTestCase {
         // Without a `\x` escape a literal of up to 7 characters is ordinary text: a doubled backslash is a
         // backslash. (8 or more go, `testABytesLiteralOfEightBytesOrMoreGoesWithoutAnEscape`.)
         for line in [#"got b'hello' ok"#, "got b'' ok", #"path b'C:\\x' ok"#, #"got b'a\nb\tc' ok"#,
-                     #"got rb'\x96' ok"#, #"it's b' or b""#] {
+                     #"it's b' or b""#] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
         // Across the cut at 500 bytes (the line has 503).
@@ -287,6 +287,46 @@ final class OSLogTests: XCTestCase {
                     failures += 1
                     if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line + " ok"))" }
                 }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 7 glued to a word (round 4: `f"key{k!r}"` writes `keyb'...'`)
+
+    func testABytesLiteralGluedToAWordIsRedacted() {
+        for (line, expected) in [
+            (#"keyb'\x01\xda\xa5`d\'5' ok"#, "keyb'<redacted>' ok"),
+            ("v2keyb'5I_?iu+~wgzUANe}' ok", "v2keyb'<redacted>' ok"),
+            (#"idB"\x96it's" ok"#, #"idB"<redacted>" ok"#),
+            // A raw bytes literal goes as well, and so may quoted text after a word that ends in `b`.
+            (#"got rb'\x96' ok"#, "got rb'<redacted>' ok"),
+            ("the 'web' interface is 'x'", "the 'web'<redacted>'x'"),
+            // Short and without an escape, it stays.
+            ("the 'web' or 'x'", "the 'web' or 'x'"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys each run, every other one printable, glued before and after.
+        var random = SplitMix(state: 0x91ae_d0b1_7e5e_ed05)
+        var failures = 0
+        var example = ""
+        for index in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in
+                index % 2 == 0 ? UInt8(truncatingIfNeeded: random.next()) : UInt8(0x20 + random.next() % 95)
+            }
+            let (literal, quote) = pythonRepr(key)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                let line = "got " + before + literal + after + " ok"
+                let out = LogScrubber.scrub(line)
+                // A key that ends in a backslash takes the rest of the line (see the test above).
+                if out == "got " + before + redacted + after + " ok"
+                    || (literal.hasSuffix(#"\\"# + quote) && out == "got " + before + "b" + quote + "<redacted>") {
+                    continue
+                }
+                failures += 1
+                if example.isEmpty { example = "\(line) -> \(out)" }
             }
         }
         XCTAssertEqual(failures, 0, example)
