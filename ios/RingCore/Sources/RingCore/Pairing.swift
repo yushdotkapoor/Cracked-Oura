@@ -1053,6 +1053,7 @@ public final class PairingFlow: @unchecked Sendable {
         await handOver()   // the R12-R15 link has ended: from here on the wizard holds no connection
         if let latch = try current(at: .r16).syncLatch { throw Halt(.latched(reason: latch.reason)) }
         try await show(.r16, "Reading the ring for the first time.")
+        try checkNotCancelled()   // a cancel while the page was up starts no session (A28 §7.10)
         let outcome = await drain.runSession(serial: serial, fromPairing: true)
         leaveGate()
         log.note("pairing", "R16 session: \(DrainEngine.describe(outcome))")

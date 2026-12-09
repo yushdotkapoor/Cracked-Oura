@@ -625,6 +625,30 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.auths, 2)
     }
 
+    /// Delta review m2 (A28 §7.10): a cancel while R16's page is up starts no R16 session: nothing more
+    /// connects, the gate is left once, and the run stops at R16 with the interrupted text.
+    func testACancelOnR16sPageStartsNoSession() {
+        let w = PairingWorld()
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let task = Box<Task<Void, Never>?>(nil)
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .r16 { task.value?.cancel() }
+        }
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        w.settle()
+        XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(w.engineTransport.calls, 0, "no R16 session")
+        XCTAssertFalse(w.trace.lines.contains { $0.hasPrefix("r16: ") })
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertFalse(w.ring.connected)
+        XCTAssertNotNil(w.wizard, "the wizard stays open for Retry")
+    }
+
     /// A28 §7.10: a Retry of R16 is a run of its own: it enters the gate again and leaves it once, right after
     /// R16's session and before R17's page.
     func testARetryOfR16EntersAndLeavesTheGateItself() throws {
