@@ -14,31 +14,35 @@ final class PairingInstallTests: XCTestCase {
 
     /// The ring stores the key and the link drops before `25 01 00`: the wizard reconnects, the keyless probe
     /// answers `KEYED`, so `install_state` becomes "acked" with `install_ack_inferred`; R10 authenticates once,
-    /// and a result 01 latches. Nothing authenticates again.
+    /// and a result 01 (or 02) latches. Nothing authenticates again.
     func testALostInstallThenAKeyedProbeIsAckedAuthenticatesOnceAndResult01Latches() {
-        let w = PairingWorld()
-        w.ring.installMode = { _ in .dropAfterStoring }
-        w.ring.authMode = { _ in .result(0x01) }
-        XCTAssertEqual(w.run(), .latched(reason: "authentication refused (result 01)"))
-        XCTAssertEqual(w.ring.installs, 1)
-        XCTAssertEqual(w.ring.auths, 1, "R10 authenticates once")
-        XCTAssertEqual(w.ring.probes, 3, "R6, R8, and the probe after the lost install")
-        XCTAssertEqual(w.trace.count(prefix: "wizard: connect"), 3, "the probe ran on a new connection")
-        XCTAssertEqual(Array(w.owner.shown.suffix(3)), [.r9, .r9, .r10])
-        let wz = w.wizard!
-        XCTAssertTrue(wz.installAckInferred)
-        XCTAssertEqual(wz.installState, .refused, "a failed R10 leaves nothing to authenticate (Start over leads to R2)")
-        XCTAssertFalse(wz.authOk)
-        XCTAssertEqual(w.state.syncLatch?.reason, "authentication refused (result 01)")
-        XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
-        XCTAssertNil(w.state.rings[w.serial])
+        for result: UInt8 in [0x01, 0x02] {
+            let name = "result \(DrainEngine.hexByte(result))"
+            let reason = "authentication refused (result \(DrainEngine.hexByte(result)))"
+            let w = PairingWorld()
+            w.ring.installMode = { _ in .dropAfterStoring }
+            w.ring.authMode = { _ in .result(result) }
+            XCTAssertEqual(w.run(), .latched(reason: reason), name)
+            XCTAssertEqual(w.ring.installs, 1, name)
+            XCTAssertEqual(w.ring.auths, 1, "\(name): R10 authenticates once")
+            XCTAssertEqual(w.ring.probes, 3, "\(name): R6, R8, and the probe after the lost install")
+            XCTAssertEqual(w.trace.count(prefix: "wizard: connect"), 3, "\(name): the probe ran on a new connection")
+            XCTAssertEqual(Array(w.owner.shown.suffix(3)), [.r9, .r9, .r10], name)
+            let wz = w.wizard!
+            XCTAssertTrue(wz.installAckInferred, name)
+            XCTAssertEqual(wz.installState, .refused, "\(name): a failed R10 leaves nothing to authenticate (Start over leads to R2)")
+            XCTAssertFalse(wz.authOk, name)
+            XCTAssertEqual(w.state.syncLatch?.reason, reason, name)
+            XCTAssertEqual(w.notifier.kinds, ["sync_latch"], name)
+            XCTAssertNil(w.state.rings[w.serial], name)
 
-        let calls = w.ring.totalCalls
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText))
-        XCTAssertEqual(w.ring.totalCalls, calls, "nothing is sent after the latch")
-        w.relaunch()
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText))
-        XCTAssertEqual(w.ring.totalCalls, calls, "nor after a relaunch")
+            let calls = w.ring.totalCalls
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.ring.totalCalls, calls, "\(name): nothing is sent after the latch")
+            w.relaunch()
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), name)
+            XCTAssertEqual(w.ring.totalCalls, calls, "\(name): nor after a relaunch")
+        }
     }
 
     /// The same lost install with a ring that answers 00: the pairing finishes with the acknowledgement
@@ -151,14 +155,16 @@ final class PairingInstallTests: XCTestCase {
         }
     }
 
-    /// Evidence B also allows the second install after a silent first one.
+    /// Evidence B also allows the second install, after a silent first one or a lost link.
     func testEvidenceBAllowsASecondInstall() {
-        let w = PairingWorld(keyedProbeReply: .refused)
-        w.ring.resetProbe = .battery
-        w.ring.installMode = { n in n == 1 ? .ignore : .ack }
-        XCTAssertEqual(w.run(), .finished)
-        XCTAssertEqual(w.ring.installs, 2)
-        XCTAssertEqual(w.ring.key, w.key)
+        for first in [WizRing.InstallMode.ignore, .dropWithoutStoring] {
+            let w = PairingWorld(keyedProbeReply: .refused)
+            w.ring.resetProbe = .battery
+            w.ring.installMode = { n in n == 1 ? first : .ack }
+            XCTAssertEqual(w.run(), .finished, "\(first)")
+            XCTAssertEqual(w.ring.installs, 2, "\(first)")
+            XCTAssertEqual(w.ring.key, w.key, "\(first)")
+        }
     }
 
     // MARK: A refused install
