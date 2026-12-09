@@ -9,11 +9,14 @@
 # Usage:
 #   oura-access.sh init <hostname> [port]   create the CA and server certificate (re-run to renew)
 #   oura-access.sh add-device <name>        issue a key for a device (iphone, mac, ...)
-#   oura-access.sh add-app <name>           issue a key and a pairing bundle for the ring app
+#   oura-access.sh add-app <name>           issue a key and a pairing bundle for the ring app (new name each time)
 #   oura-access.sh revoke-device <name>     remove a device (then run install again)
 #   oura-access.sh list                     show devices and expiry dates
 #   oura-access.sh icon-profile             profile that puts the app (with its icon) on an iPhone home screen
 #   sudo oura-access.sh install             copy certificates + site config into nginx, open the port, reload
+#
+# add-app: the name also becomes the name of the app's ring token, and a token name can be used
+# only once. After revoke-device the name cannot be given to an app again: pick a new name.
 #
 # revoke-device also revokes the device's ring token (only app devices have one). When that step
 # cannot run (as root, or the backend has no `ring` commands) the certificate is revoked as
@@ -320,11 +323,12 @@ cmd_add_device() {
 }
 
 # ---- BEGIN ring CLI boundary -------------------------------------------------------------------
-# The one place this script calls the backend's `ring` commands (`ring add-device` and
-# `ring revoke-device`, design B1/B2). It runs them from the repository root with the backend's
-# own interpreter and as the owner, never as root: the files they write in the data directory
-# must stay owned by the owner. The device token never passes through this script: the CLI writes
-# it into the bundle file itself, so it is in no argument list and in no output of ours.
+# The one place this script calls the backend's `ring` commands (`ring add-device`,
+# `ring list-devices` and `ring revoke-device`, design B1/B2). It runs them from the repository
+# root with the backend's own interpreter and as the owner, never as root: the files they write in
+# the data directory must stay owned by the owner. The device token never passes through this
+# script: the CLI writes it into the bundle file itself, so it is in no argument list and in no
+# output of ours.
 RING_PYTHON="$REPO_ROOT/backend/venv/bin/python"
 
 ring_cli() {
@@ -354,20 +358,47 @@ revoke_ring_token() {
         *)
             # The last line the command wrote says the most (the end of a traceback, the usage error).
             RING_FAILURE=$(printf '%s\n' "$out" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
-            RING_FAILURE="${RING_FAILURE#error: }"
+            RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
             [ -n "$RING_FAILURE" ] || RING_FAILURE="the ring command ended with exit code $rc"
             ;;
     esac
     return "$rc"
 }
 
+# Looks up the ring token called <name> in `ring list-devices`. Sets TOKEN_STATE to "none",
+# "active" or "revoked", and TOKEN_CERT to the certificate fingerprint the token is bound to ("-"
+# for none). Returns 1 when the list cannot be had or read; what the command itself says about
+# that goes to standard error as it is. The list never shows a token.
+TOKEN_STATE=""
+TOKEN_CERT=""
+ring_token_state() {
+    local name=$1 out row
+    TOKEN_STATE=""
+    TOKEN_CERT=""
+    out=$(ring_cli list-devices) || return 1
+    case $out in
+        "No device tokens.") TOKEN_STATE=none; return 0 ;;
+        "NAME "*) ;;
+        *) return 1 ;;
+    esac
+    # One row per token: NAME  ID  STATE ("active", or "revoked <time>")  ...  CERT SHA-1. The name
+    # is compared as text, as in map_lines_of.
+    row=$(printf '%s\n' "$out" | DEVICE_NAME=$name awk 'NR > 1 && ($1 "") == (ENVIRON["DEVICE_NAME"] "") { print $3, $NF }') \
+        || return 1
+    case $row in
+        "") TOKEN_STATE=none ;;
+        *$'\n'*) return 1 ;;
+        "active "*|"revoked "*) TOKEN_STATE=${row%% *}; TOKEN_CERT=${row#* } ;;
+        *) return 1 ;;
+    esac
+}
+
 # State of an add-app in progress, for add_app_rollback.
 ADD_APP_NAME=""
 ADD_APP_MAP_LINE=""
 ADD_APP_BUNDLE_DIR=""
-ADD_APP_TOKEN=""      # "made" once `ring add-device` of this run has created the token; "unknown"
-                      # when it was cut short and may or may not have
-ADD_APP_SIGNAL=""     # exit code of a signal that arrived while `ring add-device` was running
+ADD_APP_FP=""         # fingerprint of the certificate this run issued
+ADD_APP_RING=""       # "started" from the moment `ring add-device` of this run is called
 
 # Runs when add-app stops before it finished (error, Ctrl-C, kill): nothing half-made stays behind,
 # in particular no certificate on the device list without its token, no token without its
@@ -398,23 +429,26 @@ add_app_rollback() {
             echo "warning: its key is deleted, so the line lets nobody in; remove it with 'revoke-device $ADD_APP_NAME' once the disk has room." >&2
         fi
     fi
-    case $ADD_APP_TOKEN in
-        made)
-            # Only a token this run created: one that was there before made `ring add-device` fail.
-            local token_rc=0
-            revoke_ring_token "$ADD_APP_NAME" || token_rc=$?
-            if [ "$token_rc" = 0 ]; then
-                echo "The ring token made for '$ADD_APP_NAME' was revoked again. That name stays taken: use another one." >&2
-            else
-                echo "warning: the ring token made for '$ADD_APP_NAME' could NOT be revoked: ${RING_FAILURE:-no token has that name}" >&2
-                echo "warning: revoke it yourself: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
-            fi
-            ;;
-        unknown)
-            echo "warning: 'ring add-device $ADD_APP_NAME' was cut short and may have made a ring token." >&2
-            echo "warning: if 'ring list-devices' shows a NEW device '$ADD_APP_NAME', revoke it: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
-            ;;
-    esac
+    [ -n "$ADD_APP_RING" ] || exit "$rc"
+    # Did `ring add-device` of this run make a token? Its exit code cannot tell: killed by the
+    # same Ctrl-C as this script, it may have died just after it stored the token. The list can:
+    # no token had this name when add-app started, and a token of this run is bound to the
+    # certificate of this run.
+    if ! ring_token_state "$ADD_APP_NAME"; then
+        echo "warning: could not find out whether 'ring add-device $ADD_APP_NAME' made a ring token ('ring list-devices' failed)." >&2
+        echo "warning: if 'ring list-devices' shows a device '$ADD_APP_NAME', revoke it: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
+    elif [ "$TOKEN_CERT" = "$ADD_APP_FP" ] && [ "$TOKEN_STATE" = active ]; then
+        local token_rc=0
+        revoke_ring_token "$ADD_APP_NAME" || token_rc=$?
+        if [ "$token_rc" = 0 ]; then
+            echo "The ring token made for '$ADD_APP_NAME' was revoked again. That name stays taken: use another one." >&2
+        else
+            echo "warning: the ring token made for '$ADD_APP_NAME' could NOT be revoked: ${RING_FAILURE:-no token has that name}" >&2
+            echo "warning: revoke it yourself: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
+        fi
+    elif [ "$TOKEN_CERT" = "$ADD_APP_FP" ] && [ "$TOKEN_STATE" = revoked ]; then
+        echo "The ring token made for '$ADD_APP_NAME' is revoked. That name stays taken: use another one." >&2
+    fi
     exit "$rc"
 }
 
@@ -425,7 +459,21 @@ cmd_add_app() {
     load_settings
     [ -x "$RING_PYTHON" ] || die "backend interpreter not found: $RING_PYTHON"
     local dir="$PKI_DIR/devices"
-    [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first to reissue)"
+
+    # Asked before anything is made: the name of an app is the name of its ring token, and the
+    # backend never gives a token name out twice, revoked or not. The answer is also what the
+    # rollback builds on: when this run started, no token had this name.
+    ring_token_state "$name" \
+        || die "could not get the list of ring tokens ('ring list-devices' failed), so nothing was made"
+    case $TOKEN_STATE in
+        active) die "'$name' is the name of a ring token already. Names cannot be reused: a new name is needed" ;;
+        revoked)
+            echo "error: This name was used before, by a device that is now revoked. Pick a new name." >&2
+            echo "Names cannot be reused: '$name' stays taken for good, also after revoke-device." >&2
+            exit 1
+            ;;
+    esac
+    [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first, or use a new name)"
 
     ADD_APP_NAME=$name
     trap add_app_rollback EXIT
@@ -438,6 +486,7 @@ cmd_add_app() {
     local fp
     fp=$(device_fingerprint "$name")
     [[ $fp =~ ^[0-9a-f]{40}$ ]] || die "could not read the certificate fingerprint"
+    ADD_APP_FP=$fp
     # Noted before the write, so the rollback also covers a write that was cut short.
     ADD_APP_MAP_LINE="$fp 1; # $name"
     map_append_line "$ADD_APP_MAP_LINE" || die "could not add '$name' to $DEVICES_MAP (it was left as it was)"
@@ -447,33 +496,15 @@ cmd_add_app() {
     chmod 700 "$ADD_APP_BUNDLE_DIR"
     local bundle="$ADD_APP_BUNDLE_DIR/$name.ouraring"
 
-    # While the ring command runs, a signal is only noted. Bash runs a trap after the command it is
-    # waiting for has ended, so leaving from inside the trap would lose the command's result, and
-    # with it the answer to "did it create the token?", which decides what the rollback revokes.
-    trap 'ADD_APP_SIGNAL=130' INT
-    trap 'ADD_APP_SIGNAL=143' TERM
-    trap 'ADD_APP_SIGNAL=129' HUP
-    local cli_rc=0
+    # From here on the rollback asks the backend whether a token of this run exists. A signal that
+    # arrives while the ring command runs is acted on when that command has ended (bash runs a
+    # trap after the command it waits for), and the rollback then finds out what it left.
+    ADD_APP_RING=started
     # Absolute paths: the command runs from the repository root, not from the PKI directory.
     # Its standard output is dropped in case it shows the token; errors still reach the terminal.
-    ring_cli add-device "$name" --p12 "$dir/$name.p12" --ca "$PKI_DIR/ca.crt" \
-        --url "https://$HOST:$PORT" --cert-sha1 "$fp" --bundle-out "$bundle" >/dev/null || cli_rc=$?
-    # The token exists if the command says it succeeded, or if it wrote a bundle (the bundle holds
-    # the token, which exists in clear only at the moment it is made).
-    if [ "$cli_rc" = 0 ] || [ -s "$bundle" ]; then
-        ADD_APP_TOKEN=made
-    elif [ -n "$ADD_APP_SIGNAL" ] || [ "$cli_rc" -gt 128 ]; then
-        # Cut short by a signal (ours, or its own: 128 + the signal number).
-        ADD_APP_TOKEN=unknown
-    fi
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    trap 'exit 129' HUP
-    [ -z "$ADD_APP_SIGNAL" ] || exit "$ADD_APP_SIGNAL"
-
-    if [ "$cli_rc" != 0 ]; then
-        echo "error: 'ring add-device $name' failed, so no bundle was made." >&2
-        echo "If 'ring list-devices' shows a device named '$name', that name is taken (also by a revoked one): pick another." >&2
+    if ! ring_cli add-device "$name" --p12 "$dir/$name.p12" --ca "$PKI_DIR/ca.crt" \
+            --url "https://$HOST:$PORT" --cert-sha1 "$fp" --bundle-out "$bundle" >/dev/null; then
+        echo "error: 'ring add-device $name' failed (see its own message above), so no bundle was made." >&2
         exit 1
     fi
     [ -s "$bundle" ] || die "'ring add-device' reported success but wrote no bundle"
@@ -697,5 +728,5 @@ case "${1:-}" in
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
