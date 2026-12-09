@@ -627,10 +627,9 @@ final class OSLogTests: XCTestCase {
             ("ble connectionStateDidChange", "ble <redacted>"),
             // After a sign that they start with, nothing is glued to them.
             ("key wxyz/bcdefghijklmnopqrstuw end", "key <redacted> end"),
-            // Glued to four, two capitals (the hole); glued on both sides to more than three, even with three
-            // capitals; a last character that cannot end 16 bytes; 21 characters.
-            ("key wxyzabcdefGhijklmnopqrStuw end", same),
-            ("key zzzzabcdEfghIjklMnopqrstuwxyzv end", same),
+            // Glued to four before them, two capitals (round 5: no longer a hole). A last character that
+            // cannot end 16 bytes, and 21 characters, are no key.
+            ("key wxyzabcdefGhijklmnopqrStuw end", "key <redacted> end"),
             ("key abcdefGhijklmNopqrStux end", same),
             ("key bcdefGhijklmNopqrStuw end", same),
         ] {
@@ -799,6 +798,55 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    // MARK: Rule 6(b) after any word (round 5 F1: `v2key<key>` with no capital passed whole)
+
+    func testABase64KeyThatEndsItsRunIsRedactedWhateverIsGluedBeforeIt() {
+        for (line, expected) in [
+            // The reviewer's, and the key a test here used to pin as passing.
+            ("ble auth value=v2keyhijklmnopqrstuvwxyzggg attempt=2", "ble auth value=<redacted> attempt=2"),
+            ("ble auth value=authhijklmnopqrstuvwxyzggg attempt=2", "ble auth value=<redacted> attempt=2"),
+            ("id v2keyaxpqmemsabtqpttrrhgpqw", "id <redacted>"),
+            // Before a sign as well, and padded.
+            ("got passwordaxpqmemsabtqpttrrhgpqw/x ok", "got <redacted> ok"),
+            ("got deviceKeyaxpqmemsabtqpttrrhgpqw== ok", "got <redacted> ok"),
+            // Glued after them as well, they must still stand nearly alone; and a last character that cannot
+            // end 16 bytes is no key.
+            ("got axpqmemsabtqpttrrhgpqwxyzv ok", "got axpqmemsabtqpttrrhgpqwxyzv ok"),
+            ("got v2keyaxpqmemsabtqpttrrhgpqx ok", "got v2keyaxpqmemsabtqpttrrhgpqx ok"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        XCTAssertEqual(Data(base64Encoded: "hijklmnopqrstuvwxyzggg==")?.count, 16)
+        // Seeded: the reviewer's two kinds of key that rule 6(a) cannot take, small letters only and small
+        // letters with one capital, glued to words of one to nine characters.
+        var random = SplitMix(state: 0xf1_6b_0a_2e_1c_e5_00_05)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        var failures = 0
+        var example = ""
+        for round in 0 ..< 2_000 {
+            var key = (0 ..< 21).map { _ in lower[Int(random.next() % 26)] }
+            key.append(random.next() % 2 == 0 ? "g" : "w")
+            if round % 2 == 1 {
+                let place = Int(random.next() % 21)
+                key[place] = Character(key[place].uppercased())
+            }
+            let spelling = String(key)
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+            for before in ["", "k", "id", "key", "auth", "v2key", "secret", "deviceKey", "password1"] {
+                for line in ["got " + before + spelling + " ok", "got " + before + spelling + "== ok",
+                             "got /keys/" + before + spelling + "/install ok"] {
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 11).contains(where: { out.contains(String(key[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     // MARK: Rule 6(c), the frame of the key in base64 (round 3 minor (c): `24 10 <key>` with no small letter)
 
     func testABase64FrameStarting24IsRedactedWhateverItsLetters() {
@@ -919,20 +967,14 @@ final class OSLogTests: XCTestCase {
     func testTheDocumentedHolesPass() {
         for line in [
             "write 24 10",                    // two groups
-            "key 4431 ---> 967d ---> 8bac ---> c265",  // groups four characters (and spaces) apart
             "write 12:34:56",                 // three bytes that read as a time of day
             #"write \x24\x10"#,               // two escapes
             "write 2f ---> 11 ---> 2d ---> a3",  // a frame whose separators have four characters
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
-            // 16 bytes in base64 glued to four letters or digits or more, before or after them, that (a) does
-            // not take: no digit, no padding, fewer than three capitals, or camel case glued after. A digit
-            // outside the 22 does not count.
-            "key wxyzabcdefGhijklmnopqrStuw",
-            "id v2keyaxpqmemsabtqpttrrhgpqw",
-            "key axpqmemsabtqpttrrhgpqwxyzv",
-            "key WeeaxayzwHnWnHiwEfVcrwxyzv",
+            // No key bytes are pinned here (round 5): the holes that let a key pass are only listed in the
+            // header.
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
