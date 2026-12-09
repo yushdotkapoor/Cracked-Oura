@@ -146,6 +146,42 @@ final class FakeOutbox: UploadOutbox, @unchecked Sendable {
     }
 }
 
+// MARK: - The server of a pass
+
+/// Gives whatever server the test has set, or none, or fails; counts how often it was asked.
+final class SwitchingServers: UploadServerSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _current: UploadServer?
+    private var _fail = false
+    private var _asked = 0
+
+    var current: UploadServer? {
+        get { lock.withLock { _current } }
+        set { lock.withLock { _current = newValue } }
+    }
+
+    var fail: Bool {
+        get { lock.withLock { _fail } }
+        set { lock.withLock { _fail = newValue } }
+    }
+
+    var asked: Int { lock.withLock { _asked } }
+
+    struct Failure: Error {}
+
+    func server() throws -> UploadServer? {
+        try lock.withLock {
+            _asked += 1
+            if _fail { throw Failure() }
+            return _current
+        }
+    }
+}
+
+func uploadServer(_ id: String, _ transport: HTTPTransport) -> UploadServer {
+    UploadServer(id: id, uploader: ServerClient(address: testAddress, token: testToken, transport: transport))
+}
+
 // MARK: - Batches
 
 /// A body sealed as WP5b seals it: a complete header (amendment 1 A2-1) and the golden vector's records.

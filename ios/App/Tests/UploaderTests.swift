@@ -212,6 +212,210 @@ final class UploaderTests: XCTestCase {
         XCTAssertEqual(outbox.current.outbox.first?.nextTryMs, clock.nowMs() + 3_600_000)
     }
 
+    /// A Retry-After applies to the server, not one entry: no other batch goes to it before it has passed.
+    func testARetryAfterHoldsTheWholeServer() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(errorBody(429, "byte_budget", retryAfter: "100000"))
+        let until = clock.nowMs() + 3_600_000
+        let first = await uploader.uploadPass()
+        XCTAssertEqual(first.end, .stopped(.retryAfter(seconds: 3_600)))
+        XCTAssertEqual(uploader.heldUntilMs, until, "the clamped wait, not 100000 s")
+
+        // A batch sealed later is uploadable by its own next_try_ms, but the server is held.
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        clock.advance(ms: 60_000)
+        let held = await uploader.uploadPass()
+        XCTAssertEqual(held, UploadPassReport(sent: 0, done: 0, end: .held(untilMs: until), retryAtMs: nil))
+        clock.advance(ms: 3_600_000 - 60_000 - 1)
+        let stillHeld = await uploader.uploadPass()
+        XCTAssertEqual(stillHeld.end, .held(untilMs: until))
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(outbox.records.count, 1, "a held pass records nothing")
+        XCTAssertEqual(uploader.lastStop, ServerAnswer(status: 429, code: "byte_budget"), "still shown while held")
+
+        clock.advance(ms: 1)
+        XCTAssertNil(uploader.heldUntilMs)
+        transport.then(stored(testBatchId(1)))
+        transport.then(stored(testBatchId(2)))
+        let after = await uploader.uploadPass()
+        XCTAssertEqual(after.done, 2)
+        XCTAssertEqual(after.end, .finished)
+    }
+
+    func testOnlyARetryAfterHoldsTheServer() async {
+        for (n, answer) in [(1, errorBody(429, "rate")), (2, errorBody(503, "busy")), (3, errorBody(507, "disk_low")),
+                            (4, errorBody(429, "rate", retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT")),
+                            (5, Result<HTTPResponse, TransportFailure>.failure(.timeout))] {
+            reset()
+            outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+            outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+            transport.then(answer)
+            let first = await uploader.uploadPass()
+            XCTAssertEqual(first.end, .stopped(.backoff), "\(n)")
+            XCTAssertNil(uploader.heldUntilMs, "\(n)")
+            transport.then(stored(testBatchId(2)))
+            let second = await uploader.uploadPass()
+            XCTAssertEqual(second.done, 1, "\(n): a back-off waits for that entry only")
+        }
+    }
+
+    // MARK: The answer that stopped a pass
+
+    /// 507 `disk_low` comes back with its code, so the screen can say the server's disk is low.
+    func testDiskLowComesBackWithItsCode() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(errorBody(507, "disk_low"))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.end, .stopped(.backoff))
+        XCTAssertEqual(report.stopAnswer, ServerAnswer(status: 507, code: "disk_low"))
+        XCTAssertEqual(uploader.lastStop, ServerAnswer(status: 507, code: "disk_low"))
+
+        // A pass that sends nothing leaves it (here: the only uploadable entry has no file); a pass that
+        // ends without such an answer clears it.
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        outbox.removeFile(testBatchId(2))
+        let early = await uploader.uploadPass()
+        XCTAssertEqual(early.sent, 0)
+        XCTAssertEqual(early.end, .finished)
+        XCTAssertEqual(uploader.lastStop?.code, "disk_low")
+        clock.advance(ms: 60_000)
+        transport.then(stored(testBatchId(1)))
+        let later = await uploader.uploadPass()
+        XCTAssertEqual(later.end, .finished)
+        XCTAssertNil(later.stopAnswer)
+        XCTAssertNil(uploader.lastStop)
+    }
+
+    func testEveryAnswerThatStopsAPassIsKept() async {
+        for row in rows where row.file == "kept" {
+            reset()
+            outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+            transport.then(row.answer)
+            let report = await uploader.uploadPass()
+            XCTAssertEqual(uploader.lastStop, report.stopAnswer, row.name)
+            switch row.answer {
+            case .success(let response):
+                XCTAssertEqual(report.stopAnswer?.status, response.status, row.name)
+                let codes: [String: String?] = ["503 role_not_set": "role_not_set", "429 rate, no Retry-After": "rate",
+                             "401 bad_token": "bad_token", "403 ring_not_registered": "ring_not_registered",
+                             "500": nil, "502 from nginx": nil]
+                if let code = codes[row.name] { XCTAssertEqual(report.stopAnswer?.code, code, row.name) }
+            case .failure:
+                XCTAssertNil(report.stopAnswer, "\(row.name): no answer, nothing to show but the failure")
+            }
+        }
+    }
+
+    // MARK: The server of a pass
+
+    func testTheServerIsAskedForAtTheStartOfEveryPass() async {
+        let servers = SwitchingServers()
+        uploader = Uploader(outbox: outbox, servers: servers, clock: clock, log: log)
+        let empty = await uploader.uploadPass()
+        XCTAssertEqual(empty.end, .finished)
+        XCTAssertEqual(servers.asked, 0, "nothing to send, nothing to ask")
+
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        let none = await uploader.uploadPass()
+        XCTAssertEqual(none.end, .noServer)
+        servers.fail = true
+        let unreadable = await uploader.uploadPass()
+        XCTAssertEqual(unreadable.end, .noServer)
+        XCTAssertTrue(outbox.records.isEmpty)
+        servers.fail = false
+
+        let a = ScriptedTransport(), b = ScriptedTransport()
+        servers.current = uploadServer("a", a)
+        a.then(errorBody(503, "busy", retryAfter: "30"))
+        let first = await uploader.uploadPass()
+        XCTAssertEqual(first.end, .stopped(.retryAfter(seconds: 30)))
+
+        // Another server (a new bundle was imported): the hold was the old server's.
+        servers.current = uploadServer("b", b)
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        b.then(stored(testBatchId(2)))
+        let second = await uploader.uploadPass()
+        XCTAssertEqual(second.done, 1)
+        XCTAssertEqual(b.requests.map(\.body), [sealedBatch(testBatchId(2))])
+
+        // Back to the first server within its 30 s: held.
+        servers.current = uploadServer("a", a)
+        outbox.add(testBatchId(3), body: sealedBatch(testBatchId(3)))
+        let back = await uploader.uploadPass()
+        XCTAssertEqual(back.end, .held(untilMs: clock.nowMs() + 30_000))
+        XCTAssertEqual(a.requests.count, 1)
+        XCTAssertEqual(servers.asked, 5)
+    }
+
+    func testANewServerStartsTheCertificateCountAfresh() async {
+        let servers = SwitchingServers()
+        uploader = Uploader(outbox: outbox, servers: servers, clock: clock, log: log)
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        let old = ScriptedTransport(), new = ScriptedTransport()
+        servers.current = uploadServer("old", old)
+        for _ in 1 ... Uploader.certificateProblemAfter {
+            old.then(.failure(.tls))
+            _ = await uploader.uploadPass()
+            clock.advance(ms: 60_000)
+        }
+        XCTAssertTrue(uploader.certificateProblem)
+        servers.current = uploadServer("new", new)
+        new.then(.failure(.tls))
+        _ = await uploader.uploadPass()
+        XCTAssertEqual(uploader.certificateFailuresInARow, 1)
+        XCTAssertFalse(uploader.certificateProblem)
+    }
+
+    /// The real source: the credentials in force, read from the Keychain at the start of every pass.
+    func testTheCredentialsInForceAreReadEveryPass() async throws {
+        let credentials = CredentialStore(keychain: KeychainStore(backend: InMemoryKeychain()),
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        let connections = FakeConnections(transport)
+        uploader = Uploader(outbox: outbox, servers: CurrentCredentialsServer(credentials: credentials, connections: connections),
+                            clock: clock, log: log)
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+
+        let before = await uploader.uploadPass()
+        XCTAssertEqual(before.end, .noServer)
+        XCTAssertTrue(connections.made.isEmpty)
+
+        func put(_ baseURL: String, seed: UInt8) throws {
+            var parts = BundleParts()
+            parts.baseURL = baseURL
+            try credentials.install(try PairingBundleParser.parse(parts.bytes),
+                                    identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: seed)),
+                                    certificateNotAfterMs: nil)
+            try credentials.confirmCandidate()
+        }
+        try put("https://one.example.test:27443", seed: 1)
+        transport.then(stored(testBatchId(1)))
+        _ = await uploader.uploadPass()
+        try put("https://two.example.test:27443", seed: 2)
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        transport.then(stored(testBatchId(2)))
+        _ = await uploader.uploadPass()
+
+        XCTAssertEqual(connections.made.map(\.address.displayHost), ["one.example.test:27443", "two.example.test:27443"])
+        XCTAssertEqual(transport.requests.map { $0.url.host ?? "" }, ["one.example.test", "two.example.test"])
+        XCTAssertEqual(outbox.records.map(\.action), [.done, .done])
+    }
+
+    func testCredentialsWithoutATransportSendNothing() async throws {
+        let credentials = CredentialStore(keychain: KeychainStore(backend: InMemoryKeychain()),
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        try credentials.install(try PairingBundleParser.parse(BundleParts().bytes),
+                                identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)),
+                                certificateNotAfterMs: nil)
+        try credentials.confirmCandidate()
+        uploader = Uploader(outbox: outbox,
+                            servers: CurrentCredentialsServer(credentials: credentials, connections: FakeConnections(nil)),
+                            clock: clock, log: log)
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.end, .noServer)
+        XCTAssertTrue(outbox.records.isEmpty)
+    }
+
     // MARK: Idempotency
 
     /// The server stores the batch but the answer is lost: the file stays, and the next attempt sends the
