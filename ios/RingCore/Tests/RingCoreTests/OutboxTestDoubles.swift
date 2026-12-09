@@ -190,7 +190,12 @@ final class RecordingNotifier: Notifier, @unchecked Sendable {
     private var _notes: [(kind: String, text: String)] = []
     var kinds: [String] { lock.withLock { _notes.map(\.kind) } }
     var texts: [String] { lock.withLock { _notes.map(\.text) } }
-    func notify(kind: String, text: String) { lock.withLock { _notes.append((kind, text)) } }
+    /// Called after each notification, on the notifying task (WP5c's cancel-race tests cancel right after a latch).
+    var onNotify: ((String) -> Void)?
+    func notify(kind: String, text: String) {
+        lock.withLock { _notes.append((kind, text)) }
+        onNotify?(kind)
+    }
 }
 
 final class RecordingLog: Log, @unchecked Sendable {

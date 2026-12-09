@@ -147,6 +147,50 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.state, c.before, "nothing persisted after the cancel")
     }
 
+    /// A cancel that lands after R17's commit (at the wizard's "finished" note) cannot hide the finished pairing
+    /// (the reviewer's MH1).
+    func testACancelAfterR17sCommitStillFinishes() {
+        let w = PairingWorld()
+        guard let c = runCancelling(w, arm: { fire in w.log.onNote = { if $0 == "finished" { fire() } } },
+                                    disarm: { w.log.onNote = nil }) else { return }
+        XCTAssertEqual(c.outcome, .finished)
+        XCTAssertNil(w.wizard)
+    }
+
+    /// For each latch path a cancel right after the latch's notification (the latch is persisted by then): run 1
+    /// returns the cancel's stop, the latch stays, and the next run returns what it returns without the cancel.
+    func testTheNextRunAfterACancelledLatch() {
+        let paths: [(name: String, setUp: (PairingWorld) -> Void, runFirst: Bool)] = [
+            ("R10 result 01", { $0.ring.authMode = { _ in .result(0x01) } }, false),
+            ("R10 result 02", { $0.ring.authMode = { _ in .result(0x02) } }, false),
+            ("R10 nonce refused 03", { $0.ring.nonceAnswer = { _ in .status(0x03) } }, false),
+            ("R10 two without a result", { $0.ring.authMode = { _ in .silence } }, true),
+            ("R10 unusable nonce at count 1", { w in
+                w.ring.authMode = { _ in .silence }
+                w.ring.nonceAnswer = { $0 == 2 ? .status(0x00) : nil }
+            }, true),
+            ("R12 result 01", { $0.ring.authMode = { $0 == 1 ? .normal : .result(0x01) } }, false),
+            ("R12 two without a result", { $0.ring.authMode = { $0 == 1 ? .normal : .silence } }, true),
+        ]
+        for p in paths {
+            let a = PairingWorld()
+            p.setUp(a)
+            if p.runFirst { _ = a.run() }
+            _ = a.run()
+            let withoutCancel = a.run()
+            let b = PairingWorld()
+            p.setUp(b)
+            if p.runFirst { _ = b.run() }
+            guard let c = runCancelling(b, arm: { fire in b.notifier.onNotify = { if $0 == "sync_latch" { fire() } } },
+                                        disarm: { b.notifier.onNotify = nil }) else { continue }
+            XCTAssertNotNil(b.state.syncLatch, p.name)
+            if case .stopped(_, PairingFlow.interruptedText)? = c.outcome {} else {
+                XCTFail("\(p.name): \(String(describing: c.outcome))")
+            }
+            XCTAssertEqual(b.run(), withoutCancel, "\(p.name): the next run is as without the cancel")
+        }
+    }
+
     /// f3a1575's `evenIfCancelled` records only the unusable reply's +1: everything else in the state is as at the
     /// cancel (at count 2 the latch too), nothing is shown, only the latch is notified, nothing but the scope's
     /// one disconnect reaches the ring, and the run returns the cancel's stop from count 0 and from count 1.
