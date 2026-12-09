@@ -595,6 +595,44 @@ def test_a_failed_first_state_write_removes_no_copy_so_the_older_copy_is_never_a
         _service_start(retry)
 
 
+def test_a_failed_state_write_then_a_retry_of_b_with_the_write_working(guard_env, tmp_path, monkeypatch):
+    """
+    Amendment 18 D-1 (b), its WP4 test, with real imports: export A fails; export B commits and the state
+    write raises OSError (its temporary path is a directory). The import returns; there is no state file;
+    both copies are kept; A is superseded and the status advises B. Retrying B's kept copy with the write
+    working imports it again: the readings are unchanged, last_completed_ms is set and the directory is empty.
+    """
+    from backend.src import sync
+    from backend.src.ingestion.manager import ExportImportError
+
+    first, second = guards.export_1(), guards.export_2()
+    sha_1, sha_2 = guards.sha_of(first.data()), guards.sha_of(second.data())
+    data = Path(guard_env.data_dir)
+    directory = guards._retry_dir(data)
+    with monkeypatch.context() as patch:
+        guards.FailAt(patch, "_upsert", 1)
+        with pytest.raises(ExportImportError):
+            guards.run_import(tmp_path, first, name="first.zip")
+    blocker = data / "import_state.json.tmp"
+    blocker.mkdir()
+    try:
+        guards.run_import(tmp_path, second, name="second.zip")  # returns: its data is committed
+        readings = guards.dump_all()
+        assert readings == second.expected()
+        assert not (data / "import_state.json").exists()
+        assert sorted(p.name for p in directory.iterdir()) == sorted([f"{sha_1}.zip", f"{sha_2}.zip"])
+        assert sync.import_retry_verdict(sha_1, sync._now_ms()) == "superseded"
+        assert sync.import_retry_status(sync._now_ms())["retryable_sha256"] == sha_2
+    finally:
+        blocker.rmdir()
+
+    before = sync._now_ms()
+    sync.ingest_export(str(directory / f"{sha_2}.zip"))
+    assert guards.dump_all() == readings
+    assert before <= sync.import_retry_last_completed_ms() <= sync._now_ms()
+    assert list(directory.iterdir()) == []
+
+
 # --- Amendment 17 D-1 rule 1 and amendment 19 D-1 rule 1: a kept copy retried gets no copy; an import that
 # reads as not an export removes only a copy it made ---
 
