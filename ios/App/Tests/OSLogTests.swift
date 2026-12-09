@@ -610,12 +610,21 @@ final class OSLogTests: XCTestCase {
             // 22 characters of their own need nothing more: two capitals, one `=`.
             ("key abcdefGhijklmnopqrStuw end", "key <redacted> end"),
             ("key axpqmemsabtqpttrrhgpqw= end", "key <redacted> end"),
-            // Glued to a letter before them, two capitals (the hole); a last character that cannot end 16
-            // bytes; 21 characters; one `=`.
-            ("key xabcdefGhijklmnopqrStuw end", same),
+            // Glued to up to three letters or digits they need nothing more either (round 4).
+            ("key xabcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key xaxpqmemsabtqpttrrhgpqw= end", "key <redacted> end"),
+            ("key keyabcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key abcdefGhijklmnopqrStuwxyz end", "key <redacted> end"),
+            // What this costs: a word of up to 25 letters with such a letter in its 22nd to 25th place.
+            ("ble connectionStateDidChange", "ble <redacted>"),
+            // After a sign that they start with, nothing is glued to them.
+            ("key wxyz/bcdefghijklmnopqrstuw end", "key <redacted> end"),
+            // Glued to four, two capitals (the hole); glued on both sides to more than three, even with three
+            // capitals; a last character that cannot end 16 bytes; 21 characters.
+            ("key wxyzabcdefGhijklmnopqrStuw end", same),
+            ("key zzzzabcdEfghIjklMnopqrstuwxyzv end", same),
             ("key abcdefGhijklmNopqrStux end", same),
             ("key bcdefGhijklmNopqrStuw end", same),
-            ("key xaxpqmemsabtqpttrrhgpqw= end", same),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
         }
@@ -742,6 +751,46 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
     }
 
+    // MARK: Rule 6(b) glued to a word (round 3 minor (b): `<key>x`, `x<key>y`, `<key>ms` passed whole)
+
+    func testBase64KeysGluedToAWordLeaveNoRunOfEightBytes() {
+        // Seeded: every other key is random; the rest are letters that read as camel case (a capital is
+        // followed by a small letter), with no digit or sign: what rule 6(a) leaves, about one key in 10,000.
+        var random = SplitMix(state: 0x91ed_b64e_7e57_0b5e)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        let upper = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        var failures = 0
+        var example = ""
+        for round in 0 ..< 2_000 {
+            var key = ""
+            if round % 2 == 0 {
+                key = Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }).base64EncodedString()
+                key.removeLast(2)
+            } else {
+                for _ in 0 ..< 21 {
+                    key.append(key.last?.isUppercase == true || random.next() % 2 == 0 ? pick(lower) : pick(upper))
+                }
+                key.append(key.last?.isUppercase == true ? pick(["g", "w"]) : pick(["A", "Q", "g", "w"]))
+            }
+            XCTAssertEqual(Data(base64Encoded: key + "==")?.count, 16, key)
+            let urlSafe = String(key.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [key + "==", key, urlSafe] {
+                for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                    let line = "got " + before + spelling + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling.prefix(22))
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 11).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }
@@ -824,12 +873,13 @@ final class OSLogTests: XCTestCase {
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
-            // 16 bytes in base64 glued to a word, before or after them: no digit, no padding, fewer than
-            // three capitals and (a) does not take them. A digit outside the 22 does not count.
-            "key xabcdefGhijklmnopqrStuw",
+            // 16 bytes in base64 glued to four letters or digits or more, before or after them, that (a) does
+            // not take: no digit, no padding, fewer than three capitals, or camel case glued after. A digit
+            // outside the 22 does not count.
+            "key wxyzabcdefGhijklmnopqrStuw",
             "id v2keyaxpqmemsabtqpttrrhgpqw",
-            "key axpqmemsabtqpttrrhgpqwx",
-            "key WeeaxayzwHnWnHiwEfVcrwx",    // camel case, glued after: about one key in 5,600
+            "key axpqmemsabtqpttrrhgpqwxyzv",
+            "key WeeaxayzwHnWnHiwEfVcrwxyzv",
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
