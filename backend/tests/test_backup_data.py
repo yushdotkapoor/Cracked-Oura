@@ -1195,7 +1195,8 @@ def test_unit_files_run_the_script_daily():
     assert service["Type"] == ["oneshot"]
     assert service["ExecStart"] == ["@REPO@/deploy/backup-data.sh"]
     assert service["UMask"] == ["0077"]
-    assert service["TimeoutStartSec"] == ["30min"]
+    # Above the 5-minute SQLite wait plus the 20-minute DEST wait, with room for a large database.
+    assert service["TimeoutStartSec"] == ["2h"]
     assert "CRACKED_OURA_DATA_DIR" not in " ".join(service.get("Environment", []))  # same default as the server
     timer = _unit(TIMER_UNIT)
     assert timer["OnCalendar"] and timer["Persistent"] == ["true"]
