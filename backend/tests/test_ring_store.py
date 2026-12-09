@@ -1080,7 +1080,8 @@ def test_each_writer_raises_redecode_requests_by_exactly_one(env):
 RING_OBJECT_KEYS = {
     "serial", "hardware_id", "firmware", "state", "registered_at_ms", "cutover_at", "cutover_utc_ms",
     "cutover_clamped_from_ms", "end_at", "end_utc_ms", "battery", "records_total", "resume_cursor_ms",
-    "last_upload", "last_record_local", "last_record_utc_ms", "records_24h", "volume_warning",
+    "last_upload", "last_new_records_received_ms", "last_record_local", "last_record_utc_ms", "records_24h",
+    "volume_warning",
     "export_rows_after_cutover", "decode",
 }
 DECODE_KEYS = {
@@ -1100,7 +1101,8 @@ def test_ring_object_of_an_authorised_ring(env):
         "serial": SERIAL, "hardware_id": None, "firmware": None, "state": "authorised", "registered_at_ms": None,
         "cutover_at": None, "cutover_utc_ms": None, "cutover_clamped_from_ms": None, "end_at": None,
         "end_utc_ms": None, "battery": None, "records_total": 0, "resume_cursor_ms": 0, "last_upload": None,
-        "last_record_local": None, "last_record_utc_ms": None, "records_24h": 0, "volume_warning": False,
+        "last_new_records_received_ms": None, "last_record_local": None, "last_record_utc_ms": None,
+        "records_24h": 0, "volume_warning": False,
         "export_rows_after_cutover": 0,
         "decode": {"version": 0, "pending": False, "last_ok_at_ms": None, "last_error": None, "undated_records": 0,
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,

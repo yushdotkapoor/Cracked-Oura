@@ -40,6 +40,7 @@ TZ_FUTURE_LIMIT_MS = 600_000              # D2: a tz entry more than 10 minutes 
 TZ_PAST_LIMIT_MS = DAY_MS                 # D2: so is one before the ring's created_at_ms less one day
 VOLUME_WARNING_RECORDS = 400_000          # amendment 1 A4-1: ten times a normal day
 CUTOVER_BOUND_MARGIN_MS = 1_000           # amendment 3 C3-A4: one second after the newest export reading
+OWN_CLOCK_TAG = 0x42                      # the session's own clock record; it is not new data (T S)
 
 SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
 ATTRIBUTES = ("hardware_id", "firmware", "bootloader", "api")
@@ -196,6 +197,27 @@ def _resume_cursor_ms(conn: sqlite3.Connection, ring_id: int) -> int:
 def _records_total(conn: sqlite3.Connection, ring_id: int) -> int:
     return conn.execute("SELECT COALESCE(SUM(new_count), 0) FROM ring_upload_batch WHERE ring_id = ?",
                         (ring_id,)).fetchone()[0]
+
+
+# Amendment 19 section 2 (T S): the newest of the ring's batches by id that inserted a record other than
+# the session's own clock record. A record row names the batch that inserted it (`batch_pk`; a re-sent
+# record keeps its first batch), so "inserted" is "some ring_record row has batch_pk = this batch". The
+# batches are walked newest first through ix_ring_batch_ring and each one is probed through
+# ix_ring_record_batch.
+_LAST_NEW_RECORDS_SQL = (
+    "SELECT b.received_at_ms FROM ring_upload_batch AS b WHERE b.ring_id = ? AND EXISTS ("
+    "SELECT 1 FROM ring_record AS r WHERE r.batch_pk = b.id AND r.tag != ?) ORDER BY b.id DESC LIMIT 1"
+)
+
+
+def _last_new_records_received_ms(conn: sqlite3.Connection, ring_id: int) -> Optional[int]:
+    """
+    `last_new_records_received_ms` (T S): the `received_at_ms` of the newest batch **by id** among this
+    ring's batches that inserted at least one record with a tag other than 0x42; None when there is none.
+    By id, not by time, so a time stamped by a wrong server clock is replaced by the next such batch.
+    """
+    row = conn.execute(_LAST_NEW_RECORDS_SQL, (ring_id, OWN_CLOCK_TAG)).fetchone()
+    return None if row is None else row[0]
 
 
 def _newest_export_reading(conn: sqlite3.Connection) -> Optional[datetime]:
@@ -604,7 +626,8 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     """
     The ring object of A4 (as extended by amendments 1, 3, 10, 14 and 15) without its `key` block, or
     None when the serial is not authorised. It holds counts, times and states, never a reading value.
-    `now_ms` (default: the server clock) bounds `records_24h`. `last_record_utc_ms` is an addition for
+    `now_ms` (default: the server clock) bounds `records_24h`. `last_new_records_received_ms` is the field
+    behind the card's 36-hour warning (amendment 19 section 2). `last_record_utc_ms` is an addition for
     the dashboard card; clients ignore keys they do not know.
     """
     ring = _ring_row(conn, serial)
@@ -645,6 +668,7 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
         "records_total": _records_total(conn, ring_id),
         "resume_cursor_ms": _resume_cursor_ms(conn, ring_id),
         "last_upload": last_upload,
+        "last_new_records_received_ms": _last_new_records_received_ms(conn, ring_id),
         "last_record_local": last_record_local,
         "last_record_utc_ms": last_record_utc_ms,
         "records_24h": records_24h,
