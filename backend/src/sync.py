@@ -401,16 +401,17 @@ def _expire_import_retry(now_ms: int, keep: Optional[str]) -> None:
         _write_import_state(last, False)
 
 
-def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
+def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> bool:
     """
-    Copies the zip to import_retry/<sha256>.zip (0600) unless that copy exists. Always a copy, never a
-    hard link: a link would share the source's modification time and mode. The copy's modification time
-    is the server's clock now; it is what "when the copy was made" means. An existing copy is not touched.
+    Copies the zip to import_retry/<sha256>.zip (0600) unless that copy exists; True when it made the copy.
+    Always a copy, never a hard link: a link would share the source's modification time and mode. The copy's
+    modification time is the server's clock now; it is what "when the copy was made" means. An existing copy
+    is not touched.
     """
     directory = private_dir(IMPORT_RETRY_SUBDIR)
     target = directory / f"{sha256}.zip"
     if os.path.lexists(target):
-        return
+        return False
     part = directory / f"{sha256}.zip{_PART_SUFFIX}"
     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as out:
@@ -422,6 +423,7 @@ def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
     os.utime(part, ns=(now_ms * 1_000_000, now_ms * 1_000_000))
     os.rename(part, target)
     logger.info("Kept a retry copy of %s as %s", os.path.basename(str(zip_path)), target)
+    return True
 
 
 def _import_completed(now_ms: int) -> None:
@@ -446,13 +448,6 @@ def _import_completed(now_ms: int) -> None:
         _write_import_state(now_ms, False)
 
 
-def _inside_retry_dir(zip_path: str) -> bool:
-    """True when the file is inside import_retry/: a kept copy being imported again."""
-    directory = os.path.realpath(_import_retry_dir())
-    real = os.path.realpath(zip_path)
-    return real != directory and os.path.commonpath([directory, real]) == directory
-
-
 def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure: bool = True) -> None:
     """
     Parses an Oura export ZIP into the database using its own session.
@@ -461,18 +456,17 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
     Raises ingestion.InvalidExportError for files that are not an Oura export.
 
     With `keep_on_failure` a private copy of the zip is placed in import_retry/ before anything is parsed,
-    so a failure, or a killed process, leaves the export available for another try. A file that is already
-    a kept copy (inside import_retry/) is not copied again. A completed import removes every kept copy; a file
-    that is not an export removes its own copy, unless it is a kept copy (amendment 17 D-1 rule 1); any other
-    failure removes nothing.
+    so a failure, or a killed process, leaves the export available for another try. A completed import
+    removes every kept copy; a file that is not an export removes the copy only when this call made it
+    (amendment 17 D-1 rule 1); any other failure removes nothing.
     """
     with data_write_lock:
         expire_import_retry(_now_ms(), keep=str(zip_path))
         sha256 = _sha256_file(str(zip_path))
-        kept_copy = _inside_retry_dir(str(zip_path))
-        if keep_on_failure and not kept_copy:
+        made_copy = False
+        if keep_on_failure:
             try:
-                _keep_retry_copy(str(zip_path), sha256, _now_ms())
+                made_copy = _keep_retry_copy(str(zip_path), sha256, _now_ms())
             except OSError as e:
                 # Without the copy a failed import could not be repeated: import nothing instead.
                 raise RuntimeError(f"Could not keep a retry copy of the export; nothing was imported: {e}") from e
@@ -480,10 +474,11 @@ def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure
         try:
             OuraParser(db).parse_zip(str(zip_path), work_dir=work_dir)
         except InvalidExportError:
-            # A kept copy that reads as not an export stays: removing it could leave an older copy advised, one
-            # that would put older readings over those of an import whose state was never written (amendment 17
-            # D-1 rule 1). An upload that is not an export leaves no copy.
-            if not kept_copy:
+            # Only a copy this call made goes (amendment 17 D-1 rule 1): an upload that is not an export leaves
+            # no copy, and a copy kept before (a kept copy retried, or the same bytes uploaded again) stays.
+            # Removing that one could leave an older copy advised, one that would put older readings over
+            # those of an import whose state was never written.
+            if made_copy:
                 with suppress(OSError):
                     (_import_retry_dir() / f"{sha256}.zip").unlink()
             raise

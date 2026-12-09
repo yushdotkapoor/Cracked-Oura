@@ -11,8 +11,9 @@ WP4, the import guard: tests for behaviour that mutants showed the tests in test
   writes that nothing is pending; the expiry pass removes copies made before the last import only while removal
   is pending, and never raises (amendment 16 D-1 as changed by amendment 17 D-1). If the first state write
   fails, no copy is removed.
-- sync.py `ingest_export`: a retry of a kept copy that reads as not an export removes nothing (amendment 17
-  D-1 rule 1), and `import_retry_status` gives `retryable_age_s` (amendment 16 Z S).
+- sync.py `ingest_export`: a file that reads as not an export removes the retry copy only when that import
+  made it (amendment 17 D-1 rule 1): a kept copy retried, or the same bytes uploaded again, stay.
+  `import_retry_status` gives `retryable_age_s` (amendment 16 Z S).
 """
 import io
 import json
@@ -561,7 +562,7 @@ def test_a_failed_first_state_write_removes_no_copy_so_the_older_copy_is_never_a
         _service_start(retry)
 
 
-# --- Amendment 17 D-1 rule 1: a kept copy that reads as not an export stays ---
+# --- Amendment 17 D-1 rule 1: an import that reads as not an export removes only a copy it made ---
 
 _DIES_BEFORE_THE_STATE = """
 import os, sys
@@ -603,8 +604,9 @@ def test_vector_seed_19494_an_invalid_retry_of_a_kept_copy_removes_nothing(retry
 def test_a_damaged_kept_copy_that_reads_as_not_an_export_stays(retry, monkeypatch):
     """
     Amendment 17 D-1 rule 1, its test: the newest kept copy has its first bytes overwritten, and its retry
-    through the real parser reads as not an export. Nothing is removed, no copy of the damaged bytes is made,
-    and the older copy stays superseded (the rule's cost: until the damaged copy expires).
+    through the real parser reads as not an export. The damaged copy stays (that import did not make it); the
+    copy of the damaged bytes that the retry made, under their own hash, goes again; and the older copy stays
+    superseded (the rule's cost: until the damaged copy expires).
     """
     from backend.src.ingestion import OuraParser
     from backend.src.ingestion.manager import InvalidExportError
@@ -629,6 +631,29 @@ def test_a_damaged_kept_copy_that_reads_as_not_an_export_stays(retry, monkeypatc
     assert copy.read_bytes() == damaged
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
     assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == sha_e2
+
+
+def test_the_same_bytes_uploaded_again_that_read_as_not_an_export_leave_the_kept_copy(retry):
+    """
+    Amendment 17 D-1 rule 1, the re-upload: export A fails and is kept. The same bytes, uploaded again from
+    outside import_retry/, read as not an export; that import found A's copy already kept and did not make it,
+    so the copy stays, untouched and still the one advised. So it does after an import that keeps no copy.
+    An upload of other bytes that is not an export still leaves no copy of its own.
+    """
+    from backend.src.ingestion.manager import InvalidExportError
+
+    retry.fail(retry.make("a.zip", A))
+    copy = retry.dir / f"{SHA_A}.zip"
+    before = (copy.stat().st_mtime_ns, copy.stat().st_mode)
+    retry.clock.advance(hours=1)
+    retry.fail(retry.make("a-again.zip", A), error=InvalidExportError("not an export"))
+    retry.fail(retry.make("a-third.zip", A), error=InvalidExportError("not an export"), keep_on_failure=False)
+    assert retry.names() == [f"{SHA_A}.zip"]
+    assert (copy.read_bytes(), copy.stat().st_mtime_ns, copy.stat().st_mode) == (A, *before)
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_A
+
+    retry.fail(retry.make("b.zip", B), error=InvalidExportError("not an export"))
+    assert retry.names() == [f"{SHA_A}.zip"]
 
 
 # --- retryable_age_s (amendment 16 Z S) ---
