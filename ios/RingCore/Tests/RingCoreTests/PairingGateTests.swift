@@ -726,6 +726,30 @@ final class PairingGateTests: XCTestCase {
         XCTAssertNil(v.pairingSerial)
     }
 
+    /// Rule 8 (A23 §2), the reviewer's MD07: a run that waits behind a gate another call set, and is cancelled
+    /// there, is withdrawn and does not call `leavePairing()`. The other call's gate stays set, the observer hears
+    /// nothing, no transport call is made, and the run returns the left text.
+    func testAWithdrawnRunLeavesAnotherCallsGateSet() {
+        let w = PairingWorld()
+        let gate = w.gate
+        XCTAssertEqual(w.sim.run { await gate.enterPairing() }, .entered)
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
+        XCTAssertTrue(gate.pairingWaits)
+        task.cancel()
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: PairingFlow.leftText))
+        XCTAssertTrue(gate.pairingActive, "the other call's gate stays set")
+        XCTAssertFalse(gate.pairingWaits)
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, [], "no observer call")
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 0)
+        XCTAssertEqual(w.wizardTransport.calls, 0)
+        gate.leavePairing()   // the other call's exit
+    }
+
     /// Review MR58: with a pairing for another ring open, `run` refuses before the gate: no observer call, no
     /// page, and it does not wait for a running session.
     func testAnotherRingsOpenPairingIsRefusedBeforeTheGate() {
