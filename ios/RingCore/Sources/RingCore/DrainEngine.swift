@@ -273,6 +273,7 @@ public final class DrainEngine: @unchecked Sendable {
             switch await link.next() {
             case .notification(let bytes):
                 let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
                 guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.first == 0x2c }) else {
                     s.ignored += max(frames.count, 1)
                     continue
@@ -303,6 +304,7 @@ public final class DrainEngine: @unchecked Sendable {
             switch await link.next() {
             case .notification(let bytes):
                 let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
                 guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2e }) else {
                     s.ignored += max(frames.count, 1)
                     continue
@@ -722,7 +724,9 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// `2f 02 2f xx` with xx not 00, in any state after authentication, is a latch cause (v3 G3).
+    /// `2f 02 2f xx` with xx not 00 is a latch cause in every state that reads the ring: AUTH_NONCE,
+    /// AUTH_RESULT, PREP, FLUSH and COLLECT (v3 G3: "during a session"; ruling m6). `2f 02 2f 00` has a row
+    /// only in COLLECT (END(error), C3-G2); in the other states it matches no row and is ignored and counted.
     private func refusal(_ s: Session, in frames: [Frame]) -> Next? {
         for frame in frames where frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2f && frame.payload[1] != 0x00 {
             return latch(s, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
