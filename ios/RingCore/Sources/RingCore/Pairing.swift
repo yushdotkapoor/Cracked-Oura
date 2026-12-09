@@ -130,7 +130,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// Amendment 22 item 1: the page in a state where the probe said `KEYED` while an install of this wizard
     /// was outstanding. It never advises a reset.
     static let keyedAfterOurInstallText = "The ring holds a key and this app sent one. Tap Retry to check that it is ours."
-    static let refusedText = "The ring refused the key; it probably holds another one. No authentication is attempted. " + startOverToR2Text
+    static let refusedCause = "The ring refused the key; it probably holds another one. No authentication is attempted."
+    static let refusedText = refusedCause + " " + startOverToR2Text
     static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
@@ -1563,15 +1564,30 @@ public final class PairingFlow: @unchecked Sendable {
         Halt(.stopped(at: step, reason: withoutResetAdvice(reason)), linkClosed: true)
     }
 
-    /// Amendment 28 §3.2: while `install_sent_before` is true, a stop text that advises a reset or Forget This
-    /// Device, or says nothing has been changed, reads `flagText` instead as a whole (`flagLatchedText` while
-    /// the sync latch is set). R12's failure text, which says "Do not use Forget This Device", stays. A state
-    /// that cannot be read counts as the flag true: no reset advice when in doubt.
+    /// Amendment 28 §3.2 (with the PA's ruling 1 on it: the cause stays): while `install_sent_before` is true,
+    /// a stop text that advises a reset or Forget This Device, or says nothing has been changed, keeps its
+    /// cause and reads `flagText` in place of the advice (`flagLatchedText` while the sync latch is set). R12's
+    /// failure text, which says "Do not use Forget This Device", stays. A state that cannot be read counts as
+    /// the flag true: no reset advice when in doubt.
     private func withoutResetAdvice(_ text: String) -> String {
         guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: text.contains) else { return text }
-        guard let s = try? state.read() else { return Self.flagText }
+        guard let s = try? state.read() else { return Self.keepingTheCause(text, advice: Self.flagText) }
         guard s.wizard?.installSentBefore == true else { return text }
-        return s.syncLatch == nil ? Self.flagText : Self.flagLatchedText
+        return Self.keepingTheCause(text, advice: s.syncLatch == nil ? Self.flagText : Self.flagLatchedText)
+    }
+
+    /// The sentences of `text` before its advice, then `advice`. The advice starts at a1:390's Start over text,
+    /// or at the first sentence that holds a phrase of `resetAdvice`, and runs to the end.
+    static func keepingTheCause(_ text: String, advice: String) -> String {
+        let body = text.hasSuffix(startOverToR2Text) ? String(text.dropLast(startOverToR2Text.count)) : text
+        let parts = body.trimmingCharacters(in: .whitespaces).components(separatedBy: ". ")
+        var cause: [String] = []
+        for (i, part) in parts.enumerated() where !part.isEmpty {
+            let sentence = i < parts.count - 1 ? part + "." : part
+            if resetAdvice.contains(where: sentence.contains) { break }
+            cause.append(sentence)
+        }
+        return (cause + [advice]).joined(separator: " ")
     }
 
     /// The page of a latch that a result other than 00, or a refused nonce request, set at R10, R12 or R13

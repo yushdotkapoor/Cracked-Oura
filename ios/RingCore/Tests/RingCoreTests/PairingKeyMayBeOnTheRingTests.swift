@@ -76,7 +76,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         let connects = w.ring.connectCalls
         w.ring.connectFails = { $0 > connects + 1 }   // R5's connect works; both of R7's fail
         let installs = w.ring.writes.filter { $0.starts(with: Frames.installPrefix) }.count
-        XCTAssertEqual(w.run(), .stopped(at: .r7, reason: PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r7, reason: "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + PairingFlow.flagText))
         XCTAssertEqual(w.log.count(containing: "R7 reconnect attempt 2 failed"), 1)
         XCTAssertEqual(w.wizard?.promptSeen, false)
         XCTAssertEqual(w.wizard?.bondProven, false)
@@ -120,7 +120,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
     func testAForeignKeyCostsOneResultThenStartOverLeadsToR2() throws {
         let w = PairingWorld()
         w.ring.installMode = { _ in .status(0x02) }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.installSentBefore, true)
         w.ring.key = Self.foreign   // the other host's key, behind the refusal
@@ -150,7 +150,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
     func testAForeignKeysNonceRefusal03ClearsTheFlagAndStartOverLeadsToR2() throws {
         let w = PairingWorld()
         w.ring.installMode = { _ in .status(0x02) }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
         w.ring.key = Self.foreign
         w.ring.nonceAnswer = { _ in .status(0x03) }
         try w.flow.startOver()
@@ -161,6 +161,41 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         try w.store.clearLatch()
         try w.flow.startOver()
         XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "to R2")
+    }
+
+    /// The PA's ruling 1 on §3.2: with the flag true, each stop of R5 to R9 keeps its cause in front and puts
+    /// §3.2's text in place of the advice; none holds a forbidden phrase. Each case: the first install was
+    /// lost (the ring stays reset), kill, Start over to R5, then the fault.
+    func testEachStopWithTheFlagKeepsItsCauseAndGivesSection32sText() throws {
+        let cases: [(String, PairingStep, String, (PairingWorld, _ connects: Int, _ probes: Int) -> Void)] = [
+            ("R5 connect failed", .r5, "The phone could not connect to the ring. Put it next to the phone and try again.",
+             { w, c, _ in w.ring.connectFails = { $0 == c + 1 } }),
+            ("R5 firmware read unanswered", .r5, "The ring did not answer the firmware read.",
+             { w, c, _ in w.ring.firmwareSilent = { $0 == c + 1 } }),
+            ("R5 question 1 not answered", .r5,
+             "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed.",
+             { w, _, _ in w.owner.script["pairingPromptSeen"] = [.cancelled] }),
+            ("R6 probe unanswered", .r6, "The ring did not answer the reset check.",
+             { w, _, p in w.ring.probeAnswer = { $0 == p + 1 ? .silence : nil } }),
+            ("R7 reconnect failed twice", .r7,
+             "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed.",
+             { w, c, _ in w.ring.connectFails = { $0 > c + 1 } }),
+            ("R7 question 2 yes", .r7,
+             "iOS asked to pair again, so the phone and the ring did not keep their pairing. The pairing stops before the key is installed.",
+             { w, _, _ in w.owner.script["pairingPromptSeenAgain"] = [.yes] }),
+            ("R8 probe unanswered", .r8, "The ring did not answer the reset check.",
+             { w, _, p in w.ring.probeAnswer = { $0 == p + 2 ? .silence : nil } }),
+            ("R9 refused", .r9, PairingFlow.refusedCause, { w, _, _ in w.ring.installMode = { _ in .status(0x02) } }),
+        ]
+        for (name, step, cause, fault) in cases {
+            let w = PairingWorld()
+            w.ring.installMode = { _ in .ignore }
+            w.killAfterTheInstallFrame()
+            try w.flow.startOver()
+            fault(w, w.ring.connectCalls, w.ring.probes)
+            XCTAssertEqual(w.run(), .stopped(at: step, reason: cause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.wizard?.installSentBefore, true, name)
+        }
     }
 
     /// Resume order item 4 (§3.2's R12/R13 point; §3 test 4 does not catch it): the latched-stop page at R12
