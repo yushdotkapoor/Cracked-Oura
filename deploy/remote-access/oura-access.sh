@@ -61,6 +61,11 @@ owner_home() {
 }
 
 PKI_DIR=${CRACKED_OURA_PKI_DIR:-$(owner_home)/.local/share/CrackedOura/pki}
+TMPDIR=${TMPDIR:-/tmp}
+# Made absolute once: the ring commands run from the repository root, where a relative path given
+# to them (the PKCS#12, the CA, the bundle) would name another file.
+[[ $PKI_DIR == /* ]] || PKI_DIR=$PWD/$PKI_DIR
+[[ $TMPDIR == /* ]] || TMPDIR=$PWD/$TMPDIR
 SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
 STATE_LOCK="$PKI_DIR/state.lock"
@@ -640,7 +645,7 @@ cmd_add_app() {
     state_unlock
 
     # mktemp -d makes the directory with mode 0700; the chmod says so again in case of an odd mktemp.
-    ADD_APP_BUNDLE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oura-app-bundle.XXXXXXXXXX")
+    ADD_APP_BUNDLE_DIR=$(mktemp -d "$TMPDIR/oura-app-bundle.XXXXXXXXXX")
     chmod 700 "$ADD_APP_BUNDLE_DIR"
     local bundle="$ADD_APP_BUNDLE_DIR/$name.ouraring"
 

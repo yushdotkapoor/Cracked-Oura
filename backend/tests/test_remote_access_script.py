@@ -1716,6 +1716,23 @@ def test_add_app_and_revoke_hints_quote_their_paths(tmp_path, initialised):
     assert not (odd.root / "PWNED").exists() and not (odd.tree(ODD) / "PWNED").exists()
 
 
+@pytest.mark.parametrize("relative", ["CRACKED_OURA_PKI_DIR", "TMPDIR"])
+def test_add_app_works_with_a_relative_pki_directory_or_tmpdir(box, relative):
+    # The ring command runs from the repository root, so every path it is given has to be absolute
+    # however the owner wrote it.
+    box.set_role("live")
+    done = box.run("new", "add-app", "test1", **{relative: os.path.relpath(box.env("new")[relative], box.root)})
+    assert done.returncode == 0, done.stderr
+    devices = box.pki("new") / "devices"
+    bundle = box.tmp / box.tmp_entries()[0] / "test1.ouraring"
+    add = box.cli_calls()[-1]["argv"]
+    assert add[3:5] == ["add-device", "test1"]
+    for flag, path in (("--p12", devices / "test1.p12"), ("--ca", box.pki("new") / "ca.crt"), ("--bundle-out", bundle)):
+        assert add[add.index(flag) + 1] == str(path)
+    assert json.loads(bundle.read_text())["name"] == "test1"
+    assert str(bundle) in done.stdout and str(devices / "test1.password") in done.stdout
+
+
 # --- install: only its temporary file, with every system command replaced by a recorder -----------
 
 @pytest.mark.parametrize("fail_on", ["", "1", "4", "5"])
