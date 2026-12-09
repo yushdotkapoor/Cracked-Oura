@@ -1,6 +1,7 @@
 // Amendment 28: while `install_sent_before` is true our key may be on the ring. Start over leads to R5 (§3.1),
-// `25 01 01` is checked by one probe when the flag was true before the install (§3.3), and only a result 01
-// or 03 clears the flag (§4). Each test names its section.
+// no page advises a reset or Forget This Device (§3.2), `25 01 01` is checked by one probe when the flag was
+// true before the install (§3.3), only a result 01 or 03 clears the flag (§4), and a "no" to bond question 1
+// goes on to R6 (§5). Each test names its section.
 //
 // Probes, installs and authentications are numbered over the ring's life, as in PairingInstallTests.
 
@@ -12,6 +13,78 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
     static let foreign: [UInt8] = Array(repeating: 0x77, count: 16)
     /// A nonce reply from a reset ring that gives one (the ring holds no key to check the block against).
     static let nonce: WizRing.ProbeAnswer = .bytes([0x2f, 0x10, 0x2c] + Array(repeating: 0x5a, count: 15))
+
+    // MARK: §3.1 and §5
+
+    /// §3 test 1, B-1's schedule (review-amend22.md:26-30): install 1 is stored but applied late; the probe
+    /// answers `.r02`; install 2 is acked but not kept; R10's nonce request is answered `2f 02 2f 02` → latch,
+    /// "refused", the flag true, and the latch's page in §3.2's latched form. The late key lands; `clearLatch`,
+    /// Start over → R5 with `owner_reset_confirmed` true and `install_attempts` 0. The run: question 1 "no"
+    /// (§5), R6 `.keyed` → inferred ack, one authentication 00, finished.
+    func testB1sScheduleFinishesThroughR5AndR6sInferredRow() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { $0 == 1 ? .ignore : .frame([0x25, 0x01, 0x00]) }   // the reset ring answers 2f 02 2f 02
+        XCTAssertEqual(w.run(), .latched(reason: "the ring refused the nonce request (2f 02 2f 02)"))
+        XCTAssertEqual(w.ring.installs, 2)
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.installSentBefore, true)
+        XCTAssertEqual(w.owner.pages.last?.message,
+                       "The ring's sync is stopped: the ring refused the nonce request (2f 02 2f 02). " + PairingFlow.flagLatchedText)
+
+        w.ring.key = w.key   // install 1 lands
+        try w.store.clearLatch()
+        try w.flow.startOver()
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true, "to R5")
+        XCTAssertEqual(w.wizard?.installAttempts, 0)
+        w.owner.script["pairingPromptSeen"] = [.no]
+        let atR10 = w.firstSight(of: .r10)
+        let from = w.owner.shown.count
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(Array(w.shown(from: from).prefix(3)), [.r5, .r6, .r10], "no stop at R5")
+        XCTAssertEqual(atR10.value?.wizard?.promptSeen, false)
+        XCTAssertEqual(atR10.value?.wizard?.installAckInferred, true)
+        XCTAssertEqual(w.ring.auths, 3, "R10's, then R12's and R16's on the ring's own key")
+        XCTAssertEqual(w.ring.installs, 2, "no third install")
+    }
+
+    /// §5 test 1, A25 test 1 with question 1 answered "no": the install is stored without an ack; kill; Start
+    /// over → R5; "no" → R6 `.keyed` → inferred ack, one authentication, finished. There is no stop at R5.
+    func testBondQuestion1NoWithTheFlagGoesOnToR6sInferredRow() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { _ in .silent }
+        w.killAfterTheInstallFrame()
+        try w.flow.startOver()
+        w.owner.script["pairingPromptSeen"] = [.no]
+        let atR11 = w.firstSight(of: .r11)
+        let from = w.owner.shown.count
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(Array(w.shown(from: from).prefix(4)), [.r5, .r6, .r10, .r11])
+        XCTAssertEqual(w.log.count(containing: "R5 no pairing request; an install was sent before"), 1)
+        XCTAssertEqual(atR11.value?.wizard?.promptSeen, false)
+        XCTAssertEqual(atR11.value?.auths, 1)
+        XCTAssertEqual(w.ring.installs, 1)
+    }
+
+    /// §5 test 2: the flag true, R6 `.r02`, question 1 "no" → R7 runs (§5.2); its reconnect fails twice → stop
+    /// with §3.2's text, and no install frame is written.
+    func testBondQuestion1NoWithTheFlagStillNeedsR7BeforeAnInstall() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { _ in .ignore }   // the ring stays reset
+        w.killAfterTheInstallFrame()
+        try w.flow.startOver()
+        w.owner.script["pairingPromptSeen"] = [.no]
+        let connects = w.ring.connectCalls
+        w.ring.connectFails = { $0 > connects + 1 }   // R5's connect works; both of R7's fail
+        let installs = w.ring.writes.filter { $0.starts(with: Frames.installPrefix) }.count
+        XCTAssertEqual(w.run(), .stopped(at: .r7, reason: PairingFlow.flagText))
+        XCTAssertEqual(w.log.count(containing: "R7 reconnect attempt 2 failed"), 1)
+        XCTAssertEqual(w.wizard?.promptSeen, false)
+        XCTAssertEqual(w.wizard?.bondProven, false)
+        XCTAssertEqual(w.ring.writes.filter { $0.starts(with: Frames.installPrefix) }.count, installs, "no install frame")
+    }
+
+    // §5 test 3 (the flag false, question 1 "no" → stop before the install) is
+    // PairingEvidenceTests.testBondQuestion1NoStopsBeforeTheInstall, which stands.
 
     // MARK: §3.3
 

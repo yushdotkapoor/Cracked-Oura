@@ -586,11 +586,20 @@ public final class PairingFlow: @unchecked Sendable {
         else { throw stop(.r5, "The ring did not answer the hardware read. " + Self.notResetBeforeInstallText) }
         log.note("pairing", "R5 reads done; insufficient security seen: \(transport.lastAttErrorWasInsufficientSecurity)")
 
-        guard case .yes = await owner.ask(.pairingPromptSeen) else {
+        // Amendment 28 §5: while the flag is true, a "no" goes on to R6 with `prompt_seen` false: after a Start
+        // over to R5 the phone keeps its bond, so iOS shows no prompt. R7 still comes before every install.
+        let answer = await owner.ask(.pairingPromptSeen)
+        let promptSeen: Bool
+        if case .yes = answer {
+            promptSeen = true
+        } else if case .no = answer, try wizard(serial, at: .r5).installSentBefore {
+            promptSeen = false
+            log.note("pairing", "R5 no pairing request; an install was sent before, so the wizard goes on")
+        } else {
             throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
         }
         try updateWizard(serial, at: .r5) { w in
-            w.promptSeen = true
+            w.promptSeen = promptSeen
             w.hardwareId = hardwareId
             w.firmware = firmware.firmware
             w.bootloader = firmware.bootloader
