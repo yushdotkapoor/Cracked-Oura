@@ -216,6 +216,34 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    func testEscapesLinkedToALiteralGoWithIt() {
+        // Finding F3(a): the literal ends at its quote, and two escapes after it passed on their own.
+        for (line, expected) in [
+            (#"got b'\x01\x02\x03'\x04\x05 ok"#, "got b'<redacted>'<redacted> ok"),
+            (#"got b'\x01'\x04 ok"#, "got b'<redacted>'<redacted> ok"),
+            (#"got b'\x01', \x04 ok"#, "got b'<redacted>', <redacted> ok"),
+            (#"got b'\x01'%41+\x42 ok"#, "got b'<redacted>'<redacted> ok"),
+            // The same before the `b`.
+            (#"got \x04\x05(b'\x01') ok"#, "got <redacted>(b'<redacted>') ok"),
+            (#"got \x04 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
+            (#"got %41%42 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
+            // Between two literals, once.
+            (#"got b'\x01' \x04 b'\x02' ok"#, "got b'<redacted>' <redacted> b'<redacted>' ok"),
+            (#"got b'\x01'b'\x02' ok"#, "got b'<redacted>'b'<redacted>' ok"),
+            // Three characters between still link (they stay, as `, ` above); four or a line break do not.
+            (#"got b'\x01'abc\x04 ok"#, "got b'<redacted>'abc<redacted> ok"),
+            (#"got \x04a((b'\x01') ok"#, "got <redacted>a((b'<redacted>') ok"),
+            (#"got b'\x01'abcd\x04 ok"#, #"got b'<redacted>'abcd\x04 ok"#),
+            ("got b'\\x01'\n\\x04\\x05 ok", #"got b'<redacted>' \x04\x05 ok"#),
+            (#"got \x04ab((b'\x01') ok"#, #"got \x04ab((b'<redacted>') ok"#),
+            ("got \\x04\n(b'\\x01') ok", #"got \x04 (b'<redacted>') ok"#),
+            // A literal without a closing quote ends at the line break, which links nothing.
+            ("got b'\\x01\n\\x04 ok", #"got b'<redacted> \x04 ok"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
     func testRandomKeysAsPythonReprInATupleAListOrADictKeyLeaveNoByte() {
         // Seeded, so that every run checks the same 2,000 keys.
         var state: UInt64 = 0x0123_4567_89ab_cdef

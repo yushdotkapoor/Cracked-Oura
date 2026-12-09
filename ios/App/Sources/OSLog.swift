@@ -32,7 +32,9 @@
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
 //      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
 //      the whole message, and the other rules work on the stretches between them, so no other rule takes
-//      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`).
+//      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in
+//      rule 4, counting from its closing quote or up to its `b`) go with it, however few: `b'\x01'\x02`
+//      becomes `b'<redacted>'<redacted>`, and `\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
 // Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
 // Kept as they are, and never counted into a group run:
@@ -80,19 +82,46 @@ public enum LogScrubber {
         let bytes = Array(message.utf8)
         var out: [UInt8] = []
         var position = 0
+        var afterLiteral = false
         // Rule 7 first, over the whole message. The other rules then work on the stretches between the
         // literals, each on its own, so that none can take a literal's `b` or quote into what it
         // replaces or keeps (`(b'\x96...'` would otherwise go to rule 4, `(b'` as its lead).
         for literal in bytesLiterals(bytes) {
-            out += scrubbedStretch(Array(bytes[position ..< literal.open]))
+            out += scrubbedBetween(Array(bytes[position ..< literal.open]), afterLiteral: afterLiteral,
+                                   beforeLiteral: true)
             // The `b` and the quotes stay, so that the line still shows what was there.
             out += bytes[literal.open ..< literal.inside]
             out += Array(placeholder.utf8)
             position = literal.end
+            afterLiteral = true
         }
-        out += scrubbedStretch(Array(bytes[position...]))
+        out += scrubbedBetween(Array(bytes[position...]), afterLiteral: afterLiteral, beforeLiteral: false)
         if out.count > maxLength { out = Array(out.prefix(maxLength)) + Array("...".utf8) }
         return String(decoding: out, as: UTF8.self)
+    }
+
+    /// A stretch between literals. One that follows a literal starts at its end: the closing quote, or the
+    /// line break or nothing when there was none. Escapes linked to a literal (as in rule 4: at most three
+    /// characters but no line break between, counted from the closing quote or up to the `b`) are
+    /// replaced with it, however few they are; the rest goes to `scrubbedStretch`.
+    private static func scrubbedBetween(_ bytes: [UInt8], afterLiteral: Bool, beforeLiteral: Bool) -> [UInt8] {
+        var head: [UInt8] = []
+        var start = 0
+        if afterLiteral, let quote = bytes.first, !isLineBreak(quote), let first = nextEscape(bytes, from: 1) {
+            var end = first.end
+            while let next = nextEscape(bytes, from: end) { end = next.end }
+            head = Array(bytes[0 ..< first.start]) + Array(placeholder.utf8)
+            start = end
+        }
+        var stop = bytes.count
+        var tail: [UInt8] = []
+        if beforeLiteral, let last = previousEscape(bytes, before: bytes.count, notBefore: start) {
+            var first = last
+            while let earlier = previousEscape(bytes, before: first.start, notBefore: start) { first = earlier }
+            stop = first.start
+            tail = Array(placeholder.utf8) + Array(bytes[last.end...])
+        }
+        return head + scrubbedStretch(Array(bytes[start ..< stop])) + tail
     }
 
     /// Rules 1 to 6 and the kept forms, left to right, over a stretch that holds no bytes literal.
@@ -330,6 +359,21 @@ public enum LogScrubber {
             if let end = escapeEnd(bytes, at: position) { return (position, end) }
             if isLineBreak(bytes[position]) { return nil }
             position += 1
+        }
+        return nil
+    }
+
+    /// The escape that ends at most three bytes before `position`, with no line break between, and starts
+    /// at `floor` or later, as (start, end); or nil. `nextEscape` the other way round.
+    private static func previousEscape(_ bytes: [UInt8], before position: Int, notBefore floor: Int)
+        -> (start: Int, end: Int)? {
+        var end = position
+        while end > floor, position - end <= 3 {
+            for length in [4, 3] where end - length >= floor && escapeEnd(bytes, at: end - length) == end {
+                return (end - length, end)
+            }
+            if isLineBreak(bytes[end - 1]) { return nil }
+            end -= 1
         }
         return nil
     }
