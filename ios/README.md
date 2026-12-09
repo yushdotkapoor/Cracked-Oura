@@ -57,6 +57,95 @@ checkout when that exists. Python runs with `-I -B`, so it writes nothing
 next to `wire.py`. The script itself follows the backend's black and flake8
 settings (`backend/pyproject.toml`, `backend/.flake8`).
 
+### The drain engine's tests
+
+The drain tests (`Drain*Tests`) run every task of a sync session on a test
+executor with a virtual clock (`Tests/RingCoreTests/DrainSim.swift`) against
+a simulated ring that answers the protocol and checks every write against the
+Allowlist, so they are deterministic and take no real time. This works because
+RingCore starts only structured child tasks (task groups), which inherit the
+session task's executor; an unstructured `Task {}` in RingCore would escape it.
+
+- `DrainOracleTests` compares the engine with the design check's Python model
+  of the drain table (`drain14.py` / `g12.py`); the expected numbers, and the
+  sizes they were produced at, are in the file's header.
+- `DrainModelTests` runs random rings and server answers and checks the
+  invariants listed in its header. `WP5B_SEEDS=500 swift test --filter
+  DrainModelTests` runs more seeds than the default 40; `WP5B_TRACE=<seed>`
+  runs one seed and prints every session.
+
+What the app's implementations (WP6a) must do for RingCore:
+
+- `RingClock.sleep(ms:)` returns early when its task is cancelled
+  (`Task.sleep` does); the session's timers rely on it.
+- `RingTransport.connect()` returns or throws soon after `disconnect()` is
+  called while it is pending (cancelling a CoreBluetooth connection does).
+- `FileStore.list` returns `[]` for a directory that does not exist yet, and
+  `writeDurably` creates missing parent directories; a rename between
+  `Outbox/` and `Outbox/rejected/` is atomic (one APFS volume).
+
+The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
+(WP5c) and the app (WP6d):
+
+- `await gate.enterPairing()` at the start of `PairingFlow.run` and before a
+  retry of R16. From the call on no background session starts; it returns
+  once no session of any ring runs, and sets the gate in that same step, so a
+  background session never uses a transport while the gate is set; it
+  returns `.entered` then (`SessionGate.Entry`, G-5 rule 8 as amendment 23
+  section 2 states it). `run` calls `leavePairing()` exactly when its
+  `enterPairing()` returned `.entered`, on every exit path: at once after
+  R16's session, and on every exit, a cancelled one included. Leaving the
+  waiting page cancels the waiting task: the call withdraws its request in
+  one locked step, calls no observer, does not set the gate and returns
+  `.withdrawn`; `run` then exits without `leavePairing()` and sends nothing.
+  A cancel that comes after the grant still gives `.entered`. A task already
+  cancelled when it calls gets `.withdrawn` at once.
+- `gate.pairingSerial` is the ring whose connection the wizard holds.
+  `PairingFlow.run`, and nothing else, calls `gate.setPairingSerial(serial)`
+  when it takes the connection (R5, or R13 on a resume) and
+  `setPairingSerial(nil)` at the hand-over before R16 and at every exit
+  (rule 6). `leavePairing()` also clears it.
+- While `enterPairing` waits (`gate.pairingWaits`), a running background
+  session yields (G-5 rule 7 as amendment 20 section 2 states it): every
+  row that would go to FLUSH or FETCH takes FINAL instead, without its action
+  (no REBASE, cursor reset or back-off step), except a non-empty ACCEPT, which
+  seals its records first. No fetch is sent after the call beyond the one in
+  flight. The FINAL carries no anchor and never clears `replaying`. R16's own
+  session (`fromPairing: true`) never yields.
+- `runSession` asks the gate first. When it refuses (in this order: a session
+  of that ring runs, the gate is set, `enterPairing` waits; R16's
+  `fromPairing` call is refused only by the first) the session returns
+  `.skipped(.alreadyRunning)`, `.skipped(.gateHeld)` or
+  `.skipped(.pairingWaits)` with no transport call and no state change
+  (rule 1; the order is the built one, which amendment 20 section 3 accepts).
+  An engine already running a session returns `.skipped(.alreadyRunning)` the
+  same way (T G-5). A START row's skip
+  (state or key unreadable, latch, drain pause) is `.skipped(.other)` and
+  calls `disconnect()` once. No rule reads the reason (amendment 18 G-5 (d)):
+  it is for the log and the tests.
+- `gate.addObserver` is called with `true` when the gate is set and `false`
+  when it is cleared, before `enterPairing` or `leavePairing` returns.
+
+What the app (WP6d) does with it (rules 3 to 5, as amendment 21 section 1
+gathers them, with amendment 23 sections 3 and 4 point 8):
+
+- Arming: no pending connect while `gate.pairingActive` or
+  `gate.pairingWaits` is true; otherwise one for a ring only when `due` is
+  true and `gate.sessionRunning(serial:)` is false.
+- After `.skipped` (whatever the reason) it cancels that peripheral's
+  connection, unless a session for that serial is running when it cancels or
+  `gate.pairingSerial` equals that serial. This holds while the gate is set
+  too.
+- Its observer cancels every pending connect on `true`. On `false`, the
+  release step: it cancels every connected peripheral for which no
+  `runSession` call is in flight and which is not `gate.pairingSerial`, then
+  re-checks the arming rule for every ring.
+- When a waiting `enterPairing()` returns `.withdrawn` (no observer is
+  called), it re-checks the arming rule for every ring.
+
+`DrainGateTests` models this app around the engine and checks the rules over
+random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).
+
 On the Mac the same `swift test` works with the Xcode toolchain. The app
 target is built there only:
 
