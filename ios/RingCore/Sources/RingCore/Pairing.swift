@@ -887,6 +887,8 @@ public final class PairingFlow: @unchecked Sendable {
                 }
             }
         }
+        // Given up (the 10 s bound cancelled this task): no new server call.
+        if Task.isCancelled { return }
         if (try? state.read().rings[serial]?.registrationPending) == true {
             _ = try? await register(serial, at: .r15)
         }
