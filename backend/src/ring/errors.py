@@ -1,10 +1,12 @@
 """
 Errors of the ring API (design A3): every error is JSON {"detail": <fixed text>, "code": <code>}.
 
-The table below is the only place the texts live. No response built here contains any part of the
-request. A code that is not in the table, a status that does not match the code, a Retry-After on a
-code that takes none, or a missing one on `rate` or `byte_budget` is a programming error and raises
-ValueError, so tests catch it. `busy` always carries Retry-After: 30 (A3), so it is filled in.
+The tables below are the only place the texts live: `ERRORS` holds the codes of A3's table, and
+`UNLISTED_ERRORS` the one code the server also sends that A3's table has no row for (`internal`, the
+fixed 500 of an unexpected failure). No response built here contains any part of the request. A code
+that is in neither table, a status that does not match the code, a Retry-After on a code that takes
+none, or a missing one on `rate` or `byte_budget` is a programming error and raises ValueError, so
+tests catch it. `busy` always carries Retry-After: 30 (A3), so it is filled in.
 """
 from typing import Dict, FrozenSet, Optional, Tuple
 
@@ -39,6 +41,12 @@ ERRORS: Dict[str, Tuple[int, str]] = {
     "disk_low": (507, "The server's disk is low."),
 }
 
+# Codes the server sends that A3's table does not list: the 500 of an unexpected failure. Its body is
+# the one the routes have always sent.
+UNLISTED_ERRORS: Dict[str, Tuple[int, str]] = {
+    "internal": (500, "Internal error."),
+}
+
 # Codes that always carry a Retry-After header (A3), and only these.
 RETRY_AFTER_CODES: FrozenSet[str] = frozenset({"rate", "byte_budget", "busy"})
 # Codes whose Retry-After is fixed by A3 and used when the caller gives none.
@@ -46,10 +54,11 @@ DEFAULT_RETRY_AFTER: Dict[str, int] = {"busy": 30}
 
 
 def _check(status: int, code: str, retry_after: Optional[int]) -> Tuple[str, Optional[int]]:
-    """The fixed text for `code` and the Retry-After to send, after checking the arguments against the table."""
-    if code not in ERRORS:
+    """The fixed text for `code` and the Retry-After to send, after checking the arguments against the tables."""
+    entry = ERRORS.get(code) or UNLISTED_ERRORS.get(code)
+    if entry is None:
         raise ValueError(f"unknown ring error code {code!r}")
-    expected, text = ERRORS[code]
+    expected, text = entry
     if status != expected:
         raise ValueError(f"ring error code {code!r} has status {expected}, not {status}")
     if retry_after is None:

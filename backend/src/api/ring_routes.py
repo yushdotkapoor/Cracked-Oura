@@ -13,7 +13,8 @@ Rules for every route here:
 - No route declares a body or parameter model: the handler reads the raw body itself and `ring.service`
   validates it, so FastAPI never produces a 422 that echoes input.
 - Every error is `ring_error(status, code)`: fixed JSON, no part of the request. An unexpected failure
-  answers a fixed 500 and logs the exception's class and where it was raised, never its message.
+  answers the fixed 500 `internal` and logs the exception's class and where it was raised, never its
+  message.
 - Checks run in this order: authentication and scope (AuthMiddleware), the role marker, the request
   limits, parsing (which includes the serial in the path), ring authorisation.
 - Any other path or method under the prefix answers 404 `not_found` (the catch-all at the end).
@@ -137,7 +138,7 @@ def _guarded(handler: Handler) -> Handler:
             # The class and the frames only: an exception message could repeat input.
             where = "".join(traceback.format_tb(e.__traceback__)[-3:])
             logger.error("Ring request failed (%s).\n%s", e.__class__.__name__, where)
-            return JSONResponse({"detail": "Internal error.", "code": "internal"}, status_code=500)
+            return ring_error(500, "internal")
 
     return wrapper
 
