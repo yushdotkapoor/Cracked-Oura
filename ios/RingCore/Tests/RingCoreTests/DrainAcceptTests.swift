@@ -10,7 +10,7 @@ final class DrainAcceptTests: XCTestCase {
 
     // MARK: ACCEPT
 
-    func testAcceptPersistsWithTheBatchesInOneCommit() {
+    func testAcceptPersistsWithTheBatchesInOneCommit() throws {
         let w = DrainWorld()
         w.ring.add(5)
         w.setRing { $0.damagedStreak = 1 }
@@ -18,7 +18,7 @@ final class DrainAcceptTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok)
         let ops = w.files.operations
         let first = w.sealOrder[0]
-        let renamed = ops.firstIndex(of: "rename /app/Outbox/\(first).orb.tmp /app/Outbox/\(first).orb")!
+        let renamed = try XCTUnwrap(ops.firstIndex(of: "rename /app/Outbox/\(first).orb.tmp /app/Outbox/\(first).orb"))
         XCTAssertEqual(Array(ops[(renamed + 1)...].prefix(3)),
                        ["sync /app/Outbox", "write /app/state.json.tmp", "rename /app/state.json.tmp /app/state.json"])
         let entry = w.state.outbox.first { $0.batchId == first }!
@@ -28,7 +28,7 @@ final class DrainAcceptTests: XCTestCase {
         XCTAssertEqual(w.sink.ids, w.sealOrder, "the sink is told after each commit, in order")
     }
 
-    func testAFetchIsSplitIntoBatches() {
+    func testAFetchIsSplitIntoBatches() throws {
         let w = DrainWorld()
         w.ring.perFetch = 9000
         w.ring.add(8500)
@@ -46,9 +46,9 @@ final class DrainAcceptTests: XCTestCase {
         XCTAssertEqual(w.ringState.marker, w.marker(of: w.ring.store.last!), "the marker is the fetch's last record")
         // One commit: both parts are renamed before state.json is written.
         let ops = w.files.operations
-        let first = ops.firstIndex(of: "rename /app/Outbox/\(w.sealOrder[0]).orb.tmp /app/Outbox/\(w.sealOrder[0]).orb")!
-        let second = ops.firstIndex(of: "rename /app/Outbox/\(w.sealOrder[1]).orb.tmp /app/Outbox/\(w.sealOrder[1]).orb")!
-        XCTAssertLessThan(second, ops[first...].firstIndex(of: "write /app/state.json.tmp")!)
+        let first = try XCTUnwrap(ops.firstIndex(of: "rename /app/Outbox/\(w.sealOrder[0]).orb.tmp /app/Outbox/\(w.sealOrder[0]).orb"))
+        let second = try XCTUnwrap(ops.firstIndex(of: "rename /app/Outbox/\(w.sealOrder[1]).orb.tmp /app/Outbox/\(w.sealOrder[1]).orb"))
+        XCTAssertLessThan(second, try XCTUnwrap(ops[first...].firstIndex(of: "write /app/state.json.tmp")))
         XCTAssertEqual(w.state.outbox.filter { $0.ownClockRecords == 1 }.count, 1)
     }
 
