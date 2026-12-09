@@ -1,0 +1,20 @@
+# Starts cracked-oura-backup.service once a day. Install it together with the service
+# (see the comment at the top of cracked-oura-backup.service, and docs/backup.md).
+#
+# Next run:  systemctl --user list-timers cracked-oura-backup.timer
+#
+# 04:30 local time keeps clear of the daily Oura sync (11:00 by default). Persistent=true runs a
+# backup missed while the machine was off as soon as the timer is active again. User timers run
+# while the user is logged out only with lingering enabled (sudo loginctl enable-linger "$USER").
+
+[Unit]
+Description=Daily Cracked Oura encrypted backup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=cracked-oura-backup.service
+
+[Install]
+WantedBy=timers.target

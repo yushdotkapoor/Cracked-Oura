@@ -30,6 +30,8 @@ from sqlalchemy.engine import Connection, Engine
 
 from . import metric_catalog
 from .metric_catalog import CATALOG, RESILIENCE_LEVELS, data_range, load_daily, load_tag_events
+from .ring.db import sql_datetime
+from .ring.intervals import first_cutover_local
 
 CATEGORIES = ["sleep", "readiness", "activity", "night", "body", "stress"]
 AGGREGATIONS = ("day", "week", "month")
@@ -182,16 +184,65 @@ def _parse_ids(ids: Union[str, Iterable[str], None]) -> List[str]:
 # --- Queries -----------------------------------------------------------------------------------
 
 
+# A day on which a registered ring recorded heart rate is a day with data even when no bedtime window
+# was detected (so no sleep_session row exists). These lookups walk heart_rate in primary-key order and
+# stop at the first ring row. With no ring registered they are never run and every answer is unchanged.
+_RING_HR_LAST = text(
+    "SELECT timestamp FROM heart_rate WHERE timestamp >= :c AND ring_id IS NOT NULL "
+    "ORDER BY timestamp DESC LIMIT 1"
+)
+_RING_HR_ON = text(
+    "SELECT EXISTS (SELECT 1 FROM heart_rate WHERE timestamp >= :d0 AND timestamp < :d1 AND ring_id IS NOT NULL)"
+)
+_RING_HR_BEFORE = text(
+    "SELECT timestamp FROM heart_rate WHERE timestamp >= :c AND timestamp < :d0 AND ring_id IS NOT NULL "
+    "ORDER BY timestamp DESC LIMIT 1"
+)
+_RING_HR_AFTER = text(
+    "SELECT timestamp FROM heart_rate WHERE timestamp >= :d1 AND ring_id IS NOT NULL "
+    "ORDER BY timestamp ASC LIMIT 1"
+)
+
+
+def _ring_cutover(conn: Connection, tables: Sequence[str]) -> Optional[str]:
+    """The earliest ring cutover as stored text, only for the day tables and only when a ring has one."""
+    if tuple(tables) != DAY_TABLES:
+        return None
+    cutover = first_cutover_local(conn)
+    return sql_datetime(cutover) if cutover is not None else None
+
+
+def _day_bounds(day: date) -> Tuple[str, str]:
+    start = datetime(day.year, day.month, day.day)
+    return sql_datetime(start), sql_datetime(start + timedelta(days=1))
+
+
+def _later(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return max((x for x in (a, b) if x), default=None)
+
+
+def _earlier(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return min((x for x in (a, b) if x), default=None)
+
+
 def _last_day(conn: Connection, tables: Sequence[str]) -> Optional[date]:
     union = " UNION ALL ".join(f"SELECT MAX(day) AS d FROM {t}" for t in tables)
     value = conn.execute(text(f"SELECT MAX(d) FROM ({union})")).scalar()
     s = _iso_day(value)
+    cutover = _ring_cutover(conn, tables)
+    if cutover is not None:
+        s = _later(s, _iso_day(conn.execute(_RING_HR_LAST, {"c": cutover}).scalar()))
     return date.fromisoformat(s) if s else None
 
 
 def _has_day(conn: Connection, day: date, tables: Sequence[str]) -> bool:
     exists = " OR ".join(f"EXISTS (SELECT 1 FROM {t} WHERE day = :d)" for t in tables)
-    return bool(conn.execute(text(f"SELECT {exists}"), {"d": day.isoformat()}).scalar())
+    if conn.execute(text(f"SELECT {exists}"), {"d": day.isoformat()}).scalar():
+        return True
+    if _ring_cutover(conn, tables) is None:
+        return False
+    d0, d1 = _day_bounds(day)
+    return bool(conn.execute(_RING_HR_ON, {"d0": d0, "d1": d1}).scalar())
 
 
 def _neighbours(conn: Connection, day: date, tables: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -201,7 +252,13 @@ def _neighbours(conn: Connection, day: date, tables: Sequence[str]) -> Tuple[Opt
     row = conn.execute(
         text(f"SELECT (SELECT MAX(d) FROM ({before})), (SELECT MIN(d) FROM ({after}))"), {"d": day.isoformat()}
     ).fetchone()
-    return _iso_day(row[0]), _iso_day(row[1])
+    prev_day, next_day = _iso_day(row[0]), _iso_day(row[1])
+    cutover = _ring_cutover(conn, tables)
+    if cutover is not None:
+        d0, d1 = _day_bounds(day)
+        prev_day = _later(prev_day, _iso_day(conn.execute(_RING_HR_BEFORE, {"c": cutover, "d0": d0}).scalar()))
+        next_day = _earlier(next_day, _iso_day(conn.execute(_RING_HR_AFTER, {"d1": d1}).scalar()))
+    return prev_day, next_day
 
 
 def _resolve_day(conn: Connection, day: DateLike, tables: Sequence[str], what: str) -> date:
@@ -220,7 +277,10 @@ def _main_session(sessions: List[dict]) -> Optional[int]:
     """Index of the main night: the long_sleep session with the most sleep (any type if there is no long_sleep)."""
     best, best_key = None, None
     for i, s in enumerate(sessions):
-        key = (0 if s.get("type") == "long_sleep" else 1, -(_num(s.get("total_sleep_duration")) or 0))
+        # A ring session ranks by time in bed (its sleep amount is an estimate that may be missing).
+        ring = str(s.get("id") or "").startswith("ring-")
+        amount = _num(s.get("time_in_bed" if ring else "total_sleep_duration")) or 0
+        key = (0 if s.get("type") == "long_sleep" else 1, -amount)
         if best_key is None or key < best_key:
             best, best_key = i, key
     return best
@@ -329,7 +389,8 @@ def get_day(day: DateLike) -> dict:
         activity = conn.execute(text("SELECT score, contributors FROM activity WHERE day = :d"), params).fetchone()
         sessions = [dict(r) for r in conn.execute(text(
             "SELECT id, type, bedtime_start, bedtime_end, start_time, end_time, total_sleep_duration, "
-            "deep_sleep_duration, rem_sleep_duration, light_sleep_duration, awake_time, efficiency, latency "
+            "deep_sleep_duration, rem_sleep_duration, light_sleep_duration, awake_time, time_in_bed, efficiency, "
+            "latency "
             "FROM sleep_session WHERE day = :d "
             "ORDER BY COALESCE(bedtime_start, start_time) IS NULL, COALESCE(bedtime_start, start_time), id"
         ), params).mappings()]

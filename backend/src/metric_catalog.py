@@ -219,13 +219,23 @@ _TRANSFORMS: Dict[str, Callable] = {
 }
 
 
+# The main night of a day: a long_sleep first, then the most sleep. A ring session's amount is its time in
+# bed (its sleep estimate may be missing); any other session's is Oura's total sleep, exactly as before.
+# The prefix test is exact and case-sensitive (LIKE ignores ASCII case in SQLite).
+MAIN_NIGHT_ORDER = (
+    "CASE WHEN type = 'long_sleep' THEN 0 ELSE 1 END, "
+    "CASE WHEN substr(id, 1, 5) = 'ring-' THEN COALESCE(time_in_bed, 0) "
+    "ELSE COALESCE(total_sleep_duration, 0) END DESC"
+)
+
+
 def _main_nights_sql(columns: Iterable[str], start: date, end: date) -> tuple:
     cols = ", ".join(sorted(set(columns)))
     sql = f"""
         SELECT day, {cols} FROM (
             SELECT ss.*, ROW_NUMBER() OVER (
                 PARTITION BY day
-                ORDER BY CASE WHEN type = 'long_sleep' THEN 0 ELSE 1 END, COALESCE(total_sleep_duration, 0) DESC
+                ORDER BY {MAIN_NIGHT_ORDER}
             ) AS rn
             FROM sleep_session ss WHERE day BETWEEN :start AND :end
         ) WHERE rn = 1
@@ -307,16 +317,34 @@ def _as_dict(value) -> Optional[dict]:
 
 
 def data_range(engine: Optional[Engine] = None) -> Optional[tuple]:
-    """(first_day, last_day) with any daily data, or None for an empty database."""
+    """
+    (first_day, last_day) with any daily data, or None for an empty database.
+    Once a ring is registered, days with a sleep session and the last day with ring heart rate count
+    too, so the last day is always one /api/day can show. With no ring the answer is unchanged.
+    """
+    from .ring.db import sql_datetime
+    from .ring.intervals import first_cutover_local
+
     engine = engine or _engine()
+    tables = "SELECT day AS d FROM sleep UNION ALL SELECT day FROM readiness UNION ALL SELECT day FROM activity"
     with engine.connect() as conn:
-        row = conn.execute(text(
-            "SELECT MIN(d), MAX(d) FROM (SELECT day AS d FROM sleep UNION ALL SELECT day FROM readiness "
-            "UNION ALL SELECT day FROM activity)"
-        )).fetchone()
-    if not row or not row[0]:
+        cutover = first_cutover_local(conn)
+        if cutover is not None:
+            tables += " UNION ALL SELECT day FROM sleep_session"
+        row = conn.execute(text(f"SELECT MIN(d), MAX(d) FROM ({tables})")).fetchone()
+        first, last = (str(v)[:10] if v else None for v in (row[0], row[1])) if row else (None, None)
+        if cutover is not None:
+            stamp = conn.execute(text(
+                "SELECT timestamp FROM heart_rate WHERE timestamp >= :c AND ring_id IS NOT NULL "
+                "ORDER BY timestamp DESC LIMIT 1"
+            ), {"c": sql_datetime(cutover)}).scalar()
+            if stamp:
+                ring_day = str(stamp)[:10]
+                first = min(first, ring_day) if first else ring_day
+                last = max(last, ring_day) if last else ring_day
+    if not first:
         return None
-    return date.fromisoformat(str(row[0])[:10]), date.fromisoformat(str(row[1])[:10])
+    return date.fromisoformat(first), date.fromisoformat(last)
 
 
 def load_tag_events(start: date, end: date, engine: Optional[Engine] = None) -> pd.DataFrame:

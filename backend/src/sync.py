@@ -11,11 +11,15 @@ set and keeps the browser open; `submit_otp` enters the code and resumes the pen
 State and outcome are persisted in the config file; `busy` is in-memory.
 """
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
 import shutil
+import stat
 import threading
+import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
@@ -23,7 +27,9 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 from .config import SYNC_STATES, ConfigManager, config_manager
 from .database import SessionLocal
+from .datalock import data_write_lock
 from .ingestion import OuraParser
+from .ingestion.manager import InvalidExportError
 from .paths import get_user_data_dir
 
 logger = logging.getLogger("Sync")
@@ -177,17 +183,238 @@ def _clear_dir(path: Path) -> None:
             logger.warning("Could not remove %s: %s", entry, e)
 
 
-def ingest_export(zip_path: str, work_dir: Optional[str] = None) -> None:
+# --- Retry copies of a failed import ---
+#
+# An import writes first and deletes last, so a failure never loses a reading that did not move. When
+# the time-zone map changed between two imports a failed import can still leave readings missing until
+# the same export is imported again, and after the membership ends that export cannot be fetched again.
+# So `ingest_export` keeps a private copy of what it imports until an import completes.
+#
+# These functions are the only code that reads the directory.
+
+IMPORT_RETRY_SUBDIR = "import_retry"
+IMPORT_STATE_FILE = "import_state.json"
+IMPORT_RETRY_MAX_AGE_MS = 30 * 24 * 3600 * 1000
+_RETRY_COPY_RE = re.compile(r"^([0-9a-f]{64})\.zip$")
+_PART_SUFFIX = ".part"
+
+IMPORT_RETRY_MESSAGES = {
+    "unknown": "No kept import has this hash.",
+    "expired": "This copy was made more than 30 days ago and is not imported. Request a new export from Oura.",
+    "older_than_last_import": "This copy was made before the last completed import ({time}). Importing it "
+                              "would put older readings over newer ones. It is not imported.",
+    "superseded": "A newer failed import is kept ({newest}). Retry that one.",
+}
+
+
+def _now_ms() -> int:
+    """The server's clock in Unix milliseconds."""
+    return time.time_ns() // 1_000_000
+
+
+def _import_retry_dir() -> Path:
+    return Path(get_user_data_dir()) / IMPORT_RETRY_SUBDIR
+
+
+def _import_state_path() -> Path:
+    return Path(get_user_data_dir()) / IMPORT_STATE_FILE
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _retry_copies() -> list:
+    """(made_at_ms, sha256, path, size) of every kept copy, oldest first. A copy's age is its mtime, nothing else."""
+    out = []
+    try:
+        entries = list(_import_retry_dir().iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        match = _RETRY_COPY_RE.match(entry.name)
+        if not match:
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        out.append((st.st_mtime_ns // 1_000_000, match.group(1), entry, st.st_size))
+    return sorted(out, key=lambda c: (c[0], c[1]))
+
+
+def import_retry_last_completed_ms() -> Optional[int]:
+    """When the last import completed, or None when none is recorded (the file is absent or unreadable)."""
+    try:
+        with open(_import_state_path(), "r", encoding="utf-8") as f:
+            value = json.load(f).get("last_completed_ms")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _verdict(sha256: str, now_ms: int, copies: list, last_completed_ms: Optional[int]) -> Optional[str]:
+    made_at = next((c[0] for c in copies if c[1] == sha256), None)
+    if made_at is None:
+        return "unknown"
+    if now_ms - made_at > IMPORT_RETRY_MAX_AGE_MS:
+        return "expired"
+    if last_completed_ms is not None and made_at < last_completed_ms:
+        return "older_than_last_import"
+    if copies[-1][1] != sha256:  # sorted by (made at, hash): exactly one copy is the newest
+        return "superseded"
+    return None
+
+
+def import_retry_verdict(sha256: str, now_ms: int) -> Optional[str]:
+    """
+    Why the kept copy with this hash may not be imported again, or None when it may (it is the newest
+    copy): "unknown", "expired", "older_than_last_import" or "superseded", the first that applies.
+    Never deletes or changes a file.
+    """
+    if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        return "unknown"
+    return _verdict(sha256, now_ms, _retry_copies(), import_retry_last_completed_ms())
+
+
+def import_retry_message(verdict: str) -> str:
+    """The owner-facing sentence for a refusal verdict."""
+    last = import_retry_last_completed_ms()
+    when = datetime.fromtimestamp(last / 1000).strftime("%Y-%m-%d %H:%M") if last is not None else "unknown"
+    copies = _retry_copies()
+    newest = copies[-1][1][:12] if copies else ""
+    return IMPORT_RETRY_MESSAGES[verdict].format(time=when, newest=newest)
+
+
+def import_retry_copies(now_ms: int) -> list:
+    """Every kept copy, oldest first: {"sha256", "size", "made_at_ms", "verdict": str or None}."""
+    copies, last = _retry_copies(), import_retry_last_completed_ms()
+    return [
+        {"sha256": sha, "size": size, "made_at_ms": made_at, "verdict": _verdict(sha, now_ms, copies, last)}
+        for made_at, sha, _path, size in copies
+    ]
+
+
+def import_retry_path(sha256: str) -> Optional[Path]:
+    """The kept copy with this hash, or None."""
+    return next((c[2] for c in _retry_copies() if c[1] == sha256), None)
+
+
+def import_retry_status(now_ms: int) -> dict:
+    """
+    The "import_retry" object of the server status: how many copies are kept, the age of the oldest, and
+    the hash of the one copy that may be retried (None when no copy may be).
+    """
+    copies = import_retry_copies(now_ms)
+    return {
+        "count": len(copies),
+        "oldest_age_s": max(0, (now_ms - copies[0]["made_at_ms"]) // 1000) if copies else None,
+        "retryable_sha256": next((c["sha256"] for c in copies if c["verdict"] is None), None),
+    }
+
+
+def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
+    """
+    Removes every unfinished `.part` file and every copy made more than 30 days ago, except `keep` (the
+    file an import was asked to read). Runs at service start and at the start of every import.
+    """
+    directory = _import_retry_dir()
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    keep_real = os.path.realpath(keep) if keep else None
+    old = {c[2].name for c in _retry_copies() if now_ms - c[0] > IMPORT_RETRY_MAX_AGE_MS}
+    for entry in entries:
+        if not (entry.name.endswith(_PART_SUFFIX) or entry.name in old):
+            continue
+        if keep_real is not None and os.path.realpath(entry) == keep_real:
+            continue
+        try:
+            entry.unlink()
+        except OSError as e:
+            logger.warning("Could not remove %s: %s", entry.name, e)
+
+
+def _keep_retry_copy(zip_path: str, sha256: str, now_ms: int) -> None:
+    """
+    Copies the zip to import_retry/<sha256>.zip (0600) unless that copy exists. Always a copy, never a
+    hard link: a link would share the source's modification time and mode. The copy's modification time
+    is the server's clock now; it is what "when the copy was made" means. An existing copy is not touched.
+    """
+    directory = private_dir(IMPORT_RETRY_SUBDIR)
+    target = directory / f"{sha256}.zip"
+    if os.path.lexists(target):
+        return
+    part = directory / f"{sha256}.zip{_PART_SUFFIX}"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), 0o600)
+        with open(zip_path, "rb") as src:
+            shutil.copyfileobj(src, out, 1 << 20)
+        out.flush()
+        os.fsync(out.fileno())
+    os.utime(part, ns=(now_ms * 1_000_000, now_ms * 1_000_000))
+    os.rename(part, target)
+    logger.info("Kept a retry copy of %s as %s", os.path.basename(str(zip_path)), target)
+
+
+def _import_completed(now_ms: int) -> None:
+    """A completed import holds the full history: every kept copy goes, and the time is recorded."""
+    directory = _import_retry_dir()
+    _clear_dir(directory)
+    path = _import_state_path()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump({"last_completed_ms": now_ms}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        # The import itself is complete and committed; only the second guard against an old copy is weaker.
+        logger.error("Could not record the completed import in %s: %s", path.name, e)
+
+
+def ingest_export(zip_path: str, work_dir: Optional[str] = None, keep_on_failure: bool = True) -> None:
     """
     Parses an Oura export ZIP into the database using its own session.
-    Blocking (pandas + SQLite): call it via asyncio.to_thread / run_in_threadpool.
+    Blocking (pandas + SQLite): call it via asyncio.to_thread / run_in_threadpool, never on the event
+    loop: its whole body holds the data-write lock, so a ring decode chunk never runs inside an import.
     Raises ingestion.InvalidExportError for files that are not an Oura export.
+
+    With `keep_on_failure` a private copy of the zip is placed in import_retry/ before anything is parsed,
+    so a failure, or a killed process, leaves the export available for another try. A completed import
+    removes every kept copy; a file that is not an export removes its own copy; any other failure removes
+    nothing.
     """
-    db = SessionLocal()
-    try:
-        OuraParser(db).parse_zip(str(zip_path), work_dir=work_dir)
-    finally:
-        db.close()
+    with data_write_lock:
+        expire_import_retry(_now_ms(), keep=str(zip_path))
+        sha256 = _sha256_file(str(zip_path))
+        if keep_on_failure:
+            try:
+                _keep_retry_copy(str(zip_path), sha256, _now_ms())
+            except OSError as e:
+                # Without the copy a failed import could not be repeated: import nothing instead.
+                raise RuntimeError(f"Could not keep a retry copy of the export; nothing was imported: {e}") from e
+        db = SessionLocal()
+        try:
+            OuraParser(db).parse_zip(str(zip_path), work_dir=work_dir)
+        except InvalidExportError:
+            with suppress(OSError):
+                (_import_retry_dir() / f"{sha256}.zip").unlink()
+            raise
+        finally:
+            db.close()
+        _import_completed(_now_ms())
 
 
 # --- Service ---
@@ -296,6 +523,8 @@ class SyncService:
             )
         elif state not in SYNC_STATES:
             self._set_state("idle", "", pending_action=None)
+        # Service start: unfinished and expired retry copies of failed imports go.
+        expire_import_retry(_now_ms())
 
     # --- Automator plumbing ---
 
