@@ -71,12 +71,20 @@ public final class DrainEngine: @unchecked Sendable {
     let sender: CommandSender
     private let lock = NSLock()
     private var running = false
+    private var hookAfterGateDecision: (@Sendable () async -> Void)?
     /// Every command of a session is sent outside the wizard (amendment 14 G-6).
     private let context = SendContext(inPairing: false, wizard: nil)
 
     public init(_ deps: DrainDependencies) {
         self.deps = deps
         sender = CommandSender(transport: deps.transport, clock: deps.clock, digest: deps.digest, log: deps.log)
+    }
+
+    /// Tests only, nil in the app: awaited right after the gate's decision at START and before this engine's
+    /// own lock, so that a test can run another call in between (Project Agent addendum 3 to ORDER 3).
+    var afterGateDecision: (@Sendable () async -> Void)? {
+        get { lock.withLock { hookAfterGateDecision } }
+        set { lock.withLock { hookAfterGateDecision = newValue } }
     }
 
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
@@ -86,7 +94,9 @@ public final class DrainEngine: @unchecked Sendable {
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
-        switch deps.gate.beginSession(serial: serial, fromPairing: fromPairing) {
+        let decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
+        if let hook = afterGateDecision { await hook() }
+        switch decision {
         case .alreadyRunning:
             deps.log.note("drain", "skipped: a session of this ring is running")
             return .skipped(.alreadyRunning)

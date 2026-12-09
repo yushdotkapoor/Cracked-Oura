@@ -8,7 +8,8 @@
 // - while `enterPairing()` waits, every row of a background session whose Next is FLUSH or FETCH takes
 //   FINAL instead with no action, except a non-empty ACCEPT, which seals first (amendment 17 addendum 3
 //   G-5 (b), which replaces rule 7, and the Project Agent's final ruling: no REBASE, no cursor reset, and
-//   a yielding FINAL never clears `replaying`).
+//   a yielding FINAL never clears `replaying`);
+// - the gate decides before the engine's own lock (Project Agent addendum 3 to ORDER 3).
 // The last test runs random interleavings of an app around the engine (WP6d's rules 3 to 6, modelled here)
 // and checks: no transport call by a background session while the gate is set, nothing armed while the
 // gate is set, the wizard's link never cut by the app, no ring left connected with no session, no wizard
@@ -517,6 +518,34 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok)
         XCTAssertFalse(w.ringState.replaying, "the re-read reached the top in the next session")
         XCTAssertNil(w.batches(since: sealedAfter).last!.anchor, "a replay carries no anchor")
+    }
+
+    /// Project Agent addendum 3 to ORDER 3: the gate decides before this engine's own lock is taken, so a
+    /// background call cannot make the wizard's R16 call skip. The background call is paused between the
+    /// two (the gate has refused it; it has not reached the engine's lock) when the wizard's `fromPairing`
+    /// call arrives: the wizard's session runs, and the background call ends skipped.
+    func testABackgroundCallBetweenTheGateAndTheEngineLockDoesNotSkipTheWizard() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.enterPairing()
+        let engine = w.engine, serial = w.serial, clock = w.sim.clock
+        let paused = ResultBox<Bool>()
+        engine.afterGateDecision = {
+            guard paused.value == nil else { return }
+            paused.set(true)
+            await clock.sleep(ms: 10_000)
+        }
+        let background = start(w)
+        XCTAssertEqual(paused.value, true, "the background call is paused between the two locks")
+        XCTAssertNil(background.value)
+        let wizard = ResultBox<SessionOutcome>()
+        w.sim.spawn { wizard.set(await engine.runSession(serial: serial, fromPairing: true)) }
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(wizard.value, .ok, "the wizard's session runs")
+        XCTAssertEqual(background.value, .skipped(.gateHeld))
+        w.noteSealed()
+        XCTAssertEqual(w.sealedRecords().count, 6, "five records and the session's clock record")
+        XCTAssertTrue(w.gate.pairingActive)
     }
 
     /// The wizard's own session never yields, also while another `enterPairing()` waits for it.
