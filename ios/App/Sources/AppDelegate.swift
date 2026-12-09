@@ -21,9 +21,9 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
 
     public func application(_ application: UIApplication,
                             didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Registered before launch ends, as BGTaskScheduler requires.
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTask, using: nil) { [weak self] task in
-            self?.refresh(task)
+        // Registered before launch ends, as BGTaskScheduler requires; handled on the main queue.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTask, using: .main) { [weak self] task in
+            MainActor.assumeIsolated { self?.refresh(task) }
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         do {
@@ -35,10 +35,10 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            _ = self?.services?.wake()
+            MainActor.assumeIsolated { _ = self?.services?.wake() }
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.scheduleRefresh()
+            MainActor.assumeIsolated { self?.scheduleRefresh() }
         }
         return true
     }
@@ -48,9 +48,10 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         scheduleRefresh()
         let upload = services?.wake()
         task.expirationHandler = { upload?.cancel() }
+        nonisolated(unsafe) let finished = task
         Task {
             await upload?.value
-            task.setTaskCompleted(success: true)
+            finished.setTaskCompleted(success: true)
         }
     }
 
@@ -84,28 +85,42 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-/// One `beginBackgroundTask`, ended once: by the session's end or by its expiry.
+/// One `beginBackgroundTask`, ended once: by the session's end or by its expiry. Both calls are made on the
+/// main queue (UIApplication is main-actor isolated); an end that comes before the begin ran ends it there.
 final class RunTime: @unchecked Sendable {
     private let lock = NSLock()
     private var id = UIBackgroundTaskIdentifier.invalid
+    private var ended = false
 
     static func begin() -> @Sendable () -> Void {
         let task = RunTime()
-        // UIApplication documents both calls as safe off the main thread.
-        nonisolated(unsafe) let app = UIApplication.shared
-        let id = app.beginBackgroundTask(withName: "ring sync") { task.end() }
-        task.lock.withLock { task.id = id }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let id = UIApplication.shared.beginBackgroundTask(withName: "ring sync") { task.end() }
+                if !task.started(id) { UIApplication.shared.endBackgroundTask(id) }
+            }
+        }
         return { task.end() }
+    }
+
+    private func started(_ begun: UIBackgroundTaskIdentifier) -> Bool {
+        lock.withLock {
+            guard !ended else { return false }
+            id = begun
+            return true
+        }
     }
 
     func end() {
         let ending: UIBackgroundTaskIdentifier = lock.withLock {
+            ended = true
             defer { id = .invalid }
             return id
         }
         guard ending != .invalid else { return }
-        nonisolated(unsafe) let app = UIApplication.shared
-        app.endBackgroundTask(ending)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(ending) }
+        }
     }
 }
 
