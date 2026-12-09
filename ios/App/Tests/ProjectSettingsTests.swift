@@ -1,0 +1,60 @@
+// ios/project.yml against the table of design v3 G5 ("Project settings"). XcodeGen and Xcode are not
+// available where these tests also run, so this checks the text of the file, not the generated project.
+
+import Foundation
+import XCTest
+
+final class ProjectSettingsTests: XCTestCase {
+    private func projectLines() throws -> [String] {
+        // ios/App/Tests/ProjectSettingsTests.swift -> ios/project.yml
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("project.yml")
+        // Inside a test bundle on a phone the source tree is not there; the check belongs to the build host.
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            throw XCTSkip("project.yml is not readable here: \(url.path)")
+        }
+        let text = try String(contentsOf: url, encoding: .utf8)
+        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("#") && !$0.isEmpty }
+    }
+
+    func testSettingsOfTheDesign() throws {
+        let lines = try projectLines()
+        for expected in [
+            "PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring",
+            "CODE_SIGN_STYLE: Automatic",
+            "iOS: \"17.0\"",
+            "TARGETED_DEVICE_FAMILY: \"1\"",
+            "SWIFT_VERSION: \"5.10\"",
+            "SWIFT_STRICT_CONCURRENCY: complete",
+            "NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.",
+            "NSLocalNetworkUsageDescription: Connects to your own server on your home network.",
+            "- bluetooth-central",
+            "- fetch",
+            "- org.crackedoura.ring.refresh",
+            "- UTTypeIdentifier: org.crackedoura.ring-bundle",
+            "- org.crackedoura.ring-bundle",
+            "- ouraring",
+            "- public.data",
+            "CFBundleTypeRole: Viewer",
+            "LSSupportsOpeningDocumentsInPlace: false",
+            "path: RingCore",
+            "- path: App/Sources",
+            "- path: App/Tests",
+        ] {
+            XCTAssertTrue(lines.contains(expected), "project.yml lacks: \(expected)")
+        }
+    }
+
+    func testNothingTheDesignForbids() throws {
+        let lines = try projectLines()
+        // The team is passed on the xcodebuild command line; there are no entitlements; only two background modes.
+        XCTAssertFalse(lines.contains { $0.hasPrefix("DEVELOPMENT_TEAM") })
+        XCTAssertFalse(lines.contains { $0.lowercased().contains("entitlements:") })
+        XCTAssertFalse(lines.contains { $0.contains("CODE_SIGN_IDENTITY") || $0.contains("PROVISIONING_PROFILE") })
+        let modes = ["- audio", "- location", "- voip", "- remote-notification", "- processing",
+                     "- bluetooth-peripheral", "- external-accessory"]
+        XCTAssertFalse(lines.contains { modes.contains($0) })
+        XCTAssertFalse(lines.contains { $0.contains("NSAllowsArbitraryLoads") })
+    }
+}

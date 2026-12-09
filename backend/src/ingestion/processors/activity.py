@@ -155,5 +155,7 @@ class ActivityProcessor(IngestionBase):
         try:
             self.session.commit()
         except Exception as e:
+            # As _upsert does: undo, log and fail this file, so the import is not counted as completed.
             self.session.rollback()
             logger.error(f"Error merging stress data: {e}")
+            raise

@@ -443,6 +443,7 @@ def _bad_previous(**changes):
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff\xfe", b"[]", b"null", b'{"version": 2, "rings": {}}', b'{"version": 1, "rings": []}',
     b'{"version": 1}', b"[" * 100000,
+    b'{"version": true, "rings": {}}', b'{"version": 1.0, "rings": {}}', b'{"version": "1", "rings": {}}',
     json.dumps(_valid_file(key_hex=KEY_A.hex().upper())).encode(),
     json.dumps(_valid_file(key_hex=KEY_A.hex()[:-1])).encode(),
     json.dumps(_valid_file(key_hex=7)).encode(),
@@ -670,3 +671,169 @@ def test_two_processes_lose_no_update(env, tmp_path):
     assert rings["Q7"]["key_hex"] == (bytes([7]) * 16).hex()
     assert stat.S_IMODE(_file(env).stat().st_mode) == 0o600
     assert not [p for p in Path(env.data_dir).iterdir() if p.name.endswith(".tmp")]
+
+
+# --- a writer killed in the middle of a write ----------------------------------------------------
+
+# Escrows a key, but stops between writing the temporary file and replacing ring_keys.json, and says
+# where the temporary file is; the test then kills it with SIGKILL.
+_STALLED_WRITER = r"""
+import os, sys, time
+from pathlib import Path
+from backend.src.ring import keys
+
+ready = Path(sys.argv[1])
+
+def stall(src, dst):
+    ready.write_text(str(src))
+    time.sleep(600)
+
+os.replace = stall
+keys.escrow("KILLED", bytes.fromhex(sys.argv[2]), "abcd1234")
+"""
+
+
+def _kill_a_writer_mid_write(env, tmp_path, script, *args) -> Path:
+    """Runs `script` in a child, kills it with SIGKILL once its temporary file exists; returns that file."""
+    import signal
+
+    ready = tmp_path / "ready"
+    child = subprocess.Popen([sys.executable, "-c", script, str(ready), *args], cwd=REPO_ROOT,
+                             env=_child_env(env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert child.poll() is None, child.communicate()
+            assert time.monotonic() < deadline, "the writer did not reach os.replace"
+            time.sleep(0.01)
+        temp = Path(ready.read_text())
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == -signal.SIGKILL
+    return temp
+
+
+def test_a_temporary_file_left_by_a_killed_writer_is_removed_by_the_next_write(env, tmp_path):
+    temp = _kill_a_writer_mid_write(env, tmp_path, _STALLED_WRITER, KEY_C.hex())
+    assert temp.parent == Path(env.data_dir) and temp.exists()
+    assert KEY_C.hex() in temp.read_text()  # the leftover holds the key
+    assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+    assert not _file(env).exists()
+
+    keys.escrow(SERIAL, KEY_A, DEVICE)  # the next write, under the lock the dead writer no longer holds
+    assert not temp.exists()
+    leftovers = [p.name for p in Path(env.data_dir).iterdir() if p.name.startswith(".ring_keys.json.")]
+    assert leftovers == []
+    for p in Path(env.data_dir).iterdir():
+        if p.is_file():
+            assert KEY_C.hex() not in p.read_text(errors="replace")
+
+
+# --- a key file that exists but cannot be read (review mutant K17) ----------------------------------
+
+def _permission_denied(path):
+    raise PermissionError(errno.EACCES, "Permission denied")
+
+
+def test_a_key_file_that_cannot_be_read_is_never_treated_as_empty(env, monkeypatch):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    before = _file(env).read_bytes()
+    monkeypatch.setattr(keys, "_read_bytes", _permission_denied)
+    for call in (
+        lambda: keys.escrow("OTHER", KEY_B, DEVICE),     # would write a file holding OTHER only
+        lambda: keys.replace(SERIAL, KEY_B),
+        lambda: keys.mark_offline_confirmed(SERIAL),
+        lambda: keys.all_keys(SERIAL),
+        lambda: keys.summary(SERIAL),
+    ):
+        with pytest.raises(keys.KeyFileError):
+            call()
+    monkeypatch.undo()
+    assert _file(env).read_bytes() == before
+    assert keys.summary(SERIAL).fingerprint == keys.fingerprint(KEY_A)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a file of mode 000")
+def test_a_key_file_of_mode_000_is_refused_and_kept(env):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    os.chmod(_file(env), 0)
+    try:
+        with pytest.raises(keys.KeyFileError):
+            keys.escrow("OTHER", KEY_B, DEVICE)
+        with pytest.raises(keys.KeyFileError):
+            keys.summary(SERIAL)
+    finally:
+        os.chmod(_file(env), 0o600)
+    assert list(_read(env)["rings"]) == [SERIAL]
+
+
+def test_a_directory_in_place_of_the_key_file_is_refused(env):
+    _file(env).mkdir()
+    try:
+        with pytest.raises(keys.KeyFileError):
+            keys.escrow(SERIAL, KEY_A, DEVICE)
+        with pytest.raises(keys.KeyFileError):
+            keys.all_keys(SERIAL)
+        assert _file(env).is_dir()
+    finally:
+        _file(env).rmdir()
+
+
+# --- a key file with a loose mode (review 5) -----------------------------------------------------
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o700, 0o666, 0o4600])
+@pytest.mark.parametrize("reader", ["summary", "all_keys", "write"])
+def test_a_key_file_open_to_others_is_narrowed_to_0600_when_read(env, caplog, mode, reader):
+    caplog.set_level(logging.DEBUG)
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    before = _file(env).read_bytes()
+    os.chmod(_file(env), mode)
+    if reader == "summary":
+        assert keys.summary(SERIAL).fingerprint == keys.fingerprint(KEY_A)
+    elif reader == "all_keys":
+        assert keys.all_keys(SERIAL)[0]["key_hex"] == KEY_A.hex()
+    else:
+        keys.escrow(SERIAL, KEY_A, DEVICE)  # reads under the lock; the same key writes nothing
+    assert stat.S_IMODE(_file(env).stat().st_mode) == 0o600
+    assert _file(env).read_bytes() == before
+    assert "0600" in caplog.text and f"{mode:o}" in caplog.text
+    _assert_no_material(caplog.text, KEY_A)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400])
+def test_a_key_file_of_0600_or_stricter_is_left_as_it_is(env, caplog, mode):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys._reset_for_tests()
+    os.chmod(_file(env), mode)
+    caplog.set_level(logging.DEBUG)
+    assert keys.summary(SERIAL).escrowed
+    assert stat.S_IMODE(_file(env).stat().st_mode) == mode
+    assert "0600" not in caplog.text
+    os.chmod(_file(env), 0o600)
+
+
+def test_a_symlinked_key_file_is_refused_and_its_target_not_changed(env, tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps(_valid_file()))
+    os.chmod(target, 0o644)
+    _file(env).symlink_to(target)
+    for call in (lambda: keys.summary(SERIAL), lambda: keys.all_keys(SERIAL),
+                 lambda: keys.escrow("OTHER", KEY_C, DEVICE)):
+        with pytest.raises(keys.KeyFileError):
+            call()
+    assert _file(env).is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert json.loads(target.read_text()) == _valid_file()
+
+
+def test_replace_returns_the_fingerprint_of_the_key_it_moved(env):
+    assert keys.replace(SERIAL, KEY_A) is None          # nothing was stored
+    assert keys.replace(SERIAL, KEY_A) is None          # the same key: nothing moved
+    assert keys.replace(SERIAL, KEY_B) == keys.fingerprint(KEY_A)
+    assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex(), KEY_A.hex()]

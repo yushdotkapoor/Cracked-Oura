@@ -472,7 +472,7 @@ def seed_data_dir(data_dir: str, days: int = 240, end: Optional[date] = None, se
     init_db()
     zip_path = os.path.join(data_dir, "synthetic_export.zip")
     write_zip(zip_path, days=days, end=end, seed=seed)
-    ingest_export(zip_path)
+    ingest_export(zip_path, keep_on_failure=False)  # a synthetic export is never kept for a retry
     return zip_path
 
 

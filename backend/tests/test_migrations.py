@@ -1,5 +1,6 @@
 """Schema migrations: older databases gain the new columns and indexes, data stays intact."""
 import hashlib
+import os
 import subprocess
 import types
 from datetime import date
@@ -189,15 +190,26 @@ def _alter_statements(engine, run):
     return seen
 
 
+ALLOW_NO_GIT_ENV = "CRACKED_OURA_ALLOW_NO_GIT"
+
+
+def _without_git_history(reason):
+    """Fails the test loudly; skips it only when CRACKED_OURA_ALLOW_NO_GIT=1 says to (e.g. a source archive)."""
+    if os.environ.get(ALLOW_NO_GIT_ENV) == "1":
+        pytest.skip(f"{reason} (skipped because {ALLOW_NO_GIT_ENV}=1)")
+    pytest.fail(f"{reason}: this test needs git and the repository's history. Set {ALLOW_NO_GIT_ENV}=1 to skip "
+                "it on purpose.", pytrace=False)
+
+
 def _models_at(commit):
     """The declarative Base of backend/src/models.py as it was at `commit`, read from git."""
     try:
         shown = subprocess.run(["git", "show", f"{commit}:backend/src/models.py"], cwd=REPO_ROOT,
                                capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        pytest.skip("git is not available")
+        _without_git_history("git is not available")
     if shown.returncode != 0:
-        pytest.skip(f"commit {commit} is not in this checkout")
+        _without_git_history(f"commit {commit} is not in this checkout")
     module = types.ModuleType(f"models_at_{commit}")
     exec(compile(shown.stdout, f"{commit}:backend/src/models.py", "exec"), module.__dict__)
     return module.Base

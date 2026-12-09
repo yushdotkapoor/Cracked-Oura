@@ -1,0 +1,281 @@
+// The log's scrubbing (design v3 G2 "Logging").
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class OSLogTests: XCTestCase {
+    func testOrdinaryLinesPassUnchanged() {
+        for line in [
+            "fetch done: 412 records, 3 chunks, 1840 ms",
+            "upload 200 new 412 in 35 ms",
+            "summary result 0 bytes_left 0",
+            "sealed 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab at 1782043215250",
+            "frame tag 2f len 17",
+            "att error 15",
+            "",
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testKeysBlocksAndHashesAreRedacted() {
+        let key = "4431967d8bacc2659743142b68391d9a"
+        let cases = [
+            "key \(key)",
+            "key=\(key).",
+            "k\(key)",
+            "KEY \(key.uppercased())",
+            "sha bdf60c75ce75c838145176c02d80c213148a23fbea90f47c30a5404497f16a3f end",
+            "fingerprint bdf60c75ce75c838",
+            "nonce 0e2d6a0a08c99b4365f458e6e97382",
+        ]
+        for line in cases {
+            let out = LogScrubber.scrub(line)
+            XCTAssertTrue(out.contains("<redacted>"), out)
+            XCTAssertFalse(out.lowercased().contains("4431967d"), out)
+            XCTAssertFalse(out.contains("bdf60c75"), out)
+            XCTAssertFalse(out.contains("0e2d6a0a"), out)
+        }
+        XCTAssertEqual(LogScrubber.scrub("key \(key) stored"), "key <redacted> stored")
+    }
+
+    func testFramesAreRedactedInEveryCommonSpelling() {
+        // The install frame `24 10 <key>` and the authenticate frame `2f 11 2d <block>` must never be shown.
+        let install = "24 10 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a"
+        XCTAssertEqual(LogScrubber.scrub("write \(install) ok"), "write <redacted> ok")
+        XCTAssertEqual(LogScrubber.scrub("write 2f 11 2d a3 8a 87 72"), "write <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("write 2f 11 2d"), "write <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("write 2f:11:2d:a3:8a"), "write <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("write [0x2f, 0x11, 0x2d, 0xa3]"), "write [<redacted>]")
+        XCTAssertEqual(LogScrubber.scrub("write 2F,11,2D,A3"), "write <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("2f112da38a8772d3acb6db5c2b516dd56987c8"), "<redacted>")
+        // Swift's own description of a byte array is decimal; a frame of three or more bytes below 100 is caught too.
+        XCTAssertFalse(LogScrubber.scrub("wrote [47, 17, 45, 99]").contains("47, 17"))
+    }
+
+    func testTheKeyIsRedactedInTheSpellingsItIsShownAndPrintedIn() {
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        let pairs = key.map { String(format: "%02x", $0) }
+        let fours = stride(from: 0, to: 16, by: 2).map { pairs[$0] + pairs[$0 + 1] }
+        let eights = stride(from: 0, to: 8, by: 2).map { fours[$0] + fours[$0 + 1] }
+        let cases = [
+            "key " + fours.joined(separator: " "),          // the eight groups of four shown to the owner
+            "key " + fours.joined(separator: "-"),
+            "key " + fours.joined(separator: "\t"),
+            "key " + fours.joined(separator: "  "),
+            "key " + pairs.joined(separator: "-"),
+            "key " + pairs.joined(separator: "."),
+            "key <" + eights.joined(separator: " ") + ">",  // Data's description
+            "key \(key)",                                   // [68, 49, 150, ...]
+            "key " + Data(key).base64EncodedString(),
+            "key=" + fours.joined(separator: "_") + ";",
+        ]
+        for line in cases {
+            let out = LogScrubber.scrub(line)
+            XCTAssertTrue(out.contains("<redacted>"), out)
+            for part in ["4431", "967d", "8bac", "68, 49", "150", "RDGW", "ZXQx"] {
+                XCTAssertFalse(out.contains(part), "\(part) left in: \(out)")
+            }
+            XCTAssertFalse(out.contains(where: { $0.isNumber }), "digits left in: \(out)")
+        }
+        XCTAssertEqual(LogScrubber.scrub("frame 2f112d0102 sent"), "frame <redacted> sent")
+        XCTAssertEqual(LogScrubber.scrub("wrote [47, 17, 45, 150]"), "wrote [<redacted>]")
+    }
+
+    // MARK: Rule 2, linked groups of 16 bytes, whatever the grouping (finding: ` | ` passed)
+
+    func testTheKeyIsRedactedWhateverItsGroupingAndSeparator() {
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        let digits = key.map { String(format: "%02x", $0) }.joined()
+        /// The 32 digits in groups of `size`, the last one perhaps shorter.
+        func grouped(_ size: Int) -> [String] {
+            stride(from: 0, to: 32, by: size).map { start in
+                let from = digits.index(digits.startIndex, offsetBy: start)
+                return String(digits[from ..< digits.index(from, offsetBy: min(size, 32 - start))])
+            }
+        }
+        var cases: [String] = []
+        // Groups of 10 or 12 digits are neither a frame (rule 3) nor 16 in a row (rule 1): only the
+        // total of 32 digits (rule 2) catches them.
+        for size in [2, 4, 8, 10, 12, 16] {
+            for separator in [" | ", " / ", ", ", "::", " - ", "\t|\t", "\u{2192}", " \u{2502} ", ";", "\n"] {
+                cases.append("key " + grouped(size).joined(separator: separator) + " end")
+                cases.append("key " + grouped(size).joined(separator: separator).uppercased() + " end")
+            }
+        }
+        cases.append("key " + key.map { String($0) }.joined(separator: " | ") + " end")  // decimal bytes
+        cases.append("key " + key.map { String(format: "0x%02X", $0) }.joined(separator: " ") + " end")
+        for line in cases {
+            let out = LogScrubber.scrub(line)
+            XCTAssertTrue(out.hasPrefix("key ") && out.contains("<redacted>"), out)
+            XCTAssertFalse(out.contains(where: { $0.isNumber }), "digits left in: \(out)")
+        }
+        XCTAssertEqual(LogScrubber.scrub("key " + grouped(2).joined(separator: " | ") + " stored"), "key <redacted> stored")
+        // NSData's description.
+        XCTAssertEqual(LogScrubber.scrub("key {length = 16, bytes = 0x4431967d 8bacc265 9743142b 68391d9a}"),
+                       "key {length = 16, bytes = <redacted>}")
+    }
+
+    // MARK: Rule 4, escapes (finding: `\x44\x31...` passed)
+
+    func testEscapedBytesAreRedacted() {
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        XCTAssertEqual(LogScrubber.scrub("key " + key.map { String(format: "\\x%02x", $0) }.joined() + " end"),
+                       "key <redacted> end")
+        XCTAssertEqual(LogScrubber.scrub("key " + key.map { String(format: "\\X%02X", $0) }.joined()), "key <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("key " + key.map { String(format: "%%%02X", $0) }.joined()), "key <redacted>")
+        // Python's repr of the key: printable bytes stand between the escapes.
+        XCTAssertEqual(LogScrubber.scrub(#"key b'D1\x96}\x8b\xac\xc2e\x97C\x14+h9\x1d\x9a'"#), "key b'<redacted>'")
+        // A frame of three escaped bytes, with a separator of up to three characters.
+        XCTAssertEqual(LogScrubber.scrub(#"write \x2f\x11\x2d"#), "write <redacted>")
+        XCTAssertEqual(LogScrubber.scrub(#"write \x2f, \x11, \x2d ok"#), "write <redacted> ok")
+    }
+
+    // MARK: Rule 6, base64 (finding: base64 of the 16 bytes passed)
+
+    func testBase64OfSixteenBytesIsRedactedWithOrWithoutPadding() {
+        let key = Data(hex("4431967d8bacc2659743142b68391d9a")).base64EncodedString()
+        XCTAssertEqual(key, "RDGWfYuswmWXQxQraDkdmg==", "no digit, no + or /: only the padding gave it away before")
+        let unpadded = String(key.dropLast(2))
+        // 16 bytes with + and / in their base64, and the URL-safe spelling of it.
+        let signs = Data(hex("fbefbe0f7fff3c4dfbefbe0f7fff3c4d")).base64EncodedString()
+        XCTAssertTrue(signs.contains("+") && signs.contains("/"), signs)
+        let urlSafe = signs.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        for (line, expected) in [("key " + key, "key <redacted>"), ("key " + unpadded, "key <redacted>"),
+                                 ("key=" + unpadded + ";", "key=<redacted>;"), ("key " + signs, "key <redacted>"),
+                                 ("key " + urlSafe + " end", "key <redacted> end"),
+                                 ("token \"" + unpadded + "\"", "token \"<redacted>\"")] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    // MARK: The other direction
+
+    func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
+        for line in [
+            "at 2026-12-08 18:25:48.364",
+            "at 2026-12-08T18:25:48Z",
+            "at 2026-12-08T18:25:48.364+01:00 and 2026-12-08T18:25:48-0330",
+            "window 2026-12-08 18:25:48 to 2026-12-08 19:00:00, next 2026-12-09.",
+            "at 18:25:48 then 18:25:49.5",
+            "batch 12 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab sealed",
+            "uploaded 3 of 4: 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab, 00000000-0000-4000-8000-000000000002",
+            "Session-6f1c2a34-9b7e-4c1d-8a2f-0123456789ab done",
+            "peripheral 0F1E2D3C-4B5A-4978-8695-A4B3C2D1E0F1",
+            "serial 1803080010",
+            "serial SYNTHETIC0001",
+            "retry in 1, 5, 15, 60 min",
+            "battery 95% progress 100% 3/4",
+            "firmware 2.10.4 api 1.2.3 ip 192.168.1.20",
+            "frame tag 2f len 17",
+            "summary result 0 bytes_left 0",
+            #"line end \x0d\x0a"#,
+            "peripheralIdentifierChangedAgainAndAgain",
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testNearMissesOfTheKeptFormsAreRedacted() {
+        for (line, expected) in [
+            // The key spelled as a UUID of no version the app makes: 16 bytes like any other.
+            ("id 4431967d-8bac-c265-9743-142b68391d9a", "id <redacted>"),
+            ("id 4431967d-8bac-4265-c743-142b68391d9a", "id <redacted>"),
+            // A time of day that is only the head of a longer chain, or out of range.
+            ("write 12:34:56:78:9a", "write <redacted>"),
+            ("write 24:10:44", "write <redacted>"),
+            ("write 2f:11:2d", "write <redacted>"),
+            // A date that is out of range, or the head of a longer chain.
+            ("at 2026-13-08 18:25", "at <redacted>"),
+            ("at 2026-12-08-44-31", "at <redacted>"),
+            // A frame just before a kept UUID: the frame goes, the UUID stays.
+            ("write 2f 11 2d 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab", "write <redacted> 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    /// The holes the header lists, pinned so that closing or widening one is a deliberate change.
+    func testTheDocumentedHolesPass() {
+        for line in [
+            "write 24 10",                    // two groups
+            "key 4431    967d    8bac",       // groups four characters apart
+            "write 12:34:56",                 // three bytes that read as a time of day
+            #"write \x24\x10"#,               // two escapes
+            "state fadedcab",                 // a hex word of letters only
+            "id 1803080010",                  // a hex word of digits only
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testWordsAndNumbersThatOnlyResembleBytesPass() {
+        for line in [
+            "x2f 11 2d",                    // the first group starts inside a word: two groups are left
+            "11 2d 2fold",                  // the third group runs on into a word
+            "wrote 20 of 40 frames in 1500 ms",
+            "batch 12 records 3400 bytes 17 ms",
+            "peripheralIdentifierChanged",  // long, but no digit
+            "http status 404 after 2500 ms",
+            "decoded 12345678 ticks",       // eight digits and no letter: a number
+            "state fadedcab",               // seven hex letters: a word
+            "id 6F1C2A34-9B7E-4C1D-8A2F-0123456789AB done",
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testTheCutComesAfterTheScrubbing() {
+        // 490 characters, then the key: a cut made first would leave ten of its digits standing.
+        let line = String(repeating: "x", count: 490) + "4431967d8bacc2659743142b68391d9a"
+        let out = LogScrubber.scrub(line)
+        XCTAssertFalse(out.contains("4431"), out)
+        XCTAssertEqual(out, String(repeating: "x", count: 490) + "<redacted>")
+        let padded = String(repeating: "y ", count: 248) + "4431 967d 8bac c265 9743 142b 6839 1d9a"
+        XCTAssertFalse(LogScrubber.scrub(padded).contains("4431"))
+        // The same for the new rules: escapes, ` | ` groups and unpadded base64 across the cut.
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        for spelling in [key.map { String(format: "\\x%02x", $0) }.joined(),
+                         key.map { String(format: "%02x", $0) }.joined(separator: " | "),
+                         "RDGWfYuswmWXQxQraDkdmg"] {
+            let out = LogScrubber.scrub(String(repeating: "y ", count: 245) + spelling)
+            XCTAssertEqual(out, String(repeating: "y ", count: 245) + "<redacted>")
+        }
+    }
+
+    func testLineBreaksAndLength() {
+        XCTAssertEqual(LogScrubber.scrub("a\nb\r\nc"), "a b  c")
+        let long = String(repeating: "x", count: 5000)
+        let out = LogScrubber.scrub(long)
+        XCTAssertEqual(out.count, LogScrubber.maxLength + 3)
+        XCTAssertTrue(out.hasSuffix("..."))
+    }
+
+    func testCategories() {
+        XCTAssertEqual(LogScrubber.category("ble"), "ble")
+        XCTAssertEqual(LogScrubber.category("drain"), "drain")
+        XCTAssertEqual(LogScrubber.category("upload"), "upload")
+        XCTAssertEqual(LogScrubber.category("BLE"), "other")
+        XCTAssertEqual(LogScrubber.category("x\ny"), "other")
+    }
+
+    func testTheLogScrubsBeforeItWrites() {
+        let sink = RecordingSink()
+        let log: Log = SystemLog(sink: sink)
+        log.note("drain", "auth block a38a8772d3acb6db5c2b516dd56987c8 sent")
+        log.note("nonsense", "hello")
+        XCTAssertEqual(sink.lines.map(\.category), ["drain", "other"])
+        XCTAssertEqual(sink.lines.map(\.message), ["auth block <redacted> sent", "hello"])
+        XCTAssertEqual(SystemLog.subsystem, "org.crackedoura.ring")
+    }
+}
+
+final class RecordingSink: LogSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _lines: [(category: String, message: String)] = []
+    var lines: [(category: String, message: String)] { lock.withLock { _lines } }
+    func write(category: String, message: String) { lock.withLock { _lines.append((category, message)) } }
+}

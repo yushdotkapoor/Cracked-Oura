@@ -1,0 +1,105 @@
+# XcodeGen project for the iPhone app (design v3 G5 "Project settings").
+#
+#   brew install xcodegen            # once, on the Mac
+#   cd ios && xcodegen generate
+#   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing \
+#       -destination 'generic/platform=iOS' DEVELOPMENT_TEAM=<team id> build
+#
+# The team is passed on the command line and is not stored here. The generated project and
+# App/Info.plist are not committed (ios/.gitignore).
+#
+# Not buildable yet: the target OuraRing is an application, and none of WP6a's files (design v3
+# I1, WP6a) is its entry point. It builds once the package that adds the `@main` type has merged:
+# WP6d (`AppDelegate.swift`) or WP6c (`UI/**`); the design does not say which of the two.
+#
+# SWIFT_VERSION is the design's value (v3 G5, "Project settings"). It is an open question: swiftc
+# 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`, and
+# Xcode is expected to want "5.0" for the Swift 5 mode that ios/App/Package.swift uses. Not
+# changed here without a check in Xcode.
+
+name: OuraRing
+
+options:
+  bundleIdPrefix: org.crackedoura
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+packages:
+  RingCore:
+    path: RingCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  OuraRing:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App/Sources
+    dependencies:
+      - package: RingCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring
+        PRODUCT_NAME: OuraRing
+        # No entitlements: the default Keychain group, and per-file protection needs none.
+    info:
+      # Written by XcodeGen at generate time.
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Oura Ring
+        UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.
+        NSLocalNetworkUsageDescription: Connects to your own server on your home network.
+        UIBackgroundModes:
+          - bluetooth-central
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - org.crackedoura.ring.refresh
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Oura Ring pairing bundle
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - org.crackedoura.ring-bundle
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: org.crackedoura.ring-bundle
+            UTTypeDescription: Oura Ring pairing bundle
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - ouraring
+
+  OuraRingTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App/Tests
+    dependencies:
+      - target: OuraRing
+      - package: RingCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  OuraRing:
+    build:
+      targets:
+        OuraRing: all
+        OuraRingTests: [test]
+    test:
+      targets:
+        - OuraRingTests
