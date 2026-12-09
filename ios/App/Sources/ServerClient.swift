@@ -240,7 +240,7 @@ public struct DeviceToken: Equatable, Sendable, CustomStringConvertible, CustomD
 
 // MARK: - HTTP as values
 
-public struct HTTPRequest: Sendable, CustomStringConvertible {
+public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var method: String
     public var url: URL
     /// Field names as sent.
@@ -257,8 +257,15 @@ public struct HTTPRequest: Sendable, CustomStringConvertible {
         self.timeoutSeconds = timeoutSeconds
     }
 
-    /// Method, path and size only: the headers hold the token.
+    /// Method, path and size only: the headers hold the token, and a body can hold a ring key.
     public var description: String { "\(method) \(url.path) (\(body?.count ?? 0) bytes)" }
+    public var debugDescription: String { description }
+    /// What `dump` and debuggers show: no header value, no query, no body byte.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["method": method, "path": url.path, "headerNames": headers.keys.sorted(),
+                                "bodyBytes": body?.count ?? 0, "timeoutSeconds": timeoutSeconds],
+               displayStyle: .struct)
+    }
 
     /// The URLRequest the real transport sends: no cache, no cookies, the body from memory.
     public func urlRequest() -> URLRequest {
@@ -354,7 +361,7 @@ public enum RetryAfter {
 
     /// The header's delta-seconds as an integer, unchanged; a value too large for `Int` is `Int.max`.
     /// Nil when absent or not a plain run of digits (an HTTP date, a sign, a fraction, an empty value):
-    /// `uploadAction` then applies the back-off.
+    /// `uploadAction` then applies the back-off. A present value, 0 included, is a wait (see `action`).
     public static func parse(_ header: String?) -> Int? {
         guard let header else { return nil }
         var digits = Array(header.utf8)
@@ -373,6 +380,13 @@ public enum RetryAfter {
 
     /// The wait for an outbox entry's `next_try_ms`: 1 to 3,600 seconds.
     public static func clamp(_ seconds: Int) -> Int { min(max(seconds, minSeconds), maxSeconds) }
+
+    /// A3's action for an answer, with a present `Retry-After` clamped to 1 to 3,600 s before
+    /// `uploadAction` sees it and the wait clamped again after: 0 waits 1 s and is never a back-off,
+    /// whether or not `uploadAction` passes 0 through.
+    public static func action(status: Int?, code: String?, retryAfter: Int?) -> UploadAction {
+        clamped(uploadAction(status: status, code: code, retryAfter: retryAfter.map(clamp)))
+    }
 
     /// The action with its wait clamped; every other action unchanged.
     public static func clamped(_ action: UploadAction) -> UploadAction {

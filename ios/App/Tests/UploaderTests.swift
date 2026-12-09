@@ -92,8 +92,14 @@ final class UploaderTests: XCTestCase {
                 answer: errorBody(429, "rate", retryAfter: "99999999999999999999999999"),
                 action: .retryAfter(seconds: 3600), file: "kept"),
             Row(name: "429 rate, no Retry-After", answer: errorBody(429, "rate"), action: .backoff, file: "kept"),
-            Row(name: "429 rate, Retry-After 0", answer: errorBody(429, "rate", retryAfter: "0"), action: .backoff,
-                file: "kept"),
+            Row(name: "429 rate, Retry-After 0 (waits 1 s)", answer: errorBody(429, "rate", retryAfter: "0"),
+                action: .retryAfter(seconds: 1), file: "kept"),
+            Row(name: "503 busy, Retry-After 1", answer: errorBody(503, "busy", retryAfter: "1"),
+                action: .retryAfter(seconds: 1), file: "kept"),
+            Row(name: "503 busy, Retry-After 3600", answer: errorBody(503, "busy", retryAfter: "3600"),
+                action: .retryAfter(seconds: 3600), file: "kept"),
+            Row(name: "503 busy, Retry-After 3601", answer: errorBody(503, "busy", retryAfter: "3601"),
+                action: .retryAfter(seconds: 3600), file: "kept"),
             Row(name: "429 rate, Retry-After as a date",
                 answer: errorBody(429, "rate", retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT"), action: .backoff, file: "kept"),
             Row(name: "503 busy, Retry-After 30", answer: errorBody(503, "busy", retryAfter: "30"),
@@ -186,8 +192,14 @@ final class UploaderTests: XCTestCase {
         XCTAssertEqual(RetryAfter.clamped(.retryAfter(seconds: Int.max)), .retryAfter(seconds: 3_600))
         XCTAssertEqual(RetryAfter.clamped(.backoff), .backoff)
         XCTAssertEqual(RetryAfter.clamped(.reject(code: "x")), .reject(code: "x"))
-        // uploadAction itself passes the value through unchanged.
+        // uploadAction itself passes a positive value through unchanged.
         XCTAssertEqual(uploadAction(status: 429, code: "rate", retryAfter: 100_000), .retryAfter(seconds: 100_000))
+        // The uploader clamps before and after it: 0 waits 1 s and is never a back-off.
+        XCTAssertEqual(RetryAfter.action(status: 429, code: "rate", retryAfter: 0), .retryAfter(seconds: 1))
+        XCTAssertEqual(RetryAfter.action(status: 503, code: "busy", retryAfter: 0), .retryAfter(seconds: 1))
+        XCTAssertEqual(RetryAfter.action(status: 429, code: "rate", retryAfter: Int.max), .retryAfter(seconds: 3_600))
+        XCTAssertEqual(RetryAfter.action(status: 429, code: "rate", retryAfter: nil), .backoff)
+        XCTAssertEqual(RetryAfter.action(status: 400, code: "bad_record", retryAfter: 0), .reject(code: "bad_record"))
     }
 
     func testRetryAfterHeaderParsing() {
@@ -663,5 +675,36 @@ final class UploaderTests: XCTestCase {
         let request = HTTPRequest(method: "POST", url: URL(string: "https://h.test/x")!,
                                   headers: ["Authorization": "Bearer " + testTokenText], body: [1, 2], timeoutSeconds: 1)
         XCTAssertEqual(String(describing: request), "POST /x (2 bytes)")
+    }
+
+    /// `dump`, `String(reflecting:)` and a Mirror show neither the Authorization header nor the body
+    /// (endpoint 3's body is the ring key).
+    func testARequestNeverShowsItsTokenOrBody() async throws {
+        let keyHex = String(repeating: "5a", count: 16)
+        let client = ServerClient(address: testAddress, token: testToken, transport: transport)
+        transport.then(plain(204))
+        try await client.escrowKey(serial: "SYNTHETIC0001", keyHex: keyHex)
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertTrue(bytesContain(request.body ?? [], Array(keyHex.utf8)), "the key is in the body")
+
+        var dumped = ""
+        dump(request, to: &dumped)
+        var dumpedClient = ""
+        dump(client, to: &dumpedClient)
+        let shown = [dumped, dumpedClient, String(reflecting: request), String(describing: request),
+                     String(describing: Mirror(reflecting: request).children.map { "\($0.label ?? ""): \($0.value)" })]
+        for text in shown {
+            XCTAssertFalse(text.contains(testTokenText), text)
+            XCTAssertFalse(text.contains("Bearer"), text)
+            XCTAssertFalse(text.contains(keyHex), text)
+            XCTAssertFalse(text.contains("key_hex"), text)
+        }
+        // No byte of the body either: a dumped byte array would be one line per byte.
+        for child in Mirror(reflecting: request).children {
+            XCTAssertFalse(child.value is [UInt8] || child.value is Data, child.label ?? "")
+        }
+        XCTAssertLessThan(dumped.split(separator: "\n").count, 12, dumped)
+        XCTAssertTrue(dumped.contains("Authorization"), "header names are shown: \(dumped)")
+        XCTAssertTrue(dumped.contains("/api/ring/v1/rings/SYNTHETIC0001/key"), dumped)
     }
 }

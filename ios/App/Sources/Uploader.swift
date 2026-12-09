@@ -8,10 +8,11 @@
 //   and `reject` (move to rejected/). This file never touches the outbox's files.
 // - A 200 counts as `done` only when its body is the success object for this very batch. Any other 200
 //   is not recognised and is reported as `showBug(code: "200")`, which keeps the file.
-// - The server's `Retry-After` is passed to `uploadAction` unchanged; the wait is clamped to 1 to 3,600
-//   seconds here (Z K point 3), recorded with the entry, and holds the whole server: no batch goes to
-//   that server until it has passed (kept in memory; after a relaunch the entries' own `next_try_ms`
-//   remain).
+// - The server's `Retry-After` is clamped to 1 to 3,600 seconds (Z K point 3) before it goes to
+//   `uploadAction`, so 0 waits 1 s rather than backing off (the same as WP5b's single clamp over an
+//   `uploadAction` that passes the value through). The wait is recorded with the entry and holds the
+//   whole server: no batch goes to that server until it has passed (kept in memory; after a relaunch the
+//   entries' own `next_try_ms` remain).
 // - The answer that stopped the last pass (status and machine code, such as 507 `disk_low`) is kept in
 //   `lastStop` and in the pass's report, so the screen can say what the server said.
 // - No request leaves the phone for a ring whose `registration_pending` is true, or while
@@ -20,7 +21,9 @@
 //   (`CurrentCredentialsServer`), so a newly imported bundle is used from the next pass on.
 // - One pass at a time. A batch sealed during a pass starts one more pass after it.
 // - "Certificate problem" (A3's last row): five answers in a row that were a TLS failure or a connection
-//   closed without a response. Kept in memory: state.json has no field for it.
+//   closed without a response. The count is kept in memory only (state.json has no field for it): it
+//   starts at 0 when the app is launched and when the server changes, so after a relaunch the screen
+//   shows the problem again only after five more such failures.
 //
 // Known limit, accepted by the Project Agent: the design hands what is left at the end of a wake to a
 // background URLSession (G5). That is not done here: such a session's requests, Authorization header
@@ -362,7 +365,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
             return (uploadAction(status: nil, code: nil, retryAfter: nil), nil)
         case let .answered(status, code, retryAfter, receipt):
             lock.withLock { certificateFailures = 0 }
-            let action = RetryAfter.clamped(uploadAction(status: status, code: code, retryAfter: retryAfter))
+            let action = RetryAfter.action(status: status, code: code, retryAfter: retryAfter)
             guard action == .done else { return (action, nil) }
             guard let receipt, receipt.batchId == entry.batchId else { return (.showBug(code: "200"), nil) }
             return (.done, receipt.new)
