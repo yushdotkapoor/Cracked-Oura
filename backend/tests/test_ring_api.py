@@ -813,6 +813,20 @@ def test_a_refused_upload_does_not_spend_the_byte_budget(api, monkeypatch):
     assert upload(phone, body).status_code == 200
 
 
+def test_the_small_endpoints_spend_the_byte_budget(api, monkeypatch):
+    """Endpoints 3 to 5 draw on the same per-device budget as the upload (A3: all device-token calls)."""
+    _, phone = api.ready()
+    body = batch(records=[rec(1)])
+    monkeypatch.setattr(ring_routes, "BYTE_BUDGET_PER_DAY", len(body) + 10)
+    monkeypatch.setattr(ring_routes, "_wall_clock", lambda: ms(2027, 1, 15, 12) / 1000)
+    ring_routes.limits.reset()
+    assert api.register(phone).status_code == 200                       # a body of well over 10 bytes
+    assert_error(upload(phone, body), 429, "byte_budget")
+    # Control: without the registration's bytes the same upload fits the budget.
+    ring_routes.limits.reset()
+    assert upload(phone, body).status_code == 200
+
+
 def test_disk_low(api, monkeypatch):
     _, client = api.ready()
     body = batch(records=[rec(1)])
