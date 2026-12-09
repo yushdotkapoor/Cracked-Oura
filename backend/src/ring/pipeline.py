@@ -56,6 +56,9 @@ Readings of the text where it leaves room, and the choice made here (each is one
   window taken 14 hours wider on each side, then dated precisely and kept when their local time is inside it.
 - When "everything" resets `collided_by_chunk`, the entries of failed chunks that this run skips (their retry is
   not due) are kept: those chunks keep their rows, so their counts stay true and `collided_rows` stays the sum.
+- A changed zone data version (amendment 14 F-2) also empties `ZoneInfo`'s cache before the run builds its zone
+  map: a process that loaded a zone before the system's zone data was updated would otherwise re-decode everything
+  with the old rules and record the new version, and no later run would correct the rows.
 - A run that fails outside a chunk records the failure and re-raises; `decode_loop` logs the class name.
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
   an exception in a chunk. It cannot fire on stored data (a10 F-7) and guards a later change of the layouts.
@@ -335,6 +338,9 @@ class _Run:
         self.last = self.state["last_batch_pk"]
         self.prefix = f"{derive.SESSION_ID_PREFIX}{self.serial}-"
 
+        self.zone_version = zone_data_version()
+        if self.state["zone_data_version"] not in (None, self.zone_version):
+            zoneinfo.ZoneInfo.clear_cache()     # the zone data changed under this process: load the zones again
         changes = [(_utc(at), store.zone_for(name, offset)) for at, name, offset, _ in self.zones]
         self.tzmap = TimezoneMap(changes or [(_EPOCH, timezone.utc)])
         old_anchors, new_anchors = [], []
@@ -465,7 +471,6 @@ class _Run:
         stored_before = [at for at, _, _, batch_pk in self.zones if batch_pk is None or batch_pk <= self.last]
         zone_forces = any((not stored_before or at < min(stored_before)) or at <= cutover for at in new_entries)
         self.version_behind = self.state["decoder_version"] != layouts.DECODER_VERSION
-        self.zone_version = zone_data_version()
         self.full = (self.version_behind or self.Q is not None or self.change.kind == "full" or zone_forces
                      or self.state["zone_data_version"] != self.zone_version)
         self.counters = {name: self.state[name] for name in _COUNTERS}
