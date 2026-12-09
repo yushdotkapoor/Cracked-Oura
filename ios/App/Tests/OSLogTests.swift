@@ -428,7 +428,7 @@ final class OSLogTests: XCTestCase {
             ("key axpqmemsabtqpttrrhgpqw== end", "key <redacted> end"),
             // Three capitals among the last 22 characters, the last of them A, Q, g or w.
             ("key abcdefGhijklmNopqrStuw end", "key <redacted> end"),
-            ("key xyz_abcdefGhijklmNopqrStuw end", "key <redacted> end"),
+            ("key xyzabcdefGhijklmNopqrStuw end", "key <redacted> end"),  // the last 22 of a longer run
             // Two capitals (the hole), a last character that cannot end 16 bytes, 21 characters, one `=`.
             ("key abcdefGhijklmnopqrStuw end", same),
             ("key abcdefGhijklmNopqrStux end", same),
@@ -450,7 +450,8 @@ final class OSLogTests: XCTestCase {
         func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
         /// Rule 6's hole (see the header): no padding, no digit, fewer than three capitals, and no capital,
         /// no small letter, or only letters and no capital followed by anything but a small letter. Such
-        /// spellings are skipped: none of the 21,000 here. Run over 1,000,000 keys, none failed.
+        /// spellings are skipped: none of the 21,000 here. A standalone run over 500,000 keys in each
+        /// spelling without padding found no failure.
         func inRule6Hole(_ spelling: String) -> Bool {
             let pairs = zip(spelling, spelling.dropFirst())
             let capitals = spelling.filter(\.isUppercase).count

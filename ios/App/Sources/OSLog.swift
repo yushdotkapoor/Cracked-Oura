@@ -548,7 +548,7 @@ public enum LogScrubber {
             }
         }
         // What that leaves of a key (no capital, no small letter, or letters that read as camel case), by
-        // the last 22 characters, which could be 16 bytes: their last is one of the four that can end them.
+        // the last 22 bytes, which could be 16 bytes in base64: their last is one of the four that end those.
         let last = run.suffix(22)
         if last.count == 22, let final = last.last, [0x41, 0x51, 0x67, 0x77].contains(final),
            pads == 2 || last.contains(where: isDigit) || last.filter(isUpper).count >= 3 {
