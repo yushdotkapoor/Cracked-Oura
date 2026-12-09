@@ -167,8 +167,14 @@ with_state_lock() {
 # lock, so a file of that kind which is already there was left by a run that was killed: it goes.
 state_tmp() {
     local file=$1
-    rm -f -- "$file".tmp.?????????? || return 1
+    state_tmp_clear "$file" || return 1
     mktemp -- "$file.tmp.XXXXXXXXXX"
+}
+
+# Removes the new files of <file> that never took its place. Only under the lock, so none of them
+# is one that another run is still writing.
+state_tmp_clear() {
+    rm -f -- "$1".tmp.??????????
 }
 
 put_in_place() {
@@ -527,6 +533,15 @@ add_app_rollback() {
     # A second Ctrl-C must not stop the clean-up halfway.
     trap '' INT TERM HUP
     set +e
+    # The standard output and error the command was started with (see cmd_add_app). A signal may
+    # have stopped a step whose output went elsewhere, `{ ...; } > new-file 2>/dev/null`, and the
+    # trap and this rollback started with those redirections in force.
+    exec 1>&7 2>&8 7>&- 8>&-
+    # A step that rewrites devices.map was stopped before its new file took the old one's place.
+    # This run holds the lock during such a step, so every such file is one it made.
+    if [ -n "$STATE_LOCKED" ]; then
+        state_tmp_clear "$DEVICES_MAP"
+    fi
     if [ -n "$ADD_APP_BUNDLE_DIR" ]; then
         rm -rf -- "$ADD_APP_BUNDLE_DIR"
     fi
@@ -600,6 +615,8 @@ cmd_add_app() {
     [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first, or use a new name)"
 
     ADD_APP_NAME=$name
+    # Kept for the rollback, which writes there whatever redirection a signal finds in force.
+    exec 7>&1 8>&2
     trap add_app_rollback EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -638,6 +655,7 @@ cmd_add_app() {
     chmod 600 "$bundle"
 
     trap - EXIT INT TERM HUP
+    exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
     echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"
     echo "  $dir/$name.password       the password the app asks for when it imports the bundle"

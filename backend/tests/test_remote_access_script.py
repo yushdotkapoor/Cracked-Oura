@@ -1014,7 +1014,8 @@ def _default_signals() -> None:
         signal.signal(sig, signal.SIG_DFL)
 
 
-def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: bool = False, **extra: str) -> tuple:
+def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: bool = False, listed: bool = True,
+                       **extra: str) -> tuple:
     """Starts `add-app test1`, waits for the mark file (the script is where the test wants it), sends the signal."""
     mark = box.root / "cli.mark"
     proc = subprocess.Popen(
@@ -1033,9 +1034,9 @@ def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: b
             assert not (box.pki("new") / "devices" / "test1.crt").exists() and box.map_lines("new") == []
             assert box.token("test1")["revoked_at"] is None
         else:
-            # Mid-way: the certificate exists and its line is on the list.
+            # Mid-way: the certificate exists and its line is on the list (or, with `listed` false, not yet).
             assert (box.pki("new") / "devices" / "test1.crt").exists()
-            assert len(box.map_lines("new")) == 1
+            assert len(box.map_lines("new")) == (1 if listed else 0)
         if whole_group:
             os.killpg(proc.pid, sig)
         else:
@@ -1136,6 +1137,32 @@ def test_add_app_killed_after_the_token_was_made_warns_when_it_cannot_ask(box, s
     assert [line.split(" 'ring", 1)[0] for line in err.splitlines() if line.startswith("warning: ")] == [
         "warning: could not find out whether", "warning: if",
     ]
+
+
+# Two steps of add-app that run with their output sent elsewhere, each held for a second by a
+# stand-in that first touches the mark file: the copy of devices.map into its new file (`cat`, inside
+# `{ cat ...; printf ...; } > new-file 2>/dev/null`) and the copy of its owner onto the new file
+# (`chown --reference`, inside `{ ...; } 2>/dev/null`).
+REDIRECTED_STEPS = {
+    "copy": ("cat", 'case "$*" in *devices.map) touch "$FAKE_CLI_MARK"; sleep 1 ;; esac\nexec "%s" "$@"\n' % CAT),
+    "owner": ("chown", 'case "$1" in --reference=*) touch "$FAKE_CLI_MARK"; sleep 1 ;; esac\nexec "%s" "$@"\n' % CHOWN),
+}
+
+
+@pytest.mark.parametrize("step", sorted(REDIRECTED_STEPS))
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_stopped_inside_a_redirected_step_says_so_and_leaves_no_new_file(box, sig, code, step):
+    # The signal reaches the script while such a step runs, so its trap, and the rollback after it,
+    # start with those redirections in force. The rollback still writes to the standard error the
+    # command was started with, and removes the new devices.map it had begun.
+    box.set_role("live")
+    before = _state(box)
+    stub, body = REDIRECTED_STEPS[step]
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=False, listed=False, PATH=box.stub_path(stub, body))
+    assert rc == code and out == ""
+    assert err.splitlines() == ["add-app did not finish: the certificate of 'test1' was removed again."]
+    assert _state(box) == before and not _leftovers(box)
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
 # --- revoke-device and the ring token -------------------------------------------------------------
