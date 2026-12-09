@@ -8,13 +8,15 @@
  *
  * No test runner is installed in this project, so this uses Node's own (`node:test`) and loads the
  * sources through Vite's server-side module loader (no port is opened). Nothing is fetched: the
- * responses are the fixtures of src/lib/ring-api.fixtures.ts.
+ * responses are the fixtures of src/lib/ring-api.fixtures.ts and one response captured from the
+ * real server, src/lib/ring-status.captured.json.
  *
  * There is no DOM library either. The fetching component is mounted with react-dom's own client on
  * the small stand-in document at the end of this file, which has just what React needs to draw the
  * card, run its effects and deliver a click.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { act, createElement } from 'react';
@@ -754,6 +756,131 @@ describe('a key file or device list the server cannot read', () => {
         assert.doesNotMatch(visibleText(ready(status)), /Devices allowed to upload|cannot be read/);
         // An empty list is an empty list.
         assert.equal(describeOne(fx.RING_HEALTHY, { devices: [] }).model.devices?.value, 'None');
+    });
+});
+
+// -----------------------------------------------------------------------------
+// A response captured from the real server
+// -----------------------------------------------------------------------------
+//
+// src/lib/ring-status.captured.json is GET /api/ring/v1/status as the server on main (66f3ddc)
+// answered it, unedited: a scratch data directory (`cli ring init-role scratch`, `cli ring add-device
+// phone`), the serial SYNTHETIC0001 authorised and registered, three synthetic nights from
+// backend/src/devtools/synthetic_ring.py (seed 7) uploaded through the real routes, then the status
+// fetched with a launch token (the owner's view, so with `devices`). That server has no
+// last_new_records_received_ms yet, so this is the "absent" case of amendment 19 S. It still sends
+// last_record_utc_ms, which amendment 17 S withdrew.
+
+describe('the status captured from the real server', () => {
+    const captured = JSON.parse(readFileSync(path.resolve(process.cwd(), 'src/lib/ring-status.captured.json'), 'utf8')) as RingStatus;
+    const copy = () => structuredClone(captured);
+
+    type Kind = 'null' | 'boolean' | 'number' | 'string' | 'array' | 'object';
+    const kindOf = (value: unknown): Kind => (value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value as Kind);
+
+    /** Every key path of a response, array places as `*`, with the kinds of value seen there. */
+    function shape(value: unknown, prefix = '', out = new Map<string, Set<Kind>>()): Map<string, Set<Kind>> {
+        if (typeof value !== 'object' || value === null) return out;
+        const entries: [string, unknown][] = Array.isArray(value) ? value.map(v => ['*', v]) : Object.entries(value);
+        for (const [key, child] of entries) {
+            const at = prefix ? `${prefix}.${key}` : key;
+            if (!out.has(at)) out.set(at, new Set());
+            out.get(at)?.add(kindOf(child));
+            shape(child, at, out);
+        }
+        return out;
+    }
+
+    test('it is the owner\'s view of a registered synthetic ring on a scratch server', () => {
+        assert.equal(captured.role, 'scratch');
+        assert.deepEqual(captured.rings.map(r => [r.serial, r.state]), [['SYNTHETIC0001', 'registered']]);
+        assert.ok(Array.isArray(captured.devices));
+        assert.equal(Object.hasOwn(captured.rings[0], 'last_new_records_received_ms'), false);
+        assert.equal(Object.hasOwn(captured.rings[0], 'last_record_utc_ms'), true);
+    });
+
+    test('every field of the card\'s own fixtures has the name and kind the server sends', () => {
+        const server = shape(captured);
+        // The richest typed fixture: a registered ring with every block filled in, and devices.
+        const card = shape(fx.statusWith([fx.RING_HEALTHY]));
+        const onlyCard = [...card.keys()].filter(k => !server.has(k));
+        const onlyServer = [...server.keys()].filter(k => !card.has(k));
+        // Amendment 19's field is not on main yet; amendment 17 withdrew the other and the card ignores it.
+        assert.deepEqual(onlyCard, ['rings.*.last_new_records_received_ms']);
+        assert.deepEqual(onlyServer, ['rings.*.last_record_utc_ms']);
+        for (const [at, kinds] of server) {
+            const theirs = [...kinds].filter(k => k !== 'null').sort();
+            const ours = [...(card.get(at) ?? [])].filter(k => k !== 'null').sort();
+            // Null on one side is a nullable field; otherwise the kinds must agree.
+            if (theirs.length > 0 && ours.length > 0) assert.deepEqual(theirs, ours, at);
+        }
+    });
+
+    test('the card draws it as it should', () => {
+        const model = ringApi.describeRingStatus(captured);
+        assert.equal(model.scratch, true);
+        assert.equal(model.rings.length, 1);
+        const view = model.rings[0];
+        assert.deepEqual([view.serial, view.state, view.stateLabel], ['SYNTHETIC0001', 'registered', 'Active']);
+        // The scratch server holds no key: the server's own warning, and the key is not proven.
+        assert.deepEqual(view.notices, [
+            { id: 'key-warning', tone: 'problem', text: "Fewer than two confirmed copies of this ring's key exist.", verbatim: true },
+            { id: 'key-unverified', tone: 'warning', text: 'Key not yet proven on the ring.' },
+        ]);
+        assert.deepEqual(view.facts, [
+            // The last batch of a session is its final one, which carries no record.
+            { id: 'last-upload', label: 'Last upload', value: '9 Dec 2026, 02:35 (just now)', detail: '0 records from phone' },
+            // No decoder runs on main, so there is no heart-rate row of this ring yet.
+            { id: 'newest-data', label: 'Newest ring data', value: 'No data yet' },
+            // The battery reading is the synthetic phone's, from the generated nights.
+            { id: 'battery', label: 'Battery', value: '82%', detail: 'Read 4 days ago' },
+            { id: 'decode', label: 'Decoding', value: 'New data waiting to be decoded', detail: 'No run has finished yet' },
+            { id: 'records', label: 'Records stored', value: '13,516', detail: '13,516 in the last 24 hours' },
+            { id: 'interval', label: 'Ring data from', value: '9 Dec 2026, 02:35', detail: undefined },
+            { id: 'key', label: 'Ring key', value: '0 of 2 copies confirmed', detail: 'No server copy, offline copy not confirmed' },
+            { id: 'hardware', label: 'Ring', value: 'Firmware 0.0.1-synthetic, hardware synthetic-hw' },
+        ]);
+        assert.deepEqual(model.backupFact, { id: 'backup', label: 'Last backup', value: 'Never' });
+        assert.deepEqual(ids(model.backupNotices), ['backup-missing']);
+        assert.deepEqual(model.serverNotices, []);
+        assert.deepEqual(model.devices, { id: 'devices', label: 'Devices allowed to upload', value: 'phone' });
+
+        const seen = visibleText(ready(captured));
+        assert.doesNotMatch(seen, NONSENSE);
+        // Absent: no "No ring data yet" line and no 36-hour warning.
+        assert.doesNotMatch(seen, /No ring data yet|New ring data received|No new ring data/);
+        for (const text of ['This is a scratch instance', 'SYNTHETIC0001', 'Active', "Fewer than two confirmed copies of this ring's key exist.",
+            '0 records from phone', '13,516', 'New data waiting to be decoded', 'No backup of the server has completed yet.', 'phone']) {
+            assert.ok(seen.includes(text), `missing: ${text}`);
+        }
+    });
+
+    test('the same response with amendment 19\'s field: null, 35 hours and 37 hours', () => {
+        const withField = (value: number | null) => {
+            const status = copy();
+            status.rings[0].last_new_records_received_ms = value;
+            return ringApi.describeRingStatus(status).rings[0];
+        };
+        const nullView = withField(null);
+        assert.equal(fact(nullView.facts, 'new-data-received').value, 'No ring data yet');
+        assert.deepEqual(ids(nullView.notices), ['key-warning', 'key-unverified']);
+        assert.deepEqual(ids(withField(captured.server_time_ms - 35 * HOUR).notices), ['key-warning', 'key-unverified']);
+        const at37 = withField(captured.server_time_ms - 37 * HOUR);
+        assert.deepEqual(ids(at37.notices), ['stale-data', 'key-warning', 'key-unverified']);
+        assert.equal(textOf(at37.notices, 'stale-data'), 'No new ring data received since 7 Dec 2026, 13:35.');
+    });
+
+    test('the device-token view of it (no devices key) has no device line; the unreadable shapes draw as unknown', () => {
+        const deviceView = copy();
+        delete deviceView.devices;
+        assert.equal(ringApi.describeRingStatus(deviceView).devices, null);
+        const unreadable = copy();
+        unreadable.devices = null;
+        unreadable.rings[0].key = fx.KEY_UNREADABLE;
+        const model = ringApi.describeRingStatus(unreadable);
+        assert.equal(model.devices?.value, 'The device list cannot be read.');
+        assert.deepEqual(ids(model.rings[0].notices), ['key-warning']);
+        assert.equal(fact(model.rings[0].facts, 'key').value, 'Number of copies unknown');
     });
 });
 

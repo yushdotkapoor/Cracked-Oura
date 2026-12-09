@@ -1,7 +1,9 @@
 /**
  * Typed examples of the ring status response, in exactly the shapes of the ring design (v3 A4 with
  * amendments 1, 3, 10, 14, 15, 16, 17 and 19). They stand in for the route in the card's tests
- * (src/components/settings/RingCard.test.ts). Nothing here is real data.
+ * (src/components/settings/RingCard.test.ts), which also check their field names and kinds against
+ * ring-status.captured.json, an answer of the real server on main for a synthetic ring. Nothing here
+ * is real data.
  */
 import type { RingDecode, RingKey, RingObject, RingStatus } from '@/lib/ring-api';
 

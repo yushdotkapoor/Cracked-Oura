@@ -9,7 +9,9 @@
  * added by amendments 1 (A4-1), 3 (C3-A4), 10 (F-4), 14 (A-4, P-2), 15 (D-1 point 7), 16 (S),
  * 17 (S) and 19 (S). Two shapes come from a ruling of the project lead, for a server that cannot
  * read one of its files: a key block whose four key fields are null (with a warning), and
- * `"devices": null`.
+ * `"devices": null`. Names, kinds and the null-or-absent cases were checked against the server on
+ * main (ring/service.py `status()`, ring/store.py `ring_object()`, api/ring_routes.py) and against
+ * a response captured from it (ring-status.captured.json).
  */
 import { ApiError, errorMessage, isAbortError, request } from '@/lib/api';
 
