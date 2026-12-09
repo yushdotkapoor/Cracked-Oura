@@ -41,7 +41,8 @@
 // `gate.leavePairing()` on every exit, and at once after R16's session, before R17's page or the "Retry"
 // page (amendment 15 G-5). It leaves only a gate its own call set. One wizard runs at a time in the
 // process, whatever the number of `PairingFlow` values, so no wizard can clear another's gate. While
-// `enterPairing()` waits the owner sees `finishingSyncText`, decided from the gate's own state once the
+// `enterPairing()` waits the owner sees `finishingSyncText` with step `syncWait` (amendment 22 item 5; a
+// run left there ends `.stopped(at: .syncWait, …)`), decided from the gate's own state once the
 // call's request is in; if the owner left that page (the app cancelled `run`'s task) `run` exits as soon
 // as `enterPairing()` returns, leaving the gate only if that call set it (amendment 17 rule 8 as amendment
 // 19 changed it: with WP5b's withdrawal the call sets nothing, and `run` calls no `leavePairing()`). A
@@ -141,9 +142,10 @@ public final class PairingFlow: @unchecked Sendable {
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
     static let notResetBeforeInstallText = "Nothing has been changed on the ring."
-    /// Amendment 17 G-5 rule 8: shown while `enterPairing()` waits for a running session. `PairingStep` has no
-    /// value for this page, so it is shown with step `p1`; the app tells it by this text.
+    /// Amendment 17 G-5 rule 8: shown while `enterPairing()` waits for a running session, with step `syncWait`
+    /// (amendment 22 item 5); the app tells the page by that step.
     public static let finishingSyncText = "Finishing a sync with your ring…"
+    /// The outcome's text when the owner left the waiting page: `.stopped(at: .syncWait, …)`.
     static let leftText = "The pairing was left before it started. Nothing was sent to the ring."
 
     private let transport: RingTransport
@@ -222,7 +224,7 @@ public final class PairingFlow: @unchecked Sendable {
         let setHere = await enterGate()
         lock.withLock { gateSet = setHere }
         defer { leaveGate() }
-        if Task.isCancelled { return .stopped(at: .p1, reason: Self.leftText) }   // the owner left the page
+        if Task.isCancelled { return .stopped(at: .syncWait, reason: Self.leftText) }   // the owner left the page
         lock.withLock { holding = false }
         do {
             return try await flow(serial)
@@ -1350,7 +1352,7 @@ public final class PairingFlow: @unchecked Sendable {
         var looks = 0
         while !Task.isCancelled {
             if serials.contains(where: { gate.sessionRunning(serial: $0) }) {
-                await owner.show(step: .p1, message: Self.finishingSyncText)
+                await owner.show(step: .syncWait, message: Self.finishingSyncText)
                 return
             }
             if gate.pairingActive { return }

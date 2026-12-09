@@ -104,7 +104,7 @@ final class WizardInterleaving: @unchecked Sendable {
         let baseShow = w.owner.onShow
         w.owner.onShow = { [unowned self] step in
             baseShow?(step)
-            guard inRun, w.owner.pages.last?.message == PairingFlow.finishingSyncText else { return }
+            guard inRun, step == .syncWait else { return }
             waitingPageShown = true
             waitingPages += 1
         }

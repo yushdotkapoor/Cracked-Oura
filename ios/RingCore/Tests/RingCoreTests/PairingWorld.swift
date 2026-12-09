@@ -518,8 +518,8 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
             _messages[step] = message
             _pages.append((step, message))
         }
-        // The page shown while enterPairing() waits (a17 G-5 rule 8) is traced by name.
-        trace.add(message == PairingFlow.finishingSyncText ? "show waiting" : "show \(step.rawValue)")
+        // The page shown while enterPairing() waits (a17 G-5 rule 8, a22 item 5) is traced by name.
+        trace.add(step == .syncWait ? "show waiting" : "show \(step.rawValue)")
         onShow?(step)
         if freezeAt == step {
             frozen = step
