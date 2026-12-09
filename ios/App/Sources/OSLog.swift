@@ -22,12 +22,15 @@
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
-//      the next (`\x44\x31\x96`, `%44%31%96`, Python's `b'D1\x96}\x8b'`), together with up to three
-//      characters before the first one when they start a word.
+//      the next (`\x44\x31\x96`, `%44%31%96`, `D1\x96}\x8b`), together with up to three characters
+//      before the first one when they start a word.
 //   5. A word of 8 to 15 hex digits with both a digit and a letter among them (a short frame, `2f112d0102`).
 //   6. A base64 run that starts a word, has a capital and a small letter, and either has 16 or more
 //      characters and a digit, `+`, `/` or `=` padding, or has 22 or more characters (16 bytes without
 //      padding) and a capital that is followed by something other than a small letter.
+//   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
+//      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
+//      the closing quote or, when there is none, the end of the line. Looked for before anything is kept.
 // Line breaks become spaces.
 //
 // Kept as they are, and never counted into a group run:
@@ -44,9 +47,10 @@
 // a row (`24 10`, fifteen one-digit numbers); groups separated by four characters or more, or by letters;
 // a lone hex word shorter than 8 digits, or of 8 to 15 that is all digits (`1803080010`) or all letters;
 // a lone decimal number of up to 15 digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame
-// whose three two-digit bytes read as a time of day (`12:34:56`); two escapes or fewer; a camel-case word
-// (`peripheralIdentifierChanged`); base64 that does not start a word in the sense above; octal or `\u{}`
-// escapes; and any encoding not listed.
+// whose three two-digit bytes read as a time of day (`12:34:56`); two escapes or fewer outside a bytes
+// literal (`\x24\x10`); a bytes literal without a `\x` escape (`b'C:\\x'`, whose `\\x` is a backslash
+// and an `x`); a camel-case word (`peripheralIdentifierChanged`); base64 that does not start a word in
+// the sense above; octal or `\u{}` escapes; and any encoding not listed.
 
 import RingCore
 
@@ -74,6 +78,13 @@ public enum LogScrubber {
         var out: [UInt8] = []
         var index = 0
         while index < bytes.count {
+            if let literal = bytesLiteral(bytes, at: index) {
+                // The `b` and the quotes stay, so that the line still shows what was there.
+                out += bytes[index ..< literal.inside]
+                out += Array(placeholder.utf8)
+                index = literal.end
+                continue
+            }
             if let end = readableEnd(bytes, from: index) {
                 out += bytes[index ..< end]
                 index = end
@@ -324,6 +335,28 @@ public enum LogScrubber {
             end = next.end
         }
         return count >= 3 ? end : nil
+    }
+
+    /// Rule 7: a Python bytes literal at `start` whose inside holds a `\x` escape, as where its inside
+    /// starts and where it ends (at the closing quote, a line break or the end of the message).
+    private static func bytesLiteral(_ bytes: [UInt8], at start: Int) -> (inside: Int, end: Int)? {
+        guard start + 1 < bytes.count, bytes[start] == 0x62 || bytes[start] == 0x42, startsWord(bytes, start)
+        else { return nil }
+        let quote = bytes[start + 1]
+        guard quote == 0x27 || quote == 0x22 else { return nil }
+        var end = start + 2
+        var escaped = false
+        while end < bytes.count, bytes[end] != quote, !isLineBreak(bytes[end]) {
+            // A backslash and what follows it are one unit: `\'` does not close the literal, and `\\x` is a
+            // backslash and an `x`.
+            if bytes[end] == 0x5c, end + 1 < bytes.count, !isLineBreak(bytes[end + 1]) {
+                if bytes[end + 1] == 0x78 || bytes[end + 1] == 0x58 { escaped = true }
+                end += 2
+            } else {
+                end += 1
+            }
+        }
+        return escaped ? (start + 2, end) : nil
     }
 
     /// Rule 5: 8 to 15 hex digits as a word of their own, with a digit and a letter among them.

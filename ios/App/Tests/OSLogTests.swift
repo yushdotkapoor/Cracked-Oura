@@ -158,6 +158,40 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.scrub(#"write \x2f, \x11, \x2d ok"#), "write <redacted> ok")
     }
 
+    // MARK: Rule 7, Python's bytes literal (finding: printable bytes after the last escape passed)
+
+    func testTheInsideOfABytesLiteralWithAnEscapeIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's two: a printable tail after the last escape, and printable runs of four or
+            // more between escapes.
+            (#"key b'\x96\x8b\x14+h9D1'"#, "key b'<redacted>'"),
+            (#"key b'\x96ABCD\x8b\xac\xc2eFGHI\x97\x14'"#, "key b'<redacted>'"),
+            (#"key b'D1\x96}\x8b\xac\xc2e\x97C\x14+h9\x1d\x9a' stored"#, "key b'<redacted>' stored"),
+            // One escape is enough; Python's other quotes; an escaped quote does not close it.
+            (#"got b'\x01' ok"#, "got b'<redacted>' ok"),
+            (#"got b"it's\x96 tail" ok"#, #"got b"<redacted>" ok"#),
+            (#"got b'\x96\'+tail' ok"#, "got b'<redacted>' ok"),
+            (#"got bytearray(b'\x96abc') ok"#, "got bytearray(b'<redacted>') ok"),
+            (#"got [b'\x96a', B'\X8bb'] ok"#, "got [b'<redacted>', B'<redacted>'] ok"),
+            // Nothing inside is kept, not even a UUID.
+            (#"got b'6f1c2a34-9b7e-4c1d-8a2f-0123456789ab\x01' ok"#, "got b'<redacted>' ok"),
+            // No closing quote: up to the end of the line, and the next line is judged on its own.
+            ("got b'\\x96+h9D1\nnext line", "got b'<redacted> next line"),
+            ("got b'\\x96+h9D1", "got b'<redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Without a `\x` escape a literal is ordinary text: a doubled backslash is a backslash.
+        for line in [#"got b'hello' ok"#, "got b'' ok", #"path b'C:\\x' ok"#, #"got b'a\nb\tc' ok"#,
+                     #"got rb'\x96' ok"#, #"it's b' and b" ok"#] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        // Across the cut at 500 bytes (the line has 503).
+        let long = String(repeating: "y ", count: 240) + #"b'\x96\x8b\x14+h9D1' ok"#
+        XCTAssertEqual(long.utf8.count, 503)
+        XCTAssertEqual(LogScrubber.scrub(long), String(repeating: "y ", count: 240) + "b'<redacted>' ok")
+    }
+
     // MARK: Rule 6, base64 (finding: base64 of the 16 bytes passed)
 
     func testBase64OfSixteenBytesIsRedactedWithOrWithoutPadding() {
