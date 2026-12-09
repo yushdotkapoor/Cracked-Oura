@@ -87,18 +87,20 @@
 //     the fields are in range (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
 //   Each only as a word of its own that is not the head of a longer chain: one followed by `:` `-` `.`
 //   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
-// A URL (a scheme of up to ten letters and `://` at a word start) is first searched for a key across its
-// signs, as any text: rules 1, 2 (16 bytes, not a frame) and 4 (`user:79:04:...@`, a host `79.04.61...`,
-// `/79/04/...`), and standard base64 of whole pieces between `/`, 22 characters that could be 16 bytes
-// with a capital among them, or 24 that start as a frame (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`); not
-// inside an IPv6 address in `[...]` of fewer than 16 digits (`[2001:db8::1]`, `[2001:db8:1:2:3:4:5:6]`);
-// one of more is searched too, as eight full words hold 16 bytes as a key written so does. What is
-// replaced stops at a `/`, so the words after it stay. The rest
-// is judged a piece at a time: its scheme and host parted at `:` `/` `.` `[` `]` `@`, its path at `/`, so
-// that an address, a port and the words of a path stay (`https://10.20.30.40:8080/api/v2/ring/upload`,
-// `https://[2001:db8::1]:8443/...`), and a key that is a piece of its own is replaced (`/keys/<key>/install`,
-// a host label of 32 hex digits, the user part). Its query and fragment are judged as any text
-// (`?key=<key>`).
+// A URL (a scheme of up to ten letters and `://` at a word start) is judged as any text first. What that
+// replaces in its scheme, host and path is then given back, so that an address, a port and the words of a
+// path stay (`https://10.20.30.40:8080/api/v2/ring/upload`, `https://[2001:db8::1]:8443/...`), unless it
+// holds an escape (`%`) or the URL's own judging below replaces some of it too; then it is replaced, with
+// what the URL's judging replaces, so a URL never shows more of a key than the same text outside one.
+// The URL's own judging searches for a key across its signs first: rules 1, 2 (16 bytes, not a frame)
+// and 4 (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`), and standard base64 of whole pieces
+// between `/` or glued to an escape, 22 characters that could be 16 bytes with a capital among them, or
+// 24 that start as a frame (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`, `[fe80::1%25<key>]`); not inside an
+// IPv6 address in `[...]` of fewer than 16 digits (`[2001:db8::1]`, `[2001:db8:1:2:3:4:5:6]`); one of
+// more is searched too, as eight full words hold 16 bytes as a key written so does. The rest it judges
+// a piece at a time: the scheme and host parted at `:` `/` `.` `[` `]` `@`, the path at `/` (a key that
+// is a piece of its own, a host label of 32 hex digits, the user part). The query and fragment are
+// judged as any text only (`?key=<key>`).
 //
 // Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
 // a row (`24 10`, fifteen one-digit numbers); groups separated by letters, or by four or more characters
@@ -128,7 +130,10 @@
 //     `:` `.` `-` `/` `,` or a space, with or without leading zeros; 16- and 32-bit words; decimal; `%`
 //     escapes; base64 in both alphabets with and without padding; a frame starting `24` in base64 and in
 //     hex) in each of 15 places (the user, the password, the host, a host label, the port, the path, the
-//     query, the fragment, an IPv6 address in `[...]` as the host): none passed.
+//     query, the fragment, an IPv6 address in `[...]` as the host): none passed;
+//   - on the review's URL matrix (57 ways to write a key, raw and escaped, in 9 places of a URL, 20,000
+//     uniformly random keys each: 1,026 cells) and its 72 URL-attack cells: no cell passed more lines than
+//     at bc0ec79, and 12 passed fewer.
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -212,71 +217,113 @@ public enum LogScrubber {
         return head + scrubbedStretch(Array(bytes[start ..< stop])) + tail
     }
 
-    /// Rules 1 to 6 and the kept forms, left to right, over a stretch that holds no bytes literal.
+    /// Rules 1 to 6 and the kept forms over a stretch that holds no bytes literal, as over any text; then
+    /// what they replace in a URL's scheme, host and path is given back unless it holds an escape (`%`) or
+    /// the URL's own judging (`urlRedactions`) replaces some of it too. So an address and the words of a
+    /// path stay, and a URL that holds anything a key would show is replaced at least as plain text is.
     private static func scrubbedStretch(_ bytes: [UInt8]) -> [UInt8] {
+        let whole = redactions(bytes)
+        var ranges: [Range<Int>] = []
+        var next = 0  // the first of `whole` not yet judged
+        var index = 0
+        while index < bytes.count {
+            guard let url = url(bytes, at: index) else {
+                index += 1
+                continue
+            }
+            while next < whole.count, whole[next].lowerBound < index {
+                ranges.append(whole[next])
+                next += 1
+            }
+            let found = urlRedactions(bytes, index ..< url.path, host: url.host)
+            var met = 0  // the first of `found` that ends after the range judged
+            while next < whole.count, whole[next].lowerBound < url.path {
+                let range = whole[next]
+                while met < found.count, found[met].upperBound <= range.lowerBound { met += 1 }
+                if range.upperBound > url.path || bytes[range].contains(0x25)
+                    || (met < found.count && found[met].overlaps(range)) {
+                    ranges.append(range)
+                }
+                next += 1
+            }
+            ranges += found
+            index = max(index + 1, url.path)
+        }
+        ranges += whole[next...]
+        // Ranges that overlap are replaced as one.
         var out: [UInt8] = []
+        var position = 0
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if range.lowerBound < position {
+                position = max(position, range.upperBound)
+                continue
+            }
+            out += bytes[position ..< range.lowerBound].map { isLineBreak($0) ? 0x20 : $0 }
+            out += Array(placeholder.utf8)
+            position = range.upperBound
+        }
+        return out + bytes[position...].map { isLineBreak($0) ? 0x20 : $0 }
+    }
+
+    /// Rules 1 to 6 and the kept forms, left to right: what they replace.
+    private static func redactions(_ bytes: [UInt8]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
         var index = 0
         var weakRunEnd = 0  // see `base64End`
         while index < bytes.count {
             if let end = readableEnd(bytes, from: index) {
-                out += bytes[index ..< end]
                 index = end
-                continue
+            } else if let end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
+                ranges.append(index ..< extended(bytes, end))
+                index = ranges[ranges.count - 1].upperBound
+            } else {
+                index += 1
             }
-            if let url = url(bytes, at: index) {
-                // Keys first, over the whole URL as over any text, so that one across its signs is taken
-                // (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`, base64 holding a `/`; `keyEnd`).
-                // Not inside an IPv6 address in `[...]` of fewer than 16 digits (`ipv6End`).
-                var piece = index, position = index
-                while position < url.path {
-                    if position < url.host, bytes[position] == 0x5b,
-                       let close = ipv6End(bytes, from: position + 1, before: url.host) {
-                        position = close
-                        continue
-                    }
-                    if let kept = readableEnd(bytes, from: position) {
-                        position = kept
-                    } else if let end = keyEnd(bytes, from: position) {
-                        out += urlPieces(bytes, piece ..< position, host: url.host)
-                        out += Array(placeholder.utf8)
-                        // Not past a `/`: the words of the path after a key stay (`/keys/<key>/install`).
-                        let stop = extended(bytes, end)
-                        position = bytes[end ..< stop].firstIndex(of: 0x2f) ?? stop
-                        piece = position
-                    } else {
-                        position += 1
-                    }
-                }
-                out += urlPieces(bytes, piece ..< max(piece, url.path), host: url.host)
-                index = max(piece, url.path)
-                continue
-            }
-            if let end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
-                out += Array(placeholder.utf8)
-                index = extended(bytes, end)
-                continue
-            }
-            let byte = bytes[index]
-            out.append(byte == 0x0a || byte == 0x0d ? 0x20 : byte)
-            index += 1
         }
-        return out
+        return ranges
+    }
+
+    /// What a URL's own judging replaces in `span` (its scheme, host and path). Keys first, so that one
+    /// across its signs is taken (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`, base64 holding a
+    /// `/`; `keyEnd`), but not inside an IPv6 address in `[...]` of fewer than 16 digits (`ipv6End`); the
+    /// rest a piece at a time (`pieceRedactions`).
+    private static func urlRedactions(_ bytes: [UInt8], _ span: Range<Int>, host: Int) -> [Range<Int>] {
+        var found: [Range<Int>] = []
+        var piece = span.lowerBound, position = span.lowerBound
+        while position < span.upperBound {
+            if position < host, bytes[position] == 0x5b, let close = ipv6End(bytes, from: position + 1, before: host) {
+                position = close
+            } else if let kept = readableEnd(bytes, from: position) {
+                position = kept
+            } else if let end = keyEnd(bytes, from: position) {
+                found += pieceRedactions(bytes, piece ..< position, host: host)
+                // Not past a `/`: the words of the path after a key are not the URL's to replace.
+                let stop = extended(bytes, end)
+                found.append(position ..< (bytes[end ..< stop].firstIndex(of: 0x2f) ?? stop))
+                position = found[found.count - 1].upperBound
+                piece = position
+            } else {
+                position += 1
+            }
+        }
+        return found + pieceRedactions(bytes, piece ..< max(piece, span.upperBound), host: host)
     }
 
     /// Part of a URL with no key across its signs, a piece at a time, each judged on its own: an address
     /// (`10.20.30.40:8080`, `[2001:db8::1]`) and the words of a path are no bytes, and a key there is a piece
     /// of its own (`/keys/<key>/install`). `:` `/` `.` `[` `]` `@` part the scheme and host, `/` the path.
-    private static func urlPieces(_ bytes: [UInt8], _ range: Range<Int>, host: Int) -> [UInt8] {
-        var out: [UInt8] = []
+    private static func pieceRedactions(_ bytes: [UInt8], _ range: Range<Int>, host: Int) -> [Range<Int>] {
+        var found: [Range<Int>] = []
         var piece = range.lowerBound
         for position in range.lowerBound ... range.upperBound {
             let parts: [UInt8] = position < host ? [0x3a, 0x2f, 0x2e, 0x5b, 0x5d, 0x40] : [0x2f]
             guard position == range.upperBound || parts.contains(bytes[position]) else { continue }
-            out += scrubbedStretch(Array(bytes[piece ..< position]))
-            if position < range.upperBound { out.append(bytes[position]) }
+            for range in redactions(Array(bytes[piece ..< position])) {
+                found.append(range.lowerBound + piece ..< range.upperBound + piece)
+            }
             piece = position + 1
         }
-        return out
+        return found
     }
 
     /// The end of what is replaced, with the escapes linked to it, however few (`... 6708=%22\x3c\x42`,
@@ -320,6 +367,11 @@ public enum LogScrubber {
 
     private static func startsWord(_ bytes: [UInt8], _ start: Int) -> Bool {
         start == 0 || !isWordByte(bytes[start - 1])
+    }
+
+    /// Whether an escape (`%25`, `\x25`) ends at `start`.
+    private static func afterEscape(_ bytes: [UInt8], _ start: Int) -> Bool {
+        previousEscape(bytes, before: start, notBefore: max(0, start - 4))?.end == start
     }
 
     private static func endsWord(_ bytes: [UInt8], _ end: Int) -> Bool {
@@ -471,7 +523,8 @@ public enum LogScrubber {
         let runEnd = hexRunEnd(bytes, from: start)
         if runEnd - start >= 16 { return runEnd }
         if let end = escapesEnd(bytes, from: start) { return end }
-        guard startsWord(bytes, start) || (isHex(bytes[start]) && !isHex(bytes[start - 1])) else { return nil }
+        guard startsWord(bytes, start) || afterEscape(bytes, start) || (isHex(bytes[start]) && !isHex(bytes[start - 1]))
+        else { return nil }
         if let end = groupsEnd(bytes, from: start, frames: false) { return end }
         guard var end = slashedEnd(bytes, from: start) else { return nil }
         // A key or a frame may start inside these 22 or 24 characters and run on past them
@@ -486,11 +539,12 @@ public enum LogScrubber {
 
     /// Whole pieces of a URL between `/` that make 22 characters that could be 16 bytes (as rule 6(b)), with a
     /// capital among them, so not the words of a path (`v2/ring/upload-pending`); or 24 that start as a
-    /// frame starting `24` does (as 6(c)). A key in standard base64 (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`).
+    /// frame starting `24` does (as 6(c)). A key in standard base64 (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`),
+    /// also glued to an escape (an IPv6 zone, `[fe80::1%25<key>]`).
     private static func slashedEnd(_ bytes: [UInt8], from start: Int) -> Int? {
-        guard startsWord(bytes, start), start == 0 || !isBase64Byte(bytes[start - 1]) || bytes[start - 1] == 0x2f else {
-            return nil
-        }
+        guard afterEscape(bytes, start)
+            || startsWord(bytes, start) && (start == 0 || !isBase64Byte(bytes[start - 1]) || bytes[start - 1] == 0x2f)
+        else { return nil }
         // Whole pieces: they end the run or stand before a `/` (or its escape).
         func endsPiece(_ end: Int) -> Bool {
             guard let next = base64CharacterEnd(bytes, at: end) else { return true }

@@ -972,16 +972,16 @@ final class OSLogTests: XCTestCase {
         // A key in a URL is still redacted: a path segment, a query value, a host label, the user part.
         for (line, expected) in [
             ("put https://oura.example.com/keys/RDGWfYuswmWXQxQraDkdmg/install ok",
-             "put https://oura.example.com/keys/<redacted>/install ok"),
+             "put https://oura.example.<redacted> ok"),
             ("put https://oura.example.com/keys/axpqmemsabtqpttrrhgpqw/install ok",
-             "put https://oura.example.com/keys/<redacted>/install ok"),
+             "put https://oura.example.<redacted> ok"),
             ("put https://oura.example.com/keys/4431967d8bacc2659743142b68391d9a/install ok",
-             "put https://oura.example.com/keys/<redacted>/install ok"),
+             "put https://oura.example.com/keys/<redacted> ok"),
             ("put https://oura.example.com/keys/44:31:96:7d:8b:ac:c2:65:97:43:14:2b:68:39:1d:9a ok",
              "put https://oura.example.com/keys/<redacted> ok"),
             ("put https://oura.example.com/keys/RDGW%2FfYuswmWXQxQraDkdmg%3D%3D/install ok",
-             "put https://oura.example.com/keys/<redacted>/install ok"),
-            ("put https://oura.example.com/f/JBAGZLASMK6DB9V78-7_40XL ok", "put https://oura.example.com/f/<redacted> ok"),
+             "put https://oura.example.<redacted> ok"),
+            ("put https://oura.example.com/f/JBAGZLASMK6DB9V78-7_40XL ok", "put https://oura.example.<redacted> ok"),
             ("get https://oura.example.com/up?key=RDGW/fYuswmWXQxQraDkdmg==&n=1 ok",
              "get https://oura.example.com/up?key=<redacted>&n=1 ok"),
             ("get https://oura.example.com/up?n=1&key=4431967d8bacc2659743142b68391d9a ok",
@@ -1033,39 +1033,53 @@ final class OSLogTests: XCTestCase {
             ("get https://user:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4@ring.example.org/up status=200",
              "get https://user:<redacted>@ring.example.org/up status=200"),
             ("get https://79.04.61.75.d9.5d.39.db.df.ae.80.46.fc.c9.cc.f4/up status=200",
-             "get https://<redacted>/up status=200"),
+             "get https://<redacted> status=200"),
             ("get https://ring.example.org:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4/up status=200",
-             "get https://ring.example.org:<redacted>/up status=200"),
+             "get https://ring.example.org:<redacted> status=200"),
             ("get https://ring.example.org/keys/79/04/61/75/d9/5d/39/db/df/ae/80/46/fc/c9/cc/f4/install status=200",
-             "get https://ring.example.org/keys/<redacted>/install status=200"),
+             "get https://ring.example.org/keys/<redacted> status=200"),
             ("get https://ring.example.org/keys/79046175:d95d39db:dfae8046:fcc9ccf4/install status=200",
-             "get https://ring.example.org/keys/<redacted>/install status=200"),
+             "get https://ring.example.org/keys/<redacted> status=200"),
             // Not an IPv6 address: judged as any text.
             ("get https://[79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4]:8443/up status=200",
-             "get https://[<redacted>/up status=200"),
+             "get https://[<redacted> status=200"),
             // Standard base64 holding a `/`: a key, a frame starting `24`, a key of capitals, and a frame
             // that starts inside 22 characters that could be a key.
             ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ==/install status=200",
-             "get https://ring.example.org/keys/<redacted>/install status=200"),
+             "get https://ring.example.<redacted>/install status=200"),
             ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ status=200",
-             "get https://ring.example.org/keys/<redacted> status=200"),
+             "get https://ring.example.<redacted> status=200"),
             ("get https://ring.example.org/keys/JBA0YL4xIB5p/tqg7ui5mX9c/install status=200",
-             "get https://ring.example.org/keys/<redacted>/install status=200"),
+             "get https://ring.example.<redacted> status=200"),
             ("get https://ring.example.org/keys/+6J4/PP3QPUF3Y551LHVOA==/install status=200",
-             "get https://ring.example.org/keys/<redacted>/install status=200"),
+             "get https://ring.example.<redacted>/install status=200"),
             ("get https://[2001:db8::1]:8443/keys/JBBdGhrL2BOw/R1cDOWsB+bs status=200",
              "get https://[2001:db8::1]:<redacted> status=200"),
             // An IPv6 address of eight full words holds 16 bytes, as a key written so does (at 3820071, 4,000
             // of 4,000 lines passed); one of fewer than 16 digits stays (`[2001:db8:1:2:3:4:5:6]` above), and one
-            // shortened by `::` holds too few bytes to be taken. The port goes with it, as above.
+            // shortened by `::` holds too few bytes to be taken. The rest of the URL goes with it, as above.
             ("get https://[7904:6175:d95d:39db:dfae:8046:fcc9:ccf4]:8443/up status=200",
-             "get https://[<redacted>/up status=200"),
+             "get https://[<redacted> status=200"),
             ("get https://[7904:6175:d95d:39db:dfae:46:fcc9:f4]/up status=200",
              "get https://[<redacted>]/up status=200"),
             ("get https://[2001:db8:10:20:30:4:5:6]/up status=200", "get https://[<redacted>]/up status=200"),
             ("get https://[2001:db8:10:20:3:4:5:6]/up status=200", "get https://[2001:db8:10:20:3:4:5:6]/up status=200"),
             ("get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200",
              "get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200"),
+            // The review of 81504bd's final URL matrix, against 84a60ee: a key glued to the escape of an
+            // IPv6 zone (`/MnM9A` was left, 12 bytes), and printable keys written as Python bytes and
+            // escaped, which rules 1 to 6 take across the signs that part a URL's pieces (each passed whole).
+            // A URL is replaced as plain text is wherever the URL's judging finds anything or an escape.
+            ("get https://[fe80::1%25eQRhddldOdvfroBG/MnM9A]:8443/up status=200",
+             "get https://[fe80::1%<redacted>]:8443/up status=200"),
+            ("get https://[fe80::1%25OLTmUuRNp/I3DZ4mDicTZQ==]:8443/up status=200",
+             "get https://[fe80::1%<redacted>]:8443/up status=200"),
+            // What runs on past the path is replaced as plain text is, as the query is judged.
+            ("get https://ring.example.org/up/2f.02?2f.01 status=200", "get https://ring.example.org/up/<redacted> status=200"),
+            ("get https://user:b%27%3Df.BD%2B%28R2N4SVx7F%27@ring.example.org/up status=200",
+             "get https://user:b%<redacted>@ring.example.org/up status=200"),
+            ("get https://ring.example.org:b%27zIGcn%5D31ED%2F.F9c2%27/up status=200",
+             "get https://ring.example.org:b%27zIGcn%<redacted> status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
