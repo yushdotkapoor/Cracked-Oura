@@ -158,6 +158,13 @@ class _Unreadable:
     The ring files one call could not read and answered without (ring_keys.json for the key blocks,
     ring_devices.json for the device list). `warn` logs them once per call, on one WARNING line that
     names the files and never holds any of their content.
+
+    The WARNING can follow the reader's own ERROR line, which is kept: it says what else stops
+    working. A malformed file gets one from keys.py ("... No ring key can be read or changed until it
+    is repaired.") or devices.py ("... No device token is accepted until it is repaired.") on the first
+    call after it changed; the readers then cache it by its stat, so later calls log only the WARNING.
+    A ring_devices.json that the system cannot read gets devices.py's "... cannot be read (...); this
+    request is refused." on every call (a failed read is not cached). Neither line holds file content.
     """
 
     def __init__(self) -> None:
