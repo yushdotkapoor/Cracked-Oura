@@ -214,7 +214,7 @@ final class BundleCLICrossCheckTests: XCTestCase {
         }
         let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 43))
         let backend = InMemoryKeychain(), identities = FakeIdentityKeychain(), pause = PauseClearer()
-        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), identities: identities,
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend, identities: identities,
                                           ids: SequenceIDs(), digest: CryptoKitDigest())
         let importer = BundleImporter(pkcs12: FakePKCS12(passphrase: "made-up", identity: identity),
                                       confirmer: FakeConfirmer(true), connections: FakeConnections(transport),

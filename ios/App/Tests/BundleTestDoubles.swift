@@ -27,8 +27,21 @@ final class FakeIdentityKeychain: IdentityKeychain, @unchecked Sendable {
     /// `add` succeeds but keeps nothing, so a lookup by the label finds nothing (an identity the Keychain
     /// stored under another label, or not at all).
     var loseAdds = false
+    /// A lookup by label gives this instead of what was added (a Keychain that gives back another identity).
+    var substitute: ClientIdentity?
+    var failList = false
 
     var labels: Set<String> { lock.withLock { Set(items.keys) } }
+
+    /// Puts an identity under a label directly, as an earlier import would have.
+    func plant(_ identity: ClientIdentity, label: String) { lock.withLock { items[label] = identity } }
+
+    func allLabels() throws -> [String] {
+        try lock.withLock {
+            if failList { throw KeychainError.status(-25291) }
+            return Array(items.keys)
+        }
+    }
 
     func add(_ identity: ClientIdentity, label: String) throws {
         try lock.withLock {
@@ -38,7 +51,9 @@ final class FakeIdentityKeychain: IdentityKeychain, @unchecked Sendable {
         }
     }
 
-    func identity(label: String) throws -> ClientIdentity? { lock.withLock { items[label] } }
+    func identity(label: String) throws -> ClientIdentity? {
+        lock.withLock { items[label].map { substitute ?? $0 } }
+    }
 
     func delete(label: String) throws {
         try lock.withLock {
@@ -112,11 +127,14 @@ final class PauseClearer: UploadPauseClearing, @unchecked Sendable {
 }
 
 /// A Keychain whose `failAt`-th change (add, update or delete, counted from 1) fails, as a crash there would.
-final class FailingKeychain: KeychainBackend, @unchecked Sendable {
+final class FailingKeychain: KeychainBackend, KeychainAccountListing, @unchecked Sendable {
     let inner = InMemoryKeychain()
     private let lock = NSLock()
     private var changes = 0
+    private var _log: [String] = []
     var failAt: Int?
+    /// Stores what this returns instead of what is written (service, account, data).
+    var transformWrite: ((String, String, [UInt8]) -> [UInt8])?
     /// Fails a change when it returns true for the change's service and account ("add", "update" or
     /// "delete" first).
     var failWhen: ((String, String, String) -> Bool)?
@@ -124,10 +142,13 @@ final class FailingKeychain: KeychainBackend, @unchecked Sendable {
     var replaceWritesTo: [String: [UInt8]] = [:]
 
     var changeCount: Int { lock.withLock { changes } }
+    /// Every change tried, in order: "add server-config/pending".
+    var changeLog: [String] { lock.withLock { _log } }
 
     private func change(_ operation: String, _ service: String, _ account: String) throws {
         try lock.withLock {
             changes += 1
+            _log.append("\(operation) \(service)/\(account)")
             if changes == failAt || failWhen?(operation, service, account) == true { throw KeychainError.status(-25293) }
         }
     }
@@ -135,8 +156,11 @@ final class FailingKeychain: KeychainBackend, @unchecked Sendable {
     private func replaced(_ item: KeychainItem) -> KeychainItem {
         var item = item
         if let data = lock.withLock({ replaceWritesTo[item.service] }) { item.data = data }
+        if let transform = lock.withLock({ transformWrite }) { item.data = transform(item.service, item.account, item.data) }
         return item
     }
+
+    func accounts(service: String) throws -> [String] { try inner.accounts(service: service) }
 
     func add(_ item: KeychainItem) throws {
         try change("add", item.service, item.account)
@@ -153,6 +177,13 @@ final class FailingKeychain: KeychainBackend, @unchecked Sendable {
     func delete(service: String, account: String) throws {
         try change("delete", service, account)
         try inner.delete(service: service, account: account)
+    }
+}
+
+extension InMemoryKeychain: KeychainAccountListing {
+    func accounts(service: String) throws -> [String] {
+        if let failWith { throw failWith }
+        return stored.filter { $0.service == service }.map(\.account)
     }
 }
 

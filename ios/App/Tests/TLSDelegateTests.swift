@@ -68,10 +68,13 @@ final class TLSDelegateTests: XCTestCase {
     func testAnIPv6Server() {
         let address = ServerAddress.parse("https://[fd00::5]:27443")!
         let policy = TLSPolicy(address: address, caDER: bundleCA)
-        for host in ["fd00::5", "[fd00::5]", "FD00::5"] {
+        // Equal by value, whatever the text: case, brackets, zeros written out or compressed elsewhere.
+        for host in ["fd00::5", "[fd00::5]", "FD00::5", "fd00:0:0:0:0:0:0:5", "[fd00:0000::0:0005]", "fd00:0::0:5"] {
             let trust = FakeTrust(chainRoot: bundleCA, certificateHosts: ["fd00::5"])
             XCTAssertEqual(policy.answer(.serverTrust(host: host, port: 27443), trust: trust, hasIdentity: false),
                            .trustServer, host)
+            XCTAssertEqual(policy.answer(.clientCertificate(host: host, port: 27443), trust: nil, hasIdentity: true),
+                           .presentIdentity, host)
         }
         let trust = FakeTrust(chainRoot: bundleCA, certificateHosts: ["fd00::5"])
         XCTAssertEqual(policy.answer(.serverTrust(host: "fd00::6", port: 27443), trust: trust, hasIdentity: false), .cancel)

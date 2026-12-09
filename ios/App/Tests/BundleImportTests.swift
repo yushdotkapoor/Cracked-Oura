@@ -263,8 +263,8 @@ final class BundleImportTests: XCTestCase {
     private func makeStore(ids: [String] = []) -> Store {
         let backend = FailingKeychain()
         let identities = FakeIdentityKeychain()
-        let store = CredentialStore(keychain: KeychainStore(backend: backend), identities: identities, ids: SequenceIDs(ids),
-                                    digest: CryptoKitDigest())
+        let store = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend, identities: identities,
+                                    ids: SequenceIDs(ids), digest: CryptoKitDigest())
         return Store(backend: backend, identities: identities, store: store)
     }
 
@@ -275,9 +275,15 @@ final class BundleImportTests: XCTestCase {
     }
 
     private func installAndConfirm(_ s: Store, _ parts: BundleParts = BundleParts(), identity: ClientIdentity,
-                                   certificateNotAfterMs: UInt64? = nil) throws {
-        try s.store.install(bundle(parts), identity: identity, certificateNotAfterMs: certificateNotAfterMs)
-        try s.store.confirmCandidate()
+                                   certificateNotAfterMs: UInt64? = nil, file: StaticString = #filePath,
+                                   line: UInt = #line) throws {
+        let generation = try s.store.install(bundle(parts), identity: identity, certificateNotAfterMs: certificateNotAfterMs)
+        XCTAssertEqual(try s.store.confirmCandidate(generation: generation), .complete, file: file, line: line)
+    }
+
+    /// No candidate record, whichever import it would be of.
+    private func noCandidate(_ s: Store) throws -> Bool {
+        try s.backend.inner.copy(service: "server-config", account: "candidate") == nil
     }
 
     private func names(_ s: Store) -> Set<String> { Set(s.backend.inner.stored.map { "\($0.service)/\($0.account)" }) }
@@ -290,11 +296,13 @@ final class BundleImportTests: XCTestCase {
     func testInstallWritesACandidateThatConfirmPutsInForce() throws {
         let s = makeStore()
         XCTAssertNil(try s.store.current())
-        XCTAssertNil(try s.store.candidate())
+        XCTAssertTrue(try noCandidate(s))
         let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 9))
-        try s.store.install(bundle(), identity: identity, certificateNotAfterMs: 1_800_048_600_000)
+        let generation = try s.store.install(bundle(), identity: identity, certificateNotAfterMs: 1_800_048_600_000)
+        XCTAssertEqual(generation, "00000000-0000-4000-8000-000000000001")
         XCTAssertNil(try s.store.current(), "nothing is in force before the confirm")
-        let candidate = try XCTUnwrap(try s.store.candidate())
+        XCTAssertNil(try s.store.candidate(generation: "00000000-0000-4000-8000-000000000002"), "only its own")
+        let candidate = try XCTUnwrap(try s.store.candidate(generation: generation))
         XCTAssertEqual(candidate.deviceName, "phone-1")
         XCTAssertEqual(candidate.address, testAddress)
         XCTAssertEqual(candidate.caDER, BundleParts().caDER)
@@ -302,12 +310,16 @@ final class BundleImportTests: XCTestCase {
         XCTAssertTrue(candidate.identity === identity)
         XCTAssertEqual(candidate.certificateNotAfterMs, 1_800_048_600_000)
 
-        try s.store.confirmCandidate()
+        XCTAssertThrowsError(try s.store.confirmCandidate(generation: "00000000-0000-4000-8000-000000000002")) {
+            XCTAssertEqual($0 as? CredentialError, .notThisImport)
+        }
+        XCTAssertEqual(try s.store.confirmCandidate(generation: generation), .complete)
         let current = try XCTUnwrap(try s.store.current())
         XCTAssertEqual(current.deviceName, "phone-1")
         XCTAssertEqual(current.token.value, testTokenText)
         XCTAssertTrue(current.identity === identity)
-        XCTAssertNil(try s.store.candidate())
+        XCTAssertNil(try s.store.candidate(generation: generation))
+        XCTAssertTrue(try noCandidate(s))
         XCTAssertEqual(s.identities.labels, [label(identity)])
 
         // Exactly three generic passwords, all this-device-only and not synchronised; the token only in
@@ -320,8 +332,8 @@ final class BundleImportTests: XCTestCase {
             XCTAssertFalse(bytesContain(item.data, p12.prefix(64)), item.service)
             XCTAssertEqual(bytesContain(item.data, Array(testTokenText.utf8)), item.service == "server-token", item.service)
         }
-        XCTAssertThrowsError(try s.store.confirmCandidate(), "nothing left to confirm") {
-            XCTAssertEqual($0 as? CredentialError, .incomplete)
+        XCTAssertThrowsError(try s.store.confirmCandidate(generation: generation), "nothing left to confirm") {
+            XCTAssertEqual($0 as? CredentialError, .notThisImport)
         }
     }
 
@@ -331,18 +343,21 @@ final class BundleImportTests: XCTestCase {
         try installAndConfirm(s, identity: first)
         var parts = BundleParts()
         parts.name = "phone-2"
-        try s.store.install(bundle(parts), identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2)),
-                            certificateNotAfterMs: nil)
-        try s.store.discardCandidate()
+        let second = try s.store.install(bundle(parts),
+                                         identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2)),
+                                         certificateNotAfterMs: nil)
+        try s.store.discardCandidate(generation: "00000000-0000-4000-8000-000000000009")
+        XCTAssertNotNil(try s.store.candidate(generation: second), "another generation's discard does nothing")
+        try s.store.discardCandidate(generation: second)
         XCTAssertEqual(try s.store.current()?.deviceName, "phone-1")
         XCTAssertTrue(try s.store.current()?.identity === first)
-        XCTAssertNil(try s.store.candidate())
+        XCTAssertTrue(try noCandidate(s))
         XCTAssertEqual(names(s), generationItems(1))
         XCTAssertEqual(s.identities.labels, [label(first)])
 
         // Discarding a candidate of the same identity keeps the identity in force.
-        try s.store.install(bundle(), identity: first, certificateNotAfterMs: nil)
-        try s.store.discardCandidate()
+        let third = try s.store.install(bundle(), identity: first, certificateNotAfterMs: nil)
+        try s.store.discardCandidate(generation: third)
         XCTAssertTrue(try s.store.current()?.identity === first)
         XCTAssertEqual(s.identities.labels, [label(first)])
         XCTAssertEqual(names(s), generationItems(1))
@@ -408,14 +423,19 @@ final class BundleImportTests: XCTestCase {
                     let start = s.backend.changeCount
                     s.backend.failAt = start + step
                     var installFailed = false, secondFailed = false
+                    var generation: String?
                     do {
-                        try s.store.install(bundle(newParts), identity: new, certificateNotAfterMs: nil)
+                        generation = try s.store.install(bundle(newParts), identity: new, certificateNotAfterMs: nil)
                     } catch {
                         installFailed = true
                     }
-                    if !installFailed {
+                    if let generation {
                         do {
-                            try confirming ? s.store.confirmCandidate() : s.store.discardCandidate()
+                            if confirming {
+                                secondFailed = try s.store.confirmCandidate(generation: generation) != .complete
+                            } else {
+                                try s.store.discardCandidate(generation: generation)
+                            }
                         } catch {
                             secondFailed = true
                         }
@@ -440,7 +460,7 @@ final class BundleImportTests: XCTestCase {
                     let expected = decided || (confirming && !installFailed && !secondFailed) ? "phone-new" : oldName
                     let after = try s.store.current()
                     XCTAssertEqual(after?.deviceName, expected, context)
-                    XCTAssertNil(try s.store.candidate(), context)
+                    XCTAssertTrue(try noCandidate(s), context)
                     if let after {
                         let generation = withPrevious && after.deviceName == "phone-1" ? 1 : (withPrevious ? 2 : 1)
                         XCTAssertEqual(names(s), generationItems(generation), context)
@@ -484,8 +504,8 @@ final class BundleImportTests: XCTestCase {
     func testAnIdentityAddedButNotFoundDoesNotReadBack() throws {
         let s = makeStore()
         s.identities.loseAdds = true
-        try s.store.install(bundle(), identity: FakeIdentity(certificateDER: [0x30, 0]), certificateNotAfterMs: nil)
-        XCTAssertThrowsError(try s.store.candidate()) { XCTAssertEqual($0 as? CredentialError, .incomplete) }
+        let generation = try s.store.install(bundle(), identity: FakeIdentity(certificateDER: [0x30, 0]), certificateNotAfterMs: nil)
+        XCTAssertThrowsError(try s.store.candidate(generation: generation)) { XCTAssertEqual($0 as? CredentialError, .incomplete) }
     }
 
     func testIncompleteOrUnreadableCredentials() throws {
@@ -560,15 +580,15 @@ final class BundleImportTests: XCTestCase {
         + "\"backup\": {\"last_ok_at_ms\": null}}"
 
     private func makeImporter(confirm: Bool = true, pkcs12Failure: PKCS12Error? = nil, noTransport: Bool = false,
-                              inbox: [URL] = []) -> Importer {
+                              inbox: [URL] = [], sharing shared: Store? = nil, identity: FakeIdentity? = nil) -> Importer {
         let transport = ScriptedTransport()
         let confirmer = FakeConfirmer(confirm)
         let connections = FakeConnections(noTransport ? nil : transport)
-        let store = makeStore()
+        let store = shared ?? makeStore()
         let pause = PauseClearer()
         let log = RecordingLog()
         let importer = BundleImporter(
-            pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity, failure: pkcs12Failure),
+            pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity ?? self.identity, failure: pkcs12Failure),
             confirmer: confirmer, connections: connections, credentials: store.store, uploads: pause,
             cleaner: BundleFileCleaner(inboxDirectories: inbox), log: log)
         return Importer(importer: importer, transport: transport, confirmer: confirmer, connections: connections,
@@ -731,6 +751,34 @@ final class BundleImportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: newURL.path))
     }
 
+    /// A write of the install that fails takes back what the install wrote before it: right away, not only
+    /// at the next launch.
+    func testAnInstallThatFailsTakesBackItsWrites() async throws {
+        // Each write fails once (its add); the removals that follow work.
+        let failures: [(String, (Importer) -> Void)] = [
+            ("token", { $0.store.backend.failWhen = { operation, service, _ in operation == "add" && service == "server-token" } }),
+            ("CA", { $0.store.backend.failWhen = { operation, service, _ in operation == "add" && service == "server-ca" } }),
+            ("identity", { $0.store.identities.failAdd = true }),
+            ("candidate record", { $0.store.backend.failWhen = { operation, service, account in
+                operation == "add" && service == "server-config" && account == "candidate" } }),
+        ]
+        for (what, fail) in failures {
+            let i = makeImporter()
+            let url = try newBundleOverPrevious(i)
+            fail(i)
+            let start = i.store.backend.changeCount
+            i.transport.then(json(200, statusBody))
+            let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+            i.store.backend.failWhen = nil
+            i.store.identities.failAdd = false
+            XCTAssertEqual(outcome, .notStored, what)
+            XCTAssertNil(try i.store.backend.inner.copy(service: "server-config", account: "pending"), what)
+            XCTAssertTrue(i.store.backend.changeLog.dropFirst(start).contains("add server-config/pending"),
+                          "\(what): the install had begun")
+            assertPreviousIntact(i, bundleAt: url)
+        }
+    }
+
     /// The previous credentials, in force before each of the next tests.
     private let previousIdentity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "260615000000Z", seed: 11))
 
@@ -747,7 +795,7 @@ final class BundleImportTests: XCTestCase {
     private func assertPreviousIntact(_ i: Importer, bundleAt url: URL, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(try i.store.store.current()?.deviceName, "phone-1", file: file, line: line)
         XCTAssertTrue(try i.store.store.current()?.identity === previousIdentity, file: file, line: line)
-        XCTAssertNil(try i.store.store.candidate(), file: file, line: line)
+        XCTAssertTrue(try noCandidate(i.store), file: file, line: line)
         XCTAssertEqual(names(i.store), generationItems(1), file: file, line: line)
         XCTAssertEqual(i.store.identities.labels, [label(previousIdentity)], file: file, line: line)
         XCTAssertEqual(i.pause.clears, 0, file: file, line: line)
@@ -858,11 +906,450 @@ final class BundleImportTests: XCTestCase {
         XCTAssertNotNil(try i.store.store.current())
     }
 
+    // MARK: Two imports, one store
+
+    private func waitFor(_ what: String, _ condition: () -> Bool) async {
+        for _ in 0 ..< 5_000 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTFail("timed out waiting for \(what)")
+    }
+
+    /// The reviewer's interleaving at the store, which must hold even without the importer's
+    /// one-at-a-time rule: A installs and reads back; B installs (undoing A's unconfirmed import); B's
+    /// second call passes (B confirms) or is refused (B discards); A's confirm comes before or after B's
+    /// decision. A's confirm never puts B's set (or anything) in force, and A's discard never removes B's.
+    func testAnImportNeverConfirmsOrDiscardsAnothers() throws {
+        let previous = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        let identityA = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2))
+        let identityB = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "290115213000Z", seed: 3))
+        var partsA = BundleParts(), partsB = BundleParts()
+        partsA.name = "phone-a"
+        partsB.name = "phone-b"
+        for withPrevious in [false, true] {
+            for bSecondPasses in [true, false] {
+                for aConfirmsFirst in [true, false] {
+                    let context = "previous \(withPrevious), B's second call \(bSecondPasses ? "passes" : "refused"), "
+                        + "A's confirm \(aConfirmsFirst ? "before" : "after") B's decision"
+                    let s = makeStore()
+                    if withPrevious { try installAndConfirm(s, identity: previous) }
+                    let a = try s.store.install(bundle(partsA), identity: identityA, certificateNotAfterMs: nil)
+                    XCTAssertEqual(try s.store.candidate(generation: a)?.deviceName, "phone-a", context)
+                    let b = try s.store.install(bundle(partsB), identity: identityB, certificateNotAfterMs: nil)
+                    XCTAssertNil(try s.store.candidate(generation: a), "\(context): A's candidate is gone")
+                    XCTAssertEqual(try s.store.candidate(generation: b)?.deviceName, "phone-b", context)
+
+                    func aFinishes() throws {
+                        XCTAssertThrowsError(try s.store.confirmCandidate(generation: a), context) {
+                            XCTAssertEqual($0 as? CredentialError, .notThisImport, context)
+                        }
+                        try s.store.discardCandidate(generation: a)
+                    }
+                    if aConfirmsFirst {
+                        try aFinishes()
+                        XCTAssertEqual(try s.store.candidate(generation: b)?.deviceName, "phone-b", "\(context): B's untouched")
+                    }
+                    if bSecondPasses {
+                        XCTAssertEqual(try s.store.confirmCandidate(generation: b), .complete, context)
+                    } else {
+                        try s.store.discardCandidate(generation: b)
+                    }
+                    if !aConfirmsFirst { try aFinishes() }
+
+                    let inForce: (name: String, identity: FakeIdentity, generation: Int)? =
+                        bSecondPasses ? ("phone-b", identityB, withPrevious ? 3 : 2) : (withPrevious ? ("phone-1", previous, 1) : nil)
+                    XCTAssertEqual(try s.store.current()?.deviceName, inForce?.name, context)
+                    XCTAssertTrue(try noCandidate(s), context)
+                    XCTAssertEqual(names(s), inForce.map { generationItems($0.generation) } ?? [], context)
+                    XCTAssertEqual(s.identities.labels, Set(inForce.map { [label($0.identity)] } ?? []), context)
+                }
+            }
+        }
+    }
+
+    /// The reviewer's interleaving through the importer: while A waits at its second status call, B is
+    /// refused at once (nothing read, asked, stored or deleted), and so are a discard and the launch
+    /// step. Afterwards B goes into force only when its own second call passes, and each bundle is
+    /// deleted only after its own swap.
+    func testTwoImportsNeverInterleave() async throws {
+        let identityB = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "290115213000Z", seed: 12))
+        let body = statusBody
+        for bSecondPasses in [true, false] {
+            let a = makeImporter()
+            let b = makeImporter(sharing: a.store, identity: identityB)
+            let urlA = try writeBundle(BundleParts(), name: "a.ouraring")
+            var partsB = BundleParts()
+            partsB.name = "phone-b"
+            partsB.token = "cor1_89abcdef_" + String(repeating: "B", count: 43)
+            let urlB = try writeBundle(partsB, name: "b.ouraring")
+
+            let transportA = a.transport, importerA = a.importer
+            transportA.then { _ in
+                transportA.hold()   // A's second call waits
+                return json(200, body)
+            }
+            transportA.then(json(200, body))
+            let running = Task { await importerA.importBundle(at: urlA, passphrase: "correct horse") }
+            await waitFor("A's second status call") { transportA.waiting == 1 }
+            XCTAssertNotNil(try a.store.backend.inner.copy(service: "server-config", account: "candidate"), "A has stored")
+
+            let meanwhile = await b.importer.importBundle(at: urlB, passphrase: "correct horse")
+            XCTAssertEqual(meanwhile, .alreadyRunning)
+            XCTAssertTrue(b.transport.requests.isEmpty)
+            XCTAssertTrue(b.confirmer.hosts.isEmpty)
+            XCTAssertFalse(b.importer.discard(at: urlB), "no discard while an import runs")
+            XCTAssertThrowsError(try b.importer.finishInterruptedImport(bundleAt: urlB)) {
+                XCTAssertEqual($0 as? CredentialError, .importRunning)
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: urlB.path))
+
+            transportA.release()
+            let outcomeA = await running.value
+            XCTAssertEqual(outcomeA, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+            XCTAssertEqual(try a.store.store.current()?.deviceName, "phone-1")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: urlA.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: urlB.path), "B's bundle is not A's to delete")
+
+            b.transport.then(json(200, body))
+            b.transport.then(bSecondPasses ? json(200, body) : errorBody(401, "bad_token"))
+            let outcomeB = await b.importer.importBundle(at: urlB, passphrase: "correct horse")
+            if bSecondPasses {
+                XCTAssertEqual(outcomeB, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+                XCTAssertEqual(try a.store.store.current()?.deviceName, "phone-b")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: urlB.path))
+                XCTAssertEqual(a.store.identities.labels, [label(identityB)])
+                XCTAssertEqual(names(a.store), generationItems(2))
+            } else {
+                XCTAssertEqual(outcomeB, .serverRefused(ServerError(status: 401, code: "bad_token", retryAfter: nil)))
+                XCTAssertEqual(try a.store.store.current()?.deviceName, "phone-1", "A's set stays in force")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: urlB.path), "B's bundle is kept")
+                XCTAssertEqual(a.store.identities.labels, [label(identity)])
+                XCTAssertEqual(names(a.store), generationItems(1))
+            }
+        }
+    }
+
+    // MARK: After the decision
+
+    /// Every Keychain change after the import recorded its decision fails in turn (an error, or a crash
+    /// there): the outcome is never `.notStored`, the new set is in force at once, the bundle is kept until
+    /// the swap is complete, and the launch step completes the swap and then deletes the bundle.
+    func testAFailureAfterTheDecisionStillPutsTheNewSetInForce() async throws {
+        var faultPoints: [String] = []
+        for withPrevious in [false, true] {
+            let newName = withPrevious ? "phone-new" : "phone-1"
+            // The changes of a run without faults, and where the decision is among them.
+            let probe = makeImporter()
+            let probeURL = withPrevious ? try newBundleOverPrevious(probe) : try writeBundle()
+            probe.transport.then(json(200, statusBody))
+            probe.transport.then(json(200, statusBody))
+            let start = probe.store.backend.changeCount
+            let clean = await probe.importer.importBundle(at: probeURL, passphrase: "correct horse")
+            XCTAssertEqual(clean, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+            let log = Array(probe.store.backend.changeLog.dropFirst(start))
+            let decision = try XCTUnwrap(log.lastIndex(of: "update server-config/pending"), "\(log)")
+            XCTAssertLessThan(decision + 1, log.count)
+
+            for index in decision + 1 ..< log.count {
+                let context = "previous \(withPrevious), fault at \(log[index]) (change \(index + 1))"
+                faultPoints.append(context)
+                let i = makeImporter()
+                let url = withPrevious ? try newBundleOverPrevious(i) : try writeBundle()
+                let bytes = try PairingBundleParser.read(fileAt: url)
+                i.transport.then(json(200, statusBody))
+                i.transport.then(json(200, statusBody))
+                i.store.backend.failAt = i.store.backend.changeCount + index + 1
+                let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+                i.store.backend.failAt = nil
+
+                XCTAssertEqual(outcome, .importedNotFinished(host: "ring.example.test:27443"), context)
+                XCTAssertEqual(try i.store.store.current()?.deviceName, newName, "\(context): in force at once")
+                XCTAssertTrue(try i.store.store.current()?.identity === identity, context)
+                XCTAssertEqual(i.pause.clears, 1, context)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "\(context): kept until the swap completes")
+
+                // The next launch.
+                let finished = try i.importer.finishInterruptedImport(bundleAt: url)
+                XCTAssertEqual(finished, .completed(bundleSha256: hexString(CryptoKitDigest().sha256(bytes))), context)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), context)
+                XCTAssertEqual(try i.store.store.current()?.deviceName, newName, context)
+                XCTAssertEqual(names(i.store), generationItems(withPrevious ? 2 : 1), context)
+                XCTAssertEqual(i.store.identities.labels, [label(identity)], context)
+                XCTAssertEqual(try i.importer.finishInterruptedImport(bundleAt: url), InterruptedImport.none, context)
+            }
+        }
+        // Without previous credentials: writing current, deleting the candidate, deleting pending. With
+        // them: writing current (add, then update), deleting the old token and CA, the candidate, pending.
+        XCTAssertEqual(faultPoints.count, 9, faultPoints.joined(separator: "\n"))
+
+        // The old identity that cannot be removed after the decision: the same.
+        let i = makeImporter()
+        let url = try newBundleOverPrevious(i)
+        i.transport.then(json(200, statusBody))
+        i.transport.then(json(200, statusBody))
+        i.store.identities.failDelete = true
+        let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        i.store.identities.failDelete = false
+        XCTAssertEqual(outcome, .importedNotFinished(host: "ring.example.test:27443"))
+        XCTAssertEqual(try i.store.store.current()?.deviceName, "phone-new")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        _ = try i.importer.finishInterruptedImport(bundleAt: url)
+        XCTAssertEqual(i.store.identities.labels, [label(identity)])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    /// The decision itself cannot be written: nothing changes and the import says so.
+    func testADecisionThatCannotBeWrittenStoresNothing() async throws {
+        let i = makeImporter()
+        let url = try newBundleOverPrevious(i)
+        i.transport.then(json(200, statusBody))
+        i.transport.then(json(200, statusBody))
+        i.store.backend.failWhen = { operation, service, account in
+            operation == "update" && service == "server-config" && account == "pending"
+        }
+        let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        i.store.backend.failWhen = nil
+        XCTAssertEqual(outcome, .notStored)
+        assertPreviousIntact(i, bundleAt: url)
+    }
+
+    // MARK: Read back field by field
+
+    private func editJSON(_ data: [UInt8], _ edit: (inout [String: Any]) -> Void) -> [UInt8] {
+        guard var object = (try? JSONSerialization.jsonObject(with: Data(data))) as? [String: Any] else { return data }
+        edit(&object)
+        return [UInt8]((try? JSONSerialization.data(withJSONObject: object)) ?? Data(data))
+    }
+
+    /// What the Keychain gives back must be the bundle's in every field (token, name, address, CA,
+    /// identity, certificate expiry), or nothing goes into force and no call is made with it.
+    func testEveryFieldIsComparedOnReadBack() async throws {
+        let otherToken = "cor1_fedcba98_" + String(repeating: "C", count: 43)
+        let otherCA = madeUpCertificate(notAfter: "360101000000Z", seed: 98)
+        let otherIdentity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 97))
+        let candidateEdit: (@escaping (inout [String: Any]) -> Void) -> (String, String, [UInt8]) -> [UInt8] = { edit in
+            { service, account, data in
+                service == "server-config" && account == "candidate" ? self.editJSON(data, edit) : data
+            }
+        }
+        let tampering: [(String, (Importer) -> Void)] = [
+            ("token", { $0.store.backend.transformWrite = { service, _, data in
+                service == "server-token" ? Array(otherToken.utf8) : data } }),
+            ("name", { $0.store.backend.transformWrite = candidateEdit { $0["name"] = "phone-other" } }),
+            ("address", { $0.store.backend.transformWrite = candidateEdit { $0["base_url"] = "https://ring.example.test:27444" } }),
+            ("certificate expiry", { $0.store.backend.transformWrite = candidateEdit { $0["cert_not_after_ms"] = 1_800_048_600_001 } }),
+            ("no certificate expiry", { $0.store.backend.transformWrite = candidateEdit { $0["cert_not_after_ms"] = NSNull() } }),
+            ("CA", { $0.store.backend.transformWrite = { service, _, data in service == "server-ca" ? otherCA : data } }),
+            ("CA that is not DER", { $0.store.backend.transformWrite = { service, _, data in
+                service == "server-ca" ? [0x30, 0x03, 0x01] : data } }),
+            ("identity", { $0.store.identities.substitute = otherIdentity }),
+        ]
+        for (field, tamper) in tampering {
+            let i = makeImporter()
+            let url = try newBundleOverPrevious(i)
+            tamper(i)
+            i.transport.then(json(200, statusBody))
+            let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+            i.store.backend.transformWrite = nil
+            i.store.identities.substitute = nil
+            XCTAssertEqual(outcome, .notStored, field)
+            XCTAssertEqual(i.transport.requests.count, 1, "\(field): no call with credentials that are not the bundle's")
+            assertPreviousIntact(i, bundleAt: url)
+        }
+    }
+
+    func testAStoredCAThatIsNotDERIsIncomplete() throws {
+        let s = makeStore()
+        try installAndConfirm(s, identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1)))
+        XCTAssertNotNil(try s.store.current())
+        for notDER: [UInt8] in [[], [0x30, 0x03, 0x01], [0x31, 0x00], BundleParts().caDER + [0x00]] {
+            s.backend.inner.plant(KeychainItem(service: "server-ca", account: "00000000-0000-4000-8000-000000000001", data: notDER))
+            XCTAssertThrowsError(try s.store.current(), "\(notDER.prefix(4))") {
+                XCTAssertEqual($0 as? CredentialError, .incomplete)
+            }
+        }
+    }
+
+    // MARK: Interrupted imports, generations, the sweep
+
+    func testInstallFinishesAnInterruptedImportFirst() throws {
+        let first = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        let second = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2))
+        var parts = BundleParts()
+        parts.name = "phone-2"
+
+        // Not confirmed when it stopped: undone before the next one is written.
+        let s = makeStore()
+        let stale = try s.store.install(bundle(), identity: first, certificateNotAfterMs: nil)
+        let fresh = try s.store.install(bundle(parts), identity: second, certificateNotAfterMs: nil)
+        XCTAssertNil(try s.store.candidate(generation: stale))
+        XCTAssertEqual(try s.store.candidate(generation: fresh)?.deviceName, "phone-2")
+        XCTAssertEqual(names(s), ["server-token/\(fresh)", "server-ca/\(fresh)", "server-config/candidate",
+                                  "server-config/pending"])
+        XCTAssertEqual(s.identities.labels, [label(second)])
+
+        // Confirmed when it stopped: completed first, so it is in force until the next one replaces it.
+        let t = makeStore()
+        let decided = try t.store.install(bundle(), identity: first, certificateNotAfterMs: nil)
+        t.backend.failWhen = { _, service, account in service == "server-config" && account == "current" }
+        XCTAssertEqual(try t.store.confirmCandidate(generation: decided), .inForceNotFinished)
+        t.backend.failWhen = nil
+        let next = try t.store.install(bundle(parts), identity: second, certificateNotAfterMs: nil)
+        XCTAssertEqual(try t.store.current()?.deviceName, "phone-1", "the interrupted swap was completed")
+        XCTAssertEqual(try t.store.confirmCandidate(generation: next), .complete)
+        XCTAssertEqual(try t.store.current()?.deviceName, "phone-2")
+        XCTAssertEqual(names(t), generationItems(2))
+        XCTAssertEqual(t.identities.labels, [label(second)])
+    }
+
+    func testInstallRefusesTheGenerationInForce() throws {
+        let generation = "00000000-0000-4000-8000-000000000001"
+        let s = makeStore(ids: [generation, generation])
+        let first = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        try installAndConfirm(s, identity: first)
+        let before = s.backend.inner.stored
+        var parts = BundleParts()
+        parts.name = "phone-2"
+        XCTAssertThrowsError(try s.store.install(bundle(parts),
+                                                 identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2)),
+                                                 certificateNotAfterMs: nil)) {
+            XCTAssertEqual($0 as? CredentialError, .badGeneration)
+        }
+        XCTAssertEqual(s.backend.inner.stored, before, "nothing written, the set in force untouched")
+        XCTAssertEqual(try s.store.current()?.deviceName, "phone-1")
+        XCTAssertEqual(s.identities.labels, [label(first)])
+    }
+
+    /// A damaged record in force leaves its token, CA and identity where no record leads. The next
+    /// complete import removes them, and nothing that is not this store's.
+    func testAnImportSweepsWhatADamagedRecordLeftBehind() throws {
+        let old = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        let new = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2))
+        let unrelated = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 5))
+        var parts = BundleParts()
+        parts.name = "phone-2"
+        for listingFails in [false, true] {
+            let s = makeStore()
+            try installAndConfirm(s, identity: old)
+            s.backend.inner.plant(KeychainItem(service: "server-config", account: "current", data: Array("not json".utf8)))
+            let others = [KeychainItem(service: "ring-key", account: "SYNTHETIC0001", data: Array(repeating: 1, count: 16)),
+                          KeychainItem(service: "server-token", account: "not-a-generation", data: [1])]
+            others.forEach(s.backend.inner.plant)
+            s.identities.plant(unrelated, label: "com.example.other")
+            s.identities.failList = listingFails
+
+            try installAndConfirm(s, parts, identity: new)
+            XCTAssertEqual(try s.store.current()?.deviceName, "phone-2")
+            let kept: Set<String> = ["ring-key/SYNTHETIC0001", "server-token/not-a-generation"]
+            if listingFails {
+                // Best effort: the import is complete; the orphaned identity waits for the next sweep.
+                XCTAssertEqual(names(s), generationItems(2).union(kept))
+                XCTAssertEqual(s.identities.labels, [label(new), label(old), "com.example.other"])
+            } else {
+                XCTAssertEqual(names(s), generationItems(2).union(kept))
+                XCTAssertEqual(s.identities.labels, [label(new), "com.example.other"])
+            }
+        }
+    }
+
+    // MARK: Which files an import deletes
+
+    /// A newer bundle that replaced the held one while the import ran, or arrived in the inbox, is not
+    /// the imported bundle and is not deleted.
+    func testOnlyTheImportedBundleIsDeleted() async throws {
+        let hold = holding()
+        let first = try hold.take(try received())
+        let i = makeImporter(inbox: [directory.appendingPathComponent("Documents/Inbox", isDirectory: true)])
+        let transport = i.transport, importer = i.importer, body = statusBody
+        transport.then { _ in
+            transport.hold()
+            return json(200, body)
+        }
+        transport.then(json(200, body))
+        let heldURL = first.url
+        let running = Task { await importer.importBundle(at: heldURL, passphrase: "correct horse") }
+        await waitFor("the second status call") { transport.waiting == 1 }
+
+        var newer = BundleParts()
+        newer.name = "phone-2"
+        _ = try hold.take(try received(newer, name: "phone-2.ouraring"))
+        var newest = BundleParts()
+        newest.name = "phone-3"
+        let arrived = try received(newest, name: "phone-3.ouraring")
+        let copy = try received(BundleParts(), name: "phone-1 copy.ouraring")
+        transport.release()
+
+        let outcome = await running.value
+        XCTAssertEqual(outcome, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(hold.waiting)), Data(newer.bytes), "the newer bundle waits")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: arrived.path), "the newest stays in the inbox")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path), "a copy of the imported bundle goes")
+    }
+
+    func testTheHeldFileReachedByAnotherPathIsKept() throws {
+        let real = directory.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: false)
+        let link = directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: real.path)
+
+        let linkBackup = FakeBackupExclusion()
+        let viaLink = BundleHolding(directory: link.appendingPathComponent("PairingBundle", isDirectory: true),
+                                    backup: linkBackup)
+        let taken = try viaLink.take(try received())
+        let realPath = real.appendingPathComponent("PairingBundle/received.ouraring")
+        let again = try viaLink.take(realPath)
+        XCTAssertEqual(again.url.path, taken.url.path)
+        XCTAssertEqual(try Data(contentsOf: realPath), Data(BundleParts().bytes))
+        XCTAssertEqual(linkBackup.excluded.count, 1, "recognised as the held file: nothing is done")
+
+        let realBackup = FakeBackupExclusion()
+        let viaReal = BundleHolding(directory: real.appendingPathComponent("PairingBundle", isDirectory: true),
+                                    backup: realBackup)
+        _ = try viaReal.take(link.appendingPathComponent("PairingBundle/received.ouraring"))
+        XCTAssertTrue(realBackup.excluded.isEmpty, "recognised as the held file: nothing is done")
+        XCTAssertEqual(try Data(contentsOf: realPath), Data(BundleParts().bytes))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: realPath.deletingLastPathComponent().path),
+                       [BundleHolding.fileName])
+    }
+
+    func testAFailedTakeLeavesTheWaitingBundle() throws {
+        let hold = holding()
+        _ = try hold.take(try received())
+        var newer = BundleParts()
+        newer.name = "phone-2"
+        let url = try received(newer, name: "phone-2.ouraring")
+        let inbox = url.deletingLastPathComponent()
+        // Neither movable (the inbox is read-only) nor readable.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: inbox.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        XCTAssertThrowsError(try hold.take(url)) { XCTAssertEqual($0 as? BundleHolding.Failure, .notMoved) }
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(hold.waiting)), Data(BundleParts().bytes), "untouched")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: hold.directory.path), [BundleHolding.fileName])
+    }
+
+    func testAFileOfExactlyTheLimitIsTakenAndRead() throws {
+        let hold = holding()
+        let inbox = try received().deletingLastPathComponent()
+        let limit = inbox.appendingPathComponent("limit.ouraring")
+        XCTAssertTrue(FileManager.default.createFile(atPath: limit.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: limit)
+        try handle.truncate(atOffset: UInt64(PairingBundleParser.maxFileBytes))
+        try handle.close()
+        XCTAssertEqual(try PairingBundleParser.read(fileAt: limit).count, PairingBundleParser.maxFileBytes)
+        let taken = try hold.take(limit)
+        XCTAssertEqual(try PairingBundleParser.read(fileAt: taken.url).count, PairingBundleParser.maxFileBytes)
+    }
+
     // MARK: Helpers
 
     private func assertNothingStored(_ i: Importer, bundleAt url: URL, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertNil(try i.store.store.current(), file: file, line: line)
-        XCTAssertNil(try i.store.store.candidate(), file: file, line: line)
+        XCTAssertTrue(try noCandidate(i.store), file: file, line: line)
         XCTAssertTrue(i.store.backend.inner.stored.isEmpty, file: file, line: line)
         XCTAssertTrue(i.store.identities.labels.isEmpty, file: file, line: line)
         XCTAssertEqual(i.pause.clears, 0, file: file, line: line)

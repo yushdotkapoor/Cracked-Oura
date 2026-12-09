@@ -18,14 +18,20 @@
 //   3. the owner confirms the host;
 //   4. `GET /api/ring/v1/status` over a session pinned to the bundle's CA and answering with the bundle's
 //      identity; only a 200 with the status object continues;
-//   5. store the token, the CA and the identity in the Keychain as a candidate (`CredentialStore.install`);
-//      the credentials in force do not change;
-//   6. read the candidate back from the Keychain, check it is the bundle's, build the client from what was
-//      read, and repeat the status call;
-//   7. only if that passes: put the candidate in force (`confirmCandidate`), clear the upload pause, delete
-//      the bundle file and its inbox copies. If anything in steps 5 to 7 fails, the candidate is removed,
-//      the previous credentials (or none) stay in force, the bundle stays on disk, and the failure is
-//      reported.
+//   5. store the token, the CA and the identity in the Keychain as a candidate (`CredentialStore.install`,
+//      which returns the candidate's generation); the credentials in force do not change;
+//   6. read this generation's candidate back from the Keychain, check it is the bundle's (token, address,
+//      CA, name, identity and certificate expiry), build the client from what was read, and repeat the
+//      status call;
+//   7. only if that passes: put this generation in force (`confirmCandidate`), clear the upload pause, and
+//      delete the bundle file and its inbox copies, only files with the imported bytes. If anything in
+//      steps 5 to 7 fails before the decision is recorded, the candidate is removed, the previous
+//      credentials (or none) stay in force, the bundle stays on disk, and the failure is reported. Once
+//      the decision is recorded the new set is in force; if the Keychain fails after that, the swap is
+//      completed at the next launch (`finishInterruptedImport(bundleAt:)`), which then deletes the bundle.
+//
+// One import runs at a time (the importer claims the credential store), and each step acts only on its
+// own generation, so two imports can never confirm or discard each other's credentials.
 //
 // The passphrase is never stored. The p12 bytes and the identity are never written to a file: the
 // identity goes to the Keychain only (as a Keychain identity, not as a p12), the token to the Keychain and
@@ -407,6 +413,8 @@ public protocol IdentityKeychain: Sendable {
     func identity(label: String) throws -> ClientIdentity?
     /// Deleting what does not exist is not an error.
     func delete(label: String) throws
+    /// The labels of every identity the app's Keychain holds.
+    func allLabels() throws -> [String]
 }
 
 #if canImport(Security)
@@ -469,6 +477,19 @@ public struct SecIdentityKeychain: IdentityKeychain {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.status(status) }
     }
+
+    public func allLabels() throws -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw KeychainError.status(status) }
+        return items.compactMap { $0[kSecAttrLabel as String] as? String }
+    }
 }
 #endif
 
@@ -500,9 +521,62 @@ public struct ServerCredentials: Sendable, CustomStringConvertible {
 public enum CredentialError: Error, Equatable, Sendable {
     /// A record exists but an item it names is missing or malformed: import a bundle again.
     case incomplete
-    /// The generation id from the id source is not a lowercase UUID.
+    /// The generation id from the id source is not a lowercase UUID, or is the one in force.
     case badGeneration
+    /// The pending import is not the one asked about: another import replaced it, or its decision was
+    /// already taken.
+    case notThisImport
+    /// Another import holds the store.
+    case importRunning
 }
+
+/// What `confirmCandidate` achieved.
+public enum ConfirmResult: Equatable, Sendable {
+    /// The candidate is in force and the generation it replaced is removed.
+    case complete
+    /// The decision is recorded, so the candidate is in force (`current()` returns it); tidying the
+    /// Keychain failed part way and is finished by `finishInterruptedImport()`, at the next launch at the
+    /// latest.
+    case inForceNotFinished
+}
+
+/// What `finishInterruptedImport` found.
+public enum InterruptedImport: Equatable, Sendable {
+    case none
+    /// A confirmed import was completed; `bundleSha256` is the SHA-256 (hex) of its bundle file, when
+    /// the import recorded it.
+    case completed(bundleSha256: String?)
+    /// An unconfirmed import was undone.
+    case discarded
+}
+
+/// Lists the accounts of one service among the generic passwords (not synchronizable), so that items no
+/// record names any more can be found and removed.
+public protocol KeychainAccountListing: Sendable {
+    func accounts(service: String) throws -> [String]
+}
+
+#if canImport(Security)
+/// `SecItemCopyMatching` with `kSecMatchLimitAll`, attributes only (never the data).
+public struct SecItemAccountListing: KeychainAccountListing {
+    public init() {}
+
+    public func accounts(service: String) throws -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw KeychainError.status(status) }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+}
+#endif
 
 /// The server credentials in the Keychain (all items this-device-only, after first unlock, not
 /// synchronizable, through `KeychainStore`). Each import writes a new generation:
@@ -514,17 +588,23 @@ public enum CredentialError: Error, Equatable, Sendable {
 ///   generic password  server-config / candidate      the same, for a generation not yet in force
 ///   generic password  server-config / pending        what an import in progress is doing
 ///
-/// An import has two steps. `install` writes the new generation and the `candidate` record and leaves
-/// `current`, the credentials in force, as it was. The importer reads the candidate back (`candidate()`)
-/// and tests it against the server; then `confirmCandidate()` makes it current and removes the generation
-/// it replaced, or `discardCandidate()` removes it. The `pending` record, written before anything else,
-/// says which of the two an interrupted import was in, so that the next import or
-/// `finishInterruptedImport()` at launch completes the confirm or the discard. An identity is labelled by
-/// its certificate's hash, so that importing the same bundle twice stores it once and neither step removes
-/// the identity still in use.
+/// An import has two steps. `install` writes the new generation and the `candidate` record, leaves
+/// `current`, the credentials in force, as it was, and returns the generation. The importer reads the
+/// candidate back (`candidate(generation:)`) and tests it against the server; then
+/// `confirmCandidate(generation:)` makes it current and removes the generation it replaced, or
+/// `discardCandidate(generation:)` removes it. Each of the three acts only on the import whose generation
+/// the `pending` record carries, so an import never reads, confirms or discards another's. The pending
+/// record, written before anything else, says which of the two an interrupted import was in; once it
+/// says "confirmed", the candidate is in force (`current()` returns it) and the next import or
+/// `finishInterruptedImport()` at launch completes the swap; otherwise they undo it. An identity is
+/// labelled by its certificate's hash, so that importing the same bundle twice stores it once and neither
+/// step removes the identity still in use.
 ///
-/// `install` never needs `current`: a malformed record there does not stop a new bundle from replacing it
-/// (its generation's items cannot be found, and stay).
+/// `install` never needs `current`: a malformed record there does not stop a new bundle from replacing
+/// it. A completed import then sweeps the token, CA and identity items that no record names (those of the
+/// malformed record).
+///
+/// One import at a time: `BundleImporter` claims the store (`beginImport`) for the whole of an import.
 public final class CredentialStore: @unchecked Sendable {
     public static let tokenService = "server-token"
     public static let caService = "server-ca"
@@ -535,13 +615,17 @@ public final class CredentialStore: @unchecked Sendable {
     public static let identityLabelPrefix = "org.crackedoura.ring.identity."
 
     private let keychain: KeychainStore
+    private let accounts: KeychainAccountListing
     private let identities: IdentityKeychain
     private let ids: IDSource
     private let digest: RingDigest
     private let lock = NSLock()
+    private var importRunning = false
 
-    public init(keychain: KeychainStore, identities: IdentityKeychain, ids: IDSource, digest: RingDigest) {
+    public init(keychain: KeychainStore, accounts: KeychainAccountListing, identities: IdentityKeychain, ids: IDSource,
+                digest: RingDigest) {
         self.keychain = keychain
+        self.accounts = accounts
         self.identities = identities
         self.ids = ids
         self.digest = digest
@@ -569,7 +653,8 @@ public final class CredentialStore: @unchecked Sendable {
     }
 
     /// The import in progress. Unconfirmed: it is discarded if interrupted. Confirmed: it is completed,
-    /// and `replaces_*` name the generation it replaces.
+    /// and `replaces_*` name the generation it replaces. `bundle_sha256` identifies the bundle file it
+    /// came from, so that the file is deleted once the swap is complete.
     struct Pending: Codable, Equatable {
         let v: Int
         let generation: String
@@ -577,92 +662,158 @@ public final class CredentialStore: @unchecked Sendable {
         let confirmed: Bool
         let replaces_generation: String?
         let replaces_identity_label: String?
+        let bundle_sha256: String?
 
         var json: [UInt8] {
             JSONBody.object([("v", .int(v)), ("generation", .string(generation)),
                              ("identity_label", .string(identity_label)), ("confirmed", .bool(confirmed)),
                              ("replaces_generation", replaces_generation.map { .string($0) } ?? .null),
-                             ("replaces_identity_label", replaces_identity_label.map { .string($0) } ?? .null)])
+                             ("replaces_identity_label", replaces_identity_label.map { .string($0) } ?? .null),
+                             ("bundle_sha256", bundle_sha256.map { .string($0) } ?? .null)])
+        }
+
+        func deciding(replaces: Config?) -> Pending {
+            Pending(v: v, generation: generation, identity_label: identity_label, confirmed: true,
+                    replaces_generation: replaces?.generation, replaces_identity_label: replaces?.identity_label,
+                    bundle_sha256: bundle_sha256)
         }
     }
+
+    // MARK: One import at a time
+
+    /// Claims the store for one import; false while another import holds it.
+    func beginImport() -> Bool {
+        lock.withLock {
+            if importRunning { return false }
+            importRunning = true
+            return true
+        }
+    }
+
+    func endImport() { lock.withLock { importRunning = false } }
+
+    // MARK: Reading
 
     /// The credentials in force; nil when no bundle was ever imported. Throws when the Keychain cannot
-    /// be read (before the first unlock, for example) or holds an incomplete or malformed set.
+    /// be read (before the first unlock, for example) or holds an incomplete or malformed set. Once an
+    /// import has recorded its decision, its set is the one in force, even before the swap is complete.
     public func current() throws -> ServerCredentials? {
-        try lock.withLock { try credentials(account: Self.currentAccount) }
-    }
-
-    /// The credentials `install` wrote and that are not yet in force, read back from the Keychain the
-    /// same way as `current()`.
-    public func candidate() throws -> ServerCredentials? {
-        try lock.withLock { try credentials(account: Self.candidateAccount) }
-    }
-
-    /// Stores the bundle's credentials as a new generation, as the candidate. What is in force does not
-    /// change until `confirmCandidate()`.
-    public func install(_ bundle: PairingBundle, identity: ClientIdentity, certificateNotAfterMs: UInt64?) throws {
         try lock.withLock {
-            try finishInterruptedLocked()
+            if let pending = try readPending(), pending.confirmed,
+               let candidate = lenientConfig(try keychain.read(service: Self.configService, account: Self.candidateAccount)),
+               candidate.generation == pending.generation {
+                return try credentials(account: Self.candidateAccount)
+            }
+            return try credentials(account: Self.currentAccount)
+        }
+    }
+
+    /// What `install` stored for `generation`, read back from the Keychain the same way as `current()`;
+    /// nil when the pending import is not that one (another import replaced it, or it was decided).
+    public func candidate(generation: String) throws -> ServerCredentials? {
+        try lock.withLock {
+            guard let pending = try readPending(), !pending.confirmed, pending.generation == generation,
+                  let config = lenientConfig(try keychain.read(service: Self.configService, account: Self.candidateAccount)),
+                  config.generation == generation, config.identity_label == pending.identity_label
+            else { return nil }
+            return try credentials(account: Self.candidateAccount)
+        }
+    }
+
+    // MARK: The two steps
+
+    /// Stores the bundle's credentials as a new generation, as the candidate, and returns the generation.
+    /// What is in force does not change until `confirmCandidate(generation:)`. An interrupted import is
+    /// finished first. When a write fails, what this call wrote is removed again (or, failing that, by
+    /// the next install or launch).
+    public func install(_ bundle: PairingBundle, identity: ClientIdentity, certificateNotAfterMs: UInt64?,
+                        bundleSha256: String? = nil) throws -> String {
+        try lock.withLock {
+            _ = try finishInterruptedLocked()
             let generation = ids.uuid()
-            guard Self.isGeneration(generation) else { throw CredentialError.badGeneration }
+            guard Self.isGeneration(generation),
+                  generation != lenientConfig(try keychain.read(service: Self.configService, account: Self.currentAccount))?.generation
+            else { throw CredentialError.badGeneration }
             let label = identityLabel(identity)
-            try writePending(Pending(v: 1, generation: generation, identity_label: label, confirmed: false,
-                                     replaces_generation: nil, replaces_identity_label: nil))
-            try keychain.write(service: Self.tokenService, account: generation, data: Array(bundle.token.value.utf8))
-            try keychain.write(service: Self.caService, account: generation, data: bundle.caDER)
-            try identities.add(identity, label: label)
-            let config = Config(v: 1, generation: generation, identity_label: label, name: bundle.name,
-                                base_url: bundle.address.baseURL, cert_not_after_ms: certificateNotAfterMs)
-            try keychain.write(service: Self.configService, account: Self.candidateAccount, data: config.json)
+            let pending = Pending(v: 1, generation: generation, identity_label: label, confirmed: false,
+                                  replaces_generation: nil, replaces_identity_label: nil,
+                                  bundle_sha256: bundleSha256.flatMap { Self.isSHA256Hex($0) ? $0 : nil })
+            try writePending(pending)
+            do {
+                try keychain.write(service: Self.tokenService, account: generation, data: Array(bundle.token.value.utf8))
+                try keychain.write(service: Self.caService, account: generation, data: bundle.caDER)
+                try identities.add(identity, label: label)
+                let config = Config(v: 1, generation: generation, identity_label: label, name: bundle.name,
+                                    base_url: bundle.address.baseURL, cert_not_after_ms: certificateNotAfterMs)
+                try keychain.write(service: Self.configService, account: Self.candidateAccount, data: config.json)
+            } catch {
+                try? discardLocked(pending)
+                throw error
+            }
+            return generation
         }
     }
 
-    /// Puts the candidate in force and removes the generation it replaces.
-    public func confirmCandidate() throws {
+    /// Puts the candidate of `generation` in force and removes the generation it replaces. Throws
+    /// `notThisImport` (and changes nothing) when the pending import is not that one. Once the decision is
+    /// recorded nothing throws: a later failure is `.inForceNotFinished`.
+    public func confirmCandidate(generation: String) throws -> ConfirmResult {
         try lock.withLock {
-            guard let pending = try readPending(), !pending.confirmed,
-                  let candidate = try readConfig(account: Self.candidateAccount),
-                  candidate.generation == pending.generation, candidate.identity_label == pending.identity_label
-            else { throw CredentialError.incomplete }
+            guard let pending = try readPending(), !pending.confirmed, pending.generation == generation,
+                  let candidate = lenientConfig(try keychain.read(service: Self.configService, account: Self.candidateAccount)),
+                  candidate.generation == generation, candidate.identity_label == pending.identity_label
+            else { throw CredentialError.notThisImport }
             let replaced = lenientConfig(try keychain.read(service: Self.configService, account: Self.currentAccount))
-            let confirmed = Pending(v: 1, generation: pending.generation, identity_label: pending.identity_label,
-                                    confirmed: true, replaces_generation: replaced?.generation,
-                                    replaces_identity_label: replaced?.identity_label)
-            try writePending(confirmed)
-            try completeLocked(confirmed)
+            let decided = pending.deciding(replaces: replaced)
+            try writePending(decided)
+            // The decision is recorded: from here on this set is in force, whatever fails.
+            do {
+                try completeLocked(decided)
+            } catch {
+                return .inForceNotFinished
+            }
+            sweepLocked()
+            return .complete
         }
     }
 
-    /// Removes the candidate; what is in force stays as it was.
-    public func discardCandidate() throws {
-        try lock.withLock { try finishInterruptedLocked() }
+    /// Removes the candidate of `generation`; what is in force stays as it was. Does nothing when the
+    /// pending import is not that one, or was confirmed.
+    public func discardCandidate(generation: String) throws {
+        try lock.withLock {
+            guard let pending = try readPending(), pending.generation == generation, !pending.confirmed else { return }
+            try discardLocked(pending)
+        }
     }
 
-    /// Completes a confirmed import or removes an unconfirmed one that was interrupted. Call at launch;
-    /// `install` calls it too.
-    public func finishInterruptedImport() throws {
+    /// Completes a confirmed import or removes an unconfirmed one that was interrupted. Call at launch
+    /// (`BundleImporter.finishInterruptedImport(bundleAt:)` does); `install` calls it too.
+    @discardableResult
+    public func finishInterruptedImport() throws -> InterruptedImport {
         try lock.withLock { try finishInterruptedLocked() }
     }
 
     // MARK: Steps
 
-    private func finishInterruptedLocked() throws {
+    private func finishInterruptedLocked() throws -> InterruptedImport {
         guard let bytes = try keychain.read(service: Self.configService, account: Self.pendingAccount) else {
             // A candidate without a pending record cannot be from a running import.
             try keychain.delete(service: Self.configService, account: Self.candidateAccount)
-            return
+            return .none
         }
         guard let pending = try? JSONDecoder().decode(Pending.self, from: Data(bytes)), pending.v == 1,
               Self.isGeneration(pending.generation), Self.isIdentityLabel(pending.identity_label) else {
             try keychain.delete(service: Self.configService, account: Self.candidateAccount)
             try keychain.delete(service: Self.configService, account: Self.pendingAccount)
-            return
+            return .discarded
         }
         if pending.confirmed {
             try completeLocked(pending)
-        } else {
-            try discardLocked(pending)
+            sweepLocked()
+            return .completed(bundleSha256: pending.bundle_sha256)
         }
+        try discardLocked(pending)
+        return .discarded
     }
 
     /// Candidate to current, then the replaced generation removed. Each step can be repeated.
@@ -698,6 +849,27 @@ public final class CredentialStore: @unchecked Sendable {
         }
         if let identityLabel, Self.isIdentityLabel(identityLabel), identityLabel != kept?.identityLabel {
             try identities.delete(label: identityLabel)
+        }
+    }
+
+    /// Removes the token and CA items of every generation, and every identity under this store's label
+    /// prefix, that neither the set in force nor a pending import names: those of a damaged record, which
+    /// no record leads to any more. Never runs without a readable set in force. Best effort: what cannot
+    /// be listed or removed now is tried again after the next import.
+    private func sweepLocked() {
+        guard let inForce = lenientConfig(try? keychain.read(service: Self.configService, account: Self.currentAccount))
+        else { return }
+        let pending = (try? readPending()) ?? nil
+        let generations = Set([inForce.generation] + (pending.map { [$0.generation] } ?? []))
+        let labels = Set([inForce.identity_label] + (pending.map { [$0.identity_label] } ?? []))
+        for service in [Self.tokenService, Self.caService] {
+            for account in (try? accounts.accounts(service: service)) ?? []
+            where Self.isGeneration(account) && !generations.contains(account) {
+                try? keychain.delete(service: service, account: account)
+            }
+        }
+        for label in (try? identities.allLabels()) ?? [] where Self.isIdentityLabel(label) && !labels.contains(label) {
+            try? identities.delete(label: label)
         }
     }
 
@@ -739,9 +911,10 @@ public final class CredentialStore: @unchecked Sendable {
         try keychain.write(service: Self.configService, account: Self.pendingAccount, data: pending.json)
     }
 
-    func identityLabel(_ identity: ClientIdentity) -> String {
-        Self.identityLabelPrefix + digest.sha256(identity.certificateDER).map { hexByte($0) }.joined()
-    }
+    /// SHA-256 in lowercase hex.
+    func sha256Hex(_ bytes: [UInt8]) -> String { digest.sha256(bytes).map { hexByte($0) }.joined() }
+
+    func identityLabel(_ identity: ClientIdentity) -> String { Self.identityLabelPrefix + sha256Hex(identity.certificateDER) }
 
     static func isGeneration(_ text: String) -> Bool {
         let bytes = Array(text.utf8)
@@ -752,10 +925,12 @@ public final class CredentialStore: @unchecked Sendable {
         }
     }
 
+    static func isSHA256Hex(_ text: String) -> Bool {
+        text.utf8.count == 64 && text.utf8.allSatisfy { (0x30 ... 0x39).contains($0) || (0x61 ... 0x66).contains($0) }
+    }
+
     static func isIdentityLabel(_ text: String) -> Bool {
-        guard text.hasPrefix(identityLabelPrefix) else { return false }
-        let hash = text.utf8.dropFirst(identityLabelPrefix.utf8.count)
-        return hash.count == 64 && hash.allSatisfy { (0x30 ... 0x39).contains($0) || (0x61 ... 0x66).contains($0) }
+        text.hasPrefix(identityLabelPrefix) && isSHA256Hex(String(text.dropFirst(identityLabelPrefix.count)))
     }
 }
 
@@ -766,8 +941,9 @@ private func hexByte(_ byte: UInt8) -> String {
 
 // MARK: - The bundle file
 
-/// Removes an imported bundle and its inbox copies (B2 step 5). Only regular files named `*.ouraring`
-/// are removed.
+/// Removes an imported bundle and its inbox copies (B2 step 5): only regular files named `*.ouraring`
+/// whose bytes are the imported bundle's (compared by SHA-256), never another bundle (a newer one that
+/// replaced it, or one that arrived meanwhile).
 public struct BundleFileCleaner: Sendable {
     public let inboxDirectories: [URL]
 
@@ -786,16 +962,28 @@ public struct BundleFileCleaner: Sendable {
         return BundleFileCleaner(inboxDirectories: directories)
     }
 
-    /// True when neither the file nor any bundle in the inbox folders remains.
+    /// Removes the bundle at `url` and every bundle in the inbox folders whose SHA-256 (by `digest`) is
+    /// `sha256`. True when no copy of it remains; false when one could not be removed, or a bundle could
+    /// not be read to tell.
     @discardableResult
-    public func remove(imported url: URL) -> Bool {
-        var targets = [url]
+    public func remove(imported sha256: String, at url: URL?, digest: ([UInt8]) -> String) -> Bool {
+        var targets = url.map { [$0] } ?? []
         for directory in inboxDirectories {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
             targets += names.map { directory.appendingPathComponent($0) }
         }
         var clean = true
         for target in targets where Self.isBundle(target) {
+            let bytes: [UInt8]
+            do {
+                bytes = try PairingBundleParser.read(fileAt: target)
+            } catch BundleError.tooLarge {
+                continue   // larger than any bundle: not a copy
+            } catch {
+                clean = false
+                continue
+            }
+            guard digest(bytes) == sha256 else { continue }
             do {
                 try FileManager.default.removeItem(at: target)
             } catch {
@@ -883,44 +1071,55 @@ public struct BundleHolding: Sendable {
     /// `*.ouraring` of at most `PairingBundleParser.maxFileBytes` is taken (`BundleError.unreadable` or
     /// `.tooLarge` otherwise, and the file is left alone). When it cannot be moved, its bytes are copied
     /// and the original removed; `originalRemoved` is false when that removal failed (the import's
-    /// cleaner tries the inbox folders again).
+    /// cleaner tries the inbox folders again). The new file replaces the held one in a single rename: when
+    /// anything fails, the bundle that was waiting is still there.
     public func take(_ received: URL) throws -> (url: URL, originalRemoved: Bool) {
         let fm = FileManager.default
         guard BundleFileCleaner.isBundle(received),
               let size = (try? fm.attributesOfItem(atPath: received.path))?[.size] as? NSNumber
         else { throw BundleError.unreadable }
         guard size.uint64Value <= UInt64(PairingBundleParser.maxFileBytes) else { throw BundleError.tooLarge }
-        if received.standardizedFileURL.path == held.standardizedFileURL.path { return (held, true) }
+        // Already the held file, perhaps by another path (a symbolic link in a parent, /var and /private/var).
+        if Self.isSameFile(received, held) { return (held, true) }
 
         try prepareFolder()
-        // A bundle already waiting is replaced by the newer one. Everything in this folder is ours.
-        if (try? fm.attributesOfItem(atPath: held.path)) != nil {
-            do { try fm.removeItem(at: held) } catch { throw Failure.notMoved }
+        let incoming = directory.appendingPathComponent(Self.fileName + ".incoming")
+        if (try? fm.attributesOfItem(atPath: incoming.path)) != nil {
+            do { try fm.removeItem(at: incoming) } catch { throw Failure.notMoved }
         }
-        var originalRemoved = true
+        var moved = true
         do {
-            try fm.moveItem(at: received, to: held)
+            try fm.moveItem(at: received, to: incoming)
         } catch {
-            // Copy the bytes (bounded, a regular file only) under a temporary name, then put them in place.
-            let partial = directory.appendingPathComponent(Self.fileName + ".partial")
-            try? fm.removeItem(at: partial)
+            // Copy the bytes (bounded, a regular file only) instead.
+            moved = false
             guard let bytes = try? PairingBundleParser.read(fileAt: received),
-                  fm.createFile(atPath: partial.path, contents: Data(bytes), attributes: [.posixPermissions: 0o600])
-            else { throw Failure.notMoved }
-            do {
-                try fm.moveItem(at: partial, to: held)
-            } catch {
-                try? fm.removeItem(at: partial)
+                  fm.createFile(atPath: incoming.path, contents: Data(bytes), attributes: [.posixPermissions: 0o600])
+            else {
+                try? fm.removeItem(at: incoming)
                 throw Failure.notMoved
             }
-            originalRemoved = (try? fm.removeItem(at: received)) != nil
         }
-        do {
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: held.path)
-        } catch {
-            // The folder is 0700 and excluded from backup already; the file stays and can be imported.
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: incoming.path)
+        guard rename(incoming.path, held.path) == 0 else {
+            // The held file is untouched; a moved file goes back where it was, a copy is dropped.
+            if moved { try? fm.moveItem(at: incoming, to: received) } else { try? fm.removeItem(at: incoming) }
+            throw Failure.notMoved
         }
+        let originalRemoved = moved || (try? fm.removeItem(at: received)) != nil
         return (held, originalRemoved)
+    }
+
+    /// The same file: the same device and inode when both exist; otherwise the same path once every
+    /// symbolic link in it is resolved.
+    static func isSameFile(_ a: URL, _ b: URL) -> Bool {
+        let fm = FileManager.default
+        if let x = try? fm.attributesOfItem(atPath: a.path), let y = try? fm.attributesOfItem(atPath: b.path),
+           let deviceX = x[.systemNumber] as? NSNumber, let inodeX = x[.systemFileNumber] as? NSNumber,
+           let deviceY = y[.systemNumber] as? NSNumber, let inodeY = y[.systemFileNumber] as? NSNumber {
+            return deviceX == deviceY && inodeX == inodeY
+        }
+        return a.resolvingSymlinksInPath().standardizedFileURL.path == b.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private func prepareFolder() throws {
@@ -962,9 +1161,15 @@ public protocol UploadPauseClearing: Sendable {
 }
 
 public enum BundleImportOutcome: Equatable, Sendable {
-    /// Stored. `bundleRemoved` is false when the file or an inbox copy could not be deleted (the owner is
-    /// then asked to delete it).
+    /// In force, and the swap is complete. `bundleRemoved` is false when the file or an inbox copy could
+    /// not be deleted (the owner is then asked to delete it).
     case imported(host: String, bundleRemoved: Bool)
+    /// In force: the import recorded its decision, but the Keychain did not finish tidying up. The bundle
+    /// is kept until `finishInterruptedImport(bundleAt:)` (at the next launch) completes the swap; that
+    /// deletes it.
+    case importedNotFinished(host: String)
+    /// Another import is running; nothing was done.
+    case alreadyRunning
     case invalidBundle(BundleError)
     case wrongPassphrase
     /// The p12 cannot be read, or holds no identity.
@@ -976,8 +1181,9 @@ public enum BundleImportOutcome: Equatable, Sendable {
     /// A status call got no answer (a TLS failure included: a server with a certificate from another CA
     /// ends here).
     case serverUnreachable(TransportFailure)
-    /// The Keychain refused a write, or what it holds did not read back as the bundle's credentials; the
-    /// previous credentials stay in force.
+    /// The Keychain refused a write, what it holds did not read back as the bundle's credentials, or the
+    /// decision could not be recorded; the previous credentials (or none) stay in force and the bundle is
+    /// kept.
     case notStored
 }
 
@@ -1001,18 +1207,29 @@ public struct BundleImporter: Sendable {
         self.log = log
     }
 
-    /// Imports the bundle at `url`. On every outcome but `.imported` nothing is stored and the file is
-    /// left where it is (the owner may retype the passphrase; `discard` removes it).
+    /// Imports the bundle at `url`. One import at a time: while one runs, another returns
+    /// `.alreadyRunning`. On every outcome but `.imported` the bundle is left where it is (the owner may
+    /// retype the passphrase; `discard` removes it), and on every outcome but the two `imported` nothing is
+    /// in force that was not before.
     public func importBundle(at url: URL, passphrase: String) async -> BundleImportOutcome {
+        guard credentials.beginImport() else {
+            log.note("upload", "bundle: an import is already running")
+            return .alreadyRunning
+        }
+        defer { credentials.endImport() }
+
+        let bytes: [UInt8]
         let bundle: PairingBundle
         do {
-            bundle = try PairingBundleParser.parse(try PairingBundleParser.read(fileAt: url))
+            bytes = try PairingBundleParser.read(fileAt: url)
+            bundle = try PairingBundleParser.parse(bytes)
         } catch let error as BundleError {
             log.note("upload", "bundle refused: \(error)")
             return .invalidBundle(error)
         } catch {
             return .invalidBundle(.unreadable)
         }
+        let bundleSha256 = credentials.sha256Hex(bytes)
 
         let identity: ClientIdentity
         do {
@@ -1032,50 +1249,75 @@ public struct BundleImporter: Sendable {
         let client = ServerClient(address: bundle.address, token: bundle.token, transport: transport)
         if let failure = await testCall(client, when: "before the store") { return failure }
 
+        let notAfterMs = CertificateValidity.notAfterMs(certificateDER: identity.certificateDER)
+        let generation: String
         do {
-            try credentials.install(bundle, identity: identity,
-                                    certificateNotAfterMs: CertificateValidity.notAfterMs(certificateDER: identity.certificateDER))
+            generation = try credentials.install(bundle, identity: identity, certificateNotAfterMs: notAfterMs,
+                                                 bundleSha256: bundleSha256)
         } catch {
             log.note("upload", "bundle: credentials not stored")
-            discardCandidate()
             return .notStored
         }
-        // What the Keychain now holds, read back, must be the bundle's, and must work.
+        // What the Keychain now holds for this import, read back, must be the bundle's, and must work.
         let stored: ServerCredentials
         do {
-            guard let candidate = try credentials.candidate(), Self.isBundle(candidate, bundle, identity) else {
+            guard let candidate = try credentials.candidate(generation: generation),
+                  Self.isBundle(candidate, bundle, identity, certificateNotAfterMs: notAfterMs) else {
                 throw CredentialError.incomplete
             }
             stored = candidate
         } catch {
             log.note("upload", "bundle: the stored credentials do not read back")
-            discardCandidate()
+            discardCandidate(generation)
             return .notStored
         }
         guard let storedClient = stored.client(connections: connections) else {
-            discardCandidate()
+            discardCandidate(generation)
             return .serverUnreachable(.tls)
         }
         if let failure = await testCall(storedClient, when: "with the stored credentials") {
-            discardCandidate()
+            discardCandidate(generation)
             return failure
         }
+        let result: ConfirmResult
         do {
-            try credentials.confirmCandidate()
+            result = try credentials.confirmCandidate(generation: generation)
         } catch {
             log.note("upload", "bundle: the stored credentials could not be put in force")
-            discardCandidate()
+            discardCandidate(generation)
             return .notStored
         }
 
+        // In force from here on.
         do {
             try uploads.clearUploadPause()
         } catch {
             log.note("upload", "bundle: upload pause not cleared")
         }
-        let removed = cleaner.remove(imported: url)
+        let host = bundle.address.displayHost
+        guard result == .complete else {
+            log.note("upload", "bundle imported; the swap completes at the next launch and the bundle is kept until then")
+            return .importedNotFinished(host: host)
+        }
+        let removed = cleaner.remove(imported: bundleSha256, at: url, digest: credentials.sha256Hex)
         log.note("upload", removed ? "bundle imported and removed" : "bundle imported; a copy could not be removed")
-        return .imported(host: bundle.address.displayHost, bundleRemoved: removed)
+        return .imported(host: host, bundleRemoved: removed)
+    }
+
+    /// At launch: completes an import that recorded its decision, and then deletes its bundle at `url`
+    /// (`BundleHolding.waiting`) and the inbox copies, but only files with that bundle's bytes; or undoes
+    /// one that did not. Throws `CredentialError.importRunning` while an import runs.
+    @discardableResult
+    public func finishInterruptedImport(bundleAt url: URL?) throws -> InterruptedImport {
+        guard credentials.beginImport() else { throw CredentialError.importRunning }
+        defer { credentials.endImport() }
+        let found = try credentials.finishInterruptedImport()
+        if case .completed(let sha256?) = found {
+            let removed = cleaner.remove(imported: sha256, at: url, digest: credentials.sha256Hex)
+            log.note("upload", removed ? "interrupted import completed; bundle removed"
+                : "interrupted import completed; a copy could not be removed")
+        }
+        return found
     }
 
     /// Nil when the status call passed; otherwise the outcome to report.
@@ -1092,21 +1334,32 @@ public struct BundleImporter: Sendable {
         }
     }
 
-    private func discardCandidate() {
+    private func discardCandidate(_ generation: String) {
         do {
-            try credentials.discardCandidate()
+            try credentials.discardCandidate(generation: generation)
         } catch {
             // The pending record stays; `finishInterruptedImport` at the next launch removes the candidate.
             log.note("upload", "bundle: the candidate could not be removed yet")
         }
     }
 
-    static func isBundle(_ stored: ServerCredentials, _ bundle: PairingBundle, _ identity: ClientIdentity) -> Bool {
+    static func isBundle(_ stored: ServerCredentials, _ bundle: PairingBundle, _ identity: ClientIdentity,
+                         certificateNotAfterMs: UInt64?) -> Bool {
         stored.token == bundle.token && stored.address == bundle.address && stored.caDER == bundle.caDER
             && stored.deviceName == bundle.name && stored.identity.certificateDER == identity.certificateDER
+            && stored.certificateNotAfterMs == certificateNotAfterMs
     }
 
-    /// Removes the bundle without importing it.
+    /// Removes the bundle at `url`, and its inbox copies with the same bytes, without importing it. False
+    /// while an import runs, or when a copy could not be removed.
     @discardableResult
-    public func discard(at url: URL) -> Bool { cleaner.remove(imported: url) }
+    public func discard(at url: URL) -> Bool {
+        guard credentials.beginImport() else { return false }
+        defer { credentials.endImport() }
+        guard BundleFileCleaner.isBundle(url) else { return (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil }
+        guard let bytes = try? PairingBundleParser.read(fileAt: url) else {
+            return (try? FileManager.default.removeItem(at: url)) != nil
+        }
+        return cleaner.remove(imported: credentials.sha256Hex(bytes), at: url, digest: credentials.sha256Hex)
+    }
 }

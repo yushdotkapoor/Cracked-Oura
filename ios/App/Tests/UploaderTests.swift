@@ -359,6 +359,41 @@ final class UploaderTests: XCTestCase {
         XCTAssertEqual(servers.asked, 5)
     }
 
+    /// The real source names each server by its address: a hold on the old server does not hold the
+    /// server of a newly imported bundle.
+    func testANewBundlesServerIsNotHeldByTheOldOne() async throws {
+        let backend = InMemoryKeychain()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        uploader = Uploader(outbox: outbox,
+                            servers: CurrentCredentialsServer(credentials: credentials, connections: FakeConnections(transport)),
+                            clock: clock, log: log)
+        func put(_ baseURL: String, seed: UInt8) throws {
+            var parts = BundleParts()
+            parts.baseURL = baseURL
+            let generation = try credentials.install(
+                try PairingBundleParser.parse(parts.bytes),
+                identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: seed)),
+                certificateNotAfterMs: nil)
+            XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
+        }
+        try put("https://one.example.test:27443", seed: 1)
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(errorBody(503, "busy", retryAfter: "600"))
+        let held = await uploader.uploadPass()
+        XCTAssertEqual(held.end, .stopped(.retryAfter(seconds: 600)))
+
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        let stillHeld = await uploader.uploadPass()
+        XCTAssertEqual(stillHeld.end, .held(untilMs: clock.nowMs() + 600_000))
+
+        try put("https://two.example.test:27443", seed: 2)
+        transport.then(stored(testBatchId(2)))
+        let moved = await uploader.uploadPass()
+        XCTAssertEqual(moved.done, 1)
+        XCTAssertEqual(transport.requests.last?.url.host, "two.example.test")
+    }
+
     func testANewServerStartsTheCertificateCountAfresh() async {
         let servers = SwitchingServers()
         uploader = Uploader(outbox: outbox, servers: servers, clock: clock, log: log)
@@ -380,7 +415,8 @@ final class UploaderTests: XCTestCase {
 
     /// The real source: the credentials in force, read from the Keychain at the start of every pass.
     func testTheCredentialsInForceAreReadEveryPass() async throws {
-        let credentials = CredentialStore(keychain: KeychainStore(backend: InMemoryKeychain()),
+        let backend = InMemoryKeychain()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
                                           identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
         let connections = FakeConnections(transport)
         uploader = Uploader(outbox: outbox, servers: CurrentCredentialsServer(credentials: credentials, connections: connections),
@@ -394,10 +430,11 @@ final class UploaderTests: XCTestCase {
         func put(_ baseURL: String, seed: UInt8) throws {
             var parts = BundleParts()
             parts.baseURL = baseURL
-            try credentials.install(try PairingBundleParser.parse(parts.bytes),
-                                    identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: seed)),
-                                    certificateNotAfterMs: nil)
-            try credentials.confirmCandidate()
+            let generation = try credentials.install(
+                try PairingBundleParser.parse(parts.bytes),
+                identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: seed)),
+                certificateNotAfterMs: nil)
+            XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
         }
         try put("https://one.example.test:27443", seed: 1)
         transport.then(stored(testBatchId(1)))
@@ -413,12 +450,14 @@ final class UploaderTests: XCTestCase {
     }
 
     func testCredentialsWithoutATransportSendNothing() async throws {
-        let credentials = CredentialStore(keychain: KeychainStore(backend: InMemoryKeychain()),
+        let backend = InMemoryKeychain()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
                                           identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
-        try credentials.install(try PairingBundleParser.parse(BundleParts().bytes),
-                                identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)),
-                                certificateNotAfterMs: nil)
-        try credentials.confirmCandidate()
+        let generation = try credentials.install(
+            try PairingBundleParser.parse(BundleParts().bytes),
+            identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)),
+            certificateNotAfterMs: nil)
+        XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
         uploader = Uploader(outbox: outbox,
                             servers: CurrentCredentialsServer(credentials: credentials, connections: FakeConnections(nil)),
                             clock: clock, log: log)
