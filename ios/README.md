@@ -91,11 +91,15 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   retry of R16. From the call on no background session starts; it returns
   once no session of any ring runs, and sets the gate in that same step, so a
   background session never uses a transport while the gate is set; it
-  returns true then. `leavePairing()` at once after R16's session, and on
-  every exit. Leaving the waiting page cancels the waiting task: the call
-  withdraws its request in one locked step, calls no observer, does not set
-  the gate and returns false, and `run` exits without `leavePairing()` (T G-5
-  rule 8). A task already cancelled gets false at once.
+  returns `.entered` then (`SessionGate.Entry`, G-5 rule 8 as amendment 23
+  section 2 states it). `run` calls `leavePairing()` exactly when its
+  `enterPairing()` returned `.entered`, on every exit path: at once after
+  R16's session, and on every exit, a cancelled one included. Leaving the
+  waiting page cancels the waiting task: the call withdraws its request in
+  one locked step, calls no observer, does not set the gate and returns
+  `.withdrawn`; `run` then exits without `leavePairing()` and sends nothing.
+  A cancel that comes after the grant still gives `.entered`. A task already
+  cancelled when it calls gets `.withdrawn` at once.
 - `gate.pairingSerial` is the ring whose connection the wizard holds.
   `PairingFlow.run`, and nothing else, calls `gate.setPairingSerial(serial)`
   when it takes the connection (R5, or R13 on a resume) and
@@ -123,7 +127,7 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   when it is cleared, before `enterPairing` or `leavePairing` returns.
 
 What the app (WP6d) does with it (rules 3 to 5, as amendment 21 section 1
-gathers them):
+gathers them, with amendment 23 sections 3 and 4 point 8):
 
 - Arming: no pending connect while `gate.pairingActive` or
   `gate.pairingWaits` is true; otherwise one for a ring only when `due` is
@@ -133,8 +137,11 @@ gathers them):
   `gate.pairingSerial` equals that serial. This holds while the gate is set
   too.
 - Its observer cancels every pending connect on `true`. On `false`, the
-  release step: it cancels every connected peripheral with no running
-  session, then re-checks the arming rule for every ring.
+  release step: it cancels every connected peripheral for which no
+  `runSession` call is in flight and which is not `gate.pairingSerial`, then
+  re-checks the arming rule for every ring.
+- When a waiting `enterPairing()` returns `.withdrawn` (no observer is
+  called), it re-checks the arming rule for every ring.
 
 `DrainGateTests` models this app around the engine and checks the rules over
 random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).

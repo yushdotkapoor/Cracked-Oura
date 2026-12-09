@@ -113,14 +113,18 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
 /// runs. The gate is set only once none runs, so a background session never uses the transport while the
 /// gate is set.
 ///
-/// What the app (WP6d) does with it (G-5 rules 3 to 5 as amendment 21 section 1 gathers them; T rule 3):
+/// What the app (WP6d) does with it (G-5 rules 3 to 5 as amendment 21 section 1 gathers them; T rule 3;
+/// amendment 23 sections 3 and 4 point 8):
 /// - Arming: no pending connect while `pairingActive` or `pairingWaits` is true; otherwise one for a ring
 ///   only when `due` is true and `sessionRunning(serial:)` is false.
 /// - After `.skipped` (whatever the reason) it cancels that peripheral's connection, unless a session for
 ///   that serial is running when it cancels or `pairingSerial` equals that serial. This holds while the gate
 ///   is set too.
 /// - Its observer cancels every pending connect on `true`. On `false` (the release step) it cancels every
-///   connected peripheral with no running session, then re-checks the arming rule for every ring.
+///   connected peripheral for which no `runSession` call is in flight and which is not `pairingSerial`,
+///   then re-checks the arming rule for every ring.
+/// - When a waiting `enterPairing()` returns `.withdrawn` (no observer is called), it re-checks the arming
+///   rule for every ring.
 public final class SessionGate: @unchecked Sendable {
     /// What `beginSession` decided.
     enum Begin: Equatable, Sendable {
@@ -146,6 +150,16 @@ public final class SessionGate: @unchecked Sendable {
     private var nextObserver = 0
 
     public init() {}
+
+    /// The result of `enterPairing()` (G-5 rule 8, amendment 23 section 2).
+    public enum Entry: Sendable {
+        /// This call set the gate, also when its task was cancelled afterwards. `PairingFlow.run` calls
+        /// `leavePairing()` on every exit path.
+        case entered
+        /// The waiting task was cancelled: the request was withdrawn in the same locked step, no observer was
+        /// called and the gate was not set. `run` exits without `leavePairing()` and sends nothing.
+        case withdrawn
+    }
 
     /// What a waiting `enterPairing()` is woken with.
     private enum Wake: Sendable {
@@ -177,18 +191,19 @@ public final class SessionGate: @unchecked Sendable {
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
 
-    /// Sets the gate once no session runs, and returns true then. From the call on no new background
+    /// Sets the gate once no session runs, and returns `.entered` then. From the call on no new background
     /// session starts; a session already running is not interrupted and ends by the drain table's own
     /// rules. When the gate is set the observers are told (`true`) before this returns, so the app cancels
     /// every pending connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by
     /// a retry of R16. It waits for the sessions of every ring (amendment 17 G-5 rule 2).
     ///
-    /// T G-5 rule 8: when the calling task is cancelled while this waits (or before it is called), the
-    /// request is withdrawn in the same locked step, no observer is called, the gate is not set, and this
-    /// returns false: `run` then exits without `leavePairing()`. A task cancelled after the gate was set
-    /// gets true and holds the gate, which its exit path leaves as usual.
+    /// G-5 rule 8 (amendment 23 section 2): when the calling task is cancelled while this waits, the request
+    /// is withdrawn in the same locked step, no observer is called, the gate is not set, and this returns
+    /// `.withdrawn`. Once this call has set the gate it returns `.entered`, also when its task is cancelled
+    /// afterwards. A task already cancelled when it calls this gets `.withdrawn` at once and never takes the
+    /// gate, whether or not it would have waited.
     @discardableResult
-    public func enterPairing() async -> Bool {
+    public func enterPairing() async -> Entry {
         let id: Int = lock.withLock {
             requests += 1
             nextWaiter += 1
@@ -227,10 +242,10 @@ public final class SessionGate: @unchecked Sendable {
             case .look:
                 continue
             case .withdrawn:
-                return false
+                return .withdrawn
             case .set(let toTell):
                 for observer in toTell { observer(true) }
-                return true
+                return .entered
             }
         }
     }

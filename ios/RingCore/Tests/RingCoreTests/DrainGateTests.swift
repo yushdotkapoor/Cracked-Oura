@@ -286,10 +286,10 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
-    /// T G-5 rule 8 (ORDER 4 ruling 4): a waiting `enterPairing()` whose task is cancelled withdraws its
-    /// request in the same locked step, calls no observer and returns false; `pairingWaits` and
-    /// `pairingActive` are false afterwards, and stay so when the session it waited for ends. That session
-    /// is not cut (it may have yielded meanwhile), and a later `enterPairing()` sets the gate as before.
+    /// G-5 rule 8 (amendment 23 section 2; ORDER 4 ruling 4): a waiting `enterPairing()` whose task is
+    /// cancelled withdraws its request in the same locked step, calls no observer and returns `.withdrawn`;
+    /// `pairingWaits` and `pairingActive` are false afterwards, and stay so when the session it waited for
+    /// ends. That session is not cut (it may have yielded meanwhile); a later call gets `.entered` as before.
     func testACancelledWaitingEnterPairingWithdrawsItsRequest() {
         let w = DrainWorld()
         w.ring.add(400)
@@ -300,14 +300,14 @@ final class DrainGateTests: XCTestCase {
         let session = start(w)
         w.sim.runUntil(ms: w.now + 5_000)
         XCTAssertTrue(gate.sessionRunning(serial: w.serial))
-        let done = ResultBox<Bool>()
+        let done = ResultBox<SessionGate.Entry>()
         let task = Task(executorPreference: w.sim.executor) { done.set(await gate.enterPairing()) }
         w.sim.runUntil(ms: w.now)
         XCTAssertTrue(gate.pairingWaits)
         XCTAssertNil(done.value)
         task.cancel()
         w.sim.runUntil(ms: w.now)
-        XCTAssertEqual(done.value, false, "returns at the cancel, withdrawn")
+        XCTAssertEqual(done.value, .withdrawn, "returns at the cancel")
         XCTAssertFalse(gate.pairingWaits)
         XCTAssertFalse(gate.pairingActive)
         XCTAssertEqual(seen.all, [], "no observer")
@@ -317,16 +317,17 @@ final class DrainGateTests: XCTestCase {
         XCTAssertFalse(gate.pairingWaits)
         XCTAssertFalse(gate.pairingActive, "not set when the session ends")
         XCTAssertEqual(seen.all, [])
-        w.enterPairing()
+        let later: SessionGate.Entry? = w.sim.run { await gate.enterPairing() }
+        XCTAssertEqual(later, .entered)
         XCTAssertTrue(gate.pairingActive)
         XCTAssertEqual(seen.all, ["true"])
         gate.leavePairing()
         XCTAssertEqual(seen.all, ["true", "false"])
     }
 
-    /// T G-5 rule 8, the two other cancels: a task already cancelled when it calls `enterPairing()` gets false
-    /// at once, with a session running (it would wait) and with none (it never sets the gate, since its
-    /// caller exits without `leavePairing()`). No request is left and no observer is called.
+    /// G-5 rule 8: a task already cancelled when it calls `enterPairing()` gets `.withdrawn` at once, with a
+    /// session running (it would wait) and with none (it never takes the gate, since its caller exits
+    /// without `leavePairing()` after `.withdrawn`). No request is left and no observer is called.
     func testACancelledTaskNeverSetsTheGate() {
         for sessionRuns in [true, false] {
             let label = sessionRuns ? "a session runs" : "nothing runs"
@@ -341,19 +342,57 @@ final class DrainGateTests: XCTestCase {
                 w.sim.runUntil(ms: w.now + 5_000)
             }
             XCTAssertEqual(gate.sessionRunning(serial: w.serial), sessionRuns, label)
-            let done = ResultBox<Bool>()
+            let done = ResultBox<SessionGate.Entry>()
             let task = Task(executorPreference: w.sim.executor) {
                 withUnsafeCurrentTask { $0?.cancel() }
                 done.set(await gate.enterPairing())
             }
             w.sim.runUntil(ms: w.now)
             XCTAssertTrue(task.isCancelled, label)
-            XCTAssertEqual(done.value, false, label)
+            XCTAssertEqual(done.value, .withdrawn, label)
             XCTAssertFalse(gate.pairingWaits, label)
             XCTAssertFalse(gate.pairingActive, label)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertFalse(gate.pairingActive, label)
             XCTAssertEqual(seen.all, [], label)
+        }
+    }
+
+    /// G-5 rule 8 (amendment 23 section 2): once a call has set the gate it returns `.entered`, also when
+    /// its task is cancelled afterwards. The cancel is delivered by the observer, which runs on the waiting
+    /// task after the grant and before the call returns: after a wait for a session, and with none running.
+    /// The gate stays set until `leavePairing()`, which the caller owes after `.entered`.
+    func testACancelAfterTheGrantGivesEntered() {
+        for sessionRuns in [true, false] {
+            let label = sessionRuns ? "after a wait" : "at once"
+            let w = DrainWorld()
+            w.ring.add(400)
+            w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+            let gate = w.gate
+            let seen = CallList()
+            let handle = ResultBox<Task<Void, Never>>()
+            gate.addObserver { active in
+                seen.append("\(active)")
+                if active { handle.value?.cancel() }
+            }
+            if sessionRuns {
+                _ = start(w)
+                w.sim.runUntil(ms: w.now + 5_000)
+            }
+            let done = ResultBox<SessionGate.Entry>(), cancelled = ResultBox<Bool>()
+            handle.set(Task(executorPreference: w.sim.executor) {
+                done.set(await gate.enterPairing())
+                cancelled.set(Task.isCancelled)
+            })
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertEqual(done.value, .entered, label)
+            XCTAssertEqual(cancelled.value, true, "the cancel came after the grant; " + label)
+            XCTAssertTrue(gate.pairingActive, label)
+            XCTAssertFalse(gate.pairingWaits, label)
+            XCTAssertEqual(seen.all, ["true"], label)
+            gate.leavePairing()
+            XCTAssertFalse(gate.pairingActive, label)
+            XCTAssertEqual(seen.all, ["true", "false"], label)
         }
     }
 
@@ -1042,7 +1081,7 @@ final class DrainGateTests: XCTestCase {
         // The runs reach the cases the rulings are about.
         for kind in ["the wizard waited for a session", "skipped: the wizard is waiting to start",
                      "skipped: the wizard holds the gate", "r16 ok", "retry ok", "skipped: latch or drain pause",
-                     "cancel0", "cancel1"] {
+                     "cancel0", "cancel1", "withdrawn"] {
             XCTAssertGreaterThan(seen[kind] ?? 0, 0, "never reached: \(kind); seen \(seen)")
         }
     }
@@ -1053,14 +1092,15 @@ extension DrainWorld {
 }
 
 /// One random run: two rings (A, whose wizard runs, and B), the engine for each, the wizard, and the app as
-/// amendment 17 G-5 describes it, with the Project Agent's answers (WP6d; modelled here): a pending connect
-/// is armed at an arming moment only when the gate is clear, no `enterPairing()` waits, `due` is true and
-/// no session of that ring runs (rule 3); after `.skipped`, whatever the reason, the app cancels the
-/// ring's connection unless a session of that ring runs or `pairingSerial` is that ring's (rule 4); the
-/// gate's observer cancels every pending connect when the gate is set, and when it is cleared cancels every
-/// connected ring with no running session (the release step) and re-arms (rule 5); after each session the
+/// G-5 describes it (amendment 21 section 1 and amendment 23; WP6d, modelled here): a pending connect is
+/// armed at an arming moment only when the gate is clear, no `enterPairing()` waits, `due` is true and no
+/// session of that ring runs (rule 3); after `.skipped`, whatever the reason, the app cancels the ring's
+/// connection unless a session of that ring runs or `pairingSerial` is that ring's (rule 4); the gate's
+/// observer cancels every pending connect when the gate is set, and when it is cleared cancels every
+/// connected ring with no running session that is not `pairingSerial`'s (the release step) and re-arms
+/// (rule 5); after a withdrawn wait the app re-arms too (amendment 23 section 3); after each session the
 /// app arms again at `next_attempt_ms`. The wizard sets `pairingSerial` while it holds ring A's connection
-/// (rule 6).
+/// (rule 6). The owner may leave the waiting page, which cancels the waiting `enterPairing()` (rule 8).
 private final class GateRun: @unchecked Sendable {
     enum Wizard: Equatable { case idle, waiting, holding, r16, r17, r16retry }
 
@@ -1078,6 +1118,7 @@ private final class GateRun: @unchecked Sendable {
     var trace: [String] = []
     var violations: [String] = []
     var waited = 0
+    var waitingTask: Task<Void, Never>?
 
     init(seed: UInt64) {
         self.seed = seed
@@ -1093,7 +1134,9 @@ private final class GateRun: @unchecked Sendable {
                      "skipped: latch or drain pause", "skipped: a session of this ring is running"] {
             out[kind] = w.log.count(containing: kind)
         }
-        for kind in ["r16 ok", "retry ok", "cancel0", "cancel1"] { out[kind] = trace.filter { $0 == kind }.count }
+        for kind in ["r16 ok", "retry ok", "cancel0", "cancel1", "withdrawn"] {
+            out[kind] = trace.filter { $0 == kind }.count
+        }
         return out
     }
 
@@ -1175,7 +1218,8 @@ private final class GateRun: @unchecked Sendable {
     /// The release step (amendment 21 section 1, adding to rule 5): when the gate is cleared, the app
     /// cancels every connected ring with no running session.
     func release() {
-        for r in 0 ..< 2 where rings[r].connected && !w.gate.sessionRunning(serial: serials[r]) {
+        for r in 0 ..< 2 where rings[r].connected && !w.gate.sessionRunning(serial: serials[r])
+            && w.gate.pairingSerial != serials[r] {
             if r == 0 && wizardLink { violations.append("W the release step cut the wizard's link: \(context)") }
             trace.append("release\(r)")
             rings[r].dropLink()
@@ -1211,14 +1255,37 @@ private final class GateRun: @unchecked Sendable {
         wizard = .waiting
         let gate = w.gate
         if w.gate.sessionRunning(serial: serials[0]) || w.gate.sessionRunning(serial: serials[1]) { waited += 1 }
-        w.sim.spawn { [unowned self] in
-            await gate.enterPairing()
+        waitingTask = Task(executorPreference: w.sim.executor) { [unowned self] in
+            let entry = await gate.enterPairing()
             guard wizard == .waiting else { return }
+            if entry == .withdrawn {
+                // Rule 8 (amendment 23 section 2): `run` exits without `leavePairing()`; section 3: the app
+                // re-checks rule 3 for every ring.
+                trace.append("withdrawn")
+                wizard = .idle
+                armAll()
+                return
+            }
+            if Task.isCancelled {
+                // Cancelled after the grant: `.entered`, so `run` leaves the gate on its way out.
+                trace.append("entered, then cancelled")
+                gate.leavePairing()
+                wizard = .idle
+                return
+            }
             wizard = .holding
             gate.setPairingSerial(serials[0])   // rule 6: it takes the connection
             rings[0].didConnect()             // the wizard's own connection (R5 to R15)
             wizardLink = true
         }
+        w.sim.executor.runUntilIdle()
+    }
+
+    /// The owner leaves the waiting page: that cancels the waiting task (rule 8).
+    func leaveWaitingPage() {
+        guard wizard == .waiting else { return }
+        waitingTask?.cancel()
+        w.sim.executor.runUntilIdle()
     }
 
     func reachR16() {
@@ -1270,7 +1337,7 @@ private final class GateRun: @unchecked Sendable {
     // MARK: Steps
 
     func step() {
-        let choice = rng.int(0 ... 12)
+        let choice = rng.int(0 ... 13)
         switch choice {
         case 0, 1: trace.append("time"); w.sim.runUntil(ms: w.now + UInt64(rng.int(1 ... 240)) * 60_000)
         case 2: trace.append("tick"); w.sim.runUntil(ms: w.now + UInt64(rng.int(1 ... 40)) * 1000)
@@ -1282,6 +1349,7 @@ private final class GateRun: @unchecked Sendable {
         case 8: trace.append("retry"); retry()
         case 9: trace.append("close"); closeWizard()
         case 12: trace.append("raceA"); raceA()
+        case 13: trace.append("leave"); leaveWaitingPage()
         case 10:
             let r = rng.int(0 ... 1)
             if rng.chance(50) {
