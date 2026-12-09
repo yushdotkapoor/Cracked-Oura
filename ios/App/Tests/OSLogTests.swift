@@ -952,6 +952,10 @@ final class OSLogTests: XCTestCase {
     // MARK: URLs (round 5 F2: `https://10.20.30.40:8080/api/...` became `https://<redacted>`)
 
     func testAURLStaysReadableAndAKeyInItIsRedacted() {
+        // Main's own example: main (525fe8d) wrote `upload url=https://<redacted>/api/v2/ring/upload status=200`,
+        // and 80fc3a8 dropped the path too (`upload url=https://<redacted> status=200`); both stay now.
+        XCTAssertEqual(LogScrubber.scrub("upload url=https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+                       "upload url=https://10.20.30.40:8080/api/v2/ring/upload status=200")
         // The reviewer's URLs and the rest of its corpus's: no key, so nothing changes.
         for url in ["https://10.20.30.40:8080/api/v2/ring/upload", "https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring",
                     "https://oura.example.com/api/v2/ring/upload-pending", "https://oura.example.com/api/v2/ring/upload",
