@@ -21,15 +21,17 @@
 //      byte by byte with any separator of up to three characters (`44 | 31 | ...`) and with or without a
 //      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array, a list of quoted bytes
 //      (`["44", "31", ...]`). So any 16 linked groups. A chain with a group of three or four digits is read
-//      as 16-bit words, each group counting 2 bytes at least (`68c0:47ef:71a7:e:...`), and one with a group
-//      of five to eight digits as 32-bit words, each counting 4 (`47f2a597 2e9cc2 ...`). A date or a time
-//      of day linked into the chain counts with its fields and goes with the chain (`44:1:...:8:12:34:56`);
-//      a UUID ends the chain. Hex digits glued to letters, as `f"key{k.hex(' ')}"` writes a key, count as
-//      well: the hex tail of the word before the chain (`key7f 37 ...`) and the hex head of the word after
-//      it (`... 1c f0ms`), each only when the chain is short of 16 bytes without it (so `write 44 31 ...`
-//      keeps `write` and `... 1d 9a end` keeps `end`), and neither toward a frame (rule 3). So a word whose
-//      head is hex can be taken after 15 bytes (`counts 1 2 ... 5 end`), and a group of five to eight
-//      digits takes three numbers with it (`ids 1 2 3 12345`).
+//      as 16-bit words, each group counting 2 bytes at least (`68c0:47ef:71a7:e:...`), and one with
+//      two groups of five to eight digits and a letter among them as 32-bit words, each group counting 4
+//      at least (`47f2a597 2e9cc2 ...`; not decimal counts or durations, `146435 ms`, nor a lone build
+//      number, `iOS 18.2 (22C152)`). A date or a time of day linked into the chain counts with its
+//      fields and goes with the chain (`44:1:...:8:12:34:56`); a UUID ends the chain.
+//      Hex digits glued to letters, as `f"key{k.hex(' ')}"` writes a key, count as well: the hex tail of the
+//      word before the chain (`key7f 37 ...`) and the hex head of the word after it (`... 1c f0ms`), each
+//      only when the chain is short of 16 bytes without it (so `write 44 31 ...` keeps `write` and
+//      `... 1d 9a end` keeps `end`), and neither toward a frame (rule 3). So a word whose head is hex can be
+//      taken after 15 bytes (`counts 1 2 ... 5 end`), and two groups of five to eight digits with a letter
+//      among them take two numbers with them (`ids 1 2 12345 5678b`).
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
@@ -372,10 +374,12 @@ public enum LogScrubber {
     private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
         var held = 0  // bytes, a group of n digits counting n/2 rounded up
         // The same with each group counting 2 bytes at least, or 4: a group of three or four digits shows that
-        // the chain is in 16-bit words, one of five to eight digits that it is in 32-bit words, and a shorter
-        // group is then a word without its leading zeros (`68c0:47ef:71a7:e:...`, `47f2a597 2e9cc2 ...`).
+        // the chain is in 16-bit words, two of five to eight digits with a letter among them that it is in
+        // 32-bit words, and a shorter group is then a word without its leading zeros (`68c0:47ef:71a7:e:...`,
+        // `47f2a597 2e9cc2 ...`).
         var heldAs16 = 0, heldAs32 = 0
-        var in16 = false, in32 = false
+        var in16 = false
+        var long = 0, lettered = false  // groups of five to eight digits, and a letter among them
         var lastEnd: Int?
         // Rule 3 looks at the groups of 2 to 8 digits at the head of the run.
         var frameGroups = 0
@@ -385,8 +389,9 @@ public enum LogScrubber {
         // What the first link holds, and how the groups after it read: a chain that starts in the hex tail
         // of a word glued to letters (`key7f 37 ...`) counts that tail only when it needs it (below).
         var first: (held: Int, as16: Int, as32: Int)?
-        var in16Later = false, in32Later = false
-        var full: Bool { held >= 16 || (in16 && heldAs16 >= 16) || (in32 && heldAs32 >= 16) }
+        var in16Later = false
+        var longLater = 0, letteredLater = false
+        var full: Bool { held >= 16 || (in16 && heldAs16 >= 16) || (long >= 2 && lettered && heldAs32 >= 16) }
         var cursor = start
         while true {
             let linkEnd: Int
@@ -415,8 +420,15 @@ public enum LogScrubber {
                     in16 = true
                     if cursor != start { in16Later = true }
                 } else if (5 ... 8).contains(found.digits) {
-                    in32 = true
-                    if cursor != start { in32Later = true }
+                    // Decimal counts and durations (`146435 ms`) have no letter; a build number
+                    // (`iOS 18.2 (22C152)`) stands alone.
+                    let letter = bytes[found.end - found.digits ..< found.end].contains(where: { !isDigit($0) })
+                    long += 1
+                    lettered = lettered || letter
+                    if cursor != start {
+                        longLater += 1
+                        letteredLater = letteredLater || letter
+                    }
                 }
                 // Glued to letters, a group counts toward 16 bytes only, not toward a frame.
                 if inFrame, !found.glued, (2 ... 8).contains(found.digits) {
@@ -456,7 +468,7 @@ public enum LogScrubber {
             // whole (`write 44 31 ...`, `id 6f1c2a34-...`).
             guard full, let first else { return nil }
             let fullWithout = held - first.held >= 16 || (in16Later && heldAs16 - first.as16 >= 16)
-                || (in32Later && heldAs32 - first.as32 >= 16)
+                || (longLater >= 2 && letteredLater && heldAs32 - first.as32 >= 16)
             return fullWithout ? nil : lastEnd
         }
         if full, let lastEnd { return lastEnd }

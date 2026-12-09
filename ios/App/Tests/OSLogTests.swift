@@ -215,15 +215,23 @@ final class OSLogTests: XCTestCase {
             // Read as words, the chain after the tail holds 16 bytes without it; read as bytes it does not.
             ("xab 5ed3:8a9c:e73:aec6:7:418c:160:f72a ok", "xab <redacted> ok"),
             ("xab 47f2a597 841a92e2 73a022 a68dbdff ok", "xab <redacted> ok"),
-            // Only the tail reads as a 32-bit word; the fifteen groups after it are bytes.
-            ("xab12345 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 ok", "x<redacted> ok"),
+            // Read as 32-bit words, the chain holds 16 bytes only with the tail, its second group of five
+            // to eight digits.
+            ("xab12345 1234a 1 2 3 ok", "x<redacted> ok"),
+            // So with the tail, the only one with a letter.
+            ("xab12345 12345 67890 1 2 ok", "x<redacted> ok"),
             // Glued groups count toward 16 bytes only, not toward a frame.
             ("x2f 11 2d", "x2f 11 2d"),
             ("11 2d 2fold", "11 2d 2fold"),
-            // What this costs: a word whose head is hex after 15 bytes is the 16th, and a group of five to
-            // eight digits reads the chain as 32-bit words.
+            // What this costs: a word whose head is hex after 15 bytes is the 16th, and two groups of five to
+            // eight digits with a letter among them read the chain as 32-bit words. Without a letter they are
+            // decimal counts or durations, and alone a build number; those read as bytes.
             ("counts 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 end", "counts <redacted>"),
-            ("ids 1 2 3 12345 ok", "ids <redacted> ok"),
+            ("ids 1 2 12345 5678b ok", "ids <redacted> ok"),
+            ("ids 1 2 12345 56789 ok", "ids 1 2 12345 56789 ok"),
+            ("ids 1 2 3 1234a ok", "ids 1 2 3 1234a ok"),
+            ("iOS 18.2 (22C152) didDiscoverServices", "iOS 18.2 (22C152) didDiscoverServices"),
+            ("drain 535/1016 1% 146435 ms", "drain 535/1016 1% 146435 ms"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
