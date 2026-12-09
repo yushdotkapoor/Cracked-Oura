@@ -129,8 +129,8 @@ deploy/backup-data.sh --check
 - `RECIPIENT` is required. It must be the full fingerprint; spaces as gpg prints them are fine.
 - `DEST` is optional and defaults to `~/backups/cracked-oura`. It must be an absolute path or start
   with `~/`, and must lie outside the data directory and outside the repository.
-- `KEEP` is optional and defaults to 30: how many archives to keep (a whole number, 1 or more). See
-  "Old archives".
+- `KEEP` is optional and defaults to 30: how many archives to keep (a whole number from 1 to 999999).
+  An empty `KEEP=` also means 30. See "Old archives".
 
 The file is never run as shell code, so `$HOME` in it is not expanded. It must be owned by you and not
 writable by others.
@@ -232,8 +232,10 @@ After each **successful** run, the script deletes the oldest archives in `DEST` 
 database. The rules:
 
 - Only regular files named exactly `cracked-oura-<8 digits>T<6 digits>Z.tar.gpg` are counted or
-  deleted. Anything else in `DEST` (your own files, symbolic links, directories, partial files) is left
-  alone.
+  deleted. Anything else in `DEST` (your own files, symbolic links, directories) is left alone, with
+  one exception: the partial archive of a run that was killed. The next run deletes it before it
+  writes, matched by its exact name, `.cracked-oura-<time>.tar.gpg.partial.<6 letters or digits>`, and
+  only if it is a regular file.
 - Order is by name, which is the UTC time of the backup. The archive just written is never deleted, and
   neither is an archive named later than it (one left by a clock that was once ahead), so in that case
   more than `KEEP` can remain.

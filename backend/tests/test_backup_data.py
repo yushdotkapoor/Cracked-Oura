@@ -639,6 +639,16 @@ def test_keep_defaults_to_30(scratch, keys):
     assert len(scratch.archives()) == 30
 
 
+@pytest.mark.parametrize("line, kept", [("", 30), ("KEEP=\n", 30), ("KEEP=''\n", 30), ("KEEP=007\n", 7),
+                                        ("KEEP=999999\n", 999999)])
+def test_keep_values_that_are_accepted(scratch, keys, line, kept):
+    """An empty KEEP means the default; 999999 is the largest accepted (1000000 is refused, see the refusals)."""
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n{line}")
+    result = scratch.run("--check")
+    assert result.returncode == 0, result.stderr
+    assert f"keeps the newest {kept} archives" in result.stdout
+
+
 def test_pruning_touches_only_regular_files_with_the_exact_archive_name(scratch, keys):
     scratch.dest.mkdir(mode=0o700)
     outside = scratch.root / "outside-target"
@@ -1206,6 +1216,14 @@ def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_
         assert f"| `{name}` |" in table, name
     assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
     assert "`KEEP` is optional and defaults to 30" in text
+    assert "An empty `KEEP=` also means 30" in text
+
+
+def test_docs_say_which_files_in_dest_the_script_ever_deletes():
+    old = _section(DOCS.read_text(), "## Old archives")
+    # The partial file of a killed run is deleted by the next run, so it is not in the "left alone" list.
+    assert "partial files) is left" not in old
+    assert ".cracked-oura-<time>.tar.gpg.partial.<6 letters or digits>" in old
 
 
 def _section(text: str, heading: str) -> str:
