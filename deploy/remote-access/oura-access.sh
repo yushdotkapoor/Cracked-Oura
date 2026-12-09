@@ -53,6 +53,8 @@ owner_home() {
 PKI_DIR=${CRACKED_OURA_PKI_DIR:-$(owner_home)/.local/share/CrackedOura/pki}
 SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
+STATE_LOCK="$PKI_DIR/state.lock"
+LOCK_WAIT=30   # seconds
 
 # A device name: also the only names a line of devices.map or a ring token can have.
 valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
@@ -66,13 +68,75 @@ count_lines() {
     echo "$n"
 }
 
-# State files (devices.map, access.env) are never written in place: the new content goes to
-# <file>.tmp, is checked to be complete, is flushed to disk and only then takes the file's place.
-# On any doubt (a full disk, a failing command, a count that does not add up) the original stays
+# State files (devices.map, access.env) are never written in place: the new content goes to a new
+# file next to it, is checked to be complete, gets the owner, group and mode of the file it
+# replaces, is flushed to disk and only then takes the file's place. On any doubt (a full disk, a
+# failing command, a count that does not add up, an owner that cannot be kept) the original stays
 # exactly as it was and the function returns 1.
+#
+# Every command that changes the CA or the device list (init, add-device, add-app, revoke-device)
+# holds one lock, on $STATE_LOCK, from before it reads what it is going to change until after it has
+# changed it: the state files, and also ca.srl, which openssl reads and rewrites for every
+# certificate. So two commands at the same time cannot lose each other's change or issue the same
+# serial number twice.
+
+# Takes the lock on $STATE_LOCK (file descriptor 9) unless this run holds it already. Returns 1,
+# after saying why, when it cannot be had within $LOCK_WAIT seconds.
+STATE_LOCKED=""
+state_lock() {
+    [ -z "$STATE_LOCKED" ] || return 0
+    if [ ! -e "$STATE_LOCK" ]; then
+        : >> "$STATE_LOCK" || return 1
+    fi
+    # The lock file belongs to the owner of the PKI directory: made during a run under sudo it
+    # would be root's, and the owner's next command could not open it.
+    local dir_owner
+    dir_owner=$(stat -c %u -- "$PKI_DIR") || return 1
+    if [ "$(stat -c %u -- "$STATE_LOCK")" != "$dir_owner" ]; then
+        chown -- "$dir_owner" "$STATE_LOCK" || return 1
+    fi
+    exec 9< "$STATE_LOCK" || return 1
+    if ! flock -w "$LOCK_WAIT" 9; then
+        exec 9<&-
+        echo "error: could not lock $STATE_LOCK (waited $LOCK_WAIT seconds; is another oura-access.sh running?)" >&2
+        return 1
+    fi
+    STATE_LOCKED=1
+}
+
+# Gives the lock back (closing the descriptor releases it). The end of the process does the same.
+state_unlock() {
+    if [ -n "$STATE_LOCKED" ]; then
+        exec 9<&-
+        STATE_LOCKED=""
+    fi
+}
+
+# Runs a function under the lock: the one this run holds already, or one taken for the call.
+with_state_lock() {
+    local rc=0
+    [ -z "$STATE_LOCKED" ] || { "$@"; return; }
+    state_lock || return 1
+    "$@" || rc=$?
+    state_unlock
+    return "$rc"
+}
+
+# Prints the name of a new, empty file next to <file>, for its new content. Only called under the
+# lock, so a file of that kind which is already there was left by a run that was killed: it goes.
+state_tmp() {
+    local file=$1
+    rm -f -- "$file".tmp.?????????? || return 1
+    mktemp -- "$file.tmp.XXXXXXXXXX"
+}
+
 put_in_place() {
     local tmp=$1 file=$2
-    if sync -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file"; then
+    # mktemp made the new file with mode 0600 and the caller as owner, which is also what a state
+    # file gets that did not exist before. One that replaces a file takes over its owner, group and
+    # mode: `sudo oura-access.sh add-device` must not turn the owner's device list into root's.
+    if { [ ! -e "$file" ] || { chown --reference="$file" -- "$tmp" && chmod --reference="$file" -- "$tmp"; }; } 2>/dev/null \
+            && sync -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file"; then
         return 0
     fi
     rm -f -- "$tmp"
@@ -80,14 +144,14 @@ put_in_place() {
 }
 
 # Removes from devices.map every line equal to one of the given lines (newline-separated).
-map_remove_lines() {
-    local lines=$1 tmp="$DEVICES_MAP.tmp" before removed after rc=0
+map_remove_lines() { with_state_lock map_remove_lines_locked "$@"; }
+map_remove_lines_locked() {
+    local lines=$1 tmp before removed after rc=0
     [ -n "$lines" ] && [ -f "$DEVICES_MAP" ] || return 1
     before=$(count_lines "$DEVICES_MAP") || return 1
     removed=$(grep -cxF -e "$lines" -- "$DEVICES_MAP") || rc=$?
     [ "$rc" -le 1 ] && [[ $removed =~ ^[0-9]+$ ]] || return 1
-    rm -f -- "$tmp" || return 1
-    : > "$tmp" || return 1
+    tmp=$(state_tmp "$DEVICES_MAP") || return 1
     rc=0
     grep -vxF -e "$lines" -- "$DEVICES_MAP" > "$tmp" 2>/dev/null || rc=$?
     # 0: lines were kept; 1: none were kept, right only when every line was to go; else an error.
@@ -99,11 +163,12 @@ map_remove_lines() {
 }
 
 # Adds one line at the end of devices.map.
-map_append_line() {
-    local line=$1 tmp="$DEVICES_MAP.tmp" before after
+map_append_line() { with_state_lock map_append_line_locked "$@"; }
+map_append_line_locked() {
+    local line=$1 tmp before after
     [ -f "$DEVICES_MAP" ] || return 1
     before=$(count_lines "$DEVICES_MAP") || return 1
-    rm -f -- "$tmp" || return 1
+    tmp=$(state_tmp "$DEVICES_MAP") || return 1
     if ! { cat -- "$DEVICES_MAP" && printf '%s\n' "$line"; } > "$tmp" 2>/dev/null \
             || ! after=$(count_lines "$tmp") || [ "$after" -ne $((before + 1)) ] \
             || [ "$(tail -n 1 -- "$tmp")" != "$line" ]; then
@@ -113,12 +178,19 @@ map_append_line() {
     put_in_place "$tmp" "$DEVICES_MAP"
 }
 
+# Makes an empty devices.map unless there is one.
+map_create() { with_state_lock map_create_locked; }
+map_create_locked() {
+    [ -f "$DEVICES_MAP" ] || : >> "$DEVICES_MAP"
+}
+
 # Writes access.env. All three values are checked before they get here: the file is sourced later,
 # also by root during install, so nothing but a hostname and two numbers may ever be in it.
-write_settings() {
-    local host=$1 port=$2 backend_port=$3 tmp="$SETTINGS.tmp" want
+write_settings() { with_state_lock write_settings_locked "$@"; }
+write_settings_locked() {
+    local host=$1 port=$2 backend_port=$3 tmp want
     want=$(printf 'HOST=%s\nPORT=%s\nBACKEND_PORT=%s\n' "$host" "$port" "$backend_port")
-    rm -f -- "$tmp" || return 1
+    tmp=$(state_tmp "$SETTINGS") || return 1
     if ! printf '%s\n' "$want" > "$tmp" 2>/dev/null || [ "$(cat -- "$tmp")" != "$want" ]; then
         rm -f -- "$tmp"
         return 1
@@ -151,6 +223,8 @@ cmd_init() {
 
     mkdir -p "$PKI_DIR/devices"
     chmod 700 "$PKI_DIR" "$PKI_DIR/devices"
+    # Held to the end: the CA, its serial file and both state files are read and written below.
+    state_lock || die "nothing was changed"
 
     if [ -f "$SETTINGS" ]; then
         # shellcheck disable=SC1090
@@ -193,7 +267,7 @@ EOF
         -extfile "$PKI_DIR/server.ext" -out "$PKI_DIR/server.crt" 2>/dev/null
     rm -f "$PKI_DIR/server.csr" "$PKI_DIR/server.ext"
 
-    [ -f "$DEVICES_MAP" ] || : > "$DEVICES_MAP"
+    map_create || die "could not create $DEVICES_MAP"
     write_settings "$host" "$port" "$backend_port" || die "could not write $SETTINGS (it was left as it was)"
 
     echo "Done. Server certificate valid until $("$OPENSSL" x509 -in "$PKI_DIR/server.crt" -noout -enddate | cut -d= -f2)."
@@ -306,6 +380,8 @@ cmd_add_device() {
     valid_device_name "$name" || die "usage: oura-access.sh add-device <name>  (lowercase letters, digits, dashes)"
     load_settings
     local dir="$PKI_DIR/devices"
+    # Held to the end: the name check, the serial number in ca.srl and the line in devices.map.
+    state_lock || die "nothing was changed"
     [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first to reissue)"
 
     issue_device_files "$name"
@@ -334,7 +410,8 @@ RING_PYTHON="$REPO_ROOT/backend/venv/bin/python"
 ring_cli() {
     [ "$(id -u)" != 0 ] || die "refusing to run the ring commands as root; run this without sudo"
     [ -x "$RING_PYTHON" ] || die "backend interpreter not found: $RING_PYTHON"
-    ( cd "$REPO_ROOT" && exec "$RING_PYTHON" -m backend.src.cli ring "$@" )
+    # Without the lock's descriptor: a ring command that outlives this script must not hold the lock.
+    ( cd "$REPO_ROOT" && exec "$RING_PYTHON" -m backend.src.cli ring "$@" 9<&- )
 }
 # ---- END ring CLI boundary ---------------------------------------------------------------------
 
@@ -426,7 +503,7 @@ add_app_rollback() {
         grep -qxF -e "$ADD_APP_MAP_LINE" -- "$DEVICES_MAP" || listed=$?
         if [ "$listed" != 1 ] && ! map_remove_lines "$ADD_APP_MAP_LINE"; then
             echo "warning: could not rewrite $DEVICES_MAP, so it was left as it was, with the line of '$ADD_APP_NAME' still in it." >&2
-            echo "warning: its key is deleted, so the line lets nobody in; remove it with 'revoke-device $ADD_APP_NAME' once the disk has room." >&2
+            echo "warning: its key is deleted, so the line lets nobody in; remove it later with 'revoke-device $ADD_APP_NAME'." >&2
         fi
     fi
     [ -n "$ADD_APP_RING" ] || exit "$rc"
@@ -473,6 +550,8 @@ cmd_add_app() {
             exit 1
             ;;
     esac
+    # Held until the line is in devices.map: the name check, the serial number in ca.srl, the line.
+    state_lock || die "nothing was made"
     [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first, or use a new name)"
 
     ADD_APP_NAME=$name
@@ -490,6 +569,9 @@ cmd_add_app() {
     # Noted before the write, so the rollback also covers a write that was cut short.
     ADD_APP_MAP_LINE="$fp 1; # $name"
     map_append_line "$ADD_APP_MAP_LINE" || die "could not add '$name' to $DEVICES_MAP (it was left as it was)"
+    # The ring command can take a while; other commands need not wait for it. (The rollback takes
+    # the lock again when it has to remove the line.)
+    state_unlock
 
     # mktemp -d makes the directory with mode 0700; the chmod says so again in case of an odd mktemp.
     ADD_APP_BUNDLE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oura-app-bundle.XXXXXXXXXX")
@@ -535,8 +617,11 @@ cmd_revoke_device() {
     # reaches neither devices.map, nor a file name, nor the ring command.
     valid_device_name "$name" || die "no device named '$name'"
     local token_rc=0 lines
+    # Held from the look-up of the lines until the device's files are moved away.
+    state_lock || die "nothing was changed and '$name' is NOT revoked"
     lines=$(map_lines_of "$name") || die "could not read $DEVICES_MAP"
     if [ -z "$lines" ]; then
+        state_unlock
         # No certificate by that name. A ring token may still be left from a revoke that was cut
         # short, so it gets its chance (not as root, which never runs the ring commands).
         [ "$(id -u)" != 0 ] || die "no device named '$name'"
@@ -556,6 +641,7 @@ cmd_revoke_device() {
     for f in "$PKI_DIR/devices/$name".*; do
         [ -e "$f" ] && mv "$f" "$PKI_DIR/devices/revoked/$(basename "$f").$(date +%Y%m%d%H%M%S)"
     done
+    state_unlock
 
     # The certificate is off the list before the token is looked at, and whatever happens to the
     # token below, this command ends as it always did: the same line on standard output, exit 0.

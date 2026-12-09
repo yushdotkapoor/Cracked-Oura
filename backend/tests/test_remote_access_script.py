@@ -6,7 +6,7 @@ the data directory and the nginx directory all point into it, the certificates a
 here, and the script is a copy placed in a throwaway tree. Nothing here reads /etc, the real PKI
 directory or the real data directory, and nothing reloads nginx.
 
-Four groups:
+Five groups:
 - the commands that existed before `add-app`, run with the script as it was (taken from git) and as
   it is now, side by side, and compared;
 - `add-app` and the new half of `revoke-device`, against the real `backend.src.cli ring ...` commands
@@ -15,11 +15,14 @@ Four groups:
   be made to have on demand (a command that hangs, dies half-way, or fails) it plays the part itself;
 - the template: the fingerprint header, and `nginx -t` on the rendered file when nginx is installed;
 - what the script does when things go wrong around it: a full disk or a failing command while a state
-  file is rewritten (a broken grep, cat or sync on PATH, /dev/full), signals at each stage of
+  file is rewritten (a broken grep, cat, sync or flock on PATH, /dev/full), signals at each stage of
   add-app, a backend without the `ring` commands, and names and paths made of shell, sed, awk or
-  regex syntax.
+  regex syntax;
+- the state files themselves: owner, group and mode kept by every rewrite (also under a fake root),
+  and two commands at once.
 """
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -48,6 +51,9 @@ PORT = "47443"
 BASH = shutil.which("bash")
 GREP = shutil.which("grep")
 CAT = shutil.which("cat")
+SYNC = shutil.which("sync")
+CHOWN = shutil.which("chown")
+STAT = shutil.which("stat")
 MKTEMP = shutil.which("mktemp")
 OPENSSL = "/usr/bin/openssl" if os.access("/usr/bin/openssl", os.X_OK) else shutil.which("openssl")
 NGINX = shutil.which("nginx") or ("/usr/sbin/nginx" if os.access("/usr/sbin/nginx", os.X_OK) else None)
@@ -70,7 +76,7 @@ for inside in (os.environ.get("CRACKED_OURA_DATA_DIR", ""), os.environ.get("HOME
         sys.exit(97)
 argv = sys.argv[1:]
 with open(os.environ["FAKE_CLI_LOG"], "a") as log:
-    log.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "euid": os.geteuid()}) + "\n")
+    log.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "euid": os.geteuid(), "pid": os.getpid()}) + "\n")
 REPO = os.environ["FAKE_CLI_REPO"]
 REAL_ENV = dict(os.environ, PYTHONPATH=REPO, PYTHONDONTWRITEBYTECODE="1")
 
@@ -288,6 +294,9 @@ class Sandbox:
         out = {}
         base = self.pki(which)
         for path in sorted(base.rglob("*")):
+            if path == base / "state.lock":
+                # Only the new script has it; test_the_lock_file_* look at it.
+                continue
             rel = re.sub(r"\.\d{14}$", ".<STAMP>", str(path.relative_to(base)))
             out[rel] = oct(_mode(path))
         return out
@@ -1270,7 +1279,7 @@ GREP_FAILURES = ["devfull", "error", "lying", "empty", "late-error"]
 def _leftovers(box: Sandbox, which: str = "new") -> list:
     """Files in the PKI directory other than the ones a finished command leaves there."""
     known = {"access.env", "ca.crt", "ca.key", "ca.srl", "devices", "devices.map", "server.crt", "server.key",
-             "home-screen-icon.mobileconfig"}
+             "state.lock", "home-screen-icon.mobileconfig"}
     return sorted(p.name for p in box.pki(which).iterdir() if p.name not in known)
 
 
@@ -1321,8 +1330,7 @@ def test_add_app_rollback_keeps_the_list_when_the_new_one_is_not_written_complet
     assert warnings == [
         f"warning: could not rewrite {box.pki('new')}/devices.map, so it was left as it was, "
         "with the line of 'test1' still in it.",
-        "warning: its key is deleted, so the line lets nobody in; remove it with 'revoke-device test1' "
-        "once the disk has room.",
+        "warning: its key is deleted, so the line lets nobody in; remove it later with 'revoke-device test1'.",
     ]
     assert box.run("new", "revoke-device", "test1").returncode == 0
     assert (box.pki("new") / "devices.map").read_bytes() == original
@@ -1464,3 +1472,380 @@ def test_install_does_not_run_text_from_the_temporary_directory_name(box):
         assert f"{tmpdir}/tmp." in log[3]
         assert list(tmpdir.iterdir()) == []
         assert not (box.root / "PWNED").exists() and not (box.tree("new") / "PWNED").exists()
+
+
+# --- State files keep their owner, group and mode -------------------------------------------------
+
+# A group this user is in besides the primary one: a state file given to it shows whether a rewrite
+# keeps the group (changing the owner itself needs the real root, which no test has).
+OTHER_GROUPS = sorted(g for g in os.getgroups() if g != os.getegid())
+STATE_FILES = ("devices.map", "access.env")
+REWRITES = [("add-device", "iphone"), ("revoke-device", "mac"), ("init", HOST, "47444")]
+
+
+def _logging_chown(box: Sandbox) -> tuple:
+    """A PATH whose chown writes its arguments, one call per line, to a log and then is the real chown."""
+    log = box.root / "chown.log"
+    return log, box.stub_path("chown", f'echo "$*" >> "{log}"\nexec "{CHOWN}" "$@"\n')
+
+
+@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o444])
+def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as_root):
+    """
+    `sudo oura-access.sh add-device` must leave devices.map as readable for its owner as it found
+    it. The old script appended to the file (add-device) or wrote into it (init), which keeps owner,
+    group and mode; the new one replaces the file, so it has to copy them. Old and new side by side,
+    for every command that rewrites a state file.
+    """
+    group = OTHER_GROUPS[0] if OTHER_GROUPS else os.getegid()
+    for which in ("old", "new"):
+        assert both.run(which, "add-device", "mac").returncode == 0
+    if as_root:
+        both.fake_root()
+    log, path = _logging_chown(both)
+    seen, codes = {}, {}
+    for which in ("old", "new"):
+        for name in STATE_FILES:
+            os.chown(both.pki(which) / name, -1, group)
+            (both.pki(which) / name).chmod(mode)
+        seen[which] = [{name: _owner_mode(both.pki(which) / name) for name in STATE_FILES}]
+        codes[which] = []
+        for args in REWRITES:
+            done = both.run(which, *args, PATH=path)
+            codes[which].append(done.returncode)
+            seen[which].append({name: _owner_mode(both.pki(which) / name) for name in STATE_FILES})
+    before = {name: (os.geteuid(), group, oct(mode)) for name in STATE_FILES}
+    # New: every command worked, and owner, group and mode are the same after each of them.
+    assert codes["new"] == [0, 0, 0]
+    assert seen["new"] == [before] * (len(REWRITES) + 1)
+    # Old: add-device appended and init wrote into the file, which keeps owner, group and mode but
+    # fails on a read-only file; revoke-device made a new list with the caller's primary group and
+    # mode 0600, which init then left as it was.
+    assert codes["old"] == ([1, 0, 1] if mode == 0o444 else [0, 0, 0])
+    replaced = dict(before, **{"devices.map": (os.geteuid(), os.getegid(), "0o600")})
+    assert seen["old"] == [before, before, replaced, replaced]
+    # The content is what the old script wrote (the fingerprints differ: each run issues its own).
+    assert [line.split("# ")[1] for line in both.map_lines("new")] == ["iphone"]
+    if mode != 0o444:
+        assert [line.split("# ")[1] for line in both.map_lines("old")] == ["iphone"]
+        assert (both.pki("new") / "access.env").read_bytes() == (both.pki("old") / "access.env").read_bytes()
+    assert (both.pki("new") / "access.env").read_text() == f"HOST={HOST}\nPORT=47444\nBACKEND_PORT=27419\n"
+    assert not _leftovers(both, "new")
+
+    # Owner and group were copied from the file being replaced to the new file, once per rewrite,
+    # and every new file had a name of its own next to the original.
+    calls = log.read_text().splitlines()
+    expected = ["devices.map", "devices.map", "access.env"]
+    assert len(calls) == len(expected)
+    new_names = []
+    for call, name in zip(calls, expected):
+        target = both.pki("new") / name
+        reference, dashes, new_file = call.split(" ")
+        assert reference == f"--reference={target}" and dashes == "--"
+        assert re.fullmatch(re.escape(str(target)) + r"\.tmp\.[A-Za-z0-9]{10}", new_file)
+        new_names.append(new_file)
+    assert len(set(new_names)) == len(new_names)
+
+
+@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
+def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_path, old_files, as_root):
+    fresh = Sandbox(tmp_path)
+    fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
+    fresh.add_tree("old", *old_files)
+    if as_root:
+        fresh.fake_root()
+    log, path = _logging_chown(fresh)
+    for which in ("old", "new"):
+        assert fresh.run(which, "init", HOST, PORT, PATH=path).returncode == 0
+    for name in STATE_FILES:
+        assert _owner_mode(fresh.pki("new") / name) == _owner_mode(fresh.pki("old") / name)
+        assert _owner_mode(fresh.pki("new") / name) == (os.geteuid(), os.getegid(), "0o600")
+    # Nothing to copy an owner from, so no chown at all.
+    assert not log.exists()
+    assert _owner_mode(fresh.pki("new") / "state.lock") == (os.geteuid(), os.getegid(), "0o600")
+    assert (fresh.pki("new") / "state.lock").read_bytes() == b""
+    assert not (fresh.pki("old") / "state.lock").exists()
+
+
+def test_add_app_and_its_rollback_keep_owner_group_and_mode(box):
+    box.set_role("live")
+    group = OTHER_GROUPS[0] if OTHER_GROUPS else os.getegid()
+    target = box.pki("new") / "devices.map"
+    os.chown(target, -1, group)
+    target.chmod(0o644)
+    before = _owner_mode(target)
+    assert before == (os.geteuid(), group, "0o644")
+    assert box.run("new", "add-app", "test1").returncode == 0
+    assert _owner_mode(target) == before and len(box.map_lines("new")) == 1
+    assert box.run("new", "add-app", "test2", FAKE_CLI_ADD="no-bundle").returncode == 1
+    assert _owner_mode(target) == before and len(box.map_lines("new")) == 1
+    assert box.run("new", "revoke-device", "test1").returncode == 0
+    assert _owner_mode(target) == before and box.map_lines("new") == []
+
+
+@pytest.mark.parametrize("broken", ["chown", "chmod"])
+def test_a_state_file_stays_as_it_was_when_its_owner_or_mode_cannot_be_kept(box, broken):
+    original = _three_devices(box)
+    settings = (box.pki("new") / "access.env").read_bytes()
+    (box.pki("new") / "devices.map").chmod(0o644)
+    # Only the copy of owner or mode onto a new state file fails (init also runs `chmod 700`).
+    real = shutil.which(broken)
+    path = box.stub_path(broken, f'case "$1" in --reference=*) exit 1 ;; esac\nexec "{real}" "$@"\n')
+    for args in (("revoke-device", "mac"), ("add-device", "watch"), ("init", HOST, "47444")):
+        done = box.run("new", *args, PATH=path)
+        assert done.returncode == 1 and "left as it was" in done.stderr, args
+        assert (box.pki("new") / "devices.map").read_bytes() == original
+        assert (box.pki("new") / "access.env").read_bytes() == settings
+        assert _mode(box.pki("new") / "devices.map") == 0o644 and not _leftovers(box)
+
+
+# --- One lock around every change of a state file -------------------------------------------------
+
+def test_the_lock_file_is_made_when_an_older_pki_directory_has_none(box):
+    lock = box.pki("new") / "state.lock"
+    lock.unlink()
+    assert box.run("new", "list").returncode == 0 and not lock.exists()   # reading takes no lock
+    assert box.run("new", "add-device", "mac").returncode == 0
+    assert _owner_mode(lock) == (os.geteuid(), os.getegid(), "0o600") and lock.read_bytes() == b""
+    assert box.run("new", "revoke-device", "mac").returncode == 0
+    assert lock.read_bytes() == b"" and box.map_lines("new") == []
+
+
+def test_the_lock_file_is_given_to_the_owner_of_the_pki_directory(box):
+    # Made during a run under sudo the lock file would be root's and the owner could not open it. No
+    # test can be root, so `stat` says here that the lock file is root's, and the script has to answer
+    # with a chown to the owner of the directory before it takes the lock.
+    log, path = _logging_chown(box)
+    lock = box.pki("new") / "state.lock"
+    box.stub_path("stat", f'case "$*" in "-c %u -- {lock}") echo 0 ;; *) exec "{STAT}" "$@" ;; esac\n')
+    assert box.run("new", "add-device", "mac", PATH=path).returncode == 0
+    calls = log.read_text().splitlines()
+    assert calls[0] == f"-- {os.geteuid()} {lock}"
+    assert calls[1].startswith(f"--reference={box.pki('new')}/devices.map -- ")
+    # When that chown fails nothing is changed.
+    original = (box.pki("new") / "devices.map").read_bytes()
+    path = box.stub_path("chown", "exit 1\n")
+    done = box.run("new", "add-device", "iphone", PATH=path)
+    assert done.returncode == 1 and (box.pki("new") / "devices.map").read_bytes() == original
+
+
+def _slow_sync(box: Sandbox, seconds: float = 1.0) -> str:
+    """
+    A PATH whose sync takes a while. The script calls sync on the new file just before it puts it in
+    place, so this keeps a command inside its read-change-replace long enough for another to arrive.
+    """
+    return box.stub_path("sync", f'sleep {seconds}\nexec "{SYNC}" "$@"\n')
+
+
+def _start(box: Sandbox, *args: str, **extra: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [BASH, str(box.script("new")), *args], env=box.env("new", **extra), cwd=str(box.root),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+    )
+
+
+def _finish(procs: list) -> list:
+    try:
+        return [(p.returncode, out, err) for p in procs for out, err in [p.communicate(timeout=120)]]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+def test_add_device_runs_at_the_same_time_lose_no_line(box):
+    path = _slow_sync(box)
+    names = ["mac", "iphone", "ipad"]
+    started = time.monotonic()
+    results = _finish([_start(box, "add-device", name, PATH=path) for name in names])
+    for name, (rc, out, err) in zip(names, results):
+        assert rc == 0 and err == "" and f"Device '{name}' added." in out, (name, err)
+    # They took turns: each waited inside the lock for the slow sync of the ones before it.
+    assert time.monotonic() - started >= 3.0
+    lines = box.map_lines("new")
+    assert sorted(lines) == sorted(
+        f"{_cert_sha1(box.pki('new') / 'devices' / f'{name}.crt')} 1; # {name}" for name in names
+    )
+    assert not _leftovers(box)
+    assert box.run("new", "list").stdout.count("(expires ") == 3
+
+
+@pytest.mark.parametrize("first", ["add-device", "revoke-device"])
+def test_add_device_racing_revoke_device_loses_neither_change(box, first):
+    for name in ("mac", "iphone"):
+        assert box.run("new", "add-device", name).returncode == 0
+    path = _slow_sync(box)
+    commands = [("add-device", "ipad"), ("revoke-device", "mac")]
+    if first == "revoke-device":
+        commands.reverse()
+    procs = [_start(box, *commands[0], PATH=path)]
+    # The first is inside its read-change-replace (its new file exists) when the second starts.
+    deadline = time.monotonic() + 60
+    while not list(box.pki("new").glob("devices.map.tmp.*")):
+        assert procs[0].poll() is None and time.monotonic() < deadline
+        time.sleep(0.01)
+    procs.append(_start(box, *commands[1], PATH=path))
+    for args, (rc, out, err) in zip(commands, _finish(procs)):
+        assert rc == 0 and err == "", (args, err)
+    assert sorted(line.split("# ")[1] for line in box.map_lines("new")) == ["ipad", "iphone"]
+    assert not _leftovers(box)
+    assert not (box.pki("new") / "devices" / "mac.crt").exists()
+
+
+def test_add_app_racing_add_device_and_revoke_device_loses_no_line(box):
+    box.set_role("live")
+    assert box.run("new", "add-device", "mac").returncode == 0
+    path = _slow_sync(box, 0.5)
+    commands = [("add-app", "test1"), ("add-device", "ipad"), ("revoke-device", "mac"), ("add-app", "test2")]
+    for args, (rc, out, err) in zip(commands, _finish([_start(box, *args, PATH=path) for args in commands])):
+        assert rc == 0 and err == "", (args, err)
+    assert sorted(line.split("# ")[1] for line in box.map_lines("new")) == ["ipad", "test1", "test2"]
+    assert not _leftovers(box)
+    assert box.token("test1")["revoked_at"] is None and box.token("test2")["revoked_at"] is None
+
+
+def test_a_state_change_waits_while_another_process_holds_the_lock(box):
+    original = (box.pki("new") / "devices.map").read_bytes()
+    serial = (box.pki("new") / "ca.srl").read_bytes()
+    with open(box.pki("new") / "state.lock") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        proc = _start(box, "add-device", "mac")
+        try:
+            time.sleep(2.0)
+            # The command is still waiting, and it has made nothing yet: no certificate (and so no
+            # serial number taken from ca.srl), no line on the list.
+            assert proc.poll() is None
+            assert not list((box.pki("new") / "devices").glob("mac.*"))
+            assert (box.pki("new") / "ca.srl").read_bytes() == serial
+            assert (box.pki("new") / "devices.map").read_bytes() == original and not _leftovers(box)
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            (rc, out, err), = _finish([proc])
+    assert rc == 0 and err == "" and len(box.map_lines("new")) == 1
+
+
+@pytest.mark.parametrize("command", ["add-device", "add-app", "revoke-device", "init"])
+def test_nothing_is_changed_when_the_lock_cannot_be_had(box, command):
+    box.set_role("live")
+    original = _three_devices(box)
+    settings = (box.pki("new") / "access.env").read_bytes()
+    listing = box.pki_listing("new")
+    args = {"add-device": ("watch",), "add-app": ("test1",), "revoke-device": ("mac",), "init": (HOST, "47444")}
+    # flock ends with 1 when the wait is over and the lock is still somebody else's.
+    done = box.run("new", command, *args[command], PATH=box.stub_path("flock", "exit 1\n"))
+    assert (done.returncode, done.stdout) == (1, "")
+    said = {"add-device": "nothing was changed", "add-app": "nothing was made", "init": "nothing was changed",
+            "revoke-device": "nothing was changed and 'mac' is NOT revoked"}[command]
+    assert done.stderr == (
+        f"error: could not lock {box.pki('new')}/state.lock (waited 30 seconds; is another oura-access.sh running?)\n"
+        f"error: {said}\n"
+    )
+    assert (box.pki("new") / "devices.map").read_bytes() == original
+    assert (box.pki("new") / "access.env").read_bytes() == settings
+    assert box.pki_listing("new") == listing and not _leftovers(box)
+    assert box.tmp_entries() == [] and not box.has_tokens()
+    assert box.ring_calls() == ([LIST] if command == "add-app" else [])
+
+
+def test_the_lock_is_asked_for_with_a_time_limit_on_the_lock_file(box):
+    box.set_role("live")
+    log = box.root / "flock.log"
+    path = box.stub_path(
+        "flock", f'echo "$* $(readlink /proc/self/fd/9)" >> "{log}"\nexec "{shutil.which("flock")}" "$@"\n'
+    )
+    lock = box.pki("new") / "state.lock"
+    # Once per command, also by init, which rewrites two state files and ca.srl under the one lock.
+    for args in (("add-device", "mac"), ("revoke-device", "mac"), ("init", HOST), ("add-app", "test1"),
+                 ("revoke-device", "test1")):
+        assert box.run("new", *args, PATH=path).returncode == 0, args
+        assert log.read_text().splitlines() == [f"-w 30 9 {lock}"]
+        log.unlink()
+    # list reads the list as it is, between two changes: no lock.
+    assert box.run("new", "list", PATH=path).returncode == 0
+    assert not log.exists()
+    # An add-app whose ring command fails takes the lock a second time, to take its line off again.
+    assert box.run("new", "add-app", "test2", PATH=path, FAKE_CLI_ADD="fail").returncode == 1
+    assert log.read_text().splitlines() == [f"-w 30 9 {lock}"] * 2
+
+
+def test_the_ring_command_does_not_inherit_the_lock(box):
+    # The ring command runs after the lock was given back, and without its descriptor: a ring
+    # command that hangs must not keep the owner's other commands waiting.
+    box.set_role("live")
+    mark = box.root / "cli.mark"
+    proc = _start(box, "add-app", "test1", FAKE_CLI_ADD="hang", FAKE_CLI_MARK=str(mark))
+    try:
+        deadline = time.monotonic() + 60
+        while not mark.exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        hung = [c["pid"] for c in box.cli_calls() if c["argv"][3:4] == ["add-device"]]
+        assert len(hung) == 1
+        assert "9" not in os.listdir(f"/proc/{hung[0]}/fd")
+        with open(box.pki("new") / "state.lock") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free: this would raise otherwise
+            fcntl.flock(probe, fcntl.LOCK_UN)
+        assert box.run("new", "add-device", "mac").returncode == 0
+    finally:
+        for c in box.cli_calls():
+            if c["argv"][3:4] == ["add-device"]:
+                try:
+                    os.kill(c["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        (rc, _, err), = _finish([proc])
+    # The ring command died before it made a token: the rollback took the line off again.
+    assert rc == 1 and "add-app did not finish" in err
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["mac"]
+
+
+def test_add_device_runs_at_the_same_time_never_sign_together(box):
+    """
+    openssl reads ca.srl, takes the next serial number and writes it back, for each certificate. Two
+    add-device runs that did that at the same time could issue two certificates with one serial
+    number, or read a ca.srl the other has just emptied. Under the lock they take turns.
+    """
+    log = box.root / "openssl.log"
+    wrapper = box.stubbin / "openssl"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in *" -CAserial "*) ;; *) exec "%(openssl)s" "$@" ;; esac\n'
+        'echo "start $$ $(date +%%s.%%N)" >> "%(log)s"\n'
+        "sleep 0.5\n"
+        '"%(openssl)s" "$@"; rc=$?\n'
+        'echo "end $$ $(date +%%s.%%N)" >> "%(log)s"\n'
+        "exit $rc\n" % {"openssl": OPENSSL, "log": log}
+    )
+    wrapper.chmod(0o755)
+    names = ["mac", "iphone", "ipad", "watch"]
+    results = _finish([_start(box, "add-device", name, OPENSSL=str(wrapper)) for name in names])
+    assert [rc for rc, _, _ in results] == [0] * 4, [err for _, _, err in results]
+    events = [line.split() for line in log.read_text().splitlines()]
+    assert len(events) == 8
+    # Each signing ended before the next one began.
+    assert [kind for kind, _, _ in events] == ["start", "end"] * 4
+    assert all(events[i][1] == events[i + 1][1] for i in range(0, 8, 2))
+    serials = [
+        subprocess.run([OPENSSL, "x509", "-in", str(box.pki("new") / "devices" / f"{name}.crt"), "-noout", "-serial"],
+                       check=True, capture_output=True, text=True).stdout
+        for name in names
+    ]
+    assert len(set(serials)) == 4
+    assert sorted(line.split("# ")[1] for line in box.map_lines("new")) == sorted(names)
+
+
+def test_a_new_file_left_by_a_killed_run_is_removed_by_the_next_rewrite(box):
+    pki = box.pki("new")
+    stale = [pki / "devices.map.tmp.AAAAAAAAAA", pki / "devices.map.tmp.bbbbbbbbbb", pki / "access.env.tmp.CCCCCCCCCC"]
+    kept = [pki / "devices.map.tmp.short", pki / "devices.map.bak", pki / "devices.map.tmp.AAAAAAAAAAA"]
+    for path in stale + kept:
+        path.write_text("left behind\n")
+    assert box.run("new", "add-device", "mac").returncode == 0
+    assert [p.exists() for p in stale] == [False, False, True]
+    assert box.run("new", "init", HOST).returncode == 0
+    assert [p.exists() for p in stale] == [False, False, False]
+    # Only names of exactly the form the script makes are taken for its own.
+    assert all(p.read_text() == "left behind\n" for p in kept)
+    assert len(box.map_lines("new")) == 1
