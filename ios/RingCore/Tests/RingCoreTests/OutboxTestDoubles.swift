@@ -197,7 +197,13 @@ final class RecordingLog: Log, @unchecked Sendable {
     private let lock = NSLock()
     private var _lines: [String] = []
     var lines: [String] { lock.withLock { _lines } }
-    func note(_ category: String, _ message: String) { lock.withLock { _lines.append("\(category): \(message)") } }
+    /// Called after each note, on the noting task (WP5c's cancel-race tests cancel there: right after a reply
+    /// the wizard noted, before it acted on it).
+    var onNote: ((String) -> Void)?
+    func note(_ category: String, _ message: String) {
+        lock.withLock { _lines.append("\(category): \(message)") }
+        onNote?(message)
+    }
     func count(containing text: String) -> Int { lines.filter { $0.contains(text) }.count }
     func clear() { lock.withLock { _lines.removeAll() } }
 }

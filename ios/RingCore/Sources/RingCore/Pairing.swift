@@ -1163,8 +1163,9 @@ public final class PairingFlow: @unchecked Sendable {
         }
         guard p.count == 16, p[0] == 0x2c else {
             log.note("pairing", "\(step.rawValue) nonce request: a reply of \(p.count) bytes, no nonce")
+            // The reply arrived, so it counts even with a cancel pending (A26 §1, §6.2); run then stops for the cancel.
             let n = try wizard(serial, at: step).authNoResult + 1
-            if n < Self.authFailuresToLatch { try updateWizard(serial, at: step) { $0.authNoResult = n } }
+            if n < Self.authFailuresToLatch { try updateWizard(serial, at: step, evenIfCancelled: true) { $0.authNoResult = n } }
             throw noResult(serial, at: step, count: n, failureText: failureText)
         }
         let block: [UInt8]
@@ -1178,7 +1179,12 @@ public final class PairingFlow: @unchecked Sendable {
         let reply = try await exchange(.authenticate(block: block), serial, at: step, accept: { frame in
             frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2e
         })
-        guard case .frame(let frame) = reply else { throw noResult(serial, at: step, count: counted, failureText: failureText) }
+        guard case .frame(let frame) = reply else {
+            // A wait the cancel ended is no result of the ring's (A28 §7.10): nothing more is persisted or
+            // notified; the +1 persisted before the block stays.
+            if Task.isCancelled { throw interrupted }
+            throw noResult(serial, at: step, count: counted, failureText: failureText)
+        }
         let result = frame.payload[1]
         guard result == 0x00 else {
             log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
@@ -1198,10 +1204,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// An authentication without a result, `count` being `auth_no_result` with it (persisted when below 2):
     /// at 2 or more it latches, and the count goes back to 0 in the latch's commit (amendment 28 §6.2).
-    /// A wait that ended because `run`'s task was cancelled is no result of the ring's: the cancel's stop,
-    /// with nothing persisted or notified after it (A28 §7.10); a +1 persisted before the block stays.
     private func noResult(_ serial: String, at step: PairingStep, count: Int, failureText: String) -> Halt {
-        if Task.isCancelled { return interrupted }
         log.note("pairing", "\(step.rawValue) authentication: no result (\(count) in a row)")
         if count >= Self.authFailuresToLatch {
             return latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0)
@@ -1347,8 +1350,10 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// One commit through `StateStore.update`. A `Halt` thrown by `body` passes; any other error stops.
     @discardableResult
-    private func commit(at step: PairingStep, _ body: (inout AppState) throws -> Void) throws -> AppState {
-        try checkNotCancelled()
+    /// `evenIfCancelled`: a record of a ring reply that already arrived, kept with a cancel pending (A28 §7.10
+    /// stops what the wizard does next, not what the ring already said).
+    private func commit(at step: PairingStep, evenIfCancelled: Bool = false, _ body: (inout AppState) throws -> Void) throws -> AppState {
+        if !evenIfCancelled { try checkNotCancelled() }
         do {
             return try state.update(body)
         } catch let halt as Halt {
@@ -1360,8 +1365,9 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// One commit of the wizard's own fields; the wizard must be open for `serial`.
     @discardableResult
-    private func updateWizard(_ serial: String, at step: PairingStep, _ change: (inout WizardState) -> Void) throws -> WizardState {
-        let s = try commit(at: step) { s in
+    private func updateWizard(_ serial: String, at step: PairingStep, evenIfCancelled: Bool = false,
+                              _ change: (inout WizardState) -> Void) throws -> WizardState {
+        let s = try commit(at: step, evenIfCancelled: evenIfCancelled) { s in
             guard var w = s.wizard, w.serial == serial else { throw self.stop(step, "The pairing was closed.") }
             change(&w)
             s.wizard = w
