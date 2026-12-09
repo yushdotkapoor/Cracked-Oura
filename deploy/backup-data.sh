@@ -111,11 +111,17 @@ owner_and_mode() { stat -c '%u %a' -- "$1"; }
 
 # --- 1. Data directory and configuration -------------------------------------------------------
 
-data_dir_raw=$(expand_home "${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}")
-case $data_dir_raw in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
+# A newline is refused in the path as given and as resolved. Command substitution drops newlines at the
+# end, which would name another directory, so the given path is checked before any, and realpath's output
+# is followed by a sentinel x that keeps them.
+data_dir_env=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
+case $data_dir_env in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
+data_dir_raw=$(expand_home "$data_dir_env")
 [ -d "$data_dir_raw" ] || refuse "the data directory $data_dir_raw does not exist (set CRACKED_OURA_DATA_DIR)."
-DATA_DIR=$(realpath -e -- "$data_dir_raw") || refuse "cannot resolve the data directory $data_dir_raw."
-case $DATA_DIR in *$'\n'*) refuse "the data directory path contains a newline; refusing it." ;; esac
+DATA_DIR=$(realpath -e -- "$data_dir_raw" && printf x) || refuse "cannot resolve the data directory $data_dir_raw."
+DATA_DIR=${DATA_DIR%x}
+DATA_DIR=${DATA_DIR%$'\n'}
+case $DATA_DIR in *$'\n'*) refuse "the data directory's real path contains a newline; refusing it." ;; esac
 DB=$DATA_DIR/$DB_NAME
 if [ -L "$DB" ] || [ ! -f "$DB" ]; then
     refuse "no database file at $DB."

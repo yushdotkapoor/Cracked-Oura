@@ -785,13 +785,24 @@ def test_running_through_a_symlink_finds_the_real_repository(scratch, keys):
     assert result.returncode == 2 and "inside the repository" in result.stderr and not created, result.stderr
 
 
-def test_refuses_a_data_directory_path_with_a_newline(scratch, keys):
-    data = scratch.root / "data\nwith-a-newline"
+@pytest.mark.parametrize("name, via_link", [("data\nwith-a-newline", False), ("data\n", False), ("data\n", True)])
+def test_refuses_a_data_directory_path_with_a_newline(scratch, keys, name, via_link):
+    """
+    A newline at the end is the dangerous one: command substitution drops it, and the path without it is
+    another data directory (here the scratch one, set up to back up), which would be backed up instead.
+    It is refused when it is in the path given and when it is in the path a symbolic link resolves to.
+    """
+    data = scratch.root / name
     _make_data_dir(data)
     _write(data / "backup.conf", f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n".encode())
+    given = data
+    if via_link:
+        given = scratch.root / "link-to-data"
+        given.symlink_to(data)
+    scratch.good_conf()
     before = _tree(scratch.root)
-    result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=str(data)))
-    assert result.returncode == 2 and "newline" in result.stderr, result.stderr
+    result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=str(given)))
+    assert result.returncode == 2 and "newline" in result.stderr, (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
 
 
