@@ -90,8 +90,12 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
 - `await gate.enterPairing()` at the start of `PairingFlow.run` and before a
   retry of R16. From the call on no background session starts; it returns
   once no session of any ring runs, and sets the gate in that same step, so a
-  background session never uses a transport while the gate is set.
-  `leavePairing()` at once after R16's session, and on every exit.
+  background session never uses a transport while the gate is set; it
+  returns true then. `leavePairing()` at once after R16's session, and on
+  every exit. Leaving the waiting page cancels the waiting task: the call
+  withdraws its request in one locked step, calls no observer, does not set
+  the gate and returns false, and `run` exits without `leavePairing()` (T G-5
+  rule 8). A task already cancelled gets false at once.
 - `gate.pairingSerial` is the ring whose connection the wizard holds.
   `PairingFlow.run`, and nothing else, calls `gate.setPairingSerial(serial)`
   when it takes the connection (R5, or R13 on a resume) and

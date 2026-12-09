@@ -286,6 +286,77 @@ final class DrainGateTests: XCTestCase {
         }
     }
 
+    /// T G-5 rule 8 (ORDER 4 ruling 4): a waiting `enterPairing()` whose task is cancelled withdraws its
+    /// request in the same locked step, calls no observer and returns false; `pairingWaits` and
+    /// `pairingActive` are false afterwards, and stay so when the session it waited for ends. That session
+    /// is not cut (it may have yielded meanwhile), and a later `enterPairing()` sets the gate as before.
+    func testACancelledWaitingEnterPairingWithdrawsItsRequest() {
+        let w = DrainWorld()
+        w.ring.add(400)
+        w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+        let gate = w.gate
+        let seen = CallList()
+        gate.addObserver { seen.append("\($0)") }
+        let session = start(w)
+        w.sim.runUntil(ms: w.now + 5_000)
+        XCTAssertTrue(gate.sessionRunning(serial: w.serial))
+        let done = ResultBox<Bool>()
+        let task = Task(executorPreference: w.sim.executor) { done.set(await gate.enterPairing()) }
+        w.sim.runUntil(ms: w.now)
+        XCTAssertTrue(gate.pairingWaits)
+        XCTAssertNil(done.value)
+        task.cancel()
+        w.sim.runUntil(ms: w.now)
+        XCTAssertEqual(done.value, false, "returns at the cancel, withdrawn")
+        XCTAssertFalse(gate.pairingWaits)
+        XCTAssertFalse(gate.pairingActive)
+        XCTAssertEqual(seen.all, [], "no observer")
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(session.value, .ok)
+        XCTAssertFalse(gate.sessionRunning(serial: w.serial))
+        XCTAssertFalse(gate.pairingWaits)
+        XCTAssertFalse(gate.pairingActive, "not set when the session ends")
+        XCTAssertEqual(seen.all, [])
+        w.enterPairing()
+        XCTAssertTrue(gate.pairingActive)
+        XCTAssertEqual(seen.all, ["true"])
+        gate.leavePairing()
+        XCTAssertEqual(seen.all, ["true", "false"])
+    }
+
+    /// T G-5 rule 8, the two other cancels: a task already cancelled when it calls `enterPairing()` gets false
+    /// at once, with a session running (it would wait) and with none (it never sets the gate, since its
+    /// caller exits without `leavePairing()`). No request is left and no observer is called.
+    func testACancelledTaskNeverSetsTheGate() {
+        for sessionRuns in [true, false] {
+            let label = sessionRuns ? "a session runs" : "nothing runs"
+            let w = DrainWorld()
+            w.ring.add(400)
+            w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
+            let gate = w.gate
+            let seen = CallList()
+            gate.addObserver { seen.append("\($0)") }
+            if sessionRuns {
+                _ = start(w)
+                w.sim.runUntil(ms: w.now + 5_000)
+            }
+            XCTAssertEqual(gate.sessionRunning(serial: w.serial), sessionRuns, label)
+            let done = ResultBox<Bool>()
+            let task = Task(executorPreference: w.sim.executor) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                done.set(await gate.enterPairing())
+            }
+            w.sim.runUntil(ms: w.now)
+            XCTAssertTrue(task.isCancelled, label)
+            XCTAssertEqual(done.value, false, label)
+            XCTAssertFalse(gate.pairingWaits, label)
+            XCTAssertFalse(gate.pairingActive, label)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertFalse(gate.pairingActive, label)
+            XCTAssertEqual(seen.all, [], label)
+        }
+    }
+
     /// A retry of R16 calls `enterPairing()` again after `leavePairing()`: it waits for a background
     /// session that started in between, then the wizard's session runs.
     func testARetryOfR16WaitsForABackgroundSession() {

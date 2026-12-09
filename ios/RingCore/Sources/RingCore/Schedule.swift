@@ -139,12 +139,23 @@ public final class SessionGate: @unchecked Sendable {
     private var serialInPairing: String?
     private var requests = 0
     private var running: Set<String> = []
-    /// `enterPairing()` calls waiting for the running sessions to end.
-    private var idleWaiters: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = []
+    /// `enterPairing()` calls waiting for the running sessions to end, by call.
+    private var waiters: [Int: CheckedContinuation<Wake, Never>] = [:]
+    private var nextWaiter = 0
     private var observers: [Int: @Sendable (Bool) -> Void] = [:]
     private var nextObserver = 0
 
     public init() {}
+
+    /// What a waiting `enterPairing()` is woken with.
+    private enum Wake: Sendable {
+        /// The last running session ended: look again (a session of the wizard may have started).
+        case look
+        /// The call's task was cancelled: its request is withdrawn (T G-5 rule 8).
+        case withdrawn
+        /// The gate is set; these observers are to be told.
+        case set([@Sendable (Bool) -> Void])
+    }
 
     /// True while the gate is set.
     public var pairingActive: Bool { lock.withLock { active } }
@@ -166,32 +177,60 @@ public final class SessionGate: @unchecked Sendable {
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
 
-    /// Sets the gate once no session runs, and returns then. From the call on no new background session
-    /// starts; a session already running is not interrupted and ends by the drain table's own rules. When
-    /// the gate is set the observers are told (`true`) before this returns, so the app cancels every pending
-    /// connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by a retry of
-    /// R16. It waits for the sessions of every ring (amendment 17 G-5 rule 2).
-    public func enterPairing() async {
-        lock.withLock { requests += 1 }
+    /// Sets the gate once no session runs, and returns true then. From the call on no new background
+    /// session starts; a session already running is not interrupted and ends by the drain table's own
+    /// rules. When the gate is set the observers are told (`true`) before this returns, so the app cancels
+    /// every pending connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by
+    /// a retry of R16. It waits for the sessions of every ring (amendment 17 G-5 rule 2).
+    ///
+    /// T G-5 rule 8: when the calling task is cancelled while this waits (or before it is called), the
+    /// request is withdrawn in the same locked step, no observer is called, the gate is not set, and this
+    /// returns false: `run` then exits without `leavePairing()`. A task cancelled after the gate was set
+    /// gets true and holds the gate, which its exit path leaves as usual.
+    @discardableResult
+    public func enterPairing() async -> Bool {
+        let id: Int = lock.withLock {
+            requests += 1
+            nextWaiter += 1
+            return nextWaiter
+        }
         while true {
-            // Nil: woken because the last session ended; look again (a session of the wizard may run).
-            let set = await withCheckedContinuation { (continuation: CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>) in
-                let toTell: [@Sendable (Bool) -> Void]? = lock.withLock {
-                    guard running.isEmpty else {
-                        idleWaiters.append(continuation)
-                        return nil
+            let wake: Wake = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Wake, Never>) in
+                    let now: Wake? = lock.withLock {
+                        if Task.isCancelled {
+                            requests -= 1
+                            return .withdrawn
+                        }
+                        guard running.isEmpty else {
+                            waiters[id] = continuation
+                            return nil
+                        }
+                        // The request ends and the gate is set in one step, so no session starts in between.
+                        requests -= 1
+                        guard !active else { return .set([]) }
+                        active = true
+                        return .set(observers.sorted { $0.key < $1.key }.map(\.value))
                     }
-                    // The request ends and the gate is set in one step, so no session starts in between.
-                    requests -= 1
-                    guard !active else { return [] }
-                    active = true
-                    return observers.sorted { $0.key < $1.key }.map(\.value)
+                    if let now { continuation.resume(returning: now) }
                 }
-                if let toTell { continuation.resume(returning: toTell) }
+            } onCancel: {
+                // Withdraws a registered wait; one not yet registered sees `Task.isCancelled` above.
+                let continuation: CheckedContinuation<Wake, Never>? = lock.withLock {
+                    guard let continuation = waiters.removeValue(forKey: id) else { return nil }
+                    requests -= 1
+                    return continuation
+                }
+                continuation?.resume(returning: .withdrawn)
             }
-            if let set {
-                for observer in set { observer(true) }
-                return
+            switch wake {
+            case .look:
+                continue
+            case .withdrawn:
+                return false
+            case .set(let toTell):
+                for observer in toTell { observer(true) }
+                return true
             }
         }
     }
@@ -245,12 +284,12 @@ public final class SessionGate: @unchecked Sendable {
 
     /// END of a session that `beginSession` started; wakes `enterPairing()` when none runs.
     func endSession(serial: String) {
-        let waiting: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = lock.withLock {
+        let waiting: [CheckedContinuation<Wake, Never>] = lock.withLock {
             running.remove(serial)
             guard running.isEmpty else { return [] }
-            defer { idleWaiters = [] }
-            return idleWaiters
+            defer { waiters = [:] }
+            return Array(waiters.values)
         }
-        for continuation in waiting { continuation.resume(returning: nil) }
+        for continuation in waiting { continuation.resume(returning: .look) }
     }
 }
