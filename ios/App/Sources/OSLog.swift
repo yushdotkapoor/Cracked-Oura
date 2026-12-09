@@ -45,15 +45,16 @@
 //          capitals (`centralManagerIsScanning`) and a path whose last 22 characters end so and hold a
 //          digit (`/api/v2/ring/upload-pending`) are replaced as well.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
-//      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
-//      the closing quote or, when there is none, the end of the line. Also such a literal escaped once more,
-//      as JSON or a debug description writes it, each backslash doubled and `"` written `\"`
-//      (`b'\\x96\\'...'`, `b\"\\x96...\"`): `\\xHH` is its escape. Literals are looked for first, over
-//      the whole message, and the other rules work on the stretches between them, so no other rule takes
-//      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in
-//      rule 4, counting from its closing quote or up to its `b`, and with rule 4's lead before them) go
-//      with it, however few: `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and `D1\x02(b'\x01'`
-//      becomes `<redacted>(b'<redacted>'`.
+//      `\x` escape or 8 or more characters (a literal of 8 bytes has at least 8, so a key of printable
+//      bytes goes too): all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` and `b'5I_?iu+~wgzUANe}'`
+//      become `b'<redacted>'`), up to the closing quote or, when there is none, the end of the line.
+//      Also such a literal escaped once more, as JSON or a debug description writes it, each backslash
+//      doubled and `"` written `\"` (`b'\\x96\\'...'`, `b\"\\x96...\"`): `\\xHH` is its escape. Literals
+//      are looked for first, over the whole message, and the other rules work on the stretches between
+//      them, so no other rule takes a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes
+//      linked to a literal (as in rule 4, counting from its closing quote or up to its `b`, and with rule
+//      4's lead before them) go with it, however few: `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and
+//      `D1\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
 // Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few;
 // and when it ends on a letter or digit inside a base64 run, so is the rest of the run with its padding
 // (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). So an IP address with a port
@@ -76,14 +77,14 @@
 // or of 8 to 15 that is all digits (`1803080010`) or all letters; a lone decimal number of up to 15
 // digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame whose three two-digit bytes read as
 // a time of day (`12:34:56`); outside a bytes literal, two escapes or fewer (`\x24\x10`), and escapes four
-// characters or more apart or on separate lines (`\x2fABCD\x11`); a bytes literal without a `\x` escape
-// (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case word (`peripheralIdentifierChanged`);
-// base64 that does not start a word or that rule 6 does not take, which leaves a 16-byte key in base64
-// standing only when it is glued to a letter or digit and (a) does not take the run: glued before it, with
-// no padding, no digit and fewer than three capitals (`v2key<key>`, about one key in a million); glued
-// after it, with no padding, sign or digit and letters that read as camel case, or no capital or no small
-// letter (`<key>x`, about one key in 5,600), standard or URL-safe; a key written as a UUID that reads as
-// version 4 (one key in 64), kept as the app's ids are; octal or `\u{}` escapes; and any encoding not listed.
+// characters or more apart or on separate lines (`\x2fABCD\x11`); a camel-case word
+// (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take, which
+// leaves a 16-byte key in base64 standing only when it is glued to a letter or digit and (a) does not take
+// the run: glued before it, with no padding, no digit and fewer than three capitals (`v2key<key>`, about
+// one key in a million); glued after it, with no padding, sign or digit and letters that read as camel
+// case, or no capital or no small letter (`<key>x`, about one key in 5,600), standard or URL-safe; a key
+// written as a UUID that reads as version 4 (one key in 64), kept as the app's ids are; octal or `\u{}`
+// escapes; and any encoding not listed.
 
 import RingCore
 
@@ -506,8 +507,9 @@ public enum LogScrubber {
         return found
     }
 
-    /// Rule 7: a Python bytes literal at `start` whose inside holds a `\x` escape, as where its inside
-    /// starts and where it ends (at the closing quote, a line break or the end of the message).
+    /// Rule 7: a Python bytes literal at `start` whose inside holds a `\x` escape or 8 or more characters,
+    /// as where its inside starts and where it ends (at the closing quote, a line break or the end of the
+    /// message).
     private static func bytesLiteral(_ bytes: [UInt8], at start: Int) -> (inside: Int, end: Int)? {
         guard start + 1 < bytes.count, bytes[start] == 0x62 || bytes[start] == 0x42, startsWord(bytes, start)
         else { return nil }
@@ -543,7 +545,8 @@ public enum LogScrubber {
             }
             end += 1
         }
-        return escaped ? (escapedQuote ? start + 3 : start + 2, end) : nil
+        let inside = escapedQuote ? start + 3 : start + 2
+        return escaped || end - inside >= 8 ? (inside, end) : nil
     }
 
     /// Rule 5: 8 to 15 hex digits as a word of their own, with a digit and a letter among them.

@@ -231,15 +231,65 @@ final class OSLogTests: XCTestCase {
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
-        // Without a `\x` escape a literal is ordinary text: a doubled backslash is a backslash.
+        // Without a `\x` escape a literal of up to 7 characters is ordinary text: a doubled backslash is a
+        // backslash. (8 or more go, `testABytesLiteralOfEightBytesOrMoreGoesWithoutAnEscape`.)
         for line in [#"got b'hello' ok"#, "got b'' ok", #"path b'C:\\x' ok"#, #"got b'a\nb\tc' ok"#,
-                     #"got rb'\x96' ok"#, #"it's b' and b" ok"#] {
+                     #"got rb'\x96' ok"#, #"it's b' or b""#] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
         // Across the cut at 500 bytes (the line has 503).
         let long = String(repeating: "y ", count: 240) + #"b'\x96\x8b\x14+h9D1' ok"#
         XCTAssertEqual(long.utf8.count, 503)
         XCTAssertEqual(LogScrubber.scrub(long), String(repeating: "y ", count: 240) + "b'<redacted>' ok")
+    }
+
+    // MARK: Rule 7 without an escape (round 3 major: a key of 16 printable bytes passed whole)
+
+    func testABytesLiteralOfEightBytesOrMoreGoesWithoutAnEscape() {
+        for (line, expected) in [
+            // The reviewer's, and the same literal plain, in a list and as a dict key.
+            ("18:25:48 key (b'5I_?iu+~wgzUANe}',) 18:25:49", "18:25:48 key (b'<redacted>',) 18:25:49"),
+            ("key b'5I_?iu+~wgzUANe}' ok", "key b'<redacted>' ok"),
+            ("got [b'5I_?iu+~wgzUANe}']", "got [b'<redacted>']"),
+            ("{b'5I_?iu+~wgzUANe}': 1}", "{b'<redacted>': 1}"),
+            // Python's other quote, an escaped quote and a backslash inside; the JSON form.
+            (#"key b"it's 5I_?iu+~" ok"#, #"key b"<redacted>" ok"#),
+            (#"key b'\'\\5I_?iu+~' ok"#, "key b'<redacted>' ok"),
+            (#"{"k":"b\"5I_?iu+~wgzUANe}\""}"#, #"{"k":"b\"<redacted>\""}"#),
+            // At the bound: 8 characters go, 7 stay; with no closing quote, up to the end of the line.
+            ("got b'abcdefgh' ok", "got b'<redacted>' ok"),
+            ("got b'abcdefg' ok", "got b'abcdefg' ok"),
+            ("got b'abcdefgh\nnext", "got b'<redacted> next"),
+            ("got b'abcdefg\nnext", "got b'abcdefg next"),
+            // With no escape to show whether the literal is escaped once more, a quote after a doubled
+            // backslash may be an escaped quote (`\\'`), so it does not close: up to the end of the line.
+            (#"key b'ab\\' ok"#, "key b'<redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys of printable bytes each run, in each form.
+        var random = SplitMix(state: 0x5eed_9a1e_b17e_0007)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(0x20 + random.next() % 95) }
+            let (literal, quote) = pythonRepr(key)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (line, expected) in [(literal, redacted), ("(" + literal + ",)", "(" + redacted + ",)"),
+                                     ("[" + literal + "]", "[" + redacted + "]"),
+                                     ("{" + literal + ": 1}", "{" + redacted + ": 1}")] {
+                // A key that ends in a backslash ends its literal so, and the rest of the line goes too.
+                let toTheEnd = line.components(separatedBy: literal)[0] + "b" + quote + "<redacted>"
+                for prefix in ["key ", "18:25:48 key ", ""] {
+                    let out = LogScrubber.scrub(prefix + line + " ok")
+                    if out == prefix + expected + " ok"
+                        || (literal.hasSuffix(#"\\"# + quote) && out == prefix + toTheEnd) { continue }
+                    failures += 1
+                    if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line + " ok"))" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
     }
 
     // MARK: Rule 7 before any other rule (finding F1: rule 4 took `(b'` and left the tail)
