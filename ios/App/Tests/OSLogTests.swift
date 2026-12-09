@@ -475,6 +475,11 @@ final class OSLogTests: XCTestCase {
             (#"{"key":"\/WXeZqOh\/DovYwbfae6fDf=="}"#, #"{"key":"<redacted>"}"#),
             ("GET /x?k=" + query + "&y=1 HTTP/1.1", "GET /x?k=<redacted>&y=1 HTTP/1.1"),
             ("GET /x?k=" + query.lowercased() + "&y=1", "GET /x?k=<redacted>&y=1"),
+            // Padding is all that makes (a) take this run (no digit or sign, letters that read as camel
+            // case), in either case as a URL writes it (round 3 survivor R24); without it the run stays.
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv%3d%3d&y=1", "GET /x?k=<redacted>&y=1"),
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv%3D%3D&y=1", "GET /x?k=<redacted>&y=1"),
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv&y=1", "GET /x?k=AbcdEfghIjklMnopQrstUv&y=1"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
