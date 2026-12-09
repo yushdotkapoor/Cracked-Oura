@@ -81,46 +81,20 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             notifier: LocalNotifier(), log: SystemLog(),
             appInfo: (app: version, os: "iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", model: model),
             central: BLECentral.shared,
-            runTime: { RunTime.begin() })
+            runTime: { await RunTime.begin(UIApplication.shared) })
     }
 }
 
-/// One `beginBackgroundTask`, ended once: by the session's end or by its expiry. Both calls are made on the
-/// main queue (UIApplication is main-actor isolated); an end that comes before the begin ran ends it there.
-final class RunTime: @unchecked Sendable {
-    private let lock = NSLock()
-    private var id = UIBackgroundTaskIdentifier.invalid
-    private var ended = false
-
-    static func begin() -> @Sendable () -> Void {
-        let task = RunTime()
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                let id = UIApplication.shared.beginBackgroundTask(withName: "ring sync") { task.end() }
-                if !task.started(id) { UIApplication.shared.endBackgroundTask(id) }
-            }
-        }
-        return { task.end() }
+/// The background task calls of `RunTime` (BackgroundCoordinator.swift), which awaits the begin on the main
+/// actor before the session starts and ends the task once, by the session's end or by this expiry.
+extension UIApplication: BackgroundTaskCalls {
+    public func beginTask(expiry: @escaping @MainActor @Sendable () -> Void) -> Int {
+        beginBackgroundTask(withName: "ring sync") { MainActor.assumeIsolated { expiry() } }.rawValue
     }
 
-    private func started(_ begun: UIBackgroundTaskIdentifier) -> Bool {
-        lock.withLock {
-            guard !ended else { return false }
-            id = begun
-            return true
-        }
-    }
-
-    func end() {
-        let ending: UIBackgroundTaskIdentifier = lock.withLock {
-            ended = true
-            defer { id = .invalid }
-            return id
-        }
-        guard ending != .invalid else { return }
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(ending) }
-        }
+    public func endTask(_ id: Int) {
+        let task = UIBackgroundTaskIdentifier(rawValue: id)
+        if task != .invalid { endBackgroundTask(task) }
     }
 }
 

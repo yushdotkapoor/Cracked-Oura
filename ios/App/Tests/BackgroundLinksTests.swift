@@ -106,8 +106,8 @@ final class BackgroundLinksTests: XCTestCase {
         XCTAssertTrue(s.world.log.lines.contains { $0.contains("the link is busy") })
     }
 
-    /// The release step's cancel of a connection nobody took: the link is dropped, and a new pending
-    /// connect waits for that drop instead of finding the link busy.
+    /// The release step's cancel of a connection nobody took: the link is dropped before `cancel` returns,
+    /// so a new pending connect finds it free instead of busy.
     func testCancellingAnUntakenConnectionDropsItAndARearmFollows() async throws {
         let w = try W()
         let driver = FakeDriver()
@@ -118,14 +118,38 @@ final class BackgroundLinksTests: XCTestCase {
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
         links.cancel(serial: "RINGA")
         XCTAssertEqual(links.connected, [])
+        XCTAssertEqual(driver.cancels, 1, "dropped before cancel returned")
         links.arm(serial: "RINGA", peripheralId: Self.ringA)
         await waitUntil("a second attempt") { driver.starts.count == 2 }
-        XCTAssertEqual(driver.cancels, 1, "the first link was dropped before the second attempt")
+        XCTAssertEqual(driver.cancels, 1)
         XCTAssertEqual(links.pending, ["RINGA"])
+        XCTAssertFalse(w.log.lines.contains { $0.contains("busy") })
+    }
+
+    /// Rule 4 and the release step leave a link a session or the wizard took: `cancel` does not end it.
+    func testCancellingATakenLinkLeavesIt() async throws {
+        let w = try W()
+        let driver = FakeDriver()
+        let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)
+        let transport = links.transport(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        await waitUntil("the driver to start") { driver.starts.count == 1 }
+        driver.emit(.ready(peripheralId: Self.ringA))
+        await waitUntil("the link to be up") { links.connected == ["RINGA"] }
+        try await transport.connect()   // the session takes the armed link
+        XCTAssertEqual(transport.current, .taken)
+        links.cancel(serial: "RINGA")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(transport.current, .taken)
+        XCTAssertEqual(links.connected, ["RINGA"])
+        XCTAssertEqual(driver.cancels, 0, "the taken link was not ended")
+        await transport.disconnect()
+        XCTAssertEqual(driver.cancels, 1)
     }
 
     /// A link that is lost while its owner does not call `disconnect()` (the wizard after a lost link)
-    /// stops counting as connected, so it does not block the next arming.
+    /// stops counting as connected at once, so it does not block the next arming; and the end of that old
+    /// link does not touch the next one.
     func testALostLinkStopsCountingAsConnected() async throws {
         let w = try W()
         let driver = FakeDriver()
@@ -139,15 +163,24 @@ final class BackgroundLinksTests: XCTestCase {
         let reader = Task { for await _ in transport.notifications() {} }
         driver.emit(.value([1]))
         driver.emit(.disconnected)
-        await waitUntil("the link to count as gone") { links.connected.isEmpty }
+        XCTAssertEqual(links.connected, [], "gone at once")
         _ = try await value(of: reader)
+
+        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        await waitUntil("the next attempt") { driver.starts.count == 2 }
+        driver.emit(.ready(peripheralId: Self.ringA))
+        await waitUntil("the next link to be up") { links.connected == ["RINGA"] }
+        driver.emit(.disconnected, attempt: driver.starts[0].attempt)   // a late event of the old link
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(links.connected, ["RINGA"], "the old link's end left the new one")
+        XCTAssertEqual(transport.current, .armed)
     }
 
     // MARK: AppServices: one CredentialStore, one Uploader
 
-    private func parts(_ w: W) -> AppServices.Parts {
+    private func parts(_ w: W, keychain: InMemoryKeychain = InMemoryKeychain()) -> AppServices.Parts {
         AppServices.Parts(
-            files: w.files, directory: w.files.root, keychain: KeychainStore(backend: InMemoryKeychain()),
+            files: w.files, directory: w.files.root, keychain: KeychainStore(backend: keychain),
             accounts: InMemoryKeychain(), identities: FakeIdentityKeychain(), connections: FakeConnections(nil),
             cipher: AESCipher(), digest: CryptoKitDigest(), clock: w.clock, zone: TestZone(), ids: SystemIDSource(),
             notifier: SilentNotifier(), log: w.log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
@@ -187,6 +220,22 @@ final class BackgroundLinksTests: XCTestCase {
         }
         XCTAssertEqual(found.sorted(), ["BackgroundCoordinator.swift: CredentialStore",
                                         "BackgroundCoordinator.swift: Uploader"])
+    }
+
+    /// The launch ends with an upload pass for what the outbox still holds: the pass asks the Keychain for
+    /// the server's credentials (none here, so nothing is sent).
+    func testLaunchStartsAnUploadPassForWhatTheOutboxHolds() async throws {
+        let w = try W()
+        let keychain = InMemoryKeychain()
+        let services = AppServices(parts(w, keychain: keychain))
+        try services.state.update(sealing: [(id: "b1", body: [1])]) { state in
+            state.outbox.append(OutboxEntry(batchId: "b1", serial: "RINGA", file: "b1.orb", attempts: 0, nextTryMs: 0,
+                                            fetchedAtMs: 0, ownClockRecords: 0, tzAtMs: []))
+        }
+        let asked = keychain.calls.count
+        services.launch()
+        await waitUntil("the launch's upload pass") { keychain.calls.count > asked }
+        XCTAssertEqual(try services.state.read().outbox.map(\.batchId), ["b1"], "the launch rules kept the batch")
     }
 
     func testServicesWireOneStoreOneUploaderAndOneEnginePerRing() async throws {

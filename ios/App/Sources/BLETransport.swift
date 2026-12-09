@@ -303,6 +303,12 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     }
 
     public func connect() async throws {
+        _ = try await connectAttempt()
+    }
+
+    /// `connect()`, returning the number of the attempt it made, so that its maker can end that attempt
+    /// only (`disconnect(attempt:)`) and tell whether it still holds the link (`currentAttempt`; WP6d).
+    func connectAttempt() async throws -> UInt64 {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
             guard case .idle = phase else { throw BLEError.busy }
             attempt = try central.claim(self)
@@ -342,11 +348,20 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             self.end(attempt: started.attempt, error: CancellationError())
         }
         log?.note("ble", "ready")
+        return started.attempt
     }
 
     public func disconnect() async {
         end(attempt: nil, error: BLEError.linkLost)
     }
+
+    /// Ends `attempt` if it is still the current one; a later connection is left alone (WP6d).
+    func disconnect(attempt: UInt64) {
+        end(attempt: attempt, error: BLEError.linkLost)
+    }
+
+    /// The attempt that holds the link now; 0 when none (WP6d).
+    var currentAttempt: UInt64 { lock.withLock { attempt } }
 
     public func write(_ bytes: [UInt8]) async throws {
         try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in

@@ -371,6 +371,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
             try w.addRing("RINGA", ok: false)
             w.coordinator.start()
             XCTAssertEqual(w.links.pending, ["RINGA"])
+            let before = try w.ring("RINGA")
             if cause == "drain pause" {
                 try w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
             } else {
@@ -382,6 +383,9 @@ final class BackgroundCoordinatorTests: XCTestCase {
             XCTAssertEqual(w.counters.sessionsSkipped, 1, cause)
             XCTAssertEqual(w.links.events, ["arm RINGA", "cancel RINGA"], "\(cause): cancelled and not re-armed at once")
             XCTAssertEqual(w.links.transport("RINGA").calls, ["disconnect"], "\(cause): the START row's one disconnect")
+            let after = try w.ring("RINGA")
+            XCTAssertEqual(after.retryStep, before.retryStep, "\(cause): a skip steps no back-off (a1 G5-1)")
+            XCTAssertEqual(after.nextAttemptMs, before.nextAttemptMs, cause)
         }
     }
 
@@ -489,11 +493,65 @@ final class BackgroundCoordinatorTests: XCTestCase {
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin", "session RINGA", "retry RINGA", "end"])
 
-        // Not after a skipped session.
-        session.skip = true
+        // After a failed session too (C3-G5: "after each session"), but not after a skipped one.
+        session.outcome = .error(reason: "test")
+        w.links.raceConnect("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(order.all.suffix(4), ["begin", "session RINGA", "retry RINGA", "end"])
+        session.outcome = .skipped(.gateHeld)
         w.links.raceConnect("RINGA")
         await coordinator.idle()
         XCTAssertEqual(order.all.suffix(3), ["begin", "session RINGA", "end"])
+    }
+
+    /// Review finding 3: the background task has begun before the session starts, even when the main actor
+    /// (where UIKit's begin runs) is busy when the ring connects; it is ended once, after `retryPending`.
+    func testTheSessionStartsOnlyOnceItsBackgroundTaskHasBegun() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let order = CallList()
+        let calls = await FakeTaskCalls(order: order)
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
+            sessions: { _ in OrderedSession(order: order) }, runTime: { await RunTime.begin(calls) },
+            retryPending: { serial in order.add("retry \(serial)") }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+
+        let mainBusy = DispatchSemaphore(value: 0), freeMain = DispatchSemaphore(value: 0)
+        Task { @MainActor in
+            mainBusy.signal()
+            _ = freeMain.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(mainBusy.wait(timeout: .now() + 5), .success)
+        w.links.seen("RINGA")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(order.all, [], "nothing runs before the background task has begun")
+        freeMain.signal()
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "end 1"])
+    }
+
+    /// Expiry ends the task at once, on the main actor; the session's end later does not end it again.
+    func testAnExpiredBackgroundTaskIsEndedOnce() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let order = CallList()
+        let calls = await FakeTaskCalls(order: order)
+        let session = HoldFirstSession()
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
+            runTime: { await RunTime.begin(calls) }, retryPending: { serial in order.add("retry \(serial)") },
+            wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await waitUntil("the session to run") { session.isHeld }
+        await calls.expire()
+        XCTAssertEqual(order.all, ["begin 1", "end 1"])
+        session.release()
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin 1", "end 1", "retry RINGA"])
     }
 
     func testStartRegistersOneObserver() async throws {
@@ -527,6 +585,27 @@ final class CountingUploads: BatchUploading, @unchecked Sendable {
     }
 }
 
+/// UIApplication's background task calls, recorded.
+@MainActor final class FakeTaskCalls: BackgroundTaskCalls {
+    let order: CallList
+    private var last = 0
+    private var expiries: [Int: @MainActor @Sendable () -> Void] = [:]
+
+    init(order: CallList) { self.order = order }
+
+    func beginTask(expiry: @escaping @MainActor @Sendable () -> Void) -> Int {
+        last += 1
+        expiries[last] = expiry
+        order.add("begin \(last)")
+        return last
+    }
+
+    func endTask(_ id: Int) { order.add("end \(id)") }
+
+    /// The system's expiry of every task begun so far.
+    func expire() { expiries.values.forEach { $0() } }
+}
+
 final class CallList: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String] = []
@@ -537,17 +616,17 @@ final class CallList: @unchecked Sendable {
 final class OrderedSession: RingSession, @unchecked Sendable {
     let order: CallList
     private let lock = NSLock()
-    private var _skip = false
-    var skip: Bool {
-        get { lock.withLock { _skip } }
-        set { lock.withLock { _skip = newValue } }
+    private var _outcome = SessionOutcome.ok
+    var outcome: SessionOutcome {
+        get { lock.withLock { _outcome } }
+        set { lock.withLock { _outcome = newValue } }
     }
 
     init(order: CallList) { self.order = order }
 
     func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
         order.add("session \(serial)")
-        return skip ? .skipped(.gateHeld) : .ok
+        return outcome
     }
 }
 

@@ -78,7 +78,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let clock: RingClock
     private let log: Log
     private let wake: Wake
-    private let runTime: @Sendable () -> @Sendable () -> Void
+    private let runTime: @Sendable () async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
     /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
     private let lock = NSLock()
@@ -92,12 +92,12 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private var nextTask = 0
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
-    /// `runTime` begins a background task and returns its end (UIApplication's `beginBackgroundTask`).
+    /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`).
     /// `retryPending` is `PairingFlow.retryPending` (R11 and R15 retries), run after each session that was
     /// not skipped. `wake` defaults to a task sleeping on `clock`.
     public init(state: StateStore, gate: SessionGate, links: RingLinks, clock: RingClock, log: Log,
                 sessions: @escaping @Sendable (String) -> RingSession?,
-                runTime: @escaping @Sendable () -> @Sendable () -> Void = { {} },
+                runTime: @escaping @Sendable () async -> @Sendable () async -> Void = { {} },
                 retryPending: @escaping @Sendable (String) async -> Void = { _ in },
                 wake: Wake? = nil) {
         self.state = state
@@ -184,12 +184,16 @@ public final class BackgroundCoordinator: @unchecked Sendable {
 
     // MARK: Rules
 
+    /// One session and its `retryPending`, inside a background task that has begun before the session
+    /// starts (C3-G5; WP6d review finding 3) and is ended after both, whatever the outcome.
     private func session(_ serial: String, task id: Int) async {
-        let endRunTime = runTime()
-        defer {
-            lock.withLock { tasks[id] = nil }
-            endRunTime()
-        }
+        let endRunTime = await runTime()
+        await runOnce(serial)
+        await endRunTime()
+        lock.withLock { tasks[id] = nil }
+    }
+
+    private func runOnce(_ serial: String) async {
         let outcome = await sessions(serial)?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
         let cancelled: Bool = lock.withLock {
             inFlight[serial, default: 1] -= 1
@@ -237,14 +241,25 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         for serial in state.rings.keys.sorted() { arm(serial, state) }
     }
 
-    /// Under the lock: rule 3 for one ring.
+    /// Under the lock: rule 3 for one ring. The gate changes under its own lock, not this one, so its half
+    /// of rule 3 is read again once the connect is armed: a wait, a pairing or a session that began in
+    /// between withdraws it at once, and it never counts as armed (WP6d review finding 1).
     private func arm(_ serial: String, _ state: AppState) {
-        guard !gate.pairingActive, !gate.pairingWaits, Schedule.due(state, serial: serial, nowMs: clock.nowMs()),
-              !gate.sessionRunning(serial: serial), inFlight[serial] == nil, let ring = state.rings[serial],
+        guard gateAllows(serial), Schedule.due(state, serial: serial, nowMs: clock.nowMs()),
+              inFlight[serial] == nil, let ring = state.rings[serial],
               !links.pending.contains(serial), !links.connected.contains(serial) else { return }
         links.arm(serial: serial, peripheralId: ring.peripheralId)
+        guard gateAllows(serial) else {
+            links.cancel(serial: serial)
+            log.note("background", "connect withdrawn: the gate changed while it was armed")
+            return
+        }
         counters.armed += 1
         log.note("background", "armed a connect")
+    }
+
+    private func gateAllows(_ serial: String) -> Bool {
+        !gate.pairingActive && !gate.pairingWaits && !gate.sessionRunning(serial: serial)
     }
 
     /// Under the lock: once at the ring's `next_attempt_ms`, if that is still to come, re-check rule 3 for
@@ -277,46 +292,96 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 }
 
+// MARK: - The background task around a session
+
+/// UIApplication's `beginBackgroundTask` and `endBackgroundTask` (AppDelegate), main-actor bound as UIKit is.
+@MainActor public protocol BackgroundTaskCalls: AnyObject, Sendable {
+    /// Begins a background task and returns its identifier. `expiry` runs on the main actor if the task's
+    /// time runs out before it is ended.
+    func beginTask(expiry: @escaping @MainActor @Sendable () -> Void) -> Int
+    func endTask(_ id: Int)
+}
+
+/// One background task around one session (C3-G5: the session runs "inside beginBackgroundTask"). `begin`
+/// returns once the task has begun on the main actor, so before the session starts; it is ended once, by
+/// the session's end or by its expiry, whichever comes first.
+@MainActor public final class RunTime {
+    private let calls: BackgroundTaskCalls
+    /// Nil once ended.
+    private var id: Int?
+
+    private init(_ calls: BackgroundTaskCalls) { self.calls = calls }
+
+    /// Begins the task and returns its end.
+    public nonisolated static func begin(_ calls: BackgroundTaskCalls) async -> @Sendable () async -> Void {
+        let task = await MainActor.run { () -> RunTime in
+            let task = RunTime(calls)
+            task.id = calls.beginTask { task.end() }
+            return task
+        }
+        return { await task.end() }
+    }
+
+    func end() {
+        guard let id else { return }
+        self.id = nil
+        calls.endTask(id)
+    }
+}
+
 // MARK: - The links over Bluetooth
 
 /// One ring's transport as the app hands it to the ring's `DrainEngine` (and `PairingFlow`): the ring's
 /// `BLETransport` plus the pending connect the coordinator arms on it. The pending connect is the
 /// transport's own `connect()`, which CoreBluetooth keeps pending until the ring is in range. The connection
 /// it makes goes to the first `connect()` after it, which then returns at once.
+///
+/// Every cleanup here ends the base's attempt that made the link it cleans up, never the base's current one
+/// (WP6d review finding 2): a late pending connect cannot end a link the wizard or a session made since.
 public final class LinkedTransport: RingTransport, @unchecked Sendable {
     enum Phase: Equatable { case idle, pending, armed, taken }
 
     let base: BLETransport
     private let log: Log
     private let lock = NSLock()
-    // All below is guarded by `lock`.
+    // All below is guarded by `lock`. Lock order: this one, then the base's.
     private var phase = Phase.idle
-    /// Moves on with every change of link, so that a late result of an old one changes nothing.
+    /// Moves on with every change of owner, so that a pending connect that completes late knows it was
+    /// cancelled.
     private var link = 0
+    /// The base's attempt that made the link of `.armed` and `.taken`: the link is up while it is current.
+    private var attempt: UInt64 = 0
+    /// The latest pending connect. The next one waits for it, so that it never finds that one's link busy.
     private var armTask: Task<Void, Never>?
-    /// The disconnect of a cancelled connection, which a new pending connect waits for.
-    private var dropping: Task<Void, Never>?
 
     init(base: BLETransport, log: Log) {
         self.base = base
         self.log = log
     }
 
-    var current: Phase { lock.withLock { phase } }
+    var current: Phase { lock.withLock { settled() } }
+
+    /// Under the lock: the phase, where a link that was lost counts as gone, also when its owner does not
+    /// call `disconnect()` after it (the wizard after a lost link).
+    private func settled() -> Phase {
+        if phase == .armed || phase == .taken, base.currentAttempt != attempt { phase = .idle }
+        return phase
+    }
 
     /// Starts a pending connect unless one is pending or the ring is connected. `ready` is called when it
     /// connects; `failed` when it fails, except by a cancel, Bluetooth being off or the link being busy
     /// (`BLECentral` holds one link at a time), which are not the ring's failures.
     func arm(ready: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void) {
         lock.withLock {
-            guard phase == .idle else { return }
+            guard settled() == .idle else { return }
             phase = .pending
             link += 1
-            let mine = link, before = dropping
+            let mine = link, before = armTask
             armTask = Task {
                 await before?.value
+                let made: UInt64
                 do {
-                    try await base.connect()
+                    made = try await base.connectAttempt()
                 } catch {
                     let ours: Bool = lock.withLock {
                         guard link == mine else { return false }
@@ -334,18 +399,22 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
                 let ours: Bool = lock.withLock {
                     guard link == mine else { return false }
                     phase = .armed
+                    attempt = made
                     return true
                 }
-                // Cancelled while the connect was completing: the link is ours alone, so drop it.
-                if ours { ready() } else { await base.disconnect() }
+                if ours { return ready() }
+                // Cancelled while the connect was completing: end that attempt, never a later link.
+                base.disconnect(attempt: made)
+                log.note("background", "stale connect ended")
             }
         }
     }
 
-    /// Cancels the pending connect, or the connection it made that nobody took. A taken one is left.
+    /// Cancels the pending connect, or ends the connection it made that nobody took, before it returns.
+    /// A taken one is left.
     func cancelArmed() {
         lock.withLock {
-            switch phase {
+            switch settled() {
             case .pending:
                 phase = .idle
                 link += 1
@@ -353,8 +422,7 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
             case .armed:
                 phase = .idle
                 link += 1
-                let base = base
-                dropping = Task { await base.disconnect() }
+                base.disconnect(attempt: attempt)
             case .idle, .taken:
                 break
             }
@@ -363,18 +431,21 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
 
     public func connect() async throws {
         let adopted: Bool = lock.withLock {
-            guard phase == .armed else { return false }
+            guard settled() == .armed else { return false }
             phase = .taken
             return true
         }
         if adopted { return }
-        try await base.connect()
+        let made = try await base.connectAttempt()
         lock.withLock {
             phase = .taken
+            attempt = made
             link += 1
         }
     }
 
+    /// The owner's: ends whatever the base holds, a connect still pending included (`withConnection`'s
+    /// connect timeout).
     public func disconnect() async {
         lock.withLock {
             phase = .idle
@@ -385,22 +456,7 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
 
     public func write(_ bytes: [UInt8]) async throws { try await base.write(bytes) }
 
-    /// The base's stream, passed on unbounded; when it ends (link lost or disconnect) the ring counts as
-    /// no longer connected, also when its owner does not call `disconnect()` after a lost link.
-    public func notifications() -> AsyncStream<[UInt8]> {
-        let source = base.notifications()
-        let mine = lock.withLock { link }
-        return AsyncStream(bufferingPolicy: .unbounded) { out in
-            let pump = Task {
-                for await bytes in source { out.yield(bytes) }
-                if !Task.isCancelled {
-                    lock.withLock { if link == mine { phase = .idle } }
-                }
-                out.finish()
-            }
-            out.onTermination = { _ in pump.cancel() }
-        }
-    }
+    public func notifications() -> AsyncStream<[UInt8]> { base.notifications() }
 
     public var lastAttErrorWasInsufficientSecurity: Bool { base.lastAttErrorWasInsufficientSecurity }
 }
@@ -498,14 +554,14 @@ public final class AppServices: @unchecked Sendable {
         public var log: Log
         public var appInfo: (app: String, os: String, model: String)
         public var central: BLECentral
-        /// Begins a background task and returns its end.
-        public var runTime: @Sendable () -> @Sendable () -> Void
+        /// Begins a background task and returns, once it has begun, its end (`RunTime.begin`).
+        public var runTime: @Sendable () async -> @Sendable () async -> Void
 
         public init(files: FileStore, directory: String, keychain: KeychainStore, accounts: KeychainAccountListing,
                     identities: IdentityKeychain, connections: ConnectionFactory, cipher: BlockCipher,
                     digest: RingDigest, clock: RingClock, zone: TimeZoneProvider, ids: IDSource, notifier: Notifier,
                     log: Log, appInfo: (app: String, os: String, model: String), central: BLECentral,
-                    runTime: @escaping @Sendable () -> @Sendable () -> Void) {
+                    runTime: @escaping @Sendable () async -> @Sendable () async -> Void) {
             self.files = files
             self.directory = directory
             self.keychain = keychain
