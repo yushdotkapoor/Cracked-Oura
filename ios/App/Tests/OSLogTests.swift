@@ -264,10 +264,52 @@ final class OSLogTests: XCTestCase {
             "key 4431    967d    8bac",       // groups four characters apart
             "write 12:34:56",                 // three bytes that read as a time of day
             #"write \x24\x10"#,               // two escapes
+            "write 2f -> 11 -> 2d -> a3",     // a frame whose separators have four characters
+            #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testEscapesOnSeparateLinesAreNotLinked() {
+        // Rule 4 links escapes across anything but a line break; the line breaks become spaces.
+        XCTAssertEqual(LogScrubber.scrub("write \\x2f\n\\x11\r\n\\x2d"), #"write \x2f \x11  \x2d"#)
+        XCTAssertEqual(LogScrubber.scrub("write \\x2f \\x11 \\x2d"), "write <redacted>")
+    }
+
+    /// Each rule and each kept form just inside and just outside its bound.
+    func testEachRuleAtItsBound() {
+        for (line, expected) in [
+            // Rule 1: 16 hex digits in a row inside a word; 15 pass.
+            ("nonce g0e2d6a0a08c99b43", "nonce g<redacted>"),
+            ("nonce g0e2d6a0a08c99b4", "nonce g0e2d6a0a08c99b4"),
+            // Rule 4: escapes three characters apart are linked (four apart pass, see the holes).
+            (#"write \x2fABC\x11ABC\x2d"#, "write <redacted>"),
+            // Rule 6: 16 characters with a digit; 15 pass.
+            ("token Gh1Gh1Gh1Gh1Gh1G", "token <redacted>"),
+            ("token Gh1Gh1Gh1Gh1Gh1", "token Gh1Gh1Gh1Gh1Gh1"),
+            // A date followed by `,` and a digit is the head of a chain, not a date.
+            ("at 2026-12-08,44,31", "at <redacted>"),
+            ("at 2026-12-08, 44", "at 2026-12-08, 44"),
+            // A UUID likewise.
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-44-31", "id <redacted>"),
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab- 44", "id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab- 44"),
+            // Day 1-31.
+            ("at 2026-12-31 18:25", "at 2026-12-31 18:25"),
+            ("at 2026-12-32 18:25", "at <redacted>"),
+            ("at 2026-12-00 18:25", "at <redacted>"),
+            // Minute 0-59, second 0-60 (a leap second).
+            ("at 12:59:56", "at 12:59:56"),
+            ("write 12:60:56", "write <redacted>"),
+            ("at 23:59:60", "at 23:59:60"),
+            ("write 12:34:61", "write <redacted>"),
+            // A fraction of up to nine digits; a tenth makes it no time, and the three bytes before go.
+            ("at 18:25:48.123456789", "at 18:25:48.123456789"),
+            ("at 18:25:48.1234567890", "at <redacted>.1234567890"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
     }
 

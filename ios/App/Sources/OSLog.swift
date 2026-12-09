@@ -47,10 +47,11 @@
 // a row (`24 10`, fifteen one-digit numbers); groups separated by four characters or more, or by letters;
 // a lone hex word shorter than 8 digits, or of 8 to 15 that is all digits (`1803080010`) or all letters;
 // a lone decimal number of up to 15 digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame
-// whose three two-digit bytes read as a time of day (`12:34:56`); two escapes or fewer outside a bytes
-// literal (`\x24\x10`); a bytes literal without a `\x` escape (`b'C:\\x'`, whose `\\x` is a backslash
-// and an `x`); a camel-case word (`peripheralIdentifierChanged`); base64 that does not start a word in
-// the sense above; octal or `\u{}` escapes; and any encoding not listed.
+// whose three two-digit bytes read as a time of day (`12:34:56`); outside a bytes literal, two escapes or
+// fewer (`\x24\x10`), and escapes four characters or more apart or on separate lines (`\x2fABCD\x11`); a
+// bytes literal without a `\x` escape (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case
+// word (`peripheralIdentifierChanged`); base64 that does not start a word in the sense above; octal or
+// `\u{}` escapes; and any encoding not listed.
 
 import RingCore
 
