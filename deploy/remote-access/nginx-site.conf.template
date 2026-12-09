@@ -54,6 +54,9 @@ server {
         proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
+        # The backend ties a ring app's token to its certificate with this. Set here, so a value
+        # the client sent is replaced.
+        proxy_set_header X-Client-Fingerprint $ssl_client_fingerprint;
 
         # Export uploads are streamed to the backend, which enforces its own size limit.
         client_max_body_size 2100m;

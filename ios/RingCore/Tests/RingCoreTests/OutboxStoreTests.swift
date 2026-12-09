@@ -342,27 +342,40 @@ final class OutboxStoreTests: XCTestCase {
         XCTAssertEqual(try store.uploadable(nowMs: 100), [])
     }
 
-    /// The Retry-After clamp (Project Agent ruling): Int.max waits one day, with no overflow; zero or less
-    /// waits one second.
+    /// The Retry-After clamp (amendment 18 K): 1 to 3,600 seconds, here and only here. Its test values 0, -5,
+    /// 30 and 100,000 pass through `uploadAction` unchanged and wait 1, 1, 30 and 3,600 s; Int.max waits
+    /// 3,600 s with no overflow.
     func testRetryAfterIsClampedWithoutOverflow() throws {
         try withRing()
         try seal("a")
         var state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: 30), newCount: nil, nowMs: 1000)
         XCTAssertEqual(state.outbox[0].nextTryMs, 31_000)
+        for (seconds, waitMs) in [(0, 1000), (30, 30_000), (100_000, 3_600_000), (3_600, 3_600_000), (3_601, 3_600_000), (1, 1000)] {
+            state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: seconds), newCount: nil, nowMs: 0)
+            XCTAssertEqual(state.outbox[0].nextTryMs, UInt64(waitMs), "\(seconds)")
+        }
         state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: Int.max), newCount: nil, nowMs: 1000)
-        XCTAssertEqual(state.outbox[0].nextTryMs, 1000 + 86_400_000)
-        state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: 86_401), newCount: nil, nowMs: 0)
-        XCTAssertEqual(state.outbox[0].nextTryMs, 86_400_000)
+        XCTAssertEqual(state.outbox[0].nextTryMs, 1000 + 3_600_000)
         state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: Int.max), newCount: nil, nowMs: .max - 10)
         XCTAssertEqual(state.outbox[0].nextTryMs, .max, "saturates at the end of time")
         for seconds in [0, -1, Int.min] {
             state = try store.recordUploadResult(batchId: "a", action: .retryAfter(seconds: seconds), newCount: nil, nowMs: 50)
             XCTAssertEqual(state.outbox[0].nextTryMs, 1050, "\(seconds)")
         }
-        // Through the table of A3: a 429 carrying Int.max.
-        let action = uploadAction(status: 429, code: "byte_budget", retryAfter: Int.max)
-        state = try store.recordUploadResult(batchId: "a", action: action, newCount: nil, nowMs: 7)
-        XCTAssertEqual(state.outbox[0].nextTryMs, 7 + 86_400_000)
+        // Amendment 18 K's test: through `uploadAction` unchanged, then the stored wait.
+        for (seconds, waitMs) in [(0, 1000), (-5, 1000), (30, 30_000), (100_000, 3_600_000)] {
+            let action = uploadAction(status: 429, code: "rate", retryAfter: seconds)
+            XCTAssertEqual(action, .retryAfter(seconds: seconds))
+            state = try store.recordUploadResult(batchId: "a", action: action, newCount: nil, nowMs: 0)
+            XCTAssertEqual(state.outbox[0].nextTryMs, UInt64(waitMs), "\(seconds)")
+        }
+        // Through the table of A3: a 429 carrying Int.max, and one carrying 0.
+        state = try store.recordUploadResult(batchId: "a", action: uploadAction(status: 429, code: "byte_budget", retryAfter: Int.max),
+                                             newCount: nil, nowMs: 7)
+        XCTAssertEqual(state.outbox[0].nextTryMs, 7 + 3_600_000)
+        state = try store.recordUploadResult(batchId: "a", action: uploadAction(status: 429, code: "rate", retryAfter: 0),
+                                             newCount: nil, nowMs: 7)
+        XCTAssertEqual(state.outbox[0].nextTryMs, 7 + 1000)
         XCTAssertEqual(orbPaths(), [dir + "/Outbox/a.orb"])
     }
 

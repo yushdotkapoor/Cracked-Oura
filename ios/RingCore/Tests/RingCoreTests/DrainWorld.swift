@@ -163,11 +163,11 @@ final class DrainWorld {
         }
     }
 
-    /// Sets the gate as the wizard does; fails the test if `enterPairing()` does not return.
+    /// Sets the gate as the wizard does; fails the test unless `enterPairing()` returns `.entered`.
     func enterPairing(file: StaticString = #filePath, line: UInt = #line) {
         let gate = self.gate
-        let returned: Bool? = sim.run { await gate.enterPairing(); return true }
-        XCTAssertEqual(returned, true, "enterPairing did not return", file: file, line: line)
+        let returned: SessionGate.Entry? = sim.run { await gate.enterPairing() }
+        XCTAssertEqual(returned, .entered, "enterPairing did not return .entered", file: file, line: line)
     }
 
     /// Runs one session to its end. Fails the test on a deadlock. `linkStaysUp`: a link the session found up

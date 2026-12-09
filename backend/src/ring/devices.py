@@ -14,8 +14,10 @@ Every write is a read-modify-write under an exclusive `flock` on `<file>.lock` (
 threads of this process): temporary file, fsync, chmod 0600, `os.replace`, directory fsync. Reads are
 cached by the file's stat and need no lock, because a write replaces the file in one step.
 
-`verify` runs on the server's event loop, so it never waits for a lock: recording a first use gives up
-when another thread or process is writing, and is tried again on the next request.
+`verify` never waits for a lock: recording a first use gives up when another thread or process is
+writing, and is tried again on the next request. That write still ends in an fsync, so the server does
+not run it on the event loop: the auth middleware asks `first_use_pending` (a cached read, no write)
+and, when it says yes, calls `verify` in a worker thread.
 
 A file that has an unexpected shape fails closed: no token verifies, and no write replaces it (the
 owner repairs or removes it by hand). A read that fails (for example too many open files) refuses
@@ -34,7 +36,6 @@ import logging
 import os
 import re
 import secrets
-import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,11 +104,26 @@ def _empty_state() -> Dict[str, Any]:
     return {"version": VERSION, "devices": {}}
 
 
+_STRING_FIELDS = ("name", "scope", "token_sha256", "created_at")
+_NULLABLE_STRING_FIELDS = ("cert_sha1", "first_used_at", "revoked_at")
+
+
 def _valid_state(data: Any) -> bool:
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("devices"), dict):
+    """
+    True when `data` has the shape of the file and every field of every entry has its type: a string,
+    or for cert_sha1, first_used_at and revoked_at a string or null. Anything else is a malformed file
+    (fail closed), so no reader ever meets, say, a name that is a number.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), dict):
+        return False
+    if type(data.get("version")) is not int or data["version"] != VERSION:  # not true, not 1.0
         return False
     for device_id, entry in data["devices"].items():
         if not isinstance(device_id, str) or not isinstance(entry, dict) or not _ENTRY_KEYS <= entry.keys():
+            return False
+        if not all(isinstance(entry[field], str) for field in _STRING_FIELDS):
+            return False
+        if not all(entry[field] is None or isinstance(entry[field], str) for field in _NULLABLE_STRING_FIELDS):
             return False
     return True
 
@@ -178,13 +194,17 @@ def _load() -> Optional[Dict[str, Any]]:
 # --- Writing -------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
+def file_lock(path: Path, wait: bool = True) -> Iterator[None]:
     """
     An exclusive lock on `<path>.lock`, held until the block ends. With `wait` it blocks while another
-    holds it; without, it raises _Busy at once.
+    holds it; without, it raises _Busy at once. Each file has its own lock file; ring/keys.py uses this
+    for ring_keys.json.
+
+    The lock file is opened with O_NOFOLLOW: a symbolic link in its place raises OSError (ELOOP), and
+    whatever it points to is neither created nor opened.
     """
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         try:
             if os.name == "nt":
@@ -204,15 +224,74 @@ def _file_lock(path: Path, wait: bool = True) -> Iterator[None]:
         os.close(fd)  # closing the descriptor releases the lock
 
 
-def _write_private(path: Path, text: str) -> None:
-    """Temporary file, fsync, chmod 0600, os.replace, directory fsync."""
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+_TEMP_SUFFIX = ".tmp"
+
+
+def _temp_name_re(path: Path) -> "re.Pattern[str]":
+    """
+    The names of `path`'s temporary files: `.<name>.<16 hex>.tmp` as write_private makes them, and
+    `.<name>.<8 of a-z, 0-9, _>.tmp` as it made them with tempfile.mkstemp before.
+    """
+    return re.compile(re.escape(f".{path.name}.") + r"(?:[0-9a-f]{16}|[a-z0-9_]{8})" + re.escape(_TEMP_SUFFIX))
+
+
+def remove_stale_temp_files(path: Path) -> int:
+    """
+    Removes the temporary files of `path` that a writer killed mid-write left in its directory (they
+    may hold every secret of the file). Only regular files whose name is `path`'s own temporary-file
+    pattern are removed; symbolic links (never followed), directories and every other name are left
+    as they are. The caller holds `file_lock(path)`, so no live writer's file is among them. Returns
+    the number removed. Never raises for a file it cannot remove; that is logged by class name.
+    """
+    pattern = _temp_name_re(path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        entries = list(os.scandir(path.parent))
+    except OSError as e:
+        logger.warning("The directory of %s cannot be listed (%s); stale temporary files are not removed.",
+                       path.name, e.__class__.__name__)
+        return 0
+    removed = 0
+    for entry in entries:
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            os.unlink(entry.path)  # unlink never follows a symbolic link
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning("A stale temporary file of %s could not be removed (%s).", path.name, e.__class__.__name__)
+            continue
+        removed += 1
+    if removed:
+        logger.warning("Removed %d temporary file(s) of %s left by an interrupted write.", removed, path.name)
+    return removed
+
+
+def write_private(path: Path, text: str) -> None:
+    """
+    Replaces `path` with `text`: first removes the temporary files an interrupted write left
+    (remove_stale_temp_files), then a new temporary file `.<name>.<16 hex>.tmp` (created exclusively,
+    never through a symbolic link, mode 0600), fsync, os.replace, directory fsync. A write that fails
+    removes its temporary file. The caller holds `file_lock(path)`. Used by ring/keys.py as well.
+    """
+    remove_stale_temp_files(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}{_TEMP_SUFFIX}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -227,6 +306,11 @@ def _write_private(path: Path, text: str) -> None:
                 os.close(dir_fd)
 
 
+# The names these helpers had before ring/keys.py shared them.
+_file_lock = file_lock
+_write_private = write_private
+
+
 def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) -> _T:
     """
     Read-modify-write under both locks. `fn` changes the state it is given in place and returns
@@ -238,11 +322,11 @@ def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) 
     if not _write_lock.acquire(blocking=wait):
         raise _Busy()
     try:
-        with _file_lock(path, wait):
+        with file_lock(path, wait):
             data = _parse_file(path) if path.exists() else _empty_state()
             result, changed = fn(data)
             if changed:
-                _write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
                 key = _stat_key(path, path.stat())
                 with _cache_lock:
                     _cache["key"], _cache["data"] = key, data
@@ -394,6 +478,22 @@ def verify(token: str, fingerprint_header: Optional[str]) -> Optional[str]:
     if entry.get("first_used_at") is None:
         return _record_first_use(device_id, token, fingerprint_header)
     return device_id
+
+
+def first_use_pending(token: str, fingerprint_header: Optional[str]) -> bool:
+    """
+    True when `verify` with these arguments would accept the token and then write `first_used_at`: the
+    one case in which `verify` writes the file. Reads through the stat cache and writes nothing, so the
+    caller can decide where to run `verify`. It decides nothing about the token: `verify` checks it again.
+    """
+    device_id = _parse_token(token)
+    if device_id is None:
+        return False
+    data = _load()
+    if data is None:
+        return False
+    entry = data["devices"].get(device_id)
+    return _entry_accepts(entry, token, fingerprint_header) and entry.get("first_used_at") is None
 
 
 def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[str]) -> Optional[str]:

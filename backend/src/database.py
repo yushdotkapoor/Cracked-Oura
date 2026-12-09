@@ -40,8 +40,12 @@ _prepare_db_file(DB_PATH)
 
 # --- SQLAlchemy Setup ---
 
-# echo=False disables raw SQL logging to keep console output clean
-engine = create_engine(DATABASE_URL, echo=False)
+# echo=False disables raw SQL logging to keep console output clean.
+# timeout=30: the ring upload and decoder are a second writer, and in rollback-journal mode a writer
+# waiting to commit blocks every new reader. pysqlite's default of 5 s would turn a slow dashboard read
+# plus a ring write into "database is locked"; ring.db waits the same 30 s.
+ENGINE_TIMEOUT_S = 30
+engine = create_engine(DATABASE_URL, echo=False, connect_args={"timeout": ENGINE_TIMEOUT_S})
 
 # Session factory for creating new database sessions
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

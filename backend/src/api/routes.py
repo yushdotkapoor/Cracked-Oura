@@ -1,11 +1,14 @@
 import asyncio
+import json
 import logging
 import os
+import re
 import tempfile
 from typing import List, Optional, Any
 from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, parse_options_header
@@ -21,6 +24,7 @@ from ..models import (
 )
 from .schemas import DayDataResponse, SettingsRequest
 from ..ingestion.manager import InvalidExportError
+from .. import sync as sync_module
 from ..sync import BUSY_DETAIL, UPLOADS_SUBDIR, SyncBusyError, private_dir, sync_service
 
 # Logging
@@ -303,6 +307,9 @@ def get_schema():
                 for col in model.__table__.columns:
                     if col.name == "id":
                         continue
+                    # Which ring's decoder wrote a reading is bookkeeping, not a measurement.
+                    if col.name == "ring_id" and name in ("heart_rate", "temperature", "ring_battery"):
+                        continue
                     
                     # Naive check for JSON columns
                     is_json = False
@@ -485,3 +492,120 @@ async def ingest_zip(request: Request):
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+# -----------------------------------------------------------------------------
+# Failed imports kept for retry (ring design, amendment 15 D-1 point 6)
+# -----------------------------------------------------------------------------
+#
+# `cli import-retry` calls these two routes, so a kept export is imported again by the service itself,
+# under the same busy rule as an upload, and never by the CLI's own process. Owner credentials only (a
+# session cookie or the launch token): a ring device token gets 403 `scope` from AuthMiddleware, and the
+# middleware's Origin check covers the POST. The kept copies are read through sync.py's helpers only.
+#
+# Unlike the upload route this one deletes nothing: the file it imports is the kept copy itself, which must
+# stay after a failed retry. A completed import removes every kept copy (sync.ingest_export).
+
+IMPORT_RETRY_PATH = "/api/ingest/retry"
+_RETRY_BODY_LIMIT = 4096
+_RETRY_BODY_DETAIL = 'The body must be the JSON object {"sha256": "<64 lowercase hex characters>"}.'
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class _RetryRefused(Exception):
+    """The verdict refuses the copy; `verdict` and `message` come from sync.py."""
+
+    def __init__(self, verdict: str, message: str) -> None:
+        super().__init__(verdict)
+        self.verdict = verdict
+        self.message = message
+
+
+def _retry_refusal(refused: _RetryRefused) -> JSONResponse:
+    """404 for a hash that names no kept copy, 409 for any other refusal; never a part of the request."""
+    status = 404 if refused.verdict == "unknown" else 409
+    return JSONResponse({"detail": refused.message, "reason": refused.verdict}, status_code=status)
+
+
+def _check_retry_verdict(sha256: str) -> None:
+    """Blocking (reads the directory): raises _RetryRefused unless this copy may be imported now."""
+    verdict = sync_module.import_retry_verdict(sha256, sync_module._now_ms())
+    if verdict is not None:
+        raise _RetryRefused(verdict, sync_module.import_retry_message(verdict))
+
+
+def _import_kept_copy(sha256: str, work_dir: str) -> None:
+    """
+    Runs in a worker thread while the caller holds the sync busy lock. The verdict is taken again first: an
+    import that completed since the first check has removed the copies, or made this one older than it.
+    """
+    _check_retry_verdict(sha256)
+    path = sync_module.import_retry_path(sha256)
+    if path is None:  # removed between the two calls
+        raise _RetryRefused("unknown", sync_module.import_retry_message("unknown"))
+    sync_service.ingest(str(path), work_dir)
+
+
+async def _retry_request_sha256(request: Request) -> str:
+    """The hash of `{"sha256": "<64 lowercase hex>"}`, read with a size cap; 400 or 413 for anything else."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > _RETRY_BODY_LIMIT:
+        raise HTTPException(status_code=413, detail="The request body is too large.")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _RETRY_BODY_LIMIT:
+            raise HTTPException(status_code=413, detail="The request body is too large.")
+    try:
+        value = json.loads(bytes(body))
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+        raise HTTPException(status_code=400, detail=_RETRY_BODY_DETAIL)
+    sha256 = value.get("sha256") if isinstance(value, dict) and set(value) == {"sha256"} else None
+    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+        raise HTTPException(status_code=400, detail=_RETRY_BODY_DETAIL)
+    return sha256
+
+
+@router.get(IMPORT_RETRY_PATH)
+def list_import_retry():
+    """
+    The failed imports kept for retry, oldest first, each with its verdict (null: it may be retried), and
+    when the last import completed (null: none is recorded).
+    """
+    now_ms = sync_module._now_ms()
+    return {
+        "copies": sync_module.import_retry_copies(now_ms),
+        "last_completed_ms": sync_module.import_retry_last_completed_ms(),
+    }
+
+
+@router.post(IMPORT_RETRY_PATH)
+async def retry_import(request: Request):
+    """
+    Imports one kept copy again, named by its SHA-256. A refused verdict answers 409 with the reason (404 when
+    no copy has the hash) and changes no file. Otherwise as the upload route: 409 while a sync or an import
+    runs, 400 when the copy is not an Oura export, 500 when the import fails (the copy stays).
+    """
+    sha256 = await _retry_request_sha256(request)
+    try:
+        await asyncio.to_thread(_check_retry_verdict, sha256)
+    except _RetryRefused as refused:
+        return _retry_refusal(refused)
+    if sync_service.busy:
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
+
+    upload_dir = private_dir(UPLOADS_SUBDIR)
+    logger.info("Importing the kept copy %s again...", sha256[:12])
+    try:
+        with sync_service.exclusive():
+            await asyncio.to_thread(_import_kept_copy, sha256, str(upload_dir))
+    except _RetryRefused as refused:
+        return _retry_refusal(refused)
+    except SyncBusyError:
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
+    except InvalidExportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Import of a kept copy failed")
+        raise HTTPException(status_code=500, detail=f"Ingestion failed: {e}")
+    return {"sha256": sha256, "result": "imported"}

@@ -193,8 +193,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     struct Gone: Error {}
 
     enum ConnectMode { case ok, fail, hang, late(ms: UInt64) }
-    enum NonceMode { case ok, length(Int), silence }
-    enum AuthMode { case ok, result(UInt8), silence, drop }
+    enum NonceMode { case ok, length(Int), silence, refuse(UInt8) }
+    enum AuthMode { case ok, result(UInt8), silence, drop, refuse(UInt8) }
     enum BatteryMode { case reply, silence, refuse(UInt8) }
     enum FlushMode {
         case reply(live: Int), silence, chatter, refuse(UInt8)
@@ -273,6 +273,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var refuseClock = false
     /// A frame that no row names, delivered half the latency after every write, so before any answer.
     var stray: [UInt8]?
+    /// When set, the stray goes only after this write (from 1).
+    var strayAfterWrite: Int?
+    /// Added to the record count that every summary states (v3 G1 "Summary": `n`).
+    var summaryCountDelta = 0
 
     // The ring's data.
     private(set) var store: [Stored] = []
@@ -376,7 +380,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
             throw Gone()
         }
         guard connected else { throw Gone() }
-        if let stray {
+        if let stray, strayAfterWrite == nil || strayAfterWrite == writeCalls {
             let gen = generation
             clock.schedule(afterMs: latencyMs / 2) { [self] in
                 guard gen == generation else { return }
@@ -468,6 +472,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 deliver([[0x2f, UInt8(n + 1), 0x2c] + [UInt8](repeating: 7, count: n)])
             case .silence:
                 break
+            case .refuse(let x):
+                deliver([[0x2f, 0x02, 0x2f, x]])
             }
         } else if bytes.starts(with: [0x2f, 0x11, 0x2d]) {
             let expected = try? cipher.encryptBlock(key: key, block: nonce + [0x01])
@@ -476,6 +482,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
             case .result(let x): deliver([[0x2f, 0x02, 0x2e, x]])
             case .silence: break
             case .drop: deliver([], then: { [self] in dropLink() })
+            case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
         } else if bytes.first == 0x12, bytes.count == 11 {
             clockCommands += 1
@@ -538,8 +545,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
 
     private func fetch(start: UInt64, mode: FetchMode) {
         let records = selected(from: start)
-        func summary(_ result: UInt8, count: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
-            [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
+        func summary(_ result: UInt8, count records: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
+            let count = max(records + summaryCountDelta, 0)
+            return [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
                 + littleEndianBytes(UInt64(bytesLeft), count: 4) + [0x00, result]
         }
         switch mode {

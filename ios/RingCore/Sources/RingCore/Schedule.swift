@@ -1,18 +1,33 @@
-// When a sync session may start (amendment 1 G5-1 as changed by amendment 3 C3-G5, amendment 14 G-5 and
-// amendment 15 G-5). These are pure functions of the persisted state, so the rules are tested on Linux; the
-// app (WP6d) calls them at the arming moments and arms a pending connection only when `due` is true and the
-// session gate is open.
+// When a sync session may start (amendment 1 G5-1 as changed by amendment 3 C3-G5, amendment 14 G-5,
+// amendment 15 G-5 and amendment 17 G-5). These are pure functions of the persisted state, so the rules are
+// tested on Linux; the app (WP6d) calls them at the arming moments and arms a pending connection only when
+// `due` is true, no session of that ring runs and the session gate is clear.
 
 import Foundation
 
 /// How one drain session ended (C3-G4).
 public enum SessionOutcome: Equatable, Sendable {
     case ok
-    /// Nothing was attempted: the state or the key could not be read, a latch or a drain pause is set, or a
-    /// wizard holds the gate. No transport call was made (amendment 15 G-5).
-    case skipped
+    /// Nothing was attempted; the reason says why, and whether the transport was touched.
+    case skipped(SkipReason)
     case latched(reason: String)
     case error(reason: String)
+}
+
+/// Why a session was skipped (amendment 18 G-5 (d)). No rule reads it: it is for the log and the tests.
+public enum SkipReason: Equatable, Sendable {
+    /// The wizard holds the gate. `beginSession` refused: no transport call, no state change (amendment 17
+    /// G-5 rule 1).
+    case gateHeld
+    /// `enterPairing()` is waiting for the running sessions. `beginSession` refused: no transport call, no
+    /// state change (amendment 17 G-5 rule 1).
+    case pairingWaits
+    /// A session of this ring is running (`beginSession` refused; it tests this first), or this engine is
+    /// running one (T G-5): that session owns the link. No transport call, no state change.
+    case alreadyRunning
+    /// A START row (a3:299-300): the state, the ring entry or the ring key cannot be read, or a sync latch or
+    /// a drain pause is set. END(skipped): one `disconnect()` and nothing else (Project Agent ruling S1).
+    case other
 }
 
 public enum ReconnectPolicy: Sendable {
@@ -89,17 +104,30 @@ func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
     return overflow ? .max : sum
 }
 
-/// While `PairingFlow.run` holds it, no background session starts (amendment 14 G-5) and the app arms no
-/// pending connection (amendment 15 G-5). Held in memory only: it ends with the app. One gate is shared by
-/// the app's `DrainDependencies` (every ring's) and its `PairingFlow`.
+/// The wizard's gate (amendment 17 G-5). While `PairingFlow.run` holds it, no background session starts for
+/// any ring and the app arms no pending connection. Held in memory only: it ends with the app. One gate is
+/// shared by the app's `DrainDependencies` (every ring's) and its `PairingFlow`.
 ///
-/// It also keeps the sessions of one ring exclusive (Project Agent ruling S2 on amendment 15): it knows
-/// which rings have a session running, a second session for such a ring does not start, and
-/// `enterPairing()` does not return while any session runs. The gate is set only once none runs, so a
-/// background session never uses the transport while the gate is set.
+/// It also keeps the sessions of one ring exclusive: it knows which rings have a session running, a second
+/// session for such a ring does not start, and `enterPairing()` does not return while a session of any ring
+/// runs. The gate is set only once none runs, so a background session never uses the transport while the
+/// gate is set.
+///
+/// What the app (WP6d) does with it (G-5 rules 3 to 5 as amendment 21 section 1 gathers them; T rule 3;
+/// amendment 23 sections 3 and 4 point 8):
+/// - Arming: no pending connect while `pairingActive` or `pairingWaits` is true; otherwise one for a ring
+///   only when `due` is true and `sessionRunning(serial:)` is false.
+/// - After `.skipped` (whatever the reason) it cancels that peripheral's connection, unless a session for
+///   that serial is running when it cancels or `pairingSerial` equals that serial. This holds while the gate
+///   is set too.
+/// - Its observer cancels every pending connect on `true`. On `false` (the release step) it cancels every
+///   connected peripheral for which no `runSession` call is in flight and which is not `pairingSerial`,
+///   then re-checks the arming rule for every ring.
+/// - When a waiting `enterPairing()` returns `.withdrawn` (no observer is called), it re-checks the arming
+///   rule for every ring.
 public final class SessionGate: @unchecked Sendable {
     /// What `beginSession` decided.
-    enum Begin: Equatable {
+    enum Begin: Equatable, Sendable {
         case started
         /// A session for this ring runs; it owns the link.
         case alreadyRunning
@@ -107,57 +135,126 @@ public final class SessionGate: @unchecked Sendable {
         case gateHeld
         /// `enterPairing()` waits for the running sessions to end; no new one starts meanwhile. The wizard
         /// does not use the link yet.
-        case pairingRequested
+        case pairingWaits
     }
 
     private let lock = NSLock()
     private var active = false
+    private var serialInPairing: String?
     private var requests = 0
     private var running: Set<String> = []
-    /// `enterPairing()` calls waiting for the running sessions to end.
-    private var idleWaiters: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = []
+    /// `enterPairing()` calls waiting for the running sessions to end, by call.
+    private var waiters: [Int: CheckedContinuation<Wake, Never>] = [:]
+    private var nextWaiter = 0
     private var observers: [Int: @Sendable (Bool) -> Void] = [:]
     private var nextObserver = 0
 
     public init() {}
 
+    /// The result of `enterPairing()` (G-5 rule 8, amendment 23 section 2).
+    public enum Entry: Sendable {
+        /// This call set the gate, also when its task was cancelled afterwards. `PairingFlow.run` calls
+        /// `leavePairing()` on every exit path.
+        case entered
+        /// The waiting task was cancelled: the request was withdrawn in the same locked step, no observer was
+        /// called and the gate was not set. `run` exits without `leavePairing()` and sends nothing.
+        case withdrawn
+    }
+
+    /// What a waiting `enterPairing()` is woken with.
+    private enum Wake: Sendable {
+        /// The last running session ended: look again (a session of the wizard may have started).
+        case look
+        /// The call's task was cancelled: its request is withdrawn (T G-5 rule 8).
+        case withdrawn
+        /// The gate is set; these observers are to be told.
+        case set([@Sendable (Bool) -> Void])
+    }
+
+    /// True while the gate is set.
     public var pairingActive: Bool { lock.withLock { active } }
+
+    /// The ring whose connection `PairingFlow.run` holds (T G-5 rule 6), and only that: nil when
+    /// it holds none. The app leaves this ring's link up after a skip (rule 4).
+    public var pairingSerial: String? { lock.withLock { serialInPairing } }
+
+    /// Called by `PairingFlow.run` only: with the ring's serial when it takes the connection (R5, or R13 on
+    /// a resume), and with nil at the hand-over before R16 and at every exit. `leavePairing()` also clears it.
+    public func setPairingSerial(_ serial: String?) {
+        lock.withLock { serialInPairing = serial }
+    }
+
+    /// True while an `enterPairing()` call is waiting for the running sessions to end. A background session
+    /// then yields (G-5 rule 7, amendment 20 section 2), and the app arms no connect (T rule 3).
+    public var pairingWaits: Bool { lock.withLock { requests > 0 } }
 
     /// True while a session for `serial` runs.
     public func sessionRunning(serial: String) -> Bool { lock.withLock { running.contains(serial) } }
 
-    /// Sets the gate once no session runs, and returns then. From the call on no new background session
-    /// starts; a session already running is not interrupted and ends by the drain table's own rules. When
-    /// the gate is set the observers are told (`true`) before this returns, so the app cancels every pending
-    /// connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by a retry of R16.
-    public func enterPairing() async {
-        lock.withLock { requests += 1 }
+    /// Sets the gate once no session runs, and returns `.entered` then. From the call on no new background
+    /// session starts; a session already running is not interrupted and ends by the drain table's own
+    /// rules. When the gate is set the observers are told (`true`) before this returns, so the app cancels
+    /// every pending connect before the wizard uses the ring. Called at the start of `PairingFlow.run` and by
+    /// a retry of R16. It waits for the sessions of every ring (amendment 17 G-5 rule 2).
+    ///
+    /// G-5 rule 8 (amendment 23 section 2): when the calling task is cancelled while this waits, the request
+    /// is withdrawn in the same locked step, no observer is called, the gate is not set, and this returns
+    /// `.withdrawn`. Once this call has set the gate it returns `.entered`, also when its task is cancelled
+    /// afterwards. A task already cancelled when it calls this gets `.withdrawn` at once and never takes the
+    /// gate, whether or not it would have waited.
+    @discardableResult
+    public func enterPairing() async -> Entry {
+        let id: Int = lock.withLock {
+            requests += 1
+            nextWaiter += 1
+            return nextWaiter
+        }
         while true {
-            // Nil: woken because the last session ended; look again (a session of the wizard may run).
-            let set = await withCheckedContinuation { (continuation: CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>) in
-                let toTell: [@Sendable (Bool) -> Void]? = lock.withLock {
-                    guard running.isEmpty else {
-                        idleWaiters.append(continuation)
-                        return nil
+            let wake: Wake = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Wake, Never>) in
+                    let now: Wake? = lock.withLock {
+                        if Task.isCancelled {
+                            requests -= 1
+                            return .withdrawn
+                        }
+                        guard running.isEmpty else {
+                            waiters[id] = continuation
+                            return nil
+                        }
+                        // The request ends and the gate is set in one step, so no session starts in between.
+                        requests -= 1
+                        guard !active else { return .set([]) }
+                        active = true
+                        return .set(observers.sorted { $0.key < $1.key }.map(\.value))
                     }
-                    // The request ends and the gate is set in one step, so no session starts in between.
-                    requests -= 1
-                    guard !active else { return [] }
-                    active = true
-                    return observers.sorted { $0.key < $1.key }.map(\.value)
+                    if let now { continuation.resume(returning: now) }
                 }
-                if let toTell { continuation.resume(returning: toTell) }
+            } onCancel: {
+                // Withdraws a registered wait; one not yet registered sees `Task.isCancelled` above.
+                let continuation: CheckedContinuation<Wake, Never>? = lock.withLock {
+                    guard let continuation = waiters.removeValue(forKey: id) else { return nil }
+                    requests -= 1
+                    return continuation
+                }
+                continuation?.resume(returning: .withdrawn)
             }
-            if let set {
-                for observer in set { observer(true) }
-                return
+            switch wake {
+            case .look:
+                continue
+            case .withdrawn:
+                return .withdrawn
+            case .set(let toTell):
+                for observer in toTell { observer(true) }
+                return .entered
             }
         }
     }
 
-    /// Clears the gate and tells the observers (`false`): the app re-checks `due` for every ring.
+    /// Clears the gate and `pairingSerial`, and tells the observers (`false`) before it returns: the app
+    /// re-checks the arming rule for every ring.
     public func leavePairing() {
         let toTell: [@Sendable (Bool) -> Void] = lock.withLock {
+            serialInPairing = nil
             guard active else { return [] }
             active = false
             return observers.sorted { $0.key < $1.key }.map(\.value)
@@ -181,14 +278,19 @@ public final class SessionGate: @unchecked Sendable {
         lock.withLock { observers[token] = nil }
     }
 
-    /// START: registers a session for `serial`, or says why it does not start. One decision under the lock,
-    /// so a session either registers before `enterPairing()` looks or sees its request.
+    /// START's first step (G-5 rule 1, V and T): registers a session for `serial`, or says why it does not
+    /// start. One decision under the lock, so a session either registers before `enterPairing()` looks or
+    /// sees its request. `DrainEngine.runSession` calls it first and, for `.started`, `endSession` on every
+    /// path; nothing else does, so it is internal.
     func beginSession(serial: String, fromPairing: Bool) -> Begin {
         lock.withLock {
+            // The built order, which amendment 20 section 3 accepts: this ring's running session, the gate, a
+            // waiting `enterPairing()`. A `fromPairing` call skips the last two. No rule reads which refusal
+            // applies when two do.
             if running.contains(serial) { return .alreadyRunning }
             if !fromPairing {
                 if active { return .gateHeld }
-                if requests > 0 { return .pairingRequested }
+                if requests > 0 { return .pairingWaits }
             }
             running.insert(serial)
             return .started
@@ -197,12 +299,12 @@ public final class SessionGate: @unchecked Sendable {
 
     /// END of a session that `beginSession` started; wakes `enterPairing()` when none runs.
     func endSession(serial: String) {
-        let waiting: [CheckedContinuation<[@Sendable (Bool) -> Void]?, Never>] = lock.withLock {
+        let waiting: [CheckedContinuation<Wake, Never>] = lock.withLock {
             running.remove(serial)
             guard running.isEmpty else { return [] }
-            defer { idleWaiters = [] }
-            return idleWaiters
+            defer { waiters = [:] }
+            return Array(waiters.values)
         }
-        for continuation in waiting { continuation.resume(returning: nil) }
+        for continuation in waiting { continuation.resume(returning: .look) }
     }
 }

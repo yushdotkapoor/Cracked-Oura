@@ -144,7 +144,7 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(w.notifier.kinds, ["drain_pause"])
         XCTAssertEqual(w.notifier.texts, ["Ring sync is paused: the ring sent data this app cannot read."])
         let calls = w.ring.totalCalls
-        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.session(), .skipped(.other))
         XCTAssertEqual(w.ring.totalCalls, calls + 1, "skipped: one disconnect and nothing else (ruling S1)")
         XCTAssertEqual(w.ring.events.last, "disconnect")
     }
@@ -161,7 +161,7 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(v.ringState.damagedStreak, 1)
     }
 
-    func testACleanFetchEndsTheRowOfDamagedFetches() {
+    func testAnAcceptedFetchEndsTheRowOfDamagedFetches() {
         let w = DrainWorld()
         w.ring.add(3)
         var damaged = true
@@ -173,14 +173,68 @@ final class DrainFetchTests: XCTestCase {
         damaged = true
         w.session()
         XCTAssertNil(w.state.drainPause, "two damaged fetches, not in a row")
-        // Also a clean fetch that ACCEPT does not reach (result ff on an empty buffer).
-        damaged = false
-        let v = DrainWorld()
-        v.ring.emptyIsFF = true
-        v.ring.logsClock = { _ in false }
-        v.setRing { $0.damagedStreak = 1 }
-        XCTAssertEqual(v.session(), .ok)
-        XCTAssertEqual(v.ringState.damagedStreak, 0)
+    }
+
+    /// C3-G2 (ruling m4, amendment 18 G-5 (d)): only a non-empty ACCEPT zeroes `damaged_streak`. Clean fetches
+    /// that accept nothing, an empty ACCEPT or a result ff on an empty buffer, leave the row standing, so a
+    /// ring that sends damaged and such fetches in turn is paused at the second damaged one.
+    func testCleanFetchesThatAcceptNothingDoNotEndTheRow() {
+        for emptyIsFF in [false, true] {
+            let w = DrainWorld()
+            w.ring.add(3)
+            w.ring.logsClock = { _ in false }
+            w.ring.emptyIsFF = emptyIsFF
+            var damaged = false
+            w.ring.fetchMode = { _, _ in damaged ? .damaged : .normal }
+            XCTAssertEqual(w.session(), .ok)
+            damaged = true
+            XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+            XCTAssertEqual(w.ringState.damagedStreak, 1)
+            damaged = false
+            let sealed = w.state.outbox.count
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.state.outbox.count, sealed + 1, "only the FINAL batch")
+            XCTAssertEqual(w.ringState.damagedStreak, 1, "nothing accepted")
+            XCTAssertNil(w.state.drainPause)
+            damaged = true
+            XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+            XCTAssertEqual(w.ringState.damagedStreak, 2)
+            XCTAssertEqual(w.state.drainPause?.reason, "damaged", emptyIsFF ? "ff on an empty buffer" : "empty ACCEPT")
+        }
+    }
+
+    /// v3 G1 "Summary" [M 9], ruling m7: the summary's `n` is logged against the parsed count, one line for
+    /// each fetch where they differ, with the two numbers only; the mismatch changes nothing else.
+    func testASummaryCountMismatchIsLoggedAndHasNoEffect() {
+        let clean = DrainWorld()
+        clean.ring.add(20)
+        clean.ring.perFetch = 8
+        XCTAssertEqual(clean.session(), .ok)
+        XCTAssertEqual(clean.log.count(containing: "fetch summary"), 0)
+        for delta in [1, 300] {
+            let w = DrainWorld()
+            w.ring.add(20)
+            w.ring.perFetch = 8
+            w.ring.summaryCountDelta = delta
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.ring.writes, clean.ring.writes, "delta \(delta)")
+            XCTAssertEqual(w.sealedRecords(), clean.sealedRecords(), "delta \(delta)")
+            XCTAssertEqual(w.ringState, clean.ringState, "delta \(delta)")
+            let lines = w.log.lines.filter { $0.contains("fetch summary") }
+            XCTAssertEqual(lines.count, w.ring.fetchStarts.count, "one line a fetch, delta \(delta)")
+            var parsed = 0
+            for line in lines {
+                let words = line.split(separator: " ")
+                guard words.count == 9, let n = Int(words[5].dropLast()), let count = Int(words[6]),
+                      line == "drain: fetch summary n = \(n), \(count) records parsed" else {
+                    XCTFail("not the two numbers alone: \(line)")
+                    continue
+                }
+                XCTAssertEqual(n, count + delta, line)
+                parsed += count
+            }
+            XCTAssertGreaterThanOrEqual(parsed, 20, "the records of every fetch, delta \(delta)")
+        }
     }
 
     func testResult00WithoutAMarkerAcceptsEveryRecord() {

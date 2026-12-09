@@ -71,6 +71,7 @@ public final class DrainEngine: @unchecked Sendable {
     let sender: CommandSender
     private let lock = NSLock()
     private var running = false
+    private var hookAfterGateDecision: (@Sendable () async -> Void)?
     /// Every command of a session is sent outside the wizard (amendment 14 G-6).
     private let context = SendContext(inPairing: false, wizard: nil)
 
@@ -79,10 +80,38 @@ public final class DrainEngine: @unchecked Sendable {
         sender = CommandSender(transport: deps.transport, clock: deps.clock, digest: deps.digest, log: deps.log)
     }
 
+    /// Tests only, nil in the app: awaited right after the gate's decision at START and before this engine's
+    /// own lock, so that a test can run another call in between (Project Agent addendum 3 to ORDER 3).
+    var afterGateDecision: (@Sendable () async -> Void)? {
+        get { lock.withLock { hookAfterGateDecision } }
+        set { lock.withLock { hookAfterGateDecision = newValue } }
+    }
+
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
     /// runs while the wizard holds the gate. Sessions of one ring are exclusive (`SessionGate`), and this
-    /// engine runs one at a time: a call while one runs returns `.skipped` without touching the transport.
+    /// engine runs one at a time: a call while one runs returns `.skipped(.alreadyRunning)` without touching
+    /// the transport.
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
+        // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
+        // the session is skipped with no transport call, no state change and no START row tried.
+        let decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
+        if let hook = afterGateDecision { await hook() }
+        switch decision {
+        case .alreadyRunning:
+            deps.log.note("drain", "skipped: a session of this ring is running")
+            return .skipped(.alreadyRunning)
+        case .gateHeld:
+            deps.log.note("drain", "skipped: the wizard holds the gate")
+            return .skipped(.gateHeld)
+        case .pairingWaits:
+            deps.log.note("drain", "skipped: the wizard is waiting to start")
+            return .skipped(.pairingWaits)
+        case .started:
+            break
+        }
+        defer { deps.gate.endSession(serial: serial) }
+        // One engine has one transport, so it runs one session at a time, another ring's included. Refused
+        // like the gate's refusals: that session owns the link.
         let free: Bool = lock.withLock {
             if running { return false }
             running = true
@@ -90,27 +119,12 @@ public final class DrainEngine: @unchecked Sendable {
         }
         guard free else {
             deps.log.note("drain", "skipped: a session is already running")
-            return .skipped
+            return .skipped(.alreadyRunning)
         }
         defer { lock.withLock { running = false } }
 
-        // START. When the session cannot start because the link is another's (a session of this ring runs,
-        // or the wizard holds the gate) it makes no transport call (amendment 15 G-5). Every other reason
-        // to skip disconnects once, so that a ring the system connected is not left connected with no
-        // session (Project Agent ruling S1 on amendment 15; a3:295).
-        switch deps.gate.beginSession(serial: serial, fromPairing: fromPairing) {
-        case .alreadyRunning:
-            deps.log.note("drain", "skipped: a session of this ring is running")
-            return .skipped
-        case .gateHeld:
-            deps.log.note("drain", "skipped: the wizard holds the gate")
-            return .skipped
-        case .pairingRequested:
-            return await skip("the wizard is waiting to start")
-        case .started:
-            break
-        }
-        defer { deps.gate.endSession(serial: serial) }
+        // START's rows (a3:299-302). A skip there is END(skipped): one disconnect, so that a ring the system
+        // connected is not left connected with no session (Project Agent ruling S1; a3:295).
         let key: [UInt8]
         do {
             let state = try deps.state.read()
@@ -132,7 +146,7 @@ public final class DrainEngine: @unchecked Sendable {
             let zone = deps.zone.current()
             let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
             guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
-            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring)
+            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing)
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -170,6 +184,7 @@ public final class DrainEngine: @unchecked Sendable {
         let serial: String
         let key: [UInt8]
         let id: String
+        let fromPairing: Bool
         /// The latest committed state of the ring, refreshed after every persist and before every decision
         /// that reads it, so that a concurrent upload result is never undone.
         var ring: RingState
@@ -192,10 +207,11 @@ public final class DrainEngine: @unchecked Sendable {
         var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
         var firstFetchStart: UInt64?
 
-        init(serial: String, key: [UInt8], id: String, ring: RingState) {
+        init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool) {
             self.serial = serial
             self.key = key
             self.id = id
+            self.fromPairing = fromPairing
             self.ring = ring
             replayed = ring.replaying
             fetchBackMs = ring.fetchBackMs
@@ -216,8 +232,29 @@ public final class DrainEngine: @unchecked Sendable {
 
     private enum Next {
         case prep, flush, fetch, fresh
-        case final(atPassLimit: Bool)
+        case final(FinalEntry)
         case end(SessionOutcome)
+    }
+
+    /// How FINAL was entered.
+    private enum FinalEntry {
+        /// By a FRESH row: the anchor when the session earned one.
+        case normal
+        /// At `passes` = 200: no anchor.
+        case passLimit
+        /// A yield to the wizard: no anchor, and `replaying` is never cleared.
+        case yield
+    }
+
+    /// The yield (G-5 rule 7 as amendment 20 section 2 states it; the Project Agent's final ruling): for a session
+    /// that is not `fromPairing`, once an `enterPairing()` call waits, every row whose Next is FLUSH or FETCH
+    /// takes FINAL instead and its action is not performed: no REBASE, no cursor reset, no back-off step. The
+    /// one exception, the ACCEPT row "new is not empty", seals first. So no fetch is sent after the call
+    /// beyond the one already in flight. Each such row asks this before its action; nil: the row goes on.
+    private func yieldToWizard(_ s: Session) -> Next? {
+        guard !s.fromPairing, deps.gate.pairingWaits else { return nil }
+        deps.log.note("drain", "yield: the wizard is waiting")
+        return .final(.yield)
     }
 
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
@@ -228,7 +265,7 @@ public final class DrainEngine: @unchecked Sendable {
             case .flush: next = await flush(s, link)
             case .fetch: next = await fetchAndCollect(s, link)
             case .fresh: next = fresh(s)
-            case .final(let atLimit): next = final(s, atPassLimit: atLimit)
+            case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
                 return outcome
@@ -236,12 +273,11 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// END(skipped) for a reason other than the link being another's: one disconnect, nothing else, and the
-    /// schedule unchanged.
+    /// END(skipped) from a START row: one disconnect, nothing else, and the schedule unchanged.
     private func skip(_ reason: String) async -> SessionOutcome {
         await deps.transport.disconnect()
         deps.log.note("drain", "skipped: \(reason)")
-        return .skipped
+        return .skipped(.other)
     }
 
     // MARK: AUTH, AUTH_NONCE, AUTH_RESULT
@@ -254,6 +290,7 @@ public final class DrainEngine: @unchecked Sendable {
             switch await link.next() {
             case .notification(let bytes):
                 let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
                 guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.first == 0x2c }) else {
                     s.ignored += max(frames.count, 1)
                     continue
@@ -284,6 +321,7 @@ public final class DrainEngine: @unchecked Sendable {
             switch await link.next() {
             case .notification(let bytes):
                 let frames = Self.replyFrames(bytes)
+                if let end = refusal(s, in: frames) { return end }
                 guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2e }) else {
                     s.ignored += max(frames.count, 1)
                     continue
@@ -324,6 +362,8 @@ public final class DrainEngine: @unchecked Sendable {
     // MARK: PREP
 
     private func prep(_ s: Session, _ link: RingLink) async -> Next {
+        // PREP's row leads to FLUSH: asked before it, no clock and no battery command is sent.
+        if let yield = yieldToWizard(s) { return yield }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
         if let end = await send(.setClock(unixSeconds: s.sentClockS, tzByte: 0), s) { return end }
@@ -351,11 +391,11 @@ public final class DrainEngine: @unchecked Sendable {
                     if let battery = Replies.battery(frame, atMs: deps.clock.nowMs()) {
                         s.battery = battery
                         link.disarm(wait)
-                        return .flush
+                        return yieldToWizard(s) ?? .flush
                     }
                 }
                 s.ignored += max(frames.count, 1)
-            case .timeout(let id) where id == wait: return .flush   // battery null
+            case .timeout(let id) where id == wait: return yieldToWizard(s) ?? .flush   // battery null
             case .lost: return .end(.error(reason: "link lost"))
             default: continue
             }
@@ -383,7 +423,7 @@ public final class DrainEngine: @unchecked Sendable {
                 for frame in frames {
                     if frame.tag == 0x29 {
                         link.disarm(quiet)
-                        return .fetch
+                        return yieldToWizard(s) ?? .fetch
                     }
                     if frame.tag >= 0x41 { counted += 1 } else { s.ignored += 1 }   // [M 9]
                 }
@@ -473,10 +513,15 @@ public final class DrainEngine: @unchecked Sendable {
             }) { return end }
             return .end(.error(reason: "damaged fetch"))
         }
+        // v3 G1 "Summary" [M 9]: `n` is logged against the parsed count; a mismatch has no effect. Two
+        // numbers, no record bytes.
+        if Int(summary.count) != parse.records.count {
+            deps.log.note("drain", "fetch summary n = \(summary.count), \(parse.records.count) records parsed")
+        }
         if let end = refreshRing(s) { return end }
-        // v3 G2 "Frames" 7: a drain pause needs two damaged fetches *in a row*; every clean fetch ends the row,
-        // also one that ACCEPT does not reach (C3-G2 names only ACCEPT's reset).
-        if s.ring.damagedStreak != 0, let end = persist(s, { $0.damagedStreak = 0 }) { return end }
+        // `damaged_streak` is zeroed only by a non-empty ACCEPT (C3-G2, Project Agent ruling m4): a clean fetch
+        // that accepts nothing leaves the row of damaged fetches standing, so damaged and clean-but-empty
+        // fetches in turn still reach the drain pause.
         let records = parse.records
         let marker = s.ring.marker
         let result = summary.result
@@ -492,6 +537,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if marker != nil, result == 0x00 || result == 0xff {
             if s.fetchBackMs < 1000 {
+                if let yield = yieldToWizard(s) { return yield }
                 s.fetchBackMs = s.fetchBackMs < 100 ? 100 : 1000   // in memory until a fetch is accepted
                 return .fetch
             }
@@ -503,6 +549,7 @@ public final class DrainEngine: @unchecked Sendable {
                 return .fresh
             }
             if !s.rebaseUsed {
+                if let yield = yieldToWizard(s) { return yield }
                 deps.log.note("drain", "rebase: marker lost")
                 return rebase(s, restartSignal: false)
             }
@@ -510,6 +557,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if result == 0xff, marker == nil {
             if s.ring.cursorMs > 0 {
+                if let yield = yieldToWizard(s) { return yield }
                 deps.log.note("drain", "cursor reset: ff without a marker")
                 if let end = persist(s, { ring in
                     ring.cursorMs = 0
@@ -630,7 +678,8 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = (new.last!.ringMs, summaryAtMs)
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
-        return s.passes >= Self.maxPasses ? .final(atPassLimit: true) : .flush
+        if s.passes >= Self.maxPasses { return .final(.passLimit) }
+        return yieldToWizard(s) ?? .flush   // the records are sealed first
     }
 
     // MARK: FRESH
@@ -638,33 +687,35 @@ public final class DrainEngine: @unchecked Sendable {
     private func fresh(_ s: Session) -> Next {
         if let end = refreshRing(s) { return end }
         let r = s.ring
-        if s.ownClockSeen { return .final(atPassLimit: false) }
+        if s.ownClockSeen { return .final(.normal) }
         if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
+            if let yield = yieldToWizard(s) { return yield }   // not `own_clock_missed`, no REBASE
             deps.log.note("drain", "rebase: own clock record missing")
             return rebase(s, restartSignal: true, setOwnClockMissed: true)
         }
         if r.clockRecordKnown, !r.ownClockMissed {
             if let end = persist(s, { $0.ownClockMissed = true }) { return end }
-            return .final(atPassLimit: false)
+            return .final(.normal)
         }
         let now = deps.clock.nowMs()
         if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
            !r.unreachableSuspected {
+            if let yield = yieldToWizard(s) { return yield }   // no REBASE, no `unreachable_suspected`
             deps.log.note("drain", "rebase: nothing for 6 hours")
             return rebase(s, restartSignal: true)
         }
-        return .final(atPassLimit: false)
+        return .final(.normal)
     }
 
     // MARK: FINAL
 
-    private func final(_ s: Session, atPassLimit: Bool) -> Next {
+    private func final(_ s: Session, entered: FinalEntry) -> Next {
         let now = deps.clock.nowMs()
         let snapshot: AppState
         do { snapshot = try deps.state.read() } catch { return .end(.error(reason: "state unreadable")) }
         guard let ring = snapshot.rings[s.serial] else { return .end(.error(reason: "state unreadable")) }
         var anchor: BatchHeader.Anchor?
-        if s.acceptedAny, !s.replayed, !atPassLimit, let last = s.lastAccepted {
+        if s.acceptedAny, !s.replayed, entered == .normal, let last = s.lastAccepted {
             anchor = BatchHeader.Anchor(ringMs: last.ringMs, unixMs: last.summaryAtMs)
         }
         let id = deps.ids.uuid()
@@ -672,7 +723,9 @@ public final class DrainEngine: @unchecked Sendable {
                                 cursorEndMs: ring.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
         let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
                                 ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
-        let clearReplaying = s.freshAfterEmpty
+        // A yielding FINAL never clears `replaying` (amendment 20 section 2, with its known cost; review of
+        // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done.
+        let clearReplaying = s.freshAfterEmpty && entered != .yield
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
@@ -703,7 +756,9 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// `2f 02 2f xx` with xx not 00, in any state after authentication, is a latch cause (v3 G3).
+    /// `2f 02 2f xx` with xx not 00 is a latch cause in every state that reads the ring: AUTH_NONCE,
+    /// AUTH_RESULT, PREP, FLUSH and COLLECT (v3 G3: "during a session"; ruling m6). `2f 02 2f 00` has a row
+    /// only in COLLECT (END(error), C3-G2); in the other states it matches no row and is ignored and counted.
     private func refusal(_ s: Session, in frames: [Frame]) -> Next? {
         for frame in frames where frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2f && frame.payload[1] != 0x00 {
             return latch(s, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
@@ -807,7 +862,7 @@ public final class DrainEngine: @unchecked Sendable {
     static func describe(_ outcome: SessionOutcome) -> String {
         switch outcome {
         case .ok: return "ok"
-        case .skipped: return "skipped"
+        case .skipped(let reason): return "skipped (\(reason))"
         case .latched(let reason): return "latched (\(reason))"
         case .error(let reason): return "error (\(reason))"
         }

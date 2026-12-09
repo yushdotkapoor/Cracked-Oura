@@ -24,9 +24,10 @@ public final class StateStore: @unchecked Sendable {
     /// Upload back-off after the n-th failure of one batch: 1, 5, 15, 60 minutes, then every 6 hours (A3).
     static let uploadBackoffMs: [UInt64] = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000]
     static let uploadBackoffLastMs: UInt64 = 6 * 3_600_000
-    /// The longest `Retry-After` honoured: one day, the longest wait the server's table can ask for (a daily
-    /// byte budget). A larger value, up to `Int.max`, waits this long (Project Agent ruling on the WP5a review).
-    static let maxRetryAfterSeconds = 86_400
+    /// `Retry-After` is clamped here, once, to 1 to 3,600 seconds (amendment 18 K): below 1 it
+    /// waits 1 s, above 3,600 (up to `Int.max`) it waits 3,600 s, with no overflow.
+    static let minRetryAfterSeconds = 1
+    static let maxRetryAfterSeconds = 3_600
     static let rejectionsBeforePause = 3
 
     public static let pauseOutboxFull = "outbox_full"
@@ -180,7 +181,7 @@ public final class StateStore: @unchecked Sendable {
     /// - reject(code): the file moves to `Outbox/rejected/` and the entry is removed; the third rejection in a
     ///   row sets `upload_pause` with that code;
     /// - pauseUploads(code), stopAuth(code): the file stays; `upload_pause` is set with the code;
-    /// - retryAfter(seconds): the file stays; the next try waits that long, at most one day;
+    /// - retryAfter(seconds): the file stays; the next try waits that long, clamped to 1 to 3,600 seconds;
     /// - backoff, showBug: the file stays; the next try waits 1, 5, 15, 60 minutes, then 6 hours.
     /// An unknown batch id changes nothing. A file is never removed except on `done`.
     @discardableResult
@@ -398,7 +399,7 @@ public final class StateStore: @unchecked Sendable {
     }
 
     static func retryAfterMs(_ seconds: Int) -> UInt64 {
-        UInt64(min(max(seconds, 1), maxRetryAfterSeconds)) * 1000
+        UInt64(min(max(seconds, minRetryAfterSeconds), maxRetryAfterSeconds)) * 1000
     }
 
     static func uploadBackoffMs(attempts: Int) -> UInt64 {

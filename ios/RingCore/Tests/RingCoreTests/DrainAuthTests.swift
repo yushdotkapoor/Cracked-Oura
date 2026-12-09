@@ -65,7 +65,7 @@ final class DrainAuthTests: XCTestCase {
         XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
         XCTAssertEqual(w.ring.writeCalls, 2, "nothing is sent after the refusal")
         let calls = w.ring.totalCalls
-        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.session(), .skipped(.other))
         XCTAssertEqual(w.ring.totalCalls, calls + 1, "skipped: one disconnect and nothing else (ruling S1)")
         XCTAssertEqual(w.ring.events.last, "disconnect")
     }
@@ -169,6 +169,44 @@ final class DrainAuthTests: XCTestCase {
         let u = DrainWorld()
         u.ring.flushMode = .refuse(0x01)
         XCTAssertEqual(u.session(), .latched(reason: "the ring refused a command (2f 02 2f 01)"))
+    }
+
+    /// v3 G3 (ruling m6): `2f 02 2f xx` with xx not 00 latches in every state that reads the ring, the two
+    /// AUTH waits included, and nothing more is written. `2f 02 2f 00` ends COLLECT in error (C3-G2) and is
+    /// an ignored frame elsewhere.
+    func testA2f022fReplyInEveryState() {
+        let states = ["AUTH_NONCE", "AUTH_RESULT", "PREP (clock)", "PREP (battery)", "FLUSH", "COLLECT"]
+        let clean = DrainWorld()
+        clean.ring.add(5)
+        XCTAssertEqual(clean.session(), .ok)
+        for (index, state) in states.enumerated() {
+            let write = index + 1
+            for x: UInt8 in [0x01, 0x02, 0x00] {
+                let label = "2f 02 2f \(String(format: "%02x", x)) after write \(write), in \(state)"
+                let w = DrainWorld()
+                w.ring.add(5)
+                w.ring.stray = [0x2f, 0x02, 0x2f, x]
+                w.ring.strayAfterWrite = write
+                let outcome = w.session()
+                if x != 0x00 {
+                    let reason = "the ring refused a command (2f 02 2f \(String(format: "%02x", x)))"
+                    XCTAssertEqual(outcome, .latched(reason: reason), label)
+                    XCTAssertEqual(w.state.syncLatch?.reason, reason, label)
+                    XCTAssertEqual(w.notifier.kinds, ["sync_latch"], label)
+                    XCTAssertEqual(w.ring.writes.count, write, "nothing more is written; " + label)
+                    XCTAssertEqual(w.ringState.authFailStreak, 0, label)
+                } else if state == "COLLECT" {
+                    XCTAssertEqual(outcome, .error(reason: "ring answered 2f 02 2f 00"), label)
+                    XCTAssertNil(w.state.syncLatch, label)
+                } else {
+                    XCTAssertEqual(outcome, .ok, label)
+                    XCTAssertNil(w.state.syncLatch, label)
+                    XCTAssertEqual(w.ring.writes, clean.ring.writes, label)
+                    XCTAssertEqual(w.sealedRecords(), clean.sealedRecords(), label)
+                    XCTAssertEqual(w.log.count(containing: "drain: 1 frames ignored"), 1, label)
+                }
+            }
+        }
     }
 
     // MARK: FLUSH, FLUSH_WAIT

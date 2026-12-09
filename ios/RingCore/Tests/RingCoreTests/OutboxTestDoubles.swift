@@ -13,7 +13,8 @@ import RingCore
 /// and the journaling Linux file systems: it survives whole or not at all (whole when either side was synced
 /// after it, else as `keep` says for its destination). `restart(keep:tornRenames: true)` drops that guarantee,
 /// for a test of the worst case. `crashAtOperation` makes the n-th mutating call (0-based)
-/// and every call after it throw, as if the process died there.
+/// and every call after it throw, as if the process died there. With `tornWrites` a crash that falls on a
+/// `writeDurably` leaves the first half of its bytes at the path (a torn write) instead of nothing.
 final class MemoryFileStore: FileStore, @unchecked Sendable {
     struct Crashed: Error {}
     struct NotFound: Error { let path: String }
@@ -29,6 +30,7 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
     private var _removed: [String] = []
     private var crashed = false
     private var _crashAtOperation: Int?
+    private var _tornWrites = false
     private var mutatingCount = 0
 
     var operations: [String] { lock.withLock { _operations } }
@@ -37,6 +39,10 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
     var crashAtOperation: Int? {
         get { lock.withLock { _crashAtOperation } }
         set { lock.withLock { _crashAtOperation = newValue; mutatingCount = 0 } }
+    }
+    var tornWrites: Bool {
+        get { lock.withLock { _tornWrites } }
+        set { lock.withLock { _tornWrites = newValue } }
     }
 
     static func parent(_ path: String) -> String {
@@ -68,11 +74,13 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
 
     func clearOperations() { lock.withLock { _operations.removeAll() } }
 
-    private func mutate(_ description: String, _ body: () throws -> Void) throws {
+    /// `torn`: what this call leaves behind when the crash falls on it and `tornWrites` is set.
+    private func mutate(_ description: String, torn: (() -> Void)? = nil, _ body: () throws -> Void) throws {
         try lock.withLock {
             guard !crashed else { throw Crashed() }
             if let at = _crashAtOperation, mutatingCount == at {
                 crashed = true
+                if _tornWrites { torn?() }
                 throw Crashed()
             }
             mutatingCount += 1
@@ -89,10 +97,11 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
     }
 
     func writeDurably(_ path: String, _ data: [UInt8]) throws {
-        try mutate("write \(path)") {
-            current[path] = data
-            if durable[path] != nil { durable[path] = data }
+        func put(_ bytes: [UInt8]) {
+            current[path] = bytes
+            if durable[path] != nil { durable[path] = bytes }
         }
+        try mutate("write \(path)", torn: { put(Array(data.prefix(data.count / 2))) }) { put(data) }
     }
 
     func rename(_ from: String, _ to: String) throws {

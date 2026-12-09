@@ -57,7 +57,7 @@ final class PairingGateTests: XCTestCase {
                 }
             }
             XCTAssertEqual(w.run(), .finished, "\(step)")
-            XCTAssertEqual(outcomes.value, [.skipped, .skipped], "\(step)")
+            XCTAssertEqual(outcomes.value, [.skipped(.gateHeld), .skipped(.gateHeld)], "\(step)")
             XCTAssertEqual(sameT.calls, 0, "\(step)")
             XCTAssertEqual(otherT.calls, 0, "\(step)")
             XCTAssertEqual(other.totalCalls, 0, "\(step)")
@@ -270,7 +270,7 @@ final class PairingGateTests: XCTestCase {
         let w = PairingWorld()
         let other = w.addPairedRing(serial: "RING0002", name: "ringB")
         other.latencyMs = 400
-        other.dropOnFetch = { $0 == 1 }
+        other.dropAfterOpen = { $0 == 1 ? 300 : nil }   // before its first ACCEPT, so it cannot yield (a20 §2)
         let (bg, _) = w.backgroundEngine(other, tag: "bg-B")
         let bgOutcome = ResultBox<SessionOutcome>()
         w.sim.spawn { bgOutcome.set(await bg.runSession(serial: "RING0002")) }
@@ -284,10 +284,11 @@ final class PairingGateTests: XCTestCase {
         w.checkAfterRun()
     }
 
-    /// a17 G-5 rule 8: the owner leaves the waiting page (the app cancels `run`'s task). `run` returns only once
-    /// `enterPairing()` has returned, leaves the gate at once, and exits with no page, no state and no
-    /// transport call.
-    func testLeavingTheWaitingPageExitsOnceEnterPairingReturns() {
+    /// Rule 8 (amendment 23 §2): the owner leaves the waiting page (the app cancels `run`'s task). The waiting
+    /// `enterPairing()` returns `.withdrawn` at once: no observer is called, the gate is never set, and `run`
+    /// exits with `.stopped(at: .syncWait, …)`, no `leavePairing()`, no state and no transport call. The
+    /// background session goes on undisturbed.
+    func testLeavingTheWaitingPageWithdrawsTheRequest() {
         let w = PairingWorld()
         let other = w.addPairedRing(serial: "RING0002", name: "ringB")
         other.latencyMs = 400
@@ -300,16 +301,19 @@ final class PairingGateTests: XCTestCase {
         let ended = ResultBox<PairingOutcome>()
         let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
+        XCTAssertTrue(w.gate.pairingWaits)
         task.cancel()
         w.sim.executor.runUntilIdle()
-        XCTAssertNil(ended.value, "run waits for enterPairing() to return")
-        XCTAssertTrue(w.advance(until: { ended.value != nil }))
-        XCTAssertNotNil(bgOutcome.value, "the session had ended")
-        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: PairingFlow.leftText), "a22 item 5")
+        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: PairingFlow.leftText), "at once, a22 item 5")
+        XCTAssertNil(bgOutcome.value, "the session still runs")
+        XCTAssertFalse(w.gate.pairingWaits)
+        XCTAssertFalse(w.gate.pairingActive)
         XCTAssertEqual(w.owner.pages.map(\.message), [PairingFlow.finishingSyncText])
         XCTAssertEqual(w.owner.shown, [.syncWait])
-        XCTAssertFalse(w.gate.pairingActive)
-        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertEqual(w.log.count(containing: "left the gate"), 0, "no leavePairing()")
+        XCTAssertTrue(w.advance(until: { bgOutcome.value != nil }))
+        XCTAssertEqual(bgOutcome.value, .ok)
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, [], "no observer call")
         XCTAssertEqual(w.wizardTransport.calls, 0)
         XCTAssertNil(w.wizard)
         XCTAssertTrue(w.server.calls.isEmpty)
@@ -478,7 +482,7 @@ final class PairingGateTests: XCTestCase {
         }
         XCTAssertEqual(startOverRefused.value, true)
         XCTAssertEqual(wizardAtR6.value?.ownerResetConfirmed, true, "Start over did not run")
-        XCTAssertEqual(bgOutcome.value, .skipped)
+        XCTAssertEqual(bgOutcome.value, .skipped(.gateHeld))
         XCTAssertEqual(bgSameT.calls, 0)
         XCTAssertNil(w.wizard)
     }

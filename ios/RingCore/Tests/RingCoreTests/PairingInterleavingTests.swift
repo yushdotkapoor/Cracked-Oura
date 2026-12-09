@@ -107,6 +107,13 @@ final class WizardInterleaving: @unchecked Sendable {
             guard inRun, step == .syncWait else { return }
             waitingPageShown = true
             waitingPages += 1
+            // Sessions asked for while the wizard waits: the ring not running one is refused (`pairingWaits`).
+            // Sessions now yield to a waiting wizard at their next ACCEPT (amendment 20 §2), so a random start
+            // rarely lands here.
+            if rng.chance(50) {
+                session("A", engineA, Self.serialA)
+                session("W", engineW, w.serial)
+            }
         }
         w.gate.addObserver { [unowned self] active in
             guard active, inRun else { return }
