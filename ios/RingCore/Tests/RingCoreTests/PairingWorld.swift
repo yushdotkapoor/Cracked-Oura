@@ -59,6 +59,9 @@ final class WizRing: RingTransport, @unchecked Sendable {
     var installMode: (Int) -> InstallMode = { _ in .ack }
     /// The nth authentication block (from 1).
     var authMode: (Int) -> AuthMode = { _ in .normal }
+    /// The answer to the nth nonce request `2f 01 2b` (from 1), instead of the nonce (or the refusal of a
+    /// reset ring).
+    var nonceAnswer: (Int) -> ProbeAnswer? = { _ in nil }
     /// The nth connect (from 1) fails.
     var connectFails: (Int) -> Bool = { _ in false }
     /// The ring does not answer the firmware read on the nth connection (from 1).
@@ -90,6 +93,7 @@ final class WizRing: RingTransport, @unchecked Sendable {
     private(set) var probes = 0
     private(set) var installs = 0
     private(set) var auths = 0
+    private(set) var nonceRequests = 0
     private(set) var fetches = 0
 
     // The ring's data, for the drain.
@@ -240,6 +244,11 @@ final class WizRing: RingTransport, @unchecked Sendable {
                 answer(probeAnswer(probes) ?? (key == nil ? resetProbe : keyedProbe))
             }
         } else if b == [0x2f, 0x01, 0x2b] {
+            nonceRequests += 1
+            if let scripted = nonceAnswer(nonceRequests) {
+                answer(scripted)
+                return
+            }
             guard key != nil else {
                 deliver([[0x2f, 0x02, 0x2f, 0x02]])
                 return

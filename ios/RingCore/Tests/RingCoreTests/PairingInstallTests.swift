@@ -284,6 +284,116 @@ final class PairingInstallTests: XCTestCase {
         XCTAssertEqual(w.run(), .finished)
     }
 
+    // MARK: The nonce request refused, and the persisted no-result count (amendment 22 items 3 and 4)
+
+    /// a22 item 3, the review's R8 schedule: the install is acknowledged but the nonce request is answered
+    /// `2f 02 2f 02`. That counts like a result other than 00: latch and "refused" at the first run, no block,
+    /// and `auth_no_result` unchanged. After `clearLatch` "Start over" is allowed and leads to R2.
+    func testANonceRequestRefusedAtR10LatchesAndRefusesTheInstall() throws {
+        let w = PairingWorld()
+        w.ring.nonceAnswer = { $0 == 1 ? .status(0x02) : nil }
+        XCTAssertEqual(w.run(), .latched(reason: "the ring refused the nonce request (2f 02 2f 02)"))
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.authNoResult, 0)
+        XCTAssertEqual(w.ring.auths, 0, "no block")
+        XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
+        try w.store.clearLatch()
+        XCTAssertNoThrow(try w.flow.startOver())
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "back to R2")
+        XCTAssertEqual(w.wizard?.installState, InstallState.none)
+    }
+
+    /// a22 item 3: the same refusal at R12 latches and leaves the install "acked"; at R13 (resumed) too.
+    func testANonceRequestRefusedAtR12OrR13LatchesOnly() {
+        for (step, n) in [(PairingStep.r12, 2), (.r13, 3)] {
+            let w = PairingWorld()
+            if step == .r13 { w.crash(at: .r14) }   // R13 resumed: its own connection and authentication
+            w.ring.nonceAnswer = { $0 == n ? .status(0x05) : nil }
+            XCTAssertEqual(w.run(), .latched(reason: "the ring refused the nonce request (2f 02 2f 05)"), "\(step)")
+            XCTAssertEqual(w.wizard?.installState, .acked, "\(step)")
+            XCTAssertEqual(w.log.count(containing: "latched at \(step.rawValue)"), 1, "\(step)")
+        }
+    }
+
+    /// The Project Agent's ruling on a22 item 3: `2f 02 2f 00`, or a reply of another length, to the nonce
+    /// request counts as an authentication without a result, with no block sent: one stops (`auth_no_result`
+    /// 1, persisted), and a second across a relaunch latches; one followed by a 00 does not latch.
+    func testANonceRequestAnswered2f022f00OrAnotherLengthCountsAsNoResult() {
+        let replies: [(String, WizRing.ProbeAnswer)] = [("2f 02 2f 00", .status(0x00)),
+                                                         ("another length", .bytes([0x2f, 0x05, 0x2c, 1, 2, 3, 4]))]
+        for (name, reply) in replies {
+            let w = PairingWorld()
+            w.ring.nonceAnswer = { $0 <= 2 ? reply : nil }
+            guard case .stopped(.r10, _) = w.run() else { return XCTFail(name) }
+            XCTAssertNil(w.state.syncLatch, name)
+            XCTAssertEqual(w.wizard?.authNoResult, 1, name)
+            w.relaunch()
+            XCTAssertEqual(w.run(), .latched(reason: "authentication failed twice without a result"), name)
+            XCTAssertEqual(w.wizard?.authNoResult, 0, "\(name): back to 0 with the latch")
+            XCTAssertEqual(w.wizard?.installState, .acked, name)
+            XCTAssertEqual(w.ring.auths, 0, "\(name): no block")
+
+            let v = PairingWorld()
+            v.ring.nonceAnswer = { $0 == 1 ? reply : nil }
+            guard case .stopped(.r10, _) = v.run() else { return XCTFail(name) }
+            v.relaunch()
+            XCTAssertEqual(v.run(), .finished, name)
+            XCTAssertNil(v.state.syncLatch, name)
+        }
+    }
+
+    /// a22 item 4: one authentication without a result, a relaunch, a second one: latch. A 00 between them:
+    /// no latch.
+    func testTheNoResultCountSurvivesARelaunch() {
+        let w = PairingWorld()
+        w.ring.authMode = { _ in .silence }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        w.relaunch()
+        XCTAssertEqual(w.run(), .latched(reason: "authentication failed twice without a result"))
+        XCTAssertEqual(w.ring.auths, 2)
+
+        let v = PairingWorld()
+        v.ring.authMode = { n in n == 1 || n == 3 ? .silence : .normal }   // R10, R10 again (00), R12
+        guard case .stopped(.r10, _) = v.run() else { return XCTFail() }
+        v.relaunch()
+        XCTAssertEqual(v.run(), .stopped(at: .r12, reason: PairingFlow.reconnectFailureText))
+        XCTAssertEqual(v.wizard?.authNoResult, 1, "the 00 at R10 reset it; R12 counted one")
+        v.relaunch()
+        XCTAssertEqual(v.run(), .finished)
+        XCTAssertNil(v.state.syncLatch)
+    }
+
+    /// a22 item 4: nothing else resets the count: not a result other than 00 (here a refused nonce request),
+    /// not `clearLatch`, not "Start over", not a relaunch.
+    func testOnlyA00OrTheLatchResetsTheNoResultCount() throws {
+        let w = PairingWorld()
+        w.ring.authMode = { $0 == 1 ? .silence : .normal }
+        w.ring.nonceAnswer = { $0 == 2 ? .status(0x02) : nil }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        XCTAssertEqual(w.run(), .latched(reason: "the ring refused the nonce request (2f 02 2f 02)"))
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        try w.store.clearLatch()
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        try w.flow.startOver()
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+        w.relaunch()
+        XCTAssertEqual(w.wizard?.authNoResult, 1)
+    }
+
+    /// a22 item 4: a wizard record written without `auth_no_result` decodes with 0.
+    func testAWizardRecordWithoutTheCountDecodesWithZero() throws {
+        let w = PairingWorld()
+        w.owner.script["confirmReset"] = [.no]
+        guard case .stopped(.r2, _) = w.run() else { return XCTFail() }
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(w.wizard)) as? [String: Any])
+        XCTAssertNotNil(json.removeValue(forKey: "auth_no_result"))
+        let decoded = try JSONDecoder().decode(WizardState.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(decoded.authNoResult, 0)
+        XCTAssertEqual(decoded, w.wizard)
+    }
+
     /// Another result than 00 at R10 latches and refuses the install, so nothing authenticates again.
     func testR10WithAnotherResultLatchesAndRefusesTheInstall() {
         let w = PairingWorld()

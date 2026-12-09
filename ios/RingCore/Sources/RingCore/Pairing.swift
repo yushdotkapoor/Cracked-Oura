@@ -175,9 +175,6 @@ public final class PairingFlow: @unchecked Sendable {
     private let lock = NSLock()
     /// True while this run's own `enterPairing()` call set the gate and it was not left yet.
     private var gateSet = false
-    /// Authentications that ended with no result (silence or a lost link), per serial, since the last 00. In
-    /// memory: the wizard has no persisted counter before R12 creates the ring's entry.
-    private var authFailures: [String: Int] = [:]
     /// Serials whose R16 session did not end ok in a run of this flow: the next `run` is the owner's "Retry"
     /// and runs only R16.
     private var r16Retry: Set<String> = []
@@ -1010,41 +1007,57 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// The nonce and the block (v3 G "Replies used below"). 00 returns. Another result latches; at R10 it also
     /// sets `install_state` "refused", so that nothing authenticates again and "Start over" leads to R2
-    /// (a1 G1-2). No result (silence, or the link lost) counts: the second in a row latches, the first stops
-    /// with `failureText`. A nonce that does not come, or comes with another length, stops and is not counted.
+    /// (a1 G1-2). The nonce request refused (`2f 02 2f xx`, xx not 00) counts like another result, with no
+    /// block computed or sent and `auth_no_result` unchanged (amendment 22 item 3). No result counts in the
+    /// persisted `auth_no_result` (amendment 22 item 4): silence or a lost link after the block, and, by the
+    /// Project Agent's ruling on item 3, a `2f 02 2f 00` or a nonce of another length instead of the nonce (no
+    /// block is sent then). The second in a row latches; the first stops with `failureText`. A nonce request
+    /// with no reply at all stops and is not counted.
     private func authenticate(_ serial: String, at step: PairingStep, failureText: String) async throws {
         let key = try ringKey(serial, at: step)
         guard case .frame(let nonceFrame) = try await exchange(.nonce, serial, at: step, accept: Self.replyTagged(0x2c)) else {
             throw stop(step, failureText)
         }
-        guard nonceFrame.payload.count == 16 else { throw stop(step, "The ring sent a reply this app cannot use. Tap Retry.") }
+        let p = nonceFrame.payload
+        if p.count == 2, p[0] == 0x2f, p[1] != 0x00 {
+            log.note("pairing", "\(step.rawValue) nonce request refused (2f 02 2f \(Self.hexByte(p[1])))")
+            throw latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
+                        refuseInstall: step == .r10)
+        }
+        guard p.count == 16, p[0] == 0x2c else {
+            log.note("pairing", "\(step.rawValue) nonce request: a reply of \(p.count) bytes, no nonce")
+            throw try noResult(serial, at: step, failureText: failureText)
+        }
         let block: [UInt8]
         do {
-            block = try Auth.block(nonce: Array(nonceFrame.payload.dropFirst()), key: key, cipher: cipher)
+            block = try Auth.block(nonce: Array(p.dropFirst()), key: key, cipher: cipher)
         } catch {
             throw stop(step, "The phone could not compute the authentication.")
         }
         let reply = try await exchange(.authenticate(block: block), serial, at: step, accept: { frame in
             frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2e
         })
-        guard case .frame(let frame) = reply else {
-            let failures: Int = lock.withLock {
-                let n = authFailures[serial, default: 0] + 1
-                authFailures[serial] = n >= Self.authFailuresToLatch ? 0 : n
-                return n
-            }
-            log.note("pairing", "\(step.rawValue) authentication: no result (\(failures) in a row)")
-            if failures >= Self.authFailuresToLatch {
-                throw latch(serial, at: step, reason: "authentication failed twice without a result")
-            }
-            throw stop(step, failureText)
-        }
+        guard case .frame(let frame) = reply else { throw try noResult(serial, at: step, failureText: failureText) }
         let result = frame.payload[1]
         guard result == 0x00 else {
             log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
             throw latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))", refuseInstall: step == .r10)
         }
-        lock.withLock { authFailures[serial] = 0 }
+        if try wizard(serial, at: step).authNoResult != 0 {
+            try updateWizard(serial, at: step) { $0.authNoResult = 0 }
+        }
+    }
+
+    /// An authentication without a result (amendment 22 item 4): `auth_no_result` + 1, persisted before the
+    /// stop is shown. The second in a row latches instead, and the count goes back to 0 in the latch's commit.
+    private func noResult(_ serial: String, at step: PairingStep, failureText: String) throws -> Halt {
+        let n = try wizard(serial, at: step).authNoResult + 1
+        log.note("pairing", "\(step.rawValue) authentication: no result (\(n) in a row)")
+        if n >= Self.authFailuresToLatch {
+            return latch(serial, at: step, reason: "authentication failed twice without a result", resetNoResult: true)
+        }
+        try updateWizard(serial, at: step) { $0.authNoResult = n }
+        return stop(step, failureText)
     }
 
     // MARK: Links and replies
@@ -1119,14 +1132,18 @@ public final class PairingFlow: @unchecked Sendable {
         throw latch(serial, at: step, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
     }
 
-    /// Sets the sync latch (and, for a failed R10, `install_state` "refused") in one commit and notifies.
-    private func latch(_ serial: String, at step: PairingStep, reason: String, refuseInstall: Bool = false) -> Halt {
+    /// Sets the sync latch in one commit with the wizard's changes that go with it (`install_state` "refused"
+    /// for a failed R10; `auth_no_result` back to 0 when two authentications without a result latch), and
+    /// notifies.
+    private func latch(_ serial: String, at step: PairingStep, reason: String, refuseInstall: Bool = false,
+                       resetNoResult: Bool = false) -> Halt {
         let now = clock.nowMs()
         do {
             try state.update { s in
                 s.syncLatch = Pause(reason: reason, atMs: now)
-                if refuseInstall, var w = s.wizard, w.serial == serial {
-                    w.installState = .refused
+                if var w = s.wizard, w.serial == serial {
+                    if refuseInstall { w.installState = .refused }
+                    if resetNoResult { w.authNoResult = 0 }
                     s.wizard = w
                 }
             }
