@@ -167,16 +167,61 @@ final class PairingInstallTests: XCTestCase {
         }
     }
 
+    /// Review m3: the acknowledgement comes 10 ms after R9's 5 s, while the probe after the silence waits on
+    /// the same link. A 0x25 frame is not a reply to the probe: it is ignored, the probe's own reply says
+    /// `KEYED`, the acknowledgement is inferred and the pairing finishes in the same run.
+    func testALateAcknowledgementIsNotTakenAsTheProbesReply() {
+        let w = PairingWorld()
+        w.ring.onWrite = { [unowned ring = w.ring] bytes in
+            ring.latencyMs = bytes.count == 18 && bytes.starts(with: Frames.installPrefix) ? PairingFlow.installTimeoutMs + 10 : 20
+        }
+        let atR11 = Box<WizardState?>(nil)
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .r11 { atR11.value = w.wizard }
+        }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(w.ring.installs, 1)
+        XCTAssertEqual(w.ring.probes, 3, "R6, R8, and the probe after the silence")
+        XCTAssertEqual(atR11.value?.installAckInferred, true, "the probe decided")
+        XCTAssertEqual(w.log.count(containing: "R9 probe after a lost install: keyed"), 1)
+        XCTAssertEqual(w.trace.count(prefix: "wizard: connect"), 3, "no extra connection")
+    }
+
+    /// Review m4: a 0x25 frame whose status is 00 but whose length is not 1 (`25 02 00 00`), or with no status
+    /// byte (`25 00`), is not a refusal: the install is "unknown" and the probe decides. Here it says the
+    /// ring is still reset, so R8 runs again and the second install is acknowledged.
+    func testA25FrameWithStatus00OfAnotherLengthIsUnknownAndTheProbeDecides() {
+        let cases: [(String, [UInt8])] = [("25 02 00 00", [0x25, 0x02, 0x00, 0x00]), ("25 00", [0x25, 0x00])]
+        for (name, reply) in cases {
+            let w = PairingWorld()
+            w.ring.installMode = { n in n == 1 ? .frame(reply) : .ack }
+            let afterFirst = Box<WizardState?>(nil)
+            let base = w.owner.onShow
+            w.owner.onShow = { step in
+                base?(step)
+                if step == .r8, w.ring.installs == 1 { afterFirst.value = w.wizard }
+            }
+            XCTAssertEqual(w.run(), .finished, name)
+            XCTAssertEqual(afterFirst.value?.installState, .unknown, name)
+            XCTAssertEqual(w.ring.installs, 2, name)
+            XCTAssertEqual(w.ring.probes, 4, "\(name): R6, R8, the probe after the reply, R8 again")
+            XCTAssertEqual(w.log.count(containing: "R9 install refused"), 0, name)
+            XCTAssertEqual(w.ring.key, w.key, name)
+        }
+    }
+
     // MARK: A refused install
 
-    /// Any reply but exactly `25 01 00` is a refusal: `install_state` "refused", no authentication, then or after
-    /// a relaunch.
+    /// A 0x25 frame with a status other than 00, or `2f 02 2f xx`, is a refusal: `install_state` "refused", no
+    /// authentication, then or after a relaunch.
     func testARefusedInstallStopsWithNoAuthenticationAlsoAfterARelaunch() {
         let cases: [(String, WizRing.InstallMode)] = [
             ("25 01 01", .status(0x01)),
             ("25 01 02", .status(0x02)),
+            ("25 02 01 00", .frame([0x25, 0x02, 0x01, 0x00])),
             ("2f 02 2f 03", .frame([0x2f, 0x02, 0x2f, 0x03])),
-            ("25 02 00 00", .frame([0x25, 0x02, 0x00, 0x00])),
         ]
         for (name, mode) in cases {
             let w = PairingWorld()

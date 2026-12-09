@@ -657,7 +657,10 @@ public final class PairingFlow: @unchecked Sendable {
         try updateWizard(serial, at: .r8) { $0.resetEvidence = evidence }
     }
 
-    /// R9: persist "sent" and the attempt, then send `24 10 <key>` and wait 5 s.
+    /// R9: persist "sent" and the attempt, then send `24 10 <key>` and wait 5 s. `25 01 00` is the
+    /// acknowledgement; a 0x25 frame with another status, or `2f 02 2f xx`, a refusal. A 0x25 frame whose
+    /// status is 00 but whose length is not 1, or that has no status byte, is neither (review m4): the outcome
+    /// is "unknown", as with no reply, and the probe decides.
     private func r9(_ serial: String, _ link: RingLink) async throws -> InstallReply {
         await owner.show(step: .r9, message: "Installing the key.")
         let key = try ringKey(serial, at: .r9)
@@ -668,22 +671,26 @@ public final class PairingFlow: @unchecked Sendable {
         let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, accept: { frame in
             frame.tag == 0x25 || (frame.tag == 0x2f && frame.payload.first == 0x2f)
         })
+        let unread: String?
         switch reply {
         case .frame(let frame) where frame.tag == 0x25 && frame.payload == [0x00]:
             log.note("pairing", "R9 install acknowledged")
             try updateWizard(serial, at: .r9) { $0.installState = .acked }
             return .acked
+        case .frame(let frame) where frame.tag == 0x25 && frame.payload.first ?? 0x00 == 0x00:
+            unread = "a 25 reply of \(frame.payload.count) bytes, no other status"
         case .frame:
             log.note("pairing", "R9 install refused")
             try updateWizard(serial, at: .r9) { $0.installState = .refused }
             throw stop(.r9, Self.refusedText)
         case .timeout, .lost:
-            try updateWizard(serial, at: .r9) { $0.installState = .unknown }
-            let lost: Bool
-            if case .lost = reply { lost = true } else { lost = link.isLost }
-            log.note("pairing", "R9 install unknown (\(lost ? "link lost" : "no reply"))")
-            return lost ? .lost : .silent
+            unread = nil
         }
+        try updateWizard(serial, at: .r9) { $0.installState = .unknown }
+        let lost: Bool
+        if case .lost = reply { lost = true } else { lost = link.isLost }
+        log.note("pairing", "R9 install unknown (\(lost ? "link lost" : unread ?? "no reply"))")
+        return lost ? .lost : .silent
     }
 
     /// The "unknown" outcome of R9 on a fresh connection: on launch "sent" is "unknown" (G1), and a lost link
@@ -1126,9 +1133,10 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// A reply to the keyless probe: a 0x0d frame, a `2f … 2f` status, or a frame of any tag other than 0x2f
-    /// (classified `OTHER`). A 0x2f reply to another 0x2f command is not taken for it.
+    /// and 0x25 (classified `OTHER`). A 0x2f reply to another 0x2f command is not taken for it, nor is a 0x25
+    /// frame, the install's reply: one that comes after R9's 5 s is ignored and the probe decides (review m3).
     static let probeReply: @Sendable (Frame) -> Bool = { frame in
-        frame.tag == 0x0d || frame.tag != 0x2f || frame.payload.first == 0x2f
+        frame.tag != 0x25 && (frame.tag == 0x0d || frame.tag != 0x2f || frame.payload.first == 0x2f)
     }
 
     /// A battery reply, or a refusal.
