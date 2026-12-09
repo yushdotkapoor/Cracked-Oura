@@ -917,6 +917,16 @@ describe('RingCardView', () => {
         assert.match(out, /No ring is allowed to upload to this server yet/);
         assert.doesNotMatch(out, /backup/i);
         assert.doesNotMatch(out, /data-ring=/);
+        // A readable list, empty or not, is not drawn before the first ring.
+        assert.doesNotMatch(out, /Devices allowed to upload/);
+        assert.doesNotMatch(html(ready({ ...fx.STATUS_NO_RINGS, devices: fx.statusWith([]).devices })), /Devices allowed to upload/);
+    });
+
+    test('no ring and "devices": null: the device list problem is still drawn', () => {
+        const seen = visibleText(ready({ ...fx.STATUS_NO_RINGS, devices: null }));
+        assert.match(seen, /No ring connected/);
+        assert.match(seen, /Devices allowed to upload\s+The device list cannot be read\./);
+        assert.doesNotMatch(seen, /\bNone\b|backup/i);
     });
 
     test('loading and error states', () => {

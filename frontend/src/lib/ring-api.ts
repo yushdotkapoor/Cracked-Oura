@@ -221,6 +221,9 @@ export interface RingCardModel {
     devices: RingFact | null;
 }
 
+/** The device line's value when the server cannot read its device list. */
+export const DEVICES_UNREADABLE = 'The device list cannot be read.';
+
 export const STALE_DATA_MS = 36 * 3_600_000;
 export const STALE_BACKUP_MS = 48 * 3_600_000;
 
@@ -619,7 +622,7 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
             .map(d => d.name);
         devices = { id: 'devices', label: 'Devices allowed to upload', value: active.length ? active.join(', ') : 'None' };
     } else if (status.devices !== undefined) {
-        devices = { id: 'devices', label: 'Devices allowed to upload', value: 'The device list cannot be read.' };
+        devices = { id: 'devices', label: 'Devices allowed to upload', value: DEVICES_UNREADABLE };
     }
 
     return {
