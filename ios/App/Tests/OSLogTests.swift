@@ -250,6 +250,11 @@ final class OSLogTests: XCTestCase {
             (#"got \x04\x05(b'\x01') ok"#, "got <redacted>(b'<redacted>') ok"),
             (#"got \x04 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
             (#"got %41%42 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
+            // As in rule 4, up to three characters that start a word before the first escape go too.
+            (#"key D1\x96(b'\x01') ok"#, "key <redacted>(b'<redacted>') ok"),
+            (#"key 2D1\x96(b'\x01') ok"#, "key <redacted>(b'<redacted>') ok"),
+            (#"key 12D1\x96(b'\x01') ok"#, "key 12D1<redacted>(b'<redacted>') ok"),  // no word start within three
+            (#"key D1 \x96(b'\x01') ok"#, "key D1 <redacted>(b'<redacted>') ok"),
             // Between two literals, once.
             (#"got b'\x01' \x04 b'\x02' ok"#, "got b'<redacted>' <redacted> b'<redacted>' ok"),
             (#"got b'\x01'b'\x02' ok"#, "got b'<redacted>'b'<redacted>' ok"),

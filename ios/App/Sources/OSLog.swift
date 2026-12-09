@@ -35,8 +35,9 @@
 //      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
 //      the whole message, and the other rules work on the stretches between them, so no other rule takes
 //      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in
-//      rule 4, counting from its closing quote or up to its `b`) go with it, however few: `b'\x01'\x02`
-//      becomes `b'<redacted>'<redacted>`, and `\x02(b'\x01'` becomes `<redacted>(b'<redacted>'`.
+//      rule 4, counting from its closing quote or up to its `b`, and with rule 4's lead before them) go
+//      with it, however few: `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and `D1\x02(b'\x01'`
+//      becomes `<redacted>(b'<redacted>'`.
 // Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few.
 // Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
@@ -122,6 +123,13 @@ public enum LogScrubber {
             var first = last
             while let earlier = previousEscape(bytes, before: first.start, notBefore: start) { first = earlier }
             stop = first.start
+            // Rule 4's lead: up to three characters before the first escape when they start a word, with
+            // no space, tab or line break among them (`D1\x96(b'...'`, where `D1` are bytes too).
+            for lead in max(start, first.start - 3) ..< first.start where startsWord(bytes, lead)
+                && !bytes[lead ..< first.start].contains(where: { $0 == 0x20 || $0 == 0x09 || isLineBreak($0) }) {
+                stop = lead
+                break
+            }
             tail = Array(placeholder.utf8) + Array(bytes[last.end...])
         }
         return head + scrubbedStretch(Array(bytes[start ..< stop])) + tail
