@@ -338,6 +338,31 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    // MARK: A base64 key whose head another rule takes (finding: rule 5 took 8 characters, 16 were left)
+
+    func testABase64KeyWhoseHeadAnotherRuleTakesGoesWhole() {
+        let key = "bfae6fDf/WXeZqOh/DovYw=="
+        let hexHead = "0123456789abcDEF+WXeZw=="  // 16 hex digits first: rule 1
+        for spelling in [key, hexHead] { XCTAssertEqual(Data(base64Encoded: spelling)?.count, 16, spelling) }
+        let unpadded = String(key.dropLast(2))
+        let urlSafe = unpadded.replacingOccurrences(of: "/", with: "_")
+        for (line, expected) in [
+            ("key=" + key, "key=<redacted>"),  // the project lead's example
+            ("key=" + unpadded, "key=<redacted>"),
+            ("key=" + urlSafe + ";", "key=<redacted>;"),
+            ("key " + key + " ok", "key <redacted> ok"),
+            // The head taken by rule 3 (a frame), rule 1 and rule 4.
+            ("got 2f 11 2d " + key + " ok", "got <redacted> ok"),
+            ("got 2f 11 2d " + urlSafe, "got <redacted>"),
+            ("key " + hexHead + " end", "key <redacted> end"),
+            (#"key \x41\x42\x43RDGWfYuswmWXQxQraDkdmg end"#, "key <redacted> end"),
+            // The rest of the run stops before a kept item, as rule 6's run does.
+            ("write 2f 11 2d-6f1c2a34-9b7e-4c1d-8a2f-0123456789ab", "write <redacted>6f1c2a34-9b7e-4c1d-8a2f-0123456789ab"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
     // MARK: The other direction
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {

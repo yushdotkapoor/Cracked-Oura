@@ -38,8 +38,9 @@
 //      rule 4, counting from its closing quote or up to its `b`, and with rule 4's lead before them) go
 //      with it, however few: `b'\x01'\x02` becomes `b'<redacted>'<redacted>`, and `D1\x02(b'\x01'`
 //      becomes `<redacted>(b'<redacted>'`.
-// Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few.
-// Line breaks become spaces. The scrub takes time linear in the length of the message.
+// Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few;
+// and when it ends on a letter or digit inside a base64 run, so is the rest of the run with its padding
+// (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
 // Kept as they are (a date or time inside a chain of 16 bytes goes with it, rule 2):
 //   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
@@ -148,8 +149,18 @@ public enum LogScrubber {
             }
             if var end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
                 // Escapes linked to its end go with it, however few (`... 6708=%22\x3c\x42`, whose `22`
-                // ended a chain of groups).
-                while let next = nextEscape(bytes, from: end) { end = next.end }
+                // ended a chain of groups). An end on a letter or digit inside a base64 run takes the rest
+                // of the run: in `bfae6fDf/WXeZqOh/DovYw==` rule 5 takes the head, and the tail alone is
+                // too short for rule 6.
+                while true {
+                    if let next = nextEscape(bytes, from: end) {
+                        end = next.end
+                    } else if end < bytes.count, isWordByte(bytes[end - 1]), isBase64Byte(bytes[end]) {
+                        end = paddingEnd(bytes, from: base64BodyEnd(bytes, from: end))
+                    } else {
+                        break
+                    }
+                }
                 out += Array(placeholder.utf8)
                 index = end
                 continue
@@ -495,18 +506,13 @@ public enum LogScrubber {
     /// start in a long run (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
     private static func base64End(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
         guard start >= weakRunEnd else { return nil }
-        var end = start
-        // A kept item after a `-` or `_` (`batch-<uuid>`) is not taken into the run.
-        while end < bytes.count, isBase64Byte(bytes[end]), end == start || readableEnd(bytes, from: end) == nil {
-            end += 1
-        }
-        let run = bytes[start ..< end]
+        let bodyEnd = base64BodyEnd(bytes, from: start)
+        let run = bytes[start ..< bodyEnd]
         guard run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) else {
-            weakRunEnd = end
+            weakRunEnd = bodyEnd
             return nil
         }
-        let bodyEnd = end
-        while end < bytes.count, end - bodyEnd < 2, bytes[end] == 0x3d { end += 1 }
+        let end = paddingEnd(bytes, from: bodyEnd)
         let padded = end > bodyEnd
         if padded || run.contains(where: { isDigit($0) || $0 == 0x2b || $0 == 0x2f }) { return end }
         // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
@@ -515,6 +521,23 @@ public enum LogScrubber {
         if run.count >= 22 && notCamelCase { return end }
         weakRunEnd = bodyEnd
         return nil
+    }
+
+    /// The end of the base64 characters from `start` on. A kept item after a `-` or `_` (`batch-<uuid>`)
+    /// is not taken into the run.
+    private static func base64BodyEnd(_ bytes: [UInt8], from start: Int) -> Int {
+        var end = start
+        while end < bytes.count, isBase64Byte(bytes[end]), end == start || readableEnd(bytes, from: end) == nil {
+            end += 1
+        }
+        return end
+    }
+
+    /// The end of up to two `=` of padding at `start`.
+    private static func paddingEnd(_ bytes: [UInt8], from start: Int) -> Int {
+        var end = start
+        while end < bytes.count, end - start < 2, bytes[end] == 0x3d { end += 1 }
+        return end
     }
 }
 
