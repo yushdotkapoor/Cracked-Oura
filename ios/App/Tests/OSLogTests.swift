@@ -939,6 +939,79 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    // MARK: URLs (round 5 F2: `https://10.20.30.40:8080/api/...` became `https://<redacted>`)
+
+    func testAURLStaysReadableAndAKeyInItIsRedacted() {
+        // The reviewer's URLs and the rest of its corpus's: no key, so nothing changes.
+        for url in ["https://10.20.30.40:8080/api/v2/ring/upload", "https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring",
+                    "https://oura.example.com/api/v2/ring/upload-pending", "https://oura.example.com/api/v2/ring/upload",
+                    "https://ring-owner.example.net:8443/api/v2/ring", "https://localhost:8443/health",
+                    "http://127.0.0.1:8000/api/v2/ring", "https://192.168.1.100:8443/api/v2/ring",
+                    "https://oura.example.com/status?count=412&elapsed_ms=1840",
+                    "https://oura.example.com/download/sync%20batch%20status",
+                    "https://oura.example.com/batches/6f1c2a34-9b7e-4c1d-8a2f-0123456789ab",
+                    "https://ring.example.org/api/ring/upload?since=2026-12-08T18:25:48Z&limit=100",
+                    "wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream"] {
+            let line = "upload url=" + url + " status=200"
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        // A key in a URL is still redacted: a path segment, a query value, a host label, the user part.
+        for (line, expected) in [
+            ("put https://oura.example.com/keys/RDGWfYuswmWXQxQraDkdmg/install ok",
+             "put https://oura.example.com/keys/<redacted>/install ok"),
+            ("put https://oura.example.com/keys/axpqmemsabtqpttrrhgpqw/install ok",
+             "put https://oura.example.com/keys/<redacted>/install ok"),
+            ("put https://oura.example.com/keys/4431967d8bacc2659743142b68391d9a/install ok",
+             "put https://oura.example.com/keys/<redacted>/install ok"),
+            ("put https://oura.example.com/keys/44:31:96:7d:8b:ac:c2:65:97:43:14:2b:68:39:1d:9a ok",
+             "put https://oura.example.com/keys/<redacted> ok"),
+            ("put https://oura.example.com/keys/RDGW%2FfYuswmWXQxQraDkdmg%3D%3D/install ok",
+             "put https://oura.example.com/keys/<redacted>/install ok"),
+            ("put https://oura.example.com/f/JBAGZLASMK6DB9V78-7_40XL ok", "put https://oura.example.com/f/<redacted> ok"),
+            ("get https://oura.example.com/up?key=RDGW/fYuswmWXQxQraDkdmg==&n=1 ok",
+             "get https://oura.example.com/up?key=<redacted>&n=1 ok"),
+            ("get https://oura.example.com/up?n=1&key=4431967d8bacc2659743142b68391d9a ok",
+             "get https://oura.example.com/up?n=1&key=<redacted> ok"),
+            ("get https://4431967d8bacc2659743142b68391d9a.example.com/ ok", "get https://<redacted>.example.com/ ok"),
+            ("get https://u:RDGWfYuswmWXQxQraDkdmg@oura.example.com/ ok", "get https://u:<redacted>@oura.example.com/ ok"),
+            // Not a URL without its scheme: judged as any text.
+            ("at 10.20.30.40:8080 ok", "at <redacted> ok"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: random keys in a path segment and in a query, as URL-safe base64, as standard base64 written
+        // for a URL (`%2F` `%2B` `%3D`) or as it is in a query, and as hex.
+        var random = SplitMix(state: 0x0e1_5ca1_ab1e_f2f2)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            let key = Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) })
+            let standard = key.base64EncodedString()
+            let urlSafe = String(standard.dropLast(2).map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            let escaped = standard.replacingOccurrences(of: "/", with: "%2F").replacingOccurrences(of: "+", with: "%2B")
+                .replacingOccurrences(of: "=", with: "%3D")
+            let hexKey = key.map { String(format: "%02x", $0) }.joined()
+            for (spelling, inPath) in [(urlSafe, true), (escaped, true), (hexKey, true), (standard, false)] {
+                var lines = ["get https://oura.example.com/x?key=\(spelling)&n=1 ok",
+                             "get https://oura.example.com/x?n=1&key=\(spelling) ok"]
+                if inPath {
+                    lines += ["put https://oura.example.com/keys/\(spelling)/install ok",
+                              "put https://10.20.30.40:8080/k/\(spelling) ok"]
+                }
+                for line in lines {
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    // 11 characters of base64 hold 8 bytes at the best alignment; 11 hex digits, 5.
+                    if (0 ... (characters.count - 11)).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }

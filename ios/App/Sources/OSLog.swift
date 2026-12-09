@@ -53,7 +53,7 @@
 //          that read as camel case. So a word of 22 letters or more that ends in such a letter
 //          (`centralManagerIsScanning`) or of 22 to 25 with one in its 22nd to 25th place
 //          (`peripheralIsConnecting`, `connectionStateDidChange`) is replaced as well, and so is a path
-//          whose 22 characters before a `/` or at its end end so (`/api/v2/ring/upload-pending`).
+//          outside a URL whose 22 characters before a `/` or at its end end so (`/api/v2/upload-pending`).
 //      (c) it has 16 or more bytes and starts with `J` and a capital up to `P`, as a frame starting `24`
 //          does in base64 (the install frame `24 10 <key>` is 24 characters, `JB` and `A` to `D` first),
 //          whatever its letters; so a word like `JPEGQualityIsLowered` is replaced as well. Also from a
@@ -73,8 +73,8 @@
 // Escapes linked to the end of what rules 1 to 6 replace (as in rule 4) are replaced with it, however few;
 // and when it ends on a letter or digit inside a base64 run, so is the rest of the run with its padding
 // (`bfae6fDf/WXeZqOh/DovYw==`, the base64 of a key, whose head rule 5 takes). So an IP address with a port
-// (a frame, rule 3) takes the path of a URL after it along. Line breaks become spaces. The scrub takes time
-// linear in the length of the message.
+// outside a URL (a frame, rule 3) takes a path after it along. Line breaks become spaces. The scrub takes
+// time linear in the length of the message.
 //
 // Kept as they are (a date or time inside a chain of 16 bytes goes with it, rule 2):
 //   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
@@ -85,6 +85,11 @@
 //     the fields are in range (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
 //   Each only as a word of its own that is not the head of a longer chain: one followed by `:` `-` `.`
 //   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
+// A URL (a scheme of up to ten letters and `://` at a word start) is judged a piece at a time: its scheme
+// and host parted at `:` `/` `.` `[` `]` `@`, its path at `/`, so that an address, a port and the words of
+// a path stay (`https://10.20.30.40:8080/api/v2/ring/upload`, `https://[2001:db8::1]:8443/...`), and a
+// key that is a piece of its own is replaced (`/keys/<key>/install`, a host label of 32 hex digits, the
+// user part). Its query and fragment are judged as any text (`?key=<key>`).
 //
 // Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
 // a row (`24 10`, fifteen one-digit numbers); groups separated by letters, or by four or more characters
@@ -98,8 +103,9 @@
 // in all (`<key>wxyz`, `ab<key>cd`), and (a) does not take the run (no digit, sign or padding in it, and
 // letters that read as camel case, or no capital or no small letter); a frame starting `24` in base64 with
 // no small letter, glued to a word of capitals with no sign between (`TXJBA...`); a key written as a UUID
-// that reads as version 4 (one key in 64), kept as the app's ids are; octal or `\u{}` escapes; and any
-// encoding not listed.
+// that reads as version 4 (one key in 64), kept as the app's ids are; in a URL, a key written as its host
+// (an IPv6 address) or parted by a `/` in its path (standard base64, which a working path holds as `%2F`);
+// octal or `\u{}` escapes; and any encoding not listed.
 
 import RingCore
 
@@ -184,6 +190,22 @@ public enum LogScrubber {
             if let end = readableEnd(bytes, from: index) {
                 out += bytes[index ..< end]
                 index = end
+                continue
+            }
+            if let url = url(bytes, at: index) {
+                // The scheme, host, port and path a piece at a time, each judged on its own: an address
+                // (`10.20.30.40:8080`, `[2001:db8::1]`) and the words of a path are no bytes, and a key there
+                // is a piece of its own (`/keys/<key>/install`). The query goes on as any text.
+                var piece = index
+                for position in index ... url.path {
+                    // `:` `/` `.` `[` `]` `@` part the scheme and host, `/` the path.
+                    let parts: [UInt8] = position < url.host ? [0x3a, 0x2f, 0x2e, 0x5b, 0x5d, 0x40] : [0x2f]
+                    guard position == url.path || parts.contains(bytes[position]) else { continue }
+                    out += scrubbedStretch(Array(bytes[piece ..< position]))
+                    if position < url.path { out.append(bytes[position]) }
+                    piece = position + 1
+                }
+                index = url.path
                 continue
             }
             if var end = redactedEnd(bytes, from: index, weakRunEnd: &weakRunEnd) {
@@ -338,6 +360,26 @@ public enum LogScrubber {
             }
         }
         return end
+    }
+
+    /// A URL at `start`: a scheme of up to ten letters and `://`, then its host (with a port, and whatever
+    /// else stands before the first `/`, `?` or `#`) and its path up to `?`, `#` or a character that a URL
+    /// does not hold. Returns where the host and the path end, or nil.
+    private static func url(_ bytes: [UInt8], at start: Int) -> (host: Int, path: Int)? {
+        guard startsWord(bytes, start) else { return nil }
+        var end = start
+        while end < bytes.count, end - start < 10, isUpper(bytes[end]) || isLower(bytes[end]) { end += 1 }
+        guard end > start, end + 2 < bytes.count, bytes[end] == 0x3a, bytes[end + 1] == 0x2f, bytes[end + 2] == 0x2f
+        else { return nil }
+        // Space, a quote, `<` `>` `\` `^` `` ` `` `{` `|` `}`, a control or non-ASCII byte: no URL holds one.
+        func endsURL(_ byte: UInt8) -> Bool {
+            byte <= 0x20 || byte >= 0x7f || [0x22, 0x27, 0x3c, 0x3e, 0x5c, 0x5e, 0x60, 0x7b, 0x7c, 0x7d].contains(byte)
+        }
+        var host = end + 3
+        while host < bytes.count, !endsURL(bytes[host]), ![0x2f, 0x3f, 0x23].contains(bytes[host]) { host += 1 }
+        var path = host
+        while path < bytes.count, !endsURL(bytes[path]), ![0x3f, 0x23].contains(bytes[path]) { path += 1 }
+        return (host, path)
     }
 
     // MARK: Replaced
