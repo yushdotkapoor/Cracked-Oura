@@ -24,12 +24,16 @@ final class FakeIdentityKeychain: IdentityKeychain, @unchecked Sendable {
     private var items: [String: ClientIdentity] = [:]
     var failAdd = false
     var failDelete = false
+    /// `add` succeeds but keeps nothing, so a lookup by the label finds nothing (an identity the Keychain
+    /// stored under another label, or not at all).
+    var loseAdds = false
 
     var labels: Set<String> { lock.withLock { Set(items.keys) } }
 
     func add(_ identity: ClientIdentity, label: String) throws {
         try lock.withLock {
             if failAdd { throw KeychainError.status(-25299) }
+            if loseAdds { return }
             items[label] = identity
         }
     }
@@ -90,30 +94,41 @@ final class FailingKeychain: KeychainBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var changes = 0
     var failAt: Int?
+    /// Fails a change when it returns true for the change's service and account ("add", "update" or
+    /// "delete" first).
+    var failWhen: ((String, String, String) -> Bool)?
+    /// Stores this instead of what is written to a service (a Keychain that gives back other bytes).
+    var replaceWritesTo: [String: [UInt8]] = [:]
 
     var changeCount: Int { lock.withLock { changes } }
 
-    private func change() throws {
+    private func change(_ operation: String, _ service: String, _ account: String) throws {
         try lock.withLock {
             changes += 1
-            if changes == failAt { throw KeychainError.status(-25293) }
+            if changes == failAt || failWhen?(operation, service, account) == true { throw KeychainError.status(-25293) }
         }
     }
 
+    private func replaced(_ item: KeychainItem) -> KeychainItem {
+        var item = item
+        if let data = lock.withLock({ replaceWritesTo[item.service] }) { item.data = data }
+        return item
+    }
+
     func add(_ item: KeychainItem) throws {
-        try change()
-        try inner.add(item)
+        try change("add", item.service, item.account)
+        try inner.add(replaced(item))
     }
 
     func copy(service: String, account: String) throws -> [UInt8]? { try inner.copy(service: service, account: account) }
 
     func update(_ item: KeychainItem) throws {
-        try change()
-        try inner.update(item)
+        try change("update", item.service, item.account)
+        try inner.update(replaced(item))
     }
 
     func delete(service: String, account: String) throws {
-        try change()
+        try change("delete", service, account)
         try inner.delete(service: service, account: account)
     }
 }

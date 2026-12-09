@@ -7,17 +7,23 @@
 // at most the CLI's own input limit (1 MiB decoded), DER that starts as the CLI requires, a well-formed
 // token and device name. Every error names a field, never its content.
 //
-// The import, in this order (B2's steps, with the test call moved before the store, so that nothing is
-// stored unless the server accepted the new credentials):
+// The import, in this order (B2's steps, with a test call before the store as well as after it, so that
+// nothing is stored unless the server accepted the new credentials, and nothing replaces the credentials
+// in force unless what the Keychain holds works):
 //
 //   1. read and check the file;
 //   2. `SecPKCS12Import` with the typed passphrase (a wrong one is reported and nothing is stored);
 //   3. the owner confirms the host;
 //   4. `GET /api/ring/v1/status` over a session pinned to the bundle's CA and answering with the bundle's
 //      identity; only a 200 with the status object continues;
-//   5. store the token, the CA and the identity in the Keychain (`CredentialStore`), then clear the upload
-//      pause;
-//   6. delete the bundle file and its inbox copies.
+//   5. store the token, the CA and the identity in the Keychain as a candidate (`CredentialStore.install`);
+//      the credentials in force do not change;
+//   6. read the candidate back from the Keychain, check it is the bundle's, build the client from what was
+//      read, and repeat the status call;
+//   7. only if that passes: put the candidate in force (`confirmCandidate`), clear the upload pause, delete
+//      the bundle file and its inbox copies. If anything in steps 5 to 7 fails, the candidate is removed,
+//      the previous credentials (or none) stay in force, the bundle stays on disk, and the failure is
+//      reported.
 //
 // The passphrase is never stored. The p12 bytes and the identity are never written to a file: the
 // identity goes to the Keychain only (as a Keychain identity, not as a p12), the token to the Keychain and
@@ -503,17 +509,26 @@ public enum CredentialError: Error, Equatable, Sendable {
 ///   generic password  server-ca / <generation>       the CA's DER
 ///   identity          label org.crackedoura.ring.identity.<SHA-256 of its certificate>
 ///   generic password  server-config / current        {generation, identity label, name, base_url, expiry}
+///   generic password  server-config / candidate      the same, for a generation not yet in force
+///   generic password  server-config / pending        what an import in progress is doing
 ///
-/// `current` is written last and is the commit: until then the previous credentials stay in force. A
-/// `pending` record, written first, names the generation being written and the one it replaces, so that
-/// what an interrupted import left behind is removed by the next import or by
-/// `finishInterruptedImport()` at launch. An identity is labelled by its certificate's hash, so that
-/// importing the same bundle twice stores it once and removing the old generation keeps it.
+/// An import has two steps. `install` writes the new generation and the `candidate` record and leaves
+/// `current`, the credentials in force, as it was. The importer reads the candidate back (`candidate()`)
+/// and tests it against the server; then `confirmCandidate()` makes it current and removes the generation
+/// it replaced, or `discardCandidate()` removes it. The `pending` record, written before anything else,
+/// says which of the two an interrupted import was in, so that the next import or
+/// `finishInterruptedImport()` at launch completes the confirm or the discard. An identity is labelled by
+/// its certificate's hash, so that importing the same bundle twice stores it once and neither step removes
+/// the identity still in use.
+///
+/// `install` never needs `current`: a malformed record there does not stop a new bundle from replacing it
+/// (its generation's items cannot be found, and stay).
 public final class CredentialStore: @unchecked Sendable {
     public static let tokenService = "server-token"
     public static let caService = "server-ca"
     public static let configService = "server-config"
     static let currentAccount = "current"
+    static let candidateAccount = "candidate"
     static let pendingAccount = "pending"
     public static let identityLabelPrefix = "org.crackedoura.ring.identity."
 
@@ -545,102 +560,181 @@ public final class CredentialStore: @unchecked Sendable {
                              ("cert_not_after_ms",
                               cert_not_after_ms.flatMap { Int(exactly: $0) }.map { JSONBody.Value.int($0) } ?? .null)])
         }
+
+        var isValid: Bool {
+            v == 1 && CredentialStore.isGeneration(generation) && CredentialStore.isIdentityLabel(identity_label)
+        }
     }
 
+    /// The import in progress. Unconfirmed: it is discarded if interrupted. Confirmed: it is completed,
+    /// and `replaces_*` name the generation it replaces.
     struct Pending: Codable, Equatable {
         let v: Int
         let generation: String
         let identity_label: String
+        let confirmed: Bool
         let replaces_generation: String?
         let replaces_identity_label: String?
 
         var json: [UInt8] {
             JSONBody.object([("v", .int(v)), ("generation", .string(generation)),
-                             ("identity_label", .string(identity_label)),
+                             ("identity_label", .string(identity_label)), ("confirmed", .bool(confirmed)),
                              ("replaces_generation", replaces_generation.map { .string($0) } ?? .null),
                              ("replaces_identity_label", replaces_identity_label.map { .string($0) } ?? .null)])
         }
     }
 
     /// The credentials in force; nil when no bundle was ever imported. Throws when the Keychain cannot
-    /// be read (before the first unlock, for example) or holds an incomplete set.
+    /// be read (before the first unlock, for example) or holds an incomplete or malformed set.
     public func current() throws -> ServerCredentials? {
-        try lock.withLock {
-            guard let config = try readConfig() else { return nil }
-            guard let address = ServerAddress.parse(config.base_url),
-                  PairingBundleParser.isDeviceName(config.name),
-                  let tokenBytes = try keychain.read(service: Self.tokenService, account: config.generation),
-                  let token = DeviceToken(String(decoding: tokenBytes, as: UTF8.self)),
-                  let caDER = try keychain.read(service: Self.caService, account: config.generation),
-                  DER.isSingleSequence(caDER),
-                  let identity = try identities.identity(label: config.identity_label)
-            else { throw CredentialError.incomplete }
-            return ServerCredentials(deviceName: config.name, address: address, caDER: caDER, token: token,
-                                     identity: identity, certificateNotAfterMs: config.cert_not_after_ms)
-        }
+        try lock.withLock { try credentials(account: Self.currentAccount) }
     }
 
-    /// Stores the bundle's credentials as a new generation and makes it current.
+    /// The credentials `install` wrote and that are not yet in force, read back from the Keychain the
+    /// same way as `current()`.
+    public func candidate() throws -> ServerCredentials? {
+        try lock.withLock { try credentials(account: Self.candidateAccount) }
+    }
+
+    /// Stores the bundle's credentials as a new generation, as the candidate. What is in force does not
+    /// change until `confirmCandidate()`.
     public func install(_ bundle: PairingBundle, identity: ClientIdentity, certificateNotAfterMs: UInt64?) throws {
         try lock.withLock {
             try finishInterruptedLocked()
             let generation = ids.uuid()
             guard Self.isGeneration(generation) else { throw CredentialError.badGeneration }
             let label = identityLabel(identity)
-            let old = try readConfig()
-            try keychain.write(service: Self.configService, account: Self.pendingAccount,
-                               data: Pending(v: 1, generation: generation, identity_label: label,
-                                             replaces_generation: old?.generation,
-                                             replaces_identity_label: old?.identity_label).json)
+            try writePending(Pending(v: 1, generation: generation, identity_label: label, confirmed: false,
+                                     replaces_generation: nil, replaces_identity_label: nil))
             try keychain.write(service: Self.tokenService, account: generation, data: Array(bundle.token.value.utf8))
             try keychain.write(service: Self.caService, account: generation, data: bundle.caDER)
             try identities.add(identity, label: label)
             let config = Config(v: 1, generation: generation, identity_label: label, name: bundle.name,
                                 base_url: bundle.address.baseURL, cert_not_after_ms: certificateNotAfterMs)
-            try keychain.write(service: Self.configService, account: Self.currentAccount, data: config.json)
-            // Committed. What follows only tidies up; if it fails, the pending record remains and the
-            // next call finishes it.
-            try? finishInterruptedLocked()
+            try keychain.write(service: Self.configService, account: Self.candidateAccount, data: config.json)
         }
     }
 
-    /// Removes what an interrupted import left behind. Call at launch; `install` calls it too.
+    /// Puts the candidate in force and removes the generation it replaces.
+    public func confirmCandidate() throws {
+        try lock.withLock {
+            guard let pending = try readPending(), !pending.confirmed,
+                  let candidate = try readConfig(account: Self.candidateAccount),
+                  candidate.generation == pending.generation, candidate.identity_label == pending.identity_label
+            else { throw CredentialError.incomplete }
+            let replaced = lenientConfig(try keychain.read(service: Self.configService, account: Self.currentAccount))
+            let confirmed = Pending(v: 1, generation: pending.generation, identity_label: pending.identity_label,
+                                    confirmed: true, replaces_generation: replaced?.generation,
+                                    replaces_identity_label: replaced?.identity_label)
+            try writePending(confirmed)
+            try completeLocked(confirmed)
+        }
+    }
+
+    /// Removes the candidate; what is in force stays as it was.
+    public func discardCandidate() throws {
+        try lock.withLock { try finishInterruptedLocked() }
+    }
+
+    /// Completes a confirmed import or removes an unconfirmed one that was interrupted. Call at launch;
+    /// `install` calls it too.
     public func finishInterruptedImport() throws {
         try lock.withLock { try finishInterruptedLocked() }
     }
 
+    // MARK: Steps
+
     private func finishInterruptedLocked() throws {
-        guard let bytes = try keychain.read(service: Self.configService, account: Self.pendingAccount) else { return }
-        if let pending = try? JSONDecoder().decode(Pending.self, from: Data(bytes)) {
-            let current = try readConfig()
-            if pending.generation == current?.generation {
-                // The import committed: remove the generation it replaced.
-                if let old = pending.replaces_generation, old != pending.generation {
-                    try removeGeneration(old, identityLabel: pending.replaces_identity_label, keeping: current)
-                }
-            } else {
-                // The import did not commit: remove what it wrote.
-                try removeGeneration(pending.generation, identityLabel: pending.identity_label, keeping: current)
-            }
+        guard let bytes = try keychain.read(service: Self.configService, account: Self.pendingAccount) else {
+            // A candidate without a pending record cannot be from a running import.
+            try keychain.delete(service: Self.configService, account: Self.candidateAccount)
+            return
         }
+        guard let pending = try? JSONDecoder().decode(Pending.self, from: Data(bytes)), pending.v == 1,
+              Self.isGeneration(pending.generation), Self.isIdentityLabel(pending.identity_label) else {
+            try keychain.delete(service: Self.configService, account: Self.candidateAccount)
+            try keychain.delete(service: Self.configService, account: Self.pendingAccount)
+            return
+        }
+        if pending.confirmed {
+            try completeLocked(pending)
+        } else {
+            try discardLocked(pending)
+        }
+    }
+
+    /// Candidate to current, then the replaced generation removed. Each step can be repeated.
+    private func completeLocked(_ pending: Pending) throws {
+        if let candidate = try keychain.read(service: Self.configService, account: Self.candidateAccount) {
+            guard let config = lenientConfig(candidate), config.generation == pending.generation else {
+                throw CredentialError.incomplete
+            }
+            try keychain.write(service: Self.configService, account: Self.currentAccount, data: candidate)
+        }
+        if let old = pending.replaces_generation {
+            try removeGeneration(old, identityLabel: pending.replaces_identity_label,
+                                 keeping: (pending.generation, pending.identity_label))
+        }
+        try keychain.delete(service: Self.configService, account: Self.candidateAccount)
         try keychain.delete(service: Self.configService, account: Self.pendingAccount)
     }
 
-    private func removeGeneration(_ generation: String, identityLabel: String?, keeping current: Config?) throws {
-        guard Self.isGeneration(generation), generation != current?.generation else { return }
-        try keychain.delete(service: Self.tokenService, account: generation)
-        try keychain.delete(service: Self.caService, account: generation)
-        if let identityLabel, Self.isIdentityLabel(identityLabel), identityLabel != current?.identity_label {
+    /// The candidate's items removed, except what the credentials in force also use.
+    private func discardLocked(_ pending: Pending) throws {
+        let inForce = lenientConfig(try keychain.read(service: Self.configService, account: Self.currentAccount))
+        try keychain.delete(service: Self.configService, account: Self.candidateAccount)
+        try removeGeneration(pending.generation, identityLabel: pending.identity_label,
+                             keeping: inForce.map { ($0.generation, $0.identity_label) })
+        try keychain.delete(service: Self.configService, account: Self.pendingAccount)
+    }
+
+    private func removeGeneration(_ generation: String, identityLabel: String?,
+                                  keeping kept: (generation: String, identityLabel: String)?) throws {
+        if Self.isGeneration(generation), generation != kept?.generation {
+            try keychain.delete(service: Self.tokenService, account: generation)
+            try keychain.delete(service: Self.caService, account: generation)
+        }
+        if let identityLabel, Self.isIdentityLabel(identityLabel), identityLabel != kept?.identityLabel {
             try identities.delete(label: identityLabel)
         }
     }
 
-    private func readConfig() throws -> Config? {
-        guard let bytes = try keychain.read(service: Self.configService, account: Self.currentAccount) else { return nil }
-        guard let config = try? JSONDecoder().decode(Config.self, from: Data(bytes)), config.v == 1,
-              Self.isGeneration(config.generation), Self.isIdentityLabel(config.identity_label)
+    // MARK: Records
+
+    private func credentials(account: String) throws -> ServerCredentials? {
+        guard let config = try readConfig(account: account) else { return nil }
+        guard let address = ServerAddress.parse(config.base_url),
+              PairingBundleParser.isDeviceName(config.name),
+              let tokenBytes = try keychain.read(service: Self.tokenService, account: config.generation),
+              let token = DeviceToken(String(decoding: tokenBytes, as: UTF8.self)),
+              let caDER = try keychain.read(service: Self.caService, account: config.generation),
+              DER.isSingleSequence(caDER),
+              let identity = try identities.identity(label: config.identity_label)
         else { throw CredentialError.incomplete }
+        return ServerCredentials(deviceName: config.name, address: address, caDER: caDER, token: token,
+                                 identity: identity, certificateNotAfterMs: config.cert_not_after_ms)
+    }
+
+    private func readConfig(account: String) throws -> Config? {
+        guard let bytes = try keychain.read(service: Self.configService, account: account) else { return nil }
+        guard let config = lenientConfig(bytes) else { throw CredentialError.incomplete }
         return config
+    }
+
+    /// The record, or nil when it is absent or malformed.
+    private func lenientConfig(_ bytes: [UInt8]?) -> Config? {
+        guard let bytes, let config = try? JSONDecoder().decode(Config.self, from: Data(bytes)), config.isValid
+        else { return nil }
+        return config
+    }
+
+    private func readPending() throws -> Pending? {
+        guard let bytes = try keychain.read(service: Self.configService, account: Self.pendingAccount) else { return nil }
+        return try? JSONDecoder().decode(Pending.self, from: Data(bytes))
+    }
+
+    private func writePending(_ pending: Pending) throws {
+        try keychain.write(service: Self.configService, account: Self.pendingAccount, data: pending.json)
     }
 
     func identityLabel(_ identity: ClientIdentity) -> String {
@@ -737,12 +831,14 @@ public enum BundleImportOutcome: Equatable, Sendable {
     /// The p12 cannot be read, or holds no identity.
     case unusableIdentity
     case hostNotConfirmed
-    /// The status call was answered with something other than a 200 and the status object.
+    /// A status call (before the store, or after it with the stored credentials) was answered with
+    /// something other than a 200 and the status object.
     case serverRefused(ServerError)
-    /// The status call got no answer (a TLS failure included: a server with a certificate from another
-    /// CA ends here).
+    /// A status call got no answer (a TLS failure included: a server with a certificate from another CA
+    /// ends here).
     case serverUnreachable(TransportFailure)
-    /// The Keychain refused a write; the previous credentials stay in force.
+    /// The Keychain refused a write, or what it holds did not read back as the bundle's credentials; the
+    /// previous credentials stay in force.
     case notStored
 }
 
@@ -795,24 +891,44 @@ public struct BundleImporter: Sendable {
         guard let transport = connections.transport(address: bundle.address, caDER: bundle.caDER, identity: identity)
         else { return .serverUnreachable(.tls) }
         let client = ServerClient(address: bundle.address, token: bundle.token, transport: transport)
-        switch await client.statusCall() {
-        case .ok:
-            break
-        case .refused(let error):
-            log.note("upload", "bundle test call: \(error.status.map(String.init) ?? "-") \(error.code ?? "-")")
-            return .serverRefused(error)
-        case .noAnswer(let failure):
-            log.note("upload", "bundle test call: no answer (\(failure))")
-            return .serverUnreachable(failure)
-        }
+        if let failure = await testCall(client, when: "before the store") { return failure }
 
         do {
             try credentials.install(bundle, identity: identity,
                                     certificateNotAfterMs: CertificateValidity.notAfterMs(certificateDER: identity.certificateDER))
         } catch {
             log.note("upload", "bundle: credentials not stored")
+            discardCandidate()
             return .notStored
         }
+        // What the Keychain now holds, read back, must be the bundle's, and must work.
+        let stored: ServerCredentials
+        do {
+            guard let candidate = try credentials.candidate(), Self.isBundle(candidate, bundle, identity) else {
+                throw CredentialError.incomplete
+            }
+            stored = candidate
+        } catch {
+            log.note("upload", "bundle: the stored credentials do not read back")
+            discardCandidate()
+            return .notStored
+        }
+        guard let storedClient = stored.client(connections: connections) else {
+            discardCandidate()
+            return .serverUnreachable(.tls)
+        }
+        if let failure = await testCall(storedClient, when: "with the stored credentials") {
+            discardCandidate()
+            return failure
+        }
+        do {
+            try credentials.confirmCandidate()
+        } catch {
+            log.note("upload", "bundle: the stored credentials could not be put in force")
+            discardCandidate()
+            return .notStored
+        }
+
         do {
             try uploads.clearUploadPause()
         } catch {
@@ -821,6 +937,34 @@ public struct BundleImporter: Sendable {
         let removed = cleaner.remove(imported: url)
         log.note("upload", removed ? "bundle imported and removed" : "bundle imported; a copy could not be removed")
         return .imported(host: bundle.address.displayHost, bundleRemoved: removed)
+    }
+
+    /// Nil when the status call passed; otherwise the outcome to report.
+    private func testCall(_ client: ServerClient, when: String) async -> BundleImportOutcome? {
+        switch await client.statusCall() {
+        case .ok:
+            return nil
+        case .refused(let error):
+            log.note("upload", "bundle test call \(when): \(error.status.map(String.init) ?? "-") \(error.code ?? "-")")
+            return .serverRefused(error)
+        case .noAnswer(let failure):
+            log.note("upload", "bundle test call \(when): no answer (\(failure))")
+            return .serverUnreachable(failure)
+        }
+    }
+
+    private func discardCandidate() {
+        do {
+            try credentials.discardCandidate()
+        } catch {
+            // The pending record stays; `finishInterruptedImport` at the next launch removes the candidate.
+            log.note("upload", "bundle: the candidate could not be removed yet")
+        }
+    }
+
+    static func isBundle(_ stored: ServerCredentials, _ bundle: PairingBundle, _ identity: ClientIdentity) -> Bool {
+        stored.token == bundle.token && stored.address == bundle.address && stored.caDER == bundle.caDER
+            && stored.deviceName == bundle.name && stored.identity.certificateDER == identity.certificateDER
     }
 
     /// Removes the bundle without importing it.

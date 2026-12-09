@@ -208,8 +208,10 @@ final class BundleCLICrossCheckTests: XCTestCase {
 
         // The import, over fakes of PKCS#12, the owner and the TLS session.
         let transport = ScriptedTransport()
-        transport.then(json(200, "{\"contract\": 1, \"role\": \"scratch\", \"server_time_ms\": 5, \"rings\": [], "
-            + "\"backup\": {\"last_ok_at_ms\": null}}"))
+        for _ in 0 ..< 2 {   // the test call, then the same with the credentials read back from the Keychain
+            transport.then(json(200, "{\"contract\": 1, \"role\": \"scratch\", \"server_time_ms\": 5, \"rings\": [], "
+                + "\"backup\": {\"last_ok_at_ms\": null}}"))
+        }
         let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 43))
         let backend = InMemoryKeychain(), identities = FakeIdentityKeychain(), pause = PauseClearer()
         let credentials = CredentialStore(keychain: KeychainStore(backend: backend), identities: identities,
@@ -228,8 +230,9 @@ final class BundleCLICrossCheckTests: XCTestCase {
 
         // The server accepts the Authorization header the Swift client sent, for this device; and refuses
         // the same header with one character of the token changed (so the check cannot pass vacuously).
-        let header = try XCTUnwrap(transport.requests.first?.headers["Authorization"])
-        XCTAssertTrue(header == "Bearer " + token)
+        XCTAssertEqual(transport.requests.count, 2)
+        let header = try XCTUnwrap(transport.requests.last?.headers["Authorization"])
+        XCTAssertTrue(header == "Bearer " + token, "the header built from the stored token")
         let check = """
         import sys
         from starlette.datastructures import Headers
