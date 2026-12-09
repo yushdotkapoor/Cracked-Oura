@@ -1,0 +1,284 @@
+"""
+The ring upload API, /api/ring/v1/ (design v3 A1 and A3).
+
+    1  POST /batches                       upload one batch          device token   2,097,152 bytes
+    2  GET  /rings/{serial}                one ring object           any credential
+    3  PUT  /rings/{serial}                register at pairing       device token   4,096 bytes
+    4  PUT  /rings/{serial}/key            key escrow                device token   4,096 bytes
+    5  PUT  /rings/{serial}/key/verified   key proven on the ring    device token   4,096 bytes
+    6  GET  /status                        app screen, dashboard     any credential
+
+Rules for every route here:
+
+- No route declares a body or parameter model: the handler reads the raw body itself and `ring.service`
+  validates it, so FastAPI never produces a 422 that echoes input.
+- Every error is `ring_error(status, code)`: fixed JSON, no part of the request. An unexpected failure
+  answers a fixed 500 and logs the exception's class and where it was raised, never its message.
+- Checks run in this order: authentication and scope (AuthMiddleware), the role marker, the request
+  limits, parsing (which includes the serial in the path), ring authorisation.
+- Any other path or method under the prefix answers 404 `not_found` (the catch-all at the end).
+- The limits are in memory, per device token, and are checked here and not in a middleware, which would
+  run outside AuthMiddleware and could not see the device id.
+- Blocking work (the database, file locks) runs in a worker thread.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import re
+import shutil
+import time
+import traceback
+from collections import deque
+from typing import Any, Awaitable, Callable, Deque, Dict, Optional, Tuple
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+
+from backend.src.api import auth
+from backend.src.ring import role, service, wire
+from backend.src.ring.errors import RingError, ring_error
+
+logger = logging.getLogger("RingAPI")
+
+PREFIX = "/api/ring/v1"
+MAX_BATCH_BYTES = wire.MAX_BODY_BYTES            # endpoint 1
+MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4 and 5
+RATE_MAX_REQUESTS = 300                          # per device token ...
+RATE_WINDOW_S = 600                              # ... in any 10 minutes, then 429 `rate`
+BYTE_BUDGET_PER_DAY = 256 * 1024 * 1024          # per device token and UTC day, then 429 `byte_budget`
+MIN_FREE_BYTES = 3 * 1024 ** 3                   # 507 `disk_low` below this on the data directory's volume
+DAY_S = 86400
+
+_SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
+_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+router = APIRouter(prefix=PREFIX, include_in_schema=False)
+
+
+# --- Limits (A3) -----------------------------------------------------------------------------------
+
+class Limits:
+    """
+    The two in-memory limits of A3, per device id. Used on the event loop only. A refused request is not
+    counted, so a client that waits `Retry-After` gets through. A restart forgets both; `records_24h` in
+    the ring object is the figure that survives one.
+    """
+
+    def __init__(self) -> None:
+        self._requests: Dict[str, Deque[float]] = {}
+        self._bytes: Dict[str, Tuple[int, int]] = {}   # device id -> (UTC day number, bytes accepted that day)
+
+    def reset(self) -> None:
+        self._requests.clear()
+        self._bytes.clear()
+
+    def request(self, device_id: str) -> Optional[int]:
+        """Counts one request; or returns the seconds to wait when 300 were made in the last 10 minutes."""
+        now = _monotonic()
+        stamps = self._requests.setdefault(device_id, deque())
+        while stamps and stamps[0] <= now - RATE_WINDOW_S:
+            stamps.popleft()
+        if len(stamps) >= RATE_MAX_REQUESTS:
+            return max(1, int(stamps[0] + RATE_WINDOW_S - now) + 1)
+        stamps.append(now)
+        return None
+
+    def _used(self, device_id: str, day: int) -> int:
+        stored_day, used = self._bytes.get(device_id, (day, 0))
+        return used if stored_day == day else 0
+
+    def bytes_refusal(self, device_id: str, size: int) -> Optional[int]:
+        """The seconds until the next UTC day when `size` more bytes would pass today's budget, else None."""
+        now = _wall_clock()
+        if self._used(device_id, int(now // DAY_S)) + size > BYTE_BUDGET_PER_DAY:
+            return max(1, int(DAY_S - now % DAY_S) + 1)
+        return None
+
+    def add_bytes(self, device_id: str, size: int) -> None:
+        day = int(_wall_clock() // DAY_S)
+        self._bytes[device_id] = (day, self._used(device_id, day) + size)
+
+
+limits = Limits()
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _wall_clock() -> float:
+    return time.time()
+
+
+def _free_bytes() -> int:
+    """Free space on the data directory's volume."""
+    from backend.src import database
+
+    return shutil.disk_usage(database.BASE_DIR).free
+
+
+# --- Shared steps ----------------------------------------------------------------------------------
+
+Handler = Callable[[Request], Awaitable[Response]]
+
+
+def _guarded(handler: Handler) -> Handler:
+    """Turns RingError into the fixed JSON error, and anything else into a fixed 500."""
+
+    @functools.wraps(handler)
+    async def wrapper(request: Request) -> Response:
+        try:
+            return await handler(request)
+        except RingError as e:
+            return ring_error(e.status, e.code, e.retry_after)
+        except Exception as e:
+            # The class and the frames only: an exception message could repeat input.
+            where = "".join(traceback.format_tb(e.__traceback__)[-3:])
+            logger.error("Ring request failed (%s).\n%s", e.__class__.__name__, where)
+            return JSONResponse({"detail": "Internal error.", "code": "internal"}, status_code=500)
+
+    return wrapper
+
+
+def _gate(request: Request) -> Optional[str]:
+    """
+    The checks every ring request passes after authentication: the role marker (503 `role_not_set`),
+    then, for a device token, the request rate (429 `rate`). Returns the device id, None for a session
+    or launch-token caller.
+    """
+    if role.read_role() is None:
+        raise RingError(503, "role_not_set")
+    if auth._request_auth(request).method != "device":
+        return None
+    device = auth.request_device(request)
+    if device is None:  # the device file became unreadable after the middleware accepted the token
+        raise RingError(401, "bad_token")
+    retry_after = limits.request(device[0])
+    if retry_after is not None:
+        raise RingError(429, "rate", retry_after)
+    return device[0]
+
+
+def _device_only(request: Request) -> str:
+    device_id = _gate(request)
+    if device_id is None:  # AuthMiddleware already refuses this; kept so the handler never runs without a device
+        raise RingError(403, "scope")
+    return device_id
+
+
+def _declared_length(request: Request, limit: int) -> int:
+    """`Content-Length`: 411 when missing or not a number, 413 when above the endpoint's limit (before reading)."""
+    raw = request.headers.get("content-length", "").strip()
+    if not raw.isascii() or not raw.isdigit():
+        raise RingError(411, "length_required")
+    length = int(raw)
+    if length > limit:
+        raise RingError(413, "too_large")
+    return length
+
+
+async def _read_body(request: Request, length: int, bad_code: str) -> bytes:
+    """Exactly `length` bytes of body; a body that is shorter or longer than declared is refused."""
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > length:
+            raise RingError(400, bad_code)
+        chunks.append(chunk)
+    if size != length:
+        raise RingError(400, bad_code)
+    return b"".join(chunks)
+
+
+def _serial(request: Request) -> str:
+    serial = request.path_params.get("serial", "")
+    if not _SERIAL_RE.fullmatch(serial):
+        raise RingError(404, "not_found")
+    return serial
+
+
+async def _small_body(request: Request, device_id: str) -> bytes:
+    """The body of endpoints 3 to 5: capped at 4,096 bytes by its declared length, counted in the byte budget."""
+    length = _declared_length(request, MAX_SMALL_BODY_BYTES)
+    retry_after = limits.bytes_refusal(device_id, length)
+    if retry_after is not None:
+        raise RingError(429, "byte_budget", retry_after)
+    limits.add_bytes(device_id, length)
+    return await _read_body(request, length, "bad_body")
+
+
+def _json(payload: Any) -> JSONResponse:
+    return JSONResponse(payload)
+
+
+# --- Endpoints -------------------------------------------------------------------------------------
+
+@router.post("/batches")
+@_guarded
+async def upload_batch(request: Request) -> Response:
+    device_id = _device_only(request)
+    length = _declared_length(request, MAX_BATCH_BYTES)
+    retry_after = limits.bytes_refusal(device_id, length)
+    if retry_after is not None:
+        raise RingError(429, "byte_budget", retry_after)
+    if _free_bytes() < MIN_FREE_BYTES:
+        raise RingError(507, "disk_low")
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    service.check_upload_headers(headers)
+    limits.add_bytes(device_id, length)
+    body = await _read_body(request, length, "bad_container")
+    return _json(await asyncio.to_thread(service.upload, device_id, headers, body))
+
+
+@router.get("/rings/{serial}")
+@_guarded
+async def get_ring(request: Request) -> Response:
+    _gate(request)
+    serial = _serial(request)
+    return _json(await asyncio.to_thread(service.get_ring, serial))
+
+
+@router.put("/rings/{serial}")
+@_guarded
+async def register_ring(request: Request) -> Response:
+    device_id = _device_only(request)
+    body = await _small_body(request, device_id)
+    serial = _serial(request)
+    return _json(await asyncio.to_thread(service.register, device_id, serial, body))
+
+
+@router.put("/rings/{serial}/key")
+@_guarded
+async def escrow_key(request: Request) -> Response:
+    device_id = _device_only(request)
+    body = await _small_body(request, device_id)
+    serial = _serial(request)
+    await asyncio.to_thread(service.escrow_key, device_id, serial, body)
+    return Response(status_code=204)
+
+
+@router.put("/rings/{serial}/key/verified")
+@_guarded
+async def mark_key_verified(request: Request) -> Response:
+    device_id = _device_only(request)
+    body = await _small_body(request, device_id)
+    serial = _serial(request)
+    await asyncio.to_thread(service.mark_key_verified, device_id, serial, body)
+    return Response(status_code=204)
+
+
+@router.get("/status")
+@_guarded
+async def get_status(request: Request) -> Response:
+    device_id = _gate(request)
+    # `devices` is for the owner (session or launch token), not for a device token (A4).
+    return _json(await asyncio.to_thread(service.status, device_id is None))
+
+
+@router.api_route("/{rest:path}", methods=_ALL_METHODS)
+@_guarded
+async def not_found(request: Request) -> Response:
+    _gate(request)
+    raise RingError(404, "not_found")
