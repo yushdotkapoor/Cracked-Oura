@@ -81,8 +81,27 @@ public final class DrainEngine: @unchecked Sendable {
 
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
     /// runs while the wizard holds the gate. Sessions of one ring are exclusive (`SessionGate`), and this
-    /// engine runs one at a time: a call while one runs returns `.skipped` without touching the transport.
+    /// engine runs one at a time: a call while one runs returns `.skipped(.alreadyRunning)` without touching
+    /// the transport.
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
+        // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
+        // the session is skipped with no transport call, no state change and no START row tried.
+        switch deps.gate.beginSession(serial: serial, fromPairing: fromPairing) {
+        case .alreadyRunning:
+            deps.log.note("drain", "skipped: a session of this ring is running")
+            return .skipped(.alreadyRunning)
+        case .gateHeld:
+            deps.log.note("drain", "skipped: the wizard holds the gate")
+            return .skipped(.gateHeld)
+        case .pairingRequested:
+            deps.log.note("drain", "skipped: the wizard is waiting to start")
+            return .skipped(.pairingRequested)
+        case .started:
+            break
+        }
+        defer { deps.gate.endSession(serial: serial) }
+        // One engine has one transport, so it runs one session at a time, another ring's included. Refused
+        // like the gate's refusals: that session owns the link.
         let free: Bool = lock.withLock {
             if running { return false }
             running = true
@@ -90,27 +109,12 @@ public final class DrainEngine: @unchecked Sendable {
         }
         guard free else {
             deps.log.note("drain", "skipped: a session is already running")
-            return .skipped
+            return .skipped(.alreadyRunning)
         }
         defer { lock.withLock { running = false } }
 
-        // START. When the session cannot start because the link is another's (a session of this ring runs,
-        // or the wizard holds the gate) it makes no transport call (amendment 15 G-5). Every other reason
-        // to skip disconnects once, so that a ring the system connected is not left connected with no
-        // session (Project Agent ruling S1 on amendment 15; a3:295).
-        switch deps.gate.beginSession(serial: serial, fromPairing: fromPairing) {
-        case .alreadyRunning:
-            deps.log.note("drain", "skipped: a session of this ring is running")
-            return .skipped
-        case .gateHeld:
-            deps.log.note("drain", "skipped: the wizard holds the gate")
-            return .skipped
-        case .pairingRequested:
-            return await skip("the wizard is waiting to start")
-        case .started:
-            break
-        }
-        defer { deps.gate.endSession(serial: serial) }
+        // START's rows (a3:299-302). A skip there is END(skipped): one disconnect, so that a ring the system
+        // connected is not left connected with no session (Project Agent ruling S1; a3:295).
         let key: [UInt8]
         do {
             let state = try deps.state.read()
@@ -218,7 +222,7 @@ public final class DrainEngine: @unchecked Sendable {
 
     private enum Next {
         case prep, flush, fetch, fresh
-        /// `withoutAnchor`: at `passes` = 200, or yielding to the wizard (amendment 16 Z G-5 rule 5).
+        /// `withoutAnchor`: at `passes` = 200, or yielding to the wizard (amendment 17 G-5 rule 7).
         case final(withoutAnchor: Bool)
         case end(SessionOutcome)
     }
@@ -226,22 +230,6 @@ public final class DrainEngine: @unchecked Sendable {
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
         var next = await auth(s, link)
         while true {
-            // Z G-5 rule 5 (as the Project Agent ruled): while `enterPairing()` waits, a background session
-            // yields. It is never cut inside a step: a FLUSH or a fetch in flight ends whole (a fetch is
-            // collected, evaluated and accepted), then instead of the next FLUSH or FETCH it goes to FINAL,
-            // without an anchor as at 200 passes. So no FLUSH or fetch starts after the wizard asks, whichever
-            // row comes next (an ACCEPT's FLUSH, an empty ACCEPT's FRESH and its rebase, a back-off, a rebase
-            // or a cursor reset).
-            switch next {
-            case .flush, .fetch:
-                if !s.fromPairing, deps.gate.pairingWaits {
-                    deps.log.note("drain", "yield: the wizard is waiting")
-                    next = .final(withoutAnchor: true)
-                    continue
-                }
-            default:
-                break
-            }
             switch next {
             case .prep: next = await prep(s, link)
             case .flush: next = await flush(s, link)
@@ -255,12 +243,11 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// END(skipped) for a reason other than the link being another's: one disconnect, nothing else, and the
-    /// schedule unchanged.
+    /// END(skipped) from a START row: one disconnect, nothing else, and the schedule unchanged.
     private func skip(_ reason: String) async -> SessionOutcome {
         await deps.transport.disconnect()
         deps.log.note("drain", "skipped: \(reason)")
-        return .skipped
+        return .skipped(.other)
     }
 
     // MARK: AUTH, AUTH_NONCE, AUTH_RESULT
@@ -656,7 +643,15 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = (new.last!.ringMs, summaryAtMs)
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
-        return s.passes >= Self.maxPasses ? .final(withoutAnchor: true) : .flush
+        if s.passes >= Self.maxPasses { return .final(withoutAnchor: true) }
+        // Amendment 17 G-5 rule 7: while an `enterPairing()` call waits, a background session takes FINAL in
+        // place of this FLUSH, without an anchor as at 200 passes. The fetch it ends on was delivered and
+        // accepted whole. Only this row yields: an empty ACCEPT still goes to FRESH, which may fetch once more.
+        if !s.fromPairing, deps.gate.pairingRequested {
+            deps.log.note("drain", "yield: the wizard is waiting")
+            return .final(withoutAnchor: true)
+        }
+        return .flush
     }
 
     // MARK: FRESH
@@ -835,7 +830,7 @@ public final class DrainEngine: @unchecked Sendable {
     static func describe(_ outcome: SessionOutcome) -> String {
         switch outcome {
         case .ok: return "ok"
-        case .skipped: return "skipped"
+        case .skipped(let reason): return "skipped (\(reason))"
         case .latched(let reason): return "latched (\(reason))"
         case .error(let reason): return "error (\(reason))"
         }

@@ -84,33 +84,45 @@ What the app's implementations (WP6a) must do for RingCore:
   `writeDurably` creates missing parent directories; a rename between
   `Outbox/` and `Outbox/rejected/` is atomic (one APFS volume).
 
-The wizard's gate, for the pairing flow (WP5c) and the app's arming (WP6d),
-as the Project Agent ruled on amendment 15 (S1, S2):
+The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
+(WP5c) and the app (WP6d):
 
-- `await gate.enterPairing(serial:)` at the start of `PairingFlow.run` and
-  before a retry of R16, with the ring's serial when the wizard knows it.
-  From the call on no background session starts; it returns once no session
-  of any ring runs, and only then sets the gate, so a background session
-  never uses a transport while the gate is set. `leavePairing()` at once
-  after R16's session, and on every exit.
-- While `enterPairing` waits (`gate.pairingWaits`), a running background
-  session yields (amendment 16 Z G-5 rule 5): the FLUSH or fetch in flight
-  ends whole, then the session goes to FINAL without an anchor, as at 200
-  passes. No FLUSH or fetch starts after the ask. R16's own session
-  (`fromPairing: true`) never yields.
-- `gate.pairingActive` says whether the gate is set, and `gate.pairingSerial`
-  which ring the wizard named when it set it (nil when the gate is clear or no
-  serial was given).
-- `gate.addObserver` is called with `true` when the gate is set (before
-  `enterPairing` returns: cancel every pending connect) and `false` when it is
-  cleared (re-check `due` for every ring and arm).
-- Sessions of one ring are exclusive: a second `runSession` for a ring with
-  one running returns `.skipped` and makes no transport call. So does a
-  background session while the gate is set (the link may be the wizard's).
-  A session skipped for any other reason calls `disconnect()` once, so a ring
-  the system connected is not left connected with no session.
-- `DrainGateTests` models this arming around the engine and checks the rules
-  over random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).
+- `await gate.enterPairing()` at the start of `PairingFlow.run` and before a
+  retry of R16. From the call on no background session starts; it returns
+  once no session of any ring runs, and sets the gate in that same step, so a
+  background session never uses a transport while the gate is set.
+  `leavePairing()` at once after R16's session, and on every exit.
+- `gate.pairingSerial`: `PairingFlow.run` sets it to the ring's serial when it
+  takes the connection (R5, or R13 on a resume) and to nil at the hand-over
+  before R16 and at every exit (rule 6). `leavePairing()` also clears it.
+- While `enterPairing` waits (`gate.pairingRequested`), a running background
+  session takes FINAL, without an anchor as at 200 passes, in place of the
+  FLUSH after its next non-empty ACCEPT (rule 7). Other rows are unchanged:
+  a back-off, a rebase or an empty ACCEPT's FRESH may fetch once more. R16's
+  own session (`fromPairing: true`) never yields.
+- `runSession` asks `beginSession` first. When it refuses (the gate is set,
+  `enterPairing` waits, or a session of that ring runs) the session returns
+  `.skipped(.gateHeld)`, `.skipped(.pairingRequested)` or
+  `.skipped(.alreadyRunning)` with no transport call and no state change
+  (rule 1). An engine already running a session returns
+  `.skipped(.alreadyRunning)` the same way. A START row's skip (state or key
+  unreadable, latch, drain pause) is `.skipped(.other)` and calls
+  `disconnect()` once.
+- `gate.addObserver` is called with `true` when the gate is set and `false`
+  when it is cleared, before `enterPairing` or `leavePairing` returns.
+
+What the app (WP6d) does with it (rules 3 to 5):
+
+- It arms a pending connect for a ring only when `due` is true,
+  `gate.sessionRunning(serial:)` is false and `gate.pairingActive` is false.
+- After `.skipped(reason)` it cancels that peripheral's connection, unless the
+  reason is `.alreadyRunning`, a session for that serial is running when it
+  cancels, or `gate.pairingSerial` equals that serial.
+- Its observer cancels every pending connect on `true`, and re-checks the
+  arming rule for every ring on `false`.
+
+`DrainGateTests` models this app around the engine and checks the rules over
+random interleavings (`WP5B_GATE_SEEDS=<n>`, default 200).
 
 On the Mac the same `swift test` works with the Xcode toolchain. The app
 target is built there only:

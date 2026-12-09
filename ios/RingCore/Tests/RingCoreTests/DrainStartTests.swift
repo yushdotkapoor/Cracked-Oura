@@ -15,11 +15,11 @@ extension DrainWorld {
 final class DrainStartTests: XCTestCase {
     private let minute: UInt64 = 60_000
 
-    /// A skipped session: one disconnect and no other transport call (ruling S1), or with the gate held no
-    /// call at all (Y G-5); the schedule unchanged.
+    /// A skipped session: a START row's skip makes one disconnect and no other transport call (ruling S1),
+    /// the gate's refusal no call at all (amendment 17 G-5 rule 1); the schedule unchanged.
     private func assertSkipped(_ w: DrainWorld, gate: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
         let before = try? w.store.read().rings[w.serial]
-        XCTAssertEqual(w.session(file: file, line: line), .skipped, file: file, line: line)
+        XCTAssertEqual(w.session(file: file, line: line), .skipped(gate ? .gateHeld : .other), file: file, line: line)
         XCTAssertEqual(w.ring.connectCalls, 0, "connect", file: file, line: line)
         XCTAssertEqual(w.ring.disconnectCalls, gate ? 0 : 1, "disconnect", file: file, line: line)
         XCTAssertEqual(w.ring.writeCalls, 0, "write", file: file, line: line)
@@ -30,7 +30,7 @@ final class DrainStartTests: XCTestCase {
     func testUnreadableStateIsSkipped() {
         let w = DrainWorld()
         w.files.seed("/app/state.json", Array("{\"v\":2}".utf8))
-        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.session(), .skipped(.other))
         XCTAssertEqual(w.ring.events, ["disconnect"])
         XCTAssertEqual(w.files.contents("/app/state.json"), Array("{\"v\":2}".utf8), "nothing written")
     }
@@ -49,7 +49,7 @@ final class DrainStartTests: XCTestCase {
         assertSkipped(w)
         let v = DrainWorld()
         try! v.store.update { $0.rings = [:] }
-        XCTAssertEqual(v.session(), .skipped)
+        XCTAssertEqual(v.session(), .skipped(.other))
         XCTAssertEqual(v.ring.events, ["disconnect"])
     }
 
@@ -126,7 +126,7 @@ final class DrainStartTests: XCTestCase {
             async let b = engine.runSession(serial: serial)
             return await [a, b]
         }
-        XCTAssertEqual(outcomes?.filter { $0 == .skipped }.count, 1)
+        XCTAssertEqual(outcomes?.filter { $0 == .skipped(.alreadyRunning) }.count, 1)
         XCTAssertEqual(outcomes?.filter { $0 == .ok }.count, 1)
         XCTAssertEqual(w.ring.connectCalls, 1)
     }

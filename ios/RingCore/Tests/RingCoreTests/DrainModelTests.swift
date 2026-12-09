@@ -11,9 +11,9 @@
 // - at most one rebase per session;
 // - nothing the Allowlist refuses is written, every connection is disconnected and read by one consumer
 //   (checked by DrainWorld.session);
-// - a session skipped because the wizard holds the gate makes no transport call, one skipped for any
-//   other reason makes exactly one, a disconnect (ruling S1); a session that is not `ok` seals no final
-//   batch, an `ok` one exactly one;
+// - a session skipped because the wizard holds the gate (`.skipped(.gateHeld)`) makes no transport call,
+//   one skipped by a START row (`.skipped(.other)`) exactly one, a disconnect (ruling S1); a session that
+//   is not `ok` seals no final batch, an `ok` one exactly one;
 // - at the end, after a quiet period: every sealed batch reached the server exactly once, and (without a
 //   reboot) every record the ring wrote did.
 
@@ -143,7 +143,9 @@ final class DrainModelTests: XCTestCase {
                 if sealedTimes[uid] != nil && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
                 sealedTimes[uid, default: 0] += 1
             }
-            if outcome == .skipped {
+            if case .skipped(let reason) = outcome {
+                // The gate's refusal makes no call (amendment 17 G-5 rule 1); a START row's skip one disconnect.
+                XCTAssertEqual(reason, gateSet ? .gateHeld : .other, context)
                 XCTAssertEqual(ring.totalCalls, callsBefore + (gateSet ? 0 : 1), context)
                 XCTAssertEqual(ring.disconnectCalls, disconnectsBefore + (gateSet ? 0 : 1), context)
             }

@@ -65,7 +65,7 @@ final class DrainAuthTests: XCTestCase {
         XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
         XCTAssertEqual(w.ring.writeCalls, 2, "nothing is sent after the refusal")
         let calls = w.ring.totalCalls
-        XCTAssertEqual(w.session(), .skipped)
+        XCTAssertEqual(w.session(), .skipped(.other))
         XCTAssertEqual(w.ring.totalCalls, calls + 1, "skipped: one disconnect and nothing else (ruling S1)")
         XCTAssertEqual(w.ring.events.last, "disconnect")
     }
