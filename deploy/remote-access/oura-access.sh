@@ -21,17 +21,21 @@
 # revoke-device <name> takes the certificate off the device list and also revokes the ring token
 # of that name (only app devices have one). It ends in one of these ways:
 #   - a name on the device list: "Device '<name>' revoked. ..." and exit code 0;
-#   - a name not on the list whose ring token it revoked: "... its ring token is revoked." and 0;
+#   - a name not on the list whose ring token `ring list-devices` shows as active: this run
+#     revokes it, "... this run revoked its ring token." and 0;
+#   - a name not on the list whose ring token is shown as revoked: nothing is changed, "... its ring
+#     token was revoked already, so nothing was changed." and 0;
 #   - any other name: "error: no device named '<name>'" and exit code 1;
 #   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
 # Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
 # was not revoked (or could not be looked up) and which command revokes it, in two cases:
 #   - run as root (sudo), for a name on the device list: the ring commands never run as root;
-#   - not run as root, when the ring command fails or cannot be started (no backend interpreter, a
+#   - not run as root, when a ring command fails or cannot be started (no backend interpreter, a
 #     backend without the `ring` commands), for a name on the device list or not.
 # In every other case there is no warning line: as root for a name not on the list (no token is
 # looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
-# looked up), and when the ring command revokes the token or finds none of that name.
+# looked up), and when the ring commands revoke the token, find it revoked already or find none of
+# that name.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
@@ -61,6 +65,11 @@ owner_home() {
 }
 
 PKI_DIR=${CRACKED_OURA_PKI_DIR:-$(owner_home)/.local/share/CrackedOura/pki}
+TMPDIR=${TMPDIR:-/tmp}
+# Made absolute once: the ring commands run from the repository root, where a relative path given
+# to them (the PKCS#12, the CA, the bundle) would name another file.
+[[ $PKI_DIR == /* ]] || PKI_DIR=$PWD/$PKI_DIR
+[[ $TMPDIR == /* ]] || TMPDIR=$PWD/$TMPDIR
 SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
 STATE_LOCK="$PKI_DIR/state.lock"
@@ -143,10 +152,13 @@ state_lock() {
 }
 
 # Gives the lock back (closing the descriptor releases it). The end of the process does the same.
+# STATE_LOCKED is cleared first. A rollback that a signal starts between the two steps then takes
+# the lock again before it changes anything; the other order would let it rewrite devices.map
+# believing it still held a lock that was already given back.
 state_unlock() {
     if [ -n "$STATE_LOCKED" ]; then
-        exec 9<&-
         STATE_LOCKED=""
+        exec 9<&-
     fi
 }
 
@@ -164,8 +176,14 @@ with_state_lock() {
 # lock, so a file of that kind which is already there was left by a run that was killed: it goes.
 state_tmp() {
     local file=$1
-    rm -f -- "$file".tmp.?????????? || return 1
+    state_tmp_clear "$file" || return 1
     mktemp -- "$file.tmp.XXXXXXXXXX"
+}
+
+# Removes the new files of <file> that never took its place. Only under the lock, so none of them
+# is one that another run is still writing.
+state_tmp_clear() {
+    rm -f -- "$1".tmp.??????????
 }
 
 put_in_place() {
@@ -200,11 +218,11 @@ map_remove_lines_locked() {
     put_in_place "$tmp" "$DEVICES_MAP"
 }
 
-# Adds one line at the end of devices.map.
+# Adds one line at the end of devices.map, made first as init makes it when it is missing.
 map_append_line() { with_state_lock map_append_line_locked "$@"; }
 map_append_line_locked() {
     local line=$1 tmp before after
-    [ -f "$DEVICES_MAP" ] || return 1
+    map_create_locked || return 1
     before=$(count_lines "$DEVICES_MAP") || return 1
     tmp=$(state_tmp "$DEVICES_MAP") || return 1
     if ! { cat -- "$DEVICES_MAP" && printf '%s\n' "$line"; } > "$tmp" 2>/dev/null \
@@ -458,10 +476,19 @@ ring_revoke_hint() {
     printf '(cd %q && backend/venv/bin/python -m backend.src.cli ring revoke-device %q)' "$REPO_ROOT" "$1"
 }
 
-# Revokes the ring token called <name>, if there is one. Returns 0 when it was revoked, 3 when no
-# token has that name (the usual case: only app devices have one), anything else on failure.
-# Prints nothing itself; on failure RING_FAILURE holds one line saying why.
+# Sets RING_FAILURE to one line saying why a ring command failed, from what it wrote (<output>), or
+# to <fallback> when it wrote nothing. The last line says the most (the end of a traceback, the
+# usage error).
 RING_FAILURE=""
+ring_failure_from() {
+    RING_FAILURE=$(printf '%s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
+    RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
+    [ -n "$RING_FAILURE" ] || RING_FAILURE=$2
+}
+
+# Revokes the ring token called <name>, if there is one. Returns 0 when it is revoked (also when it
+# was already), 3 when no token has that name (the usual case: only app devices have one), anything
+# else on failure. Prints nothing itself; on failure RING_FAILURE holds one line saying why.
 revoke_ring_token() {
     local name=$1 out rc=0
     RING_FAILURE=""
@@ -470,12 +497,7 @@ revoke_ring_token() {
     out=$(ring_cli revoke-device "$name" 2>&1 >/dev/null) || rc=$?
     case $rc in
         0|3) ;;
-        *)
-            # The last line the command wrote says the most (the end of a traceback, the usage error).
-            RING_FAILURE=$(printf '%s\n' "$out" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
-            RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
-            [ -n "$RING_FAILURE" ] || RING_FAILURE="the ring command ended with exit code $rc"
-            ;;
+        *) ring_failure_from "$out" "the ring command ended with exit code $rc" ;;
     esac
     return "$rc"
 }
@@ -524,6 +546,15 @@ add_app_rollback() {
     # A second Ctrl-C must not stop the clean-up halfway.
     trap '' INT TERM HUP
     set +e
+    # The standard output and error the command was started with (see cmd_add_app). A signal may
+    # have stopped a step whose output went elsewhere, `{ ...; } > new-file 2>/dev/null`, and the
+    # trap and this rollback started with those redirections in force.
+    exec 1>&7 2>&8 7>&- 8>&-
+    # A step that rewrites devices.map was stopped before its new file took the old one's place.
+    # This run holds the lock during such a step, so every such file is one it made.
+    if [ -n "$STATE_LOCKED" ]; then
+        state_tmp_clear "$DEVICES_MAP"
+    fi
     if [ -n "$ADD_APP_BUNDLE_DIR" ]; then
         rm -rf -- "$ADD_APP_BUNDLE_DIR"
     fi
@@ -597,6 +628,12 @@ cmd_add_app() {
     [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first, or use a new name)"
 
     ADD_APP_NAME=$name
+    # Kept for the rollback, which writes there whatever redirection a signal finds in force.
+    exec 7>&1 8>&2
+    # Output read by a pipe whose reader is gone (`add-app NAME 2>&1 | tee log`, and the Ctrl-C that
+    # ended tee as well) makes a write fail, and nothing more: by default the first write would end
+    # the script there, in the middle of the rollback.
+    trap '' PIPE
     trap add_app_rollback EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -616,7 +653,7 @@ cmd_add_app() {
     state_unlock
 
     # mktemp -d makes the directory with mode 0700; the chmod says so again in case of an odd mktemp.
-    ADD_APP_BUNDLE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oura-app-bundle.XXXXXXXXXX")
+    ADD_APP_BUNDLE_DIR=$(mktemp -d "$TMPDIR/oura-app-bundle.XXXXXXXXXX")
     chmod 700 "$ADD_APP_BUNDLE_DIR"
     local bundle="$ADD_APP_BUNDLE_DIR/$name.ouraring"
 
@@ -634,7 +671,8 @@ cmd_add_app() {
     [ -s "$bundle" ] || die "'ring add-device' reported success but wrote no bundle"
     chmod 600 "$bundle"
 
-    trap - EXIT INT TERM HUP
+    trap - EXIT INT TERM HUP PIPE
+    exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
     echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"
     echo "  $dir/$name.password       the password the app asks for when it imports the bundle"
@@ -658,22 +696,40 @@ cmd_revoke_device() {
     # No device can have a name outside the pattern, so nothing is looked up for one: the name
     # reaches neither devices.map, nor a file name, nor the ring command.
     valid_device_name "$name" || die "no device named '$name'"
-    local token_rc=0 lines
+    local token_rc=0 lines state
     # Held from the look-up of the lines until the device's files are moved away.
     state_lock || die "nothing was changed and '$name' is NOT revoked"
     lines=$(map_lines_of "$name") || die "could not read $DEVICES_MAP"
     if [ -z "$lines" ]; then
         state_unlock
         # No certificate by that name. A ring token may still be left from a revoke that was cut
-        # short, so it gets its chance (not as root, which never runs the ring commands).
+        # short, so it gets its chance (not as root, which never runs the ring commands). The list
+        # comes first: `ring revoke-device` succeeds on a token revoked before as well, so only the
+        # list tells whether this run revoked it. What the list command says on failure is kept
+        # for the warning, which must come first on standard error.
         [ "$(id -u)" != 0 ] || die "no device named '$name'"
-        revoke_ring_token "$name" || token_rc=$?
-        case $token_rc in
-            0) echo "Device '$name' had no certificate on the list; its ring token is revoked."; return 0 ;;
-            3) ;;
-            *)
-                echo "warning: could not check whether '$name' has a ring token: $RING_FAILURE" >&2
-                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+        # The state goes on a line of its own, after anything the list command wrote to stderr.
+        if ! state=$( { ring_token_state "$name" && printf '\n%s\n' "$TOKEN_STATE"; } 2>&1 ); then
+            ring_failure_from "$state" "'ring list-devices' gave no list this script can read"
+            echo "warning: could not check whether '$name' has a ring token: $RING_FAILURE" >&2
+            echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+            die "no device named '$name'"
+        fi
+        case ${state##*$'\n'} in
+            revoked)
+                echo "Device '$name' had no certificate on the list; its ring token was revoked already, so nothing was changed."
+                return 0
+                ;;
+            active)
+                revoke_ring_token "$name" || token_rc=$?
+                case $token_rc in
+                    0) echo "Device '$name' had no certificate on the list; this run revoked its ring token."; return 0 ;;
+                    3) ;;
+                    *)
+                        echo "warning: the ring token of '$name' was NOT revoked: $RING_FAILURE" >&2
+                        echo "warning: revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+                        ;;
+                esac
                 ;;
         esac
         die "no device named '$name'"
@@ -856,5 +912,5 @@ case "${1:-}" in
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

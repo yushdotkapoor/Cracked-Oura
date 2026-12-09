@@ -168,9 +168,12 @@ if how == "bundle-then-fail":
     real()
     print("stand-in: failed after the bundle", file=sys.stderr)
     sys.exit(1)
-if how == "foreign-token":
-    # Somebody else made a token of this name (for another certificate) since the script looked.
+if how in ("foreign-token", "foreign-revoked-token"):
+    # Somebody else made a token of this name (for another certificate) since the script looked,
+    # and with "foreign-revoked-token" also revoked it again.
     devices().create_device(name, "ab" * 20)
+    if how == "foreign-revoked-token":
+        devices().revoke_device(name)
     print(f"Error: A device named {name!r} already exists. No device was added.", file=sys.stderr)
     sys.exit(1)
 # The rest makes the token of this run, as the real command does, and then goes wrong.
@@ -469,16 +472,20 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     for sentence in (
         "It ends in one of these ways:",
         "- a name on the device list: \"Device '<name>' revoked. ...\" and exit code 0;",
-        "- a name not on the list whose ring token it revoked: \"... its ring token is revoked.\" and 0;",
+        "- a name not on the list whose ring token `ring list-devices` shows as active: this run revokes it, "
+        "\"... this run revoked its ring token.\" and 0;",
+        "- a name not on the list whose ring token is shown as revoked: nothing is changed, \"... its ring token "
+        "was revoked already, so nothing was changed.\" and 0;",
         "- any other name: \"error: no device named '<name>'\" and exit code 1;",
         "- when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.",
         'Exactly two lines starting with "warning:" come first on standard error',
         "- run as root (sudo), for a name on the device list: the ring commands never run as root;",
-        "- not run as root, when the ring command fails or cannot be started (no backend interpreter, a "
+        "- not run as root, when a ring command fails or cannot be started (no backend interpreter, a "
         "backend without the `ring` commands), for a name on the device list or not.",
         "In every other case there is no warning line: as root for a name not on the list (no token is "
         "looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is "
-        "looked up), and when the ring command revokes the token or finds none of that name.",
+        "looked up), and when the ring commands revoke the token, find it revoked already or find none of "
+        "that name.",
     ):
         assert sentence in paragraph, sentence
 
@@ -491,8 +498,12 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         rest = lines[len(warnings):]
         if done.returncode == 0:
             assert rest == [] and done.stdout.count("\n") == 1
-            kind = "token only" if "its ring token is revoked." in done.stdout else "revoked"
-            assert done.stdout.startswith(f"Device '{name}' revoked. " if kind == "revoked" else f"Device '{name}' had")
+            kind = {
+                f"Device '{name}' had no certificate on the list; this run revoked its ring token.\n": "token now",
+                f"Device '{name}' had no certificate on the list; its ring token was revoked already, so nothing "
+                "was changed.\n": "token before",
+            }.get(done.stdout, "revoked")
+            assert kind != "revoked" or done.stdout.startswith(f"Device '{name}' revoked. ")
         else:
             assert done.stdout == "" and rest and all(line.startswith("error: ") for line in rest)
             kind = "no device" if rest == [f"error: no device named '{name}'"] else rest[-1]
@@ -502,13 +513,20 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     for name in ("mac", "iphone", "ipad", "watch", "tv"):
         assert box.run("new", "add-device", name).returncode == 0
     assert box.run("new", "add-app", "app1").returncode == 0
-    assert box.cli("new", "add-device", "orphan", "--cert-sha1", "ab" * 20).returncode == 0   # a token, no certificate
+    for orphan in ("orphan", "orphan2"):   # a token, no certificate
+        assert box.cli("new", "add-device", orphan, "--cert-sha1", "ab" * 20).returncode == 0
     failing = {"FAKE_CLI_MODE": "fail"}
-    # The three endings, without a warning: no token, a token revoked, only a token revoked.
+    # The endings without a warning: no token, a token revoked, only a token revoked by this run or
+    # before it.
     assert outcome("mac") == (0, "revoked", 0)
     assert outcome("app1") == (0, "revoked", 0) and box.token("app1")["revoked_at"] is not None
-    assert outcome("orphan") == (0, "token only", 0) and box.token("orphan")["revoked_at"] is not None
+    assert outcome("orphan") == (0, "token now", 0) and box.token("orphan")["revoked_at"] is not None
+    revoked_at = box.token("orphan")["revoked_at"]
+    assert outcome("orphan") == (0, "token before", 0) and box.token("orphan")["revoked_at"] == revoked_at
     assert outcome("nobody") == (1, "no device", 0)
+    # A token the list shows as active that cannot be revoked: the error, after two warnings.
+    assert outcome("orphan2", FAKE_CLI_REVOKE_RC="1") == (1, "no device", 2)
+    assert box.token("orphan2")["revoked_at"] is None
     # devices.map that cannot be locked: an error, nothing revoked, no warning.
     assert outcome("watch", PATH=box.stub_path("flock", "exit 1\n")) == (
         1, "error: nothing was changed and 'watch' is NOT revoked", 0
@@ -607,10 +625,10 @@ def test_revoke_device_without_ring_token_is_unchanged(both):
     assert _same(both, "list")[0] == 0
     # A name can be issued again after its revocation, as before.
     assert _same(both, "add-device", "mac")[0] == 0
-    # Only the new script asked the ring CLI (the real one: no token has these names, exit code 3),
-    # once per name.
+    # Only the new script asked the ring CLI (the real one), once per name: the list for the name
+    # without a certificate (no token has it), revoke-device for the other (exit code 3, no token).
     assert [c["argv"] for c in both.cli_calls()] == [
-        ["-m", "backend.src.cli", "ring", "revoke-device", "nobody"],
+        ["-m", "backend.src.cli", "ring", "list-devices"],
         ["-m", "backend.src.cli", "ring", "revoke-device", "mac"],
     ]
 
@@ -973,16 +991,19 @@ def test_add_app_does_not_revoke_again_a_token_the_ring_command_revoked_itself(b
     assert "warning" not in done.stderr and "was revoked again" not in done.stderr
 
 
-def test_add_app_keeps_a_token_of_that_name_that_another_run_made_meanwhile(box):
+@pytest.mark.parametrize("how", ["foreign-token", "foreign-revoked-token"])
+def test_add_app_keeps_a_token_of_that_name_that_another_run_made_meanwhile(box, how):
     # The name was free when add-app looked; then somebody else made a token of that name, for another
-    # certificate, and `ring add-device` of this run failed on it. That token is not this run's.
+    # certificate, and `ring add-device` of this run failed on it. That token is not this run's: the
+    # rollback neither revokes it nor speaks of it as its own, active or revoked.
     box.set_role("live")
     before = _state(box)
-    done = box.run("new", "add-app", "test1", FAKE_CLI_ADD="foreign-token")
+    done = box.run("new", "add-app", "test1", FAKE_CLI_ADD=how)
     assert done.returncode == 1 and "already exists" in done.stderr
     assert _state(box) == before
     entries = list(box.devices_json().values())
-    assert len(entries) == 1 and entries[0]["cert_sha1"] == "ab" * 20 and entries[0]["revoked_at"] is None
+    assert len(entries) == 1 and entries[0]["cert_sha1"] == "ab" * 20
+    assert (entries[0]["revoked_at"] is None) == (how == "foreign-token")
     assert box.ring_calls() == [LIST, ADD, LIST]
     assert "ring token made for" not in done.stderr and "warning" not in done.stderr
 
@@ -1014,7 +1035,8 @@ def _default_signals() -> None:
         signal.signal(sig, signal.SIG_DFL)
 
 
-def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: bool = False, **extra: str) -> tuple:
+def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: bool = False, listed: bool = True,
+                       **extra: str) -> tuple:
     """Starts `add-app test1`, waits for the mark file (the script is where the test wants it), sends the signal."""
     mark = box.root / "cli.mark"
     proc = subprocess.Popen(
@@ -1033,9 +1055,9 @@ def _interrupt_add_app(box: Sandbox, sig: int, whole_group: bool, in_rollback: b
             assert not (box.pki("new") / "devices" / "test1.crt").exists() and box.map_lines("new") == []
             assert box.token("test1")["revoked_at"] is None
         else:
-            # Mid-way: the certificate exists and its line is on the list.
+            # Mid-way: the certificate exists and its line is on the list (or, with `listed` false, not yet).
             assert (box.pki("new") / "devices" / "test1.crt").exists()
-            assert len(box.map_lines("new")) == 1
+            assert len(box.map_lines("new")) == (1 if listed else 0)
         if whole_group:
             os.killpg(proc.pid, sig)
         else:
@@ -1138,6 +1160,100 @@ def test_add_app_killed_after_the_token_was_made_warns_when_it_cannot_ask(box, s
     ]
 
 
+# Two steps of add-app that run with their output sent elsewhere, each held for a second by a
+# stand-in that first touches the mark file: the copy of devices.map into its new file (`cat`, inside
+# `{ cat ...; printf ...; } > new-file 2>/dev/null`) and the copy of its owner onto the new file
+# (`chown --reference`, inside `{ ...; } 2>/dev/null`).
+REDIRECTED_STEPS = {
+    "copy": ("cat", 'case "$*" in *devices.map) touch "$FAKE_CLI_MARK"; sleep 1 ;; esac\nexec "%s" "$@"\n' % CAT),
+    "owner": ("chown", 'case "$1" in --reference=*) touch "$FAKE_CLI_MARK"; sleep 1 ;; esac\nexec "%s" "$@"\n' % CHOWN),
+}
+
+
+@pytest.mark.parametrize("step", sorted(REDIRECTED_STEPS))
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_stopped_inside_a_redirected_step_says_so_and_leaves_no_new_file(box, sig, code, step):
+    # The signal reaches the script while such a step runs, so its trap, and the rollback after it,
+    # start with those redirections in force. The rollback still writes to the standard error the
+    # command was started with, and removes the new devices.map it had begun.
+    box.set_role("live")
+    before = _state(box)
+    stub, body = REDIRECTED_STEPS[step]
+    rc, out, err = _interrupt_add_app(box, sig, whole_group=False, listed=False, PATH=box.stub_path(stub, body))
+    assert rc == code and out == ""
+    assert err.splitlines() == ["add-app did not finish: the certificate of 'test1' was removed again."]
+    assert _state(box) == before and not _leftovers(box)
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
+
+
+def _add_app_into_a_pipe(box: Sandbox, sig: int, reader: str, **extra: str) -> int:
+    """
+    Runs `add-app test1` with its standard output and error in a pipe, as in `oura-access.sh add-app
+    test1 2>&1 | tee log`. When the mark file appears, the pipe's reader is gone and the signal goes to
+    the whole process group. Returns the script's exit code.
+
+    reader "tee": the owner's pipeline. tee is in the process group and dies of the same signal. The
+    shell around the pipeline traps the signals only to outlive it and note the script's exit code (a
+    trapped signal is the default again in the commands it starts, so the script gets it as usual).
+    reader "closed": the test reads the pipe and closes its end before it sends the signal, so not one
+    write of the script can come before the reader is gone.
+    """
+    mark = box.root / "cli.mark"
+    env = box.env("new", FAKE_CLI_MARK=str(mark), **extra)
+    script = str(box.script("new"))
+    rc_file = box.root / "add-app.rc"
+    read_end = None
+    if reader == "tee":
+        command = (
+            f"trap : INT TERM HUP; {shlex.quote(BASH)} {shlex.quote(script)} add-app test1 2>&1 "
+            f"| tee {shlex.quote(str(box.root / 'tee.log'))} > /dev/null; "
+            f'echo "${{PIPESTATUS[0]}}" > {shlex.quote(str(rc_file))}'
+        )
+        proc = subprocess.Popen(
+            [BASH, "-c", command], env=env, cwd=str(box.root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=_default_signals,
+        )
+    else:
+        read_end, write_end = os.pipe()
+        proc = subprocess.Popen(
+            [BASH, script, "add-app", "test1"], env=env, cwd=str(box.root), stdin=subprocess.DEVNULL,
+            stdout=write_end, stderr=write_end, start_new_session=True, preexec_fn=_default_signals,
+        )
+        os.close(write_end)
+    try:
+        deadline = time.monotonic() + 60
+        while not mark.exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        if read_end is not None:
+            os.close(read_end)
+            read_end = None
+        os.killpg(proc.pid, sig)
+        proc.wait(timeout=60)
+    finally:
+        if read_end is not None:
+            os.close(read_end)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    return int(rc_file.read_text()) if reader == "tee" else proc.returncode
+
+
+@pytest.mark.parametrize("reader", ["closed", "tee"])
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_rollback_finishes_when_the_reader_of_its_output_is_gone(box, sig, code, reader):
+    # The ring command has made the token and the bundle when Ctrl-C (or a closed terminal) reaches
+    # the whole pipeline. Every write of the rollback goes into a pipe that nobody reads any more: the
+    # write fails, and the rollback goes on to its end and to its exit code.
+    box.set_role("live")
+    before = _state(box)
+    rc = _add_app_into_a_pipe(box, sig, reader, FAKE_CLI_ADD="slow")
+    assert rc == code
+    assert _state(box) == before and not _leftovers(box)
+    assert box.token("test1")["revoked_at"] is not None
+    assert box.ring_calls() == [LIST, ADD, LIST, REVOKE]
+
+
 # --- revoke-device and the ring token -------------------------------------------------------------
 
 def test_revoke_device_revokes_the_ring_token_of_an_app(box):
@@ -1190,15 +1306,22 @@ def test_revoke_device_is_as_before_when_the_ring_command_cannot_run(both, case,
     assert both.pki_listing("new") == both.pki_listing("old")
     assert both.map_lines("new") == [line for line in both.map_lines("new") if line.endswith("# iphone")]
     assert len(both.map_lines("new")) == 1 and not (both.pki("new") / "devices" / "mac.crt").exists()
-    # An unknown name is the old error, after the same kind of warning.
+    # An unknown name is the old error. When the list of tokens cannot be had either, the same kind of
+    # warning comes first; when only revoke-device fails, the list shows no such token and that is all.
     old = both.result("old", "revoke-device", "nobody", **extra)
     new = both.run("new", "revoke-device", "nobody", **extra)
     assert old == (1, "", "error: no device named 'nobody'\n")
     assert new.returncode == 1 and new.stdout == ""
-    lines = new.stderr.splitlines()
-    assert len(lines) == 3 and lines[2] == "error: no device named 'nobody'"
-    assert lines[0].startswith("warning: could not check whether 'nobody' has a ring token: ")
-    assert lines[1].startswith("warning: if it has one, revoke it as your own user: (cd ")
+    if case in ("real-error", "silent"):
+        assert new.stderr == "error: no device named 'nobody'\n"
+        return
+    assert new.stderr.splitlines() == [
+        "warning: could not check whether 'nobody' has a ring token: "
+        + reason.replace("<TREE>", str(both.tree("new"))),
+        f"warning: if it has one, revoke it as your own user: (cd {both.tree('new')} && "
+        "backend/venv/bin/python -m backend.src.cli ring revoke-device nobody)",
+        "error: no device named 'nobody'",
+    ]
 
 
 def test_revoke_device_is_silent_when_the_ring_command_talks_on_exit_0_or_3(box):
@@ -1210,11 +1333,11 @@ def test_revoke_device_is_silent_when_the_ring_command_talks_on_exit_0_or_3(box)
         assert done.returncode == 0 and done.stderr == ""
         assert done.stdout == f"Device '{name}' revoked. Apply it with: sudo {box.script('new')} install\n"
     assert box.token("test1")["revoked_at"] is not None
-    # Without a certificate on the list: exit code 3 is the plain old error, nothing else.
+    # Without a certificate on the list and without a token: the plain old error, nothing else.
     done = box.run("new", "revoke-device", "nobody", FAKE_CLI_STDERR="No device named like that.")
     assert (done.returncode, done.stdout, done.stderr) == (1, "", "error: no device named 'nobody'\n")
     assert [c["argv"][3:] for c in box.cli_calls()][-3:] == [
-        ["revoke-device", "mac"], ["revoke-device", "test1"], ["revoke-device", "nobody"],
+        ["revoke-device", "mac"], ["revoke-device", "test1"], ["list-devices"],
     ]
 
 
@@ -1226,11 +1349,21 @@ def test_revoke_device_finishes_a_revocation_that_was_cut_short(box):
     assert cut_short.stderr == _revoke_warnings(box, "test1", "stand-in: deliberate failure")
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is None and box.map_lines("new") == []
+    box.cli_log.unlink()
     done = box.run("new", "revoke-device", "test1")
     assert done.returncode == 0 and done.stderr == ""
-    assert done.stdout == "Device 'test1' had no certificate on the list; its ring token is revoked.\n"
+    assert done.stdout == "Device 'test1' had no certificate on the list; this run revoked its ring token.\n"
     entry = next(e for e in box.devices_json().values() if e["name"] == "test1")
     assert entry["revoked_at"] is not None
+    assert box.ring_calls() == [LIST, REVOKE]
+    # Once more: the list shows the token revoked, so nothing is revoked and the message says so.
+    box.cli_log.unlink()
+    again = box.run("new", "revoke-device", "test1")
+    assert (again.returncode, again.stderr) == (0, "")
+    assert again.stdout == (
+        "Device 'test1' had no certificate on the list; its ring token was revoked already, so nothing was changed.\n"
+    )
+    assert box.ring_calls() == [LIST] and box.token("test1")["revoked_at"] == entry["revoked_at"]
     # With neither a certificate nor a failing check, an unknown name is still an error.
     failing = box.run("new", "revoke-device", "nobody", FAKE_CLI_MODE="fail")
     assert failing.returncode == 1 and "no device named 'nobody'" in failing.stderr
@@ -1621,6 +1754,23 @@ def test_add_app_and_revoke_hints_quote_their_paths(tmp_path, initialised):
     assert not (odd.root / "PWNED").exists() and not (odd.tree(ODD) / "PWNED").exists()
 
 
+@pytest.mark.parametrize("relative", ["CRACKED_OURA_PKI_DIR", "TMPDIR"])
+def test_add_app_works_with_a_relative_pki_directory_or_tmpdir(box, relative):
+    # The ring command runs from the repository root, so every path it is given has to be absolute
+    # however the owner wrote it.
+    box.set_role("live")
+    done = box.run("new", "add-app", "test1", **{relative: os.path.relpath(box.env("new")[relative], box.root)})
+    assert done.returncode == 0, done.stderr
+    devices = box.pki("new") / "devices"
+    bundle = box.tmp / box.tmp_entries()[0] / "test1.ouraring"
+    add = box.cli_calls()[-1]["argv"]
+    assert add[3:5] == ["add-device", "test1"]
+    for flag, path in (("--p12", devices / "test1.p12"), ("--ca", box.pki("new") / "ca.crt"), ("--bundle-out", bundle)):
+        assert add[add.index(flag) + 1] == str(path)
+    assert json.loads(bundle.read_text())["name"] == "test1"
+    assert str(bundle) in done.stdout and str(devices / "test1.password") in done.stdout
+
+
 # --- install: only its temporary file, with every system command replaced by a recorder -----------
 
 @pytest.mark.parametrize("fail_on", ["", "1", "4", "5"])
@@ -1750,6 +1900,29 @@ def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_pa
     assert _owner_mode(fresh.pki("new") / "state.lock") == (os.geteuid(), os.getegid(), "0o600")
     assert (fresh.pki("new") / "state.lock").read_bytes() == b""
     assert not (fresh.pki("old") / "state.lock").exists()
+
+
+@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
+def test_a_missing_device_list_is_made_again_as_init_makes_it(both, as_root):
+    # The old script appended to devices.map, which made a missing one. The new one rewrites the
+    # list, so it makes a missing one first (under the lock), with init's owner and mode.
+    path = both.fake_root() if as_root else os.environ.get("PATH", "/usr/bin:/bin")
+    for which in ("old", "new"):
+        (both.pki(which) / "devices.map").unlink()
+    rc, out, err = _same(both, "add-device", "mac", PATH=path)
+    assert rc == 0 and err == "" and "Device 'mac' added." in out
+    for which in ("old", "new"):
+        assert _owner_mode(both.pki(which) / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
+        assert both.map_lines(which) == [f"{_cert_sha1(both.pki(which) / 'devices' / 'mac.crt')} 1; # mac"]
+    assert not _leftovers(both)
+    # add-app too, and its rollback leaves the list as init would have made it.
+    both.set_role("live")
+    for how, rc, lines in (("no-bundle", 1, 0), ("", 0, 1)):
+        (both.pki("new") / "devices.map").unlink()
+        done = both.run("new", "add-app", f"test-{rc}", FAKE_CLI_ADD=how)
+        assert done.returncode == rc, done.stderr
+        assert _owner_mode(both.pki("new") / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
+        assert len(both.map_lines("new")) == lines and not _leftovers(both)
 
 
 def test_add_app_and_its_rollback_keep_owner_group_and_mode(box):
@@ -1890,6 +2063,42 @@ def test_add_app_racing_add_device_and_revoke_device_loses_no_line(box):
     assert box.token("test1")["revoked_at"] is None and box.token("test2")["revoked_at"] is None
 
 
+def test_add_app_runs_of_one_name_at_the_same_time_leave_the_winner_whole(box):
+    # Two `add-app same` at once. Both find the name free in the list of tokens and then wait for the
+    # lock (held here until both wait). The second to get it must find the first one's certificate
+    # and stop before it makes anything: a run that went on would overwrite those files, fail at
+    # `ring add-device`, and its rollback would delete the certificate files of the first.
+    box.set_role("live")
+    log = box.root / "flock.log"
+    path = box.stub_path("flock", f'echo "$*" >> "{log}"\nexec "{shutil.which("flock")}" "$@"\n')
+    with open(box.pki("new") / "state.lock") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        procs = [_start(box, "add-app", "same", PATH=path) for _ in range(2)]
+        try:
+            deadline = time.monotonic() + 60
+            while not log.exists() or len(log.read_text().splitlines()) < 2:
+                assert all(p.poll() is None for p in procs) and time.monotonic() < deadline
+                time.sleep(0.05)
+            assert [p.poll() for p in procs] == [None, None]
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            results = _finish(procs)
+    assert sorted(rc for rc, _, _ in results) == [0, 1], results
+    out = next(out for rc, out, _ in results if rc == 0)
+    err = next(err for rc, _, err in results if rc == 1)
+    assert "App device 'same' added." in out
+    assert err == "error: device 'same' already exists (revoke it first, or use a new name)\n"
+    # The winner is whole: its certificate files, its one line, its token and its bundle belong together.
+    devices = box.pki("new") / "devices"
+    assert sorted(p.name for p in devices.glob("same.*")) == ["same.crt", "same.key", "same.p12", "same.password"]
+    fingerprint = _cert_sha1(devices / "same.crt")
+    assert box.map_lines("new") == [f"{fingerprint} 1; # same"]
+    assert box.token("same")["cert_sha1"] == fingerprint and box.token("same")["revoked_at"] is None
+    bundle = json.loads((box.tmp / box.tmp_entries()[0] / "same.ouraring").read_text())
+    assert base64.b64decode(bundle["p12_b64"]) == (devices / "same.p12").read_bytes()
+    assert box.ring_calls() == [LIST, LIST, ["add-device", "same"]] and not _leftovers(box)
+
+
 def test_a_state_change_waits_while_another_process_holds_the_lock(box):
     original = (box.pki("new") / "devices.map").read_bytes()
     serial = (box.pki("new") / "ca.srl").read_bytes()
@@ -1983,6 +2192,57 @@ def test_the_ring_command_does_not_inherit_the_lock(box):
     # The ring command died before it made a token: the rollback took the line off again.
     assert rc == 1 and "add-app did not finish" in err
     assert [line.split("# ")[1] for line in box.map_lines("new")] == ["mac"]
+
+
+# Read by bash at its start (BASH_ENV) and run before every command of the script (`set -T` takes
+# the DEBUG trap into functions). In the first call of state_unlock it lets the first of its two
+# steps (close the lock's descriptor, clear STATE_LOCKED) run, in whichever order the script has
+# them, and sends the script SIGTERM just before the second; it notes which step that was.
+SIGNAL_INSIDE_UNLOCK = r'''
+set -T
+__unlock_seen=""
+__unlock_done=""
+__unlock_step() {
+    [ "$BASHPID" = "$$" ] && [ -z "$__unlock_done" ] && [ "${FUNCNAME[1]:-}" = state_unlock ] || return 0
+    case $BASH_COMMAND in
+        "exec 9>&-" | "exec 9<&-" | 'STATE_LOCKED=""')
+            if [ -z "$__unlock_seen" ]; then
+                __unlock_seen=1
+            else
+                __unlock_done=1
+                printf '%s\n' "$BASH_COMMAND" > "$UNLOCK_STEP_LOG"
+                kill -TERM "$$"
+            fi
+            ;;
+    esac
+}
+trap __unlock_step DEBUG
+'''
+
+
+def test_add_app_stopped_while_it_gives_the_lock_back_takes_it_again_to_roll_back(box):
+    # add-app gives the lock back once its line is in devices.map. A signal between the two steps of
+    # giving it back starts the rollback, which takes the line out again: it must do that under the
+    # lock, never believing it still holds one it has given back. sync runs on each new devices.map
+    # just before it takes the old one's place; here it also notes whether the lock was held then.
+    box.set_role("live")
+    before = _state(box)
+    (box.root / "unlock-step.sh").write_text(SIGNAL_INSIDE_UNLOCK)
+    step_log, sync_log = box.root / "unlock-step.log", box.root / "sync.log"
+    lock = box.pki("new") / "state.lock"
+    path = box.stub_path(
+        "sync", f'if flock -n "{lock}" true; then echo free; else echo held; fi >> "{sync_log}"\nexec "{SYNC}" "$@"\n'
+    )
+    done = box.run("new", "add-app", "test1", PATH=path, BASH_ENV=str(box.root / "unlock-step.sh"),
+                   UNLOCK_STEP_LOG=str(step_log))
+    # The signal came between the two steps.
+    assert step_log.read_text().strip() in ("exec 9>&-", 'STATE_LOCKED=""')
+    assert done.returncode == 143 and "add-app did not finish" in done.stderr
+    # Two rewrites, the line in and the line out again, both while the lock was held.
+    assert sync_log.read_text().splitlines() == ["held", "held"]
+    assert _state(box) == before and not _leftovers(box)
+    # The ring command had not been started, so nothing is asked about a token.
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
 def test_add_device_runs_at_the_same_time_never_sign_together(box):
