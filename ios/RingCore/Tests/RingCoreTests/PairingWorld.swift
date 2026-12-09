@@ -649,6 +649,9 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     }
 
     var now: UInt64 { sim.clock.nowMs() }
+    /// Amendment 17 rule 6: the serial whose connection the wizard holds (`gate.pairingSerial` once WP5b's
+    /// fix is merged).
+    var pairingSerial: String? { flow.serialHolder.pairingSerial }
     var state: AppState { try! store.read() }
     var wizard: WizardState? { state.wizard }
     var key: [UInt8]? { try? keys.key(serial: serial) }

@@ -361,7 +361,7 @@ final class PairingGateTests: XCTestCase {
             }
             XCTAssertEqual(disconnects() - mark.value, 1, name)
             XCTAssertEqual(w.trace.lines.last { $0.hasPrefix("wizard: ") }, "wizard: disconnect", name)
-            XCTAssertNil(w.flow.pairingSerial, name)
+            XCTAssertNil(w.pairingSerial, name)
         }
     }
 
@@ -393,14 +393,14 @@ final class PairingGateTests: XCTestCase {
         let base = w.owner.onShow
         w.owner.onShow = { step in
             base?(step)
-            seen.value[step] = w.flow.pairingSerial
+            seen.value[step] = w.pairingSerial
         }
         XCTAssertEqual(w.run(), .finished)
         for step in PairingFlowTests.allSteps {
             let holds = [PairingStep.r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15].contains(step)
             XCTAssertEqual(seen.value[step] ?? "missing", holds ? w.serial : nil, "\(step)")
         }
-        XCTAssertNil(w.flow.pairingSerial)
+        XCTAssertNil(w.pairingSerial)
 
         // On a resume the wizard holds the connection from the step it resumes at (here R13).
         let v = PairingWorld()
@@ -409,12 +409,12 @@ final class PairingGateTests: XCTestCase {
         let vBase = v.owner.onShow
         v.owner.onShow = { step in
             vBase?(step)
-            resumed.value[step] = v.flow.pairingSerial
+            resumed.value[step] = v.pairingSerial
         }
         XCTAssertEqual(v.run(), .finished)
         XCTAssertEqual(resumed.value[.r13] ?? "missing", v.serial)
         XCTAssertEqual(resumed.value[.r16] ?? "missing", nil)
-        XCTAssertNil(v.flow.pairingSerial)
+        XCTAssertNil(v.pairingSerial)
     }
 
     /// Every way out of `run` releases the gate: a stop at P1, at R5, at R16, and a latch.

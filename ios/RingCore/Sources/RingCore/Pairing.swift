@@ -29,8 +29,8 @@
 //
 // The wizard holds the ring's connection from the first of these scopes it opens in a run (R5, or the
 // resumed step) to the hand-over before R16 (amendment 17 G-5 rule 6). Meanwhile `pairingSerial` names the
-// ring, so that the app does not cancel the wizard's link after a skipped background session (rule 4); it is
-// nil from the hand-over on and after every exit. An exit while the wizard holds the connection makes one
+// ring (written through `PairingSerialHolder`), so that the app does not cancel the wizard's link after a
+// skipped background session (rule 4); it is nil from the hand-over on and after every exit. An exit while the wizard holds the connection makes one
 // `transport.disconnect()`: the end of the scope it leaves, or, between scopes, one call of its own. After
 // the hand-over the wizard makes no transport call on any path, so its exit never cuts a background session
 // (review-amend16 G5-D).
@@ -46,6 +46,25 @@
 // Logging follows G2 "Logging": tags, counts, lengths, status codes, never a key, nonce, block or serial.
 
 import Foundation
+
+/// Amendment 17 G-5 rule 6: the holder of `pairingSerial`, the serial whose connection the wizard holds
+/// (set by `PairingFlow` only; the app's cancel rule, rule 4, reads it). WP5b's fix gives `SessionGate` a
+/// public `pairingSerial` with a setter; until that commit is merged the flow writes to `PairingSerialStub`.
+/// The merge adds `extension SessionGate: PairingSerialHolder {}` and makes `PairingFlow.serialHolder` the
+/// gate.
+protocol PairingSerialHolder: AnyObject, Sendable {
+    var pairingSerial: String? { get set }
+}
+
+/// Stands in for `SessionGate.pairingSerial` until WP5b's fix is merged.
+final class PairingSerialStub: PairingSerialHolder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    var pairingSerial: String? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
 
 /// How a call of `PairingFlow.run` ended (C3-G4).
 public enum PairingOutcome: Equatable, Sendable {
@@ -127,9 +146,8 @@ public final class PairingFlow: @unchecked Sendable {
     private var r16Retry: Set<String> = []
     /// True from the first connection this run opens to the hand-over before R16 (amendment 17 rule 6).
     private var holding = false
-    /// Stands in for `gate.pairingSerial` (amendment 17 rule 6) until WP5b's commit that adds it is merged;
-    /// `setPairingSerial` is then the only line to change.
-    private var heldSerial: String?
+    /// Where `pairingSerial` is written (amendment 17 rule 6): the gate once WP5b's fix is merged.
+    let serialHolder: PairingSerialHolder = PairingSerialStub()
 
     public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock, zone: TimeZoneProvider,
                 server: ServerAPI, keys: KeyStore, owner: OwnerPrompt, state: StateStore, drain: DrainEngine,
@@ -186,9 +204,6 @@ public final class PairingFlow: @unchecked Sendable {
             return .stopped(at: .p1, reason: Self.saveFailedText)
         }
     }
-
-    /// The ring whose connection the wizard holds (amendment 17 rule 6); nil when it holds none.
-    var pairingSerial: String? { lock.withLock { heldSerial } }
 
     /// "Start over" (a1 G1-2): back to R2 after a refusal (`install_state` "refused", which a failed R10 also
     /// sets) or a `KEYED` probe at R6 or R8, clearing every flag from `owner_reset_confirmed` on; otherwise
@@ -1259,9 +1274,9 @@ public final class PairingFlow: @unchecked Sendable {
         setPairingSerial(nil)
     }
 
-    /// `gate.pairingSerial` once WP5b's commit is merged.
+    /// Sets `pairingSerial` (the gate's, once WP5b's fix is merged).
     private func setPairingSerial(_ serial: String?) {
-        lock.withLock { heldSerial = serial }
+        serialHolder.pairingSerial = serial
     }
 
     /// A session runs for a ring this app knows: `enterPairing()` will wait for it.
