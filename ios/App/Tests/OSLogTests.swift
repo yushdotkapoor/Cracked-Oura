@@ -1055,51 +1055,100 @@ final class OSLogTests: XCTestCase {
 
     /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
     func testEveryMessageTheAppLogsPassesUnchanged() throws {
-        // Each `.note("<category>", "<message>")` in the app's and RingCore's sources, with realistic values
-        // for what it interpolates. A call whose message is not a literal, or a value this table does not
-        // know, fails the test, so a new message cannot slip past it.
+        // Each `.note(<category>, <message>)` in the app's and RingCore's sources: its message is literals
+        // joined by `+`, or a choice `c ? a : b` of them, filled with realistic values for what it
+        // interpolates. A message of another form, or an interpolation this table has no values for, fails
+        // the test, so a new message cannot slip past it.
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
+        let counts = ["0", "1", "7", "12", "100", "412", "4096", "146435"]
+        let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
+        let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
+        let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
+                     "not_found", "-"]
+        let bytes = (0 ... 255).map { String(format: "%02x", $0) }
+        let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
+        let errors = ["connect failed", "connect timed out", "state commit failed", "nonce of another length",
+                      "no nonce", "link lost", "cipher failed", "no authentication result", "flush timed out",
+                      "fetch too large", "extended fetch refused", "ring answered 2f 02 2f 00", "fetch timed out",
+                      "damaged fetch", "marker lost", "state unreadable"] + bytes.map { "fetch result \($0)" }
         let values: [String: [String]] = [
-            "code": (0 ... 255).map(String.init),  // an ATT error code is one byte
+            // BLETransport: an ATT error code is one byte.
+            "code": (0 ... 255).map(String.init),
+            // The drain, the uploader and the bundle import (DrainEngine, CommandSender, Uploader and
+            // BundleImport on main), as they word their outcomes, counts and durations.
+            "s.ignored": counts, "counted": counts, "summary.count": counts, "parse.records.count": counts,
+            "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
+            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
+            #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
+            "Self.name(action)": ["done", "reject bad_record", "stop 401", "pause ring_not_authorised",
+                                  "retry after 30 s", "back off", "bug not_found"],
+            "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled"],
+            "when": ["before the store", "with the stored credentials"],
+            "error": ["unreadable", "tooLarge", "notJSON", "duplicateKey", "unknownKey", "unsupportedVersion",
+                      "badName", "badBaseURL", "badToken"]
+                + ["missingKey", "wrongType", "badBase64", "oversized", "notDER"].flatMap { kind in
+                    fields.map { "\(kind)(\"\($0)\")" }
+                },
+            "reason": ["no ring entry", "no ring key", "state or key unreadable", "latch or drain pause",
+                       "state unreadable"],
+            "Self.describe(bytes)": ["empty"] + (0 ... 255).flatMap { tag in
+                [1, 2, 4, 18, 20].map { "tag 0x\(String(tag, radix: 16)) length \($0)" }
+            },
+            "Self.describe(outcome)": ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map {
+                "skipped (\($0))"
+            } + (["authentication failed repeatedly"] + bytes.dropFirst().map {
+                "the ring refused a command (2f 02 2f \($0))"
+            }).map { "latched (\($0))" } + errors.map { "error (\($0))" },
         ]
-        let literalCall = try NSRegularExpression(pattern: #"\.note\(\s*"[a-z]+",\s*"((?:[^"\\]|\\.)*)"\s*\)"#)
-        let anyCall = try NSRegularExpression(pattern: #"\.note\("#)
-        let interpolation = try NSRegularExpression(pattern: #"\\\((\w+)\)"#)
+        func read(_ s: [Character], _ name: String) -> [String] {
+            var messages: [String] = []
+            for start in s.indices where s[start...].starts(with: ".note(") {
+                let open = start + 5, close = groupEnd(s, open)
+                let arguments = split(s, open + 1 ..< close - 1, at: ",")
+                guard arguments.count == 2, let made = templates(s, arguments[1]) else {
+                    XCTFail("a log call of another form in \(name): \(String(s[start ..< close]))")
+                    continue
+                }
+                for template in made {
+                    var filled = [""]
+                    for piece in template {
+                        switch piece {
+                        case .text(let text): filled = filled.map { $0 + text }
+                        case .value(let expression):
+                            let options = values[expression] ?? []
+                            XCTAssertFalse(options.isEmpty, "no values for \(expression) in \(name)")
+                            filled = filled.flatMap { message in options.map { message + $0 } }
+                        }
+                    }
+                    messages += filled
+                }
+            }
+            return messages
+        }
+        // The reader on the forms main's calls take: a choice, literals joined by `+`, a literal inside an
+        // interpolation.
+        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"#
+        XCTAssertEqual(read(Array(sample), "sample"),
+                       durations.map { "in \($0) ms" } + codes.flatMap { code in
+                           ["before the store", "with the stored credentials"].map { "x \(code), \($0)" }
+                       })
         var messages: [String] = []
         for directory in ["App/Sources", "RingCore/Sources"] {
             let root = ios.appendingPathComponent(directory)
             let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
             XCTAssertFalse(files.isEmpty, root.path)
             for case let file as URL in files where file.pathExtension == "swift" {
-                let source = try String(contentsOf: file, encoding: .utf8)
-                let whole = NSRange(source.startIndex..., in: source)
-                let calls = literalCall.matches(in: source, range: whole)
-                XCTAssertEqual(calls.count, anyCall.numberOfMatches(in: source, range: whole),
-                               "a log call whose message is not a literal in \(file.lastPathComponent)")
-                for call in calls {
-                    let template = String(source[Range(call.range(at: 1), in: source)!])
-                    var filled = [template]
-                    let all = NSRange(template.startIndex..., in: template)
-                    let found = interpolation.matches(in: template, range: all)
-                    for item in found {
-                        let text = String(template[Range(item.range, in: template)!])
-                        let name = String(template[Range(item.range(at: 1), in: template)!])
-                        let options = values[name] ?? []
-                        XCTAssertFalse(options.isEmpty, "no values for \(name) in \(file.lastPathComponent)")
-                        filled = filled.flatMap { message in
-                            options.map { message.replacingOccurrences(of: text, with: $0) }
-                        }
-                    }
-                    messages += filled
-                }
+                messages += read(Array(try String(contentsOf: file, encoding: .utf8)), file.lastPathComponent)
             }
         }
-        // Today: `ready`, `link ended` and `att error <code>` (BLETransport).
-        XCTAssertEqual(messages.count, 2 + 256)
-        for message in messages {
-            XCTAssertEqual(LogScrubber.scrub(message), message)
-        }
+        // Here `ready`, `link ended` and `att error <code>` (BLETransport). Main also logs the drain, the
+        // uploader and the bundle import: 43 calls, 9,359 messages with these values. Rule 3 takes 256 of
+        // them: `session ended: latched (the ring refused a command (2f 02 2f <xx>))` and `session ended:
+        // error (ring answered 2f 02 2f 00)`, reported to the Project Agent and not loosened here.
+        XCTAssertTrue(Set(["ready", "link ended", "att error 13"]).isSubset(of: messages), "\(messages.prefix(3))")
+        let changed = messages.filter { LogScrubber.scrub($0) != $0 }
+        XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
     }
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
@@ -1370,4 +1419,81 @@ final class RecordingSink: LogSink, @unchecked Sendable {
     private var _lines: [(category: String, message: String)] = []
     var lines: [(category: String, message: String)] { lock.withLock { _lines } }
     func write(category: String, message: String) { lock.withLock { _lines.append((category, message)) } }
+}
+
+// Reading the app's log calls from its sources (testEveryMessageTheAppLogsPassesUnchanged).
+
+/// A log message as written: its literal text and the expressions it interpolates.
+private enum Piece { case text(String), value(String) }
+
+/// The index just past the literal whose `"` is at `start`, its interpolations and their literals included.
+private func literalEnd(_ s: [Character], _ start: Int) -> Int {
+    var i = start + 1
+    while s[i] != "\"" {
+        if s[i] == "\\", s[i + 1] == "(" { i = groupEnd(s, i + 1) } else { i += s[i] == "\\" ? 2 : 1 }
+    }
+    return i + 1
+}
+
+/// The index just past the `)` that closes the `(` at `start`, literals skipped.
+private func groupEnd(_ s: [Character], _ start: Int) -> Int {
+    var depth = 0, i = start
+    repeat {
+        if s[i] == "\"" { i = literalEnd(s, i); continue }
+        if s[i] == "(" { depth += 1 } else if s[i] == ")" { depth -= 1 }
+        i += 1
+    } while depth > 0
+    return i
+}
+
+/// `range` cut at each `separator` outside literals and parentheses, each part without surrounding space.
+private func split(_ s: [Character], _ range: Range<Int>, at separator: String) -> [Range<Int>] {
+    var parts: [Range<Int>] = [], start = range.lowerBound, i = range.lowerBound
+    func trimmed(_ part: Range<Int>) -> Range<Int> {
+        var (low, high) = (part.lowerBound, part.upperBound)
+        while low < high, s[low].isWhitespace { low += 1 }
+        while high > low, s[high - 1].isWhitespace { high -= 1 }
+        return low ..< high
+    }
+    while i < range.upperBound {
+        if s[i] == "\"" { i = literalEnd(s, i); continue }
+        if s[i] == "(" { i = groupEnd(s, i); continue }
+        if s[i...].starts(with: separator) {
+            parts.append(trimmed(start ..< i))
+            i += separator.count
+            start = i
+            continue
+        }
+        i += 1
+    }
+    return parts + [trimmed(start ..< range.upperBound)]
+}
+
+/// The messages that `range` can be: literals joined by `+`, or `c ? a : b` of such; nil for anything else.
+private func templates(_ s: [Character], _ range: Range<Int>) -> [[Piece]]? {
+    let choice = split(s, range, at: " ? ")
+    if choice.count == 2 {
+        let branches = split(s, choice[1], at: " : ")
+        guard branches.count == 2, let a = templates(s, branches[0]), let b = templates(s, branches[1]) else { return nil }
+        return a + b
+    }
+    var pieces: [Piece] = []
+    for part in split(s, range, at: "+") {
+        guard !part.isEmpty, s[part.lowerBound] == "\"", literalEnd(s, part.lowerBound) == part.upperBound else { return nil }
+        var text = "", i = part.lowerBound + 1
+        while i < part.upperBound - 1 {
+            if s[i] == "\\", s[i + 1] == "(" {
+                let end = groupEnd(s, i + 1)
+                pieces += [.text(text), .value(String(s[i + 2 ..< end - 1]))]
+                text = ""
+                i = end
+            } else {
+                if s[i] == "\\" { i += 1 }  // `\"` and `\\`; the app's messages use no other escape
+                text.append(s[i])
+                i += 1
+            }
+        }
+        pieces.append(.text(text))
+    }
+    return [pieces]
 }
