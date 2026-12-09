@@ -101,6 +101,43 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.actions, [.clearStop])
     }
 
+    /// Required behaviour 5: a latch page shows `sync_latch`'s reason. The view shows `latchLine` above the
+    /// page's text; on every page with the latch one of the two holds the reason, and `latchLine` does not
+    /// repeat a reason RingCore's text already gives. Once the stop is cleared there is no latch line.
+    func testEveryLatchPageShowsTheReasonInWhatTheViewBinds() throws {
+        // R13: no page of RingCore's about the latch, so the page's text is empty.
+        let v = try WizardWorld()
+        v.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
+        let r13 = v.run()
+        XCTAssertEqual(r13.text, "")
+        XCTAssertEqual(r13.latchLine, "Ring sync is stopped: the ring refused a command (2f 02 2f 01).")
+        v.tap(.clearStop)
+        XCTAssertNil(v.model.page.latchLine)
+
+        // R10: RingCore's latch page names the reason itself.
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let r10 = w.run()
+        XCTAssertTrue(r10.text.contains(try XCTUnwrap(r10.latchReason)))
+        XCTAssertNil(r10.latchLine)
+
+        // R9's stop with the latch set (a cancelled R10): RingCore's stop text does not name the reason.
+        let u = try WizardWorld()
+        try latched(u, reason: "authentication refused (result 01)") { $0.installState = .refused }
+        let r9 = u.run()
+        XCTAssertEqual(r9.kind, .stopped)
+        XCTAssertFalse(r9.text.contains("authentication refused (result 01)"))
+        XCTAssertEqual(r9.latchLine, "Ring sync is stopped: authentication refused (result 01).")
+
+        for page in v.pages + w.pages + u.pages {
+            guard let reason = page.latchReason else {
+                XCTAssertNil(page.latchLine, "\(page)")
+                continue
+            }
+            XCTAssertTrue(page.text.contains(reason) || page.latchLine?.contains(reason) == true, "\(page)")
+        }
+    }
+
     /// A28 §3.2: R12's and R13's latch pages never offer Start over (`startOver()` is refused there), before
     /// or after the stop is cleared.
     func testR12AndR13LatchPagesNeverOfferStartOver() throws {

@@ -77,6 +77,12 @@ public struct WizardPage: Equatable, Sendable {
     /// The start page's serial: the open wizard's, when there is one.
     public var serial: String?
 
+    /// The line the view shows above the text while the latch is set: its reason, in the status screen's
+    /// words, unless RingCore's text on the page already gives it (its R10 latch page).
+    public var latchLine: String? {
+        guard let latchReason, !text.contains(latchReason) else { return nil }
+        return "Ring sync is stopped: \(latchReason)."
+    }
     public var showsProgress: Bool { kind == .working || kind == .waiting }
     public var actions: [Action] { buttons.map(\.action) }
 

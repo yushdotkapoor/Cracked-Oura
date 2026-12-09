@@ -66,6 +66,7 @@ struct WizardView: View {
             let page = model.page
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let latch = page.latchLine { Text(latch).font(.headline) }
                     if !page.text.isEmpty { Text(page.text) }
                     if !page.prompt.isEmpty { Text(page.prompt).font(.headline) }
                     entry(page)
