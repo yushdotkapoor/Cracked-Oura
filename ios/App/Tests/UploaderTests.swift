@@ -359,6 +359,40 @@ final class UploaderTests: XCTestCase {
         XCTAssertEqual(servers.asked, 5)
     }
 
+    /// Each server keeps its own Retry-After: a hold on one does not end when another is held.
+    func testEachServerKeepsItsOwnHold() async {
+        let servers = SwitchingServers()
+        uploader = Uploader(outbox: outbox, servers: servers, clock: clock, log: log)
+        let a = ScriptedTransport(), b = ScriptedTransport()
+        let start = clock.nowMs()
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        servers.current = uploadServer("a", a)
+        a.then(errorBody(503, "busy", retryAfter: "300"))
+        _ = await uploader.uploadPass()
+
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        servers.current = uploadServer("b", b)
+        b.then(errorBody(503, "busy", retryAfter: "60"))
+        _ = await uploader.uploadPass()
+
+        outbox.add(testBatchId(3), body: sealedBatch(testBatchId(3)))
+        servers.current = uploadServer("a", a)
+        let backToA = await uploader.uploadPass()
+        XCTAssertEqual(backToA.end, .held(untilMs: start + 300_000), "a's hold outlives b's")
+        clock.advance(ms: 120_000)
+        servers.current = uploadServer("b", b)
+        b.then(stored(testBatchId(2)))
+        b.then(stored(testBatchId(3)))
+        let bAgain = await uploader.uploadPass()
+        XCTAssertEqual(bAgain.done, 2, "b's own hold is over")
+        XCTAssertEqual(bAgain.end, .finished)
+        servers.current = uploadServer("a", a)
+        outbox.add(testBatchId(4), body: sealedBatch(testBatchId(4)))
+        let aStill = await uploader.uploadPass()
+        XCTAssertEqual(aStill.end, .held(untilMs: start + 300_000))
+        XCTAssertEqual(a.requests.count, 1)
+    }
+
     /// The real source names each server by its address: a hold on the old server does not hold the
     /// server of a newly imported bundle.
     func testANewBundlesServerIsNotHeldByTheOldOne() async throws {

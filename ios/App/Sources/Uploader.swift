@@ -177,7 +177,8 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     private let lock = NSLock()
     private var kickQueued = false
     private var certificateFailures = 0
-    private var hold: (server: String, untilMs: UInt64)?
+    /// Retry-After holds, by server id: the time each ends.
+    private var holds: [String: UInt64] = [:]
     private var lastServer: String?
     private var _lastStop: ServerAnswer?
 
@@ -206,8 +207,8 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     /// When a Retry-After holds the server of the last pass, the time it ends.
     public var heldUntilMs: UInt64? {
         lock.withLock {
-            guard let hold, hold.server == lastServer, clock.nowMs() < hold.untilMs else { return nil }
-            return hold.untilMs
+            guard let lastServer, let until = holds[lastServer], clock.nowMs() < until else { return nil }
+            return until
         }
     }
 
@@ -280,8 +281,10 @@ public final class Uploader: BatchSink, @unchecked Sendable {
                 certificateFailures = 0
                 _lastStop = nil
             }
-            guard let hold, hold.server == server.id, clock.nowMs() < hold.untilMs else { return nil }
-            return hold.untilMs
+            let now = clock.nowMs()
+            holds = holds.filter { $0.value > now }
+            guard let until = holds[server.id] else { return nil }
+            return until
         }
         if let heldUntil {
             report.end = .held(untilMs: heldUntil)
@@ -325,7 +328,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
             let now = clock.nowMs()
             if case .retryAfter(let seconds) = action {
                 let until = now.addingReportingOverflow(UInt64(seconds) * 1000)
-                lock.withLock { hold = (server.id, until.overflow ? .max : until.partialValue) }
+                lock.withLock { holds[server.id] = until.overflow ? .max : until.partialValue }
             }
             do {
                 state = try outbox.recordUploadResult(batchId: entry.batchId, action: action, newCount: newCount,
