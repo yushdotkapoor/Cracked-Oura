@@ -9,16 +9,36 @@
 # Usage:
 #   oura-access.sh init <hostname> [port]   create the CA and server certificate (re-run to renew)
 #   oura-access.sh add-device <name>        issue a key for a device (iphone, mac, ...)
+#   oura-access.sh add-app <name>           issue a key and a pairing bundle for the ring app (new name each time)
 #   oura-access.sh revoke-device <name>     remove a device (then run install again)
 #   oura-access.sh list                     show devices and expiry dates
 #   oura-access.sh icon-profile             profile that puts the app (with its icon) on an iPhone home screen
 #   sudo oura-access.sh install             copy certificates + site config into nginx, open the port, reload
+#
+# add-app: the name also becomes the name of the app's ring token, and a token name can be used
+# only once. After revoke-device the name cannot be given to an app again: pick a new name.
+#
+# revoke-device <name> takes the certificate off the device list and also revokes the ring token
+# of that name (only app devices have one). It ends in one of these ways:
+#   - a name on the device list: "Device '<name>' revoked. ..." and exit code 0;
+#   - a name not on the list whose ring token it revoked: "... its ring token is revoked." and 0;
+#   - any other name: "error: no device named '<name>'" and exit code 1;
+#   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
+# Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
+# was not revoked (or could not be looked up) and which command revokes it, in two cases:
+#   - run as root (sudo), for a name on the device list: the ring commands never run as root;
+#   - not run as root, when the ring command fails or cannot be started (no backend interpreter, a
+#     backend without the `ring` commands), for a name on the device list or not.
+# In every other case there is no warning line: as root for a name not on the list (no token is
+# looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
+# looked up), and when the ring command revokes the token or finds none of that name.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
 umask 077
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 TEMPLATE="$SCRIPT_DIR/nginx-site.conf.template"
 OPENSSL=${OPENSSL:-/usr/bin/openssl}
 [ -x "$OPENSSL" ] || OPENSSL=$(command -v openssl)
@@ -43,6 +63,178 @@ owner_home() {
 PKI_DIR=${CRACKED_OURA_PKI_DIR:-$(owner_home)/.local/share/CrackedOura/pki}
 SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
+STATE_LOCK="$PKI_DIR/state.lock"
+LOCK_WAIT=30   # seconds
+
+# A device name: also the only names a line of devices.map or a ring token can have.
+valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
+
+# The address goes into every pairing bundle as https://HOST:PORT, and the backend's
+# `ring add-device --url` refuses anything but the forms below (backend/src/cli.py, _base_url,
+# _host_ok). These two checks accept no more than it does, so init never writes an address that
+# add-app cannot use.
+#
+# A host: a DNS name of at most 253 characters whose dot-separated labels are 1 to 63 letters,
+# digits and '-', not starting or ending with '-' (so no empty label, no trailing dot, no '_'); or
+# a dotted IPv4 address, four numbers from 0 to 255 without leading zeros. (The backend also takes
+# an IPv6 address in brackets; this script never took one and does not now.)
+valid_host() {
+    local host=$1 octet LC_ALL=C
+    if [[ $host =~ ^[0-9.]+$ ]]; then
+        [[ $host =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+        for octet in ${host//./ }; do
+            [ "$octet" -le 255 ] || return 1
+        done
+        return 0
+    fi
+    [ "${#host}" -le 253 ] \
+        && [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
+}
+
+# A port: 1 to 65535, written without leading zeros.
+valid_port() {
+    local LC_ALL=C
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]
+}
+
+# Number of lines in a file (a last line without a newline counts). Fails when it cannot be read.
+count_lines() {
+    local n rc=0
+    n=$(grep -c '' -- "$1") || rc=$?
+    # grep exits 1 for "no lines", which is an answer; anything above is an error.
+    [ "$rc" -le 1 ] && [[ $n =~ ^[0-9]+$ ]] || return 1
+    echo "$n"
+}
+
+# State files (devices.map, access.env) are never written in place: the new content goes to a new
+# file next to it, is checked to be complete, gets the owner, group and mode of the file it
+# replaces, is flushed to disk and only then takes the file's place. On any doubt (a full disk, a
+# failing command, a count that does not add up, an owner that cannot be kept) the original stays
+# exactly as it was and the function returns 1.
+#
+# Every command that changes the CA or the device list (init, add-device, add-app, revoke-device)
+# holds one lock, on $STATE_LOCK, from before it reads what it is going to change until after it has
+# changed it: the state files, and also ca.srl, which openssl reads and rewrites for every
+# certificate. So two commands at the same time cannot lose each other's change or issue the same
+# serial number twice.
+
+# Takes the lock on $STATE_LOCK (file descriptor 9) unless this run holds it already. Returns 1,
+# after saying why, when it cannot be had within $LOCK_WAIT seconds.
+STATE_LOCKED=""
+state_lock() {
+    [ -z "$STATE_LOCKED" ] || return 0
+    if [ ! -e "$STATE_LOCK" ]; then
+        : >> "$STATE_LOCK" || return 1
+    fi
+    # The lock file belongs to the owner of the PKI directory: made during a run under sudo it
+    # would be root's, and the owner's next command could not open it.
+    local dir_owner
+    dir_owner=$(stat -c %u -- "$PKI_DIR") || return 1
+    if [ "$(stat -c %u -- "$STATE_LOCK")" != "$dir_owner" ]; then
+        chown -- "$dir_owner" "$STATE_LOCK" || return 1
+    fi
+    exec 9< "$STATE_LOCK" || return 1
+    if ! flock -w "$LOCK_WAIT" 9; then
+        exec 9<&-
+        echo "error: could not lock $STATE_LOCK (waited $LOCK_WAIT seconds; is another oura-access.sh running?)" >&2
+        return 1
+    fi
+    STATE_LOCKED=1
+}
+
+# Gives the lock back (closing the descriptor releases it). The end of the process does the same.
+state_unlock() {
+    if [ -n "$STATE_LOCKED" ]; then
+        exec 9<&-
+        STATE_LOCKED=""
+    fi
+}
+
+# Runs a function under the lock: the one this run holds already, or one taken for the call.
+with_state_lock() {
+    local rc=0
+    [ -z "$STATE_LOCKED" ] || { "$@"; return; }
+    state_lock || return 1
+    "$@" || rc=$?
+    state_unlock
+    return "$rc"
+}
+
+# Prints the name of a new, empty file next to <file>, for its new content. Only called under the
+# lock, so a file of that kind which is already there was left by a run that was killed: it goes.
+state_tmp() {
+    local file=$1
+    rm -f -- "$file".tmp.?????????? || return 1
+    mktemp -- "$file.tmp.XXXXXXXXXX"
+}
+
+put_in_place() {
+    local tmp=$1 file=$2
+    # mktemp made the new file with mode 0600 and the caller as owner, which is also what a state
+    # file gets that did not exist before. One that replaces a file takes over its owner, group and
+    # mode: `sudo oura-access.sh add-device` must not turn the owner's device list into root's.
+    if { [ ! -e "$file" ] || { chown --reference="$file" -- "$tmp" && chmod --reference="$file" -- "$tmp"; }; } 2>/dev/null \
+            && sync -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# Removes from devices.map every line equal to one of the given lines (newline-separated).
+map_remove_lines() { with_state_lock map_remove_lines_locked "$@"; }
+map_remove_lines_locked() {
+    local lines=$1 tmp before removed after rc=0
+    [ -n "$lines" ] && [ -f "$DEVICES_MAP" ] || return 1
+    before=$(count_lines "$DEVICES_MAP") || return 1
+    removed=$(grep -cxF -e "$lines" -- "$DEVICES_MAP") || rc=$?
+    [ "$rc" -le 1 ] && [[ $removed =~ ^[0-9]+$ ]] || return 1
+    tmp=$(state_tmp "$DEVICES_MAP") || return 1
+    rc=0
+    grep -vxF -e "$lines" -- "$DEVICES_MAP" > "$tmp" 2>/dev/null || rc=$?
+    # 0: lines were kept; 1: none were kept, right only when every line was to go; else an error.
+    if [ "$rc" -gt 1 ] || ! after=$(count_lines "$tmp") || [ "$after" -ne $((before - removed)) ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    put_in_place "$tmp" "$DEVICES_MAP"
+}
+
+# Adds one line at the end of devices.map.
+map_append_line() { with_state_lock map_append_line_locked "$@"; }
+map_append_line_locked() {
+    local line=$1 tmp before after
+    [ -f "$DEVICES_MAP" ] || return 1
+    before=$(count_lines "$DEVICES_MAP") || return 1
+    tmp=$(state_tmp "$DEVICES_MAP") || return 1
+    if ! { cat -- "$DEVICES_MAP" && printf '%s\n' "$line"; } > "$tmp" 2>/dev/null \
+            || ! after=$(count_lines "$tmp") || [ "$after" -ne $((before + 1)) ] \
+            || [ "$(tail -n 1 -- "$tmp")" != "$line" ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    put_in_place "$tmp" "$DEVICES_MAP"
+}
+
+# Makes an empty devices.map unless there is one.
+map_create() { with_state_lock map_create_locked; }
+map_create_locked() {
+    [ -f "$DEVICES_MAP" ] || : >> "$DEVICES_MAP"
+}
+
+# Writes access.env. All three values are checked before they get here: the file is sourced later,
+# also by root during install, so nothing but a hostname and two numbers may ever be in it.
+write_settings() { with_state_lock write_settings_locked "$@"; }
+write_settings_locked() {
+    local host=$1 port=$2 backend_port=$3 tmp want
+    want=$(printf 'HOST=%s\nPORT=%s\nBACKEND_PORT=%s\n' "$host" "$port" "$backend_port")
+    tmp=$(state_tmp "$SETTINGS") || return 1
+    if ! printf '%s\n' "$want" > "$tmp" 2>/dev/null || [ "$(cat -- "$tmp")" != "$want" ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    put_in_place "$tmp" "$SETTINGS"
+}
 
 load_settings() {
     [ -f "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
@@ -64,11 +256,13 @@ random_password() {
 cmd_init() {
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
-    [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "invalid hostname: $host"
+    valid_host "$host" || die "invalid hostname: $host"
     host=$(echo "$host" | tr 'A-Z' 'a-z')
 
     mkdir -p "$PKI_DIR/devices"
     chmod 700 "$PKI_DIR" "$PKI_DIR/devices"
+    # Held to the end: the CA, its serial file and both state files are read and written below.
+    state_lock || die "nothing was changed"
 
     if [ -f "$SETTINGS" ]; then
         # shellcheck disable=SC1090
@@ -77,7 +271,11 @@ cmd_init() {
         port=${port:-$PORT}
     fi
     port=${port:-27443}
-    [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port: $port"
+    valid_port "$port" || die "invalid port: $port"
+    # From the environment or from access.env, and written into access.env below.
+    local backend_port=${BACKEND_PORT:-27419}
+    [[ $backend_port =~ ^[0-9]+$ ]] && [ "$backend_port" -ge 1 ] && [ "$backend_port" -le 65535 ] \
+        || die "invalid BACKEND_PORT: $backend_port"
 
     if [ ! -f "$PKI_DIR/ca.key" ]; then
         echo "Creating the private CA (limited to $host)..."
@@ -107,8 +305,8 @@ EOF
         -extfile "$PKI_DIR/server.ext" -out "$PKI_DIR/server.crt" 2>/dev/null
     rm -f "$PKI_DIR/server.csr" "$PKI_DIR/server.ext"
 
-    [ -f "$DEVICES_MAP" ] || : > "$DEVICES_MAP"
-    printf 'HOST=%s\nPORT=%s\nBACKEND_PORT=%s\n' "$host" "$port" "${BACKEND_PORT:-27419}" > "$SETTINGS"
+    map_create || die "could not create $DEVICES_MAP"
+    write_settings "$host" "$port" "$backend_port" || die "could not write $SETTINGS (it was left as it was)"
 
     echo "Done. Server certificate valid until $("$OPENSSL" x509 -in "$PKI_DIR/server.crt" -noout -enddate | cut -d= -f2)."
     echo "Next: oura-access.sh add-device <name>, then sudo oura-access.sh install"
@@ -182,12 +380,11 @@ $p12_b64
 EOF
 }
 
-cmd_add_device() {
-    local name=${1:-}
-    [[ $name =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "usage: oura-access.sh add-device <name>  (lowercase letters, digits, dashes)"
-    load_settings
+# The key, certificate, password and PKCS#12 of one device, in $PKI_DIR/devices. Shared by
+# add-device and add-app so both issue exactly the same kind of certificate.
+issue_device_files() {
+    local name=$1
     local dir="$PKI_DIR/devices"
-    [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first to reissue)"
 
     "$OPENSSL" genrsa -out "$dir/$name.key" 2048 2>/dev/null
     "$OPENSSL" req -new -key "$dir/$name.key" -subj "/CN=device-$name" -out "$dir/$name.csr"
@@ -209,11 +406,29 @@ EOF
         -name "Cracked Oura ($name)" -out "$dir/$name.p12" \
         -passout "file:$dir/$name.password" \
         -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
+}
+
+# SHA-1 of the certificate as nginx gives it in $ssl_client_fingerprint: 40 lowercase hex, no colons.
+device_fingerprint() {
+    "$OPENSSL" x509 -in "$PKI_DIR/devices/$1.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
+}
+
+cmd_add_device() {
+    local name=${1:-}
+    valid_device_name "$name" || die "usage: oura-access.sh add-device <name>  (lowercase letters, digits, dashes)"
+    load_settings
+    local dir="$PKI_DIR/devices"
+    # Held to the end: the name check, the serial number in ca.srl and the line in devices.map.
+    state_lock || die "nothing was changed"
+    [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first to reissue)"
+
+    issue_device_files "$name"
     write_mobileconfig "$name" "$dir/$name.mobileconfig"
 
     local fp
-    fp=$("$OPENSSL" x509 -in "$dir/$name.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
-    echo "$fp 1; # $name" >> "$DEVICES_MAP"
+    fp=$(device_fingerprint "$name")
+    map_append_line "$fp 1; # $name" \
+        || die "could not add '$name' to $DEVICES_MAP (it was left as it was); delete $dir/$name.* and try again"
 
     echo "Device '$name' added. Its files:"
     echo "  $dir/$name.mobileconfig   install this on the device (iPhone or Mac)"
@@ -221,17 +436,271 @@ EOF
     echo "Then run: sudo $SCRIPT_DIR/oura-access.sh install"
 }
 
+# ---- BEGIN ring CLI boundary -------------------------------------------------------------------
+# The one place this script calls the backend's `ring` commands (`ring add-device`,
+# `ring list-devices` and `ring revoke-device`, design B1/B2). It runs them from the repository
+# root with the backend's own interpreter and as the owner, never as root: the files they write in
+# the data directory must stay owned by the owner. The device token never passes through this
+# script: the CLI writes it into the bundle file itself, so it is in no argument list and in no
+# output of ours.
+RING_PYTHON="$REPO_ROOT/backend/venv/bin/python"
+
+ring_cli() {
+    [ "$(id -u)" != 0 ] || die "refusing to run the ring commands as root; run this without sudo"
+    [ -x "$RING_PYTHON" ] || die "backend interpreter not found: $RING_PYTHON"
+    # Without the lock's descriptor: a ring command that outlives this script must not hold the lock.
+    ( cd "$REPO_ROOT" && exec "$RING_PYTHON" -m backend.src.cli ring "$@" 9<&- )
+}
+# ---- END ring CLI boundary ---------------------------------------------------------------------
+
+# The command that revokes a ring token by hand, quoted so it can be pasted into a shell.
+ring_revoke_hint() {
+    printf '(cd %q && backend/venv/bin/python -m backend.src.cli ring revoke-device %q)' "$REPO_ROOT" "$1"
+}
+
+# Revokes the ring token called <name>, if there is one. Returns 0 when it was revoked, 3 when no
+# token has that name (the usual case: only app devices have one), anything else on failure.
+# Prints nothing itself; on failure RING_FAILURE holds one line saying why.
+RING_FAILURE=""
+revoke_ring_token() {
+    local name=$1 out rc=0
+    RING_FAILURE=""
+    # Token names follow the device-name pattern, so no token can have any other name.
+    valid_device_name "$name" || return 3
+    out=$(ring_cli revoke-device "$name" 2>&1 >/dev/null) || rc=$?
+    case $rc in
+        0|3) ;;
+        *)
+            # The last line the command wrote says the most (the end of a traceback, the usage error).
+            RING_FAILURE=$(printf '%s\n' "$out" | LC_ALL=C tr -d '\000-\010\013-\037\177' | grep -v '^[[:space:]]*$' | tail -n 1) || true
+            RING_FAILURE="${RING_FAILURE#[Ee]rror: }"
+            [ -n "$RING_FAILURE" ] || RING_FAILURE="the ring command ended with exit code $rc"
+            ;;
+    esac
+    return "$rc"
+}
+
+# Looks up the ring token called <name> in `ring list-devices`. Sets TOKEN_STATE to "none",
+# "active" or "revoked", and TOKEN_CERT to the certificate fingerprint the token is bound to ("-"
+# for none). Returns 1 when the list cannot be had or read; what the command itself says about
+# that goes to standard error as it is. The list never shows a token.
+TOKEN_STATE=""
+TOKEN_CERT=""
+ring_token_state() {
+    local name=$1 out row
+    TOKEN_STATE=""
+    TOKEN_CERT=""
+    out=$(ring_cli list-devices) || return 1
+    case $out in
+        "No device tokens.") TOKEN_STATE=none; return 0 ;;
+        "NAME "*) ;;
+        *) return 1 ;;
+    esac
+    # One row per token: NAME  ID  STATE ("active", or "revoked <time>")  ...  CERT SHA-1. The name
+    # is compared as text, as in map_lines_of.
+    row=$(printf '%s\n' "$out" | DEVICE_NAME=$name awk 'NR > 1 && ($1 "") == (ENVIRON["DEVICE_NAME"] "") { print $3, $NF }') \
+        || return 1
+    case $row in
+        "") TOKEN_STATE=none ;;
+        *$'\n'*) return 1 ;;
+        "active "*|"revoked "*) TOKEN_STATE=${row%% *}; TOKEN_CERT=${row#* } ;;
+        *) return 1 ;;
+    esac
+}
+
+# State of an add-app in progress, for add_app_rollback.
+ADD_APP_NAME=""
+ADD_APP_MAP_LINE=""
+ADD_APP_BUNDLE_DIR=""
+ADD_APP_FP=""         # fingerprint of the certificate this run issued
+ADD_APP_RING=""       # "started" from the moment `ring add-device` of this run is called
+
+# Runs when add-app stops before it finished (error, Ctrl-C, kill): nothing half-made stays behind,
+# in particular no certificate on the device list without its token, no token without its
+# certificate and no bundle in /tmp.
+add_app_rollback() {
+    local rc=$?
+    trap - EXIT
+    # A second Ctrl-C must not stop the clean-up halfway.
+    trap '' INT TERM HUP
+    set +e
+    if [ -n "$ADD_APP_BUNDLE_DIR" ]; then
+        rm -rf -- "$ADD_APP_BUNDLE_DIR"
+    fi
+    if [ -n "$ADD_APP_NAME" ]; then
+        # The key goes first: without it the certificate is useless even while its line is listed.
+        local ext
+        for ext in key csr ext crt password p12; do
+            rm -f -- "$PKI_DIR/devices/$ADD_APP_NAME.$ext"
+        done
+        echo "add-app did not finish: the certificate of '$ADD_APP_NAME' was removed again." >&2
+    fi
+    local listed=0
+    if [ -n "$ADD_APP_MAP_LINE" ] && [ -f "$DEVICES_MAP" ]; then
+        # 1 means the line is not there (it was never written); an error counts as "may be there".
+        grep -qxF -e "$ADD_APP_MAP_LINE" -- "$DEVICES_MAP" || listed=$?
+        if [ "$listed" != 1 ] && ! map_remove_lines "$ADD_APP_MAP_LINE"; then
+            echo "warning: could not rewrite $DEVICES_MAP, so it was left as it was, with the line of '$ADD_APP_NAME' still in it." >&2
+            echo "warning: its key is deleted, so the line lets nobody in; remove it later with 'revoke-device $ADD_APP_NAME'." >&2
+        fi
+    fi
+    [ -n "$ADD_APP_RING" ] || exit "$rc"
+    # Did `ring add-device` of this run make a token? Its exit code cannot tell: killed by the
+    # same Ctrl-C as this script, it may have died just after it stored the token. The list can:
+    # no token had this name when add-app started, and a token of this run is bound to the
+    # certificate of this run.
+    if ! ring_token_state "$ADD_APP_NAME"; then
+        echo "warning: could not find out whether 'ring add-device $ADD_APP_NAME' made a ring token ('ring list-devices' failed)." >&2
+        echo "warning: if 'ring list-devices' shows a device '$ADD_APP_NAME', revoke it: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
+    elif [ "$TOKEN_CERT" = "$ADD_APP_FP" ] && [ "$TOKEN_STATE" = active ]; then
+        local token_rc=0
+        revoke_ring_token "$ADD_APP_NAME" || token_rc=$?
+        if [ "$token_rc" = 0 ]; then
+            echo "The ring token made for '$ADD_APP_NAME' was revoked again. That name stays taken: use another one." >&2
+        else
+            echo "warning: the ring token made for '$ADD_APP_NAME' could NOT be revoked: ${RING_FAILURE:-no token has that name}" >&2
+            echo "warning: revoke it yourself: $(ring_revoke_hint "$ADD_APP_NAME")" >&2
+        fi
+    elif [ "$TOKEN_CERT" = "$ADD_APP_FP" ] && [ "$TOKEN_STATE" = revoked ]; then
+        echo "The ring token made for '$ADD_APP_NAME' is revoked. That name stays taken: use another one." >&2
+    fi
+    exit "$rc"
+}
+
+cmd_add_app() {
+    local name=${1:-}
+    valid_device_name "$name" || die "usage: oura-access.sh add-app <name>  (lowercase letters, digits, dashes)"
+    [ "$(id -u)" != 0 ] || die "add-app must not run as root (it writes the ring token as your own user); run it without sudo"
+    load_settings
+    # access.env written by an older version of this script may hold an address that init now
+    # refuses; the ring command would refuse it too, after the certificate was made.
+    valid_host "$HOST" && valid_port "$PORT" \
+        || die "the address in $SETTINGS (https://$HOST:$PORT) is not one the app can use; run 'oura-access.sh init <hostname> [port]' again with a valid one"
+    [ -x "$RING_PYTHON" ] || die "backend interpreter not found: $RING_PYTHON"
+    local dir="$PKI_DIR/devices"
+
+    # Asked before anything is made: the name of an app is the name of its ring token, and the
+    # backend never gives a token name out twice, revoked or not. The answer is also what the
+    # rollback builds on: when this run started, no token had this name.
+    ring_token_state "$name" \
+        || die "could not get the list of ring tokens ('ring list-devices' failed), so nothing was made"
+    case $TOKEN_STATE in
+        active) die "'$name' is the name of a ring token already. Names cannot be reused: a new name is needed" ;;
+        revoked)
+            echo "error: This name was used before, by a device that is now revoked. Pick a new name." >&2
+            echo "Names cannot be reused: '$name' stays taken for good, also after revoke-device." >&2
+            exit 1
+            ;;
+    esac
+    # Held until the line is in devices.map: the name check, the serial number in ca.srl, the line.
+    state_lock || die "nothing was made"
+    [ ! -f "$dir/$name.crt" ] || die "device '$name' already exists (revoke it first, or use a new name)"
+
+    ADD_APP_NAME=$name
+    trap add_app_rollback EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    issue_device_files "$name"
+
+    local fp
+    fp=$(device_fingerprint "$name")
+    [[ $fp =~ ^[0-9a-f]{40}$ ]] || die "could not read the certificate fingerprint"
+    ADD_APP_FP=$fp
+    # Noted before the write, so the rollback also covers a write that was cut short.
+    ADD_APP_MAP_LINE="$fp 1; # $name"
+    map_append_line "$ADD_APP_MAP_LINE" || die "could not add '$name' to $DEVICES_MAP (it was left as it was)"
+    # The ring command can take a while; other commands need not wait for it. (The rollback takes
+    # the lock again when it has to remove the line.)
+    state_unlock
+
+    # mktemp -d makes the directory with mode 0700; the chmod says so again in case of an odd mktemp.
+    ADD_APP_BUNDLE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oura-app-bundle.XXXXXXXXXX")
+    chmod 700 "$ADD_APP_BUNDLE_DIR"
+    local bundle="$ADD_APP_BUNDLE_DIR/$name.ouraring"
+
+    # From here on the rollback asks the backend whether a token of this run exists. A signal that
+    # arrives while the ring command runs is acted on when that command has ended (bash runs a
+    # trap after the command it waits for), and the rollback then finds out what it left.
+    ADD_APP_RING=started
+    # Absolute paths: the command runs from the repository root, not from the PKI directory.
+    # Its standard output is dropped in case it shows the token; errors still reach the terminal.
+    if ! ring_cli add-device "$name" --p12 "$dir/$name.p12" --ca "$PKI_DIR/ca.crt" \
+            --url "https://$HOST:$PORT" --cert-sha1 "$fp" --bundle-out "$bundle" >/dev/null; then
+        echo "error: 'ring add-device $name' failed (see its own message above), so no bundle was made." >&2
+        exit 1
+    fi
+    [ -s "$bundle" ] || die "'ring add-device' reported success but wrote no bundle"
+    chmod 600 "$bundle"
+
+    trap - EXIT INT TERM HUP
+    echo "App device '$name' added. Its files:"
+    echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"
+    echo "  $dir/$name.password       the password the app asks for when it imports the bundle"
+    echo "Then run: sudo $SCRIPT_DIR/oura-access.sh install"
+    printf 'Delete the bundle after the transfer: rm -r %q\n' "$ADD_APP_BUNDLE_DIR"
+    echo "Do not save the bundle in a folder that syncs to iCloud or another cloud."
+}
+
+# The lines of devices.map that belong to the device <name>: the name is compared as a whole
+# field, as plain text, never as a pattern. The appended "" makes awk compare strings: left to
+# itself it compares two fields that look like numbers as numbers, and "7", "007" and "7e0" are
+# three device names.
+map_lines_of() {
+    DEVICE_NAME=$1 awk 'NF >= 2 && $(NF - 1) == "#" && ($NF "") == (ENVIRON["DEVICE_NAME"] "")' "$DEVICES_MAP"
+}
+
 cmd_revoke_device() {
     local name=${1:-}
     [ -n "$name" ] || die "usage: oura-access.sh revoke-device <name>"
     load_settings
-    grep -q "# $name\$" "$DEVICES_MAP" || die "no device named '$name'"
-    grep -v "# $name\$" "$DEVICES_MAP" > "$DEVICES_MAP.tmp" || true
-    mv "$DEVICES_MAP.tmp" "$DEVICES_MAP"
+    # No device can have a name outside the pattern, so nothing is looked up for one: the name
+    # reaches neither devices.map, nor a file name, nor the ring command.
+    valid_device_name "$name" || die "no device named '$name'"
+    local token_rc=0 lines
+    # Held from the look-up of the lines until the device's files are moved away.
+    state_lock || die "nothing was changed and '$name' is NOT revoked"
+    lines=$(map_lines_of "$name") || die "could not read $DEVICES_MAP"
+    if [ -z "$lines" ]; then
+        state_unlock
+        # No certificate by that name. A ring token may still be left from a revoke that was cut
+        # short, so it gets its chance (not as root, which never runs the ring commands).
+        [ "$(id -u)" != 0 ] || die "no device named '$name'"
+        revoke_ring_token "$name" || token_rc=$?
+        case $token_rc in
+            0) echo "Device '$name' had no certificate on the list; its ring token is revoked."; return 0 ;;
+            3) ;;
+            *)
+                echo "warning: could not check whether '$name' has a ring token: $RING_FAILURE" >&2
+                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+                ;;
+        esac
+        die "no device named '$name'"
+    fi
+    map_remove_lines "$lines" || die "could not rewrite $DEVICES_MAP; it was left as it was and '$name' is NOT revoked"
     mkdir -p "$PKI_DIR/devices/revoked"
     for f in "$PKI_DIR/devices/$name".*; do
         [ -e "$f" ] && mv "$f" "$PKI_DIR/devices/revoked/$(basename "$f").$(date +%Y%m%d%H%M%S)"
     done
+    state_unlock
+
+    # The certificate is off the list before the token is looked at, and whatever happens to the
+    # token below, this command ends as it always did: the same line on standard output, exit 0.
+    # The token step can only add the two warning lines the help text describes.
+    if [ "$(id -u)" = 0 ]; then
+        echo "warning: run as root, so a ring token of '$name' (if it has one) was NOT revoked." >&2
+        echo "warning: run this as your own user: $(ring_revoke_hint "$name")" >&2
+    else
+        revoke_ring_token "$name" || token_rc=$?
+        case $token_rc in
+            0|3) ;;   # 3: the device never had a ring token, which is the usual case
+            *)
+                echo "warning: a ring token of '$name' (if it has one) was NOT revoked: $RING_FAILURE" >&2
+                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+                ;;
+        esac
+    fi
     echo "Device '$name' revoked. Apply it with: sudo $SCRIPT_DIR/oura-access.sh install"
 }
 
@@ -314,11 +783,29 @@ PROFILE
     echo "Install it on the iPhone (AirDrop works; no password), then delete the old home-screen icon."
 }
 
-render_site() {
-    local listen=$1 conf_dir=$2
-    sed -e "s|@LISTEN@|$listen|g" -e "s|@HOST@|$HOST|g" -e "s|@CONF_DIR@|$conf_dir|g" \
-        -e "s|@BACKEND_PORT@|$BACKEND_PORT|g" "$TEMPLATE"
+# A value as the replacement text of a sed `s|...|...|` command, taken literally. Unescaped, a
+# "|", "&" or "\" would change the command, and a line break would end it and let the rest of the
+# value run as further sed commands (GNU sed has one that runs a shell command).
+sed_literal() {
+    local value=$1
+    case $value in *$'\n'*) die "a line break cannot be part of the site configuration" ;; esac
+    value=${value//\\/\\\\}
+    value=${value//|/\\|}
+    value=${value//&/\\&}
+    printf '%s' "$value"
 }
+
+render_site() {
+    local listen conf_dir host backend_port
+    listen=$(sed_literal "$1")
+    conf_dir=$(sed_literal "$2")
+    host=$(sed_literal "$HOST")
+    backend_port=$(sed_literal "$BACKEND_PORT")
+    sed -e "s|@LISTEN@|$listen|g" -e "s|@HOST@|$host|g" -e "s|@CONF_DIR@|$conf_dir|g" \
+        -e "s|@BACKEND_PORT@|$backend_port|g" "$TEMPLATE"
+}
+
+INSTALL_TMP=""
 
 cmd_install() {
     [ "$(id -u)" = 0 ] || die "run with sudo: sudo $0 install"
@@ -333,9 +820,14 @@ cmd_install() {
     echo "Writing $NGINX_SITE (port $PORT)..."
     local tmp
     tmp=$(mktemp)
+    # Removed on every way out, also when a later step fails under set -e. The trap names the
+    # variable and reads it when it runs: a path pasted into the trap text would be run as shell
+    # code, and this command runs as root.
+    INSTALL_TMP=$tmp
+    trap 'rm -f -- "$INSTALL_TMP"' EXIT
     render_site "$PORT" "$NGINX_CONF_DIR" > "$tmp"
     install -m 0644 -o root -g root "$tmp" "$NGINX_SITE"
-    rm -f "$tmp"
+    rm -f -- "$tmp"
     ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/cracked-oura
 
     nginx -t
@@ -358,10 +850,11 @@ cmd_render() {
 case "${1:-}" in
     init) shift; cmd_init "$@" ;;
     add-device) shift; cmd_add_device "$@" ;;
+    add-app) shift; cmd_add_app "$@" ;;
     revoke-device) shift; cmd_revoke_device "$@" ;;
     list) cmd_list ;;
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
