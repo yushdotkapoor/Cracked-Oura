@@ -95,15 +95,26 @@ def _static_dir() -> Optional[Path]:
 DEBUG = _env_flag("CRACKED_OURA_DEBUG")
 
 
+RING_PIPELINE_MODULE = "backend.src.ring.pipeline"
+
+
 def _start_ring_decoder() -> Optional[asyncio.Task]:
     """
     Starts the ring decode loop when the decoder is part of this build and the data directory has a
     role marker (design A5: no marker, no decode loop). The pipeline is a later package and is known here
-    only by name; without it the server stores uploads and decodes nothing.
+    only by name; without it the server stores uploads and decodes nothing. A pipeline that exists but
+    fails to import is logged as an error (class name only) and not started: uploads are still stored.
     """
     try:
         from backend.src.ring.pipeline import decode_loop
-    except ImportError:
+    except ModuleNotFoundError as e:
+        if e.name != RING_PIPELINE_MODULE:
+            logger.error("The ring decoder could not be loaded (%s); uploads are stored, nothing is decoded.",
+                         e.__class__.__name__)
+        return None
+    except ImportError as e:
+        logger.error("The ring decoder could not be loaded (%s); uploads are stored, nothing is decoded.",
+                     e.__class__.__name__)
         return None
     if ring_role.read_role() is None:
         logger.info("No instance role is set: the ring decode loop is not started.")

@@ -1368,6 +1368,33 @@ def test_without_the_pipeline_no_decode_loop_is_started(api, monkeypatch):
     assert asyncio.run(run()) is None
 
 
+@pytest.mark.parametrize("failure", ["missing_dependency", "missing_name"])
+def test_a_pipeline_that_fails_to_import_is_logged_and_not_started(api, monkeypatch, caplog, failure):
+    """Only the absent module is silent: a pipeline that is there but broken is an error in the log."""
+    import logging
+
+    broken = types.ModuleType(PIPELINE)
+    if failure == "missing_dependency":
+        def missing(name):
+            raise ModuleNotFoundError("No module named 'not_installed_dep'", name="not_installed_dep")
+
+        broken.__getattr__ = missing                                    # importing decode_loop fails inside
+    monkeypatch.setitem(sys.modules, PIPELINE, broken)                  # "missing_name": no decode_loop at all
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        return api_main._start_ring_decoder()
+
+    assert asyncio.run(run()) is None
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR and "ring decoder" in r.getMessage()]
+    assert len(errors) == 1 and "not_installed_dep" not in errors[0].getMessage()
+
+    caplog.clear()
+    monkeypatch.setitem(sys.modules, PIPELINE, None)                    # the package is simply not built
+    assert asyncio.run(run()) is None
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 def test_the_decode_loop_starts_only_with_a_role_marker(api, monkeypatch):
     started = []
 
