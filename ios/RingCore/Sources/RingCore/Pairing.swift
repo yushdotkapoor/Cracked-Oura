@@ -27,14 +27,21 @@
 //   R9 (unknown)     reconnect after a lost install, probe, then R8-R10 on that link
 //   R12-R15          the reconnect test, then R13, R14 and R15 on the same link; it ends before R16 (a14 G-6)
 //
-// Those scope ends are the only disconnects of the wizard: after the hand-over before R16 it makes no
-// transport call on any path, so its exit never cuts a background session (the Project Agent's ruling (a)
-// on review-amend16 G5-D).
+// The wizard holds the ring's connection from the first of these scopes it opens in a run (R5, or the
+// resumed step) to the hand-over before R16 (amendment 17 G-5 rule 6). Meanwhile `pairingSerial` names the
+// ring, so that the app does not cancel the wizard's link after a skipped background session (rule 4); it is
+// nil from the hand-over on and after every exit. An exit while the wizard holds the connection makes one
+// `transport.disconnect()`: the end of the scope it leaves, or, between scopes, one call of its own. After
+// the hand-over the wizard makes no transport call on any path, so its exit never cuts a background session
+// (review-amend16 G5-D).
 //
-// The session gate (amendment 14 G-5, amendment 16 G-5, ruling S2): `run` awaits `gate.enterPairing()` at
-// its start, so the wizard touches no ring while a session runs, and calls `gate.leavePairing()` on every
-// exit, and at once after R16's session, before R17's page or the "Retry" page (amendment 15 G-5). A "Retry"
-// of R16 is a new call of `run`, which again awaits `enterPairing()` first and then runs only R16.
+// The session gate (amendment 14 G-5, amendment 16 G-5, amendment 17 G-5, ruling S2): `run` awaits
+// `gate.enterPairing()` at its start, so the wizard touches no ring while a session runs, and calls
+// `gate.leavePairing()` on every exit, and at once after R16's session, before R17's page or the "Retry"
+// page (amendment 15 G-5). While a session runs the owner sees `finishingSyncText` until `enterPairing()`
+// returns; if the owner left that page (the app cancelled `run`'s task) `run` leaves the gate and exits
+// (amendment 17 rule 8). A "Retry" of R16 is a new call of `run`, which again awaits `enterPairing()` first
+// and then runs only R16.
 //
 // Logging follows G2 "Logging": tags, counts, lengths, status codes, never a key, nonce, block or serial.
 
@@ -88,6 +95,10 @@ public final class PairingFlow: @unchecked Sendable {
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
     static let notResetBeforeInstallText = "Nothing has been changed on the ring."
+    /// Amendment 17 G-5 rule 8: shown while `enterPairing()` waits for a running session. `PairingStep` has no
+    /// value for this page, so it is shown with step `p1`; the app tells it by this text.
+    public static let finishingSyncText = "Finishing a sync with your ring…"
+    static let leftText = "The pairing was left before it started. Nothing was sent to the ring."
 
     private let transport: RingTransport
     private let cipher: BlockCipher
@@ -114,6 +125,11 @@ public final class PairingFlow: @unchecked Sendable {
     /// Serials whose R16 session did not end ok in a run of this flow: the next `run` is the owner's "Retry"
     /// and runs only R16.
     private var r16Retry: Set<String> = []
+    /// True from the first connection this run opens to the hand-over before R16 (amendment 17 rule 6).
+    private var holding = false
+    /// Stands in for `gate.pairingSerial` (amendment 17 rule 6) until WP5b's commit that adds it is merged;
+    /// `setPairingSerial` is then the only line to change.
+    private var heldSerial: String?
 
     public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock, zone: TimeZoneProvider,
                 server: ServerAPI, keys: KeyStore, owner: OwnerPrompt, state: StateStore, drain: DrainEngine,
@@ -138,7 +154,9 @@ public final class PairingFlow: @unchecked Sendable {
     // MARK: Public API
 
     /// Runs the wizard for `serial` from its persisted state until it finishes, stops or latches. Awaits the
-    /// session gate first and releases it on every exit. A second call while one runs returns at once.
+    /// session gate first (showing `finishingSyncText` while a session runs) and releases it on every exit;
+    /// when the task was cancelled while it waited (the owner left that page) it exits as soon as the gate
+    /// is set. A second call while one runs returns at once.
     public func run(serial: String) async -> PairingOutcome {
         let started: Bool = lock.withLock {
             if running { return false }
@@ -152,17 +170,25 @@ public final class PairingFlow: @unchecked Sendable {
         if let open = try? state.read().wizard, open.serial != serial {
             return .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first.")
         }
+        if sessionRunning() { await owner.show(step: .p1, message: Self.finishingSyncText) }
         await gate.enterPairing()
         defer { gate.leavePairing() }
+        if Task.isCancelled { return .stopped(at: .p1, reason: Self.leftText) }   // the owner left the page
+        lock.withLock { holding = false }
         do {
             return try await flow(serial)
         } catch let halt as Halt {
+            await leaveConnection(linkClosed: halt.linkClosed)
             log.note("pairing", "ended: \(Self.describe(halt.outcome))")
             return halt.outcome
         } catch {
+            await leaveConnection(linkClosed: false)
             return .stopped(at: .p1, reason: Self.saveFailedText)
         }
     }
+
+    /// The ring whose connection the wizard holds (amendment 17 rule 6); nil when it holds none.
+    var pairingSerial: String? { lock.withLock { heldSerial } }
 
     /// "Start over" (a1 G1-2): back to R2 after a refusal (`install_state` "refused", which a failed R10 also
     /// sets) or a `KEYED` probe at R6 or R8, clearing every flag from `owner_reset_confirmed` on; otherwise
@@ -227,7 +253,13 @@ public final class PairingFlow: @unchecked Sendable {
     /// An early end of the flow, carrying its outcome.
     struct Halt: Error {
         let outcome: PairingOutcome
-        init(_ outcome: PairingOutcome) { self.outcome = outcome }
+        /// The wizard's link was closed as part of this exit: it ended in a connection scope, or right after
+        /// one (a failed connect).
+        let linkClosed: Bool
+        init(_ outcome: PairingOutcome, linkClosed: Bool = false) {
+            self.outcome = outcome
+            self.linkClosed = linkClosed
+        }
     }
 
     /// Where the reset part of the wizard continues.
@@ -442,16 +474,16 @@ public final class PairingFlow: @unchecked Sendable {
             w.resetEvidence = nil
         }
         await owner.show(step: .r5, message: "Connecting to the ring. If iOS asks to pair, tap Pair.")
-        guard let first = try await onLink(.r5, { link in try await self.r5r6(serial) }) else {
-            throw stop(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.notResetBeforeInstallText)
+        guard let first = try await onLink(.r5, serial, { link in try await self.r5r6(serial) }) else {
+            throw stopAfterLink(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.notResetBeforeInstallText)
         }
-        guard case .retry = first else { throw stop(.r5, Self.saveFailedText) }
+        guard case .retry = first else { throw stopAfterLink(.r5, Self.saveFailedText) }
 
         // R7: the deliberate disconnect was the end of that connection.
         await owner.show(step: .r7, message: "Checking that the phone and the ring stay paired.")
         for attempt in 1 ... Self.bondProofAttempts {
             await clock.sleep(ms: Self.reconnectPauseMs)
-            let end = try await onLink(.r7, { link in try await self.r7(serial, link) })
+            let end = try await onLink(.r7, serial, { link in try await self.r7(serial, link) })
             switch end {
             case .next(let phase)?:
                 return phase
@@ -459,7 +491,7 @@ public final class PairingFlow: @unchecked Sendable {
                 log.note("pairing", "R7 reconnect attempt \(attempt) failed")
             }
         }
-        throw stop(.r7, "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " Try again, or set the ring up again with the Oura app.")
+        throw stopAfterLink(.r7, "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " Try again, or set the ring up again with the Oura app.")
     }
 
     /// R5's reads, bond question 1, and R6's keyless probe. `.retry` means "go on to R7".
@@ -618,14 +650,14 @@ public final class PairingFlow: @unchecked Sendable {
         try updateWizard(serial, at: .r9) { w in
             if w.installState == .sent { w.installState = .unknown }
         }
-        guard case .next(let phase)? = try await onLink(.r9, { link -> LinkEnd in
+        guard case .next(let phase)? = try await onLink(.r9, serial, { link -> LinkEnd in
             if try await self.unknownProbe(serial) {
                 try await self.r10(serial)
                 return .next(.r11)
             }
             return .next(try await self.installChain(serial, link))
         }) else {
-            throw stop(.r9, "The phone could not connect to the ring to check whether the key arrived. Put the ring next to the phone and try again.")
+            throw stopAfterLink(.r9, "The phone could not connect to the ring to check whether the key arrived. Put the ring next to the phone and try again.")
         }
         return phase
     }
@@ -663,11 +695,11 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// R10 resumed: its own connection.
     private func r10Again(_ serial: String) async throws -> Phase {
-        guard try await onLink(.r10, { _ -> LinkEnd in
+        guard try await onLink(.r10, serial, { _ -> LinkEnd in
             try await self.r10(serial)
             return .next(.r11)
         }) != nil else {
-            throw stop(.r10, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
+            throw stopAfterLink(.r10, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
         }
         return .r11
     }
@@ -701,11 +733,11 @@ public final class PairingFlow: @unchecked Sendable {
         }
         // "Disconnect, wait 5 s, connect": the install's connection ended before R11.
         await clock.sleep(ms: Self.reconnectPauseMs)
-        guard case .next(let phase)? = try await onLink(.r12, { link -> LinkEnd in
+        guard case .next(let phase)? = try await onLink(.r12, serial, { link -> LinkEnd in
             try await self.r12(serial, link)
             return .next(try await self.r13to15(serial, link))
         }) else {
-            throw stop(.r12, Self.reconnectFailureText)
+            throw stopAfterLink(.r12, Self.reconnectFailureText)
         }
         return phase
     }
@@ -741,11 +773,11 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// R13 resumed: its own connection, authenticated, then R13 to R15.
     private func r13to15Again(_ serial: String) async throws -> Phase {
-        guard case .next(let phase)? = try await onLink(.r13, { link -> LinkEnd in
+        guard case .next(let phase)? = try await onLink(.r13, serial, { link -> LinkEnd in
             try await self.authenticate(serial, at: .r13, failureText: "The link to the ring was lost. Put the ring next to the phone and tap Retry.")
             return .next(try await self.r13to15(serial, link))
         }) else {
-            throw stop(.r13, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
+            throw stopAfterLink(.r13, "The phone could not connect to the ring. Put the ring next to the phone and tap Retry.")
         }
         return phase
     }
@@ -841,6 +873,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// R16: the first drain, run by the engine from START with no connection or reader of the wizard's
     /// (a14 G-6). The gate is released at once after it (amendment 15 G-5).
     private func r16(_ serial: String) async throws -> Phase {
+        handOver()   // the R12-R15 link has ended: from here on the wizard holds no connection
         if let latch = try current(at: .r16).syncLatch { throw Halt(.latched(reason: latch.reason)) }
         await owner.show(step: .r16, message: "Reading the ring for the first time.")
         let outcome = await drain.runSession(serial: serial, fromPairing: true)
@@ -955,8 +988,9 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// Opens one connection, runs `body` on it, then disconnects and ends the reader (`RingLink`). Nil when
     /// the connect failed or timed out. Refuses to connect while the sync latch is set.
-    private func onLink<T: Sendable>(_ step: PairingStep, _ body: (RingLink) async throws -> T) async throws -> T? {
+    private func onLink<T: Sendable>(_ step: PairingStep, _ serial: String, _ body: (RingLink) async throws -> T) async throws -> T? {
         if let latch = try current(at: step).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        takeConnection(serial)
         let opened = await RingLink.withConnection(transport: transport, clock: clock, connectTimeoutMs: Self.connectTimeoutMs,
                                                    sender: sender) { link -> Result<T, Halt> in
             do {
@@ -968,7 +1002,8 @@ public final class PairingFlow: @unchecked Sendable {
             }
         }
         switch opened {
-        case .ran(let result): return try result.get()
+        case .ran(.success(let value)): return value
+        case .ran(.failure(let halt)): throw Halt(halt.outcome, linkClosed: true)
         case .connectFailed, .connectTimedOut:
             log.note("pairing", "\(step.rawValue) connect failed")
             return nil
@@ -1196,10 +1231,54 @@ public final class PairingFlow: @unchecked Sendable {
         return "\(e.status.map(String.init) ?? "no status") \(e.code ?? "")"
     }
 
+    // MARK: Holding the connection (amendment 17 G-5 rule 6)
+
+    /// The wizard takes the ring's connection (the first scope of this run).
+    private func takeConnection(_ serial: String) {
+        let first: Bool = lock.withLock {
+            defer { holding = true }
+            return !holding
+        }
+        if first { setPairingSerial(serial) }
+    }
+
+    /// The hand-over before R16: the wizard holds no connection from here on.
+    private func handOver() {
+        lock.withLock { holding = false }
+        setPairingSerial(nil)
+    }
+
+    /// On every exit of `run`: one `disconnect()` while the wizard holds the connection, unless the exit
+    /// already closed the link; then `pairingSerial` is nil.
+    private func leaveConnection(linkClosed: Bool) async {
+        let held: Bool = lock.withLock {
+            defer { holding = false }
+            return holding
+        }
+        if held && !linkClosed { await transport.disconnect() }
+        setPairingSerial(nil)
+    }
+
+    /// `gate.pairingSerial` once WP5b's commit is merged.
+    private func setPairingSerial(_ serial: String?) {
+        lock.withLock { heldSerial = serial }
+    }
+
+    /// A session runs for a ring this app knows: `enterPairing()` will wait for it.
+    private func sessionRunning() -> Bool {
+        guard let s = try? state.read() else { return false }
+        return s.rings.keys.contains { gate.sessionRunning(serial: $0) }
+    }
+
     // MARK: Helpers
 
     private func stop(_ step: PairingStep, _ reason: String) -> Halt {
         Halt(.stopped(at: step, reason: reason))
+    }
+
+    /// A stop right after a connection scope ended (its `disconnect()` is this exit's).
+    private func stopAfterLink(_ step: PairingStep, _ reason: String) -> Halt {
+        Halt(.stopped(at: step, reason: reason), linkClosed: true)
     }
 
     /// 32 hex characters, upper or lower case, with any spaces or dashes between them.

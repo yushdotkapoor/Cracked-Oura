@@ -485,6 +485,7 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
     private var _shown: [PairingStep] = []
     private var _asked: [String] = []
     private var _messages: [PairingStep: String] = [:]
+    private var _pages: [(step: PairingStep, message: String)] = []
     private var groups: [String] = []
     /// Answers by question name, used before the defaults; the first of a list is used and removed.
     var script: [String: [OwnerAnswer]] = [:]
@@ -504,6 +505,8 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
     init(trace: Trace) { self.trace = trace }
 
     var shown: [PairingStep] { lock.withLock { _shown } }
+    /// Every page in order, with its text.
+    var pages: [(step: PairingStep, message: String)] { lock.withLock { _pages } }
     /// The groups of the last `showKey`.
     var lastGroups: [String] { lock.withLock { groups } }
     var asked: [String] { lock.withLock { _asked } }
@@ -513,8 +516,10 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
         lock.withLock {
             _shown.append(step)
             _messages[step] = message
+            _pages.append((step, message))
         }
-        trace.add("show \(step.rawValue)")
+        // The page shown while enterPairing() waits (a17 G-5 rule 8) is traced by name.
+        trace.add(message == PairingFlow.finishingSyncText ? "show waiting" : "show \(step.rawValue)")
         onShow?(step)
         if freezeAt == step {
             frozen = step

@@ -20,7 +20,7 @@ final class PairingGateTests: XCTestCase {
         let started = w.start()
         w.sim.executor.runUntilIdle()
         XCTAssertFalse(w.gate.pairingActive, "the gate is set only once no session runs")
-        XCTAssertTrue(w.owner.shown.isEmpty)
+        XCTAssertEqual(w.owner.pages.map(\.message), [PairingFlow.finishingSyncText], "a17 rule 8: the waiting page only")
         XCTAssertTrue(w.advance(until: { started.value != nil }))
         XCTAssertEqual(started.value, .finished)
         XCTAssertEqual(bgOutcome.value, .ok)
@@ -126,7 +126,8 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(retry.value, .finished)
         XCTAssertEqual(bgOutcome.value, .ok)
         XCTAssertGreaterThan(bgT.calls, 0)
-        XCTAssertEqual(w.shown(from: from), [.r16, .r17], "Retry runs only R16")
+        XCTAssertEqual(w.shown(from: from), [.p1, .r16, .r17], "the waiting page, then only R16")
+        XCTAssertEqual(w.owner.pages[from].message, PairingFlow.finishingSyncText)
         let lines = Array(w.trace.lines.dropFirst(mark))
         let lastBg = try XCTUnwrap(lines.lastIndex { $0.hasPrefix("bg-A: ") })
         let retryConnect = try XCTUnwrap(lines.firstIndex(of: "r16: connect"))
@@ -280,6 +281,140 @@ final class PairingGateTests: XCTestCase {
         let lines = w.trace.lines
         XCTAssertLessThan(try XCTUnwrap(lines.lastIndex { $0.hasPrefix("bg-B: ") }), try XCTUnwrap(lines.firstIndex(of: "show p1")))
         w.checkAfterRun()
+    }
+
+    /// a17 G-5 rule 8: the owner leaves the waiting page (the app cancels `run`'s task). `run` returns only once
+    /// `enterPairing()` has returned, leaves the gate at once, and exits with no page, no state and no
+    /// transport call.
+    func testLeavingTheWaitingPageExitsOnceEnterPairingReturns() {
+        let w = PairingWorld()
+        let other = w.addPairedRing(serial: "RING0002", name: "ringB")
+        other.latencyMs = 400
+        let (bg, _) = w.backgroundEngine(other, tag: "bg-B")
+        let bgOutcome = ResultBox<SessionOutcome>()
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        w.sim.spawn { bgOutcome.set(await bg.runSession(serial: "RING0002")) }
+        XCTAssertTrue(w.advance(until: { other.connected }))
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
+        task.cancel()
+        w.sim.executor.runUntilIdle()
+        XCTAssertNil(ended.value, "run waits for enterPairing() to return")
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        XCTAssertNotNil(bgOutcome.value, "the session had ended")
+        XCTAssertEqual(ended.value, .stopped(at: .p1, reason: PairingFlow.leftText))
+        XCTAssertEqual(w.owner.pages.map(\.message), [PairingFlow.finishingSyncText])
+        XCTAssertFalse(w.gate.pairingActive)
+        XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
+        XCTAssertEqual(w.wizardTransport.calls, 0)
+        XCTAssertNil(w.wizard)
+        XCTAssertTrue(w.server.calls.isEmpty)
+    }
+
+    /// a17 G-5 rule 6, test line "exit between R5 and R15 makes one disconnect()": every stop while the wizard
+    /// holds the connection makes exactly one `disconnect()` after the last connect or page: the end of the
+    /// scope it leaves (inside a connection, or right after a failed connect), or one call of its own between
+    /// connections. Afterwards `pairingSerial` is nil.
+    func testAnExitBetweenR5AndR15MakesOneDisconnect() {
+        let cases: [(String, (PairingWorld) -> Void, PairingStep)] = [
+            ("R5 connect failed", { $0.ring.connectFails = { $0 == 1 } }, .r5),
+            ("R6 keyed", { $0.ring.key = Array(repeating: 0x77, count: 16) }, .r6),
+            ("R7 bond question 2", { $0.owner.script["pairingPromptSeenAgain"] = [.yes] }, .r7),
+            ("R7 reconnect twice", { $0.ring.connectFails = { $0 == 2 || $0 == 3 } }, .r7),
+            ("R8 probe differs", { $0.ring.probeAnswer = { $0 == 2 ? .battery : nil } }, .r8),
+            ("R9 refused", { $0.ring.installMode = { _ in .status(0x01) } }, .r9),
+            ("R9 unknown, no reconnect", { w in
+                w.ring.installMode = { _ in .dropWithoutStoring }
+                w.ring.connectFails = { $0 == 3 }
+            }, .r9),
+            ("R10 silent", { $0.ring.authMode = { $0 == 1 ? .silence : .normal } }, .r10),
+            ("R12 no peripheral, between connections", { w in
+                let base = w.owner.onShow
+                w.owner.onShow = { step in
+                    base?(step)
+                    if step == .r11 { try! w.store.update { $0.wizard?.peripheralId = nil } }
+                }
+            }, .r12),
+            ("R12 connect failed", { $0.ring.connectFails = { $0 == 3 } }, .r12),
+            ("R12 link lost in the hold", { $0.ring.dropAfterOpen = { $0 == 3 ? 10_000 : nil } }, .r12),
+            ("R13 resumed, connect failed", { w in
+                w.crash(at: .r14)
+                w.ring.connectFails = { $0 == 4 }
+            }, .r13),
+        ]
+        for (name, setUp, step) in cases {
+            let w = PairingWorld()
+            setUp(w)
+            let mark = Box(0)
+            let disconnects = { w.trace.count(prefix: "wizard: disconnect") }
+            w.wizardTransport.onCall = { _, what in if what == "connect" { mark.value = disconnects() } }
+            let base = w.owner.onShow
+            w.owner.onShow = { shown in
+                base?(shown)
+                mark.value = disconnects()
+            }
+            guard case .stopped(let at, _) = w.run(), at == step else {
+                XCTFail("\(name): did not stop at \(step)")
+                continue
+            }
+            XCTAssertEqual(disconnects() - mark.value, 1, name)
+            XCTAssertEqual(w.trace.lines.last { $0.hasPrefix("wizard: ") }, "wizard: disconnect", name)
+            XCTAssertNil(w.flow.pairingSerial, name)
+        }
+    }
+
+    /// a17 G-5 rule 6, test line "exit at R17 and from the R16 Retry page makes no transport call".
+    func testAnExitAtR17OrFromTheR16RetryPageMakesNoTransportCall() {
+        let w = PairingWorld()
+        let callsAtR17 = Box(-1)
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .r17 { callsAtR17.value = w.ring.totalCalls }
+        }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(w.ring.totalCalls, callsAtR17.value)
+
+        let v = PairingWorld()
+        v.ring.dropOnFetch = { $0 == 1 }
+        guard case .stopped(.r16, _) = v.run() else { return XCTFail() }
+        let transportLines = v.trace.lines.filter { $0.hasPrefix("wizard: ") || $0.hasPrefix("r16: ") }
+        XCTAssertEqual(transportLines.last, "r16: disconnect", "the R16 session's own end is the last transport call")
+        XCTAssertEqual(v.ring.totalCalls, v.wizardTransport.calls + v.engineTransport.calls)
+    }
+
+    /// a17 G-5 rule 6: `pairingSerial` names the ring from the first connection (R5, or the resumed step) to the
+    /// hand-over before R16, and is nil before, after, and after every exit.
+    func testPairingSerialNamesTheRingWhileTheWizardHoldsItsConnection() {
+        let w = PairingWorld()
+        let seen = Box<[PairingStep: String?]>([:])
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            seen.value[step] = w.flow.pairingSerial
+        }
+        XCTAssertEqual(w.run(), .finished)
+        for step in PairingFlowTests.allSteps {
+            let holds = [PairingStep.r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15].contains(step)
+            XCTAssertEqual(seen.value[step] ?? "missing", holds ? w.serial : nil, "\(step)")
+        }
+        XCTAssertNil(w.flow.pairingSerial)
+
+        // On a resume the wizard holds the connection from the step it resumes at (here R13).
+        let v = PairingWorld()
+        v.crash(at: .r14)
+        let resumed = Box<[PairingStep: String?]>([:])
+        let vBase = v.owner.onShow
+        v.owner.onShow = { step in
+            vBase?(step)
+            resumed.value[step] = v.flow.pairingSerial
+        }
+        XCTAssertEqual(v.run(), .finished)
+        XCTAssertEqual(resumed.value[.r13] ?? "missing", v.serial)
+        XCTAssertEqual(resumed.value[.r16] ?? "missing", nil)
+        XCTAssertNil(v.flow.pairingSerial)
     }
 
     /// Every way out of `run` releases the gate: a stop at P1, at R5, at R16, and a latch.
