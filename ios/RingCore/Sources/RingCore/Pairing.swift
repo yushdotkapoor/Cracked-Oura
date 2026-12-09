@@ -27,6 +27,10 @@
 //   R9 (unknown)     reconnect after a lost install, probe, then R8-R10 on that link
 //   R12-R15          the reconnect test, then R13, R14 and R15 on the same link; it ends before R16 (a14 G-6)
 //
+// Those scope ends are the only disconnects of the wizard: after the hand-over before R16 it makes no
+// transport call on any path, so its exit never cuts a background session (the Project Agent's ruling (a)
+// on review-amend16 G5-D).
+//
 // The session gate (amendment 14 G-5, amendment 16 G-5, ruling S2): `run` awaits `gate.enterPairing()` at
 // its start, so the wizard touches no ring while a session runs, and calls `gate.leavePairing()` on every
 // exit, and at once after R16's session, before R17's page or the "Retry" page (amendment 15 G-5). A "Retry"
