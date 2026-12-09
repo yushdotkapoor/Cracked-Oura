@@ -41,8 +41,9 @@
 // resumed step) to the hand-over before R16 (amendment 17 G-5 rule 6). Meanwhile `gate.pairingSerial` names
 // the ring (set through `setPairingSerial(_:)` on the app's executor, T G-5 rules 6 and 10, amendment 23 §4
 // point 4), so that the app does not cancel the wizard's link after a skipped background session (rule 4);
-// it is nil from the hand-over on and after every exit. An exit while the wizard holds the connection makes
-// one `transport.disconnect()`: the end of the scope it leaves, or, between scopes, one call of its own.
+// it is nil from the hand-over on and after every exit. An exit while the wizard holds the connection leaves
+// exactly one `transport.disconnect()` after the last connect or page: the end of the scope it leaves, or of a
+// scope that ended after the last page (`closedSincePage`); only when neither applies, one call of its own.
 // After the hand-over the wizard makes no transport call on any path, so its exit never cuts a background
 // session (review-amend16 G5-D).
 //
