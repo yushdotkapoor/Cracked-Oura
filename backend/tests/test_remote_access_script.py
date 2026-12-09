@@ -927,6 +927,7 @@ def test_add_app_rolls_back_when_the_ring_command_fails(box, how):
         assert retry.returncode == 0, retry.stderr
     else:
         # The command made the token and then no bundle: the token this run made is revoked.
+        assert "error: 'ring add-device' reported success but wrote no bundle" in done.stderr.splitlines()
         assert box.ring_calls() == [LIST, ADD, LIST, REVOKE]
         assert box.token("test1")["revoked_at"] is not None
         assert "The ring token made for 'test1' was revoked again." in done.stderr
@@ -1415,7 +1416,7 @@ def test_the_one_writing_grep_is_the_one_the_stub_breaks(box):
 
 
 @pytest.mark.parametrize("command", ["add-device", "add-app"])
-@pytest.mark.parametrize("failure", ["devfull", "truncated", "late-error"])
+@pytest.mark.parametrize("failure", ["devfull", "truncated", "late-error", "junk-tail", "swapped-line"])
 def test_adding_a_device_keeps_the_list_when_the_new_one_is_not_written_completely(box, command, failure):
     box.set_role("live")
     original = _three_devices(box)
@@ -1425,6 +1426,11 @@ def test_adding_a_device_keeps_the_list_when_the_new_one_is_not_written_complete
         "devfull": 'exec "%(cat)s" "$@" > /dev/full\n',
         "truncated": '"%(cat)s" "$@" | head -n 1\nexit 0\n',
         "late-error": '"%(cat)s" "$@"\nexit 1\n',
+        # The right number of lines, but the last one is not the new line: bytes without a line end
+        # came after the copy, and the new line was glued to them.
+        "junk-tail": '"%(cat)s" "$@"\nprintf junk\nexit 0\n',
+        # The same, with a line of the copy missing as well.
+        "swapped-line": '"%(cat)s" "$@" | head -n 2\nprintf "junk\\njunk"\nexit 0\n',
     }[failure] % {"cat": CAT}
     done = box.run("new", command, "test1", PATH=box.stub_path("cat", body))
     assert done.returncode == 1 and "could not add 'test1' to" in done.stderr and "left as it was" in done.stderr
@@ -1918,3 +1924,74 @@ def test_a_new_file_left_by_a_killed_run_is_removed_by_the_next_rewrite(box):
     # Only names of exactly the form the script makes are taken for its own.
     assert all(p.read_text() == "left behind\n" for p in kept)
     assert len(box.map_lines("new")) == 1
+
+
+# --- The checks on a new state file, one failing at a time ----------------------------------------
+
+@pytest.mark.parametrize("command", ["revoke-device", "add-device"])
+@pytest.mark.parametrize("which_grep", ["count", "count-removed"])
+def test_a_line_count_from_a_failing_grep_is_not_believed(box, command, which_grep):
+    # grep prints a number and ends with 2 (an error while reading): the number may be too small, so
+    # nothing may be decided on it. `-c ''` counts the lines of a file; `-cxF` the lines that go.
+    original = _three_devices(box)
+    match = {"count": '[ "$1" = -c ] && [ "$2" = "" ]', "count-removed": '[ "$1" = -cxF ]'}[which_grep]
+    path = box.stub_path("grep", f'if {match}; then "{GREP}" "$@"; exit 2; fi\nexec "{GREP}" "$@"\n')
+    args = {"revoke-device": ("mac",), "add-device": ("watch",)}[command]
+    done = box.run("new", command, *args, PATH=path)
+    if command == "add-device" and which_grep == "count-removed":
+        # add-device removes no line, so it never asks that question.
+        assert done.returncode == 0
+        return
+    assert done.returncode == 1 and "left as it was" in done.stderr
+    assert (box.pki("new") / "devices.map").read_bytes() == original and not _leftovers(box)
+    # The stub is the real grep for everything else: with exit code 0 or 1 the command works. (The
+    # failed add-device left the files of 'watch' behind, as it says; another name is used.)
+    path = box.stub_path("grep", f'exec "{GREP}" "$@"\n')
+    retry = {"revoke-device": ("mac",), "add-device": ("watch2",)}[command]
+    assert box.run("new", command, *retry, PATH=path).returncode == 0
+    assert len(box.map_lines("new")) == (2 if command == "revoke-device" else 4)
+
+
+def test_an_empty_list_counts_as_no_lines_not_as_an_error(box):
+    # grep -c ends with 1 for a file without lines; that is an answer. First device, last device.
+    assert box.map_lines("new") == []
+    assert box.run("new", "add-device", "mac").returncode == 0
+    assert len(box.map_lines("new")) == 1
+    assert box.run("new", "revoke-device", "mac").returncode == 0
+    assert (box.pki("new") / "devices.map").read_bytes() == b""
+
+
+@pytest.mark.parametrize("failure", ["other-content", "nothing", "one-line-short"])
+def test_init_keeps_the_settings_when_the_new_file_does_not_read_back_right(box, failure):
+    settings = (box.pki("new") / "access.env").read_bytes()
+    # cat is what reads the new access.env back before it takes the place of the old one.
+    body = 'case "$*" in *access.env.tmp.*) ;; *) exec "%(cat)s" "$@" ;; esac\n' % {"cat": CAT}
+    body += {
+        "other-content": 'echo "HOST=elsewhere.example.test"\nexit 0\n',
+        "nothing": "exit 0\n",
+        "one-line-short": '"%(cat)s" "$@" | head -n 2\nexit 0\n' % {"cat": CAT},
+    }[failure]
+    done = box.run("new", "init", HOST, "47444", PATH=box.stub_path("cat", body))
+    assert done.returncode == 1
+    assert done.stderr == f"error: could not write {box.pki('new')}/access.env (it was left as it was)\n"
+    assert (box.pki("new") / "access.env").read_bytes() == settings and not _leftovers(box)
+    assert box.run("new", "init", HOST, "47444").returncode == 0
+    assert (box.pki("new") / "access.env").read_text() == f"HOST={HOST}\nPORT=47444\nBACKEND_PORT=27419\n"
+
+
+def test_add_app_tells_token_names_apart_that_are_equal_as_numbers(box):
+    # Left to itself awk compares two fields that look like numbers as numbers, but "7", "007" and
+    # "7e0" are three names: only a token of exactly the name asked for makes add-app refuse.
+    box.set_role("live")
+    for name in ("007", "7e0", "1e3"):
+        assert box.cli("new", "add-device", name, "--cert-sha1", "ab" * 20).returncode == 0
+    assert box.cli("new", "revoke-device", "1e3").returncode == 0
+    for name in ("7", "1000"):
+        done = box.run("new", "add-app", name)
+        assert done.returncode == 0, done.stderr
+        shutil.rmtree(box.tmp / box.tmp_entries()[0])
+    assert "is the name of a ring token already" in box.run("new", "add-app", "007").stderr
+    assert "used before, by a device that is now revoked" in box.run("new", "add-app", "1e3").stderr
+    assert {e["name"]: e["revoked_at"] is None for e in box.devices_json().values()} == {
+        "007": True, "7e0": True, "1e3": False, "7": True, "1000": True,
+    }
