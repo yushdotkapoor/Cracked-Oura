@@ -126,6 +126,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// R12's failure page (v3:1000).
     public static let reconnectFailureText = "The key is installed and saved on this phone, on the server and in your written copy. The phone could not reconnect to the ring. Do not use Forget This Device. Put the ring on its charger next to the phone and tap Retry. If this keeps failing, the ring may no longer accept this phone, and no way to reset a Ring 5 without a working connection is known."
     static let startOverToR2Text = "Tap Start over. Turn the Oura app's Bluetooth access back on, reset the ring in the Oura app again, then repeat the steps."
+    /// a1:390's text while the sync latch is set: `run` connects only after `clearLatch` (the PA's ruling 3).
+    static let latchedStartOverToR2Text = "Clear the stop on this page, then tap Start over. Turn the Oura app's Bluetooth access back on, reset the ring in the Oura app again, then repeat the steps."
     static let keyedText = "The ring answered that it holds a key, so it is not reset. Nothing more was sent to the ring. " + startOverToR2Text
     /// Amendment 22 item 1: the page in a state where the probe said `KEYED` while an install of this wizard
     /// was outstanding. It never advises a reset.
@@ -1568,11 +1570,15 @@ public final class PairingFlow: @unchecked Sendable {
     /// a stop text that advises a reset or Forget This Device, or says nothing has been changed, keeps its
     /// cause and reads `flagText` in place of the advice (`flagLatchedText` while the sync latch is set). R12's
     /// failure text, which says "Do not use Forget This Device", stays. A state that cannot be read counts as
-    /// the flag true: no reset advice when in doubt.
+    /// the flag true: no reset advice when in doubt. With the flag false and the latch set, a1:390's text
+    /// reads `latchedStartOverToR2Text` (the PA's ruling 3).
     private func withoutResetAdvice(_ text: String) -> String {
         guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: text.contains) else { return text }
         guard let s = try? state.read() else { return Self.keepingTheCause(text, advice: Self.flagText) }
-        guard s.wizard?.installSentBefore == true else { return text }
+        guard s.wizard?.installSentBefore == true else {
+            guard s.syncLatch != nil, text.hasSuffix(Self.startOverToR2Text) else { return text }
+            return String(text.dropLast(Self.startOverToR2Text.count)) + Self.latchedStartOverToR2Text
+        }
         return Self.keepingTheCause(text, advice: s.syncLatch == nil ? Self.flagText : Self.flagLatchedText)
     }
 
@@ -1592,13 +1598,14 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// The page of a latch that a result other than 00, or a refused nonce request, set at R10, R12 or R13
     /// (amendment 28 §3.2): the latch's reason, then at R10 with `"refused"` the Start over advice (§3.2's
-    /// latched form while the flag is kept; a1:390's text once a result 01 or 03 cleared it), and at R12 or
+    /// latched form while the flag is kept; a1:390's text in its latched form, `latchedStartOverToR2Text`,
+    /// once a result 01 or 03 cleared it: the PA's ruling 3), and at R12 or
     /// R13 R12's failure text (v3:1000), which offers no Start over: `startOver()` is refused there.
     private func latchPage(_ halt: Halt, at step: PairingStep) async throws -> Halt {
         guard case .latched(let reason) = halt.outcome, let w = try current(at: step).wizard else { return halt }
         let advice: String
         switch step {
-        case .r10 where w.installState == .refused: advice = w.installSentBefore ? Self.flagLatchedText : Self.startOverToR2Text
+        case .r10 where w.installState == .refused: advice = w.installSentBefore ? Self.flagLatchedText : Self.latchedStartOverToR2Text
         case .r12, .r13: advice = Self.reconnectFailureText
         default: return halt
         }

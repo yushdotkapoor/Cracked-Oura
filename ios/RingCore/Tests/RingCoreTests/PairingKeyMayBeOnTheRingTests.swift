@@ -135,7 +135,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         XCTAssertEqual(w.wizard?.installSentBefore, false)
         XCTAssertEqual(w.owner.pages.last?.step, .r10)
         XCTAssertEqual(w.owner.pages.last?.message,
-                       "The ring's sync is stopped: authentication refused (result 01). " + PairingFlow.startOverToR2Text)
+                       "The ring's sync is stopped: authentication refused (result 01). " + PairingFlow.latchedStartOverToR2Text)
 
         try w.store.clearLatch()
         try w.flow.startOver()
@@ -259,7 +259,8 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
 
     /// §4 test 2: each result byte at R10, after the block and as the nonce request's refusal `2f 02 2f xx`.
     /// 01 and 03 clear the flag; 02, 04 and ff keep it. Each latches and sets "refused"; the nonce refusal
-    /// writes no `2f 11 2d`.
+    /// writes no `2f 11 2d`. The latch's page says "Clear the stop on this page, then tap Start over" either
+    /// way: in a1:390's text once the flag is cleared (the PA's ruling 3), in §3.2's while it is kept.
     func testEachResultByteAtR10() {
         for byte: UInt8 in [0x01, 0x03, 0x02, 0x04, 0xff] {
             let hex = PairingFlow.hexByte(byte)
@@ -271,6 +272,9 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
             XCTAssertEqual(w.wizard?.installState, .refused, hex)
             XCTAssertEqual(w.wizard?.installSentBefore, !clears, "result \(hex)")
             XCTAssertEqual(w.ring.auths, 1, hex)
+            let advice = clears ? PairingFlow.latchedStartOverToR2Text : PairingFlow.flagLatchedText
+            XCTAssertEqual(w.owner.pages.last?.message, "The ring's sync is stopped: authentication refused (result \(hex)). " + advice, hex)
+            XCTAssertEqual(w.owner.pages.last?.message.contains("Clear the stop on this page, then tap Start over"), true, hex)
 
             let v = PairingWorld()
             v.ring.nonceAnswer = { $0 == 1 ? .status(byte) : nil }
@@ -278,6 +282,8 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
             XCTAssertEqual(v.wizard?.installState, .refused, hex)
             XCTAssertEqual(v.wizard?.installSentBefore, !clears, "nonce refused with \(hex)")
             XCTAssertEqual(v.ring.writes.auths, 0, "\(hex): no 2f 11 2d")
+            XCTAssertEqual(v.owner.pages.last?.message,
+                           "The ring's sync is stopped: the ring refused the nonce request (2f 02 2f \(hex)). " + advice, hex)
         }
     }
 

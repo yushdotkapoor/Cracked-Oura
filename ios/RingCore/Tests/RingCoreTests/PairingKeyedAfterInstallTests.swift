@@ -47,7 +47,8 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
         XCTAssertEqual(w.ring.auths, 1)
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.installSentBefore, false)
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedText), "Retry: the refusal stands")
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.latchedStartOverToR2Text),
+                       "Retry: the refusal stands; the latch is still set (the PA's ruling 3)")
         XCTAssertEqual(w.ring.auths, 1, "no second block")
     }
 

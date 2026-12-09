@@ -36,8 +36,10 @@ final class PairingInstallTests: XCTestCase {
             XCTAssertEqual(w.notifier.kinds, ["sync_latch"], name)
             XCTAssertNil(w.state.rings[w.serial], name)
 
-            // A result 01 cleared `install_sent_before`; 02 kept it, so §3.2's latched form replaces the reset advice.
-            let text = result == 0x01 ? PairingFlow.refusedText : PairingFlow.refusedCause + " " + PairingFlow.flagLatchedText
+            // The latch is still set: a result 01 cleared `install_sent_before`, so a1:390's text in its latched form
+            // (the PA's ruling 3); 02 kept it, so §3.2's latched form.
+            let advice = result == 0x01 ? PairingFlow.latchedStartOverToR2Text : PairingFlow.flagLatchedText
+            let text = PairingFlow.refusedCause + " " + advice
             let calls = w.ring.totalCalls
             XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): nothing is sent after the latch")
