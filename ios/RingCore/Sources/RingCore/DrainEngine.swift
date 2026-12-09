@@ -1,11 +1,13 @@
 // The drain engine: one sync session over one connection (design v3 G2; the state table of amendment 3 C3-G2
 // as changed by amendment 14 G-2 and amendment 15 G-5; the evidence rules of C3-G1 as changed by amendment 14
-// G-1 and amendment 15 G-1; batches split by amendment 1 G2-4).
+// G-1 and amendment 15 G-1; batches split by amendment 1 G2-4; START as the Project Agent ruled on amendment
+// 15, S1).
 //
 // Each state of the table is one method below, named after it. Rows are tried top to bottom and the first
 // that matches wins; a frame no row names is ignored and counted. "Persist" is one `StateStore.update`; when
 // it throws the session ends END(error) and nothing later in the row happens. A write that throws is a lost
-// link. Every END disconnects when the session called `connect()`, then applies `Schedule.afterSession` once.
+// link. Every END disconnects (except a skip because the link is another's: this engine runs a session, or
+// the wizard holds the gate), then applies `Schedule.afterSession` once.
 
 import Foundation
 
@@ -81,47 +83,38 @@ public final class DrainEngine: @unchecked Sendable {
     /// runs while the wizard holds the gate. One session at a time: a call while one runs returns `.skipped`
     /// without touching the transport.
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
-        let started: Bool = lock.withLock {
+        let free: Bool = lock.withLock {
             if running { return false }
             running = true
             return true
         }
-        guard started else {
+        guard free else {
             deps.log.note("drain", "skipped: a session is already running")
             return .skipped
         }
         defer { lock.withLock { running = false } }
 
-        // START. The three rows that end END(skipped) make no transport call (amendment 15 G-5).
-        let key: [UInt8]
-        do {
-            let state = try deps.state.read()
-            guard state.rings[serial] != nil else {
-                deps.log.note("drain", "skipped: no ring entry")
-                return .skipped
-            }
-            guard let k = try deps.keys.key(serial: serial), k.count == 16 else {
-                deps.log.note("drain", "skipped: no ring key")
-                return .skipped
-            }
-            key = k
-        } catch {
-            deps.log.note("drain", "skipped: state or key unreadable")
-            return .skipped
-        }
+        // START. While the wizard holds the gate the session makes no transport call: the link may be the
+        // wizard's (amendment 15 G-5). Every other reason to skip disconnects once, so that a ring the system
+        // connected is not left connected with no session (Project Agent ruling S1 on amendment 15; a3:295).
         if deps.gate.pairingActive && !fromPairing {
             deps.log.note("drain", "skipped: the wizard holds the gate")
             return .skipped
         }
+        let key: [UInt8]
+        do {
+            let state = try deps.state.read()
+            guard state.rings[serial] != nil else { return await skip("no ring entry") }
+            guard let k = try deps.keys.key(serial: serial), k.count == 16 else { return await skip("no ring key") }
+            key = k
+        } catch {
+            return await skip("state or key unreadable")
+        }
         do {
             let state = try deps.state.refreshOutboxPause(nowMs: deps.clock.nowMs())
-            if state.syncLatch != nil || state.drainPause != nil {
-                deps.log.note("drain", "skipped: latch or drain pause")
-                return .skipped
-            }
+            if state.syncLatch != nil || state.drainPause != nil { return await skip("latch or drain pause") }
         } catch {
-            deps.log.note("drain", "skipped: state unreadable")
-            return .skipped
+            return await skip("state unreadable")
         }
 
         let outcome: SessionOutcome
@@ -140,6 +133,8 @@ public final class DrainEngine: @unchecked Sendable {
             case .connectTimedOut: outcome = .error(reason: "connect timed out")
             }
         } catch {
+            // Before any connect: END disconnects as a skipped session does (ruling S1).
+            await deps.transport.disconnect()
             outcome = .error(reason: "state commit failed")
         }
 
@@ -229,6 +224,14 @@ public final class DrainEngine: @unchecked Sendable {
                 return outcome
             }
         }
+    }
+
+    /// END(skipped) for a reason other than the link being another's: one disconnect, nothing else, and the
+    /// schedule unchanged.
+    private func skip(_ reason: String) async -> SessionOutcome {
+        await deps.transport.disconnect()
+        deps.log.note("drain", "skipped: \(reason)")
+        return .skipped
     }
 
     // MARK: AUTH, AUTH_NONCE, AUTH_RESULT

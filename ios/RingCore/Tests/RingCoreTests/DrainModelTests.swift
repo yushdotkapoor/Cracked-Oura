@@ -11,8 +11,9 @@
 // - at most one rebase per session;
 // - nothing the Allowlist refuses is written, every connection is disconnected and read by one consumer
 //   (checked by DrainWorld.session);
-// - a skipped session makes no transport call; a session that is not `ok` seals no final batch, an `ok`
-//   one exactly one;
+// - a session skipped because the wizard holds the gate makes no transport call, one skipped for any
+//   other reason makes exactly one, a disconnect (ruling S1); a session that is not `ok` seals no final
+//   batch, an `ok` one exactly one;
 // - at the end, after a quiet period: every sealed batch reached the server exactly once, and (without a
 //   reboot) every record the ring wrote did.
 
@@ -107,6 +108,8 @@ final class DrainModelTests: XCTestCase {
             let logBefore = w.log.lines.count
             let sealedBefore = w.sealOrder.count
             let callsBefore = ring.totalCalls
+            let disconnectsBefore = ring.disconnectCalls
+            let gateSet = w.gate.pairingActive
             let cursorBefore = w.ringState.cursorMs
             let fetchBefore = ring.fetchStarts.count
             let outcome = w.session()
@@ -140,7 +143,10 @@ final class DrainModelTests: XCTestCase {
                 if sealedTimes[uid] != nil && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
                 sealedTimes[uid, default: 0] += 1
             }
-            if outcome == .skipped { XCTAssertEqual(ring.totalCalls, callsBefore, context) }
+            if outcome == .skipped {
+                XCTAssertEqual(ring.totalCalls, callsBefore + (gateSet ? 0 : 1), context)
+                XCTAssertEqual(ring.disconnectCalls, disconnectsBefore + (gateSet ? 0 : 1), context)
+            }
             XCTAssertEqual(batches.filter(\.isFinal).count, outcome == .ok ? 1 : 0, context)
             if !rebooted, let state = try? w.store.read(), let r = state.rings[w.serial] {
                 let passed = ring.store.filter { $0.ringMs < r.cursorMs && sealedTimes[$0.uid] == nil }

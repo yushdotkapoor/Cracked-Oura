@@ -163,9 +163,11 @@ final class DrainWorld {
         }
     }
 
-    /// Runs one session to its end. Fails the test on a deadlock.
+    /// Runs one session to its end. Fails the test on a deadlock. `linkStaysUp`: a link the session found up
+    /// is not its own (the wizard's) and stays up.
     @discardableResult
-    func session(fromPairing: Bool = false, file: StaticString = #filePath, line: UInt = #line) -> SessionOutcome {
+    func session(fromPairing: Bool = false, linkStaysUp: Bool = false,
+                 file: StaticString = #filePath, line: UInt = #line) -> SessionOutcome {
         let engine = self.engine
         let serial = self.serial
         let connectsBefore = ring.connectCalls
@@ -174,7 +176,8 @@ final class DrainWorld {
             return .error(reason: "deadlock")
         }
         noteSealed()
-        XCTAssertFalse(ring.connected, "the session left the link open", file: file, line: line)
+        XCTAssertEqual(ring.connected, linkStaysUp, linkStaysUp ? "the wizard's link was cut" : "the session left the link open",
+                       file: file, line: line)
         XCTAssertEqual(ring.refusedWrites.count, 0, "a write the Allowlist refuses reached the transport", file: file, line: line)
         XCTAssertTrue(ring.consumersPerConnection.allSatisfy { $0 <= 1 }, "more than one reader of a stream", file: file, line: line)
         if ring.connectCalls > connectsBefore {

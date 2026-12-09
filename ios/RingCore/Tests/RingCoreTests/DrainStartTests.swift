@@ -1,5 +1,7 @@
-// The START and END rows of the drain table (C3-G2; amendment 14 G-2 and G-5; amendment 15 G-5): skipped
-// sessions never touch the transport, the connect bound, the gate, the schedule applied once.
+// The START and END rows of the drain table (C3-G2; amendment 14 G-2 and G-5; amendment 15 G-5 as ruled by
+// the Project Agent, S1): a session skipped while the wizard holds the gate never touches the transport,
+// one skipped for any other reason disconnects once and does nothing else; the connect bound, the gate,
+// the schedule applied once.
 
 import XCTest
 @testable import RingCore
@@ -13,12 +15,13 @@ extension DrainWorld {
 final class DrainStartTests: XCTestCase {
     private let minute: UInt64 = 60_000
 
-    /// A skipped session: no call of any transport method (Y G-5), and the schedule unchanged.
-    private func assertSkippedUntouched(_ w: DrainWorld, file: StaticString = #filePath, line: UInt = #line) {
+    /// A skipped session: one disconnect and no other transport call (ruling S1), or with the gate held no
+    /// call at all (Y G-5); the schedule unchanged.
+    private func assertSkipped(_ w: DrainWorld, gate: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
         let before = try? w.store.read().rings[w.serial]
         XCTAssertEqual(w.session(file: file, line: line), .skipped, file: file, line: line)
         XCTAssertEqual(w.ring.connectCalls, 0, "connect", file: file, line: line)
-        XCTAssertEqual(w.ring.disconnectCalls, 0, "disconnect", file: file, line: line)
+        XCTAssertEqual(w.ring.disconnectCalls, gate ? 0 : 1, "disconnect", file: file, line: line)
         XCTAssertEqual(w.ring.writeCalls, 0, "write", file: file, line: line)
         XCTAssertEqual(w.ring.notificationCalls, 0, "notifications", file: file, line: line)
         XCTAssertEqual(try? w.store.read().rings[w.serial], before, "the schedule changed", file: file, line: line)
@@ -28,7 +31,7 @@ final class DrainStartTests: XCTestCase {
         let w = DrainWorld()
         w.files.seed("/app/state.json", Array("{\"v\":2}".utf8))
         XCTAssertEqual(w.session(), .skipped)
-        XCTAssertEqual(w.ring.totalCalls, 0)
+        XCTAssertEqual(w.ring.events, ["disconnect"])
         XCTAssertEqual(w.files.contents("/app/state.json"), Array("{\"v\":2}".utf8), "nothing written")
     }
 
@@ -36,36 +39,36 @@ final class DrainStartTests: XCTestCase {
         let w = DrainWorld()
         w.keys.locked = true
         w.files.clearOperations()
-        assertSkippedUntouched(w)
+        assertSkipped(w)
         XCTAssertEqual(w.files.operations, [], "a key that cannot be read changes nothing")
     }
 
     func testMissingKeyOrRingEntryIsSkipped() {
         let w = DrainWorld()
         w.keys.remove(serial: w.serial)
-        assertSkippedUntouched(w)
+        assertSkipped(w)
         let v = DrainWorld()
         try! v.store.update { $0.rings = [:] }
         XCTAssertEqual(v.session(), .skipped)
-        XCTAssertEqual(v.ring.totalCalls, 0)
+        XCTAssertEqual(v.ring.events, ["disconnect"])
     }
 
     func testLatchIsSkipped() {
         let w = DrainWorld()
         try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) }
-        assertSkippedUntouched(w)
+        assertSkipped(w)
     }
 
     func testDrainPauseIsSkipped() {
         let w = DrainWorld()
         try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
-        assertSkippedUntouched(w)
+        assertSkipped(w)
     }
 
     func testFullOutboxSetsTheDrainPauseAtStartAndSkips() {
         let w = DrainWorld()
         w.files.seed("/app/Outbox/x.orb", size: Int(StateStore.outboxLimitBytes))
-        assertSkippedUntouched(w)
+        assertSkipped(w)
         XCTAssertEqual(w.state.drainPause?.reason, StateStore.pauseOutboxFull)
         XCTAssertEqual(w.notifier.kinds, ["drain_pause"])
         try! w.files.remove("/app/Outbox/x.orb")
@@ -77,7 +80,7 @@ final class DrainStartTests: XCTestCase {
         let w = DrainWorld()
         w.ring.add(3)
         w.gate.enterPairing()
-        assertSkippedUntouched(w)
+        assertSkipped(w, gate: true)
         XCTAssertEqual(w.session(fromPairing: true), .ok)
         XCTAssertEqual(w.ring.connectCalls, 1)
         w.gate.leavePairing()

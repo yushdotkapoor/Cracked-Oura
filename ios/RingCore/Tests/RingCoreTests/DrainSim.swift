@@ -116,6 +116,7 @@ final class SimClock: RingClock, @unchecked Sendable {
     }
 
     var sleeping: Int { lock.withLock { sleepers.count } }
+
 }
 
 final class ResultBox<T>: @unchecked Sendable {
@@ -148,6 +149,7 @@ final class Sim: @unchecked Sendable {
             steps += 1
         }
     }
+
 }
 
 /// An AES stand-in: the ring and the engine must only agree. Key XOR block.
@@ -369,6 +371,12 @@ final class SimRing: RingTransport, @unchecked Sendable {
     }
 
     var lastAttErrorWasInsufficientSecurity: Bool { false }
+
+    /// The system finished a pending connect (`didConnect`): the link is up before any session asks for it.
+    func didConnect() {
+        events.append("didConnect")
+        open()
+    }
 
     /// The link is lost: the stream finishes and answers on the way are dropped.
     func dropLink() {

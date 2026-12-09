@@ -145,7 +145,8 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(w.notifier.texts, ["Ring sync is paused: the ring sent data this app cannot read."])
         let calls = w.ring.totalCalls
         XCTAssertEqual(w.session(), .skipped)
-        XCTAssertEqual(w.ring.totalCalls, calls)
+        XCTAssertEqual(w.ring.totalCalls, calls + 1, "skipped: one disconnect and nothing else (ruling S1)")
+        XCTAssertEqual(w.ring.events.last, "disconnect")
     }
 
     func testABadEnvelopeAndA180DayJumpAreDamage() {
