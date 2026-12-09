@@ -192,6 +192,77 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.scrub(long), String(repeating: "y ", count: 240) + "b'<redacted>' ok")
     }
 
+    // MARK: Rule 7 before any other rule (finding F1: rule 4 took `(b'` and left the tail)
+
+    func testALiteralRightAfterPunctuationOrBytesIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's four.
+            (#"key (b'\x96\x8b\x14+h9D1', 16)"#, "key (b'<redacted>', 16)"),
+            (#"got [b'\x96\x8b\x14+h9D1']"#, "got [b'<redacted>']"),
+            (#"{b'\x96\x8b\x14+h9D1': 1}"#, "{b'<redacted>': 1}"),
+            (#"args=(b'\x96\x8b\x14+h9D1',)"#, "args=(b'<redacted>',)"),
+            // Several escapes and a printable tail, in a tuple, a list and as a dict key.
+            (#"key (b'D1\x96}\x8b\xac\xc2e\x97C\x14+h9\x1d\x9a', 16)"#, "key (b'<redacted>', 16)"),
+            (#"keys [b'\x96ABCD\x8b\xac\xc2eFGHI\x97\x14', B"\x01\x02\x03tail"]"#, #"keys [b'<redacted>', B"<redacted>"]"#),
+            (#"{b'\x96\x8b\xac\xc2+h9D1\x1d\x9a': 1, b'\x01\x02\x03ok': 2}"#, "{b'<redacted>': 1, b'<redacted>': 2}"),
+            // Whatever stands just before the `b` cannot take it: escapes, linked groups, base64.
+            (#"\x01\x02\x03(b'\x96+h9D1')"#, "<redacted>(b'<redacted>')"),
+            (#"key 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a b'\x96+h9D1'"#, "key <redacted> b'<redacted>'"),
+            (#"token QUJDREVGR0hJSktMTU5PUA+b'\x96\x8b+h9D1'"#, "token <redacted>b'<redacted>'"),  // `+` is base64
+            // A `b"` inside a literal is part of its inside; the search goes on after the closing quote.
+            (#"got b'\x01 b"\x02' ok" and b'\x03'"#, #"got b'<redacted>' ok" and b'<redacted>'"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testRandomKeysAsPythonReprInATupleAListOrADictKeyLeaveNoByte() {
+        // Seeded, so that every run checks the same 2,000 keys.
+        var state: UInt64 = 0x0123_4567_89ab_cdef
+        func next() -> UInt64 {
+            state &+= 0x9e37_79b9_7f4a_7c15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+            return z ^ (z >> 31)
+        }
+        /// Python's `repr` of bytes.
+        func repr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
+            let quote: UInt8 = bytes.contains(0x27) && !bytes.contains(0x22) ? 0x22 : 0x27
+            var inside = ""
+            for byte in bytes {
+                switch byte {
+                case 0x5c: inside += #"\\"#
+                case 0x09: inside += #"\t"#
+                case 0x0a: inside += #"\n"#
+                case 0x0d: inside += #"\r"#
+                case quote: inside += #"\"# + String(UnicodeScalar(byte))
+                case 0x20 ... 0x7e: inside += String(UnicodeScalar(byte))
+                default: inside += String(format: #"\x%02x"#, byte)
+                }
+            }
+            let mark = String(UnicodeScalar(quote))
+            return ("b" + mark + inside + mark, mark)
+        }
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: next()) }
+            let (literal, quote) = repr(key)
+            XCTAssertTrue(literal.contains(#"\x"#), literal)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (line, expected) in [("(" + literal + ", 16)", "(" + redacted + ", 16)"),
+                                     ("[" + literal + "]", "[" + redacted + "]"),
+                                     ("{" + literal + ": 1}", "{" + redacted + ": 1}")] {
+                for prefix in ["key ", "args=", "", "got 2f 11 "] where LogScrubber.scrub(prefix + line) != prefix + expected {
+                    failures += 1
+                    if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line))" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     // MARK: Rule 6, base64 (finding: base64 of the 16 bytes passed)
 
     func testBase64OfSixteenBytesIsRedactedWithOrWithoutPadding() {

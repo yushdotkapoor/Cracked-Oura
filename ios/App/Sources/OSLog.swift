@@ -30,7 +30,9 @@
 //      padding) and a capital that is followed by something other than a small letter.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
-//      the closing quote or, when there is none, the end of the line. Looked for before anything is kept.
+//      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
+//      the whole message, and the other rules work on the stretches between them, so no other rule takes
+//      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`).
 // Line breaks become spaces. The scrub takes time linear in the length of the message.
 //
 // Kept as they are, and never counted into a group run:
@@ -77,16 +79,28 @@ public enum LogScrubber {
     public static func scrub(_ message: String) -> String {
         let bytes = Array(message.utf8)
         var out: [UInt8] = []
+        var position = 0
+        // Rule 7 first, over the whole message. The other rules then work on the stretches between the
+        // literals, each on its own, so that none can take a literal's `b` or quote into what it
+        // replaces or keeps (`(b'\x96...'` would otherwise go to rule 4, `(b'` as its lead).
+        for literal in bytesLiterals(bytes) {
+            out += scrubbedStretch(Array(bytes[position ..< literal.open]))
+            // The `b` and the quotes stay, so that the line still shows what was there.
+            out += bytes[literal.open ..< literal.inside]
+            out += Array(placeholder.utf8)
+            position = literal.end
+        }
+        out += scrubbedStretch(Array(bytes[position...]))
+        if out.count > maxLength { out = Array(out.prefix(maxLength)) + Array("...".utf8) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Rules 1 to 6 and the kept forms, left to right, over a stretch that holds no bytes literal.
+    private static func scrubbedStretch(_ bytes: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
         var index = 0
         var weakRunEnd = 0  // see `base64End`
         while index < bytes.count {
-            if let literal = bytesLiteral(bytes, at: index) {
-                // The `b` and the quotes stay, so that the line still shows what was there.
-                out += bytes[index ..< literal.inside]
-                out += Array(placeholder.utf8)
-                index = literal.end
-                continue
-            }
             if let end = readableEnd(bytes, from: index) {
                 out += bytes[index ..< end]
                 index = end
@@ -101,8 +115,7 @@ public enum LogScrubber {
             out.append(byte == 0x0a || byte == 0x0d ? 0x20 : byte)
             index += 1
         }
-        if out.count > maxLength { out = Array(out.prefix(maxLength)) + Array("...".utf8) }
-        return String(decoding: out, as: UTF8.self)
+        return out
     }
 
     // MARK: Bytes
@@ -337,6 +350,24 @@ public enum LogScrubber {
             end = next.end
         }
         return count >= 3 ? end : nil
+    }
+
+    /// Rule 7's literals, left to right: where each `b` is, where its inside starts and where it ends.
+    /// The search goes on after the end of each literal. A literal's inside ends at the first unescaped
+    /// quote of its kind, so the insides scanned for one kind of quote never overlap: each byte is
+    /// scanned at most twice, and the search is linear.
+    private static func bytesLiterals(_ bytes: [UInt8]) -> [(open: Int, inside: Int, end: Int)] {
+        var found: [(open: Int, inside: Int, end: Int)] = []
+        var index = 0
+        while index < bytes.count {
+            if let literal = bytesLiteral(bytes, at: index) {
+                found.append((index, literal.inside, literal.end))
+                index = literal.end
+            } else {
+                index += 1
+            }
+        }
+        return found
     }
 
     /// Rule 7: a Python bytes literal at `start` whose inside holds a `\x` escape, as where its inside
