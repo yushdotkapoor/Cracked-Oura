@@ -617,6 +617,10 @@ cmd_add_app() {
     ADD_APP_NAME=$name
     # Kept for the rollback, which writes there whatever redirection a signal finds in force.
     exec 7>&1 8>&2
+    # Output read by a pipe whose reader is gone (`add-app NAME 2>&1 | tee log`, and the Ctrl-C that
+    # ended tee as well) makes a write fail, and nothing more: by default the first write would end
+    # the script there, in the middle of the rollback.
+    trap '' PIPE
     trap add_app_rollback EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -654,7 +658,7 @@ cmd_add_app() {
     [ -s "$bundle" ] || die "'ring add-device' reported success but wrote no bundle"
     chmod 600 "$bundle"
 
-    trap - EXIT INT TERM HUP
+    trap - EXIT INT TERM HUP PIPE
     exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
     echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"

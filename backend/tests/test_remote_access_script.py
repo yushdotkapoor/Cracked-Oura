@@ -1165,6 +1165,74 @@ def test_add_app_stopped_inside_a_redirected_step_says_so_and_leaves_no_new_file
     assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
+def _add_app_into_a_pipe(box: Sandbox, sig: int, reader: str, **extra: str) -> int:
+    """
+    Runs `add-app test1` with its standard output and error in a pipe, as in `oura-access.sh add-app
+    test1 2>&1 | tee log`. When the mark file appears, the pipe's reader is gone and the signal goes to
+    the whole process group. Returns the script's exit code.
+
+    reader "tee": the owner's pipeline. tee is in the process group and dies of the same signal. The
+    shell around the pipeline traps the signals only to outlive it and note the script's exit code (a
+    trapped signal is the default again in the commands it starts, so the script gets it as usual).
+    reader "closed": the test reads the pipe and closes its end before it sends the signal, so not one
+    write of the script can come before the reader is gone.
+    """
+    mark = box.root / "cli.mark"
+    env = box.env("new", FAKE_CLI_MARK=str(mark), **extra)
+    script = str(box.script("new"))
+    rc_file = box.root / "add-app.rc"
+    read_end = None
+    if reader == "tee":
+        command = (
+            f"trap : INT TERM HUP; {shlex.quote(BASH)} {shlex.quote(script)} add-app test1 2>&1 "
+            f"| tee {shlex.quote(str(box.root / 'tee.log'))} > /dev/null; "
+            f'echo "${{PIPESTATUS[0]}}" > {shlex.quote(str(rc_file))}'
+        )
+        proc = subprocess.Popen(
+            [BASH, "-c", command], env=env, cwd=str(box.root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=_default_signals,
+        )
+    else:
+        read_end, write_end = os.pipe()
+        proc = subprocess.Popen(
+            [BASH, script, "add-app", "test1"], env=env, cwd=str(box.root), stdin=subprocess.DEVNULL,
+            stdout=write_end, stderr=write_end, start_new_session=True, preexec_fn=_default_signals,
+        )
+        os.close(write_end)
+    try:
+        deadline = time.monotonic() + 60
+        while not mark.exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        if read_end is not None:
+            os.close(read_end)
+            read_end = None
+        os.killpg(proc.pid, sig)
+        proc.wait(timeout=60)
+    finally:
+        if read_end is not None:
+            os.close(read_end)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    return int(rc_file.read_text()) if reader == "tee" else proc.returncode
+
+
+@pytest.mark.parametrize("reader", ["closed", "tee"])
+@pytest.mark.parametrize("sig,code", SIGNALS)
+def test_add_app_rollback_finishes_when_the_reader_of_its_output_is_gone(box, sig, code, reader):
+    # The ring command has made the token and the bundle when Ctrl-C (or a closed terminal) reaches
+    # the whole pipeline. Every write of the rollback goes into a pipe that nobody reads any more: the
+    # write fails, and the rollback goes on to its end and to its exit code.
+    box.set_role("live")
+    before = _state(box)
+    rc = _add_app_into_a_pipe(box, sig, reader, FAKE_CLI_ADD="slow")
+    assert rc == code
+    assert _state(box) == before and not _leftovers(box)
+    assert box.token("test1")["revoked_at"] is not None
+    assert box.ring_calls() == [LIST, ADD, LIST, REVOKE]
+
+
 # --- revoke-device and the ring token -------------------------------------------------------------
 
 def test_revoke_device_revokes_the_ring_token_of_an_app(box):
