@@ -679,17 +679,27 @@ def test_never_prunes_the_new_archive_or_a_later_named_one(scratch, keys):
     assert [p.name for p in scratch.archives()] == sorted([new, future.name])
 
 
-def test_a_pruning_error_is_reported_and_the_run_still_succeeds(scratch, keys):
+@pytest.mark.parametrize("failing", [0, 1])
+def test_a_pruning_error_stops_pruning_and_the_run_still_succeeds(scratch, keys, failing):
+    """
+    Three old archives and KEEP=1, so all three are due; deleting old archive number `failing` fails.
+    Those before it are deleted, it and every later one stay, and the count deleted is still printed.
+    """
     scratch.dest.mkdir(mode=0o700)
-    old = _old_archive(scratch.dest, OLD_STAMPS[0])
+    old = [_old_archive(scratch.dest, stamp) for stamp in OLD_STAMPS[:3]]
     scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nKEEP=1\n")
-    failing_rm = _stub(scratch, "rm", 'case "$*" in *cracked-oura-2026*.tar.gpg) exit 1 ;; esac\n')
+    failing_rm = _stub(scratch, "rm", f'case "$*" in *{old[failing].name}) exit 1 ;; esac\n')
     result = scratch.run(env=scratch.env(**failing_rm))
     assert result.returncode == 0, result.stderr
-    assert "could not delete" in result.stderr
-    assert old.exists()
+    assert f"could not delete the old archive {old[failing]}; pruning stopped" in result.stderr
+    assert [path.exists() for path in old] == [index >= failing for index in range(3)]
+    if failing == 1:
+        assert "pruned 1 old archive; 3 kept" in result.stdout
+    else:
+        assert "pruned" not in result.stdout
     status = json.loads((scratch.data / "backup_status.json").read_text())
-    assert status["archive"] != old.name and (scratch.dest / status["archive"]).exists()
+    assert (scratch.dest / status["archive"]).exists()
+    assert status["archive"] not in [path.name for path in old]
 
 # --- Refusals: nothing is written anywhere -------------------------------------------------------
 

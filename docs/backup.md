@@ -238,8 +238,8 @@ database. The rules:
   neither is an archive named later than it (one left by a clock that was once ahead), so in that case
   more than `KEEP` can remain.
 - A failed run deletes nothing, so failing backups never eat into the archives you have.
-- If a deletion fails, the script prints a warning and stops pruning. The backup still counts as
-  successful.
+- If a deletion fails, the script prints a warning and stops pruning; it still prints how many archives
+  it had deleted before that, if any. The backup still counts as successful.
 - Two data directories that share one `DEST` share its `KEEP` too. Give each its own `DEST` to keep
   `KEEP` archives of each.
 

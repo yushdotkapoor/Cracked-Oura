@@ -407,9 +407,9 @@ printf '%s: wrote %s (%s bytes: %s)\n' "$PROG" "$ARCHIVE" "$size" "${members[*]}
 
 # Deletes the oldest archives, by name, until KEEP remain. Stops at the new archive (an archive named
 # later than it survives a clock that was once ahead) and at the first deletion that fails, so it never
-# deletes a newer archive in place of an older one.
+# deletes a newer archive in place of an older one. Prints how many it deleted, also when it stopped early.
 prune_archives() {
-    local path name pruned=0
+    local path name pruned=0 failed=0
     local -a found=() sorted=()
     while IFS= read -r -d '' path; do
         name=${path##*/}
@@ -423,7 +423,8 @@ prune_archives() {
         path=$DEST_DIR/$name
         if [ -L "$path" ] || [ ! -f "$path" ] || ! rm -f -- "$path"; then
             warn "could not delete the old archive $path; pruning stopped."
-            return 1
+            failed=1
+            break
         fi
         count=$((count - 1))
         pruned=$((pruned + 1))
@@ -431,6 +432,6 @@ prune_archives() {
     if ((pruned > 0)); then
         printf '%s: pruned %s old archive%s; %s kept\n' "$PROG" "$pruned" "$([ "$pruned" = 1 ] || echo s)" "$count"
     fi
-    return 0
+    return "$failed"
 }
 prune_archives || warn "pruning old archives failed; the backup itself succeeded."
