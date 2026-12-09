@@ -192,6 +192,17 @@ final class UIRing: RingTransport, @unchecked Sendable {
 
     var totalCalls: Int { connectCalls + disconnectCalls + writes.count }
 
+    /// Every record the ring holds, oldest first.
+    var stored: [Stored] { store }
+
+    /// `count` new records, one second apart.
+    func addRecords(_ count: Int) {
+        for n in 0 ..< count {
+            ms += 1000
+            store.append(Stored(ringMs: ms, tag: 0x60, body: [0xaa, UInt8(truncatingIfNeeded: store.count), UInt8(n), 3, 4]))
+        }
+    }
+
     func connect() async throws {
         connectCalls += 1
         let n = connectCalls
@@ -426,12 +437,15 @@ final class WizardWorld: @unchecked Sendable {
     private(set) var model: WizardModel!
     private let lock = NSLock()
     private var _flows: [PairingFlow] = []
+    private var _engines: [DrainEngine] = []
     private var _rechecks = 0
     private var _pages: [WizardPage] = []
     /// What the transport reports as the ring's identifier (nil: not yet known).
     var reportsPeripheral = true
 
     var flows: [PairingFlow] { lock.withLock { _flows } }
+    /// The R16 engine of each flow, in order.
+    var engines: [DrainEngine] { lock.withLock { _engines } }
     var rechecks: Int { lock.withLock { _rechecks } }
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
@@ -456,15 +470,23 @@ final class WizardWorld: @unchecked Sendable {
 
     deinit { try? FileManager.default.removeItem(atPath: root) }
 
-    private func makeFlow() -> WizardFlow {
-        let engine = DrainEngine(DrainDependencies(
+    /// An engine of this ring over the same transport, store, keys and gate (AppServices.engine's parts).
+    func makeEngine() -> DrainEngine {
+        DrainEngine(DrainDependencies(
             transport: ring, cipher: XorCipher(), digest: CryptoKitDigest(), clock: clock, zone: TestZone(),
             ids: SystemIDSource(), state: store, keys: keys, sink: NoSink(), notifier: SilentNotifier(), log: log,
             appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+    }
+
+    private func makeFlow() -> WizardFlow {
+        let engine = makeEngine()
         let flow = PairingFlow(transport: ring, cipher: XorCipher(), digest: CryptoKitDigest(), clock: clock, zone: TestZone(),
                                server: server, keys: keys, owner: prompt, state: store, drain: engine,
                                notifier: SilentNotifier(), log: log, gate: gate)
-        lock.withLock { _flows.append(flow) }
+        lock.withLock {
+            _flows.append(flow)
+            _engines.append(engine)
+        }
         return WizardFlow(flow: flow, peripheralId: { [unowned self] in reportsPeripheral ? peripheralId : nil })
     }
 
