@@ -219,10 +219,11 @@ final class BackgroundRaceTests: XCTestCase {
         await waitUntil("the wizard to wait for the cleanup, its bound set") {
             transport.waitingForPendingConnects == 1 && clock.sleeping == 1
         }
-        clock.set(clock.nowMs() + LinkedTransport.cleanupWaitMs - 1)
-        XCTAssertEqual(clock.sleeping, 1, "1 ms before the bound its timer has not fired")
+        let start = clock.nowMs()
+        clock.set(start + 29_999)
+        XCTAssertEqual(clock.sleeping, 1, "1 ms before 30 s the bound's timer has not fired")
         XCTAssertEqual(transport.waitingForPendingConnects, 1, "and the wizard still waits")
-        clock.set(clock.nowMs() + 1)
+        clock.set(start + 30_000)
         do {
             try await value(of: wizard)
             XCTFail("the wizard connected while the old link held the central")
