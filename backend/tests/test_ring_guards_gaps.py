@@ -7,8 +7,14 @@ WP4, the import guard: tests for behaviour that mutants showed the tests in test
   delete over more stamps than that limit at the real slice size.
 - sync.py `_verdict`: the first verdict that applies wins ("expired" before "older_than_last_import").
 - activity.py `process_stress` fails its file when its commit fails, as every other processor does.
-- sync.py `_import_completed` writes `last_completed_ms` first and removes the kept copies afterwards; the
-  expiry pass removes copies made before it (amendment 16 D-1 points 3 and 4).
+- sync.py `_import_completed` writes the state first, with removal pending, removes the kept copies and then
+  writes that nothing is pending; the expiry pass removes copies made before the last import only while removal
+  is pending, tries each once and then writes that nothing is pending, and never raises (amendment 16 D-1 as
+  changed by amendments 17 and 19 D-1). If the first state write fails, no copy is removed.
+- sync.py `ingest_export`: a file that lies in import_retry/ gets no copy (amendment 19 D-1 rule 1), and a
+  file that reads as not an export removes the retry copy only when that import made it (amendment 17 D-1
+  rule 1): a kept copy retried, or the same bytes uploaded again, stay.
+  `import_retry_status` gives `retryable_age_s` (amendment 16 Z S).
 """
 import io
 import json
@@ -56,6 +62,7 @@ def retry(app, tmp_path, monkeypatch):
     monkeypatch.setenv("CRACKED_OURA_DATA_DIR", str(data))
     clock = guards.Clock(1_800_000_000_000)
     monkeypatch.setattr(sync, "_now_ms", clock)
+    real_parse_zip = OuraParser.parse_zip
     stub = guards.StubImport()
     monkeypatch.setattr(OuraParser, "parse_zip", stub)
 
@@ -64,9 +71,9 @@ def retry(app, tmp_path, monkeypatch):
         path.write_bytes(content)
         return str(path)
 
-    def fail(path: str, **kwargs):
-        stub.error = RuntimeError("the import failed")
-        with pytest.raises(RuntimeError):
+    def fail(path: str, error=None, **kwargs):
+        stub.error = error or RuntimeError("the import failed")
+        with pytest.raises(type(stub.error)):
             sync.ingest_export(path, **kwargs)
         stub.error = None
 
@@ -74,8 +81,8 @@ def retry(app, tmp_path, monkeypatch):
         directory = data / "import_retry"
         return sorted(p.name for p in directory.iterdir()) if directory.is_dir() else []
 
-    return SimpleNamespace(data=data, dir=data / "import_retry", clock=clock, make=make, fail=fail, names=names,
-                           sync=sync)
+    return SimpleNamespace(data=data, dir=data / "import_retry", clock=clock, stub=stub, make=make, fail=fail,
+                           names=names, sync=sync, real_parse_zip=real_parse_zip)
 
 
 A, B, C = guards.A, guards.B, guards.C
@@ -274,7 +281,42 @@ def test_commit_error_in_process_stress_fails_the_import_and_keeps_the_copy(guar
     assert list(guards._retry_dir(guard_env.data_dir).iterdir()) == []
 
 
-# --- 6. State file first, then the copies; the expiry pass removes what is left ---
+# --- 6. The completed import and the kept copies (amendment 16 D-1, as changed by amendment 17 D-1) ---
+
+def _state(retry):
+    """import_state.json as written, or None when there is none."""
+    path = retry.data / "import_state.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _service_start(retry) -> None:
+    class Config:
+        def get_config(self):
+            return {"state": "idle"}
+
+    retry.sync.SyncService(automator=object(), config=Config()).recover_after_restart()
+
+
+def _killed_child(retry, script: str, *args) -> None:
+    """Runs `script` in a child process on the retry data directory; it must end killed (exit code 9)."""
+    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(retry.data), "PYTHONPATH": str(guards.REPO_ROOT)}
+    result = subprocess.run([sys.executable, "-c", script, *map(str, args)], env=env, cwd=str(guards.REPO_ROOT),
+                            capture_output=True, timeout=120)
+    assert result.returncode == 9, result.stderr.decode()[-2000:]
+
+
+def _refuse_unlink(monkeypatch, name: str) -> None:
+    """Every removal of the file called `name` raises PermissionError."""
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == name:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "remove", unlink)
+
 
 _KILLED_BETWEEN = """
 import os, sys
@@ -303,30 +345,62 @@ os._exit(0)
 
 def test_vector_kill_between_state_and_removal_leaves_no_advice_for_the_older_copy(retry):
     """
-    Amendment 16 D-1, case 1: export A fails at t; export B completes at t + 1 h and the process is killed
-    after B's copy is removed and before A's. The state is written first, so A is older than the last import
-    and nothing is advised; the next expiry pass removes it.
+    Amendment 16 D-1, case 1, with amendment 17 D-1 point 5: export A fails at t; export B completes at t + 1 h
+    and the process is killed after B's copy is removed and before A's. The state is written first, with
+    removal pending: until the restart A is refused as older than the last import and nothing is advised; the
+    restart's expiry pass removes it, after which A is unknown and nothing is pending.
     """
     t = retry.clock.ms
     retry.fail(retry.make("a.zip", A))
-    source = retry.make("b.zip", B)
-    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(retry.data), "PYTHONPATH": str(guards.REPO_ROOT)}
-    result = subprocess.run([sys.executable, "-c", _KILLED_BETWEEN, source, str(t + HOUR_MS), f"{SHA_A}.zip",
-                             f"{SHA_B}.zip"], env=env, cwd=str(guards.REPO_ROOT), capture_output=True, timeout=120)
-    assert result.returncode == 9, result.stderr.decode()[-2000:]
+    _killed_child(retry, _KILLED_BETWEEN, retry.make("b.zip", B), t + HOUR_MS, f"{SHA_A}.zip", f"{SHA_B}.zip")
 
     assert retry.names() == [f"{SHA_A}.zip"]  # B's copy went, A's is left
     retry.clock.advance(hours=1, minutes=1)
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
-    assert retry.sync.import_retry_status(retry.clock()) == {"count": 1, "oldest_age_s": 3660, "retryable_sha256": None}
-    assert retry.sync.import_retry_last_completed_ms() == t + HOUR_MS
+    assert retry.sync.import_retry_status(retry.clock()) == {
+        "count": 1, "oldest_age_s": 3660, "retryable_sha256": None, "retryable_age_s": 3660}
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": True}
 
-    class Config:
-        def get_config(self):
-            return {"state": "idle"}
-
-    retry.sync.SyncService(automator=object(), config=Config()).recover_after_restart()  # service start
+    _service_start(retry)
     assert retry.names() == []
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "unknown"
+    assert retry.sync.import_retry_status(retry.clock()) == guards.ADVICE_NONE
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
+
+
+_KILLED_BEFORE_THE_SECOND_WRITE = """
+import os, sys
+from backend.src import sync
+from backend.src.ingestion import OuraParser
+
+source, now_ms = sys.argv[1], int(sys.argv[2])
+OuraParser.parse_zip = lambda self, zip_path, work_dir=None: None  # the import completes
+sync._now_ms = lambda: now_ms
+real_replace, writes = os.replace, []
+
+def replace(src, dst, *args, **kwargs):
+    if os.path.basename(os.fspath(dst)) == "import_state.json":
+        writes.append(dst)
+        if len(writes) == 2:  # killed before the second state write lands
+            os._exit(9)
+    return real_replace(src, dst, *args, **kwargs)
+
+os.replace = replace
+sync.ingest_export(source)
+os._exit(0)
+"""
+
+
+def test_a_kill_between_the_two_state_writes_leaves_removal_pending_and_the_next_pass_clears_it(retry):
+    t = retry.clock.ms
+    retry.fail(retry.make("a.zip", A))
+    _killed_child(retry, _KILLED_BEFORE_THE_SECOND_WRITE, retry.make("b.zip", B), t + HOUR_MS)
+    assert retry.names() == []  # every removal succeeded
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": True}
+
+    retry.clock.advance(hours=2)
+    _service_start(retry)
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
     assert retry.sync.import_retry_status(retry.clock()) == guards.ADVICE_NONE
 
 
@@ -334,35 +408,115 @@ def test_a_copy_that_cannot_be_removed_does_not_fail_the_import(retry, monkeypat
     """Amendment 16 D-1, case 2: one removal raises PermissionError; the import returns and the state is written."""
     t = retry.clock.ms
     retry.fail(retry.make("a.zip", A))
-    real_unlink = os.unlink
-
-    def refuse_a(path, *args, **kwargs):
-        if os.path.basename(os.fspath(path)) == f"{SHA_A}.zip":
-            raise PermissionError(13, "Permission denied", os.fspath(path))
-        return real_unlink(path, *args, **kwargs)
-
     retry.clock.advance(hours=1)
     with monkeypatch.context() as patch:
-        patch.setattr(os, "unlink", refuse_a)
-        patch.setattr(os, "remove", refuse_a)
+        _refuse_unlink(patch, f"{SHA_A}.zip")
         retry.sync.ingest_export(retry.make("b.zip", B))  # completes, no exception
     assert retry.names() == [f"{SHA_A}.zip"]  # B's own copy went
-    assert retry.sync.import_retry_last_completed_ms() == t + HOUR_MS
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": True}  # not every removal went
     assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
     assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] is None
 
     retry.fail(retry.make("c.zip", C))  # the next import's expiry pass removes A; C's copy is kept
     assert retry.names() == [f"{SHA_C}.zip"]
+    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
 
 
-def test_a_retry_directory_that_cannot_be_listed_does_not_fail_the_import(retry):
-    retry.dir.write_text("a file where the directory should be")
-    retry.sync.ingest_export(retry.make("a.zip", A), keep_on_failure=False)  # completes, no exception
-    assert retry.sync.import_retry_last_completed_ms() == retry.clock.ms
-    assert retry.dir.read_text() == "a file where the directory should be"
+def test_every_removal_failing_in_the_completion_and_in_the_pass_returns(retry, monkeypatch):
+    """
+    Amendment 17 D-1, its test, as amendment 19 D-1 changes it (V:53): no entry of import_retry/ can be
+    removed (the directory is read-only) when the import completes and at the next service start. Both
+    return; that pass tried the older copy once, so removal is no longer pending, and the older copy stays
+    refused after it, also once the directory is fixed. It leaves after 30 days.
+    """
+    from backend.src.ingestion import OuraParser
+
+    if os.geteuid() == 0:
+        pytest.skip("root removes files from a read-only directory")
+    t = retry.clock.ms
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(hours=1)
+
+    def parse_then_lock(parser, zip_path, work_dir=None):  # the import commits after B's copy was made
+        os.chmod(retry.dir, 0o500)
+
+    monkeypatch.setattr(OuraParser, "parse_zip", parse_then_lock)
+    try:
+        retry.sync.ingest_export(retry.make("b.zip", B))  # returns
+        assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])
+        assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": True}
+        assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
+        _service_start(retry)  # returns
+        assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])
+        assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
+    finally:
+        os.chmod(retry.dir, 0o700)
+    _service_start(retry)
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])  # the older copy stays refused
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
+    # B's own copy was made at the very millisecond of the completed import, so it is not before it: it stays,
+    # offered for a harmless retry (amendment 17, known limit V D-1).
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+    retry.clock.advance(days=31)
+    _service_start(retry)
+    assert retry.names() == []
 
 
-def test_expiry_removes_copies_made_before_the_last_completed_import(retry):
+def test_the_pass_tries_once_so_a_later_copy_made_before_the_last_import_stays(retry, monkeypatch):
+    """
+    Amendment 19 D-1 rule 2 (the design check's d1_attack3): neither the completion nor the next service
+    start can remove the older copy A, and after that pass removal is no longer pending. The clock then steps
+    back and export N fails, so N's copy is made before the last completed import. The next service start, with
+    removal working again, keeps both: N, the newer export, is not deleted. Under amendment 17 the flag stayed
+    true while A was left, and that pass removed N's copy.
+    """
+    t = retry.clock.ms
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(hours=1)
+    with monkeypatch.context() as patch:
+        _refuse_unlink(patch, f"{SHA_A}.zip")
+        retry.sync.ingest_export(retry.make("b.zip", B))
+        _service_start(retry)
+        assert retry.names() == [f"{SHA_A}.zip"]
+        assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
+        retry.clock.advance(hours=-2)  # the clock steps back
+        retry.fail(retry.make("n.zip", C))
+    assert (retry.dir / f"{SHA_C}.zip").stat().st_mtime_ns // 1_000_000 < t + HOUR_MS
+    _service_start(retry)
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_C}.zip"])
+    for sha in (SHA_A, SHA_C):
+        assert retry.sync.import_retry_verdict(sha, retry.clock()) == "older_than_last_import"
+
+
+def test_a_copy_made_before_the_last_import_stays_while_no_removal_is_pending(retry):
+    """
+    Amendment 17 D-1 point 3 (a15:203's line holds again): a copy made 10 s before the last completed import,
+    with no removal pending, survives a service start and a failed import. It is refused, and leaves after
+    30 days. A state file without "removal_pending" (amendment 16) reads as nothing pending.
+    """
+    retry.sync.ingest_export(retry.make("b.zip", B))  # completes at `last`; its own copy went
+    last = retry.clock.ms
+    assert _state(retry) == {"last_completed_ms": last, "removal_pending": False}
+    copy = retry.dir / f"{SHA_A}.zip"
+    copy.write_bytes(A)
+    os.utime(copy, ns=((last - 10_000) * 1_000_000,) * 2)
+    retry.clock.advance(minutes=1)
+
+    _service_start(retry)
+    retry.fail(retry.make("c.zip", C))
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_C}.zip"])
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
+
+    (retry.data / "import_state.json").write_text(json.dumps({"last_completed_ms": last}))
+    _service_start(retry)
+    assert f"{SHA_A}.zip" in retry.names()
+
+    retry.clock.advance(days=31)
+    _service_start(retry)
+    assert retry.names() == []  # both made more than 30 days ago
+
+
+def test_expiry_removes_copies_made_before_the_last_import_only_while_removal_is_pending(retry):
     last = retry.clock.ms
     retry.dir.mkdir(mode=0o700)
     made = {SHA_A: last - 1, SHA_B: last, SHA_C: last - 1}  # C is the file an import was asked to read
@@ -370,13 +524,271 @@ def test_expiry_removes_copies_made_before_the_last_completed_import(retry):
         copy = retry.dir / f"{sha}.zip"
         copy.write_bytes(content)
         os.utime(copy, ns=(made[sha] * 1_000_000,) * 2)
+    every = sorted(f"{sha}.zip" for sha in made)
 
     retry.sync.expire_import_retry(retry.clock())  # no completed import recorded: nothing is old
-    assert retry.names() == sorted(f"{sha}.zip" for sha in made)
+    assert retry.names() == every
+    for state in ({"last_completed_ms": last}, {"last_completed_ms": last, "removal_pending": False},
+                  {"last_completed_ms": last, "removal_pending": "true"}, {"last_completed_ms": last,
+                                                                           "removal_pending": 1}):
+        (retry.data / "import_state.json").write_text(json.dumps(state))
+        retry.sync.expire_import_retry(retry.clock())
+        assert retry.names() == every, state  # only `true` itself means pending
 
-    (retry.data / "import_state.json").write_text(json.dumps({"last_completed_ms": last}))
+    pending = {"last_completed_ms": last, "removal_pending": True}
+    (retry.data / "import_state.json").write_text(json.dumps(pending))
     retry.clock.advance(seconds=5)
     retry.sync.expire_import_retry(retry.clock(), keep=str(retry.dir / f"{SHA_C}.zip"))
-    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # made at the very millisecond: not before
+    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # B made at the very millisecond: not before
+    # Amendment 19 D-1 rule 2: the pass tried what it may remove once; removal is no longer pending.
+    assert _state(retry) == {"last_completed_ms": last, "removal_pending": False}
     retry.sync.expire_import_retry(retry.clock())
-    assert retry.names() == [f"{SHA_B}.zip"]
+    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # C, made before, stays refused
+    assert retry.sync.import_retry_verdict(SHA_C, retry.clock()) == "older_than_last_import"
+
+
+def test_a_retry_directory_that_cannot_be_listed_does_not_fail_the_import(retry):
+    retry.dir.write_text("a file where the directory should be")
+    retry.sync.ingest_export(retry.make("a.zip", A), keep_on_failure=False)  # completes, no exception
+    assert _state(retry) == {"last_completed_ms": retry.clock.ms, "removal_pending": True}
+    _service_start(retry)  # returns
+    assert retry.dir.read_text() == "a file where the directory should be"
+    assert _state(retry)["removal_pending"] is True  # the pass could not list the directory: nothing was tried
+
+
+def test_the_expiry_pass_never_raises(retry, monkeypatch):
+    """Amendment 17 D-1 point 4: whatever goes wrong inside the pass is logged; a service start and an import go on."""
+    retry.fail(retry.make("a.zip", A))
+
+    def broken():
+        raise RuntimeError("unexpected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retry.sync, "_retry_copies", broken)
+        retry.sync.expire_import_retry(retry.clock())  # returns
+        _service_start(retry)  # returns
+        retry.sync.ingest_export(retry.make("b.zip", B))  # and the import completes
+    assert retry.stub.paths[-1].endswith("b.zip")
+    assert _state(retry) == {"last_completed_ms": retry.clock.ms, "removal_pending": False}
+    assert retry.names() == []
+
+
+# --- Order 2 (2): the first state write fails ---
+
+def test_a_failed_first_state_write_removes_no_copy_so_the_older_copy_is_never_advised(retry, monkeypatch):
+    """
+    Double fault: import_state.json cannot be written (its temporary path is a directory: EISDIR) and the
+    older copy cannot be removed. No copy is removed: the import's own copy, the newest, stays the one advised
+    (retrying it repeats what was just imported) and the older copy is superseded, never advised.
+    """
+    retry.fail(retry.make("a.zip", A))
+    (retry.data / "import_state.json.tmp").mkdir()
+    retry.clock.advance(hours=1)
+    with monkeypatch.context() as patch:
+        _refuse_unlink(patch, f"{SHA_A}.zip")
+        retry.sync.ingest_export(retry.make("b.zip", B))  # the import itself completed: no exception
+    assert _state(retry) is None
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])
+    for _ in range(2):  # and after a service start
+        assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
+        assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+        _service_start(retry)
+
+
+def test_a_failed_state_write_then_a_retry_of_b_with_the_write_working(guard_env, tmp_path, monkeypatch):
+    """
+    Amendment 18 D-1 (b), its WP4 test, with real imports: export A fails; export B commits and the state
+    write raises OSError (its temporary path is a directory). The import returns; there is no state file;
+    both copies are kept; A is superseded and the status advises B. Retrying B's kept copy with the write
+    working imports it again: the readings are unchanged, last_completed_ms is set and the directory is empty.
+    """
+    from backend.src import sync
+    from backend.src.ingestion.manager import ExportImportError
+
+    first, second = guards.export_1(), guards.export_2()
+    sha_1, sha_2 = guards.sha_of(first.data()), guards.sha_of(second.data())
+    data = Path(guard_env.data_dir)
+    directory = guards._retry_dir(data)
+    with monkeypatch.context() as patch:
+        guards.FailAt(patch, "_upsert", 1)
+        with pytest.raises(ExportImportError):
+            guards.run_import(tmp_path, first, name="first.zip")
+    blocker = data / "import_state.json.tmp"
+    blocker.mkdir()
+    try:
+        guards.run_import(tmp_path, second, name="second.zip")  # returns: its data is committed
+        readings = guards.dump_all()
+        assert readings == second.expected()
+        assert not (data / "import_state.json").exists()
+        assert sorted(p.name for p in directory.iterdir()) == sorted([f"{sha_1}.zip", f"{sha_2}.zip"])
+        assert sync.import_retry_verdict(sha_1, sync._now_ms()) == "superseded"
+        assert sync.import_retry_status(sync._now_ms())["retryable_sha256"] == sha_2
+    finally:
+        blocker.rmdir()
+
+    before = sync._now_ms()
+    sync.ingest_export(str(directory / f"{sha_2}.zip"))
+    assert guards.dump_all() == readings
+    assert before <= sync.import_retry_last_completed_ms() <= sync._now_ms()
+    assert list(directory.iterdir()) == []
+
+
+# --- Amendment 17 D-1 rule 1 and amendment 19 D-1 rule 1: a kept copy retried gets no copy; an import that
+# reads as not an export removes only a copy it made ---
+
+_DIES_BEFORE_THE_STATE = """
+import os, sys
+from backend.src import sync
+from backend.src.ingestion import OuraParser
+
+source, now_ms = sys.argv[1], int(sys.argv[2])
+OuraParser.parse_zip = lambda self, zip_path, work_dir=None: None  # the export commits
+sync._now_ms = lambda: now_ms
+sync._import_completed = lambda now_ms: os._exit(9)  # and the process dies before the state file is written
+sync.ingest_export(source)
+os._exit(0)
+"""
+
+
+def test_vector_seed_19494_an_invalid_retry_of_a_kept_copy_removes_nothing(retry):
+    """
+    Amendment 16's remaining loss (seed 19494): export 1 fails and is kept; export 2 commits and the process
+    dies before the state file; the retry of export 2's kept copy reads as not an export. It removes nothing,
+    so export 1 is never advised and never retried over export 2.
+    """
+    from backend.src.ingestion.manager import InvalidExportError
+
+    t = retry.clock.ms
+    retry.fail(retry.make("e1.zip", A))
+    _killed_child(retry, _DIES_BEFORE_THE_STATE, retry.make("e2.zip", B), t + HOUR_MS)
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"]) and _state(retry) is None
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+
+    retry.clock.advance(hours=2)
+    copy = str(retry.dir / f"{SHA_B}.zip")
+    retry.fail(copy, error=InvalidExportError("not an export"))
+    assert retry.stub.paths[-1] == copy
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+
+
+def _files(retry) -> dict:
+    """Every file in import_retry/: name -> (content, mtime in ns)."""
+    if not retry.dir.is_dir():
+        return {}
+    return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(retry.dir.iterdir())}
+
+
+def test_a_kept_copy_that_fails_again_places_no_copy_and_removes_nothing(retry, monkeypatch):
+    """
+    Amendment 19 D-1 rule 1, its first test: the parser (a stub) raises for an unchanged kept copy, as not an
+    export and as any other failure. No copy is placed and nothing is removed: the same files are there while
+    it parses and afterwards, and the copy stays the one advised.
+    """
+    from backend.src.ingestion import OuraParser
+    from backend.src.ingestion.manager import InvalidExportError
+
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(hours=1)
+    retry.fail(retry.make("b.zip", B))
+    before, seen = _files(retry), []
+    retry.clock.advance(hours=1)
+    for error in (InvalidExportError("not an export"), RuntimeError("the import failed")):
+        def parse(parser, zip_path, work_dir=None):
+            seen.append(_files(retry))
+            raise error
+
+        monkeypatch.setattr(OuraParser, "parse_zip", parse)
+        with pytest.raises(type(error)):
+            retry.sync.ingest_export(str(retry.dir / f"{SHA_B}.zip"))
+        assert seen[-1] == before  # no copy placed before the parse
+        assert _files(retry) == before
+    assert len(seen) == 2
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+
+
+def test_a_damaged_kept_copy_retried_leaves_the_same_files(retry, monkeypatch):
+    """
+    Amendment 19 D-1 rule 1, its second test: the newest kept copy has its first bytes overwritten and is
+    retried, through the real parser (it reads as not an export) and then failing otherwise. No copy of the
+    damaged bytes is placed: the same files are there while it parses and afterwards; the damaged copy stays
+    the one advised and the older copy superseded (the rule's cost: until the damaged copy expires). Under
+    amendment 17 each retry placed a third copy, under the damaged bytes' own hash, and the second left it,
+    advised (the design check's d1_attack case 1).
+    """
+    from backend.src.ingestion import OuraParser
+    from backend.src.ingestion.manager import InvalidExportError
+
+    e2 = guards.export_2().data()
+    sha_e2 = guards.sha_of(e2)
+    retry.fail(retry.make("e1.zip", A))
+    retry.clock.advance(hours=1)
+    retry.fail(retry.make("e2.zip", e2))
+    copy = retry.dir / f"{sha_e2}.zip"
+    made = copy.stat().st_mtime_ns
+    with open(copy, "r+b") as f:
+        f.write(b"\0" * 64)
+    os.utime(copy, ns=(made, made))  # the copy's age is its mtime: the damage does not make it older than e1's
+    before, seen = _files(retry), []
+    assert before[f"{sha_e2}.zip"][0] != e2
+
+    def real_parse(parser, zip_path, work_dir=None):
+        seen.append(_files(retry))
+        return retry.real_parse_zip(parser, zip_path, work_dir=work_dir)
+
+    def fail_otherwise(parser, zip_path, work_dir=None):
+        seen.append(_files(retry))
+        raise RuntimeError("the import failed")
+
+    retry.clock.advance(hours=1)
+    monkeypatch.setattr(OuraParser, "parse_zip", real_parse)
+    with pytest.raises(InvalidExportError):
+        retry.sync.ingest_export(str(copy), work_dir=str(retry.data))
+    monkeypatch.setattr(OuraParser, "parse_zip", fail_otherwise)
+    with pytest.raises(RuntimeError):
+        retry.sync.ingest_export(str(copy), work_dir=str(retry.data))
+    assert seen == [before, before]  # no copy placed before either parse
+    assert _files(retry) == before
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "superseded"
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == sha_e2
+
+
+def test_the_same_bytes_uploaded_again_that_read_as_not_an_export_leave_the_kept_copy(retry):
+    """
+    Amendment 17 D-1 rule 1, the re-upload: export A fails and is kept. The same bytes, uploaded again from
+    outside import_retry/, read as not an export; that import found A's copy already kept and did not make it,
+    so the copy stays, untouched and still the one advised. So it does after an import that keeps no copy.
+    An upload of other bytes that is not an export still leaves no copy of its own.
+    """
+    from backend.src.ingestion.manager import InvalidExportError
+
+    retry.fail(retry.make("a.zip", A))
+    copy = retry.dir / f"{SHA_A}.zip"
+    before = (copy.stat().st_mtime_ns, copy.stat().st_mode)
+    retry.clock.advance(hours=1)
+    retry.fail(retry.make("a-again.zip", A), error=InvalidExportError("not an export"))
+    retry.fail(retry.make("a-third.zip", A), error=InvalidExportError("not an export"), keep_on_failure=False)
+    assert retry.names() == [f"{SHA_A}.zip"]
+    assert (copy.read_bytes(), copy.stat().st_mtime_ns, copy.stat().st_mode) == (A, *before)
+    assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_A
+
+    retry.fail(retry.make("b.zip", B), error=InvalidExportError("not an export"))
+    assert retry.names() == [f"{SHA_A}.zip"]
+
+
+# --- retryable_age_s (amendment 16 Z S) ---
+
+def test_status_gives_the_age_of_the_newest_kept_copy(retry):
+    assert retry.sync.import_retry_status(retry.clock())["retryable_age_s"] is None
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(days=2, seconds=5)
+    assert retry.sync.import_retry_status(retry.clock()) == {
+        "count": 1, "oldest_age_s": 2 * 86400 + 5, "retryable_sha256": SHA_A, "retryable_age_s": 2 * 86400 + 5}
+    retry.fail(retry.make("b.zip", B))
+    retry.clock.advance(hours=1)
+    assert retry.sync.import_retry_status(retry.clock()) == {
+        "count": 2, "oldest_age_s": 2 * 86400 + 5 + 3600, "retryable_sha256": SHA_B, "retryable_age_s": 3600}
+    retry.clock.advance(milliseconds=-3_600_500)  # a clock behind the newest copy gives 0, never a negative age
+    assert retry.sync.import_retry_status(retry.clock())["retryable_age_s"] == 0
