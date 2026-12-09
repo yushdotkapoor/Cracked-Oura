@@ -8,19 +8,21 @@
 // and the rule above stays with the callers.
 //
 // Terms. A *group* is a word (a maximal run of ASCII letters and digits) made only of hex digits, or `0x`
-// followed by hex digits. Two groups are *linked* when one to three characters that are neither letters
-// nor digits stand between them (space, tab, `,` `:` `-` `.` `|` `[` `]` ..., and any non-ASCII
-// character). An *escape* is `\xHH` or `%HH`. A *base64 run* is a maximal run of `A-Z a-z 0-9 + / - _`,
-// with any `=` padding after it.
+// followed by hex digits. Two groups are *linked* when what stands between them has no letter or digit
+// and at most three characters other than spaces, tabs, quotes and backslashes (`,` `:` `-` `.` `|` `[`
+// `]` `->` ..., and any non-ASCII character; so `", "` and `\", \"` link too). An *escape* is `\xHH` or
+// `%HH`. A *base64 run* is a maximal run of `A-Z a-z 0-9 + / - _`, with any `=` padding after it.
 //
 // Replaced by `<redacted>`:
 //   1. 16 or more hex digits in a row, anywhere, even inside a word (8 bytes: a nonce, a block, a hash).
 //   2. Linked groups that hold 16 bytes or more in all (the key's size), a group of n hex digits counting
 //      as n/2 bytes rounded up, however they are grouped: the key as shown to the owner (`4431 967d ...`),
 //      byte by byte with any separator of up to three characters (`44 | 31 | ...`) and with or without a
-//      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array. So any 16 linked groups.
-//      A date or a time of day linked into the chain counts with its fields and goes with the chain
-//      (`44:1:...:8:12:34:56`); a UUID ends the chain.
+//      leading zero (`44 1 96 d ...`), `Data`'s descriptions, a decimal byte array, a list of quoted bytes
+//      (`["44", "31", ...]`). So any 16 linked groups. A chain with a group of three or four digits is read
+//      as 16-bit words: each group counts 2 bytes at least (`68c0:47ef:71a7:e:...`). A date or a time of
+//      day linked into the chain counts with its fields and goes with the chain (`44:1:...:8:12:34:56`); a
+//      UUID ends the chain.
 //   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
 //      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
 //   4. Three or more escapes with at most three characters of anything but a line break between one and
@@ -54,12 +56,13 @@
 //   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
 //
 // Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
-// a row (`24 10`, fifteen one-digit numbers); groups separated by four characters or more, or by letters;
-// a lone hex word shorter than 8 digits, or of 8 to 15 that is all digits (`1803080010`) or all letters;
-// a lone decimal number of up to 15 digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame
-// whose three two-digit bytes read as a time of day (`12:34:56`); outside a bytes literal, two escapes or
-// fewer (`\x24\x10`), and escapes four characters or more apart or on separate lines (`\x2fABCD\x11`); a
-// bytes literal without a `\x` escape (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case
+// a row (`24 10`, fifteen one-digit numbers); groups separated by letters, or by four or more characters
+// other than spaces, tabs, quotes and backslashes (`2f ---> 11`); a lone hex word shorter than 8 digits,
+// or of 8 to 15 that is all digits (`1803080010`) or all letters; a lone decimal number of up to 15
+// digits; a serial with letters beyond `f` (`SYNTHETIC0001`); a frame whose three two-digit bytes read as
+// a time of day (`12:34:56`); outside a bytes literal, two escapes or fewer (`\x24\x10`), and escapes four
+// characters or more apart or on separate lines (`\x2fABCD\x11`); a bytes literal without a `\x` escape
+// (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case
 // word (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take,
 // which leaves a 16-byte key in base64 standing when it has no capital or no small letter, or, without
 // padding, only letters and a small letter after each capital (`AbcDefGhiJklMnoPqrStUw`): about one key
@@ -335,6 +338,11 @@ public enum LogScrubber {
     /// Rules 2 and 3: linked groups from `start` on.
     private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
         var held = 0  // bytes, a group of n digits counting n/2 rounded up
+        // The same with each group counting 2 bytes at least: when a group of three or four digits shows
+        // that the chain is in 16-bit words, a shorter group is a word without its leading zeros
+        // (`68c0:47ef:71a7:e:...`).
+        var heldAsWords = 0
+        var inWords = false
         var lastEnd: Int?
         // Rule 3 looks at the groups of 2 to 8 digits at the head of the run.
         var frameGroups = 0
@@ -349,11 +357,15 @@ public enum LogScrubber {
                 // A date or a time of day linked into the chain counts with its fields, so that it cannot
                 // cut a key short (`44:1:...:8:12:34:56`); it is kept unless the chain makes 16 bytes.
                 // It ends a frame.
-                held += heldBytes(bytes, from: cursor, to: kept)
+                let fields = heldBytes(bytes, from: cursor, to: kept)
+                held += fields
+                heldAsWords += fields
                 inFrame = false
                 linkEnd = kept
             } else if let found = group(bytes, at: cursor) {
                 held += (found.digits + 1) / 2
+                heldAsWords += max(2, (found.digits + 1) / 2)
+                if (3 ... 4).contains(found.digits) { inWords = true }
                 if inFrame, (2 ... 8).contains(found.digits) {
                     frameGroups += 1
                     if found.digits != 2 { frameAllTwo = false }
@@ -366,20 +378,23 @@ public enum LogScrubber {
                 break
             }
             lastEnd = linkEnd
-            // The separator: one to three characters, none of them a letter or a digit.
+            // The separator: no letter or digit, and at most three characters that are not a space, a tab,
+            // a quote or a backslash (`"44", "31"`, `\"44\", \"31\"`, `2f -> 11`). A group ends a word,
+            // so the separator is never empty.
             var next = linkEnd
             var characters = 0
             while next < bytes.count, !isWordByte(bytes[next]) {
-                if startsCharacter(bytes[next]) { characters += 1 }
+                if startsCharacter(bytes[next]), ![0x20, 0x09, 0x22, 0x27, 0x5c].contains(bytes[next]) {
+                    characters += 1
+                }
                 if characters > 3 { break }
                 next += 1
             }
             // A UUID ends the chain: it is 16 bytes on its own, and the app's ids are kept.
-            guard characters >= 1, characters <= 3, next < bytes.count, uuidEnd(bytes, from: next) == nil
-            else { break }
+            guard characters <= 3, next < bytes.count, uuidEnd(bytes, from: next) == nil else { break }
             cursor = next
         }
-        if held >= 16, let lastEnd { return lastEnd }
+        if held >= 16 || (inWords && heldAsWords >= 16), let lastEnd { return lastEnd }
         if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
         return nil
     }

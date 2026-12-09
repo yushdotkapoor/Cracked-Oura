@@ -143,6 +143,33 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 end"), "n <redacted> end")
     }
 
+    func testQuotedBytesLongSeparatorsAndWordsWithoutLeadingZerosAreRedacted() {
+        // Round 1 findings 1 and 5: `", "` has four characters, ` -> ` too, and `e` in a chain of 16-bit
+        // words stands for two bytes; each let the key, or half of it, pass.
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        let pairs = key.map { String(format: "%02x", $0) }
+        let fours = stride(from: 0, to: 16, by: 2).map { pairs[$0] + pairs[$0 + 1] }
+        for (line, expected) in [
+            // How Swift prints `bytes.map { String(format: "%02x", $0) }`, Python's repr of such a list,
+            // and the same once more inside a JSON string.
+            ("key \(pairs)", #"key ["<redacted>"]"#),
+            ("key [" + pairs.map { "'\($0)'" }.joined(separator: ", ") + "]", "key ['<redacted>']"),
+            ("key [" + pairs.map { #"\"\#($0)\""# }.joined(separator: ", ") + "]", #"key [\"<redacted>\"]"#),
+            ("key \(fours) end", #"key ["<redacted>"] end"#),
+            (#"write ["2f", "11", "2d", "a3", "8a", "87", "72"]"#, #"write ["<redacted>"]"#),
+            ("write ['24', '10', '44', '31']", "write ['<redacted>']"),
+            // Spaces do not count towards a separator's three characters.
+            ("write 2f -> 11 -> 2d -> a3", "write <redacted>"),
+            ("key " + pairs.joined(separator: " -> ") + " end", "key <redacted> end"),
+            ("key " + fours.joined(separator: "    ") + " end", "key <redacted> end"),
+            // 16-bit words without their leading zeros; seven of them hold 14 bytes and pass.
+            ("install 68c0:47ef:71a7:e:ce02:93ec:479f:d256", "install <redacted>"),
+            ("install 68c0:47ef:71a7:e:ce02:93ec:479f", "install 68c0:47ef:71a7:e:ce02:93ec:479f"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
     func testADateOrTimeInsideTheChainCountsAndGoesWithIt() {
         // Finding F2: the last three bytes read as 12:34:56 and were kept, which left 13 groups.
         for (line, expected) in [
@@ -472,10 +499,10 @@ final class OSLogTests: XCTestCase {
     func testTheDocumentedHolesPass() {
         for line in [
             "write 24 10",                    // two groups
-            "key 4431    967d    8bac",       // groups four characters apart
+            "key 4431 ---> 967d ---> 8bac ---> c265",  // groups four characters (and spaces) apart
             "write 12:34:56",                 // three bytes that read as a time of day
             #"write \x24\x10"#,               // two escapes
-            "write 2f -> 11 -> 2d -> a3",     // a frame whose separators have four characters
+            "write 2f ---> 11 ---> 2d ---> a3",  // a frame whose separators have four characters
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
@@ -586,7 +613,7 @@ final class OSLogTests: XCTestCase {
         let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "GH_", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
                      "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
-                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#]
+                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
