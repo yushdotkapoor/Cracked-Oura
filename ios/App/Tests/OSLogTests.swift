@@ -791,6 +791,51 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    // MARK: Rule 6(c), the frame of the key in base64 (round 3 minor (c): `24 10 <key>` with no small letter)
+
+    func testABase64FrameStarting24IsRedactedWhateverItsLetters() {
+        let same = ""
+        for (line, expected) in [
+            ("got JBAGZLASMK6DB9V78-7_40XL end", "got <redacted> end"),
+            ("k: JBA72DJPGD+EEW9X6UQG0/UB) ok", "k: <redacted>) ok"),
+            // 16 characters go and 15 stay; a capital after `P`, or a first letter other than `J`, which no
+            // frame starting `24` has, stays.
+            ("got JBA72DJPGD+EEW9X end", "got <redacted> end"),
+            ("got JBA72DJPGD+EEW9 end", same),
+            ("got JQA72DJPGD+EEW9X6UZG0/UB end", same),
+            ("got KBA72DJPGD+EEW9X6UZG0/UB end", same),
+            // What this costs: a word of 16 letters or more that starts so.
+            ("ble JPEGQualityIsLowered", "ble <redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        // Seeded: the same 1,000 frames each run, with no small letter, standard and URL-safe, alone and glued.
+        var random = SplitMix(state: 0x2410_f4a3_e000_0024)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            var frame = "JB" + String(Array("ABCD")[Int(random.next() % 4)])
+            for _ in 0 ..< 21 { frame.append(alphabet[Int(random.next() % UInt64(alphabet.count))]) }
+            XCTAssertEqual(Data(base64Encoded: frame).map { Array($0.prefix(2)) }, [0x24, 0x10], frame)
+            let urlSafe = String(frame.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [frame, urlSafe] {
+                let characters = Array(spelling)
+                for (before, after) in [("", ""), ("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"),
+                                         ("id", "")] {
+                    let line = "got " + before + spelling + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 13).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }

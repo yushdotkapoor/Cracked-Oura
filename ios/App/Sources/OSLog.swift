@@ -52,6 +52,9 @@
 //          25th place (`peripheralIsConnecting`, `connectionStateDidChange`), a camel-case word whose last 22
 //          letters end so and hold three capitals (`centralManagerIsScanning`) and a path whose last 22
 //          characters end so and hold a digit (`/api/v2/ring/upload-pending`) are replaced as well.
+//      (c) it has 16 or more bytes and starts with `J` and a capital up to `P`, as a frame starting `24`
+//          does in base64 (the install frame `24 10 <key>` is 24 characters, `JB` and `A` to `D` first),
+//          whatever its letters; so a word like `JPEGQualityIsLowered` is replaced as well.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, also glued to a word as `f"key{k!r}"`
 //      writes it: `keyb'...'`) that holds a `\x` escape or 8 or more characters (a literal of 8 bytes has
 //      at least 8, so a key of printable bytes goes too): all of it, printable bytes too
@@ -613,6 +616,8 @@ public enum LogScrubber {
         let bodyEnd = base64BodyEnd(bytes, from: start)
         let run = bytes[start ..< bodyEnd]
         let (end, pads) = padding(bytes, from: bodyEnd)
+        // (c) A frame starting `24`, whatever its letters.
+        if run.count >= 16, bytes[start] == 0x4a, (0x41 ... 0x50).contains(bytes[start + 1]) { return end }
         if run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) {
             if pads > 0 || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
             // No digit, sign or padding: a camel-case word has a small letter after each capital.
