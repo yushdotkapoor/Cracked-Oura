@@ -69,12 +69,16 @@ Readings of the text where it leaves room, and the choice made here (each is one
   window's start less 21 hours (a 20-hour merge chain and a 60-minute gap), which the three days of step 5 cover.
   Without this, a window above the newest anchor (a corrupt end field, or a start 400 days on), whose bounds move
   by up to a second with each upload of real anchors, re-emitted from its record's date on every run (review r1).
-- A run with new batches writes, in each chunk's transaction, `redecode_from_ms = the cutover` when it is unset;
-  step 6 clears it unless a request came during the run (amendment 14 F-6). v3:869 says a stopped run's successor
-  starts again from the same dirty_from, but a batch stored in between can hide a row the stopped run wrote from a
-  record of a batch it never marked decoded (a later anchor leaves that record undated: no result before or after),
-  and a full clock change need not stay full once more anchors arrive. So a run that stops after a chunk, by a
-  kill, a lock or a failure, is followed by "everything". A run without new batches writes the same rows again.
+- A run with new batches writes, in its reset's transaction and in each chunk's, `redecode_from_ms = the cutover`
+  when it is unset; step 6 clears it unless a request came during the run (amendment 14 F-6). v3:869 says a stopped
+  run's successor starts again from the same dirty_from, but a batch stored in between can hide a row the stopped
+  run wrote from a record of a batch it never marked decoded (a later anchor leaves that record undated: no result
+  before or after), and a full clock change need not stay full once more anchors arrive, while the reset has
+  emptied `collided_by_chunk` (review r2). So a run that stops after its reset or a chunk, by a kill, a lock or a
+  failure, is followed by "everything". A run without new batches writes none: a version, a request or a zone data
+  version that made it "everything" is still there for the next run, and its chunks hold no undecoded batch.
+- Records are read whole, ids first and then a page at a time, never through a cursor left open while they are
+  dated: with a rollback journal an open read holds a shared lock and every other writer's COMMIT waits for it.
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
   an exception in a chunk. It cannot fire on stored data (a10 F-7) and guards a later change of the layouts.
 
@@ -123,6 +127,7 @@ WINDOW_END_CAP_DAYS = 2                   # rule (b): a window end counts at mos
 SEARCH_WINDOW_MS = 2 * DAY_MS             # rule (a): the newest dated record is looked for in windows this long
 LOCAL_DATE_SPAN_MS = 2 * DAY_MS           # no record older than the newest by this has a later local date
 PAGE_SIZE = 50_000                        # step 4: the recount pass reads this many records a page
+RECORD_PAGE_SIZE = 500                    # steps 3 and 5: records read by id this many at a time
 FAILED_CHUNK_RETRY_MS = DAY_MS            # step 5e: a failed chunk is tried again after this
 RUN_BACKOFF_BASE_MS = 30_000              # a failed run waits 30 s x 2^(fail_count - 1) ...
 RUN_BACKOFF_MAX_MS = HOUR_MS              # ... at most an hour
@@ -420,13 +425,17 @@ class _Run:
     def chunk_start(self, k: int) -> date:
         return self.grid_start + timedelta(days=DECODE_DAYS_PER_TXN * k)
 
-    def _iter_records(self, where: str, args: Sequence) -> Iterator[_Rec]:
-        for row in self.conn.execute(f"SELECT id, tag, ring_ms, body, batch_pk FROM ring_record WHERE {where}",
-                                     tuple(args)):
-            yield _Rec(*row)
-
     def _records(self, where: str, args: Sequence) -> List[_Rec]:
-        return list(self._iter_records(where, args))
+        return [_Rec(*row) for row in self.conn.execute(
+            f"SELECT id, tag, ring_ms, body, batch_pk FROM ring_record WHERE {where}", tuple(args)).fetchall()]
+
+    def _iter_records(self, where: str, args: Sequence) -> Iterator[_Rec]:
+        """The matching records, ids read first and then bodies a page at a time; no read stays open while the caller
+        dates them, since an open SELECT holds the rollback journal's shared lock and every other COMMIT waits."""
+        ids = [row[0] for row in self.conn.execute(f"SELECT id FROM ring_record WHERE {where}", tuple(args)).fetchall()]
+        for i in range(0, len(ids), RECORD_PAGE_SIZE):
+            page = ids[i:i + RECORD_PAGE_SIZE]
+            yield from self._records(f"id IN ({', '.join('?' * len(page))})", page)
 
     def _tag_range(self, tags: Iterable[int], lo: int, hi: int, inclusive: bool = True) -> Iterator[_Rec]:
         """Records of these tags with lo <= ring_ms <= hi (or lo < ring_ms < hi), through the unique index."""
@@ -747,10 +756,16 @@ class _Run:
         c.execute("UPDATE ring_decode_state SET collided_by_chunk = ?, collided_rows = ?, failed_chunks = ? "
                   "WHERE ring_id = ?", (json.dumps(by_chunk, sort_keys=True), sum(by_chunk.values()),
                                         json.dumps(failed, sort_keys=True), self.ring_id))
+        self.mark_unfinished(c)
+
+    def mark_unfinished(self, c: sqlite3.Connection) -> None:
+        """
+        Inside the caller's transaction, in a run with new batches: a request from the cutover, so that a stop before
+        step 6 is followed by "everything". A chunk holds rows of batches step 6 has not marked decoded, which the
+        next run could not see from dirty_from once a batch arrives (v3:869 fails); a reset has emptied the counts
+        of chunks, and a full clock change need not stay full. Step 6 clears it when no other came (a14 F-6).
+        """
         if self.B > self.last:
-            # This chunk holds rows of batches step 6 has not marked decoded. Should the run stop before step 6 and
-            # a batch arrive, the next run could not see those rows from dirty_from (v3:869 fails): it decodes
-            # everything instead. Step 6 clears the request when no other came (amendment 14 F-6).
             c.execute("UPDATE ring_decode_state SET redecode_from_ms = COALESCE(redecode_from_ms, ?) WHERE ring_id = ?",
                       (self.interval[0], self.ring_id))
 
@@ -796,6 +811,7 @@ class _Run:
             c.execute("UPDATE ring_decode_state SET collided_by_chunk = ?, collided_rows = ?, failed_chunks = ? "
                       "WHERE ring_id = ?", (json.dumps(keep, sort_keys=True), sum(keep.values()),
                                             json.dumps(failed, sort_keys=True), self.ring_id))
+            self.mark_unfinished(c)
         except BaseException:
             c.execute("ROLLBACK")
             raise

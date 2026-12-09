@@ -529,6 +529,8 @@ def test_rule_a_finds_records_dated_up_to_ten_minutes_after_their_batch_arrived(
 @pytest.mark.parametrize("record, start, end, chunks, far", [
     # 25.5 hours: no session can come from it (v3:781), so rule (b) does not count it
     (ms(2026, 2, 7, 23, 59), ms(2026, 2, 7, 23), ms(2026, 2, 9, 0, 30), 2, 0),
+    # 10 minutes ending two local dates after its record: too short for a session, so not counted either
+    (ms(2026, 2, 7, 23, 59), ms(2026, 2, 9, 4, 50), ms(2026, 2, 9, 5), 2, 1),
     # 18 hours ending six days after its record: counted as the record's local date plus two days
     (ms(2026, 2, 3, 7, 0, 1), ms(2026, 2, 8, 10), ms(2026, 2, 9, 4), 2, 1),
     # 19 hours ending two local dates after its record: rule (b) reaches the next chunk
@@ -543,6 +545,21 @@ def test_rule_b_counts_windows_of_20_minutes_to_20_hours_and_caps_their_end(env,
     ring.upload(ordered(records), received_ms=record + 6 * MIN)
     assert ring.run().chunks_written == chunks
     assert state(ring.id)["far_windows"] == far
+    ring.check()
+
+
+def test_a_chunk_loads_a_record_at_the_start_of_its_widened_window_in_a_plus_14_zone(env):
+    """Step 5a: a chunk finds its records through UTC times 14 hours wider than its local window. At UTC+14 a 0x76
+    record at 00:30 local on the first day of chunk 1's widened window was written 13.5 hours before that local
+    midnight read as UTC; its window ends in chunk 1, so only chunk 1 keeps the session."""
+    cut = ms(2026, 2, 2)                                            # 14:00 local: chunks start 02-02, 02-09
+    ring = Ring(cut, tz="Pacific/Kiritimati")
+    records = anchors_every(cut, cut + 10 * MIN, ms(2026, 2, 8, 18))
+    records.append(bedtime(cut, ms(2026, 2, 6, 10, 30), ms(2026, 2, 8, 8), ms(2026, 2, 8, 16)))   # 02-07 00:30 local
+    ring.upload(ordered(records), received_ms=ms(2026, 2, 8, 18, 5))
+    assert ring.run().chunks_written == 3                            # chunks -1, 0 and 1
+    assert session_bounds(ring) == [(ms(2026, 2, 8, 8) // 1000, ms(2026, 2, 8, 16) // 1000, "2026-02-09")]
+    assert_equals_one_derive(ring)
     ring.check()
 
 
@@ -1319,6 +1336,46 @@ def test_a_run_stopped_after_a_chunk_then_a_new_batch_equals_the_reference(env, 
     ring.check()
 
 
+@pytest.mark.parametrize("stop", ["killed", "locked"])
+def test_an_everything_run_stopped_after_its_reset_is_followed_by_everything(env, monkeypatch, stop):
+    """C3-F2 step 4: the reset of an "everything" run empties collided_by_chunk. A run that is "everything" only by a
+    full clock change and stops between that reset and its first chunk may be followed by a batch that makes the
+    change local; the next run must still decode everything, or a chunk outside its range keeps its rows and loses
+    its count, and an import that deletes those export rows requests nothing (review r2)."""
+    end = ms(2026, 2, 15)
+    ring = Ring(WEEKS_CUT)
+    stamps = [ms(2026, 2, 3, h, 0, 30) for h in range(1, 7)]
+    with tx() as c:                                 # export rows on the same instants: the ring's rows collide
+        c.executemany("INSERT INTO temperature (timestamp, skin_temp, ring_id) VALUES (?, 36.6, NULL)",
+                      [(db.sql_datetime(utc(t).replace(tzinfo=None)),) for t in stamps])
+    records = anchors_every(WEEKS_CUT, WEEKS_CUT + 10 * MIN, end) + [sleep_temp(WEEKS_CUT, t) for t in stamps]
+    ring.upload(ordered(records), received_ms=end + 5 * MIN)
+    ring.run()
+    assert state(ring.id)["collided_rows"] == 6
+    # a phone anchor 2 minutes early against the ring's clock: a segment of its own, a full change
+    ring.upload([], received_ms=end + 2 * HOUR + MIN,
+                phone_anchor=(end - WEEKS_CUT + 2 * HOUR, end + 2 * HOUR - 2 * MIN))
+
+    def killed(self, k):
+        raise Killed()
+
+    monkeypatch.setattr(pipeline._Run, "emit", killed if stop == "killed" else _lock_error)
+    if stop == "killed":
+        with pytest.raises(Killed):
+            ring.run()
+    else:
+        assert ring.run().stopped_on_lock
+    s = state(ring.id)
+    assert (s["collided_rows"], s["redecode_from_ms"]) == (0, WEEKS_CUT)
+    monkeypatch.undo()
+    monkeypatch.setattr(pipeline, "CHUNK_PAUSE_S", 0)
+    # the ring's next anchor, 3 minutes behind: the phone anchor joins the ring's segment and the change is local
+    ring.upload([anchor(end - WEEKS_CUT + 3 * HOUR, end + 3 * HOUR - 3 * MIN)], received_ms=end + 3 * HOUR + MIN)
+    assert ring.run().full
+    snap, _ = ring.check()
+    assert (snap["counters"]["collided_rows"], snap["collided_by_chunk"]) == (6, {"2026-02-02": 6})
+
+
 def test_a_lock_at_step_6_reports_the_chunks_the_run_wrote(env, monkeypatch):
     """Amendment 1 F3-3: a lock at the final update stops the run; its report still says what it wrote."""
     ring = weeks_ring(10)
@@ -1328,14 +1385,16 @@ def test_a_lock_at_step_6_reports_the_chunks_the_run_wrote(env, monkeypatch):
 
 
 def test_a_row_at_a_chunks_first_instant_is_replaced_when_the_chunk_is_emitted_again(env):
-    """Step 5d deletes the chunk's rows from its first instant on: a reading at 00:00:00 of chunk 1 is replaced,
-    not counted as a collision."""
+    """Step 5d deletes the chunk's rows from its first instant on, and step 5c keeps a row only in the chunk whose
+    range holds it: a reading and a heart-rate bin at 00:00:00 of chunk 1 are replaced, not counted as collisions
+    when chunk 0 is emitted again."""
     ring = Ring(WEEKS_CUT)
     end = WEEKS_CUT + 10 * DAY
-    ring.upload(ordered(weeks_records(WEEKS_CUT + 10 * MIN, end) + [sleep_temp(WEEKS_CUT, ms(2026, 2, 9))]),
-                received_ms=end + 5 * MIN)
+    edge = [sleep_temp(WEEKS_CUT, ms(2026, 2, 9)), beats_record(WEEKS_CUT, ms(2026, 2, 8, 23, 59, 59), count=30)]
+    ring.upload(ordered(weeks_records(WEEKS_CUT + 10 * MIN, end) + edge), received_ms=end + 5 * MIN)
     ring.run()
     assert ("2026-02-09 00:00:00.000000", 35.5) in ring.temperature()
+    assert rows("SELECT timestamp FROM heart_rate WHERE ring_id = ?", (ring.id,)) == [("2026-02-09 00:00:00.000000",)]
     ring.upload([sleep_temp(WEEKS_CUT, ms(2026, 2, 10, 12, 15, 1))], received_ms=ring.now + 1000)
     report = ring.run()
     assert not report.full and report.chunks_written == 2               # chunks 0 and 1
@@ -1406,7 +1465,7 @@ def test_an_everything_run_keeps_the_collided_count_of_a_waiting_failed_chunk(en
 
 def test_the_examined_records_are_not_all_held_at_once(env, monkeypatch):
     """Step 3 after a backlog: an append reaches every batch received since the old last anchor less W; the run
-    examines them one at a time (keeping ids), so its memory does not grow with the backlog (review r1)."""
+    examines them a page at a time (keeping ids), so its memory does not grow with the backlog (review r1)."""
     ring = weeks_ring(2)
     ring.run()
     for day in range(3, 13):
@@ -1431,10 +1490,53 @@ def test_the_examined_records_are_not_all_held_at_once(env, monkeypatch):
         decide.peak = peak[0]
 
     monkeypatch.setattr(pipeline, "_Rec", Counted)
+    monkeypatch.setattr(pipeline, "RECORD_PAGE_SIZE", 20)               # one page of records is held
     monkeypatch.setattr(pipeline._Run, "decide", decide)
     assert not ring.run().full
     examined = rows("SELECT COUNT(*) FROM ring_record WHERE ring_id = ?", (ring.id,))[0][0]
     assert examined > 2000 and decide.peak < 50, decide.peak
+    ring.check()
+
+
+def test_another_writer_commits_while_the_run_dates_records(env, monkeypatch):
+    """No read stays open while the run dates records (steps 3 and 5): with a rollback journal an open SELECT holds a
+    shared lock, and every other writer's COMMIT (an upload, an import) waits until the run's cursor is done; over a
+    long backlog that is seconds (review r2). Here another connection commits without waiting at every 100th date."""
+    from backend.src import database
+    ring = weeks_ring(2)
+    ring.run()
+    for day in range(3, 8):
+        ring.upload(weeks_records(WEEKS_CUT + (day - 1) * DAY + 10 * MIN, WEEKS_CUT + day * DAY),
+                    received_ms=WEEKS_CUT + day * DAY + 5 * MIN)
+    with tx() as c:
+        c.execute("CREATE TABLE probe_writer (x INTEGER)")
+    real = pipeline._Run.date
+    calls, refused = [0], []
+
+    def date_(self, table, rec):
+        calls[0] += 1
+        if calls[0] % 100 == 1:
+            other = sqlite3.connect(database.DB_PATH, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("INSERT INTO probe_writer VALUES (1)")
+                other.execute("COMMIT")
+            except sqlite3.OperationalError as e:
+                refused.append(str(e))
+                if other.in_transaction:
+                    other.execute("ROLLBACK")
+            finally:
+                other.close()
+        return real(self, table, rec)
+
+    monkeypatch.setattr(pipeline._Run, "date", date_)
+    try:
+        report = ring.run()
+    finally:
+        with tx() as c:
+            c.execute("DROP TABLE probe_writer")
+    assert not report.full and report.chunks_written == 3 and calls[0] > 1000      # chunks -1, 0 and 1
+    assert refused == [], f"{len(refused)} of {calls[0] // 100 + 1} commits refused"
     ring.check()
 
 
