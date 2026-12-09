@@ -191,6 +191,9 @@ public final class PairingFlow: @unchecked Sendable {
     private var r16Retry: Set<String> = []
     /// True from the first connection this run opens to the hand-over before R16 (amendment 17 rule 6).
     private var holding = false
+    /// True when a connection scope ended (with its `disconnect()`) after the last page: the exit then makes
+    /// no `disconnect()` of its own (rule 6: exactly one after the last connect or page).
+    private var closedSincePage = false
     /// T G-5 rule 10: runs its argument on the app's serial executor (the one of rules 3, 4 and 5) and returns
     /// once it ran. `pairingSerial` is set only through it.
     private let onAppExecutor: AppExecutorHop
@@ -243,6 +246,7 @@ public final class PairingFlow: @unchecked Sendable {
             entered = true
             lastShown = nil
             holding = false
+            closedSincePage = false
         }
         defer { leaveGate() }
         var outcome: PairingOutcome
@@ -1223,6 +1227,7 @@ public final class PairingFlow: @unchecked Sendable {
                 return .failure(Halt(.stopped(at: step, reason: Self.saveFailedText)))
             }
         }
+        lock.withLock { closedSincePage = true }
         switch opened {
         case .ran(.success(let value)): return value
         case .ran(.failure(let halt)): throw Halt(halt.outcome, linkClosed: true)
@@ -1480,13 +1485,14 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// On every exit of `run`: one `disconnect()` while the wizard holds the connection, unless the exit
-    /// already closed the link; then `pairingSerial` is nil.
+    /// already closed the link or a connection scope closed it after the last page; then `pairingSerial` is
+    /// nil.
     private func leaveConnection(linkClosed: Bool) async {
-        let held: Bool = lock.withLock {
+        let (held, closed): (Bool, Bool) = lock.withLock {
             defer { holding = false }
-            return holding
+            return (holding, closedSincePage)
         }
-        if held && !linkClosed { await transport.disconnect() }
+        if held && !linkClosed && !closed { await transport.disconnect() }
         await setPairingSerial(nil)
     }
 
@@ -1545,7 +1551,10 @@ public final class PairingFlow: @unchecked Sendable {
     /// A page of the run, after the grant. Once the task is cancelled nothing more is shown (A28 §7.10).
     private func show(_ step: PairingStep, _ message: String) async throws {
         try checkNotCancelled()
-        lock.withLock { lastShown = step }
+        lock.withLock {
+            lastShown = step
+            closedSincePage = false
+        }
         await owner.show(step: step, message: message)
     }
 

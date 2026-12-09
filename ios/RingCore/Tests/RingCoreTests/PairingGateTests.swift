@@ -649,6 +649,32 @@ final class PairingGateTests: XCTestCase {
         XCTAssertNotNil(w.wizard, "the wizard stays open for Retry")
     }
 
+    /// Delta review nit (amendment 17 rule 6): a cancel during R7's first connect makes exactly one
+    /// `disconnect()` after it: the end of that connection's scope, and none of the exit's own.
+    func testACancelDuringR7sFirstConnectMakesOneDisconnect() throws {
+        let w = PairingWorld()
+        let task = Box<Task<Void, Never>?>(nil)
+        let connects = Box(0)
+        let mark = Box(0)
+        w.wizardTransport.onCall = { _, what in
+            guard what == "connect" else { return }
+            connects.value += 1
+            if connects.value == 2 {   // R5's is the first
+                mark.value = w.trace.lines.count
+                task.value?.cancel()
+            }
+        }
+        let flow = w.flow, serial = w.serial
+        let ended = ResultBox<PairingOutcome>()
+        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        XCTAssertTrue(w.advance(until: { ended.value != nil }))
+        w.settle()
+        XCTAssertEqual(ended.value, .stopped(at: .r7, reason: PairingFlow.interruptedText))
+        let after = w.trace.lines.dropFirst(mark.value).filter { $0.hasPrefix("wizard: ") }
+        XCTAssertEqual(Array(after), ["wizard: disconnect"])
+        XCTAssertNil(w.pairingSerial)
+    }
+
     /// A28 §7.10: a Retry of R16 is a run of its own: it enters the gate again and leaves it once, right after
     /// R16's session and before R17's page.
     func testARetryOfR16EntersAndLeavesTheGateItself() throws {
