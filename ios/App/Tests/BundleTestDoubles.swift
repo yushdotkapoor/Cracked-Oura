@@ -73,6 +73,29 @@ final class FakeConfirmer: HostConfirming, @unchecked Sendable {
     }
 }
 
+/// Records each folder it is asked to exclude from backup, with what the folder held at that moment.
+final class FakeBackupExclusion: BackupExcluding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _fail = false
+    private var _excluded: [(url: URL, contents: [String])] = []
+
+    var fail: Bool {
+        get { lock.withLock { _fail } }
+        set { lock.withLock { _fail = newValue } }
+    }
+
+    var excluded: [(url: URL, contents: [String])] { lock.withLock { _excluded } }
+
+    struct Failure: Error {}
+
+    func excludeFromBackup(_ directory: URL) throws {
+        try lock.withLock {
+            if _fail { throw Failure() }
+            _excluded.append((directory, (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []))
+        }
+    }
+}
+
 // MARK: - The upload pause, a failing Keychain, a made-up bundle
 
 final class PauseClearer: UploadPauseClearing, @unchecked Sendable {

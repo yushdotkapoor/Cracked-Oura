@@ -869,6 +869,158 @@ final class BundleImportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "the bundle is kept", file: file, line: line)
     }
 
+    // MARK: Where a received bundle waits
+
+    private func holding(_ backup: FakeBackupExclusion = FakeBackupExclusion()) -> BundleHolding {
+        BundleHolding(directory: directory.appendingPathComponent("Library/Application Support/PairingBundle", isDirectory: true),
+                      backup: backup)
+    }
+
+    /// A bundle where "Open in" and AirDrop put one: Documents/Inbox.
+    private func received(_ parts: BundleParts = BundleParts(), name: String = "phone-1.ouraring") throws -> URL {
+        let inbox = directory.appendingPathComponent("Documents/Inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let url = inbox.appendingPathComponent(name)
+        try Data(parts.bytes).write(to: url)
+        return url
+    }
+
+    private func permissions(_ url: URL) -> Int? {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue
+    }
+
+    func testAReceivedBundleLeavesTheInboxAtOnceAndGoesAfterTheImport() async throws {
+        let backup = FakeBackupExclusion()
+        let hold = holding(backup)
+        let url = try received()
+        let taken = try hold.take(url)
+        XCTAssertTrue(taken.originalRemoved)
+        XCTAssertEqual(taken.url.path, hold.directory.appendingPathComponent("received.ouraring").path)
+        XCTAssertEqual(hold.waiting?.path, taken.url.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "nothing is left in the inbox")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path), [])
+        XCTAssertEqual(try Data(contentsOf: taken.url), Data(BundleParts().bytes))
+        XCTAssertEqual(permissions(hold.directory), 0o700)
+        XCTAssertEqual(permissions(taken.url), 0o600)
+        // The folder was excluded from backup before the file went in.
+        XCTAssertEqual(backup.excluded.map(\.url.path), [hold.directory.path])
+        XCTAssertEqual(backup.excluded.first?.contents, [])
+
+        // A failed import leaves it waiting, so the owner can try again; a successful one deletes it.
+        let i = makeImporter(inbox: [url.deletingLastPathComponent()])
+        let wrong = await i.importer.importBundle(at: taken.url, passphrase: "wrong")
+        XCTAssertEqual(wrong, .wrongPassphrase)
+        XCTAssertEqual(hold.waiting?.path, taken.url.path)
+        i.transport.then(json(200, statusBody))
+        i.transport.then(json(200, statusBody))
+        let outcome = await i.importer.importBundle(at: taken.url, passphrase: "correct horse")
+        XCTAssertEqual(outcome, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+        XCTAssertNil(hold.waiting)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: hold.directory.path), [])
+        assertNoFileHoldsSecrets()
+    }
+
+    func testAHeldBundleTheOwnerGivesUpOnIsDeleted() throws {
+        let hold = holding()
+        let taken = try hold.take(try received())
+        XCTAssertTrue(makeImporter().importer.discard(at: taken.url))
+        XCTAssertNil(hold.waiting)
+        assertNoFileHoldsSecrets()
+    }
+
+    func testAFolderThatCannotBeExcludedFromBackupTakesNothing() throws {
+        let backup = FakeBackupExclusion()
+        backup.fail = true
+        let hold = holding(backup)
+        let url = try received()
+        XCTAssertThrowsError(try hold.take(url)) { XCTAssertEqual($0 as? BundleHolding.Failure, .notExcluded) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "left where it was")
+        XCTAssertNil(hold.waiting)
+    }
+
+    func testOnlyABundleFileIsTaken() throws {
+        let hold = holding()
+        let inbox = try received().deletingLastPathComponent()
+        let outside = directory.appendingPathComponent("outside.ouraring")
+        try Data(BundleParts().bytes).write(to: outside)
+        let link = inbox.appendingPathComponent("link.ouraring")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: outside.path)
+        let folder = inbox.appendingPathComponent("folder.ouraring", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let text = inbox.appendingPathComponent("notes.txt")
+        try Data(BundleParts().bytes).write(to: text)
+        let large = inbox.appendingPathComponent("large.ouraring")
+        XCTAssertTrue(FileManager.default.createFile(atPath: large.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: large)
+        try handle.truncate(atOffset: UInt64(PairingBundleParser.maxFileBytes) + 1)
+        try handle.close()
+        let missing = inbox.appendingPathComponent("missing.ouraring")
+
+        let refused: [(URL, BundleError)] = [(link, .unreadable), (folder, .unreadable), (text, .unreadable),
+                                             (missing, .unreadable), (large, .tooLarge)]
+        for (url, error) in refused {
+            XCTAssertThrowsError(try hold.take(url), url.lastPathComponent) {
+                XCTAssertEqual($0 as? BundleError, error, url.lastPathComponent)
+            }
+        }
+        for url in [link, folder, text, large] {
+            XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: url.path), "\(url.lastPathComponent) is left alone")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertNil(hold.waiting)
+    }
+
+    func testANewerBundleReplacesTheWaitingOne() throws {
+        let hold = holding()
+        _ = try hold.take(try received(name: "first.ouraring"))
+        var parts = BundleParts()
+        parts.name = "phone-2"
+        let second = try hold.take(try received(parts, name: "second.ouraring"))
+        XCTAssertEqual(try Data(contentsOf: second.url), Data(parts.bytes))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: hold.directory.path), [BundleHolding.fileName])
+        // Taking the held file again changes nothing.
+        let again = try hold.take(second.url)
+        XCTAssertEqual(again.url.path, second.url.path)
+        XCTAssertEqual(try Data(contentsOf: second.url), Data(parts.bytes))
+    }
+
+    func testOnlyAPlainFolderHoldsABundle() throws {
+        let url = try received()
+        let elsewhere = directory.appendingPathComponent("elsewhere", isDirectory: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        let hold = holding()
+        try FileManager.default.createDirectory(at: hold.directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: hold.directory.path, withDestinationPath: elsewhere.path)
+        XCTAssertThrowsError(try hold.take(url)) { XCTAssertEqual($0 as? BundleHolding.Failure, .folder) }
+        try FileManager.default.removeItem(atPath: hold.directory.path)
+        XCTAssertTrue(FileManager.default.createFile(atPath: hold.directory.path, contents: Data("x".utf8)))
+        XCTAssertThrowsError(try hold.take(url)) { XCTAssertEqual($0 as? BundleHolding.Failure, .folder) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+
+        // A folder already there with wider permissions is restricted before it is used.
+        try FileManager.default.removeItem(atPath: hold.directory.path)
+        try FileManager.default.createDirectory(atPath: hold.directory.path, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o755])
+        _ = try hold.take(url)
+        XCTAssertEqual(permissions(hold.directory), 0o700)
+    }
+
+    /// When the inbox does not let the file go, its bytes are copied and the copy is held.
+    func testABundleThatCannotBeMovedIsCopied() throws {
+        let hold = holding()
+        let url = try received()
+        let inbox = url.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: inbox.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        let taken = try hold.take(url)
+        XCTAssertFalse(taken.originalRemoved)
+        XCTAssertEqual(try Data(contentsOf: taken.url), Data(BundleParts().bytes))
+        XCTAssertEqual(permissions(taken.url), 0o600)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: hold.directory.path), [BundleHolding.fileName],
+                       "no partial file is left")
+    }
+
     private func assertNothingHappened(_ i: Importer, bundleAt url: URL, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(i.transport.requests.isEmpty, file: file, line: line)
         XCTAssertNil(try i.store.store.current(), file: file, line: line)

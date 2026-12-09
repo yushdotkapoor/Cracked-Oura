@@ -11,6 +11,8 @@
 // nothing is stored unless the server accepted the new credentials, and nothing replaces the credentials
 // in force unless what the Keychain holds works):
 //
+//   0. as soon as the app receives the file, `BundleHolding.take` moves it out of Documents/Inbox (or
+//      tmp/*-Inbox) into a 0700 folder excluded from device backup; the import reads it from there;
 //   1. read and check the file;
 //   2. `SecPKCS12Import` with the typed passphrase (a wrong one is reported and nothing is stored);
 //   3. the owner confirms the host;
@@ -807,6 +809,143 @@ public struct BundleFileCleaner: Sendable {
         guard url.pathExtension.lowercased() == "ouraring",
               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
         return attributes[.type] as? FileAttributeType == .typeRegular
+    }
+}
+
+// MARK: - Where a received bundle waits
+
+/// Marks a folder so that neither it nor its contents are part of the device's backup.
+public protocol BackupExcluding: Sendable {
+    func excludeFromBackup(_ directory: URL) throws
+}
+
+#if canImport(Darwin)
+/// `URLResourceValues.isExcludedFromBackup`, read back after it is set.
+public struct ResourceValueBackupExclusion: BackupExcluding {
+    public init() {}
+
+    public func excludeFromBackup(_ directory: URL) throws {
+        var url = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+        url.removeAllCachedResourceValues()
+        guard try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw BundleHolding.Failure.notExcluded
+        }
+    }
+}
+#endif
+
+/// Where a received bundle waits for its import. The system puts a file opened in the app ("Open in",
+/// AirDrop) in `Documents/Inbox` and a picked one in `tmp/*-Inbox`; Documents is in the device backup,
+/// and the bundle holds the token in clear. So the app calls `take` as soon as it receives the file,
+/// before the import screen is shown: the file is moved to a folder of its own (Application
+/// Support/PairingBundle, 0700, excluded from backup before the file goes in), as `received.ouraring`
+/// (0600). One bundle waits at a time: a newer one replaces it. `BundleImporter` deletes it after a
+/// successful import and `discard` when the owner gives up; after any other outcome it stays there, so
+/// the owner can try again.
+public struct BundleHolding: Sendable {
+    public enum Failure: Error, Equatable, Sendable {
+        /// The holding folder cannot be made or restricted, or something other than a folder is there.
+        case folder
+        /// The holding folder could not be excluded from backup. Nothing was moved.
+        case notExcluded
+        /// The file could be neither moved nor copied. It is where it was.
+        case notMoved
+    }
+
+    public static let fileName = "received.ouraring"
+
+    public let directory: URL
+    private let backup: BackupExcluding
+
+    public init(directory: URL, backup: BackupExcluding) {
+        self.directory = directory
+        self.backup = backup
+    }
+
+    #if canImport(Darwin)
+    public static func appDefault() -> BundleHolding? {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        else { return nil }
+        return BundleHolding(directory: support.appendingPathComponent("PairingBundle", isDirectory: true),
+                             backup: ResourceValueBackupExclusion())
+    }
+    #endif
+
+    /// The held bundle, when one is waiting.
+    public var waiting: URL? { BundleFileCleaner.isBundle(held) ? held : nil }
+
+    private var held: URL { directory.appendingPathComponent(Self.fileName) }
+
+    /// Moves `received` into the holding folder and returns where it is now. Only a regular file named
+    /// `*.ouraring` of at most `PairingBundleParser.maxFileBytes` is taken (`BundleError.unreadable` or
+    /// `.tooLarge` otherwise, and the file is left alone). When it cannot be moved, its bytes are copied
+    /// and the original removed; `originalRemoved` is false when that removal failed (the import's
+    /// cleaner tries the inbox folders again).
+    public func take(_ received: URL) throws -> (url: URL, originalRemoved: Bool) {
+        let fm = FileManager.default
+        guard BundleFileCleaner.isBundle(received),
+              let size = (try? fm.attributesOfItem(atPath: received.path))?[.size] as? NSNumber
+        else { throw BundleError.unreadable }
+        guard size.uint64Value <= UInt64(PairingBundleParser.maxFileBytes) else { throw BundleError.tooLarge }
+        if received.standardizedFileURL.path == held.standardizedFileURL.path { return (held, true) }
+
+        try prepareFolder()
+        // A bundle already waiting is replaced by the newer one. Everything in this folder is ours.
+        if (try? fm.attributesOfItem(atPath: held.path)) != nil {
+            do { try fm.removeItem(at: held) } catch { throw Failure.notMoved }
+        }
+        var originalRemoved = true
+        do {
+            try fm.moveItem(at: received, to: held)
+        } catch {
+            // Copy the bytes (bounded, a regular file only) under a temporary name, then put them in place.
+            let partial = directory.appendingPathComponent(Self.fileName + ".partial")
+            try? fm.removeItem(at: partial)
+            guard let bytes = try? PairingBundleParser.read(fileAt: received),
+                  fm.createFile(atPath: partial.path, contents: Data(bytes), attributes: [.posixPermissions: 0o600])
+            else { throw Failure.notMoved }
+            do {
+                try fm.moveItem(at: partial, to: held)
+            } catch {
+                try? fm.removeItem(at: partial)
+                throw Failure.notMoved
+            }
+            originalRemoved = (try? fm.removeItem(at: received)) != nil
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: held.path)
+        } catch {
+            // The folder is 0700 and excluded from backup already; the file stays and can be imported.
+        }
+        return (held, originalRemoved)
+    }
+
+    private func prepareFolder() throws {
+        let fm = FileManager.default
+        if let attributes = try? fm.attributesOfItem(atPath: directory.path) {
+            // Not following a symbolic link: only a plain folder is used.
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw Failure.folder }
+        } else {
+            do {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            } catch {
+                throw Failure.folder
+            }
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        } catch {
+            throw Failure.folder
+        }
+        do {
+            try backup.excludeFromBackup(directory)
+        } catch {
+            throw Failure.notExcluded
+        }
     }
 }
 
