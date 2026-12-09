@@ -687,6 +687,18 @@ final class BLETransportTests: XCTestCase {
         XCTAssertEqual(cancels, PendingCancels(limit: 10))
     }
 
+    func testTheOwedCallbackIsTakenOnlyOnce() {
+        // disconnect() with no connect() after it: the driver's own callback arrives and nothing asks.
+        var cancels = PendingCancels(limit: 10)
+        cancels.cancelled("ring", linkExisted: true, at: 100)
+        XCTAssertTrue(cancels.disconnectArrived("ring"), "the driver's own callback")
+        // The next disconnect of that ring is a real one, to be reported ...
+        XCTAssertFalse(cancels.disconnectArrived("ring"), "a second callback is not the driver's own")
+        // ... and a new attempt does not wait for a callback that has come.
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 100.5), .no)
+        XCTAssertEqual(cancels, PendingCancels(limit: 10))
+    }
+
     func testACallbackThatNeverComesHoldsTheNextAttemptOnlyUntilTheLimit() {
         // The ring was still connecting or disconnecting when it was cancelled, and the system neither
         // calls back nor reports it as disconnected.
