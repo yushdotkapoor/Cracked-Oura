@@ -1139,27 +1139,35 @@ final class OSLogTests: XCTestCase {
     /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
     func testEveryMessageTheAppLogsPassesUnchanged() throws {
         // Each `.note(<category>, <message>)` in the app's and RingCore's sources: its message is literals
-        // joined by `+`, or a choice `c ? a : b` of them, filled with realistic values for what it
-        // interpolates. A message of another form, or an interpolation this table has no values for, fails
-        // the test, so a new message cannot slip past it.
+        // joined by `+`, or a choice `c ? a : b` of them, filled with realistic samples of what it
+        // interpolates. A message of another form, or an interpolation with no samples here, fails with
+        // "add samples for <file:line>", so a package that adds a log call must register it here.
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
-        let counts = ["0", "1", "7", "12", "100", "412", "4096", "146435"]
+        var sources: [(name: String, text: [Character])] = []
+        for directory in ["App/Sources", "RingCore/Sources"] {
+            let root = ios.appendingPathComponent(directory)
+            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
+            XCTAssertFalse(files.isEmpty, root.path)
+            for case let file as URL in files where file.pathExtension == "swift" {
+                sources.append((file.lastPathComponent, Array(try String(contentsOf: file, encoding: .utf8))))
+            }
+        }
+        let counts = ["0", "1", "2", "3", "7", "10", "12", "99", "100", "412", "1000", "4096", "146435"]
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
                      "not_found", "-"]
         let bytes = (0 ... 255).map { String(format: "%02x", $0) }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
-        let errors = ["connect failed", "connect timed out", "state commit failed", "nonce of another length",
-                      "no nonce", "link lost", "cipher failed", "no authentication result", "flush timed out",
-                      "fetch too large", "extended fetch refused", "ring answered 2f 02 2f 00", "fetch timed out",
-                      "damaged fetch", "marker lost", "state unreadable"] + bytes.map { "fetch result \($0)" }
-        let values: [String: [String]] = [
+        let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + ["syncWait"]
+        let outcomes: [SessionOutcome] = [.ok, .latched(reason: "any"), .error(reason: "any"), .skipped(.gateHeld),
+                                          .skipped(.pairingWaits), .skipped(.alreadyRunning), .skipped(.other)]
+        // Samples by `<file>: <expression>`, or by the expression in any file.
+        var values: [String: [String]] = [
             // BLETransport: an ATT error code is one byte.
             "code": (0 ... 255).map(String.init),
-            // The drain, the uploader and the bundle import (DrainEngine, CommandSender, Uploader and
-            // BundleImport on main), as they word their outcomes, counts and durations.
+            // The drain, the uploader and the bundle import, as they word their outcomes, counts and durations.
             "s.ignored": counts, "counted": counts, "summary.count": counts, "parse.records.count": counts,
             "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
             "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
@@ -1178,58 +1186,91 @@ final class OSLogTests: XCTestCase {
             "Self.describe(bytes)": ["empty"] + (0 ... 255).flatMap { tag in
                 [1, 2, 4, 18, 20].map { "tag 0x\(String(tag, radix: 16)) length \($0)" }
             },
-            "Self.describe(outcome)": ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map {
-                "skipped (\($0))"
-            } + (["authentication failed repeatedly"] + bytes.dropFirst().map {
-                "the ring refused a command (2f 02 2f \($0))"
-            }).map { "latched (\($0))" } + errors.map { "error (\($0))" },
+            "Self.hexByte(result)": bytes, "Self.hexByte(frame.payload[1])": bytes,
+            // The pairing wizard (WP5c): its steps, phases, probe classes, replies and server answers.
+            "step.rawValue": steps, "phase": ["r1", "r5", "unknownInstall", "r10", "r11", "r12", "r13", "r16", "r17"],
+            "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
+            "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
+            "Self.hexByte(p[1])": bytes,
+            #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
+            #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
+                + counts.map { "a 25 reply of \($0) bytes, no other status" },
+            "transport.lastAttErrorWasInsufficientSecurity": ["true", "false"],
+            "Self.describeServer(error)": ["no response"] + (statuses + ["no status"]).flatMap { status in
+                (codes.dropLast() + [""]).map { "\(status) \($0)" }
+            },
+            "Pairing.swift: Self.describe(outcome)": ["latched"] + steps.map { "stopped at \($0)" },
+            // The background coordinator (WP6d), as it describes a session's end.
+            "BackgroundCoordinator.swift: Self.describe(outcome)": outcomes.map(BackgroundCoordinator.describe),
+            #"cancelled ? "; link cancelled" : """#: ["", "; link cancelled"],
         ]
+        var missing: [String] = []
+        func fill(_ template: [Piece], at place: String) -> [String] {
+            var filled = [""]
+            for piece in template {
+                switch piece {
+                case .text(let text): filled = filled.map { $0 + text }
+                case .value(let expression):
+                    let file = place.prefix(while: { $0 != ":" })
+                    guard let options = values["\(file): \(expression)"] ?? values[expression] else {
+                        missing.append("add samples for \(place): \(expression)")
+                        return []
+                    }
+                    filled = filled.flatMap { message in options.map { message + $0 } }
+                }
+            }
+            return filled
+        }
+        // The drain's outcomes as it words them, with every reason its source gives.
+        let drain = try XCTUnwrap(sources.first(where: { $0.name == "DrainEngine.swift" })?.text)
+        var reasons: Set<String> = []
+        for start in drain.indices where drain[start...].starts(with: "reason: \"") {
+            let line = drain[..<start].filter { $0 == "\n" }.count + 1
+            for template in templates(drain, start + 8 ..< literalEnd(drain, start + 8)) ?? [] {
+                reasons.formUnion(fill(template, at: "DrainEngine.swift:\(line)"))
+            }
+        }
+        XCTAssertTrue(reasons.contains("the ring refused a command, code 01"), "\(reasons.sorted().prefix(3))")
+        let drainOutcomes = ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map { "skipped (\($0))" }
+            + reasons.sorted().flatMap { ["latched (\($0))", "error (\($0))"] }
+        values["DrainEngine.swift: Self.describe(outcome)"] = drainOutcomes
+        values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
+        var calls = 0
         func read(_ s: [Character], _ name: String) -> [String] {
             var messages: [String] = []
             for start in s.indices where s[start...].starts(with: ".note(") {
+                let place = "\(name):\(s[..<start].filter { $0 == "\n" }.count + 1)"
                 let open = start + 5, close = groupEnd(s, open)
                 let arguments = split(s, open + 1 ..< close - 1, at: ",")
                 guard arguments.count == 2, let made = templates(s, arguments[1]) else {
-                    XCTFail("a log call of another form in \(name): \(String(s[start ..< close]))")
+                    XCTFail("a log call of another form at \(place): \(String(s[start ..< close]))")
                     continue
                 }
-                for template in made {
-                    var filled = [""]
-                    for piece in template {
-                        switch piece {
-                        case .text(let text): filled = filled.map { $0 + text }
-                        case .value(let expression):
-                            let options = values[expression] ?? []
-                            XCTAssertFalse(options.isEmpty, "no values for \(expression) in \(name)")
-                            filled = filled.flatMap { message in options.map { message + $0 } }
-                        }
-                    }
-                    messages += filled
-                }
+                calls += 1
+                messages += made.flatMap { fill($0, at: place) }
             }
             return messages
         }
-        // The reader on the forms main's calls take: a choice, literals joined by `+`, a literal inside an
+        // The reader on the forms the calls take: a choice, literals joined by `+`, a literal inside an
         // interpolation.
-        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"#
+        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
+            + #"log.note("ble", "new \(unsampled)")"#
         XCTAssertEqual(read(Array(sample), "sample"),
                        durations.map { "in \($0) ms" } + codes.flatMap { code in
                            ["before the store", "with the stored credentials"].map { "x \(code), \($0)" }
                        })
-        var messages: [String] = []
-        for directory in ["App/Sources", "RingCore/Sources"] {
-            let root = ios.appendingPathComponent(directory)
-            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
-            XCTAssertFalse(files.isEmpty, root.path)
-            for case let file as URL in files where file.pathExtension == "swift" {
-                messages += read(Array(try String(contentsOf: file, encoding: .utf8)), file.lastPathComponent)
-            }
-        }
-        // Here `ready`, `link ended` and `att error <code>` (BLETransport). Main also logs the drain, the
-        // uploader and the bundle import: 43 calls, 9,359 messages with these values. Rule 3 takes 256 of
-        // them: `session ended: latched (the ring refused a command (2f 02 2f <xx>))` and `session ended:
-        // error (ring answered 2f 02 2f 00)`, reported to the Project Agent and not loosened here.
-        XCTAssertTrue(Set(["ready", "link ended", "att error 13"]).isSubset(of: messages), "\(messages.prefix(3))")
+        XCTAssertEqual(missing, ["add samples for sample:2: unsampled"])
+        calls = 0
+        missing = []
+        let messages = sources.flatMap { read($0.text, $0.name) }
+        XCTAssertEqual(missing, [], "\(missing.count) interpolations without samples")
+        // On the tree merged with main at 8409f86 (WP5b, WP5c, WP6b, WP6d), 100 calls give 27,091 messages.
+        // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
+        // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
+        XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
+                           "session ended: latched; link cancelled", "gate set: 0 pending connects cancelled",
+                           "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02"])
+            .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
         let changed = messages.filter { LogScrubber.scrub($0) != $0 }
         XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
     }
