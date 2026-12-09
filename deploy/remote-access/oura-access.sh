@@ -69,6 +69,34 @@ LOCK_WAIT=30   # seconds
 # A device name: also the only names a line of devices.map or a ring token can have.
 valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 
+# The address goes into every pairing bundle as https://HOST:PORT, and the backend's
+# `ring add-device --url` refuses anything but the forms below (backend/src/cli.py, _base_url,
+# _host_ok). These two checks accept no more than it does, so init never writes an address that
+# add-app cannot use.
+#
+# A host: a DNS name of at most 253 characters whose dot-separated labels are 1 to 63 letters,
+# digits and '-', not starting or ending with '-' (so no empty label, no trailing dot, no '_'); or
+# a dotted IPv4 address, four numbers from 0 to 255 without leading zeros. (The backend also takes
+# an IPv6 address in brackets; this script never took one and does not now.)
+valid_host() {
+    local host=$1 octet LC_ALL=C
+    if [[ $host =~ ^[0-9.]+$ ]]; then
+        [[ $host =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+        for octet in ${host//./ }; do
+            [ "$octet" -le 255 ] || return 1
+        done
+        return 0
+    fi
+    [ "${#host}" -le 253 ] \
+        && [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
+}
+
+# A port: 1 to 65535, written without leading zeros.
+valid_port() {
+    local LC_ALL=C
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]
+}
+
 # Number of lines in a file (a last line without a newline counts). Fails when it cannot be read.
 count_lines() {
     local n rc=0
@@ -228,7 +256,7 @@ random_password() {
 cmd_init() {
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
-    [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "invalid hostname: $host"
+    valid_host "$host" || die "invalid hostname: $host"
     host=$(echo "$host" | tr 'A-Z' 'a-z')
 
     mkdir -p "$PKI_DIR/devices"
@@ -243,7 +271,7 @@ cmd_init() {
         port=${port:-$PORT}
     fi
     port=${port:-27443}
-    [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port: $port"
+    valid_port "$port" || die "invalid port: $port"
     # From the environment or from access.env, and written into access.env below.
     local backend_port=${BACKEND_PORT:-27419}
     [[ $backend_port =~ ^[0-9]+$ ]] && [ "$backend_port" -ge 1 ] && [ "$backend_port" -le 65535 ] \
@@ -544,6 +572,10 @@ cmd_add_app() {
     valid_device_name "$name" || die "usage: oura-access.sh add-app <name>  (lowercase letters, digits, dashes)"
     [ "$(id -u)" != 0 ] || die "add-app must not run as root (it writes the ring token as your own user); run it without sudo"
     load_settings
+    # access.env written by an older version of this script may hold an address that init now
+    # refuses; the ring command would refuse it too, after the certificate was made.
+    valid_host "$HOST" && valid_port "$PORT" \
+        || die "the address in $SETTINGS (https://$HOST:$PORT) is not one the app can use; run 'oura-access.sh init <hostname> [port]' again with a valid one"
     [ -x "$RING_PYTHON" ] || die "backend interpreter not found: $RING_PYTHON"
     local dir="$PKI_DIR/devices"
 

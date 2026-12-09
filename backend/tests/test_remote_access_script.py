@@ -1279,6 +1279,17 @@ def test_the_real_ring_commands_say_what_the_script_relies_on(box):
     # A revoked name stays taken.
     taken = box.cli("new", "add-device", "test2", "--cert-sha1", "cd" * 20)
     assert taken.returncode == 1 and "already exists" in taken.stderr
+    # The --url check that the script's own address checks follow (see ADDRESSES): the real command
+    # refuses such an address before it makes anything.
+    (box.root / "unread.p12").write_bytes(b"0")
+    bundle_args = ["--cert-sha1", "ef" * 20, "--p12", str(box.root / "unread.p12"),
+                   "--ca", str(box.pki("new") / "ca.crt"), "--bundle-out", str(box.tmp / "x.ouraring")]
+    for url in ("https://a..b:47443", f"https://{HOST}:047443", "https://a_b.example:47443"):
+        refused = box.cli("new", "add-device", "test3", "--url", url, *bundle_args)
+        assert refused.returncode == 1 and refused.stderr == (
+            "Error: --url is the address the app connects to, https://host:port, with no path, query or user name.\n"
+        )
+    assert "test3" not in box.cli("new", "list-devices").stdout and box.tmp_entries() == []
 
 
 def test_add_app_on_a_scratch_instance_and_next_to_other_tokens(box):
@@ -1471,6 +1482,104 @@ def test_init_refuses_a_backend_port_that_is_not_a_port(tmp_path, value):
     ok = fresh.run("new", "init", HOST, PORT, BACKEND_PORT="47419")
     assert ok.returncode == 0
     assert (fresh.pki("new") / "access.env").read_text() == f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT=47419\n"
+
+
+# --- The address: init takes only what the ring command takes ------------------------------------
+
+LABEL63 = "a" * 63
+ADDRESSES = [
+    # Accepted by both.
+    ("oura.example.test", "47443"), ("Oura.Example.TEST", "47443"), ("x", "1"), ("a-b.c-d", "65535"),
+    ("1e3", "443"), ("7.example", "443"), ("xn--bcher-kva.example", "443"), (LABEL63 + ".test", "443"),
+    (".".join([LABEL63] * 3 + ["b" * 61]), "443"),                      # 253 characters
+    ("1.2.3.4", "443"), ("0.0.0.0", "443"), ("255.255.255.255", "443"), ("10.0.0.1", "8"),
+    # What `ring add-device --url` was made to refuse (WP2k review 6), and neighbours.
+    ("a..b", "443"), (".a.b", "443"), ("a.b.", "443"), ("-a.b", "443"), ("a-.b", "443"), ("a.-b", "443"),
+    ("a.b-", "443"), ("a_b.example", "443"), ("a\\b.example", "443"), ("a b", "443"), ("a/b", "443"),
+    ("a@b", "443"), ("a:1", "443"), ("ä.example", "443"), ("a" * 64 + ".test", "443"),
+    (".".join([LABEL63] * 3 + ["b" * 62]), "443"),                      # 254 characters
+    ("1.2.3", "443"), ("1.2.3.4.5", "443"), ("01.2.3.4", "443"), ("1.2.3.04", "443"), ("256.1.1.1", "443"),
+    ("1.2.3.4.", "443"), ("...", "443"), ("123", "443"), ("::1", "443"), ("[::1]", "443"),
+    ("fe80::1%eth0", "443"), ("[fe80::1%25eth0]", "443"),
+    ("oura.example.test", "0"), ("oura.example.test", "08443"), ("oura.example.test", "00443"),
+    ("oura.example.test", "65536"), ("oura.example.test", "99999"), ("oura.example.test", "123456"),
+    ("oura.example.test", "+443"), ("oura.example.test", "443 "), ("oura.example.test", "4e3"),
+    ("oura.example.test", "٤٤٣"),
+]
+
+# Asks the backend's own --url check (the function `ring add-device` calls first, before it makes
+# anything) about every address at once.
+URL_CHECK = r"""
+import json, sys
+from backend.src.cli import _BundleError, _base_url
+verdicts = []
+for url in json.load(sys.stdin):
+    try:
+        _base_url(url)
+        verdicts.append(True)
+    except _BundleError:
+        verdicts.append(False)
+print(json.dumps(verdicts))
+"""
+
+
+def _cli_accepts(box: Sandbox, urls: list) -> list:
+    done = subprocess.run(
+        [sys.executable, "-c", URL_CHECK], input=json.dumps(urls), capture_output=True, text=True, timeout=120,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(box.home), "LC_ALL": "C",
+             "CRACKED_OURA_DATA_DIR": str(box.data), "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1"},
+        cwd=str(REPO),
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_init_never_takes_an_address_the_ring_command_refuses(tmp_path, locale):
+    fresh = Sandbox(tmp_path)
+    fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
+    cli = _cli_accepts(fresh, [f"https://{host}:{port}" for host, port in ADDRESSES])
+    # An openssl that makes nothing: only init's checks and the two state files matter here.
+    no_openssl = fresh.stubbin / "openssl-that-makes-nothing"
+    no_openssl.write_text("#!/bin/sh\nexit 0\n")
+    no_openssl.chmod(0o755)
+    script = []
+    for i, (host, port) in enumerate(ADDRESSES):
+        pki = tmp_path / f"pki-{i}"
+        done = fresh.run("new", "init", host, port, OPENSSL=str(no_openssl), CRACKED_OURA_PKI_DIR=str(pki),
+                         LC_ALL=locale)
+        if done.returncode == 0:
+            assert (pki / "access.env").read_text() == f"HOST={host.lower()}\nPORT={port}\nBACKEND_PORT=27419\n"
+        else:
+            assert done.returncode == 1 and not (pki / "access.env").exists()
+            assert done.stderr in (f"error: invalid hostname: {host}\n", f"error: invalid port: {port}\n")
+        script.append(done.returncode == 0)
+    # Nothing init takes is refused by the ring command.
+    assert [a for a, mine, theirs in zip(ADDRESSES, script, cli) if mine and not theirs] == []
+    # Nor does init refuse more than it has to: only the IPv6 address, which it never took.
+    assert [a for a, mine, theirs in zip(ADDRESSES, script, cli) if theirs and not mine] == [("[::1]", "443")]
+    assert sum(script) == 13
+
+
+@pytest.mark.parametrize("host,port", [("a..b", PORT), ("a" * 64 + ".example", PORT), (HOST, "0" + PORT)])
+def test_add_app_refuses_an_address_an_older_init_wrote(box, host, port):
+    # The init of the script as it was took these; the ring command refuses them. add-app says so
+    # before it makes anything, instead of after the certificate.
+    box.set_role("live")
+    (box.pki("new") / "access.env").write_text(f"HOST={host}\nPORT={port}\nBACKEND_PORT=27419\n")
+    before = _state(box)
+    done = box.run("new", "add-app", "test1")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == (
+        f"error: the address in {box.pki('new')}/access.env (https://{host}:{port}) is not one the app can use; "
+        "run 'oura-access.sh init <hostname> [port]' again with a valid one\n"
+    )
+    assert _state(box) == before and box.cli_calls() == [] and not box.has_tokens()
+    if host == HOST:
+        # init with the port given again fixes it; the port in access.env alone is refused.
+        assert box.run("new", "init", HOST).stderr == f"error: invalid port: 0{PORT}\n"
+        assert box.run("new", "init", HOST, PORT).returncode == 0
+        assert box.run("new", "add-app", "test1").returncode == 0
 
 
 # --- Paths with shell characters ------------------------------------------------------------------
