@@ -2275,6 +2275,58 @@ def test_add_app_stopped_before_it_gives_the_lock_back_rolls_back_without_a_fals
     assert box.ring_calls() == [LIST] and not box.has_tokens()
 
 
+def _wait_for(check, procs: list, what: str) -> None:
+    deadline = time.monotonic() + 60
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        assert all(p.poll() is None for p in procs), f"a command ended while waiting for {what}"
+        time.sleep(0.02)
+
+
+def test_add_app_rollback_after_the_lock_was_given_back_leaves_another_runs_new_file(box):
+    # add-app gives the lock back once its line is in devices.map. A rollback after that holds no
+    # lock, so a devices.map.tmp.* it finds may be another run's file in the making: it must not
+    # remove it. Here add-device holds the lock with its new devices.map written and not yet in
+    # place (its sync waits) while add-app fails at the chmod of its bundle directory.
+    box.set_role("live")
+    flags = box.root / "flags"
+    flags.mkdir()
+    box.stub_path("chmod", (
+        f'if [ -n "$PAUSE_CHMOD" ] && [ "$1" = 700 ] && case $2 in */oura-app-bundle.*) true;; *) false;; esac; then\n'
+        f'    : > "{flags}/app-paused"\n'
+        f'    while [ ! -e "{flags}/app-go" ]; do sleep 0.02; done\n'
+        '    exit 1\n'
+        'fi\n'
+        f'exec "{shutil.which("chmod")}" "$@"\n'))
+    path = box.stub_path("sync", (
+        f'if [ -n "$PAUSE_SYNC" ] && case "$*" in *devices.map.tmp.*) true;; *) false;; esac; then\n'
+        f'    : > "{flags}/device-syncing"\n'
+        f'    while [ ! -e "{flags}/device-go" ]; do sleep 0.02; done\n'
+        'fi\n'
+        f'exec "{SYNC}" "$@"\n'))
+    app = _start(box, "add-app", "test1", PATH=path, PAUSE_CHMOD="1")
+    procs = [app]
+    try:
+        _wait_for((flags / "app-paused").exists, procs, "add-app to give the lock back")
+        device = _start(box, "add-device", "dev1", PATH=path, PAUSE_SYNC="1")
+        procs.append(device)
+        _wait_for((flags / "device-syncing").exists, procs, "add-device to write its new devices.map")
+        (flags / "app-go").touch()
+        # The rollback has passed the point where it could remove the file once the bundle directory
+        # and the certificate are gone. It then waits for the lock that add-device holds.
+        _wait_for(lambda: not any(box.tmp.glob("oura-app-bundle.*"))
+                  and not (box.pki("new") / "devices" / "test1.crt").exists(), procs, "add-app's rollback")
+    finally:
+        (flags / "app-go").touch()
+        (flags / "device-go").touch()
+        results = _finish(procs)
+    app_done, device_done = results
+    assert device_done[0] == 0 and device_done[2] == "", device_done[2]
+    assert app_done[0] == 1 and "add-app did not finish" in app_done[2]
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["dev1"]
+    assert not _leftovers(box)
+
+
 def test_add_device_runs_at_the_same_time_never_sign_together(box):
     """
     openssl reads ca.srl, takes the next serial number and writes it back, for each certificate. Two
