@@ -1,0 +1,463 @@
+// The uploader against the table of design v3 A3 (with amendment 1 A3-1, amendment 3 C3-A3 and the
+// retry-after bound of amendment 16 Z K point 3), over a scripted server and a model of the outbox.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class UploaderTests: XCTestCase {
+    private var outbox = FakeOutbox()
+    private var transport = ScriptedTransport()
+    private var clock = ManualClock()
+    private var log = RecordingLog()
+    private var uploader: Uploader!
+
+    override func setUp() {
+        reset()
+    }
+
+    private func reset() {
+        outbox = FakeOutbox(rings: ["SYNTHETIC0001": false, "SYNTHETIC0002": true])
+        transport = ScriptedTransport()
+        clock = ManualClock()
+        log = RecordingLog()
+        uploader = Uploader(outbox: outbox, server: ServerClient(address: testAddress, token: testToken, transport: transport),
+                            clock: clock, log: log)
+    }
+
+    // MARK: The table
+
+    private struct Row {
+        let name: String
+        let answer: Result<HTTPResponse, TransportFailure>
+        let action: UploadAction
+        /// "deleted", "rejected" or "kept".
+        let file: String
+        var newCount: Int?
+    }
+
+    private var rows: [Row] {
+        let id = testBatchId(1)
+        return [
+            Row(name: "200 stored", answer: stored(id, new: 2), action: .done, file: "deleted", newCount: 2),
+            Row(name: "200 duplicate", answer: stored(id, new: 0, status: "duplicate"), action: .done, file: "deleted",
+                newCount: 0),
+            Row(name: "400 bad_container", answer: errorBody(400, "bad_container"), action: .reject(code: "bad_container"),
+                file: "rejected"),
+            Row(name: "400 bad_header", answer: errorBody(400, "bad_header"), action: .reject(code: "bad_header"),
+                file: "rejected"),
+            Row(name: "400 bad_record", answer: errorBody(400, "bad_record"), action: .reject(code: "bad_record"),
+                file: "rejected"),
+            Row(name: "409 batch_conflict", answer: errorBody(409, "batch_conflict"),
+                action: .reject(code: "batch_conflict"), file: "rejected"),
+            Row(name: "411 length_required", answer: errorBody(411, "length_required"),
+                action: .reject(code: "length_required"), file: "rejected"),
+            Row(name: "413 too_large", answer: errorBody(413, "too_large"), action: .reject(code: "too_large"),
+                file: "rejected"),
+            Row(name: "415 bad_media_type", answer: errorBody(415, "bad_media_type"),
+                action: .reject(code: "bad_media_type"), file: "rejected"),
+            Row(name: "413 from a proxy, no code", answer: plain(413, "<html>413 Request Entity Too Large</html>"),
+                action: .reject(code: "413"), file: "rejected"),
+            Row(name: "401 no_credentials", answer: errorBody(401, "no_credentials"),
+                action: .stopAuth(code: "no_credentials"), file: "kept"),
+            Row(name: "401 bad_token", answer: errorBody(401, "bad_token"), action: .stopAuth(code: "bad_token"),
+                file: "kept"),
+            Row(name: "403 scope", answer: errorBody(403, "scope"), action: .stopAuth(code: "scope"), file: "kept"),
+            Row(name: "403 ring_not_authorised", answer: errorBody(403, "ring_not_authorised"),
+                action: .pauseUploads(code: "ring_not_authorised"), file: "kept"),
+            Row(name: "403 ring_not_registered", answer: errorBody(403, "ring_not_registered"),
+                action: .pauseUploads(code: "ring_not_registered"), file: "kept"),
+            Row(name: "403 synthetic_serial", answer: errorBody(403, "synthetic_serial"),
+                action: .pauseUploads(code: "synthetic_serial"), file: "kept"),
+            Row(name: "403 role_mismatch", answer: errorBody(403, "role_mismatch"),
+                action: .pauseUploads(code: "role_mismatch"), file: "kept"),
+            Row(name: "404 unknown_ring (endpoint 2's)", answer: errorBody(404, "unknown_ring"),
+                action: .showBug(code: "unknown_ring"), file: "kept"),
+            Row(name: "404 not_found", answer: errorBody(404, "not_found"), action: .showBug(code: "not_found"),
+                file: "kept"),
+            Row(name: "400 bad_body (endpoints 3-5)", answer: errorBody(400, "bad_body"), action: .showBug(code: "bad_body"),
+                file: "kept"),
+            Row(name: "409 key_exists", answer: errorBody(409, "key_exists"), action: .showBug(code: "key_exists"),
+                file: "kept"),
+            Row(name: "409 key_mismatch", answer: errorBody(409, "key_mismatch"), action: .showBug(code: "key_mismatch"),
+                file: "kept"),
+            Row(name: "409 another_ring_active", answer: errorBody(409, "another_ring_active"),
+                action: .showBug(code: "another_ring_active"), file: "kept"),
+            Row(name: "429 rate, Retry-After 30", answer: errorBody(429, "rate", retryAfter: "30"),
+                action: .retryAfter(seconds: 30), file: "kept"),
+            Row(name: "429 byte_budget, Retry-After 100000", answer: errorBody(429, "byte_budget", retryAfter: "100000"),
+                action: .retryAfter(seconds: 3600), file: "kept"),
+            Row(name: "429 rate, Retry-After past Int.max",
+                answer: errorBody(429, "rate", retryAfter: "99999999999999999999999999"),
+                action: .retryAfter(seconds: 3600), file: "kept"),
+            Row(name: "429 rate, no Retry-After", answer: errorBody(429, "rate"), action: .backoff, file: "kept"),
+            Row(name: "429 rate, Retry-After 0", answer: errorBody(429, "rate", retryAfter: "0"), action: .backoff,
+                file: "kept"),
+            Row(name: "429 rate, Retry-After as a date",
+                answer: errorBody(429, "rate", retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT"), action: .backoff, file: "kept"),
+            Row(name: "503 busy, Retry-After 30", answer: errorBody(503, "busy", retryAfter: "30"),
+                action: .retryAfter(seconds: 30), file: "kept"),
+            Row(name: "503 role_not_set", answer: errorBody(503, "role_not_set"), action: .backoff, file: "kept"),
+            Row(name: "507 disk_low", answer: errorBody(507, "disk_low"), action: .backoff, file: "kept"),
+            Row(name: "500", answer: plain(500, "Internal Server Error"), action: .backoff, file: "kept"),
+            Row(name: "502 from nginx", answer: plain(502, "<html>Bad Gateway</html>"), action: .backoff, file: "kept"),
+            Row(name: "504", answer: plain(504), action: .backoff, file: "kept"),
+            Row(name: "network error", answer: .failure(.network), action: .backoff, file: "kept"),
+            Row(name: "timeout", answer: .failure(.timeout), action: .backoff, file: "kept"),
+            Row(name: "TLS failure", answer: .failure(.tls), action: .backoff, file: "kept"),
+            Row(name: "closed without a response (444)", answer: .failure(.closedWithoutResponse), action: .backoff,
+                file: "kept"),
+            // Answers the table does not name: the file is never deleted or moved.
+            Row(name: "200 that is not JSON", answer: plain(200, "<html>ok</html>"), action: .showBug(code: "200"),
+                file: "kept"),
+            Row(name: "200 for another batch", answer: stored(testBatchId(99)), action: .showBug(code: "200"), file: "kept"),
+            Row(name: "200 with a negative new", answer: stored(id, new: -1), action: .showBug(code: "200"), file: "kept"),
+            Row(name: "200 with an unknown status", answer: stored(id, status: "queued"), action: .showBug(code: "200"),
+                file: "kept"),
+            Row(name: "200 without server_time_ms",
+                answer: json(200, "{\"status\": \"stored\", \"batch_id\": \"\(id)\", \"received\": 2, \"new\": 2}"),
+                action: .showBug(code: "200"), file: "kept"),
+            Row(name: "302 redirect", answer: plain(302, "", headers: ["Location": "https://elsewhere.test/"]),
+                action: .showBug(code: "302"), file: "kept"),
+            Row(name: "418", answer: plain(418), action: .showBug(code: "418"), file: "kept"),
+            Row(name: "400 from nginx without a client certificate",
+                answer: plain(400, "<html>No required SSL certificate was sent</html>"), action: .showBug(code: "400"),
+                file: "kept"),
+            Row(name: "400 with a code that is not a machine code", answer: errorBody(400, "Bad Container"),
+                action: .showBug(code: "400"), file: "kept"),
+            Row(name: "401 from a proxy, no code", answer: plain(401), action: .stopAuth(code: "401"), file: "kept"),
+        ]
+    }
+
+    func testEveryRowOfTheTable() async {
+        let id = testBatchId(1)
+        for row in rows {
+            reset()
+            let body = sealedBatch(id)
+            outbox.add(id, body: body)
+            transport.then(row.answer)
+            let report = await uploader.uploadPass()
+            XCTAssertEqual(transport.requests.count, 1, row.name)
+            XCTAssertEqual(outbox.records, [FakeOutbox.Record(batchId: id, action: row.action, newCount: row.newCount)],
+                           row.name)
+            switch row.file {
+            case "deleted":
+                XCTAssertFalse(outbox.fileIds.contains(id), row.name)
+                XCTAssertEqual(report.done, 1, row.name)
+                XCTAssertEqual(report.end, .finished, row.name)
+            case "rejected":
+                XCTAssertFalse(outbox.fileIds.contains(id), row.name)
+                XCTAssertTrue(outbox.rejectedIds.contains(id), row.name)
+                XCTAssertEqual(report.end, .finished, row.name)
+            default:
+                XCTAssertEqual(outbox.file(id), body, "\(row.name): the file stays, byte for byte")
+                XCTAssertTrue(outbox.rejectedIds.isEmpty, row.name)
+                XCTAssertEqual(report.end, .stopped(row.action), row.name)
+            }
+        }
+    }
+
+    /// The only actions that delete or move a file are `done` (a recognised 200 for this batch) and
+    /// `reject` (the rows of A3 that say "move to rejected"); every other answer keeps it.
+    func testOnlyRecognisedAnswersDeleteOrMove() {
+        for row in rows {
+            switch row.action {
+            case .done: XCTAssertEqual(row.file, "deleted", row.name)
+            case .reject: XCTAssertEqual(row.file, "rejected", row.name)
+            default: XCTAssertEqual(row.file, "kept", row.name)
+            }
+        }
+    }
+
+    // MARK: Retry-After (amendment 16 Z K point 3)
+
+    func testRetryAfterIsPassedThroughAndTheWaitIsClamped() {
+        XCTAssertEqual(RetryAfter.clamp(0), 1)
+        XCTAssertEqual(RetryAfter.clamp(30), 30)
+        XCTAssertEqual(RetryAfter.clamp(100_000), 3_600)
+        XCTAssertEqual(RetryAfter.clamp(1), 1)
+        XCTAssertEqual(RetryAfter.clamp(3_600), 3_600)
+        XCTAssertEqual(RetryAfter.clamp(3_601), 3_600)
+        XCTAssertEqual(RetryAfter.clamp(Int.max), 3_600)
+        XCTAssertEqual(RetryAfter.clamp(-1), 1)
+        XCTAssertEqual(RetryAfter.clamp(Int.min), 1)
+        XCTAssertEqual(RetryAfter.clamped(.retryAfter(seconds: 0)), .retryAfter(seconds: 1))
+        XCTAssertEqual(RetryAfter.clamped(.retryAfter(seconds: Int.max)), .retryAfter(seconds: 3_600))
+        XCTAssertEqual(RetryAfter.clamped(.backoff), .backoff)
+        XCTAssertEqual(RetryAfter.clamped(.reject(code: "x")), .reject(code: "x"))
+        // uploadAction itself passes the value through unchanged.
+        XCTAssertEqual(uploadAction(status: 429, code: "rate", retryAfter: 100_000), .retryAfter(seconds: 100_000))
+    }
+
+    func testRetryAfterHeaderParsing() {
+        XCTAssertEqual(RetryAfter.parse("30"), 30)
+        XCTAssertEqual(RetryAfter.parse(" 30\t"), 30)
+        XCTAssertEqual(RetryAfter.parse("0"), 0)
+        XCTAssertEqual(RetryAfter.parse("100000"), 100_000)
+        XCTAssertEqual(RetryAfter.parse("9223372036854775807"), Int.max)
+        XCTAssertEqual(RetryAfter.parse("9223372036854775808"), Int.max)
+        XCTAssertEqual(RetryAfter.parse(String(repeating: "9", count: 5_000)), Int.max)
+        for bad in [nil, "", " ", "-5", "+5", "3.5", "1e3", "abc", "30s", "Wed, 21 Oct 2026 07:28:00 GMT", "٣٠"] {
+            XCTAssertNil(RetryAfter.parse(bad), String(describing: bad))
+        }
+    }
+
+    func testTheRecordedWaitIsTheClampedOne() async {
+        let id = testBatchId(1)
+        outbox.add(id, body: sealedBatch(id))
+        transport.then(errorBody(429, "byte_budget", retryAfter: "100000"))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.retryAtMs, clock.nowMs() + 3_600_000)
+        XCTAssertEqual(outbox.current.outbox.first?.nextTryMs, clock.nowMs() + 3_600_000)
+    }
+
+    // MARK: Idempotency
+
+    /// The server stores the batch but the answer is lost: the file stays, and the next attempt sends the
+    /// same bytes with the same batch id; the server's "duplicate" 200 then removes it.
+    func testReuploadAfterALostResponseIsByteIdentical() async {
+        let id = testBatchId(7)
+        let body = sealedBatch(id)
+        outbox.add(id, body: body)
+        transport.then(.failure(.closedWithoutResponse))
+        let first = await uploader.uploadPass()
+        XCTAssertEqual(first.end, .stopped(.backoff))
+        XCTAssertEqual(outbox.file(id), body)
+
+        // Not before its next try.
+        let early = await uploader.uploadPass()
+        XCTAssertEqual(early.sent, 0)
+        clock.advance(ms: 60_000)
+        transport.then(stored(id, new: 0, status: "duplicate"))
+        let second = await uploader.uploadPass()
+        XCTAssertEqual(second.done, 1)
+        XCTAssertEqual(transport.requests.count, 2)
+        XCTAssertEqual(transport.requests[0].body, body)
+        XCTAssertEqual(transport.requests[1].body, body)
+        XCTAssertEqual(transport.requests[0].headers, transport.requests[1].headers)
+        XCTAssertFalse(outbox.fileIds.contains(id))
+        XCTAssertEqual(outbox.records.map(\.action), [.backoff, .done])
+        XCTAssertEqual(outbox.records.last?.newCount, 0)
+    }
+
+    // MARK: What is sent, and what is not
+
+    func testTheRequestOfEndpointOne() async throws {
+        let id = testBatchId(3)
+        let body = sealedBatch(id)
+        outbox.add(id, body: body)
+        transport.then(stored(id))
+        _ = await uploader.uploadPass()
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.url.absoluteString, "https://ring.example.test:27443/api/ring/v1/batches")
+        XCTAssertEqual(request.headers, [
+            "Authorization": "Bearer " + testTokenText,
+            "Content-Type": "application/vnd.cracked-oura.ring-batch",
+            "Content-Length": String(body.count),
+            "Accept": "application/json",
+        ])
+        XCTAssertEqual(request.body, body)
+        XCTAssertNil(request.url.query)
+        XCTAssertFalse(request.url.absoluteString.contains(testTokenText))
+    }
+
+    func testNoRequestForARingWithRegistrationPending() async {
+        outbox.add(testBatchId(1), serial: "SYNTHETIC0002", body: sealedBatch(testBatchId(1), serial: "SYNTHETIC0002"))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.sent, 0)
+        // Even when the outbox's own rule were broken, the uploader sends nothing for that ring.
+        outbox.ignoreRules = true
+        let again = await uploader.uploadPass()
+        XCTAssertEqual(again.sent, 0)
+        XCTAssertTrue(transport.requests.isEmpty)
+        XCTAssertTrue(outbox.records.isEmpty)
+        XCTAssertEqual(outbox.fileIds, [testBatchId(1)])
+    }
+
+    func testARegisteredRingIsSentWhileAnotherIsPending() async {
+        outbox.add(testBatchId(1), serial: "SYNTHETIC0002", body: sealedBatch(testBatchId(1), serial: "SYNTHETIC0002"))
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        outbox.ignoreRules = true
+        transport.then(stored(testBatchId(2)))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.done, 1)
+        XCTAssertEqual(transport.requests.map(\.body), [sealedBatch(testBatchId(2))])
+        XCTAssertEqual(outbox.fileIds, [testBatchId(1)])
+    }
+
+    func testNoRequestWhileTheUploadPauseIsSet() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        outbox.setUploadPause("bad_token")
+        outbox.ignoreRules = true
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.end, .paused)
+        XCTAssertTrue(transport.requests.isEmpty)
+        XCTAssertTrue(outbox.records.isEmpty)
+    }
+
+    func testOnlyWhatUploadableReturnsIsSent() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)), nextTryMs: clock.nowMs() + 1)
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        transport.then(stored(testBatchId(2)))
+        _ = await uploader.uploadPass()
+        XCTAssertEqual(transport.requests.map(\.body), [sealedBatch(testBatchId(2))])
+    }
+
+    // MARK: The pass
+
+    func testAPassContinuesAfterDoneAndRejectAndStopsOnAnythingElse() async {
+        for n in 1 ... 4 { outbox.add(testBatchId(n), body: sealedBatch(testBatchId(n))) }
+        transport.then(stored(testBatchId(1)))
+        transport.then(errorBody(400, "bad_record"))
+        transport.then(errorBody(503, "busy", retryAfter: "30"))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.sent, 3)
+        XCTAssertEqual(report.done, 1)
+        XCTAssertEqual(report.end, .stopped(.retryAfter(seconds: 30)))
+        XCTAssertEqual(report.retryAtMs, clock.nowMs() + 30_000)
+        XCTAssertEqual(outbox.records.map(\.batchId), [testBatchId(1), testBatchId(2), testBatchId(3)])
+        XCTAssertEqual(outbox.fileIds, [testBatchId(3), testBatchId(4)])
+        XCTAssertEqual(outbox.rejectedIds, [testBatchId(2)])
+    }
+
+    func testThreeRejectionsSetThePauseAndEndThePass() async {
+        for n in 1 ... 5 { outbox.add(testBatchId(n), body: sealedBatch(testBatchId(n))) }
+        for _ in 1 ... 3 { transport.then(errorBody(400, "bad_header")) }
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.sent, 3)
+        XCTAssertEqual(report.end, .paused)
+        XCTAssertEqual(outbox.current.uploadPause?.reason, "bad_header")
+        XCTAssertEqual(outbox.fileIds, [testBatchId(4), testBatchId(5)])
+    }
+
+    func testAMissingFileIsNeitherSentNorRecorded() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        outbox.removeFile(testBatchId(1))
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        transport.then(stored(testBatchId(2)))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.sent, 1)
+        XCTAssertEqual(outbox.records.map(\.batchId), [testBatchId(2)])
+        XCTAssertEqual(outbox.current.outbox.map(\.batchId), [testBatchId(1)], "the launch rule deals with it")
+    }
+
+    func testARequestTheAppCancelledIsNotRecorded() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(.failure(.cancelled))
+        let report = await uploader.uploadPass()
+        XCTAssertEqual(report.end, .cancelled)
+        XCTAssertTrue(outbox.records.isEmpty)
+        XCTAssertEqual(outbox.current.outbox.first?.nextTryMs, 0)
+    }
+
+    func testStateErrorsSendNothingMore() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        outbox.failRead = true
+        let unread = await uploader.uploadPass()
+        XCTAssertEqual(unread.end, .stateError)
+        XCTAssertTrue(transport.requests.isEmpty)
+        outbox.failRead = false
+        outbox.failRecord = true
+        transport.then(stored(testBatchId(1)))
+        let unwritten = await uploader.uploadPass()
+        XCTAssertEqual(unwritten.end, .stateError)
+        XCTAssertEqual(transport.requests.count, 1, "the second batch is not sent")
+        XCTAssertEqual(outbox.fileIds, [testBatchId(1), testBatchId(2)])
+    }
+
+    // MARK: Certificate problem
+
+    func testCertificateProblemAfterFiveTLSFailuresInARow() async {
+        let id = testBatchId(1)
+        outbox.add(id, body: sealedBatch(id))
+        let failures: [TransportFailure] = [.tls, .closedWithoutResponse, .network, .tls, .timeout, .tls]
+        for (index, failure) in failures.enumerated() {
+            transport.then(.failure(failure))
+            _ = await uploader.uploadPass()
+            clock.advance(ms: 60_000)
+            XCTAssertFalse(uploader.certificateProblem, "after \(index + 1)")
+        }
+        XCTAssertEqual(uploader.certificateFailuresInARow, 4, "network errors and timeouts neither count nor reset")
+        transport.then(.failure(.closedWithoutResponse))
+        _ = await uploader.uploadPass()
+        XCTAssertTrue(uploader.certificateProblem)
+        clock.advance(ms: 60_000)
+        transport.then(plain(500))
+        _ = await uploader.uploadPass()
+        XCTAssertFalse(uploader.certificateProblem, "any HTTP response clears it")
+        XCTAssertEqual(uploader.certificateFailuresInARow, 0)
+    }
+
+    // MARK: One pass at a time
+
+    func testPassesNeverOverlapAndASealDuringAPassRunsOneMore() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.hold()
+        transport.then(stored(testBatchId(1)))
+        let first = uploader.kick()
+        XCTAssertNotNil(first)
+        let transport = self.transport
+        await waitUntil("the first request") { transport.waiting == 1 }
+        // Two batches sealed while the request waits: one more pass, not two.
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        let second = uploader.kick()
+        XCTAssertNotNil(second)
+        XCTAssertNil(uploader.kick(), "joins the pass that is waiting")
+        outbox.add(testBatchId(3), body: sealedBatch(testBatchId(3)))
+        transport.then(stored(testBatchId(2)))
+        transport.then(stored(testBatchId(3)))
+        transport.release()
+        await first?.value
+        await second?.value
+        XCTAssertEqual(transport.maxInFlight, 1)
+        XCTAssertEqual(transport.requests.count, 3)
+        XCTAssertTrue(outbox.fileIds.isEmpty)
+        XCTAssertEqual(outbox.records.map(\.action), [.done, .done, .done])
+    }
+
+    func testSealedStartsAPass() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(stored(testBatchId(1)))
+        uploader.sealed(batchId: testBatchId(1))
+        let outbox = self.outbox
+        await waitUntil("the upload") { outbox.fileIds.isEmpty }
+    }
+
+    // MARK: Logging
+
+    func testTheLogHoldsNoTokenBodyIdOrSerial() async {
+        let ids = (1 ... 4).map(testBatchId)
+        for id in ids { outbox.add(id, body: sealedBatch(id)) }
+        transport.then(stored(ids[0]))
+        transport.then(errorBody(400, "bad_record"))
+        transport.then(plain(200, "<html>" + testTokenText + "</html>"))
+        _ = await uploader.uploadPass()
+        clock.advance(ms: 60_000)
+        transport.then(.failure(.tls))
+        _ = await uploader.uploadPass()
+        let text = log.text
+        XCTAssertFalse(text.isEmpty)
+        for secret in [testTokenText, "cor1_", "SYNTHETIC0001", hexString(sealedBatch(ids[0])).prefix(40).description]
+            + ids {
+            XCTAssertFalse(text.contains(secret), "the log holds \(secret.prefix(8))...")
+        }
+        XCTAssertTrue(text.contains("200 stored new 2"))
+        XCTAssertTrue(text.contains("400 bad_record"))
+        XCTAssertTrue(text.contains("no answer (tls)"))
+        XCTAssertTrue(log.lines.allSatisfy { $0.hasPrefix("[upload] ") })
+    }
+
+    func testTheTokenNeverPrints() {
+        XCTAssertEqual(String(describing: testToken), "DeviceToken(<redacted>)")
+        XCTAssertEqual(String(reflecting: testToken), "DeviceToken(<redacted>)")
+        var dumped = ""
+        dump(testToken, to: &dumped)
+        XCTAssertFalse(dumped.contains(testTokenText))
+        let request = HTTPRequest(method: "POST", url: URL(string: "https://h.test/x")!,
+                                  headers: ["Authorization": "Bearer " + testTokenText], body: [1, 2], timeoutSeconds: 1)
+        XCTAssertEqual(String(describing: request), "POST /x (2 bytes)")
+    }
+}
