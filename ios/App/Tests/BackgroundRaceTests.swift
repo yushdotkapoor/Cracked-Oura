@@ -55,16 +55,6 @@ final class PausingLog: Log, @unchecked Sendable {
     }
 }
 
-/// Polls until the condition holds or `seconds` pass, without failing: for "this does not happen".
-private func soon(within seconds: TimeInterval, _ condition: @Sendable () -> Bool) async -> Bool {
-    let deadline = Date() + seconds
-    while !condition() {
-        guard Date() < deadline else { return false }
-        try? await Task.sleep(nanoseconds: 1_000_000)
-    }
-    return true
-}
-
 final class BackgroundRaceTests: XCTestCase {
     /// Review finding 1: `enterPairing()` begins to wait after the arming read the gate and before it armed.
     /// The connect may be armed, but it must not stay armed: it never counts as newly armed while waiting.
@@ -148,6 +138,7 @@ final class BackgroundRaceTests: XCTestCase {
         let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
         let id = BackgroundLinksTests.ringA
+        let transport = links.transport(serial: "RINGA", peripheralId: id)
         links.arm(serial: "RINGA", peripheralId: id)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
@@ -155,10 +146,13 @@ final class BackgroundRaceTests: XCTestCase {
         links.cancel(serial: "RINGA")
         links.arm(serial: "RINGA", peripheralId: id)
         XCTAssertEqual(links.pending, ["RINGA"])
-        // Give a re-arm that does not wait the time to find the link busy.
-        _ = await soon(within: 0.2) { log.all.contains { $0.contains("busy") } }
+        await waitUntil("the re-arm to wait for the old pending connect to end") {
+            transport.waitingForPendingConnects == 1
+        }
+        XCTAssertEqual(driver.starts.count, 1, "the re-arm has not connected before the old one ended")
         log.resume.signal()
         await waitUntil("the second attempt") { driver.starts.count == 2 }
+        XCTAssertEqual(transport.waitingForPendingConnects, 0)
         XCTAssertEqual(driver.cancels, 1, "the old link was ended first, and only it")
         XCTAssertEqual(links.pending, ["RINGA"])
         XCTAssertFalse(log.all.contains { $0.contains("busy") })
@@ -202,10 +196,13 @@ final class BackgroundRaceTests: XCTestCase {
             while !finished.isSet && driver.starts.count < 2 { await Task.yield() }
             if driver.starts.count >= 2 { driver.emit(.ready(peripheralId: peripheral)) }
         }
-        try await Task.sleep(nanoseconds: 30_000_000)
+        await waitUntil("the wizard to wait for the old pending connect to end") {
+            transport.waitingForPendingConnects == 1
+        }
+        XCTAssertEqual(driver.starts.count, 1, "the wizard has not connected before the old one ended")
         log.resume.signal()
-        let result = await wizard.value
-        await responder.value
+        let result = try await value(of: wizard, "the wizard's connection")
+        try await value(of: responder)
         if case .ran(true) = result {} else {
             XCTFail("wizard got \(result); driver starts=\(driver.starts.count); R13 shows this as a tap-Retry error")
         }
@@ -219,15 +216,18 @@ final class BackgroundRaceTests: XCTestCase {
     func testAnOwnersWaitForAStaleCleanupIsBoundedAtThirtySeconds() async throws {
         let (log, driver, clock, links, transport) = try await staleLinkStillUp()
         let wizard = Task { try await transport.connect() }
-        await waitUntil("the wizard to wait for the cleanup") { clock.sleeping == 1 }
+        await waitUntil("the wizard to wait for the cleanup, its bound set") {
+            transport.waitingForPendingConnects == 1 && clock.sleeping == 1
+        }
         clock.set(clock.nowMs() + LinkedTransport.cleanupWaitMs - 1)
-        let early = await soon(within: 0.05) { clock.sleeping == 0 }
-        XCTAssertFalse(early, "still waiting 1 ms before the bound")
+        XCTAssertEqual(clock.sleeping, 1, "1 ms before the bound its timer has not fired")
+        XCTAssertEqual(transport.waitingForPendingConnects, 1, "and the wizard still waits")
         clock.set(clock.nowMs() + 1)
         do {
             try await value(of: wizard)
             XCTFail("the wizard connected while the old link held the central")
         } catch BLEError.busy {}
+        XCTAssertEqual(transport.waitingForPendingConnects, 0)
         XCTAssertEqual(driver.starts.count, 1, "no second attempt")
         log.resume.signal()
         await waitUntil("the old pending connect's cleanup") { log.all.contains("background: stale connect ended") }
@@ -238,12 +238,15 @@ final class BackgroundRaceTests: XCTestCase {
     func testAnOwnersWaitForAStaleCleanupEndsWhenItIsCancelled() async throws {
         let (log, driver, clock, _, transport) = try await staleLinkStillUp()
         let wizard = Task { try await transport.connect() }
-        await waitUntil("the wizard to wait for the cleanup") { clock.sleeping == 1 }
+        await waitUntil("the wizard to wait for the cleanup, its bound set") {
+            transport.waitingForPendingConnects == 1 && clock.sleeping == 1
+        }
         wizard.cancel()
         do {
             try await value(of: wizard)
             XCTFail("connected")
         } catch is CancellationError {}
+        XCTAssertEqual(transport.waitingForPendingConnects, 0)
         XCTAssertEqual(clock.sleeping, 0, "the bound's timer was let go")
         XCTAssertEqual(driver.starts.count, 1)
         log.resume.signal()

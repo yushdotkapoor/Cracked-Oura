@@ -511,9 +511,14 @@ final class BackgroundCoordinatorTests: XCTestCase {
         try w.addRing("RINGA")
         let order = CallList()
         let calls = await FakeTaskCalls(order: order)
+        let asked = Flag()
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
-            sessions: { _ in OrderedSession(order: order) }, runTime: { await RunTime.begin(calls) },
+            sessions: { _ in OrderedSession(order: order) },
+            runTime: {
+                asked.set()
+                return await RunTime.begin(calls)
+            },
             retryPending: { serial in order.add("retry \(serial)") }, wake: w.timers.wake)
         w.links.coordinator = coordinator
         coordinator.start()
@@ -525,8 +530,10 @@ final class BackgroundCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(mainBusy.wait(timeout: .now() + 5), .success)
         w.links.seen("RINGA")
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(order.all, [], "nothing runs before the background task has begun")
+        await waitUntil("the session to ask for its background task") { asked.isSet }
+        // An absence, so a bounded look: a session that did not wait for the main actor starts within it.
+        let early = await soon(within: 0.5) { !order.all.isEmpty }
+        XCTAssertFalse(early, "nothing runs before the background task has begun: \(order.all)")
         freeMain.signal()
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "end 1"])

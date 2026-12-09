@@ -71,7 +71,8 @@ final class BackgroundLinksTests: XCTestCase {
         s.links.cancel(serial: "RINGA")
         XCTAssertEqual(s.links.pending, [], "at once")
         await waitUntil("the driver to let go") { s.driver.cancels == 1 }
-        try await Task.sleep(nanoseconds: 20_000_000)
+        let transport = s.links.transport(serial: "RINGA", peripheralId: Self.ringA)
+        await waitUntil("the cancelled pending connect to end") { transport.pendingConnectsRunning == 0 }
         XCTAssertEqual(s.coordinator.debugCounters.failedConnects, 0)
         XCTAssertEqual(try s.world.ring("RINGA").retryStep, 0)
     }
@@ -138,8 +139,7 @@ final class BackgroundLinksTests: XCTestCase {
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
         try await transport.connect()   // the session takes the armed link
         XCTAssertEqual(transport.current, .taken)
-        links.cancel(serial: "RINGA")
-        try await Task.sleep(nanoseconds: 20_000_000)
+        links.cancel(serial: "RINGA")   // synchronous: nothing of it runs later
         XCTAssertEqual(transport.current, .taken)
         XCTAssertEqual(links.connected, ["RINGA"])
         XCTAssertEqual(driver.cancels, 0, "the taken link was not ended")
@@ -170,8 +170,7 @@ final class BackgroundLinksTests: XCTestCase {
         await waitUntil("the next attempt") { driver.starts.count == 2 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the next link to be up") { links.connected == ["RINGA"] }
-        driver.emit(.disconnected, attempt: driver.starts[0].attempt)   // a late event of the old link
-        try await Task.sleep(nanoseconds: 20_000_000)
+        driver.emit(.disconnected, attempt: driver.starts[0].attempt)   // a late event of the old link, routed at once
         XCTAssertEqual(links.connected, ["RINGA"], "the old link's end left the new one")
         XCTAssertEqual(transport.current, .armed)
     }

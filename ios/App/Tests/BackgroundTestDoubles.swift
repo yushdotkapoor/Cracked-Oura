@@ -413,3 +413,14 @@ final class ObserverCount: @unchecked Sendable {
     var calls: [Bool] { lock.withLock { _calls } }
     func add(_ active: Bool) { lock.withLock { _calls.append(active) } }
 }
+
+/// Polls until the condition holds or `seconds` pass, without failing: for a bounded look at "this does not
+/// happen", whose result the caller asserts.
+func soon(within seconds: TimeInterval, _ condition: @Sendable () -> Bool) async -> Bool {
+    let deadline = Date() + seconds
+    while !condition() {
+        guard Date() < deadline else { return false }
+        try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+    return true
+}

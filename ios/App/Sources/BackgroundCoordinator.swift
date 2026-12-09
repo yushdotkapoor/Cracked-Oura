@@ -356,7 +356,15 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     private var link = 0
     /// The base's attempt that made the link of `.armed` and `.taken`: the link is up while it is current.
     private var attempt: UInt64 = 0
-    /// The latest pending connect. The next one waits for it, so that it never finds that one's link busy.
+    /// Pending connects made, and how many have ended. They end in the order they were made: each waits for
+    /// the one before it to end, so that it never finds that one's link busy.
+    private var armsMade = 0
+    private var armsEnded = 0
+    /// Connects waiting until `armsEnded` reaches `upTo`, by id; and ids given up on before they waited.
+    private var waiters: [Int: (upTo: Int, wake: CheckedContinuation<Bool, Never>)] = [:]
+    private var lastWaiter = 0
+    private var givenUp: Set<Int> = []
+    /// The latest pending connect, cancelled with it (`BLETransport`'s cancel handler ends its attempt).
     private var armTask: Task<Void, Never>?
 
     init(base: BLETransport, log: Log, clock: RingClock) {
@@ -366,6 +374,13 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     }
 
     var current: Phase { lock.withLock { settled() } }
+
+    /// How many connects wait now for earlier pending connects to end: the tests' signal that a connect has
+    /// reached that wait.
+    var waitingForPendingConnects: Int { lock.withLock { waiters.count } }
+
+    /// Pending connects that have not ended yet.
+    var pendingConnectsRunning: Int { lock.withLock { armsMade - armsEnded } }
 
     /// Under the lock: the phase, where a link that was lost counts as gone, also when its owner does not
     /// call `disconnect()` after it (the wizard after a lost link).
@@ -382,38 +397,45 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
             guard settled() == .idle else { return }
             phase = .pending
             link += 1
-            let mine = link, before = armTask
+            armsMade += 1
+            let mine = link, ticket = armsMade
             armTask = Task {
-                await before?.value
-                let made: UInt64
-                do {
-                    made = try await base.connectAttempt()
-                } catch {
-                    let ours: Bool = lock.withLock {
-                        guard link == mine else { return false }
-                        phase = .idle
-                        return true
-                    }
-                    guard ours else { return }
-                    switch error {
-                    case BLEError.busy: log.note("background", "connect not armed: the link is busy")
-                    case BLEError.bluetoothUnavailable: log.note("background", "connect not armed: Bluetooth is off")
-                    default: failed()
-                    }
-                    return
-                }
-                let ours: Bool = lock.withLock {
-                    guard link == mine else { return false }
-                    phase = .armed
-                    attempt = made
-                    return true
-                }
-                if ours { return ready() }
-                // Cancelled while the connect was completing: end that attempt, never a later link.
-                base.disconnect(attempt: made)
-                log.note("background", "stale connect ended")
+                _ = await armsEnd(upTo: ticket - 1, as: newWaiter())
+                await connectPending(mine, ready: ready, failed: failed)
+                endArm(ticket)
             }
         }
+    }
+
+    /// The pending connect of link `mine`.
+    private func connectPending(_ mine: Int, ready: @Sendable () -> Void, failed: @Sendable () -> Void) async {
+        let made: UInt64
+        do {
+            made = try await base.connectAttempt()
+        } catch {
+            let ours: Bool = lock.withLock {
+                guard link == mine else { return false }
+                phase = .idle
+                return true
+            }
+            guard ours else { return }
+            switch error {
+            case BLEError.busy: log.note("background", "connect not armed: the link is busy")
+            case BLEError.bluetoothUnavailable: log.note("background", "connect not armed: Bluetooth is off")
+            default: failed()
+            }
+            return
+        }
+        let ours: Bool = lock.withLock {
+            guard link == mine else { return false }
+            phase = .armed
+            attempt = made
+            return true
+        }
+        if ours { return ready() }
+        // Cancelled while the connect was completing: end that attempt, never a later link.
+        base.disconnect(attempt: made)
+        log.note("background", "stale connect ended")
     }
 
     /// Cancels the pending connect, or ends the connection it made that nobody took, before it returns.
@@ -447,9 +469,10 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
             made = try await base.connectAttempt()
         } catch BLEError.busy {
             // A pending connect cancelled as it completed may still hold its link (the gate's cancel came
-            // first): wait, bounded, for its cleanup, then try once more (WP6d delta review).
-            guard let cleanup = lock.withLock({ phase == .pending ? nil : armTask }),
-                  await finished(cleanup, withinMs: Self.cleanupWaitMs) else {
+            // first): wait, bounded, for the pending connects made so far to end, then try once more (WP6d
+            // delta review). A live pending connect is not waited for.
+            let upTo: Int? = lock.withLock { phase == .pending ? nil : armsMade }
+            guard let upTo, await armsEnd(upTo: upTo, withinMs: Self.cleanupWaitMs) else {
                 try Task.checkCancellation()
                 throw BLEError.busy
             }
@@ -462,21 +485,61 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
         }
     }
 
-    /// True once `task` has finished; false when `ms` passed first on the clock, or the caller was
-    /// cancelled (`withConnection`'s connect timeout).
-    private func finished(_ task: Task<Void, Never>, withinMs ms: UInt64) async -> Bool {
-        let first = FirstOf()
+    // MARK: Waiting for pending connects to end
+
+    private func newWaiter() -> Int {
+        lock.withLock {
+            lastWaiter += 1
+            return lastWaiter
+        }
+    }
+
+    /// Waits until the first `count` pending connects have ended (true), or until `giveUp(id)` (false).
+    private func armsEnd(upTo count: Int, as id: Int) async -> Bool {
+        await withCheckedContinuation { (wake: CheckedContinuation<Bool, Never>) in
+            let now: Bool? = lock.withLock {
+                if armsEnded >= count { return true }
+                if givenUp.remove(id) != nil { return false }
+                waiters[id] = (count, wake)
+                return nil
+            }
+            if let now { wake.resume(returning: now) }
+        }
+    }
+
+    /// The same, but false once `ms` have passed on the clock or the caller is cancelled (`withConnection`'s
+    /// connect timeout).
+    private func armsEnd(upTo count: Int, withinMs ms: UInt64) async -> Bool {
+        let id = newWaiter()
         let timer = Task { [clock] in
             await clock.sleep(ms: ms)
-            first.settle(false)
+            giveUp(id)
         }
-        Task {
-            await task.value
-            first.settle(true)
-        }
-        let done = await withTaskCancellationHandler { await first.value } onCancel: { first.settle(false) }
+        let ended = await withTaskCancellationHandler { await armsEnd(upTo: count, as: id) } onCancel: { giveUp(id) }
         timer.cancel()
-        return done
+        await timer.value
+        lock.withLock { _ = givenUp.remove(id) }   // the timer's give-up after the end
+        return ended
+    }
+
+    private func giveUp(_ id: Int) {
+        let wake: CheckedContinuation<Bool, Never>? = lock.withLock {
+            if let waiter = waiters.removeValue(forKey: id) { return waiter.wake }
+            givenUp.insert(id)
+            return nil
+        }
+        wake?.resume(returning: false)
+    }
+
+    /// Pending connect `ticket` has ended: wakes the connects that waited for it.
+    private func endArm(_ ticket: Int) {
+        let woken: [CheckedContinuation<Bool, Never>] = lock.withLock {
+            armsEnded = ticket
+            let due = waiters.filter { $0.value.upTo <= ticket }
+            for id in due.keys { waiters[id] = nil }
+            return due.values.map(\.wake)
+        }
+        woken.forEach { $0.resume(returning: true) }
     }
 
     /// The owner's: ends whatever the base holds, a connect still pending included (`withConnection`'s
@@ -494,35 +557,6 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     public func notifications() -> AsyncStream<[UInt8]> { base.notifications() }
 
     public var lastAttErrorWasInsufficientSecurity: Bool { base.lastAttErrorWasInsufficientSecurity }
-}
-
-/// The first of several answers, kept once.
-private final class FirstOf: @unchecked Sendable {
-    private let lock = NSLock()
-    private var answer: Bool?
-    private var waiter: CheckedContinuation<Bool, Never>?
-
-    func settle(_ value: Bool) {
-        let waiting: CheckedContinuation<Bool, Never>? = lock.withLock {
-            guard answer == nil else { return nil }
-            answer = value
-            defer { waiter = nil }
-            return waiter
-        }
-        waiting?.resume(returning: value)
-    }
-
-    var value: Bool {
-        get async {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                let known: Bool? = lock.withLock {
-                    if answer == nil { waiter = continuation }
-                    return answer
-                }
-                if let known { continuation.resume(returning: known) }
-            }
-        }
-    }
 }
 
 /// `RingLinks` over the app's `BLECentral`: one `LinkedTransport` per ring (a14 G-4), the same one the
