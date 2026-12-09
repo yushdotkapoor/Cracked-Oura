@@ -6,7 +6,9 @@
 //   - no background session calls its transport while the gate is set (a14 G-5, a15 G-5);
 //   - the wizard and its R16 engine call their transport only while the gate is set (ruling S2);
 //   - when the wizard or its R16 engine connects, no other session holds a link to either ring;
-//   - no ring sees a connect while it is connected or connecting, and each connection has one reader.
+//   - no ring sees a connect while it is connected or connecting, and each connection has one reader;
+//   - a17 rule 8, review m6: when a background session calls its transport during a run of the wizard before
+//     that run's gate is set (the wizard waits for it), the waiting page was shown before the gate is set.
 //
 // Each seed must end with the wizard finished. Across the seeds every interleaving of interest must occur.
 
@@ -40,6 +42,13 @@ final class WizardInterleaving: @unchecked Sendable {
     var outcomes: [PairingOutcome] = []
     var backgroundOutcomes: [String: [SessionOutcome]] = ["A": [], "W": []]
     var waited = 0
+    /// Within the current call of `run`: a background transport call before the gate was set, the waiting
+    /// page, the gate set; and how many runs showed the waiting page.
+    var inRun = false
+    var backgroundBeforeGate = false
+    var waitingPageShown = false
+    var gateSetInRun = false
+    var waitingPages = 0
     var driverDone = false
     /// Phone time from the start to the owner's last action.
     var durationMs: UInt64 = 0
@@ -56,6 +65,7 @@ final class WizardInterleaving: @unchecked Sendable {
     func coverage() -> [String: Int] {
         var out: [String: Int] = [
             "the wizard waited for a running session": waited,
+            "the waiting page was shown": waitingPages,
             "Retry of R16": outcomes.filter { if case .stopped(.r16, _) = $0 { return true }; return false }.count,
             "a background session of W ran": backgroundOutcomes["W"]!.filter { $0 == .ok }.count,
             "a background session of A ran": backgroundOutcomes["A"]!.filter { $0 == .ok }.count,
@@ -91,6 +101,20 @@ final class WizardInterleaving: @unchecked Sendable {
         transportW.onCall = { [unowned self] tag, what in background(tag, what) }
         w.wizardTransport.onCall = { [unowned self] tag, what in wizard(tag, what) }
         w.engineTransport.onCall = { [unowned self] tag, what in wizard(tag, what) }
+        let baseShow = w.owner.onShow
+        w.owner.onShow = { [unowned self] step in
+            baseShow?(step)
+            guard inRun, w.owner.pages.last?.message == PairingFlow.finishingSyncText else { return }
+            waitingPageShown = true
+            waitingPages += 1
+        }
+        w.gate.addObserver { [unowned self] active in
+            guard active, inRun else { return }
+            gateSetInRun = true
+            if backgroundBeforeGate && !waitingPageShown {
+                violations.append("the wizard waited for a session with no waiting page: \(context)")
+            }
+        }
 
         // The app: background sessions of A and W at random moments until the wizard is done.
         w.detach { [self] in
@@ -108,7 +132,9 @@ final class WizardInterleaving: @unchecked Sendable {
             await w.sim.clock.sleep(ms: UInt64(rng.int(0 ... 20_000)))
             for _ in 0 ..< 80 {
                 if w.gate.sessionRunning(serial: Self.serialA) || w.gate.sessionRunning(serial: serial) { waited += 1 }
+                (inRun, backgroundBeforeGate, waitingPageShown, gateSetInRun) = (true, false, false, false)
                 let outcome = await flow.run(serial: serial)
+                inRun = false
                 outcomes.append(outcome)
                 if outcome == .finished { break }
                 switch outcome {
@@ -155,6 +181,7 @@ final class WizardInterleaving: @unchecked Sendable {
 
     private func background(_ tag: String, _ what: String) {
         if w.gate.pairingActive { violations.append("\(tag) \(what) while the gate is set: \(context)") }
+        if inRun && !gateSetInRun { backgroundBeforeGate = true }
     }
 
     private func wizard(_ tag: String, _ what: String) {

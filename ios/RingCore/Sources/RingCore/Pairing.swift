@@ -41,7 +41,8 @@
 // `gate.leavePairing()` on every exit, and at once after R16's session, before R17's page or the "Retry"
 // page (amendment 15 G-5). It leaves only a gate its own call set. One wizard runs at a time in the
 // process, whatever the number of `PairingFlow` values, so no wizard can clear another's gate. While
-// `enterPairing()` waits the owner sees `finishingSyncText`; if the owner left that page (the app cancelled `run`'s task) `run` exits as soon
+// `enterPairing()` waits the owner sees `finishingSyncText`, decided from the gate's own state once the
+// call's request is in; if the owner left that page (the app cancelled `run`'s task) `run` exits as soon
 // as `enterPairing()` returns, leaving the gate only if that call set it (amendment 17 rule 8 as amendment
 // 19 changed it: with WP5b's withdrawal the call sets nothing, and `run` calls no `leavePairing()`). A
 // "Retry" of R16 is a new call of `run`, which again awaits `enterPairing()` first and then runs only R16.
@@ -114,6 +115,9 @@ public final class PairingFlow: @unchecked Sendable {
     static let holdMs: UInt64 = 30_000
     /// R14: the quiet window after `12 09` (v3 G "Replies used below").
     static let clockSettleMs: UInt64 = 1_000
+    /// Not in the design: how often the wizard looks at the gate until `enterPairing()` has either set it or
+    /// is seen waiting for a session (the waiting page, amendment 17 rule 8).
+    static let gateLookMs: UInt64 = 50
     /// P1 and R1: `backup.last_ok_at_ms` under 48 hours old.
     static let backupMaxAgeMs: UInt64 = 48 * 3_600_000
     /// `retryPending` gives up after 10 s (C3-G4).
@@ -1324,13 +1328,39 @@ public final class PairingFlow: @unchecked Sendable {
 
     // MARK: The gate (amendment 17 G-5 rule 8, amendment 19)
 
-    /// Awaits `gate.enterPairing()`, showing `finishingSyncText` when a session runs. True when this call
-    /// set the gate: the gate was clear before it and is set after it. WP5b's fix is to report this itself.
+    /// Awaits `gate.enterPairing()`, showing `finishingSyncText` while it waits. True when this call set the
+    /// gate: the gate was clear before it and is set after it. WP5b's fix is to report this itself.
     private func enterGate() async -> Bool {
         let wasSet = gate.pairingActive
-        if sessionRunning() { await owner.show(step: .p1, message: Self.finishingSyncText) }
+        async let watched: Void = showWhileWaiting()
         await gate.enterPairing()
+        await watched
         return !wasSet && gate.pairingActive
+    }
+
+    /// The waiting page, decided from the gate's own state while `enterPairing()` runs beside this (review m6):
+    /// a check made before the call let a session start between the check and the call's request, so the
+    /// call waited with no page. Once the request is in no background session starts, so the call either
+    /// sets the gate (no page) or waits for a session that runs (the page). Until one of the two is seen this
+    /// looks again: first after a yield, then every `gateLookMs`. A session seen before the request is in
+    /// also shows the page (the call waits for it unless it ends first). Stops looking when the task is
+    /// cancelled (the owner left). WP5b's `pairingWaits` replaces the session test at the merge.
+    private func showWhileWaiting() async {
+        let serials = (try? state.read().rings.keys).map(Array.init) ?? []
+        var looks = 0
+        while !Task.isCancelled {
+            if serials.contains(where: { gate.sessionRunning(serial: $0) }) {
+                await owner.show(step: .p1, message: Self.finishingSyncText)
+                return
+            }
+            if gate.pairingActive { return }
+            looks += 1
+            if looks == 1 {
+                await Task.yield()
+            } else {
+                await clock.sleep(ms: Self.gateLookMs)
+            }
+        }
     }
 
     /// Leaves the gate if this run's call set it and it was not left yet, once.
@@ -1342,12 +1372,6 @@ public final class PairingFlow: @unchecked Sendable {
         guard mine else { return }
         gate.leavePairing()
         log.note("pairing", "left the gate")
-    }
-
-    /// A session runs for a ring this app knows: `enterPairing()` will wait for it.
-    private func sessionRunning() -> Bool {
-        guard let s = try? state.read() else { return false }
-        return s.rings.keys.contains { gate.sessionRunning(serial: $0) }
     }
 
     // MARK: Helpers
