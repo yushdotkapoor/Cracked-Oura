@@ -560,7 +560,7 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
 /// The app around one wizard: state, keys, server, owner, ring, gate, drain engine and `PairingFlow`. A
 /// "process" (store, gate, engine, flow and the Sim) can be killed and launched again; files, Keychain,
 /// server, ring and owner survive.
-final class PairingWorld {
+final class PairingWorld: @unchecked Sendable {   // every task runs on the test thread
     static let start: UInt64 = 1_800_000_000_000
     let serial = "RING0001"
     let peripheralId = "PERIPHERAL-1"
