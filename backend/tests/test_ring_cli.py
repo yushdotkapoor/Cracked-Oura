@@ -362,6 +362,54 @@ def test_set_cutover_without_the_typed_serial_changes_nothing(env, capsys, monke
     r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, NEW_START, "--force", lines=[answer])
     assert r.code == (130 if answer is None else 1)
     assert snapshot() == before
+    assert "is requested" not in r.out + r.err                           # no re-decode is said to be requested
+
+
+# The re-decode is requested by the change itself, so it is said only once the change is made.
+REDECODE_RUNS = {"set-cutover": ("ring", "set-cutover", SERIAL, NEW_START, "--force"),
+                 "end-ownership": ("ring", "end-ownership", SERIAL)}
+
+
+@pytest.mark.parametrize("command", sorted(REDECODE_RUNS))
+def test_the_re_decode_line_comes_only_after_the_confirmation(env, capsys, monkeypatch, command):
+    registered()
+    before = snapshot()
+    r = run(capsys, monkeypatch, *REDECODE_RUNS[command], lines=["no"])
+    assert r.code == 1 and snapshot() == before and "is requested" not in r.out + r.err
+    r = run(capsys, monkeypatch, *REDECODE_RUNS[command], lines=[SERIAL])
+    assert r.code == 0, r.err
+    assert "is requested" not in r.before_prompt[0]
+    assert "is requested and the failed chunks are cleared" in r.out[len(r.before_prompt[0]):]
+
+
+class _Pipe:
+    """stdout to a pipe or a file: what is written reaches `log` only when it is flushed."""
+
+    def __init__(self, log):
+        self.log, self.held = log, []
+
+    def write(self, text):
+        self.held.append(text)
+        return len(text)
+
+    def flush(self):
+        self.log.append("".join(self.held))
+        self.held.clear()
+
+
+@pytest.mark.parametrize("command, shown", [("set-cutover", "its start moves from"),
+                                            ("end-ownership", "its ownership ends at")])
+def test_what_the_owner_confirms_reaches_a_pipe_before_the_typed_serial_prompt(env, monkeypatch, command, shown):
+    """a1 D2-3 with stdout and stderr to one pipe (`2>&1 | tee log`): the facts come before the prompt."""
+    registered()
+    log, seen = [], []
+    monkeypatch.setattr(sys, "stdout", _Pipe(log))
+    monkeypatch.setattr(sys, "stderr", types.SimpleNamespace(write=log.append, flush=lambda: None))
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(
+        readline=lambda *a: seen.append("".join(log)) or SERIAL + "\n"))
+    assert cli.main(list(REDECODE_RUNS[command])) == 0
+    assert len(seen) == 1
+    assert shown in seen[0] and seen[0].index(shown) < seen[0].index("Type the serial")
 
 
 def test_set_cutover_checks_everything_again_when_it_applies_the_change(env, capsys, monkeypatch):
@@ -627,6 +675,14 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
             "start if they should stay Oura's.") in out
     assert ("The ring's start was moved later so that it does not overlap readings imported from Oura. To move it "
             f"earlier, run `cli ring set-cutover {SERIAL} <time> --force --allow-overlap`.") in out
+
+
+def test_status_gives_the_set_cutover_hint_for_one_record_outside_the_interval(env, capsys, monkeypatch):
+    ring_id = registered()
+    with tx() as conn:
+        conn.execute("UPDATE ring_decode_state SET outside_interval_records = 1 WHERE ring_id = ?", (ring_id,))
+    out = status_run(capsys, monkeypatch)
+    assert f"move the start with `cli ring set-cutover {SERIAL} <time> --force`." in out
 
 
 def test_status_shows_the_volume_warning(env, capsys, monkeypatch):
@@ -939,6 +995,23 @@ def test_post_refuses_a_large_body(app, client, kept):
     assert kept.state.imported == []
 
 
+def test_post_refuses_a_large_body_sent_without_its_length(app, client, kept):
+    """A chunked body has no Content-Length: the cap applies while it is read."""
+    kept.keep(EXPORT_A)
+    before = kept.files()
+
+    def chunks():
+        yield b'{"sha256": "'
+        for _ in range(5):
+            yield b"a" * 1000
+        yield b'"}'
+
+    res = client.post(RETRY, content=chunks(), headers={"Content-Type": "application/json"})
+    assert "content-length" not in res.request.headers and res.request.headers["transfer-encoding"] == "chunked"
+    assert res.status_code == 413 and res.json() == {"detail": "The request body is too large."}
+    assert kept.state.imported == [] and kept.files() == before
+
+
 def test_the_retry_routes_declare_no_body_model():
     """No body model, so FastAPI cannot answer 422 with the request in it."""
     found = {(m, r.path): r for r in api_routes.router.routes if getattr(r, "path", None) == RETRY for m in r.methods}
@@ -996,10 +1069,14 @@ def test_import_retry_lists_the_kept_copies(served, capsys, monkeypatch):
     kept.keep(EXPORT_A)
     kept.clock.now += HOUR
     kept.keep(EXPORT_B)
+    monkeypatch.setattr(cli, "_now_ms", lambda: kept.clock.now + HOUR)
     code, out, err = retry_cli(capsys, monkeypatch, "--url", served.url)
     assert code == 0, err
     assert SHA_A in out and SHA_B in out
     assert "superseded" in out and "may be retried" in out and "--newest" in out
+    # X D-1: each copy's age, not only the time it was made.
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "(2 hours ago)" in lines[SHA_A] and "(1 hour ago)" in lines[SHA_B]
     assert kept.state.imported == []
 
 
@@ -1140,17 +1217,94 @@ def test_import_retry_refuses_an_address_it_would_leak_credentials_to(kept, caps
     assert kept.state.imported == []
 
 
-def test_import_retry_default_address_follows_the_services_settings(monkeypatch):
+def _install_unit(home: Path, port: int) -> Path:
+    """The repository's unit template, installed as deploy/update-live.sh installs it, listening on `port`."""
+    unit = home / ".config" / "systemd" / "user" / "cracked-oura.service"
+    unit.parent.mkdir(parents=True)
+    template = (REPO_ROOT / "deploy" / "systemd" / "cracked-oura.service").read_text()
+    assert template.count("\nEnvironment=CRACKED_OURA_PORT=27419\n") == 1
+    unit.write_text(template.replace("@REPO@", str(REPO_ROOT)).replace("_PORT=27419", f"_PORT={port}"))
+    return unit
+
+
+@pytest.fixture
+def no_address_settings(tmp_path, monkeypatch):
+    """A home with no unit file and no CRACKED_OURA_HOST or CRACKED_OURA_PORT in the environment."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CRACKED_OURA_HOST", raising=False)
     monkeypatch.delenv("CRACKED_OURA_PORT", raising=False)
-    assert cli._service_url(None) == "http://127.0.0.1:8000"         # api/main.py's defaults
-    monkeypatch.setenv("CRACKED_OURA_PORT", "27419")
-    assert cli._service_url(None) == "http://127.0.0.1:27419"
+    return home
+
+
+def test_import_retry_default_address_follows_the_services_settings(no_address_settings, monkeypatch):
+    assert cli._default_service_url() == ("http://127.0.0.1:8000", "the built-in default")   # api/main.py's
+    unit = _install_unit(no_address_settings, 27419)
+    assert cli._default_service_url() == ("http://127.0.0.1:27419", str(unit))   # the deployed service's own
+    monkeypatch.setenv("CRACKED_OURA_PORT", "27420")
+    assert cli._default_service_url() == ("http://127.0.0.1:27420",
+                                          f"the host from {unit}, the port from the environment")
     monkeypatch.setenv("CRACKED_OURA_HOST", "0.0.0.0")
-    assert cli._service_url(None) == "http://127.0.0.1:27419"
+    assert cli._default_service_url() == ("http://127.0.0.1:27420", "the environment")
     monkeypatch.setenv("CRACKED_OURA_HOST", "::1")
-    assert cli._service_url(None) == "http://[::1]:27419"
+    assert cli._default_service_url() == ("http://[::1]:27420", "the environment")
     assert cli._service_url("https://oura.example:8443/") == "https://oura.example:8443"
+
+
+def test_import_retry_without_url_reaches_the_service_its_unit_names(served, no_address_settings, capsys,
+                                                                     monkeypatch):
+    """Y D-1 point 6: with no --url the owner's shell (no CRACKED_OURA_PORT) still reaches the deployed service."""
+    unit = _install_unit(no_address_settings, int(served.url.rsplit(":", 1)[1]))
+    served.kept.keep(EXPORT_A)
+    code, out, err = retry_cli(capsys, monkeypatch)
+    assert code == 0, err
+    assert SHA_A in out
+    assert f"The service at {served.url} (the address from {unit}; --url names another)." in err
+
+
+class _NotCrackedOura(http.server.BaseHTTPRequestHandler):
+    """Answers every request with `answer` (status, body) and records the requests it gets."""
+
+    answer = (200, b"{}")
+    seen: list = []
+
+    def do_GET(self):
+        self.seen.append((self.command, self.path, dict(self.headers)))
+        status, body = self.answer
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("answer", [(200, b'{"status": "ok"}'), (200, b'{"ok": false}'), (200, b"ok"),
+                                    (404, b'{"ok": true}')])
+def test_import_retry_gives_no_password_to_a_listener_that_is_not_cracked_oura(capsys, monkeypatch, answer):
+    import getpass
+
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    asked = []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": asked.append(prompt) or PASSWORD)
+    handler = type("H", (_NotCrackedOura,), {"answer": answer, "seen": []})
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        code, out, err = retry_cli(capsys, monkeypatch, "--newest", "--url", url)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert code == 1 and "not as Cracked Oura does" in err and "Nothing was imported" in err
+    assert asked == []                                                # the password was never asked for
+    assert [(m, p) for m, p, _ in handler.seen] == [("GET", "/api/health")]
+    assert PASSWORD not in repr(handler.seen)
 
 
 class _Redirecting(http.server.BaseHTTPRequestHandler):
