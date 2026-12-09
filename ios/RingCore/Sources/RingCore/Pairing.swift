@@ -231,8 +231,10 @@ public final class PairingFlow: @unchecked Sendable {
     /// After `.withdrawn` (the owner left that page) it returns `.stopped(at: .syncWait, …)` with no
     /// `leavePairing()` and nothing sent; after `.entered` it calls `leavePairing()` exactly once, on every
     /// exit path (rule 8, amendment 23 §2). Once its task is cancelled after the grant it shows, persists and
-    /// writes nothing more and returns `.stopped(at:, reason: interruptedText)` at the last step it showed
-    /// (A28 §7.10). A call while a wizard runs in this process, on this `PairingFlow` or another, returns at
+    /// writes nothing more and returns `.stopped(at:, reason: interruptedText)` at the last step it showed, on
+    /// every path but a finished one (A28 §7.10). What a ring reply that arrived first decided stays persisted
+    /// (a latch, the no-result count); the next run reads it from there. A call while a wizard runs in this
+    /// process, on this `PairingFlow` or another, returns at
     /// once and leaves the gate as it found it.
     public func run(serial: String) async -> PairingOutcome {
         guard Self.slot.take() else { return .stopped(at: .p1, reason: "The pairing wizard is already running.") }
@@ -260,8 +262,9 @@ public final class PairingFlow: @unchecked Sendable {
             await leaveConnection(linkClosed: false)
             outcome = .stopped(at: .p1, reason: Self.saveFailedText)
         }
-        // A stop that a cancel caused on its way (a lost reply, say) is the cancel's stop.
-        if Task.isCancelled, case .stopped = outcome { outcome = interrupted.outcome }
+        // After a cancel every outcome but `.finished` is the cancel's stop (a lost reply, say, or a latch a reply
+        // set just before it, which stays persisted).
+        if Task.isCancelled, outcome != .finished { outcome = interrupted.outcome }
         if outcome != .finished { log.note("pairing", "ended: \(Self.describe(outcome))") }
         return outcome
     }

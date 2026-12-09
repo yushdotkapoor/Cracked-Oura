@@ -1,35 +1,51 @@
 // A cancel of `run`'s task that lands right after a ring reply the wizard must still act on: an unusable nonce
 // reply counts (A26 §1, A28 §6.2), and a result other than 00 latches (A28 §4). The cancel is fired from the log
 // note the wizard writes on that reply: after the reply arrived, before the wizard acted on it, which is the
-// owner's tap landing in that window on a device. Ported from the WP5c reviewer's ReviewM1RaceTests.
+// owner's tap landing in that window on a device. The run itself returns the cancel's stop on every path
+// (A28 §7.10); what the ring's reply decided stays persisted. Ported from the WP5c reviewer's ReviewM1RaceTests
+// and ReviewBypassTests.
 
 import Foundation
 import XCTest
 @testable import RingCore
 
 final class PairingCancelRaceTests: XCTestCase {
-    private func runCancelling(_ w: PairingWorld, on trigger: String) -> PairingOutcome? {
+    /// What a run cancelled by `arm`'s trigger returned, and the state, notifications, pages and trace at the cancel.
+    struct Cut { let outcome: PairingOutcome?; let before: AppState; let notes: Int; let shown: Int; let lines: Int }
+
+    private func runCancelling(_ w: PairingWorld, arm: (@escaping () -> Void) -> Void, disarm: () -> Void) -> Cut? {
         let task = Box<Task<Void, Never>?>(nil)
-        let fired = Box(false)
-        w.log.onNote = { message in
-            if !fired.value, message.contains(trigger) {
-                fired.value = true
-                task.value?.cancel()
-            }
+        let snap = Box<(AppState, Int, Int, Int)?>(nil)
+        arm {
+            guard snap.value == nil else { return }
+            task.value?.cancel()
+            snap.value = (w.state, w.notifier.kinds.count, w.owner.shown.count, w.trace.lines.count)
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
         task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         w.settle()
-        w.log.onNote = nil
-        XCTAssertTrue(fired.value, "the trigger \(trigger) was noted")
-        return ended.value
+        disarm()
+        guard let s = snap.value else {
+            XCTFail("the cancel never fired")
+            return nil
+        }
+        return Cut(outcome: ended.value, before: s.0, notes: s.1, shown: s.2, lines: s.3)
+    }
+
+    /// Cancels right after the wizard notes a line containing `trigger`.
+    private func runCancelling(_ w: PairingWorld, on trigger: String) -> PairingOutcome? {
+        runCancelling(w, arm: { fire in w.log.onNote = { if $0.contains(trigger) { fire() } } }, disarm: { w.log.onNote = nil })?.outcome
+    }
+
+    private func wizardCallsAfter(_ w: PairingWorld, _ c: Cut) -> [String] {
+        Array(w.trace.lines.dropFirst(c.lines).filter { $0.hasPrefix("wizard: ") })
     }
 
     /// Count 1 (one block, silence). The Retry's nonce request is answered `2f 02 2f 00` and the cancel lands
     /// right after that reply. §6.2: "An unusable reply to the nonce request adds 1 when it arrives" → 2 → latch,
-    /// count 0. The next Retry writes nothing more to the ring.
+    /// count 0; the run returns the cancel's stop. The next Retry writes nothing more to the ring.
     func testAnUnusableNonceReplyThenACancelStillCountsAndLatches() {
         let w = PairingWorld()
         w.ring.authMode = { _ in .silence }
@@ -37,11 +53,11 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.wizard?.authNoResult, 1)
         XCTAssertEqual(w.ring.writes.auths, 1)
         w.ring.nonceAnswer = { $0 == 2 ? .status(0x00) : nil }
-        _ = runCancelling(w, on: "nonce request: a reply of")
+        XCTAssertEqual(runCancelling(w, on: "nonce request: a reply of"), .stopped(at: .r10, reason: PairingFlow.interruptedText))
         XCTAssertEqual(w.state.syncLatch?.reason, PairingFlow.noResultLatchReason, "the unusable reply makes the count 2 and latches")
         XCTAssertEqual(w.wizard?.authNoResult, 0)
         let nonces = w.ring.nonceRequests
-        XCTAssertEqual(w.run(), .latched(reason: PairingFlow.noResultLatchReason))
+        XCTAssertEqual(w.run(), .latched(reason: PairingFlow.noResultLatchReason), "the next run, from the persisted latch")
         XCTAssertEqual(w.ring.nonceRequests - nonces, 0, "latched: nothing more is written")
         XCTAssertEqual(w.ring.writes.auths, 1, "one block in all, as without the cancel")
     }
@@ -61,11 +77,11 @@ final class PairingCancelRaceTests: XCTestCase {
 
     /// A result 01 at R10 (the flag true) with the cancel landing right after it arrived: §4 and §7 point 1
     /// still latch, set "refused", take the 1 off and clear the flag, and the latch is notified. A latch from a
-    /// real ring reply is never dropped for a cancel (the reviewer's mutant MC6).
+    /// real ring reply is never dropped for a cancel (the reviewer's mutant MC6); the run returns the cancel's stop.
     func testAResult01ThenACancelStillLatches() {
         let w = PairingWorld()
         w.ring.authMode = { _ in .result(0x01) }
-        _ = runCancelling(w, on: "authentication refused (result 01)")
+        XCTAssertEqual(runCancelling(w, on: "authentication refused (result 01)"), .stopped(at: .r10, reason: PairingFlow.interruptedText))
         XCTAssertEqual(w.state.syncLatch?.reason, "authentication refused (result 01)")
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.authNoResult, 0)
@@ -83,5 +99,35 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.run(), .latched(reason: PairingFlow.noResultLatchReason))
         XCTAssertEqual(w.wizard?.authNoResult, 0)
         XCTAssertEqual(w.ring.writes.auths, 1)
+    }
+
+    /// f3a1575's `evenIfCancelled` records only the unusable reply's +1: everything else in the state is as at the
+    /// cancel (at count 2 the latch too), nothing is shown, only the latch is notified, nothing but the scope's
+    /// one disconnect reaches the ring, and the run returns the cancel's stop from count 0 and from count 1.
+    func testTheBypassPersistsOnlyTheCount() {
+        for start in [0, 1] {
+            let w = PairingWorld()
+            if start == 1 {
+                w.ring.authMode = { _ in .silence }
+                guard case .stopped(.r10, _) = w.run() else { return XCTFail("setup") }
+            }
+            let nth = start + 1
+            w.ring.nonceAnswer = { $0 == nth ? .status(0x00) : nil }
+            guard let c = runCancelling(w, arm: { fire in w.log.onNote = { if $0.contains("nonce request: a reply of") { fire() } } },
+                                        disarm: { w.log.onNote = nil }) else { return }
+            var expected = c.before
+            if start == 0 {
+                expected.wizard?.authNoResult = 1
+            } else {
+                expected.wizard?.authNoResult = 0
+                XCTAssertNotNil(w.state.syncLatch, "count 2 latches")
+                expected.syncLatch = w.state.syncLatch
+            }
+            XCTAssertEqual(w.state, expected, "start \(start): only the count (and at 2 the latch) changed")
+            XCTAssertEqual(wizardCallsAfter(w, c), ["wizard: disconnect"], "start \(start)")
+            XCTAssertEqual(w.owner.shown.count, c.shown, "start \(start): no page")
+            XCTAssertEqual(w.notifier.kinds.count - c.notes, start == 1 ? 1 : 0, "start \(start): only the latch's notification")
+            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingFlow.interruptedText), "start \(start)")
+        }
     }
 }
