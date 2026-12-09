@@ -164,4 +164,29 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertEqual(w.trace.count(prefix: "r16: connect"), 1)
         XCTAssertEqual(w.ring.overlaps, 0)
     }
+
+    /// Review MR20: R13 offers `2f 02 03 01` only when the bundling probe's reply shows it off (mode, status and
+    /// state 00). A reply that shows it on: no question and no frame.
+    func testBundlingIsNotOfferedWhenTheProbeShowsItOn() {
+        let w = PairingWorld()
+        w.ring.bundlingOff = false
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertFalse(w.owner.asked.contains("approveBundling"))
+        XCTAssertFalse(w.ring.writes.contains(Frames.bundlingOn))
+        XCTAssertTrue(w.ring.writes.contains([0x2f, 0x02, 0x20, 0x05]), "the probe was read")
+    }
+
+    /// Review MR36: R14 waits 1 s on the link after `12 09` before it sends `0c 00`.
+    func testR14WaitsOneSecondAfterSettingTheClock() throws {
+        let w = PairingWorld()
+        let writes = Box<[(bytes: [UInt8], ms: UInt64)]>([])
+        w.ring.onWrite = { [unowned ring = w.ring] bytes in writes.value.append((bytes, ring.clock.nowMs())) }
+        XCTAssertEqual(w.run(), .finished)
+        let all = writes.value
+        let setClock = try XCTUnwrap(all.firstIndex { $0.bytes.count == 11 && $0.bytes[0] == 0x12 }, "R14's 12 09")
+        XCTAssertLessThan(setClock + 1, all.count)
+        guard setClock + 1 < all.count else { return }
+        XCTAssertEqual(all[setClock + 1].bytes, Frames.probe, "R14's 0c 00 is the next write")
+        XCTAssertGreaterThanOrEqual(all[setClock + 1].ms - all[setClock].ms, PairingFlow.clockSettleMs)
+    }
 }

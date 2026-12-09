@@ -503,6 +503,32 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(v.log.count(containing: "left the gate"), 1)
     }
 
+    /// Review MR58: with a pairing for another ring open, `run` refuses before the gate: no observer call, no
+    /// page, and it does not wait for a running session.
+    func testAnotherRingsOpenPairingIsRefusedBeforeTheGate() {
+        let w = PairingWorld()
+        w.owner.script["confirmReset"] = [.no]
+        guard case .stopped(.r2, _) = w.run() else { return XCTFail() }
+        let other = w.addPairedRing(serial: "RING0002", name: "ringB")
+        other.latencyMs = 400
+        let (bg, _) = w.backgroundEngine(other, tag: "bg-B")
+        w.sim.spawn { _ = await bg.runSession(serial: "RING0002") }
+        XCTAssertTrue(w.advance(until: { other.connected }))
+        w.gate.addObserver { active in w.trace.add("gate \(active)") }
+        let pages = w.owner.pages.count
+        let flow = w.flow
+        let ended = ResultBox<PairingOutcome>()
+        w.sim.spawn { ended.set(await flow.run(serial: "RING0003")) }
+        w.sim.executor.runUntilIdle()
+        XCTAssertEqual(ended.value, .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first."),
+                       "returned at once, while the session runs")
+        XCTAssertTrue(w.gate.sessionRunning(serial: "RING0002"))
+        w.settle()
+        XCTAssertFalse(w.trace.lines.contains { $0.hasPrefix("gate ") }, "the gate was not touched")
+        XCTAssertEqual(w.owner.pages.count, pages)
+        XCTAssertEqual(w.wizard?.serial, w.serial)
+    }
+
     /// Every way out of `run` releases the gate: a stop at P1, at R5, at R16, and a latch.
     func testEveryExitReleasesTheGate() {
         let cases: [(String, (PairingWorld) -> Void)] = [

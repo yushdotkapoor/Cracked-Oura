@@ -79,6 +79,19 @@ final class PairingEvidenceTests: XCTestCase {
         }
     }
 
+    /// Review MR40: a step that uses the key checks it against `key_sha256`. The Keychain's key replaced after
+    /// a stop at R2: R1 stops before any server check, and the ring is not touched.
+    func testAKeyThatIsNotTheChosenOneStopsAtR1() {
+        let w = PairingWorld()
+        w.owner.script["confirmReset"] = [.no]
+        guard case .stopped(.r2, _) = w.run() else { return XCTFail() }
+        try! w.keys.store(key: Array(repeating: 0x11, count: 16), serial: w.serial)
+        let serverCalls = w.server.calls.count
+        XCTAssertEqual(w.run(), .stopped(at: .r1, reason: "The key on this phone is not the one chosen for this ring."))
+        XCTAssertEqual(w.server.calls.count, serverCalls, "no server check with another key")
+        XCTAssertEqual(w.ring.totalCalls, 0)
+    }
+
     // MARK: P2-P4: the key
 
     /// v3 C rule 1: the server holds a key and the Keychain holds the same: it is used, nothing is minted.
@@ -286,6 +299,17 @@ final class PairingEvidenceTests: XCTestCase {
         let lines = w.trace.lines
         let disconnect = try XCTUnwrap(lines.firstIndex(of: "wizard: disconnect"))
         XCTAssertEqual(lines[(disconnect + 1)...].first { $0.hasPrefix("wizard: ") }, "wizard: connect")
+    }
+
+    /// Review MR55: bond question 2 not answered stops before the install, as a yes does.
+    func testBondQuestion2UnansweredStopsBeforeTheInstall() {
+        let w = PairingWorld()
+        w.owner.script["pairingPromptSeenAgain"] = [.cancelled]
+        guard case .stopped(.r7, let reason) = w.run() else { return XCTFail() }
+        XCTAssertTrue(reason.contains("not answered"))
+        XCTAssertEqual(w.ring.writes.installs, 0)
+        XCTAssertEqual(w.wizard?.bondProven, false)
+        XCTAssertFalse(w.ring.writes.contains([0x2f, 0x02, 0x20, 0x05]), "no read-only probe after the question")
     }
 
     // MARK: R8

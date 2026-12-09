@@ -272,6 +272,18 @@ final class PairingInstallTests: XCTestCase {
         XCTAssertNil(w.state.syncLatch)
     }
 
+    /// Review MR15: a 00 clears the count of authentications without a result. A silent R10, a Retry whose R10
+    /// answers 00, then a silent R12: the count is one again, so R12 stops for Retry and nothing latches.
+    func testA00ClearsTheCountOfAuthenticationsWithoutAResult() {
+        let w = PairingWorld()
+        w.ring.authMode = { n in n == 1 || n == 3 ? .silence : .normal }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.run(), .stopped(at: .r12, reason: PairingFlow.reconnectFailureText))
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertEqual(w.ring.auths, 3)
+        XCTAssertEqual(w.run(), .finished)
+    }
+
     /// Another result than 00 at R10 latches and refuses the install, so nothing authenticates again.
     func testR10WithAnotherResultLatchesAndRefusesTheInstall() {
         let w = PairingWorld()
@@ -304,6 +316,26 @@ final class PairingInstallTests: XCTestCase {
             XCTAssertEqual(w.run(), .latched(reason: "guard refused a frame"), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): the latch keeps the wizard off the ring")
         }
+    }
+
+    /// Review MR02b: the wizard's send context carries `install_state` as committed. While the install is
+    /// "unknown" (a silent install) the Allowlist refuses an authentication frame: here the probe after the
+    /// silence is encoded as one. It is never written, and the refusal latches.
+    func testAnAuthenticationFrameWhileTheInstallIsUnknownIsRefused() {
+        let w = PairingWorld()
+        w.ring.installMode = { _ in .silent }
+        let batteries = Box(0)
+        let block = Command.authenticate(block: Array(repeating: 0x33, count: 16)).encoded()
+        w.flow.sender.encode = { c in
+            guard c == .battery else { return c.encoded() }
+            batteries.value += 1
+            return batteries.value == 3 ? block : c.encoded()   // R6, R8, then the probe after the silence
+        }
+        XCTAssertEqual(w.run(), .latched(reason: "guard refused a frame"))
+        XCTAssertEqual(w.wizard?.installState, .unknown)
+        XCTAssertEqual(w.ring.writes.auths, 0)
+        XCTAssertEqual(w.ring.probes, 2)
+        XCTAssertEqual(w.owner.shown.last, .r9)
     }
 
     /// After authentication a `2f 02 2f xx` refusal latches (R13), as does a refused battery read at R12.
@@ -370,6 +402,22 @@ final class PairingInstallTests: XCTestCase {
         XCTAssertNil(w.state.rings[w.serial])
         XCTAssertEqual(w.wizard?.reconnectOk, false)
         XCTAssertEqual(w.run(), .finished)
+    }
+
+    /// Review MR17: R12 needs a battery reply it can read. `2f 02 2f 00` (no refusal, no battery) or a 0x0d
+    /// frame too short to read fails the reconnect test: no entry, no latch; Retry finishes.
+    func testR12NeedsABatteryReplyItCanRead() {
+        let cases: [(String, WizRing.ProbeAnswer)] = [("2f 02 2f 00", .status(0x00)), ("0d 02 50 00", .bytes([0x0d, 0x02, 0x50, 0x00]))]
+        for (name, answer) in cases {
+            let w = PairingWorld()
+            w.ring.batteryAfterAuth = answer
+            XCTAssertEqual(w.run(), .stopped(at: .r12, reason: PairingFlow.reconnectFailureText), name)
+            XCTAssertNil(w.state.rings[w.serial], name)
+            XCTAssertNil(w.state.syncLatch, name)
+            XCTAssertEqual(w.wizard?.reconnectOk, false, name)
+            w.ring.batteryAfterAuth = .battery
+            XCTAssertEqual(w.run(), .finished, name)
+        }
     }
 
     /// R12's authentication with a result other than 00 latches but does not refuse the install (it was proven
