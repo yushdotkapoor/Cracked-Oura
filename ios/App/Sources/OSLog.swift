@@ -1,0 +1,387 @@
+// The app's `Log` (design v3 G2 "Logging"). Categories ble, drain, upload. Callers log only tags, counts,
+// lengths, status codes and durations; never bodies, the key, the nonce, the encrypted block, the token,
+// the full serial or decoded values.
+//
+// As a second line of defence every message is scrubbed before it reaches the system log, and only then
+// cut to 500 bytes, so that a cut cannot leave the head of a secret standing. The scrubber looks for the
+// structure of raw bytes rather than for particular spellings. It is a net with holes, not a guarantee,
+// and the rule above stays with the callers.
+//
+// Terms. A *group* is a word (a maximal run of ASCII letters and digits) made only of hex digits, or `0x`
+// followed by hex digits. Two groups are *linked* when one to three characters that are neither letters
+// nor digits stand between them (space, tab, `,` `:` `-` `.` `|` `[` `]` ..., and any non-ASCII
+// character). An *escape* is `\xHH` or `%HH`. A *base64 run* is a maximal run of `A-Z a-z 0-9 + / - _`,
+// with any `=` padding after it.
+//
+// Replaced by `<redacted>`:
+//   1. 16 or more hex digits in a row, anywhere, even inside a word (8 bytes: a nonce, a block, a hash).
+//   2. Linked groups that hold 32 or more hex digits in all (16 bytes, the key's size), however they are
+//      grouped: the key as shown to the owner (`4431 967d ...`), byte by byte with any separator of up to
+//      three characters (`44 | 31 | ...`), `Data`'s descriptions, a decimal byte array.
+//   3. Fewer digits, when the linked groups look like a frame: four or more groups of 2 to 8 hex digits,
+//      or three or more groups of exactly two (`2f 11 2d`, `[0x2f, 0x11, 0x2d]`, `[47, 17, 45, 99]`).
+//   4. Three or more escapes with at most three characters of anything but a line break between one and
+//      the next (`\x44\x31\x96`, `%44%31%96`, Python's `b'D1\x96}\x8b'`), together with up to three
+//      characters before the first one when they start a word.
+//   5. A word of 8 to 15 hex digits with both a digit and a letter among them (a short frame, `2f112d0102`).
+//   6. A base64 run that starts a word, has a capital and a small letter, and either has 16 or more
+//      characters and a digit, `+`, `/` or `=` padding, or has 22 or more characters (16 bytes without
+//      padding) and a capital that is followed by something other than a small letter.
+// Line breaks become spaces.
+//
+// Kept as they are, and never counted into a group run:
+//   - a version-4 UUID (8-4-4-4-12 hex digits, `4` as its 13th digit, `8` `9` `a` or `b` as its 17th,
+//     either case): the batch and session ids the app makes. A UUID of another version is 16 bytes like
+//     any other and is replaced (rule 2);
+//   - a date-time `2026-12-08`, optionally with `T` or a space and `18:25`, `18:25:48`, `18:25:48.364`,
+//     and `Z` or an offset `+01:00`; and a time of day `18:25:48` (with a fraction or zone as above), when
+//     the fields are in range (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
+//   Each only as a word of its own that is not the head of a longer chain: one followed by `:` `-` `.`
+//   or `,` and then a letter or digit (`12:34:56:78`) is not kept and is judged by the rules above.
+//
+// Known to pass: two groups or fewer (`24 10`) unless they hold 16 hex digits in a row; groups separated
+// by four characters or more, or by letters; a lone hex word shorter than 8 digits, or of 8 to 15 that
+// is all digits (`1803080010`) or all letters; decimal numbers of up to 15 digits; a serial with letters
+// beyond `f` (`SYNTHETIC0001`); a frame whose three two-digit bytes read as a time of day (`12:34:56`);
+// two escapes or fewer; a camel-case word (`peripheralIdentifierChanged`); base64 that does not start a
+// word in the sense above; octal or `\u{}` escapes; and any encoding not listed.
+
+import RingCore
+
+#if canImport(os)
+import os
+#else
+import Foundation
+#endif
+
+public enum LogScrubber {
+    public static let placeholder = "<redacted>"
+    /// The categories of the design; anything else is filed under `other`.
+    public static let categories: Set<String> = ["ble", "drain", "upload"]
+    /// A longer message is cut: nothing the app may log needs more.
+    public static let maxLength = 500
+
+    public static func category(_ category: String) -> String {
+        categories.contains(category) ? category : "other"
+    }
+
+    /// Replaces what looks like raw bytes, then cuts the result to `maxLength` bytes (in that order, so
+    /// the cut cannot leave the head of a secret standing). The rules are in the header of this file.
+    public static func scrub(_ message: String) -> String {
+        let bytes = Array(message.utf8)
+        var out: [UInt8] = []
+        var index = 0
+        while index < bytes.count {
+            if let end = readableEnd(bytes, from: index) {
+                out += bytes[index ..< end]
+                index = end
+                continue
+            }
+            if let end = redactedEnd(bytes, from: index) {
+                out += Array(placeholder.utf8)
+                index = end
+                continue
+            }
+            let byte = bytes[index]
+            out.append(byte == 0x0a || byte == 0x0d ? 0x20 : byte)
+            index += 1
+        }
+        if out.count > maxLength { out = Array(out.prefix(maxLength)) + Array("...".utf8) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    // MARK: Bytes
+
+    private static func isDigit(_ byte: UInt8) -> Bool { (0x30 ... 0x39).contains(byte) }
+    private static func isUpper(_ byte: UInt8) -> Bool { (0x41 ... 0x5a).contains(byte) }
+    private static func isLower(_ byte: UInt8) -> Bool { (0x61 ... 0x7a).contains(byte) }
+    private static func isLineBreak(_ byte: UInt8) -> Bool { byte == 0x0a || byte == 0x0d }
+
+    private static func isHex(_ byte: UInt8) -> Bool {
+        isDigit(byte) || (0x61 ... 0x66).contains(byte) || (0x41 ... 0x46).contains(byte)
+    }
+
+    private static func isWordByte(_ byte: UInt8) -> Bool {
+        isDigit(byte) || isUpper(byte) || isLower(byte)
+    }
+
+    private static func isBase64Byte(_ byte: UInt8) -> Bool {
+        isWordByte(byte) || byte == 0x2b || byte == 0x2f || byte == 0x2d || byte == 0x5f
+    }
+
+    /// True for the first byte of a UTF-8 character, false for a continuation byte.
+    private static func startsCharacter(_ byte: UInt8) -> Bool { byte & 0xc0 != 0x80 }
+
+    private static func startsWord(_ bytes: [UInt8], _ start: Int) -> Bool {
+        start == 0 || !isWordByte(bytes[start - 1])
+    }
+
+    private static func endsWord(_ bytes: [UInt8], _ end: Int) -> Bool {
+        end >= bytes.count || !isWordByte(bytes[end])
+    }
+
+    /// The end of a kept item: the end of a word, and not the head of a longer chain (`12:34:56:78`,
+    /// `2026-12-08-44`), whose next field would follow a `:` `-` `.` or `,`.
+    private static func endsItem(_ bytes: [UInt8], _ end: Int) -> Bool {
+        guard endsWord(bytes, end) else { return false }
+        guard end + 1 < bytes.count, [0x3a, 0x2d, 0x2e, 0x2c].contains(bytes[end]) else { return true }
+        return !isWordByte(bytes[end + 1])
+    }
+
+    private static func hexRunEnd(_ bytes: [UInt8], from start: Int) -> Int {
+        var end = start
+        while end < bytes.count, isHex(bytes[end]) { end += 1 }
+        return end
+    }
+
+    /// The end of `count` decimal digits at `start` and their value, or nil.
+    private static func number(_ bytes: [UInt8], at start: Int, digits count: Int) -> (end: Int, value: Int)? {
+        guard start + count <= bytes.count else { return nil }
+        var value = 0
+        for byte in bytes[start ..< start + count] {
+            guard isDigit(byte) else { return nil }
+            value = value * 10 + Int(byte - 0x30)
+        }
+        return (start + count, value)
+    }
+
+    // MARK: Kept as they are
+
+    /// The end of a version-4 UUID or a date-time that is a word of its own at `start`, or nil.
+    private static func readableEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard startsWord(bytes, start) else { return nil }
+        return uuidEnd(bytes, from: start) ?? dateTimeEnd(bytes, from: start)
+    }
+
+    private static func uuidEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard start + 36 <= bytes.count else { return nil }
+        for offset in 0 ..< 36 {
+            let byte = bytes[start + offset]
+            if [8, 13, 18, 23].contains(offset) {
+                guard byte == 0x2d else { return nil }
+            } else {
+                guard isHex(byte) else { return nil }
+            }
+        }
+        // Version 4, RFC 4122 variant: what SystemIDSource makes.
+        guard bytes[start + 14] == 0x34, [0x38, 0x39, 0x61, 0x62, 0x41, 0x42].contains(bytes[start + 19]) else {
+            return nil
+        }
+        let end = start + 36
+        return endsItem(bytes, end) ? end : nil
+    }
+
+    /// `YYYY-MM-DD`, optionally with `T` or a space and a time; or a time with seconds on its own.
+    private static func dateTimeEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        if let year = number(bytes, at: start, digits: 4), year.end < bytes.count, bytes[year.end] == 0x2d,
+           let month = number(bytes, at: year.end + 1, digits: 2), (1 ... 12).contains(month.value),
+           month.end < bytes.count, bytes[month.end] == 0x2d,
+           let day = number(bytes, at: month.end + 1, digits: 2), (1 ... 31).contains(day.value) {
+            if day.end < bytes.count, bytes[day.end] == 0x54 || bytes[day.end] == 0x20,
+               let time = timeEnd(bytes, from: day.end + 1, needsSeconds: false), endsItem(bytes, time) {
+                return time
+            }
+            return endsItem(bytes, day.end) ? day.end : nil
+        }
+        guard let time = timeEnd(bytes, from: start, needsSeconds: true), endsItem(bytes, time) else { return nil }
+        return time
+    }
+
+    /// `HH:MM`, then `:SS`, a fraction of 1 to 9 digits after `.` or `,`, and `Z` or an offset `+HH`,
+    /// `+HH:MM` or `-HHMM`.
+    private static func timeEnd(_ bytes: [UInt8], from start: Int, needsSeconds: Bool) -> Int? {
+        guard let hour = number(bytes, at: start, digits: 2), hour.value <= 23,
+              hour.end < bytes.count, bytes[hour.end] == 0x3a,
+              let minute = number(bytes, at: hour.end + 1, digits: 2), minute.value <= 59 else { return nil }
+        var end = minute.end
+        if end < bytes.count, bytes[end] == 0x3a, let second = number(bytes, at: end + 1, digits: 2),
+           second.value <= 60 {
+            end = second.end
+            if end + 1 < bytes.count, bytes[end] == 0x2e || bytes[end] == 0x2c, isDigit(bytes[end + 1]) {
+                var fraction = end + 1
+                while fraction < bytes.count, fraction - end <= 9, isDigit(bytes[fraction]) { fraction += 1 }
+                end = fraction
+            }
+        } else if needsSeconds {
+            return nil
+        }
+        if end < bytes.count, bytes[end] == 0x5a {
+            end += 1
+        } else if end < bytes.count, bytes[end] == 0x2b || bytes[end] == 0x2d,
+                  let zoneHour = number(bytes, at: end + 1, digits: 2), zoneHour.value <= 23 {
+            let colon = zoneHour.end < bytes.count && bytes[zoneHour.end] == 0x3a ? 1 : 0
+            if let zoneMinute = number(bytes, at: zoneHour.end + colon, digits: 2), zoneMinute.value <= 59 {
+                end = zoneMinute.end
+            } else {
+                end = zoneHour.end
+            }
+        }
+        return end
+    }
+
+    // MARK: Replaced
+
+    /// The end of what is to be replaced from `start` on, or nil.
+    private static func redactedEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        // Rule 1: a long unbroken run of hex digits, wherever it starts.
+        let runEnd = hexRunEnd(bytes, from: start)
+        if runEnd - start >= 16 { return runEnd }
+        // Rule 4.
+        if let end = escapesEnd(bytes, from: start) { return end }
+        // Everything else only at the start of a word, so that ordinary words and numbers pass.
+        guard startsWord(bytes, start) else { return nil }
+        return groupsEnd(bytes, from: start) ?? shortHexEnd(bytes, from: start, runEnd: runEnd)
+            ?? base64End(bytes, from: start)
+    }
+
+    /// The number of hex digits of the group that starts at `start` (without a `0x`), and its end.
+    private static func group(_ bytes: [UInt8], at start: Int) -> (digits: Int, end: Int)? {
+        guard start < bytes.count, startsWord(bytes, start) else { return nil }
+        var first = start
+        if start + 2 < bytes.count, bytes[start] == 0x30, bytes[start + 1] == 0x78 || bytes[start + 1] == 0x58 {
+            first = start + 2
+        }
+        let end = hexRunEnd(bytes, from: first)
+        guard end > first, endsWord(bytes, end) else { return nil }
+        return (end - first, end)
+    }
+
+    /// Rules 2 and 3: linked groups from `start` on.
+    private static func groupsEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        var digits = 0
+        var lastEnd: Int?
+        // Rule 3 looks at the groups of 2 to 8 digits at the head of the run.
+        var frameGroups = 0
+        var frameAllTwo = true
+        var frameEnd: Int?
+        var inFrame = true
+        var cursor = start
+        while let found = group(bytes, at: cursor) {
+            digits += found.digits
+            lastEnd = found.end
+            if inFrame, (2 ... 8).contains(found.digits) {
+                frameGroups += 1
+                if found.digits != 2 { frameAllTwo = false }
+                frameEnd = found.end
+            } else {
+                inFrame = false
+            }
+            // The separator: one to three characters, none of them a letter or a digit.
+            var next = found.end
+            var characters = 0
+            while next < bytes.count, !isWordByte(bytes[next]) {
+                if startsCharacter(bytes[next]) { characters += 1 }
+                if characters > 3 { break }
+                next += 1
+            }
+            guard characters >= 1, characters <= 3, next < bytes.count, readableEnd(bytes, from: next) == nil
+            else { break }
+            cursor = next
+        }
+        if digits >= 32, let lastEnd { return lastEnd }
+        if frameGroups >= 4 || (frameGroups >= 3 && frameAllTwo) { return frameEnd }
+        return nil
+    }
+
+    /// The end of one escape (`\xHH`, `%HH`) at `start`, or nil.
+    private static func escapeEnd(_ bytes: [UInt8], at start: Int) -> Int? {
+        if start + 3 < bytes.count, bytes[start] == 0x5c, bytes[start + 1] == 0x78 || bytes[start + 1] == 0x58,
+           isHex(bytes[start + 2]), isHex(bytes[start + 3]) {
+            return start + 4
+        }
+        if start + 2 < bytes.count, bytes[start] == 0x25, isHex(bytes[start + 1]), isHex(bytes[start + 2]) {
+            return start + 3
+        }
+        return nil
+    }
+
+    /// The first escape within three bytes of `from` (no line break between), as (start, end).
+    private static func nextEscape(_ bytes: [UInt8], from: Int) -> (start: Int, end: Int)? {
+        var position = from
+        while position < bytes.count, position - from <= 3 {
+            if let end = escapeEnd(bytes, at: position) { return (position, end) }
+            if isLineBreak(bytes[position]) { return nil }
+            position += 1
+        }
+        return nil
+    }
+
+    /// Rule 4: three or more escapes, from `start` (an escape, or a word of up to three characters
+    /// before one) to the end of the last.
+    private static func escapesEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard let first = nextEscape(bytes, from: start) else { return nil }
+        if first.start > start {
+            // The printable bytes of a Python-style string before its first escape.
+            guard startsWord(bytes, start),
+                  !bytes[start ..< first.start].contains(where: { $0 == 0x20 || $0 == 0x09 }) else { return nil }
+        }
+        var count = 1
+        var end = first.end
+        while let next = nextEscape(bytes, from: end) {
+            count += 1
+            end = next.end
+        }
+        return count >= 3 ? end : nil
+    }
+
+    /// Rule 5: 8 to 15 hex digits as a word of their own, with a digit and a letter among them.
+    private static func shortHexEnd(_ bytes: [UInt8], from start: Int, runEnd: Int) -> Int? {
+        guard runEnd - start >= 8, endsWord(bytes, runEnd) else { return nil }
+        let run = bytes[start ..< runEnd]
+        return run.contains(where: isDigit) && !run.allSatisfy(isDigit) ? runEnd : nil
+    }
+
+    /// Rule 6.
+    private static func base64End(_ bytes: [UInt8], from start: Int) -> Int? {
+        var end = start
+        // A kept item after a `-` or `_` (`batch-<uuid>`) is not taken into the run.
+        while end < bytes.count, isBase64Byte(bytes[end]), end == start || readableEnd(bytes, from: end) == nil {
+            end += 1
+        }
+        let run = bytes[start ..< end]
+        guard run.count >= 16, run.contains(where: isUpper), run.contains(where: isLower) else { return nil }
+        let bodyEnd = end
+        while end < bytes.count, end - bodyEnd < 2, bytes[end] == 0x3d { end += 1 }
+        let padded = end > bodyEnd
+        if padded || run.contains(where: { isDigit($0) || $0 == 0x2b || $0 == 0x2f }) { return end }
+        // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
+        // random bytes almost never do.
+        let notCamelCase = zip(run, run.dropFirst()).contains { isUpper($0.0) && !isLower($0.1) }
+        return run.count >= 22 && notCamelCase ? end : nil
+    }
+}
+
+/// Where scrubbed lines go. The app uses the system log; tests use a recorder.
+public protocol LogSink: Sendable {
+    func write(category: String, message: String)
+}
+
+/// `Log` for RingCore and the app: scrubs, then writes to the sink. Not called `OSLog`, which is a class of
+/// the `os` module this file imports.
+public struct SystemLog: Log {
+    public static let subsystem = "org.crackedoura.ring"
+    private let sink: LogSink
+
+    public init() { self.sink = SystemLogSink() }
+
+    public init(sink: LogSink) { self.sink = sink }
+
+    public func note(_ category: String, _ message: String) {
+        sink.write(category: LogScrubber.category(category), message: LogScrubber.scrub(message))
+    }
+}
+
+/// The unified system log on Apple platforms; standard error elsewhere.
+public struct SystemLogSink: LogSink {
+    public init() {}
+
+    public func write(category: String, message: String) {
+        #if canImport(os)
+        // The message is already scrubbed and holds no personal data by the rule above, so it is public:
+        // a private message would show as "<private>" in a sysdiagnose and be useless for [M] measurements.
+        Logger(subsystem: SystemLog.subsystem, category: category).notice("\(message, privacy: .public)")
+        #else
+        FileHandle.standardError.write(Data("[\(category)] \(message)\n".utf8))
+        #endif
+    }
+}

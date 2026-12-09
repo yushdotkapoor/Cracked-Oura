@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import statistics
 import subprocess
 import sys
@@ -31,7 +32,7 @@ import pytest
 
 from backend.src.devtools import synthetic_ring as sr
 from backend.src.ingestion.timezones import TimezoneMap
-from backend.src.ring import derive, layouts, wire
+from backend.src.ring import clock, derive, layouts, wire
 from backend.src.ring.layouts import LayoutError, decode_record
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -539,6 +540,13 @@ def test_night_truth_matches_the_records(options):
         night46 = [c for t, c in skin46 if start <= t <= end]
         assert statistics.median(night46) < quantile(night46, 0.95) == truth.skin_plateau_c < max(night46)
         assert min(night46) >= 30.0
+        # How many values lie below and above the plateau: floors of 55 % and 75 % of n, so the share below can be
+        # just under 55 % (measured 54.8 % to 75.0 %), and 1 to n // 100 above.
+        for stream in (night_skin, night46):
+            n = len(stream)
+            below = sum(c < truth.skin_plateau_c for c in stream)
+            assert n * 55 // 100 <= below <= n * 75 // 100
+            assert 1 <= sum(c > truth.skin_plateau_c for c in stream) <= n // 100
 
 
 @pytest.mark.parametrize("options", CONFIGS)
@@ -942,6 +950,124 @@ def test_upload_order_refuses_an_upload_after_that_would_leave_a_session_out(upl
 ])
 def test_upload_order_of_valid_waits(upload_after, order):
     assert sr.upload_order(with_upload_after(upload_after)) == order
+
+
+def recursive_order(upload_after):
+    """The order as the docstring of `upload_order` states it, written with recursion."""
+    order, waiting = [], {}
+
+    def emit(j):
+        order.append(j)
+        for w in waiting.pop(j, []):
+            emit(w)
+
+    for j, after in enumerate(upload_after):
+        if after == j:
+            emit(j)
+        else:
+            waiting.setdefault(after, []).append(j)
+    return order
+
+
+def test_upload_order_of_random_valid_waits_is_the_stated_order():
+    rng = random.Random(3)
+    waits = 0
+    for _ in range(500):
+        n = rng.randint(1, 12)
+        upload_after = [rng.choice([j, j, rng.randint(j, n - 1)]) for j in range(n)]
+        order = sr._order(upload_after)
+        assert order == recursive_order(upload_after)
+        assert sorted(order) == list(range(n))
+        for j, after in enumerate(upload_after):      # a session comes after the one it waits for
+            assert after == j or order.index(after) < order.index(j)
+        waits += sum(after != j for j, after in enumerate(upload_after))
+    assert waits > 500
+
+
+def test_upload_order_of_a_forward_chain_of_5000_sessions():
+    """Each session waits for the next: valid, and as deep as the list. A recursive walk raised RecursionError."""
+    n = 5_000
+    assert n > sys.getrecursionlimit()
+    chain = [min(j + 1, n - 1) for j in range(n)]
+    assert sr._order(chain) == list(range(n - 1, -1, -1))
+    with pytest.raises(RecursionError):                # control: the chain is deep enough to break recursion
+        recursive_order(chain)
+    base = series(nights=1)
+    syn = sr.Synthetic([replace(base.sessions[0], upload_after=after) for after in chain], base.truth)
+    assert sr.upload_order(syn) == list(range(n - 1, -1, -1))
+    # every session waiting for the last one: wide instead of deep
+    assert sr._order([n - 1] * n) == [n - 1] + list(range(n - 1))
+
+
+def dated_by_the_clock(syn: sr.Synthetic) -> list[tuple[tuple, Optional[clock.Dated]]]:
+    """
+    Every record's date under ring/clock.py, as the raw store would hold the series: a record is inserted once, by
+    the first batch that carries it in upload order; binding uses the rows a batch inserted; the seen time is the
+    batch's `received_at_ms`; R anchors are the 0x42 and 0x85 records, P anchors the batch headers' anchors.
+    """
+    seen, batches, anchors = {}, [], []
+    for pk, upload in enumerate(sr.upload_plan(syn), 1):
+        batch = wire.parse_batch(upload.body)
+        inserted = []
+        for r in batch.records:
+            identity = (r.tag, r.ring_ms, r.body)
+            if identity in seen:
+                continue
+            seen[identity] = rid = len(seen) + 1
+            anchor = None
+            if r.tag in (layouts.TAG_TIME_SYNC, layouts.TAG_RTC_BEACON):
+                anchor = decode_record(r.tag, r.body).unix_s * 1000
+                anchors.append(clock.Anchor("R", r.ring_ms, anchor, rid))
+            inserted.append((rid, r.ring_ms, anchor is not None, identity))
+        if batch.header.anchor is not None:
+            anchors.append(clock.Anchor("P", batch.header.anchor.ring_ms, batch.header.anchor.unix_ms, pk))
+        batches.append((inserted, upload.received_at_ms))
+    table = clock.build_segments(anchors)
+    out = []
+    for inserted, received in batches:
+        bound = clock.bind_batch([clock.BatchRow(q, ring_ms, rid, anchor)
+                                  for q, (rid, ring_ms, anchor, _) in enumerate(inserted)])
+        out += [(identity, clock.date_record(table, ring_ms, received, bound[rid]))
+                for rid, ring_ms, _, identity in inserted]
+    return out
+
+
+def late_groups(syn: sr.Synthetic) -> dict[int, list[int]]:
+    """{error in ms: the true times of the records dated with that error}; no record may be undated."""
+    truth, groups = syn.truth.true_unix_ms, {}
+    for identity, dated in dated_by_the_clock(syn):
+        assert dated is not None and not dated.approx
+        groups.setdefault(dated.unix_ms - truth[identity], []).append(truth[identity])
+    return groups
+
+
+def test_without_a_stall_the_clock_dates_every_record_at_its_true_time():
+    syn = sr.generate(7, datetime(2026, 1, 5, 12, tzinfo=timezone.utc), 6, reboots=(3,))
+    groups = late_groups(syn)
+    assert set(groups) == {0} and len(groups[0]) == len(syn.truth.true_unix_ms)
+
+
+@pytest.mark.parametrize("stalls, records, late", [
+    # (records dated late, seconds of true time they span, seconds late), one entry per stall:
+    # 92.8 minutes late by 53.7; 82.5 by 46.7 and 110.7 by 77.2
+    ((2,), 27_626, [(308, 5_565, 3_222)]),
+    ((1, 4), 27_390, [(275, 4_950, 2_804), (367, 6_640, 4_630)]),
+])
+def test_the_known_limit_of_a_stall_as_the_built_clock_dates_it(stalls, records, late):
+    """KNOWN LIMIT (amendment 15, "G-1 (generator)", its vector; the module docstring under `stalls`): the records
+    of the stall's length plus 30 to 40 minutes before a stall are dated late by the stall's length; every other
+    record is exact. This pins the limit so that a change of the dating rule shows here; it is not a wish."""
+    syn = sr.generate(7, datetime(2026, 1, 5, 12, tzinfo=timezone.utc), 6, stalls=stalls)
+    groups = late_groups(syn)
+    assert sum(len(v) for v in groups.values()) == records
+    measured = sorted((min(v), len(v), (max(v) - min(v)) // 1000, e // 1000) for e, v in groups.items() if e)
+    assert [m[1:] for m in measured] == late
+    for first, _, _, _ in measured:
+        (error,) = [e for e, v in groups.items() if e and min(v) == first]
+        span = max(groups[error]) - first
+        assert 29 * MIN <= span - error <= 40 * MIN            # the stall's length plus 30 to 40 minutes
+        # nothing else in that stretch is dated right: the late records are every record of the stretch
+        assert not [t for t in groups[0] if first <= t <= first + span]
 
 
 @pytest.mark.parametrize("options, error", [

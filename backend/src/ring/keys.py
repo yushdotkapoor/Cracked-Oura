@@ -31,12 +31,14 @@ the role marker and ring_devices.json.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -211,7 +213,9 @@ def _valid_entry(entry: Any) -> bool:
 
 def _valid_state(data: Any) -> bool:
     """True when `data` has the shape of the file, with every field of its type and form."""
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("rings"), dict):
+    if not isinstance(data, dict) or not isinstance(data.get("rings"), dict):
+        return False
+    if type(data.get("version")) is not int or data["version"] != VERSION:  # not true, not 1.0
         return False
     return all(SERIAL_RE.fullmatch(serial) and _valid_entry(entry) for serial, entry in data["rings"].items())
 
@@ -221,7 +225,36 @@ def _stat_key(path: Path, st: os.stat_result) -> tuple:
 
 
 def _read_bytes(path: Path) -> bytes:
-    return path.read_bytes()
+    """
+    The bytes of ring_keys.json, opened without following a symbolic link (a link raises OSError) and
+    without waiting on a FIFO; anything but a regular file raises OSError. A file whose mode allows more
+    than 0600 (group or other bits, execute, set-id) is narrowed to 0600 through the open descriptor
+    before it is read, and that is logged with the old mode only.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, "a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & ~0o600:
+            try:
+                os.fchmod(fd, 0o600)
+                logger.warning("%s had mode %o, open to more than its owner; it is now 0600.", path, mode)
+            except OSError as e:
+                logger.warning("%s has mode %o, open to more than its owner, and could not be made 0600 (%s).",
+                               path, mode, e.__class__.__name__)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
 
 
 def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
@@ -269,7 +302,7 @@ def _load_summaries() -> Dict[str, KeySummary]:
     """
     path = _path()
     try:
-        st = path.stat()
+        st = os.lstat(path)
     except FileNotFoundError:
         return {}
     except OSError as e:
@@ -367,33 +400,38 @@ def escrow(serial: str, key: bytes, device_id: str) -> None:
                     _hash_of_hex(key_hex)[:FINGERPRINT_LENGTH])
 
 
-def replace(serial: str, key: bytes) -> None:
+def replace(serial: str, key: bytes) -> Optional[str]:
     """
     For `cli ring set-key --replace` only. Stores `key` for `serial`; a different key stored before
     moves to "previous" with its set_at and the time it was replaced. The new key starts unverified
     and without a confirmed offline copy. The same key again changes nothing.
+
+    Returns the fingerprint of the key moved to "previous", or None when none was (no key was stored,
+    or it was this key).
     """
     serial = _check_serial(serial)
     key_hex = _key_hex(key)
 
-    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[bool, Optional[str]], bool]:
         now_ms = _now_ms()
         entry = data["rings"].get(serial)
         if entry is None:
             data["rings"][serial] = _new_entry(key_hex, CLI_DEVICE_ID, now_ms)
-            return True, True
+            return (True, None), True
         if _same_key(entry["key_hex"], key_hex):
-            return False, False
+            return (False, None), False
         new = _new_entry(key_hex, CLI_DEVICE_ID, now_ms)
         new["previous"] = list(entry["previous"]) + [
             {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "replaced_at": _iso_from_ms(now_ms)},
         ]
         data["rings"][serial] = new
-        return True, True
+        return (True, _hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH]), True
 
-    if _mutate(apply):
+    changed, replaced = _mutate(apply)
+    if changed:
         logger.info("The key of ring %s was set from the command line (fingerprint %s).", serial,
                     _hash_of_hex(key_hex)[:FINGERPRINT_LENGTH])
+    return replaced
 
 
 def mark_verified(serial: str, key_sha256: str, offline_copy_confirmed: bool) -> None:
