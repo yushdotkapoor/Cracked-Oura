@@ -9,8 +9,8 @@ WP4, the import guard: tests for behaviour that mutants showed the tests in test
 - activity.py `process_stress` fails its file when its commit fails, as every other processor does.
 - sync.py `_import_completed` writes the state first, with removal pending, removes the kept copies and then
   writes that nothing is pending; the expiry pass removes copies made before the last import only while removal
-  is pending, and never raises (amendment 16 D-1 as changed by amendment 17 D-1). If the first state write
-  fails, no copy is removed.
+  is pending, tries each once and then writes that nothing is pending, and never raises (amendment 16 D-1 as
+  changed by amendments 17 and 19 D-1). If the first state write fails, no copy is removed.
 - sync.py `ingest_export`: a file that lies in import_retry/ gets no copy (amendment 19 D-1 rule 1), and a
   file that reads as not an export removes the retry copy only when that import made it (amendment 17 D-1
   rule 1): a kept copy retried, or the same bytes uploaded again, stay.
@@ -424,9 +424,10 @@ def test_a_copy_that_cannot_be_removed_does_not_fail_the_import(retry, monkeypat
 
 def test_every_removal_failing_in_the_completion_and_in_the_pass_returns(retry, monkeypatch):
     """
-    Amendment 17 D-1, its test: no entry of import_retry/ can be removed (the directory is read-only) when
-    the import completes and at the next service start. Both return; the older copy goes at the first pass
-    after the directory is fixed.
+    Amendment 17 D-1, its test, as amendment 19 D-1 changes it (V:53): no entry of import_retry/ can be
+    removed (the directory is read-only) when the import completes and at the next service start. Both
+    return; that pass tried the older copy once, so removal is no longer pending, and the older copy stays
+    refused after it, also once the directory is fixed. It leaves after 30 days.
     """
     from backend.src.ingestion import OuraParser
 
@@ -447,15 +448,44 @@ def test_every_removal_failing_in_the_completion_and_in_the_pass_returns(retry, 
         assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
         _service_start(retry)  # returns
         assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])
-        assert _state(retry)["removal_pending"] is True
+        assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
     finally:
         os.chmod(retry.dir, 0o700)
     _service_start(retry)
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_B}.zip"])  # the older copy stays refused
+    assert retry.sync.import_retry_verdict(SHA_A, retry.clock()) == "older_than_last_import"
     # B's own copy was made at the very millisecond of the completed import, so it is not before it: it stays,
     # offered for a harmless retry (amendment 17, known limit V D-1).
-    assert retry.names() == [f"{SHA_B}.zip"]
-    assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
     assert retry.sync.import_retry_status(retry.clock())["retryable_sha256"] == SHA_B
+    retry.clock.advance(days=31)
+    _service_start(retry)
+    assert retry.names() == []
+
+
+def test_the_pass_tries_once_so_a_later_copy_made_before_the_last_import_stays(retry, monkeypatch):
+    """
+    Amendment 19 D-1 rule 2 (the design check's d1_attack3): neither the completion nor the next service
+    start can remove the older copy A, and after that pass removal is no longer pending. The clock then steps
+    back and export N fails, so N's copy is made before the last completed import. The next service start, with
+    removal working again, keeps both: N, the newer export, is not deleted. Under amendment 17 the flag stayed
+    true while A was left, and that pass removed N's copy.
+    """
+    t = retry.clock.ms
+    retry.fail(retry.make("a.zip", A))
+    retry.clock.advance(hours=1)
+    with monkeypatch.context() as patch:
+        _refuse_unlink(patch, f"{SHA_A}.zip")
+        retry.sync.ingest_export(retry.make("b.zip", B))
+        _service_start(retry)
+        assert retry.names() == [f"{SHA_A}.zip"]
+        assert _state(retry) == {"last_completed_ms": t + HOUR_MS, "removal_pending": False}
+        retry.clock.advance(hours=-2)  # the clock steps back
+        retry.fail(retry.make("n.zip", C))
+    assert (retry.dir / f"{SHA_C}.zip").stat().st_mtime_ns // 1_000_000 < t + HOUR_MS
+    _service_start(retry)
+    assert retry.names() == sorted([f"{SHA_A}.zip", f"{SHA_C}.zip"])
+    for sha in (SHA_A, SHA_C):
+        assert retry.sync.import_retry_verdict(sha, retry.clock()) == "older_than_last_import"
 
 
 def test_a_copy_made_before_the_last_import_stays_while_no_removal_is_pending(retry):
@@ -509,11 +539,12 @@ def test_expiry_removes_copies_made_before_the_last_import_only_while_removal_is
     (retry.data / "import_state.json").write_text(json.dumps(pending))
     retry.clock.advance(seconds=5)
     retry.sync.expire_import_retry(retry.clock(), keep=str(retry.dir / f"{SHA_C}.zip"))
-    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # made at the very millisecond: not before
-    assert _state(retry) == pending  # C, made before, is still there: still pending
-    retry.sync.expire_import_retry(retry.clock())
-    assert retry.names() == [f"{SHA_B}.zip"]
+    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # B made at the very millisecond: not before
+    # Amendment 19 D-1 rule 2: the pass tried what it may remove once; removal is no longer pending.
     assert _state(retry) == {"last_completed_ms": last, "removal_pending": False}
+    retry.sync.expire_import_retry(retry.clock())
+    assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip"])  # C, made before, stays refused
+    assert retry.sync.import_retry_verdict(SHA_C, retry.clock()) == "older_than_last_import"
 
 
 def test_a_retry_directory_that_cannot_be_listed_does_not_fail_the_import(retry):
@@ -522,6 +553,7 @@ def test_a_retry_directory_that_cannot_be_listed_does_not_fail_the_import(retry)
     assert _state(retry) == {"last_completed_ms": retry.clock.ms, "removal_pending": True}
     _service_start(retry)  # returns
     assert retry.dir.read_text() == "a file where the directory should be"
+    assert _state(retry)["removal_pending"] is True  # the pass could not list the directory: nothing was tried
 
 
 def test_the_expiry_pass_never_raises(retry, monkeypatch):

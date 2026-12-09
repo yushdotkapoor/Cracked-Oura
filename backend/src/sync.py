@@ -359,10 +359,12 @@ def import_retry_status(now_ms: int) -> dict:
 
 def expire_import_retry(now_ms: int, keep: Optional[str] = None) -> None:
     """
-    The expiry pass (amendment 17 D-1 points 3 and 4). Removes every unfinished `.part` file and every copy
-    made more than 30 days ago. While the last completed import's removal is pending it also removes every
-    copy made before that import, and records that none is pending once no such copy is left; at any other
-    time such a copy is only refused. `keep` (the file an import was asked to read) is never removed.
+    The expiry pass (amendment 17 D-1 points 3 and 4, amendment 19 D-1 rule 2). Removes every unfinished
+    `.part` file and every copy made more than 30 days ago. While the last completed import's removal is
+    pending it also tries once to remove every copy made before that import, and then records that removal
+    is no longer pending, whatever the result: a copy it could not remove stays refused (older than the last
+    import) and leaves after 30 days. `keep` (the file an import was asked to read) is never removed. When
+    the directory cannot be listed nothing was tried, and nothing is recorded.
 
     Runs at service start and at the start of every import (with the data-write lock held, or before any
     import can run), and never raises: each error is logged and ignored.
@@ -397,7 +399,7 @@ def _expire_import_retry(now_ms: int, keep: Optional[str]) -> None:
             entry.unlink()
         except OSError as e:
             logger.warning("Could not remove %s: %s", entry.name, e)
-    if pending and not any(c[0] < last for c in _retry_copies()):
+    if pending:  # each such copy was tried once
         _write_import_state(last, False)
 
 
@@ -431,7 +433,7 @@ def _import_completed(now_ms: int) -> None:
     A completed import holds the full history (amendment 17 D-1 point 2): the time is recorded with
     "removal_pending" true, every kept copy goes (each error logged and ignored), and when all went the time
     is recorded again with "removal_pending" false. A copy left behind by an error or a killed process is
-    older than the recorded time: it is refused, and the next expiry pass removes it while removal is pending.
+    older than the recorded time: it is refused, and the next expiry pass tries once to remove it.
 
     When the first write fails no copy is removed: without the recorded time an older copy left behind by a
     failed removal would be the one advised. The import's own copy stays the newest, the one advised, and
