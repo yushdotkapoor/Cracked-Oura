@@ -42,8 +42,8 @@ and if the name is still taken it fails.
 **Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
 `backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
 number from 1; the key is not in this account's keyring, is revoked or expired, or cannot encrypt;
-`DEST` lies inside the data directory or inside the repository, or cannot be written or created; the
-data directory's path contains a newline.
+`DEST` lies inside the data directory or inside the repository, or cannot be read, written or created;
+the data directory's path contains a newline.
 
 **Failures.** If any later step fails (exit code 1), the script removes its plaintext copies and the
 partial archive, and leaves `backup_status.json` untouched.
@@ -136,9 +136,9 @@ The file is never run as shell code, so `$HOME` in it is not expanded. It must b
 writable by others.
 
 `--check` validates all of this and prints the recipient, the destination and `KEEP` without writing
-anything. It checks that `DEST` can be written (or, if it does not exist yet, created), and says when an
-existing `DEST` that others can read will be tightened to mode 0700 by the first run. It also warns if
-the private key is in this keyring.
+anything. It checks that `DEST` can be read and written (or, if it does not exist yet, created), and
+says when an existing `DEST` that others can read will be tightened to mode 0700 by the first run. It
+also warns if the private key is in this keyring.
 
 ### 5. First backup, then the timer (server)
 
@@ -326,6 +326,6 @@ Run these on the server after setup, from the live checkout, with
 | `revoked` / `has expired` / `no usable encryption key` | make a new key (step 1) and update `RECIPIENT` |
 | `inside the data directory` / `inside the repository` | choose another `DEST` |
 | `writable by other users` | `chmod 600 backup.conf` or `chmod 700 DEST` |
-| `is not writable` / `cannot create DEST` | fix the permissions of `DEST` or of its parent, or choose another `DEST` |
+| `is not writable` / `is not readable` / `cannot create DEST` | `chmod 700 DEST`, fix the permissions of its parent, or choose another `DEST` |
 | `another backup … is running` | wait for it to finish |
 | `SQLite online backup … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |

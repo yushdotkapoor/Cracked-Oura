@@ -200,8 +200,9 @@ for tree in "${repo_trees[@]}"; do
         refuse "DEST ($DEST_DIR) is inside the repository working tree $tree; choose a directory outside it."
     fi
 done
-# An existing DEST must be ours, not writable by others, and writable by us; one that others can read
-# or enter is tightened to 0700 by the run. A missing DEST must be creatable.
+# An existing DEST must be ours, not writable by others, and readable, writable and searchable by us (the
+# run opens it for its lock and lists it for a killed run's partial file and for pruning); one that others
+# can read or enter is tightened to 0700 by the run. A missing DEST must be creatable.
 DEST_TIGHTEN=0
 if [ -e "$DEST_DIR" ] || [ -L "$DEST_DIR" ]; then
     [ -d "$DEST_DIR" ] || refuse "DEST ($DEST_DIR) exists and is not a directory."
@@ -211,6 +212,8 @@ if [ -e "$DEST_DIR" ] || [ -L "$DEST_DIR" ]; then
     if [ ! -w "$DEST_DIR" ] || [ ! -x "$DEST_DIR" ]; then
         refuse "DEST ($DEST_DIR) is not writable by $(id -un)."
     fi
+    [ -r "$DEST_DIR" ] ||
+        refuse "DEST ($DEST_DIR) is not readable by $(id -un) (mode ${dest_stat##* }); run: chmod 700 '$DEST_DIR'"
     if (((8#${dest_stat##* } & 8#077) != 0)); then DEST_TIGHTEN=1; fi
 else
     dest_parent=$DEST_DIR
@@ -252,10 +255,10 @@ if [ "$CHECK_ONLY" = 1 ]; then
     if gpg --no-options --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
         warn "the private key of $FPR is in this keyring, so this server can decrypt its own backups. Keep only the public key here (docs/backup.md)."
     fi
-    dest_note="exists and can be written"
+    dest_note="exists and can be read and written"
     [ -e "$DEST_DIR" ] || dest_note="will be created with mode 0700"
     if [ "$DEST_TIGHTEN" = 1 ]; then
-        dest_note="exists and can be written; mode ${dest_stat##* } will be tightened to 0700"
+        dest_note="exists and can be read and written; mode ${dest_stat##* } will be tightened to 0700"
     fi
     printf '%s: ok: data directory %s\n' "$PROG" "$DATA_DIR"
     printf '%s: ok: recipient %s (%s)\n' "$PROG" "$FPR" "$key_uid"

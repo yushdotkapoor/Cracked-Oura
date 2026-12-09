@@ -811,6 +811,30 @@ def test_check_refuses_a_dest_it_cannot_write(scratch, keys, case):
     assert _tree(scratch.root) == before
 
 
+def test_refuses_a_dest_it_cannot_read(scratch, keys):
+    """
+    Mode 0300 can be written and entered but not listed, and the run lists DEST (its lock, the files of a
+    killed run, pruning). Both --check and the run refuse it before writing anything.
+    """
+    scratch.dest.mkdir(mode=0o700)
+    stale = scratch.data / ".backup-tmp.AbC123"  # what a killed run left: a refused run leaves it too
+    _write(stale / DB_NAME, b"plaintext left by a killed run")
+    scratch.good_conf()
+    scratch.dest.chmod(0o300)
+    try:
+        before = _tree(scratch.root)
+        results = [scratch.run("--check"), scratch.run()]
+        after = _tree(scratch.root)
+    finally:
+        scratch.dest.chmod(0o700)
+    for result in results:
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert f"DEST ({scratch.dest}) is not readable" in result.stderr and result.stdout == ""
+    assert after == before
+    assert list(scratch.dest.iterdir()) == []
+    assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
 def test_an_existing_dest_readable_by_others_is_tightened_to_0700(scratch, keys):
     scratch.dest.mkdir(mode=0o700)
     scratch.dest.chmod(0o755)
@@ -1173,4 +1197,4 @@ def test_docs_setup_and_restore_commands_are_safe_to_follow():
     assert "loginctl enable-linger" in _section(text, "### 5. First backup, then the timer")
     # Testing never reaches the real keyring: GNUPGHOME is set explicitly.
     assert "must set `GNUPGHOME`" in text
-    assert "can be written" in _section(text, "### 4. Set the fingerprint")
+    assert "can be read and written" in _section(text, "### 4. Set the fingerprint")
