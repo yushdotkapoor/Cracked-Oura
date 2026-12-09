@@ -1985,6 +1985,57 @@ def test_the_ring_command_does_not_inherit_the_lock(box):
     assert [line.split("# ")[1] for line in box.map_lines("new")] == ["mac"]
 
 
+# Read by bash at its start (BASH_ENV) and run before every command of the script (`set -T` takes
+# the DEBUG trap into functions). In the first call of state_unlock it lets the first of its two
+# steps (close the lock's descriptor, clear STATE_LOCKED) run, in whichever order the script has
+# them, and sends the script SIGTERM just before the second; it notes which step that was.
+SIGNAL_INSIDE_UNLOCK = r'''
+set -T
+__unlock_seen=""
+__unlock_done=""
+__unlock_step() {
+    [ "$BASHPID" = "$$" ] && [ -z "$__unlock_done" ] && [ "${FUNCNAME[1]:-}" = state_unlock ] || return 0
+    case $BASH_COMMAND in
+        "exec 9>&-" | "exec 9<&-" | 'STATE_LOCKED=""')
+            if [ -z "$__unlock_seen" ]; then
+                __unlock_seen=1
+            else
+                __unlock_done=1
+                printf '%s\n' "$BASH_COMMAND" > "$UNLOCK_STEP_LOG"
+                kill -TERM "$$"
+            fi
+            ;;
+    esac
+}
+trap __unlock_step DEBUG
+'''
+
+
+def test_add_app_stopped_while_it_gives_the_lock_back_takes_it_again_to_roll_back(box):
+    # add-app gives the lock back once its line is in devices.map. A signal between the two steps of
+    # giving it back starts the rollback, which takes the line out again: it must do that under the
+    # lock, never believing it still holds one it has given back. sync runs on each new devices.map
+    # just before it takes the old one's place; here it also notes whether the lock was held then.
+    box.set_role("live")
+    before = _state(box)
+    (box.root / "unlock-step.sh").write_text(SIGNAL_INSIDE_UNLOCK)
+    step_log, sync_log = box.root / "unlock-step.log", box.root / "sync.log"
+    lock = box.pki("new") / "state.lock"
+    path = box.stub_path(
+        "sync", f'if flock -n "{lock}" true; then echo free; else echo held; fi >> "{sync_log}"\nexec "{SYNC}" "$@"\n'
+    )
+    done = box.run("new", "add-app", "test1", PATH=path, BASH_ENV=str(box.root / "unlock-step.sh"),
+                   UNLOCK_STEP_LOG=str(step_log))
+    # The signal came between the two steps.
+    assert step_log.read_text().strip() in ("exec 9>&-", 'STATE_LOCKED=""')
+    assert done.returncode == 143 and "add-app did not finish" in done.stderr
+    # Two rewrites, the line in and the line out again, both while the lock was held.
+    assert sync_log.read_text().splitlines() == ["held", "held"]
+    assert _state(box) == before and not _leftovers(box)
+    # The ring command had not been started, so nothing is asked about a token.
+    assert box.ring_calls() == [LIST] and not box.has_tokens()
+
+
 def test_add_device_runs_at_the_same_time_never_sign_together(box):
     """
     openssl reads ca.srl, takes the next serial number and writes it back, for each certificate. Two

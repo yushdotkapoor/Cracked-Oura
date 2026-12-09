@@ -143,10 +143,13 @@ state_lock() {
 }
 
 # Gives the lock back (closing the descriptor releases it). The end of the process does the same.
+# STATE_LOCKED is cleared first. A rollback that a signal starts between the two steps then takes
+# the lock again before it changes anything; the other order would let it rewrite devices.map
+# believing it still held a lock that was already given back.
 state_unlock() {
     if [ -n "$STATE_LOCKED" ]; then
-        exec 9<&-
         STATE_LOCKED=""
+        exec 9<&-
     fi
 }
 
