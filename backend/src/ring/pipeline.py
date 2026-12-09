@@ -39,7 +39,7 @@ The steps of one run, as built here:
    `BEGIN IMMEDIATE` transaction re-read I, delete this ring's rows of the chunk and insert the new ones (and, in
    a run with new batches, request a re-decode from the cutover, as below).
 6. One transaction: `last_batch_pk = B`, the counters, the version, the zone data version; Q cleared only when no
-   request arrived during the run.
+   request arrived during the run; the error rows of records not dated inside I deleted.
 
 Readings of the text where it leaves room, and the choice made here (each is one function or constant):
 
@@ -77,6 +77,9 @@ Readings of the text where it leaves room, and the choice made here (each is one
   emptied `collided_by_chunk` (review r2). So a run that stops after its reset or a chunk, by a kill, a lock or a
   failure, is followed by "everything". A run without new batches writes none: a version, a request or a zone data
   version that made it "everything" is still there for the next run, and its chunks hold no undecoded batch.
+- After a run, `ring_decode_error` holds the corrupt records dated inside I: step 6 deletes the rows of records now
+  undated or dated outside it. A chunk also loads records just outside I, and the run after a later cutover starts
+  again from the old one, so the rows of every loaded record would depend on the history (review r3).
 - Records are read whole, ids first and then a page at a time, never through a cursor left open while they are
   dated: with a rollback journal an open read holds a shared lock and every other writer's COMMIT waits for it.
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
@@ -270,6 +273,7 @@ def _feeds_a_session(bounds: Optional[Tuple[Optional[int], Optional[int]]]) -> b
             and derive.SESSION_MIN_MS <= bounds[1] - bounds[0] <= derive.SESSION_MAX_MS)
 
 
+# Ruling R1 (WP3p): a15 F-2 part 3 read narrowly; the literal rule breaks the a17 cost bound under anchor jitter.
 def _dirty_times(old: Optional["_Result"], new: "_Result") -> List[int]:
     """
     The times a record whose result differs adds to dirty_from (amendment 15 F-2 part 3, read narrowly; see the
@@ -473,6 +477,10 @@ class _Run:
                 self._dates.clear()
             self._dates[rec.id] = dated
         return dated
+
+    def dated_inside(self, rec: _Rec) -> bool:
+        dated = self.date(self.t_new, rec)
+        return dated is not None and _inside(self.interval, dated.unix_ms)
 
     def result(self, table: clock.Table, rec: _Rec) -> _Result:
         """Amendment 15 F-2 part 3: a record's date, and for a 0x76 record that decodes its two converted bounds."""
@@ -765,7 +773,7 @@ class _Run:
         next run could not see from dirty_from once a batch arrives (v3:869 fails); a reset has emptied the counts
         of chunks, and a full clock change need not stay full. Step 6 clears it when no other came (a14 F-6).
         """
-        if self.B > self.last:
+        if self.B > self.last:      # ruling R2 (WP3p): a14 F-6 amended, the pipeline writes this crash marker
             c.execute("UPDATE ring_decode_state SET redecode_from_ms = COALESCE(redecode_from_ms, ?) WHERE ring_id = ?",
                       (self.interval[0], self.ring_id))
 
@@ -838,8 +846,13 @@ class _Run:
         now = self.now_ms()
         counters = ", ".join(f"{name} = ?" for name in _COUNTERS)
         c = self.conn
+        # shortcut: dates each error row's record every run, sweep only on interval or clock changes if they grow
+        outside = [(rec.id,) for rec in self._iter_records(
+            "id IN (SELECT record_id FROM ring_decode_error) AND ring_id = ? AND batch_pk <= ?", (self.ring_id, self.B))
+            if not self.dated_inside(rec)]
         c.execute("BEGIN IMMEDIATE")
         try:
+            c.executemany("DELETE FROM ring_decode_error WHERE record_id = ?", outside)
             c.execute(
                 f"UPDATE ring_decode_state SET last_batch_pk = ?, decoder_version = ?, fail_count = 0, "
                 f"next_try_at_ms = NULL, last_run_at_ms = ?, last_ok_at_ms = ?, last_error = ?, lock_stops = 0, "
