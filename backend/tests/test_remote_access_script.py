@@ -1864,6 +1864,29 @@ def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_pa
     assert not (fresh.pki("old") / "state.lock").exists()
 
 
+@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
+def test_a_missing_device_list_is_made_again_as_init_makes_it(both, as_root):
+    # The old script appended to devices.map, which made a missing one. The new one rewrites the
+    # list, so it makes a missing one first (under the lock), with init's owner and mode.
+    path = both.fake_root() if as_root else os.environ.get("PATH", "/usr/bin:/bin")
+    for which in ("old", "new"):
+        (both.pki(which) / "devices.map").unlink()
+    rc, out, err = _same(both, "add-device", "mac", PATH=path)
+    assert rc == 0 and err == "" and "Device 'mac' added." in out
+    for which in ("old", "new"):
+        assert _owner_mode(both.pki(which) / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
+        assert both.map_lines(which) == [f"{_cert_sha1(both.pki(which) / 'devices' / 'mac.crt')} 1; # mac"]
+    assert not _leftovers(both)
+    # add-app too, and its rollback leaves the list as init would have made it.
+    both.set_role("live")
+    for how, rc, lines in (("no-bundle", 1, 0), ("", 0, 1)):
+        (both.pki("new") / "devices.map").unlink()
+        done = both.run("new", "add-app", f"test-{rc}", FAKE_CLI_ADD=how)
+        assert done.returncode == rc, done.stderr
+        assert _owner_mode(both.pki("new") / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
+        assert len(both.map_lines("new")) == lines and not _leftovers(both)
+
+
 def test_add_app_and_its_rollback_keep_owner_group_and_mode(box):
     box.set_role("live")
     group = OTHER_GROUPS[0] if OTHER_GROUPS else os.getegid()

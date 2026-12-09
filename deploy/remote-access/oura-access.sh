@@ -214,11 +214,11 @@ map_remove_lines_locked() {
     put_in_place "$tmp" "$DEVICES_MAP"
 }
 
-# Adds one line at the end of devices.map.
+# Adds one line at the end of devices.map, made first as init makes it when it is missing.
 map_append_line() { with_state_lock map_append_line_locked "$@"; }
 map_append_line_locked() {
     local line=$1 tmp before after
-    [ -f "$DEVICES_MAP" ] || return 1
+    map_create_locked || return 1
     before=$(count_lines "$DEVICES_MAP") || return 1
     tmp=$(state_tmp "$DEVICES_MAP") || return 1
     if ! { cat -- "$DEVICES_MAP" && printf '%s\n' "$line"; } > "$tmp" 2>/dev/null \
