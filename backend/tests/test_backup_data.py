@@ -477,13 +477,24 @@ def test_files_left_by_a_killed_run_are_removed_by_exact_name(scratch, keys):
             scratch.dest / "cracked-oura-20261201T000000Z.tar.gpg.partial.AbC123"]
     for path in kept:
         _write(path, b"not left by this script")
+    # Symbolic links named exactly like what a killed run leaves: the script never makes one, so each stays,
+    # and so does what it points to.
+    target_dir, target_file = scratch.root / "link-target-dir", scratch.root / "link-target-file"
+    _write(target_dir / "file", b"not left by this script")
+    _write(target_file, b"not left by this script")
+    links = {scratch.data / ".backup-tmp.Sym123": target_dir, scratch.data / ".backup_status.json.Sym456": target_file,
+             scratch.dest / ".cracked-oura-20261201T000000Z.tar.gpg.partial.Sym789": target_file}
+    for link, target in links.items():
+        link.symlink_to(target)
     scratch.good_conf()
     result = scratch.run()
     assert result.returncode == 0, result.stderr
     for path in stale:
         assert not os.path.lexists(path), path
-    for path in kept:
+    for path in kept + [target_dir / "file", target_file]:
         assert path.read_bytes() == b"not left by this script", path
+    for link, target in links.items():
+        assert link.is_symlink() and link.readlink() == target, link
 
 
 # A `date` stub body: the archive name's stamp is always 20261208T120000Z; every other use of date is real.
@@ -637,6 +648,7 @@ def test_pruning_touches_only_regular_files_with_the_exact_archive_name(scratch,
         "cracked-oura-20200101T000000Z.tar.gpg.partial": "file",
         "cracked-oura-2020010T000000Z.tar.gpg": "file",  # 7 digits
         "cracked-oura-20200101T000000Z.tar.gpg.bak": "file",
+        "cracked-oura-20200101T000000Z.tar.gpg.copy.tar.gpg": "file",  # the archive name, then more
         "Cracked-Oura-20200101T000000Z.tar.gpg": "file",
         "x-cracked-oura-20200101T000000Z.tar.gpg": "file",
         "cracked-oura-19990101T000000Z.tar.gpg": "symlink",  # the oldest name, but a symlink
@@ -719,7 +731,7 @@ def _refusal_cases():
         "KEEP negative": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=-1\n"), "KEEP"),
         "KEEP not a number": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=ten\n"), "KEEP"),
         "KEEP fraction": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1.5\n"), "KEEP"),
-        "KEEP too large": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=10000000\n"), "KEEP"),
+        "KEEP too large": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1000000\n"), "KEEP"),
         "setting twice": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRECIPIENT={s.keys.fpr}\n"), "set twice"),
         "not NAME=value": (lambda s: s.conf(f"RECIPIENT {s.keys.fpr}\n"), "expected NAME=value"),
         "conf writable by others": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\n", 0o620), "writable by other users"),
