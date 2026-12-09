@@ -257,6 +257,66 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         XCTAssertEqual(w.wizard?.reconnectOk, false)
     }
 
+    // MARK: §6.2
+
+    /// §6 test 1: a kill after the block, relaunch, a kill after the block again, relaunch → the third
+    /// authentication latches before `2f 01 2b`. Exactly two blocks are written.
+    func testTwoKillsInsideTheResultWaitLatchTheThirdAuthenticationBeforeTheNonce() {
+        let w = PairingWorld()
+        w.ring.authMode = { _ in .silence }
+        w.crash(when: { w.ring.writes.auths == 1 })
+        XCTAssertEqual(w.wizard?.authNoResult, 1, "the kill inside the wait counts")
+        w.crash(when: { w.ring.writes.auths == 2 })
+        XCTAssertEqual(w.wizard?.authNoResult, 2)
+        let nonces = w.ring.writes.filter { $0 == Frames.nonce }.count
+        XCTAssertEqual(w.run(), .latched(reason: PairingFlow.noResultLatchReason))
+        XCTAssertEqual(w.ring.writes.filter { $0 == Frames.nonce }.count, nonces, "nothing written, not even 2f 01 2b")
+        XCTAssertEqual(w.ring.writes.auths, 2, "exactly two blocks")
+        XCTAssertEqual(w.wizard?.authNoResult, 0)
+    }
+
+    /// §6 test 2: when the ring receives `2f 11 2d`, the store already holds the old count + 1 (old count 0 at
+    /// R10, 1 at R10's retry, 0 again at R12).
+    func testTheCountIsPersistedBeforeTheBlockIsWritten() {
+        let w = PairingWorld()
+        let seen = Box<[Int?]>([])
+        w.ring.onWrite = { bytes in
+            if bytes.count == 19, bytes.starts(with: Frames.authPrefix) { seen.value.append(w.wizard?.authNoResult) }
+        }
+        w.ring.authMode = { $0 == 1 ? .silence : .normal }
+        guard case .stopped(.r10, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(Array(seen.value.prefix(3)), [1, 2, 1])
+    }
+
+    /// §6 tests 3 and 4: from old count 0, a result 00 → 0, a result 01 → 0 and latched, silence → 1 and no
+    /// latch; from old count 1, silence → latch and 0, and a result 02 takes off only its own 1 (→ 1).
+    func testTheCountAfterEachEndOfAnAuthentication() {
+        let ok = PairingWorld()
+        let atR11 = ok.firstSight(of: .r11)
+        XCTAssertEqual(ok.run(), .finished)
+        XCTAssertEqual(atR11.value?.wizard?.authNoResult, 0, "00 → 0")
+
+        let refused = PairingWorld()
+        refused.ring.authMode = { _ in .result(0x01) }
+        XCTAssertEqual(refused.run(), .latched(reason: "authentication refused (result 01)"))
+        XCTAssertEqual(refused.wizard?.authNoResult, 0, "01 → 0")
+
+        let silent = PairingWorld()
+        silent.ring.authMode = { _ in .silence }
+        guard case .stopped(.r10, _) = silent.run() else { return XCTFail() }
+        XCTAssertEqual(silent.wizard?.authNoResult, 1, "silence → 1")
+        XCTAssertNil(silent.state.syncLatch)
+        XCTAssertEqual(silent.run(), .latched(reason: PairingFlow.noResultLatchReason), "old count 1, silence")
+        XCTAssertEqual(silent.wizard?.authNoResult, 0)
+
+        let late = PairingWorld()
+        late.ring.authMode = { $0 == 1 ? .silence : .result(0x02) }
+        guard case .stopped(.r10, _) = late.run() else { return XCTFail() }
+        XCTAssertEqual(late.run(), .latched(reason: "authentication refused (result 02)"))
+        XCTAssertEqual(late.wizard?.authNoResult, 1, "old count 1, result 02: its own 1 taken off")
+    }
+
     // MARK: §7.6
 
     /// §7 point 6: a kill between the "sent" persist and the install frame; another host keys the ring;
