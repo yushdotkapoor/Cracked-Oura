@@ -274,14 +274,7 @@ final class OSLogTests: XCTestCase {
 
     func testRandomKeysAsPythonReprInATupleAListOrADictKeyLeaveNoByte() {
         // Seeded, so that every run checks the same 2,000 keys.
-        var state: UInt64 = 0x0123_4567_89ab_cdef
-        func next() -> UInt64 {
-            state &+= 0x9e37_79b9_7f4a_7c15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
-            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
-            return z ^ (z >> 31)
-        }
+        var random = SplitMix(state: 0x0123_4567_89ab_cdef)
         /// Python's `repr` of bytes.
         func repr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
             let quote: UInt8 = bytes.contains(0x27) && !bytes.contains(0x22) ? 0x22 : 0x27
@@ -303,7 +296,7 @@ final class OSLogTests: XCTestCase {
         var failures = 0
         var example = ""
         for _ in 0 ..< 2_000 {
-            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: next()) }
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
             let (literal, quote) = repr(key)
             XCTAssertTrue(literal.contains(#"\x"#), literal)
             let redacted = "b" + quote + "<redacted>" + quote
@@ -368,6 +361,67 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    func testRandomKeysInBase64LeaveNoRunOfTwelveOfTheirCharacters() {
+        // Seeded, so that every run checks the same 3,000 keys, each in three spellings and six places.
+        var random = SplitMix(state: 0x0f6a_f00b_a5e0_5eed)
+        let hexDigits = Array("0123456789abcdefABCDEF")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        /// Rule 6's hole (see the header): no capital or no small letter, or only letters and no capital
+        /// followed by anything but a small letter. Such spellings are skipped, though other rules take some
+        /// of them: 2 of the 9,000 here. Run over 200,000 keys, no spelling outside the hole failed.
+        func inRule6Hole(_ spelling: String) -> Bool {
+            let body = spelling.filter { $0 != "=" }
+            let pairs = zip(body, body.dropFirst())
+            return !body.contains(where: \.isUppercase) || !body.contains(where: \.isLowercase)
+                || (body == spelling && body.allSatisfy(\.isLetter) && !pairs.contains { $0.0.isUppercase && !$0.1.isLowercase })
+        }
+        var checked = 0
+        var inHole = 0
+        var failures: [String] = []
+        for round in 0 ..< 3_000 {
+            var standard = Array(Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }).base64EncodedString())
+            // Every other key gets a head that another rule takes: 8 to 15 hex digits (rule 5) or 16 to 18
+            // (rule 1) before a sign, or a frame of two-digit groups (rule 3). Only characters before the
+            // 22nd change, so it is still the base64 of 16 bytes.
+            if round % 2 == 1 {
+                let kind = random.next() % 3
+                if kind < 2 {
+                    let count = kind == 0 ? 8 + Int(random.next() % 8) : 16 + Int(random.next() % 3)
+                    for index in 0 ..< count { standard[index] = pick(hexDigits) }
+                    standard[count] = pick(["+", "/"])
+                } else {
+                    for index in 0 ..< 3 + Int(random.next() % 2) {
+                        standard[3 * index] = pick(hexDigits)
+                        standard[3 * index + 1] = pick(hexDigits)
+                        standard[3 * index + 2] = pick(["+", "/"])
+                    }
+                }
+            }
+            let padded = String(standard)
+            XCTAssertEqual(Data(base64Encoded: padded)?.count, 16, padded)
+            let unpadded = String(padded.dropLast(2))
+            let urlSafe = String(unpadded.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [padded, unpadded, urlSafe] {
+                if inRule6Hole(spelling) {
+                    inHole += 1
+                    continue
+                }
+                let characters = Array(spelling)
+                for (prefix, suffix) in [("key ", ""), ("key=", ";"), ("token \"", "\" ok"), ("(", ", 16)"), ("[", "]"),
+                                         ("at 2026-12-08 18:25:48 ", " done")] {
+                    checked += 1
+                    let out = LogScrubber.scrub(prefix + spelling + suffix)
+                    let left = (0 ... characters.count - 12).contains { out.contains(String(characters[$0 ..< $0 + 12])) }
+                    if left || out != prefix + "<redacted>" + suffix {
+                        failures.append("\(prefix + spelling + suffix) -> \(out)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(checked, (9_000 - inHole) * 6)
+        XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
+    }
+
     // MARK: The other direction
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
@@ -425,6 +479,7 @@ final class OSLogTests: XCTestCase {
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
+            "key AbcDefGhiJklMnoPqrStUw",     // 16 bytes whose base64 has only letters and reads as camel case
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
@@ -531,7 +586,7 @@ final class OSLogTests: XCTestCase {
         let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "GH_", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
                      "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
                      "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
-                     #"\x41 b'\x42' "#]
+                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
@@ -579,6 +634,19 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(sink.lines.map(\.category), ["drain", "other"])
         XCTAssertEqual(sink.lines.map(\.message), ["auth block <redacted> sent", "hello"])
         XCTAssertEqual(SystemLog.subsystem, "org.crackedoura.ring")
+    }
+}
+
+/// SplitMix64, for seeded fuzzing.
+struct SplitMix {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9e37_79b9_7f4a_7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+        return z ^ (z >> 31)
     }
 }
 

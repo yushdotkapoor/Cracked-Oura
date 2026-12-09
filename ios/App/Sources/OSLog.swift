@@ -60,8 +60,11 @@
 // whose three two-digit bytes read as a time of day (`12:34:56`); outside a bytes literal, two escapes or
 // fewer (`\x24\x10`), and escapes four characters or more apart or on separate lines (`\x2fABCD\x11`); a
 // bytes literal without a `\x` escape (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case
-// word (`peripheralIdentifierChanged`); base64 that does not start a word in the sense above; octal or
-// `\u{}` escapes; and any encoding not listed.
+// word (`peripheralIdentifierChanged`); base64 that does not start a word or that rule 6 does not take,
+// which leaves a 16-byte key in base64 standing when it has no capital or no small letter, or, without
+// padding, only letters and a small letter after each capital (`AbcDefGhiJklMnoPqrStUw`): about one key
+// in 6,000 without padding, standard or URL-safe, and one in 80,000 with it; octal or `\u{}` escapes; and
+// any encoding not listed.
 
 import RingCore
 
@@ -517,7 +520,7 @@ public enum LogScrubber {
         let padded = end > bodyEnd
         if padded || run.contains(where: { !isUpper($0) && !isLower($0) }) { return end }
         // No digit, sign or padding: a camel-case word has a small letter after each capital; sixteen
-        // random bytes almost never do.
+        // random bytes seldom do (see the holes in the header).
         let notCamelCase = zip(run, run.dropFirst()).contains { isUpper($0.0) && !isLower($0.1) }
         if run.count >= 22 && notCamelCase { return end }
         weakRunEnd = bodyEnd
