@@ -91,7 +91,9 @@
 // signs, as any text: rules 1, 2 (16 bytes, not a frame) and 4 (`user:79:04:...@`, a host `79.04.61...`,
 // `/79/04/...`), and standard base64 of whole pieces between `/`, 22 characters that could be 16 bytes
 // with a capital among them, or 24 that start as a frame (`/keys/xDvK12wAipsKa1/JMxVKbQ==/install`); not
-// inside an IPv6 address in `[...]`. What is replaced stops at a `/`, so the words after it stay. The rest
+// inside an IPv6 address in `[...]` of fewer than 16 digits (`[2001:db8::1]`, `[2001:db8:1:2:3:4:5:6]`);
+// one of more is searched too, as eight full words hold 16 bytes as a key written so does. What is
+// replaced stops at a `/`, so the words after it stay. The rest
 // is judged a piece at a time: its scheme and host parted at `:` `/` `.` `[` `]` `@`, its path at `/`, so
 // that an address, a port and the words of a path stay (`https://10.20.30.40:8080/api/v2/ring/upload`,
 // `https://[2001:db8::1]:8443/...`), and a key that is a piece of its own is replaced (`/keys/<key>/install`,
@@ -112,8 +114,8 @@
 // by a word that does not end in `key` when the key has no digit, `==` or three capitals (`auth<key>`);
 // a frame starting `24` in base64 with no small letter, glued to a word of capitals with no sign between
 // (`TXJBA...`); a key written as a UUID that reads as version 4, kept as the app's ids are; a key written
-// as an IPv6 address in `[...]`, the host of a URL (`https://[7904:6175:...:ccf4]/`), kept as an address
-// is; octal or `\u{}` escapes; and any encoding not listed.
+// as an IPv6 address, the host of a URL, of fewer than 16 digits with leading zeros dropped
+// (`[2001:db8:1:2:3:4:5:6]`), kept as an address is; octal or `\u{}` escapes; and any encoding not listed.
 // Measured (a line that passed left the whole key):
 //   - on 1,000,000 uniformly random 16-byte keys per form, each in a log line, in standard and in URL-safe
 //     base64, each with and without padding: glued as `v2key<key>` or `deviceKey<key>`, none passed; as
@@ -126,9 +128,7 @@
 //     `:` `.` `-` `/` `,` or a space, with or without leading zeros; 16- and 32-bit words; decimal; `%`
 //     escapes; base64 in both alphabets with and without padding; a frame starting `24` in base64 and in
 //     hex) in each of 15 places (the user, the password, the host, a host label, the port, the path, the
-//     query, the fragment, an IPv6 address in `[...]` as the host): none passed, but in that address,
-//     4,000 of 4,000 lines in the two forms that read as one (eight 16-bit words, with or without leading
-//     zeros).
+//     query, the fragment, an IPv6 address in `[...]` as the host): none passed.
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -226,7 +226,7 @@ public enum LogScrubber {
             if let url = url(bytes, at: index) {
                 // Keys first, over the whole URL as over any text, so that one across its signs is taken
                 // (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`, base64 holding a `/`; `keyEnd`).
-                // Not inside an IPv6 address in `[...]`, which holds 16 bytes as a key does.
+                // Not inside an IPv6 address in `[...]` of fewer than 16 digits (`ipv6End`).
                 var piece = index, position = index
                 while position < url.path {
                     if position < url.host, bytes[position] == 0x5b,
@@ -514,9 +514,11 @@ public enum LogScrubber {
     }
 
     /// The `]` that closes an IPv6 address from `start` (after its `[`): three to nine groups of up to four
-    /// hex digits parted by `:` (so `::` too), the last maybe an IPv4 address; or nil.
+    /// hex digits parted by `:`, the last maybe an IPv4 address; or nil. Only one of fewer than 16 digits in
+    /// all (`[2001:db8:1:2:3:4:5:6]`): eight full words hold 16 bytes, as a key written so does
+    /// (`[7904:6175:...:ccf4]`), and one shortened by `::` holds too few for `keyEnd` to take.
     private static func ipv6End(_ bytes: [UInt8], from start: Int, before limit: Int) -> Int? {
-        var end = start, groups = 1, digits = 0, dotted = false
+        var end = start, groups = 1, digits = 0, total = 0, dotted = false
         while end < limit, bytes[end] != 0x5d {
             if bytes[end] == 0x3a, !dotted {
                 groups += 1
@@ -525,12 +527,13 @@ public enum LogScrubber {
                 dotted = true
             } else if isHex(bytes[end]), dotted || digits < 4 {
                 digits += 1
+                total += 1
             } else {
                 return nil
             }
             end += 1
         }
-        return end < limit && (3 ... 9).contains(groups) ? end : nil
+        return end < limit && total < 16 && (3 ... 9).contains(groups) ? end : nil
     }
 
     /// The number of hex digits of the group that starts at `start` (without a `0x`), its end, and whether

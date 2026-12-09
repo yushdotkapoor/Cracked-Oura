@@ -1055,11 +1055,20 @@ final class OSLogTests: XCTestCase {
              "get https://ring.example.org/keys/<redacted>/install status=200"),
             ("get https://[2001:db8::1]:8443/keys/JBBdGhrL2BOw/R1cDOWsB+bs status=200",
              "get https://[2001:db8::1]:<redacted> status=200"),
+            // An IPv6 address of eight full words holds 16 bytes, as a key written so does (at 3820071, 4,000
+            // of 4,000 lines passed); one of fewer than 16 digits stays (`[2001:db8:1:2:3:4:5:6]` above), and one
+            // shortened by `::` holds too few bytes to be taken. The port goes with it, as above.
+            ("get https://[7904:6175:d95d:39db:dfae:8046:fcc9:ccf4]:8443/up status=200",
+             "get https://[<redacted>/up status=200"),
+            ("get https://[7904:6175:d95d:39db:dfae:46:fcc9:f4]/up status=200",
+             "get https://[<redacted>]/up status=200"),
+            ("get https://[2001:db8:10:20:30:4:5:6]/up status=200", "get https://[<redacted>]/up status=200"),
+            ("get https://[2001:db8:10:20:3:4:5:6]/up status=200", "get https://[2001:db8:10:20:3:4:5:6]/up status=200"),
+            ("get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200",
+             "get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
-        // Known to pass, as an IPv6 address passes: a key written as one, the host of a URL
-        // (`https://[7904:6175:...:ccf4]/`). Not asserted here.
         //
         // Seeded: keys in the forms rules 1, 2, 4 and 6 take, in each part of a URL.
         var random = SplitMix(state: 0x0e1_5ca1_ab1e_f3f3)
@@ -1076,10 +1085,11 @@ final class OSLogTests: XCTestCase {
                 (hex.joined(separator: "/"), 23), (hex.joined(separator: "-"), 23), (words.joined(separator: "."), 19),
                 (key.map { String($0) }.joined(separator: "."), 15), (hex.map { "%" + $0 }.joined(), 24),
                 (Data(key).base64EncodedString(), 11), (String(Data(key).base64EncodedString().dropLast(2)), 11),
-                (frame, 11),
+                (frame, 11), (words.joined(separator: ":"), 19),
             ]
             for (spelling, shown) in forms {
                 for template in ["https://user:{k}@ring.example.org/up", "https://{k}@ring.example.org/up",
+                                 "https://[{k}]:8443/up",
                                  "https://{k}/up", "https://{k}.ring.example.org/up", "https://ring.example.org:{k}/up",
                                  "https://ring.example.org/keys/{k}/install", "https://ring.example.org/up/{k}",
                                  "https://ring.example.org/up?key={k}&n=1", "https://ring.example.org/up#{k}",
