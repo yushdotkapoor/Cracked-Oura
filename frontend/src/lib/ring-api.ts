@@ -142,8 +142,8 @@ export interface RingStatus {
      * cannot read its device list.
      */
     devices?: RingUploadDevice[] | null;
-    /** Kept copies of failed Oura imports. Absent on servers without that package. */
-    import_retry?: ImportRetryStatus;
+    /** Kept copies of failed Oura imports. Absent on servers without that package; null: no line (Z D-1). */
+    import_retry?: ImportRetryStatus | null;
 }
 
 // -----------------------------------------------------------------------------

@@ -432,6 +432,13 @@ describe('describeRingStatus', () => {
         assert.deepEqual(line(undefined), []);
     });
 
+    test('import_retry: null (the server could not read its kept copies) draws no retry line', () => {
+        const status = fx.statusWith([fx.RING_HEALTHY], { import_retry: null });
+        assert.deepEqual(ringApi.describeRingStatus(status).serverNotices, []);
+        assert.doesNotMatch(visibleText(ready(status)), /failed import|import-retry/);
+        assert.deepEqual(ringApi.describeRingStatus({ ...fx.STATUS_NO_RINGS, import_retry: null }).serverNotices, []);
+    });
+
     test('the retry-copy line takes the age of the retryable copy when the server sends it', () => {
         const sha = 'a'.repeat(64);
         const text = (import_retry: RingStatus['import_retry']) => describeOne(fx.RING_HEALTHY, { import_retry }).model.serverNotices[0].text;
