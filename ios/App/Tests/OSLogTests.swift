@@ -302,29 +302,11 @@ final class OSLogTests: XCTestCase {
     func testRandomKeysAsPythonReprInATupleAListOrADictKeyLeaveNoByte() {
         // Seeded, so that every run checks the same 2,000 keys.
         var random = SplitMix(state: 0x0123_4567_89ab_cdef)
-        /// Python's `repr` of bytes.
-        func repr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
-            let quote: UInt8 = bytes.contains(0x27) && !bytes.contains(0x22) ? 0x22 : 0x27
-            var inside = ""
-            for byte in bytes {
-                switch byte {
-                case 0x5c: inside += #"\\"#
-                case 0x09: inside += #"\t"#
-                case 0x0a: inside += #"\n"#
-                case 0x0d: inside += #"\r"#
-                case quote: inside += #"\"# + String(UnicodeScalar(byte))
-                case 0x20 ... 0x7e: inside += String(UnicodeScalar(byte))
-                default: inside += String(format: #"\x%02x"#, byte)
-                }
-            }
-            let mark = String(UnicodeScalar(quote))
-            return ("b" + mark + inside + mark, mark)
-        }
         var failures = 0
         var example = ""
         for _ in 0 ..< 2_000 {
             let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
-            let (literal, quote) = repr(key)
+            let (literal, quote) = pythonRepr(key)
             XCTAssertTrue(literal.contains(#"\x"#), literal)
             let redacted = "b" + quote + "<redacted>" + quote
             for (line, expected) in [("(" + literal + ", 16)", "(" + redacted + ", 16)"),
@@ -334,6 +316,41 @@ final class OSLogTests: XCTestCase {
                     failures += 1
                     if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line))" }
                 }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 7 escaped once more (round 2 finding 2: `\\xca` was read as a backslash and an `x`)
+
+    func testABytesLiteralEscapedOnceMoreIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's, as a JSON string or a debug description writes the tuple.
+            (#"(b'\\xca\\x80t98D\\xce\\xfdXs=IJx\\x8b\\x9e', 16)"#, "(b'<redacted>', 16)"),
+            // Python's other quote, which JSON writes `\"`; a doubled escaped quote does not close a literal,
+            // a doubled backslash before the quote does.
+            (#"{"k":"b\"it's\\x96\\x8b+h9D1\""}"#, #"{"k":"b\"<redacted>\""}"#),
+            (#"(b'\\x96\\'\"+h9D1', 16)"#, "(b'<redacted>', 16)"),
+            (#"(b'\\x96\\\\', 16)"#, "(b'<redacted>', 16)"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys each run, their repr escaped as JSON escapes a string.
+        var random = SplitMix(state: 0x7e57_d0b1_ed0e_5ca9)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let (literal, quote) = pythonRepr(key)
+            let doubled = literal.replacingOccurrences(of: #"\"#, with: #"\\"#).replacingOccurrences(of: "\"", with: #"\""#)
+            let mark = quote == "'" ? "'" : #"\""#
+            let redacted = "b" + mark + "<redacted>" + mark
+            for (line, expected) in [("(" + doubled + ", 16)", "(" + redacted + ", 16)"),
+                                     ("[" + doubled + "]", "[" + redacted + "]"),
+                                     ("{" + doubled + ": 1}", "{" + redacted + ": 1}")]
+                where LogScrubber.scrub(line) != expected {
+                failures += 1
+                if example.isEmpty { example = "\(line) -> \(LogScrubber.scrub(line))" }
             }
         }
         XCTAssertEqual(failures, 0, example)
@@ -429,11 +446,15 @@ final class OSLogTests: XCTestCase {
             // Three capitals among the last 22 characters, the last of them A, Q, g or w.
             ("key abcdefGhijklmNopqrStuw end", "key <redacted> end"),
             ("key xyzabcdefGhijklmNopqrStuw end", "key <redacted> end"),  // the last 22 of a longer run
-            // Two capitals (the hole), a last character that cannot end 16 bytes, 21 characters, one `=`.
-            ("key abcdefGhijklmnopqrStuw end", same),
+            // 22 characters of their own need nothing more: two capitals, one `=`.
+            ("key abcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key axpqmemsabtqpttrrhgpqw= end", "key <redacted> end"),
+            // Glued to a letter before them, two capitals (the hole); a last character that cannot end 16
+            // bytes; 21 characters; one `=`.
+            ("key xabcdefGhijklmnopqrStuw end", same),
             ("key abcdefGhijklmNopqrStux end", same),
             ("key bcdefGhijklmNopqrStuw end", same),
-            ("key axpqmemsabtqpttrrhgpqw= end", same),
+            ("key xaxpqmemsabtqpttrrhgpqw= end", same),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
         }
@@ -448,19 +469,7 @@ final class OSLogTests: XCTestCase {
         var random = SplitMix(state: 0x0f6a_f00b_a5e0_5eed)
         let hexDigits = Array("0123456789abcdefABCDEF")
         func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
-        /// Rule 6's hole (see the header): no padding, no digit, fewer than three capitals, and no capital,
-        /// no small letter, or only letters and no capital followed by anything but a small letter. Such
-        /// spellings are skipped: none of the 21,000 here. A standalone run over 500,000 keys in each
-        /// spelling without padding found no failure.
-        func inRule6Hole(_ spelling: String) -> Bool {
-            let pairs = zip(spelling, spelling.dropFirst())
-            let capitals = spelling.filter(\.isUppercase).count
-            return !spelling.contains("=") && !spelling.contains(where: \.isNumber) && capitals < 3
-                && (capitals == 0 || !spelling.contains(where: \.isLowercase)
-                    || (spelling.allSatisfy(\.isLetter) && !pairs.contains { $0.0.isUppercase && !$0.1.isLowercase }))
-        }
         var checked = 0
-        var inHole = 0
         var failures: [String] = []
         for round in 0 ..< 3_000 {
             var standard = Array(Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }).base64EncodedString())
@@ -491,12 +500,7 @@ final class OSLogTests: XCTestCase {
                 text.replacingOccurrences(of: "+", with: "%2B").replacingOccurrences(of: "/", with: "%2F")
                     .replacingOccurrences(of: "=", with: "%3D")
             }
-            for (plain, spelling) in [(padded, padded), (unpadded, unpadded), (urlSafe, urlSafe), (padded, json(padded)),
-                                      (unpadded, json(unpadded)), (padded, query(padded)), (unpadded, query(unpadded))] {
-                if inRule6Hole(plain) {
-                    inHole += 1
-                    continue
-                }
+            for spelling in [padded, unpadded, urlSafe, json(padded), json(unpadded), query(padded), query(unpadded)] {
                 let characters = Array(spelling)
                 for (prefix, suffix) in [("key ", ""), ("key=", ";"), ("token \"", "\" ok"), ("(", ", 16)"), ("[", "]"),
                                          ("at 2026-12-08 18:25:48 ", " done")] {
@@ -513,8 +517,93 @@ final class OSLogTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(checked, (21_000 - inHole) * 6)
+        XCTAssertEqual(checked, 21_000 * 6)
         XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
+    }
+
+    // MARK: Rule 6(b) inside a run, and alone (round 2 finding 1: a key with base64 characters after it, or
+    // alone with no digit and fewer than three capitals, passed whole)
+
+    func testABase64KeyBetweenSignsOrAloneIsRedacted() {
+        for spelling in ["qmjaifyr+f1atqwt8kag2w", "jibxjzujqlMcBetyqtmxaw", "jibxjzujqlmcbetyqtmxaw",
+                         "/ibxjzujqlmcbetyqtmxaw"] {
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+        }
+        for (line, expected) in [
+            // The reviewer's four.
+            ("POST /api/ring/keys/qmjaifyr+f1atqwt8kag2w/install 200", "POST <redacted> 200"),
+            ("key_qmjaifyr+f1atqwt8kag2w_v2 done", "<redacted> done"),
+            ("ring abc-qmjaifyr+f1atqwt8kag2w-xyz", "ring <redacted>"),
+            ("key jibxjzujqlMcBetyqtmxaw", "key <redacted>"),
+            // Letters only between signs, also as JSON writes `/`; a sign at its head, glued to a word.
+            ("POST /keys/jibxjzujqlMcBetyqtmxaw/install", "POST <redacted>"),
+            (#"{"path":"\/keys\/jibxjzujqlmcbetyqtmxaw\/install"}"#, #"{"path":"<redacted>"}"#),
+            ("key keys_ibxjzujqlmcbetyqtmxaw done", "key <redacted> done"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testRandomKeysFromRule6aSHolesLeaveNoRunOfTwelveOfTheirCharacters() {
+        // Seeded. Each key has no digit and no padding, and either no capital, no small letter, or one or
+        // two capitals in small letters: what rule 6(a) leaves. Before (b) looked inside a run, a key with
+        // base64 characters after it passed whole.
+        var random = SplitMix(state: 0xb64_0bad_cafe_f00d)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        let upper = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        var failures: [String] = []
+        for round in 0 ..< 3_000 {
+            var key: [Character]
+            switch round % 3 {
+            case 0: key = (0 ..< 21).map { _ in pick(lower + ["+", "/"]) } + [pick(["g", "w"])]
+            case 1: key = (0 ..< 21).map { _ in pick(upper + ["+", "/"]) } + [pick(["A", "Q"])]
+            default:
+                key = (0 ..< 21).map { _ in pick(lower) } + [pick(["g", "w"])]
+                for _ in 0 ... round % 2 { key[Int(random.next() % 20)] = pick(upper) }
+            }
+            let standard = String(key)
+            XCTAssertEqual(Data(base64Encoded: standard + "==")?.count, 16, standard)
+            let urlSafe = String(key.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            let json = standard.replacingOccurrences(of: "/", with: #"\/"#)
+            for spelling in [standard, urlSafe, json] {
+                let characters = Array(spelling)
+                for (prefix, suffix) in [("key ", ""), ("key ", " end"), ("POST /api/ring/keys/", "/install 200"),
+                                         ("key_", "_v2 done"), ("ring abc-", "-xyz"), ("(", ", 16)"),
+                                         (#"{"k":""#, #""}"#)] {
+                    let out = LogScrubber.scrub(prefix + spelling + suffix)
+                    if (0 ... characters.count - 12).contains(where: { out.contains(String(characters[$0 ..< $0 + 12])) }) {
+                        failures.append("\(prefix + spelling + suffix) -> \(out)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
+    }
+
+    /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
+    func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
+        let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }
+        for (line, expected) in [
+            // Quotes and backslashes do not count towards a separator's three characters (`"], ["` has three
+            // that do), not even escaped once more.
+            ("key [" + pairs.map { #"["\#($0)"]"# }.joined(separator: ", ") + "]", #"key [["<redacted>"]]"#),
+            ("key [" + pairs.map { "['\($0)']" }.joined(separator: ", ") + "]", "key [['<redacted>']]"),
+            ("key [" + pairs.map { #"\\\"\#($0)\\\""# }.joined(separator: ", ") + "]", #"key [\\\"<redacted>\\\"]"#),
+            // Three characters link (four do not, see the holes), and a character outside ASCII counts once.
+            ("key " + pairs.joined(separator: " <-> ") + " end", "key <redacted> end"),
+            ("key " + pairs.joined(separator: " \u{2190}\u{2192} ") + " end", "key <redacted> end"),
+            // A group of three digits shows 16-bit words, as one of four does: eight words, 16 bytes.
+            ("install abc:1:2:3:4:5:6:7", "install <redacted>"),
+            // `%3D` is padding: `==` after the last 22 characters of a key glued to a word.
+            ("id keyaxpqmemsabtqpttrrhgpqw%3D%3D end", "id <redacted> end"),
+            // `-` is a sign for rule 6(a), as the header says.
+            ("hsts Strict-Transport-Security", "hsts <redacted>"),
+            // A word of 22 letters that ends as 16 bytes do, replaced as the header says.
+            ("ble peripheralIsConnecting", "ble <redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
     }
 
     // MARK: The other direction
@@ -574,7 +663,12 @@ final class OSLogTests: XCTestCase {
             #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
-            "key abcdefGhijklmnopqrStuw",     // 16 bytes in base64: letters, camel case, two capitals
+            // 16 bytes in base64 glued to a word, before or after them: no digit, no padding, fewer than
+            // three capitals and (a) does not take them. A digit outside the 22 does not count.
+            "key xabcdefGhijklmnopqrStuw",
+            "id v2keyaxpqmemsabtqpttrrhgpqw",
+            "key axpqmemsabtqpttrrhgpqwx",
+            "key WeeaxayzwHnWnHiwEfVcrwx",    // camel case, glued after: about one key in 5,600
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
@@ -739,6 +833,25 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(sink.lines.map(\.message), ["auth block <redacted> sent", "hello"])
         XCTAssertEqual(SystemLog.subsystem, "org.crackedoura.ring")
     }
+}
+
+/// Python's `repr` of bytes, and the quote it chose.
+func pythonRepr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
+    let quote: UInt8 = bytes.contains(0x27) && !bytes.contains(0x22) ? 0x22 : 0x27
+    var inside = ""
+    for byte in bytes {
+        switch byte {
+        case 0x5c: inside += #"\\"#
+        case 0x09: inside += #"\t"#
+        case 0x0a: inside += #"\n"#
+        case 0x0d: inside += #"\r"#
+        case quote: inside += #"\"# + String(UnicodeScalar(byte))
+        case 0x20 ... 0x7e: inside += String(UnicodeScalar(byte))
+        default: inside += String(format: #"\x%02x"#, byte)
+        }
+    }
+    let mark = String(UnicodeScalar(quote))
+    return ("b" + mark + inside + mark, mark)
 }
 
 /// SplitMix64, for seeded fuzzing.

@@ -36,13 +36,19 @@
 //          `\ %`, so URL-safe base64 too) or padding, or 22 or more bytes (16 bytes without padding) and
 //          a capital followed by something other than a small letter; so a word like
 //          `Strict-Transport-Security` is replaced as well; or
-//      (b) its last 22 bytes could be the base64 of 16 bytes (the last of them `A` `Q` `g` or `w`) and
-//          have `==` after them, a digit among them or three capitals: what (a) leaves of a key, with no
-//          capital, no small letter, or letters that read as camel case. A camel-case word whose last 22
-//          letters end so and hold three capitals (`centralManagerIsScanning`) is replaced as well.
+//      (b) 22 of its characters could be the base64 of 16 bytes: the last of them `A` `Q` `g` or `w`, they
+//          end the run or stand before a sign, and either they stand alone (they start the run, follow a
+//          sign or start with one: a word of their own, `/keys/<key>/install`, `key_<key>_v2`) or they have
+//          `==` after them, a digit among them or three capitals. That is what (a) leaves of a key: no
+//          capital, no small letter, or letters that read as camel case. A word of 22 letters that ends so
+//          (`peripheralIsConnecting`), a camel-case word whose last 22 letters end so and hold three
+//          capitals (`centralManagerIsScanning`) and a path whose last 22 characters end so and hold a
+//          digit (`/api/v2/ring/upload-pending`) are replaced as well.
 //   7. The inside of a Python bytes literal (`b'...'` or `b"..."`, the `b` starting a word) that holds a
 //      `\x` escape: all of it, printable bytes too (`b'\x96\x8b\x14+h9D1'` becomes `b'<redacted>'`), up to
-//      the closing quote or, when there is none, the end of the line. Literals are looked for first, over
+//      the closing quote or, when there is none, the end of the line. Also such a literal escaped once more,
+//      as JSON or a debug description writes it, each backslash doubled and `"` written `\"`
+//      (`b'\\x96\\'...'`, `b\"\\x96...\"`): `\\xHH` is its escape. Literals are looked for first, over
 //      the whole message, and the other rules work on the stretches between them, so no other rule takes
 //      a literal's `b` or quote (`(b'\x96...'`, `2f 11 2d b'...'`). Escapes linked to a literal (as in
 //      rule 4, counting from its closing quote or up to its `b`, and with rule 4's lead before them) go
@@ -73,11 +79,11 @@
 // characters or more apart or on separate lines (`\x2fABCD\x11`); a bytes literal without a `\x` escape
 // (`b'C:\\x'`, whose `\\x` is a backslash and an `x`); a camel-case word (`peripheralIdentifierChanged`);
 // base64 that does not start a word or that rule 6 does not take, which leaves a 16-byte key in base64
-// standing when (a) does not take it and more base64 characters follow it, or when it has no padding, no
-// digit, fewer than three capitals and either no capital, no small letter, or only letters with a small
-// letter after each capital (`abcdefGhijklmnopqrStuw`): about one key in 2,000,000, standard or URL-safe;
-// a key written as a UUID that reads as version 4 (one key in 64), kept as the app's ids are; octal or
-// `\u{}` escapes; and any encoding not listed.
+// standing only when it is glued to a letter or digit and (a) does not take the run: glued before it, with
+// no padding, no digit and fewer than three capitals (`v2key<key>`, about one key in a million); glued
+// after it, with no padding, sign or digit and letters that read as camel case, or no capital or no small
+// letter (`<key>x`, about one key in 5,600), standard or URL-safe; a key written as a UUID that reads as
+// version 4 (one key in 64), kept as the app's ids are; octal or `\u{}` escapes; and any encoding not listed.
 
 import RingCore
 
@@ -483,8 +489,9 @@ public enum LogScrubber {
 
     /// Rule 7's literals, left to right: where each `b` is, where its inside starts and where it ends.
     /// The search goes on after the end of each literal. A literal's inside ends at the first unescaped
-    /// quote of its kind, so the insides scanned for one kind of quote never overlap: each byte is
-    /// scanned at most twice, and the search is linear.
+    /// quote of its kind, and the quote of a later opener of that kind is one, so the insides scanned for
+    /// one kind (`'`, `"`, `\"`) never overlap: each byte is scanned at most three times, and the search is
+    /// linear.
     private static func bytesLiterals(_ bytes: [UInt8]) -> [(open: Int, inside: Int, end: Int)] {
         var found: [(open: Int, inside: Int, end: Int)] = []
         var index = 0
@@ -504,21 +511,39 @@ public enum LogScrubber {
     private static func bytesLiteral(_ bytes: [UInt8], at start: Int) -> (inside: Int, end: Int)? {
         guard start + 1 < bytes.count, bytes[start] == 0x62 || bytes[start] == 0x42, startsWord(bytes, start)
         else { return nil }
-        let quote = bytes[start + 1]
+        // `b'` or `b"`, or `b\"` as JSON writes the second (its inside escaped once more, closed by `\"`).
+        let escapedQuote = start + 2 < bytes.count && bytes[start + 1] == 0x5c && bytes[start + 2] == 0x22
+        let quote = escapedQuote ? 0x22 : bytes[start + 1]
         guard quote == 0x27 || quote == 0x22 else { return nil }
-        var end = start + 2
+        var end = escapedQuote ? start + 3 : start + 2
         var escaped = false
-        while end < bytes.count, bytes[end] != quote, !isLineBreak(bytes[end]) {
-            // A backslash and what follows it are one unit: `\'` does not close the literal, and `\\x` is a
-            // backslash and an `x`.
-            if bytes[end] == 0x5c, end + 1 < bytes.count, !isLineBreak(bytes[end + 1]) {
-                if bytes[end + 1] == 0x78 || bytes[end + 1] == 0x58 { escaped = true }
-                end += 2
-            } else {
-                end += 1
+        var doubled = false  // a `\\xHH` came first: the inside is escaped once more, each backslash doubled
+        var backslashes = 0  // right before `end`
+        while end < bytes.count, !isLineBreak(bytes[end]) {
+            let byte = bytes[end]
+            // The quote closes unless the backslashes before it escape it: an odd number, or, when escaped
+            // once more or before the first escape shows which, two more than a multiple of four (`\\'`).
+            // `\\x` is a backslash and an `x`, but `\\xHH` is an escape escaped once more.
+            if byte == quote, escapedQuote ? backslashes % 2 == 1 : backslashes % (escaped && !doubled ? 2 : 4) == 0 {
+                if escapedQuote { end -= 1 }
+                break
             }
+            if byte == 0x5c {
+                backslashes += 1
+            } else {
+                if byte == 0x78 || byte == 0x58 {
+                    if backslashes % 2 == 1 {
+                        escaped = true
+                    } else if backslashes % 4 == 2, end + 2 < bytes.count, isHex(bytes[end + 1]), isHex(bytes[end + 2]) {
+                        if !escaped { doubled = true }
+                        escaped = true
+                    }
+                }
+                backslashes = 0
+            }
+            end += 1
         }
-        return escaped ? (start + 2, end) : nil
+        return escaped ? (escapedQuote ? start + 3 : start + 2, end) : nil
     }
 
     /// Rule 5: 8 to 15 hex digits as a word of their own, with a digit and a letter among them.
@@ -531,10 +556,11 @@ public enum LogScrubber {
     /// Rule 6, its bytes as they stand (`\/` and `%2F` are signs, `%2F` holds a digit and a capital).
     /// `weakRunEnd` is where the last run that failed the rule ended. A word start before it lies inside
     /// that run, and its run is a tail of that run with the same end; a tail fails as well, as every
-    /// condition only gets harder for it (fewer bytes, no kind of byte the run lacked, the same padding, no
-    /// capital followed by anything new, the same last 22 bytes or fewer than 22). So it is not scanned
-    /// again: without this each word start in a long run (`Gh-Gh-...`) scanned the rest of the run, and
-    /// 40 KB took minutes.
+    /// condition only gets harder for it: for (a) fewer bytes, no kind of byte the run lacked, the same
+    /// padding and no capital followed by anything new; for (b) some of the run's 22 characters with the
+    /// same verdict, as a tail starts after a sign. (A word start inside a `%2F` reads it as `2F`; such a
+    /// tail is skipped too.) So it is not scanned again: without this each word start in a long run
+    /// (`Gh-Gh-...`) scanned the rest of the run, and 40 KB took minutes.
     private static func base64End(_ bytes: [UInt8], from start: Int, weakRunEnd: inout Int) -> Int? {
         guard start >= weakRunEnd else { return nil }
         let bodyEnd = base64BodyEnd(bytes, from: start)
@@ -547,12 +573,24 @@ public enum LogScrubber {
                 return end
             }
         }
-        // What that leaves of a key (no capital, no small letter, or letters that read as camel case), by
-        // the last 22 bytes, which could be 16 bytes in base64: their last is one of the four that end those.
-        let last = run.suffix(22)
-        if last.count == 22, let final = last.last, [0x41, 0x51, 0x67, 0x77].contains(final),
-           pads == 2 || last.contains(where: isDigit) || last.filter(isUpper).count >= 3 {
-            return end
+        // What that leaves of a key (no capital, no small letter, or letters that read as camel case): any 22
+        // characters that could be 16 bytes in base64 (their last is one of the four that end those) and end
+        // the run or stand before a sign (`/keys/<key>/install`). Each is looked at once, so this is linear.
+        var starts = [start]  // where each character starts, then the end of the run
+        while let last = starts.last, last < bodyEnd, let next = base64CharacterEnd(bytes, at: last) {
+            starts.append(next)
+        }
+        for index in starts.indices.dropFirst(22) {
+            let from = starts[index - 22], to = starts[index]
+            guard [0x41, 0x51, 0x67, 0x77].contains(bytes[to - 1]), to == bodyEnd || !isWordByte(bytes[to]) else {
+                continue
+            }
+            let key = bytes[from ..< to]
+            // A word or a part between signs of its own: it starts the run, follows a sign or starts with one.
+            let alone = index == 22 || !isWordByte(bytes[starts[index - 23]]) || !isWordByte(bytes[from])
+            if alone || (to == bodyEnd && pads == 2) || key.contains(where: isDigit) || key.filter(isUpper).count >= 3 {
+                return end
+            }
         }
         weakRunEnd = bodyEnd
         return nil
