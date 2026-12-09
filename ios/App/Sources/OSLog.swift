@@ -106,6 +106,14 @@
 // that reads as version 4 (one key in 64), kept as the app's ids are; in a URL, a key written as its host
 // (an IPv6 address) or parted by a `/` in its path (standard base64, which a working path holds as `%2F`);
 // octal or `\u{}` escapes; and any encoding not listed.
+// Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
+//   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
+//     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
+//     bytes left 8 or more bytes in a row in 208 of 14,000 (11 at most);
+//   - a key as JSON escapes `\u00e7\u00ee...`: 14,000 of 14,000 lines left all 16 bytes;
+//   - 16-bit or 32-bit words so small that their width cannot be told: eight u16 words of 0 to 15
+//     (`d:2:0:1:9:d:0:7`) passed in 20,000 of 20,000 lines, four u32 words of 0 to 255 (`64 e ad b0`) in
+//     2,528 of 20,000.
 
 import RingCore
 
