@@ -422,7 +422,9 @@ def test_body_caps_on_endpoints_3_to_5(api):
     assert keys.summary(REAL).escrowed is False
 
 
-def test_a_body_that_does_not_match_its_declared_length_is_refused():
+def test_a_body_that_does_not_match_its_declared_length_is_refused(monkeypatch):
+    monkeypatch.setattr(ring_routes, "limits", ring_routes.Limits())
+
     def request_with(chunks):
         pending = list(chunks)
 
@@ -432,10 +434,14 @@ def test_a_body_that_does_not_match_its_declared_length_is_refused():
 
         return Request({"type": "http", "method": "POST", "headers": [], "path": "/"}, receive)
 
-    assert asyncio.run(ring_routes._read_body(request_with([b"abc", b"de"]), 5, "bad_body")) == b"abcde"
-    for chunks, length in (([b"abc", b"def"], 5), ([b"abc"], 5), ([b""], 1)):
+    assert asyncio.run(ring_routes._read_body(request_with([b"abc", b"de"]), "dev", 5, "bad_body")) == b"abcde"
+    assert ring_routes.limits.bytes_used("dev") == 5
+    # Too long is charged the declared length (reading stops there); too short only what arrived.
+    for chunks, length, charged in (([b"abc", b"def"], 5, 5), ([b"abc"], 5, 3), ([b""], 1, 0)):
+        ring_routes.limits.reset()
         with pytest.raises(RingError, match="bad_container"):
-            asyncio.run(ring_routes._read_body(request_with(chunks), length, "bad_container"))
+            asyncio.run(ring_routes._read_body(request_with(chunks), "dev", length, "bad_container"))
+        assert ring_routes.limits.bytes_used("dev") == charged
 
 
 @pytest.mark.parametrize("body", [

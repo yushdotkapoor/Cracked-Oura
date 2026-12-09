@@ -14,7 +14,7 @@ Rules for every route here:
   validates it, so FastAPI never produces a 422 that echoes input.
 - Every error is `ring_error(status, code)`: fixed JSON, no part of the request. An unexpected failure
   answers the fixed 500 `internal` and logs the exception's class and where it was raised, never its
-  message.
+  message. A client that disconnects while sending a body is not a failure: one INFO line, no traceback.
 - Checks run in this order: authentication and scope (AuthMiddleware), the role marker, the request
   limits, parsing (which includes the serial in the path), ring authorisation.
 - Any other path or method under the prefix answers 404 `not_found` (the catch-all at the end).
@@ -36,6 +36,7 @@ from typing import Any, Awaitable, Callable, Deque, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.requests import ClientDisconnect
 
 from backend.src.api import auth
 from backend.src.ring import role, service, wire
@@ -63,8 +64,9 @@ router = APIRouter(prefix=PREFIX, include_in_schema=False)
 class Limits:
     """
     The two in-memory limits of A3, per device id. Used on the event loop only. A refused request is not
-    counted, so a client that waits `Retry-After` gets through. A restart forgets both; `records_24h` in
-    the ring object is the figure that survives one.
+    counted, so a client that waits `Retry-After` gets through. The byte budget is charged with the bytes
+    of body received (`_read_body`). A restart forgets both; `records_24h` in the ring object is the
+    figure that survives one.
     """
 
     def __init__(self) -> None:
@@ -97,9 +99,21 @@ class Limits:
             return max(1, int(DAY_S - now % DAY_S) + 1)
         return None
 
-    def add_bytes(self, device_id: str, size: int) -> None:
+    def add_bytes(self, device_id: str, size: int) -> int:
+        """Charges `size` bytes to today's budget; returns the UTC day number charged."""
         day = int(_wall_clock() // DAY_S)
         self._bytes[device_id] = (day, self._used(device_id, day) + size)
+        return day
+
+    def refund_bytes(self, device_id: str, day: int, size: int) -> None:
+        """Gives back `size` bytes charged on UTC day `day`; nothing once that day's budget is gone."""
+        stored_day, used = self._bytes.get(device_id, (None, 0))
+        if stored_day == day:
+            self._bytes[device_id] = (day, max(0, used - size))
+
+    def bytes_used(self, device_id: str) -> int:
+        """Bytes charged to today's budget, including the declared length of bodies still being read."""
+        return self._used(device_id, int(_wall_clock() // DAY_S))
 
 
 limits = Limits()
@@ -180,14 +194,31 @@ def _declared_length(request: Request, limit: int) -> int:
     return length
 
 
-async def _read_body(request: Request, length: int, bad_code: str) -> bytes:
-    """Exactly `length` bytes of body; a body that is shorter or longer than declared is refused."""
+async def _read_body(request: Request, device_id: str, length: int, bad_code: str) -> bytes:
+    """
+    Exactly `length` bytes of body, charged to the device's byte budget (A3). A body that is shorter or
+    longer than declared is refused with `bad_code`.
+
+    The declared length is charged before the first byte is read, so the bodies a device has in flight
+    together never pass what is left of its budget. When the body ends short (the client went away), the
+    part that never arrived is given back: only the bytes received are charged. A client that disconnects
+    is a normal event, logged on one INFO line with counts only, and nothing is stored.
+    """
+    day = limits.add_bytes(device_id, length)
     chunks, size = [], 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > length:
-            raise RingError(400, bad_code)
-        chunks.append(chunk)
+    try:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > length:
+                raise RingError(400, bad_code)
+            chunks.append(chunk)
+    except ClientDisconnect:
+        logger.info("Ring client of device %s disconnected after %d of %d body bytes; nothing was stored.",
+                    device_id, size, length)
+        raise RingError(400, bad_code) from None
+    finally:
+        if size < length:
+            limits.refund_bytes(device_id, day, length - size)
     if size != length:
         raise RingError(400, bad_code)
     return b"".join(chunks)
@@ -206,8 +237,7 @@ async def _small_body(request: Request, device_id: str) -> bytes:
     retry_after = limits.bytes_refusal(device_id, length)
     if retry_after is not None:
         raise RingError(429, "byte_budget", retry_after)
-    limits.add_bytes(device_id, length)
-    return await _read_body(request, length, "bad_body")
+    return await _read_body(request, device_id, length, "bad_body")
 
 
 def _json(payload: Any) -> JSONResponse:
@@ -228,8 +258,7 @@ async def upload_batch(request: Request) -> Response:
         raise RingError(507, "disk_low")
     headers = {key.lower(): value for key, value in request.headers.items()}
     service.check_upload_headers(headers)
-    limits.add_bytes(device_id, length)
-    body = await _read_body(request, length, "bad_container")
+    body = await _read_body(request, device_id, length, "bad_container")
     return _json(await asyncio.to_thread(service.upload, device_id, headers, body))
 
 
