@@ -5,6 +5,8 @@
 //   UIRing (WizRing), UIServer (FakeServer)          from RingCore/Tests/RingCoreTests/PairingWorld.swift
 //   MemoryKeys (MemoryKeyStore)                      from RingCore/Tests/RingCoreTests/DrainWorld.swift
 // Every task runs on the SimExecutor and the SimClock, so a run is deterministic and takes no real time.
+// The SimExecutor is a TaskExecutor, which iOS has from 18 (macOS 15); the tests build for iOS 17
+// (ios/project.yml), so it is gated for that, and on an older OS `WizardWorld()` skips its test.
 
 import Foundation
 import XCTest
@@ -13,19 +15,36 @@ import XCTest
 
 // MARK: - The simulation (DrainSim.swift)
 
-final class SimExecutor: TaskExecutor, @unchecked Sendable {
+/// Runs the jobs of the tasks `start` makes, and of their child tasks, on the test's thread in `runUntilIdle`.
+final class SimExecutor: @unchecked Sendable {
+    /// Whether this OS has `TaskExecutor`.
+    static var isAvailable: Bool {
+        if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) { return true }
+        return false
+    }
+
     private let lock = NSLock()
     private var jobs: [UnownedJob] = []
 
-    func enqueue(_ job: consuming ExecutorJob) {
-        let unowned = UnownedJob(job)
-        lock.withLock { jobs.append(unowned) }
+    /// Starts `body` in a task whose jobs this executor runs.
+    func start(_ body: @escaping @Sendable () async -> Void) {
+        guard #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) else { preconditionFailure("no TaskExecutor") }
+        Task(executorPreference: self) { await body() }
     }
 
     func runUntilIdle() {
+        guard #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) else { preconditionFailure("no TaskExecutor") }
         while let job = lock.withLock({ jobs.isEmpty ? nil : jobs.removeFirst() }) {
             job.runSynchronously(on: asUnownedTaskExecutor())
         }
+    }
+}
+
+@available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
+extension SimExecutor: TaskExecutor {
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unowned = UnownedJob(job)
+        lock.withLock { jobs.append(unowned) }
     }
 }
 
@@ -453,6 +472,7 @@ final class WizardWorld: @unchecked Sendable {
     var pages: [WizardPage] { lock.withLock { _pages } }
 
     init() throws {
+        guard SimExecutor.isAvailable else { throw XCTSkip("the wizard's simulation needs TaskExecutor (iOS 18, macOS 15)") }
         PairingFlow.processEnded()   // each world is a new process: no run of an earlier test holds the slot
         root = NSTemporaryDirectory() + "ouraring-wizard-" + UUID().uuidString.lowercased()
         files = try DarwinFileStore(root: root + "/Ring")
@@ -514,7 +534,7 @@ final class WizardWorld: @unchecked Sendable {
     @discardableResult
     func spawn(_ body: @escaping @Sendable () async -> Void) -> ResultFlag {
         let done = ResultFlag()
-        Task(executorPreference: executor) {
+        executor.start {
             await body()
             done.set()
         }
