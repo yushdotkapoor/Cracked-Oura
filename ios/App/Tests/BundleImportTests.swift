@@ -1,0 +1,715 @@
+// The pairing bundle (design v3 B2): every field of the file, the credentials in the Keychain (with an
+// import interrupted at every step), and the import itself over fakes of PKCS#12, the owner's answer and
+// the server. SecPKCS12Import and the Keychain identity items need a phone.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class BundleImportTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("wp6b-bundle-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        if let directory {
+            // Give back any permission a test took away, then remove only this test's directory.
+            if let enumerator = FileManager.default.enumerator(atPath: directory.path) {
+                for case let name as String in enumerator {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o700],
+                                                           ofItemAtPath: directory.appendingPathComponent(name).path)
+                }
+            }
+            try FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    // MARK: The file
+
+    func testTheCLIsBundleIsRead() throws {
+        let parts = BundleParts()
+        let bundle = try PairingBundleParser.parse(parts.bytes)
+        XCTAssertEqual(bundle.name, "phone-1")
+        XCTAssertEqual(bundle.address, testAddress)
+        XCTAssertEqual(bundle.caDER, parts.caDER)
+        XCTAssertEqual(bundle.p12, parts.p12)
+        XCTAssertEqual(bundle.token.value, testTokenText)
+        // What a bundle shows of itself.
+        for shown in ["\(bundle)", String(reflecting: bundle), "\(Mirror(reflecting: bundle).children.count)"] {
+            XCTAssertFalse(shown.contains("cor1_"))
+            XCTAssertFalse(shown.contains(Data(parts.p12).base64EncodedString().prefix(12)))
+        }
+        XCTAssertEqual("\(bundle)", "PairingBundle(phone-1, ring.example.test:27443)")
+        // Keys in another order, other whitespace, no newline: the same bundle.
+        let reordered = "{\"token\":\"\(parts.token)\",\"p12_b64\":\"\(Data(parts.p12).base64EncodedString())\","
+            + "\"ca_der_b64\":\"\(Data(parts.caDER).base64EncodedString())\",\r\n\t\"base_url\":"
+            + "\"https:\\/\\/ring.example.test:27443\",\"name\":\"phone-1\",\"v\":1}"
+        XCTAssertEqual(try PairingBundleParser.parse(Array(reordered.utf8)).caDER, parts.caDER)
+    }
+
+    func testEveryKeyIsRequiredOnce() {
+        let text = BundleParts().text
+        for key in PairingBundleParser.keys {
+            let without = removingMember(key, from: text)
+            assertRefused(without, .missingKey(key))
+        }
+        assertRefused(text.replacingOccurrences(of: "{\"v\": 1,", with: "{\"v\": 1, \"v\": 1,"), .duplicateKey)
+        assertRefused(text.replacingOccurrences(of: "}\n", with: ", \"token\": \"\(testTokenText)\"}"), .duplicateKey)
+        for extra in ["\"x\": 1", "\"V\": 1", "\"token \": \"\"", "\"comment\": \"hello\"", "\"\": 0"] {
+            assertRefused(text.replacingOccurrences(of: "{\"v\": 1,", with: "{\(extra), \"v\": 1,"), .unknownKey)
+        }
+    }
+
+    func testEveryFieldHasItsType() {
+        let text = BundleParts().text
+        for (from, to, field) in [
+            ("\"v\": 1", "\"v\": \"1\"", "v"), ("\"v\": 1", "\"v\": 1.0", "v"), ("\"v\": 1", "\"v\": 1e0", "v"),
+            ("\"v\": 1", "\"v\": true", "v"), ("\"v\": 1", "\"v\": null", "v"),
+            ("\"v\": 1", "\"v\": 99999999999999999999", "v"),
+            ("\"name\": \"phone-1\"", "\"name\": 1", "name"), ("\"name\": \"phone-1\"", "\"name\": null", "name"),
+            ("\"base_url\": \"https://ring.example.test:27443\"", "\"base_url\": false", "base_url"),
+            ("\"token\": \"\(testTokenText)\"", "\"token\": null", "token"),
+        ] {
+            assertRefused(text.replacingOccurrences(of: from, with: to), .wrongType(field))
+        }
+        let caText = Data(BundleParts().caDER).base64EncodedString()
+        assertRefused(text.replacingOccurrences(of: "\"\(caText)\"", with: "0"), .wrongType("ca_der_b64"))
+    }
+
+    func testTheVersion() {
+        let text = BundleParts().text
+        for version in ["0", "2", "-1", "10"] {
+            assertRefused(text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": \(version)"), .unsupportedVersion)
+        }
+        assertRefused(text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": 01"), .notJSON)
+    }
+
+    func testTheDeviceName() {
+        for name in ["a", "0", "phone-1", "abc-def-0123456789", String(repeating: "z", count: 32), "a-"] {
+            var parts = BundleParts()
+            parts.name = name
+            XCTAssertEqual(try PairingBundleParser.parse(parts.bytes).name, name)
+        }
+        for name in ["", "-a", "A", "Phone", "a_b", "a b", "a.b", String(repeating: "z", count: 33), "\\u00e9",
+                     "a\\u0000", "\\n"] {
+            var parts = BundleParts()
+            parts.name = name
+            assertRefused(parts.text, .badName, name)
+        }
+    }
+
+    func testTheAddress() {
+        for url in ["http://ring.example.test:27443", "https://ring.example.test:27443/", "https://ring.example.test/x",
+                    "https://user@ring.example.test", "https://ring.example.test:0", "https://ring.example.test:65536",
+                    "ftp://ring.example.test", "https://", "", "https://ring.example.test?x", "ring.example.test",
+                    "HTTPS://ring.example.test"] {
+            var parts = BundleParts()
+            parts.baseURL = url
+            assertRefused(parts.text, .badBaseURL, url)
+        }
+    }
+
+    func testStrictBase64() {
+        let text = BundleParts().text
+        let caText = Data(BundleParts().caDER).base64EncodedString()
+        func refusedCA(_ replacement: String, file: StaticString = #filePath, line: UInt = #line) {
+            assertRefused(text.replacingOccurrences(of: caText, with: replacement), .badBase64("ca_der_b64"),
+                          file: file, line: line)
+        }
+        refusedCA("")
+        refusedCA(String(caText.dropLast()))                       // not a multiple of four
+        refusedCA("\(caText.prefix(8)) \(caText.dropFirst(8))")      // a space
+        refusedCA("\(caText.prefix(8))\\n\(caText.dropFirst(8))")   // an escaped newline
+        refusedCA(caText.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_") + "-_-_")
+        refusedCA(caText + "====")
+        refusedCA("=\(caText.dropFirst())")
+        refusedCA("MA=A\(caText.dropFirst(4))")                      // padding inside
+        // Padding bits that are not zero: "MB==" would decode to the same byte as "MA==".
+        XCTAssertEqual(StrictBase64.decode("MA==", maxBytes: 10), .bytes([0x30]))
+        XCTAssertEqual(StrictBase64.decode("MB==", maxBytes: 10), .malformed)
+        XCTAssertEqual(StrictBase64.decode("MDA=", maxBytes: 10), .bytes([0x30, 0x30]))
+        XCTAssertEqual(StrictBase64.decode("MDB=", maxBytes: 10), .malformed)
+        XCTAssertEqual(StrictBase64.decode("MDAw", maxBytes: 10), .bytes([0x30, 0x30, 0x30]))
+        XCTAssertEqual(StrictBase64.decode("M===", maxBytes: 10), .malformed)
+        // The same as Python's b64encode for every length up to 64 and every byte value.
+        for count in 1 ... 64 {
+            let bytes = (0 ..< count).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ count) }
+            XCTAssertEqual(StrictBase64.decode(Data(bytes).base64EncodedString(), maxBytes: 64), .bytes(bytes))
+        }
+        XCTAssertEqual(StrictBase64.decode(Data((0 ... 255).map { UInt8($0) }).base64EncodedString(), maxBytes: 256),
+                       .bytes((0 ... 255).map { UInt8($0) }))
+    }
+
+    func testTheSizeLimits() throws {
+        // 1 MiB decoded is the CLI's own limit and is accepted; one byte more is not. A text longer than
+        // the longest of 1 MiB is refused before it is decoded.
+        var parts = BundleParts()
+        parts.p12 = [0x30] + [UInt8](repeating: 0xab, count: PairingBundleParser.maxDecodedBytes - 1)
+        XCTAssertEqual(try PairingBundleParser.parse(parts.bytes).p12.count, PairingBundleParser.maxDecodedBytes)
+        parts.p12.append(0)
+        assertRefused(parts.text, .oversized("p12_b64"))
+        var ca = BundleParts()
+        ca.caDER = derElement(0x30, [UInt8](repeating: 1, count: PairingBundleParser.maxDecodedBytes))
+        assertRefused(ca.text, .oversized("ca_der_b64"))
+        XCTAssertEqual(StrictBase64.decode(String(repeating: "A", count: 1_398_108), maxBytes: 1_048_576), .oversized)
+        XCTAssertEqual(StrictBase64.decode(String(repeating: "A", count: 1_398_104 + 1), maxBytes: 1_048_576), .oversized)
+        // The file itself.
+        let huge = [UInt8](repeating: 0x20, count: PairingBundleParser.maxFileBytes + 1)
+        XCTAssertThrowsError(try PairingBundleParser.parse(huge)) { XCTAssertEqual($0 as? BundleError, .tooLarge) }
+        let url = directory.appendingPathComponent("huge.ouraring")
+        try Data(huge).write(to: url)
+        XCTAssertThrowsError(try PairingBundleParser.read(fileAt: url)) { XCTAssertEqual($0 as? BundleError, .tooLarge) }
+    }
+
+    func testTheDER() {
+        var parts = BundleParts()
+        parts.caDER = Array("not a certificate".utf8)
+        assertRefused(parts.text, .notDER("ca_der_b64"))
+        parts.caDER = BundleParts().caDER + BundleParts().caDER
+        assertRefused(parts.text, .notDER("ca_der_b64"), "two certificates")
+        parts.caDER = Array(BundleParts().caDER.dropLast())
+        assertRefused(parts.text, .notDER("ca_der_b64"), "truncated")
+        var p12 = BundleParts()
+        p12.p12 = [0x31, 0x00]
+        assertRefused(p12.text, .notDER("p12_b64"))
+    }
+
+    func testTheToken() {
+        for token in ["", "cor1_", "cor1_0123abcd_short", "Bearer " + testTokenText, testTokenText + "A",
+                      testTokenText.replacingOccurrences(of: "cor1", with: "cor2"), testTokenText.uppercased()] {
+            var parts = BundleParts()
+            parts.token = token
+            assertRefused(parts.text, .badToken)
+        }
+    }
+
+    func testTextThatIsNotOneFlatObject() {
+        let text = BundleParts().text
+        let cases: [(String, String)] = [
+            ("empty", ""), ("spaces", "   "), ("an array", "[" + text + "]"), ("a byte-order mark", "\u{FEFF}" + text),
+            ("trailing bytes", text + "x"), ("two objects", text + text), ("a trailing comma", text.replacingOccurrences(of: "}\n", with: ",}")),
+            ("single quotes", text.replacingOccurrences(of: "\"v\"", with: "'v'")),
+            ("a comment", "// bundle\n" + text), ("unquoted key", text.replacingOccurrences(of: "\"v\":", with: "v:")),
+            ("a nested object", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": {\"a\": 1}")),
+            ("a nested array", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": [1]")),
+            ("NaN", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": NaN")),
+            ("a raw tab in a string", text.replacingOccurrences(of: "phone-1", with: "phone\t1")),
+            ("a raw non-ASCII byte", text.replacingOccurrences(of: "phone-1", with: "phöne")),
+            ("a lone surrogate", text.replacingOccurrences(of: "phone-1", with: "\\ud800")),
+            ("a lone low surrogate", text.replacingOccurrences(of: "phone-1", with: "\\udc00")),
+            ("a bad escape", text.replacingOccurrences(of: "phone-1", with: "\\x41")),
+            ("a short escape", text.replacingOccurrences(of: "phone-1", with: "\\u00e")),
+            ("unterminated", String(text.dropLast(3))),
+            ("tru", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": tru")),
+            ("a plus sign", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": +1")),
+            ("a bare minus", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": -")),
+            ("an empty fraction", text.replacingOccurrences(of: "\"v\": 1", with: "\"v\": 1.")),
+        ]
+        for (name, bytes) in cases {
+            assertRefused(bytes, .notJSON, name)
+        }
+        assertRefused("{}", .missingKey("v"))
+        // Invalid UTF-8 (a raw byte over 0x7f) is refused before anything else.
+        XCTAssertThrowsError(try PairingBundleParser.parse(Array(text.utf8) + [0xff])) {
+            XCTAssertEqual($0 as? BundleError, .notJSON)
+        }
+    }
+
+    func testOnlyARegularFileIsRead() throws {
+        let file = directory.appendingPathComponent("a.ouraring")
+        try Data(BundleParts().bytes).write(to: file)
+        XCTAssertEqual(try PairingBundleParser.read(fileAt: file), BundleParts().bytes)
+        let link = directory.appendingPathComponent("link.ouraring")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertThrowsError(try PairingBundleParser.read(fileAt: link)) { XCTAssertEqual($0 as? BundleError, .unreadable) }
+        XCTAssertThrowsError(try PairingBundleParser.read(fileAt: directory)) { XCTAssertEqual($0 as? BundleError, .unreadable) }
+        XCTAssertThrowsError(try PairingBundleParser.read(fileAt: directory.appendingPathComponent("missing"))) {
+            XCTAssertEqual($0 as? BundleError, .unreadable)
+        }
+    }
+
+    func testErrorsNameFieldsNeverContent() {
+        var parts = BundleParts()
+        parts.token = testTokenText + "x"
+        parts.name = "phone-1"
+        do {
+            _ = try PairingBundleParser.parse(parts.bytes)
+            XCTFail("accepted")
+        } catch {
+            let shown = "\(error) \(String(reflecting: error))"
+            XCTAssertFalse(shown.contains("cor1_"))
+            XCTAssertFalse(shown.contains(Data(parts.p12).base64EncodedString().prefix(12)))
+        }
+    }
+
+    // MARK: The credentials
+
+    private struct Store {
+        let backend: FailingKeychain
+        let identities: FakeIdentityKeychain
+        let store: CredentialStore
+    }
+
+    private func makeStore(ids: [String] = []) -> Store {
+        let backend = FailingKeychain()
+        let identities = FakeIdentityKeychain()
+        let store = CredentialStore(keychain: KeychainStore(backend: backend), identities: identities, ids: SequenceIDs(ids),
+                                    digest: CryptoKitDigest())
+        return Store(backend: backend, identities: identities, store: store)
+    }
+
+    private func bundle(_ parts: BundleParts = BundleParts()) -> PairingBundle { try! PairingBundleParser.parse(parts.bytes) }
+
+    private func label(_ identity: FakeIdentity) -> String {
+        CredentialStore.identityLabelPrefix + hexString(CryptoKitDigest().sha256(identity.certificateDER))
+    }
+
+    func testInstallAndReadBack() throws {
+        let s = makeStore()
+        XCTAssertNil(try s.store.current())
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 9))
+        try s.store.install(bundle(), identity: identity, certificateNotAfterMs: 1_800_048_600_000)
+        let current = try XCTUnwrap(try s.store.current())
+        XCTAssertEqual(current.deviceName, "phone-1")
+        XCTAssertEqual(current.address, testAddress)
+        XCTAssertEqual(current.caDER, BundleParts().caDER)
+        XCTAssertEqual(current.token.value, testTokenText)
+        XCTAssertTrue(current.identity === identity)
+        XCTAssertEqual(current.certificateNotAfterMs, 1_800_048_600_000)
+        XCTAssertEqual(s.identities.labels, [label(identity)])
+
+        // Exactly three generic passwords, all this-device-only and not synchronised; the token only in
+        // its own item; the p12 nowhere.
+        let items = s.backend.inner.stored
+        XCTAssertEqual(Set(items.map { "\($0.service)/\($0.account)" }),
+                       ["server-token/00000000-0000-4000-8000-000000000001",
+                        "server-ca/00000000-0000-4000-8000-000000000001", "server-config/current"])
+        XCTAssertTrue(items.allSatisfy { $0.accessibility == .afterFirstUnlockThisDeviceOnly && !$0.synchronizable })
+        let p12 = BundleParts().p12
+        for item in items {
+            XCTAssertFalse(bytesContain(item.data, p12.prefix(64)), item.service)
+            XCTAssertEqual(bytesContain(item.data, Array(testTokenText.utf8)), item.service == "server-token", item.service)
+        }
+    }
+
+    func testANewBundleReplacesTheOldOne() throws {
+        let s = makeStore()
+        let first = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        let second = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2))
+        try s.store.install(bundle(), identity: first, certificateNotAfterMs: nil)
+        var parts = BundleParts()
+        parts.name = "phone-2"
+        parts.baseURL = "https://[fd00::5]:443"
+        parts.token = "cor1_89abcdef_" + String(repeating: "B", count: 43)
+        try s.store.install(bundle(parts), identity: second, certificateNotAfterMs: 5)
+        let current = try XCTUnwrap(try s.store.current())
+        XCTAssertEqual(current.deviceName, "phone-2")
+        XCTAssertEqual(current.address.host, "fd00::5")
+        XCTAssertEqual(current.token.value, parts.token)
+        XCTAssertTrue(current.identity === second)
+        XCTAssertEqual(s.identities.labels, [label(second)], "the old identity is removed")
+        XCTAssertEqual(Set(s.backend.inner.stored.map { "\($0.service)/\($0.account)" }),
+                       ["server-token/00000000-0000-4000-8000-000000000002",
+                        "server-ca/00000000-0000-4000-8000-000000000002", "server-config/current"])
+    }
+
+    func testTheSameBundleTwiceKeepsItsIdentity() throws {
+        let s = makeStore()
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        try s.store.install(bundle(), identity: identity, certificateNotAfterMs: nil)
+        try s.store.install(bundle(), identity: identity, certificateNotAfterMs: nil)
+        XCTAssertEqual(s.identities.labels, [label(identity)])
+        XCTAssertTrue(try s.store.current()?.identity === identity)
+        XCTAssertEqual(s.backend.inner.stored.count, 3)
+    }
+
+    /// An import stopped at every change it makes (a crash or a Keychain error there): the previous
+    /// credentials stay in force until the commit, and the next call removes everything left behind.
+    func testAnImportStoppedAtEveryStep() throws {
+        var completed = false
+        for withPrevious in [false, true] {
+            var step = 1
+            while true {
+                let s = makeStore()
+                let old = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+                let new = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2))
+                var newParts = BundleParts()
+                newParts.name = "phone-new"
+                if withPrevious { try s.store.install(bundle(), identity: old, certificateNotAfterMs: nil) }
+                s.backend.failAt = s.backend.changeCount + step
+                var failed = false
+                do {
+                    try s.store.install(bundle(newParts), identity: new, certificateNotAfterMs: nil)
+                } catch {
+                    failed = true
+                }
+                let reached = s.backend.changeCount >= s.backend.failAt!
+                s.backend.failAt = nil
+                let context = "previous \(withPrevious), step \(step)"
+
+                // Whatever is in force is complete: the old set or the new one.
+                let inForce = try s.store.current()
+                if let inForce {
+                    XCTAssertTrue(["phone-1", "phone-new"].contains(inForce.deviceName), context)
+                    XCTAssertTrue(inForce.identity === (inForce.deviceName == "phone-1" ? old : new), context)
+                } else {
+                    XCTAssertFalse(withPrevious, context)
+                }
+                // An install that throws changed nothing in force; one that returns committed (a failure while
+                // tidying up afterwards is not thrown).
+                XCTAssertEqual(inForce?.deviceName, failed ? (withPrevious ? "phone-1" : nil) : "phone-new", context)
+
+                try s.store.finishInterruptedImport()
+                let after = try s.store.current()
+                XCTAssertEqual(after?.deviceName, inForce?.deviceName, context)
+                // Nothing is left but the set in force.
+                let items = Set(s.backend.inner.stored.map { "\($0.service)/\($0.account)" })
+                if let after {
+                    let generation = try XCTUnwrap(s.backend.inner.stored.first { $0.service == "server-token" }?.account)
+                    XCTAssertEqual(items, ["server-token/\(generation)", "server-ca/\(generation)", "server-config/current"],
+                                   context)
+                    XCTAssertEqual(s.identities.labels, [label(after.deviceName == "phone-1" ? old : new)], context)
+                } else {
+                    XCTAssertEqual(items, [], context)
+                    XCTAssertEqual(s.identities.labels, [], context)
+                }
+                if !reached {
+                    // The failure point is past the last change: the import ran to the end.
+                    XCTAssertFalse(failed, context)
+                    XCTAssertEqual(after?.deviceName, "phone-new", context)
+                    completed = true
+                    break
+                }
+                step += 1
+                XCTAssertLessThan(step, 30, "the import makes a bounded number of changes")
+                if step >= 30 { break }
+            }
+        }
+        XCTAssertTrue(completed)
+    }
+
+    func testAnIdentityTheKeychainRefusesStoresNothing() throws {
+        let s = makeStore()
+        let old = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        try s.store.install(bundle(), identity: old, certificateNotAfterMs: nil)
+        s.identities.failAdd = true
+        var parts = BundleParts()
+        parts.name = "phone-new"
+        XCTAssertThrowsError(try s.store.install(bundle(parts),
+                                                 identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "280115213000Z", seed: 2)),
+                                                 certificateNotAfterMs: nil))
+        s.identities.failAdd = false
+        XCTAssertEqual(try s.store.current()?.deviceName, "phone-1")
+        try s.store.finishInterruptedImport()
+        XCTAssertEqual(s.backend.inner.stored.count, 3)
+        XCTAssertEqual(s.identities.labels, [label(old)])
+    }
+
+    func testIncompleteOrUnreadableCredentials() throws {
+        let s = makeStore()
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 1))
+        try s.store.install(bundle(), identity: identity, certificateNotAfterMs: nil)
+        try s.backend.inner.delete(service: "server-token", account: "00000000-0000-4000-8000-000000000001")
+        XCTAssertThrowsError(try s.store.current()) { XCTAssertEqual($0 as? CredentialError, .incomplete) }
+
+        let t = makeStore()
+        t.backend.inner.plant(KeychainItem(service: "server-config", account: "current", data: Array("{}".utf8)))
+        XCTAssertThrowsError(try t.store.current()) { XCTAssertEqual($0 as? CredentialError, .incomplete) }
+
+        let u = makeStore()
+        try u.store.install(bundle(), identity: identity, certificateNotAfterMs: nil)
+        try u.identities.delete(label: label(identity))
+        XCTAssertThrowsError(try u.store.current()) { XCTAssertEqual($0 as? CredentialError, .incomplete) }
+
+        // A Keychain that cannot be read (before the first unlock) is an error, not "no bundle".
+        let v = makeStore()
+        try v.store.install(bundle(), identity: identity, certificateNotAfterMs: nil)
+        v.backend.inner.failWith = .status(-25308)
+        XCTAssertThrowsError(try v.store.current()) { XCTAssertEqual($0 as? KeychainError, .status(-25308)) }
+    }
+
+    func testAGenerationThatIsNotAUUIDIsRefused() {
+        for id in ["", "not-a-uuid", "00000000-0000-4000-8000-00000000000A", "../../x", "00000000000040008000000000000001"] {
+            let s = makeStore(ids: [id])
+            XCTAssertThrowsError(try s.store.install(bundle(), identity: FakeIdentity(certificateDER: [0x30, 0]),
+                                                     certificateNotAfterMs: nil)) {
+                XCTAssertEqual($0 as? CredentialError, .badGeneration)
+            }
+            XCTAssertTrue(s.backend.inner.stored.isEmpty)
+        }
+    }
+
+    func testCredentialsShowNoSecret() throws {
+        let s = makeStore()
+        try s.store.install(bundle(), identity: FakeIdentity(certificateDER: [0x30, 0]), certificateNotAfterMs: nil)
+        let current = try XCTUnwrap(try s.store.current())
+        for shown in ["\(current)", String(reflecting: current), "\(current.token)", String(reflecting: current.token)] {
+            XCTAssertFalse(shown.contains("cor1_"), shown)
+        }
+    }
+
+    func testTheStoredCredentialsWarnThirtyDaysBeforeTheCertificateExpires() {
+        let day: UInt64 = 86_400_000
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z"))
+        let credentials = ServerCredentials(deviceName: "phone", address: testAddress, caDER: BundleParts().caDER,
+                                            token: testToken, identity: identity,
+                                            certificateNotAfterMs: CertificateValidity.notAfterMs(
+                                                certificateDER: identity.certificateDER))
+        XCTAssertFalse(credentials.certificateExpiresSoon(nowMs: 1_800_048_600_000 - 31 * day))
+        XCTAssertTrue(credentials.certificateExpiresSoon(nowMs: 1_800_048_600_000 - 29 * day))
+        XCTAssertEqual("\(credentials)", "ServerCredentials(phone, ring.example.test:27443)")
+    }
+
+    // MARK: The import
+
+    private struct Importer {
+        let importer: BundleImporter
+        let transport: ScriptedTransport
+        let confirmer: FakeConfirmer
+        let connections: FakeConnections
+        let store: Store
+        let pause: PauseClearer
+        let log: RecordingLog
+    }
+
+    private let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 3))
+    private let statusBody = "{\"contract\": 1, \"role\": \"live\", \"server_time_ms\": 5, \"rings\": [], "
+        + "\"backup\": {\"last_ok_at_ms\": null}}"
+
+    private func makeImporter(confirm: Bool = true, pkcs12Failure: PKCS12Error? = nil, noTransport: Bool = false,
+                              inbox: [URL] = []) -> Importer {
+        let transport = ScriptedTransport()
+        let confirmer = FakeConfirmer(confirm)
+        let connections = FakeConnections(noTransport ? nil : transport)
+        let store = makeStore()
+        let pause = PauseClearer()
+        let log = RecordingLog()
+        let importer = BundleImporter(
+            pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity, failure: pkcs12Failure),
+            confirmer: confirmer, connections: connections, credentials: store.store, uploads: pause,
+            cleaner: BundleFileCleaner(inboxDirectories: inbox), log: log)
+        return Importer(importer: importer, transport: transport, confirmer: confirmer, connections: connections,
+                        store: store, pause: pause, log: log)
+    }
+
+    private func writeBundle(_ parts: BundleParts = BundleParts(), name: String = "phone.ouraring") throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try Data(parts.bytes).write(to: url)
+        return url
+    }
+
+    func testASuccessfulImport() async throws {
+        let inbox = directory.appendingPathComponent("Inbox", isDirectory: true)
+        let pickerInbox = directory.appendingPathComponent("org.crackedoura.ring-Inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: pickerInbox, withIntermediateDirectories: false)
+        let url = try writeBundle()
+        try Data(BundleParts().bytes).write(to: inbox.appendingPathComponent("phone-1.ouraring"))
+        try Data(BundleParts().bytes).write(to: pickerInbox.appendingPathComponent("phone-1 2.OURARING"))
+        try Data("keep".utf8).write(to: inbox.appendingPathComponent("notes.txt"))
+        try FileManager.default.createDirectory(at: inbox.appendingPathComponent("folder.ouraring"),
+                                                withIntermediateDirectories: false)
+        let outside = directory.appendingPathComponent("outside.ouraring")
+        try Data("x".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: inbox.appendingPathComponent("link.ouraring"), withDestinationURL: outside)
+
+        let i = makeImporter(inbox: [inbox, pickerInbox])
+        i.transport.then(json(200, statusBody))
+        let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+
+        // The owner was asked about the host; the test call went to it, pinned to the bundle's CA, with
+        // the bundle's identity and token.
+        XCTAssertEqual(i.confirmer.hosts, ["ring.example.test:27443"])
+        XCTAssertEqual(i.connections.made.count, 1)
+        XCTAssertEqual(i.connections.made.first?.address, testAddress)
+        XCTAssertEqual(i.connections.made.first?.caDER, BundleParts().caDER)
+        XCTAssertEqual(i.connections.made.first?.certificate, identity.certificateDER)
+        let request = try XCTUnwrap(i.transport.requests.first)
+        XCTAssertEqual(request.method, "GET")
+        XCTAssertEqual(request.url.absoluteString, "https://ring.example.test:27443/api/ring/v1/status")
+        XCTAssertEqual(request.headers["Authorization"], "Bearer " + testTokenText)
+
+        // Stored, the upload pause cleared, the bundle and its inbox copies gone (the rest kept).
+        let stored = try XCTUnwrap(try i.store.store.current())
+        XCTAssertEqual(stored.token.value, testTokenText)
+        XCTAssertTrue(stored.identity === identity)
+        XCTAssertEqual(stored.certificateNotAfterMs, 1_800_048_600_000)
+        XCTAssertEqual(i.pause.clears, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pickerInbox.path), [])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: inbox.path)),
+                       ["notes.txt", "folder.ouraring", "link.ouraring"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path), "a link's target is not removed")
+
+        // No file anywhere holds the token or the p12; the log holds no secret, host or name.
+        assertNoFileHoldsSecrets()
+        let logText = i.log.text
+        XCTAssertFalse(logText.isEmpty)
+        for secret in ["cor1_", "ring.example.test", "phone-1", "correct horse",
+                       Data(BundleParts().p12).base64EncodedString().prefix(12).description] {
+            XCTAssertFalse(logText.contains(secret))
+        }
+    }
+
+    func testAWrongPassphraseStoresNothingAndKeepsTheFile() async throws {
+        let url = try writeBundle()
+        let i = makeImporter()
+        let outcome = await i.importer.importBundle(at: url, passphrase: "wrong")
+        XCTAssertEqual(outcome, .wrongPassphrase)
+        assertNothingHappened(i, bundleAt: url)
+        // The owner retypes it.
+        i.transport.then(json(200, statusBody))
+        let again = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(again, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+    }
+
+    func testOutcomesThatStoreNothing() async throws {
+        let url = try writeBundle()
+        var i = makeImporter(pkcs12Failure: .notPKCS12)
+        let outcome1 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome1, .unusableIdentity)
+        assertNothingHappened(i, bundleAt: url)
+
+        i = makeImporter(pkcs12Failure: .noIdentity)
+        let outcome2 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome2, .unusableIdentity)
+        assertNothingHappened(i, bundleAt: url)
+
+        i = makeImporter(confirm: false)
+        let outcome3 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome3, .hostNotConfirmed)
+        XCTAssertEqual(i.confirmer.hosts, ["ring.example.test:27443"])
+        assertNothingHappened(i, bundleAt: url)
+
+        i = makeImporter(noTransport: true)
+        let outcome4 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome4, .serverUnreachable(.tls))
+        assertNothingHappened(i, bundleAt: url)
+
+        for (answer, outcome) in [
+            (errorBody(401, "bad_token"), BundleImportOutcome.serverRefused(ServerError(status: 401, code: "bad_token", retryAfter: nil))),
+            (errorBody(503, "role_unset"), .serverRefused(ServerError(status: 503, code: "role_unset", retryAfter: nil))),
+            (plain(400, "<html>No required SSL certificate was sent</html>"),
+             .serverRefused(ServerError(status: 400, code: nil, retryAfter: nil))),
+            (json(200, "{\"hello\": 1}"), .serverRefused(ServerError(status: 200, code: "bad_response", retryAfter: nil))),
+            (.failure(.tls), .serverUnreachable(.tls)),
+            (.failure(.closedWithoutResponse), .serverUnreachable(.closedWithoutResponse)),
+            (.failure(.timeout), .serverUnreachable(.timeout)),
+        ] as [(Result<HTTPResponse, TransportFailure>, BundleImportOutcome)] {
+            i = makeImporter()
+            i.transport.then(answer)
+            let outcome5 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+            XCTAssertEqual(outcome5, outcome)
+            XCTAssertEqual(i.transport.requests.count, 1)
+            XCTAssertNil(try i.store.store.current())
+            XCTAssertTrue(i.store.backend.inner.stored.isEmpty)
+            XCTAssertTrue(i.store.identities.labels.isEmpty)
+            XCTAssertEqual(i.pause.clears, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    func testAnInvalidBundleIsReportedAndKept() async throws {
+        var parts = BundleParts()
+        parts.baseURL = "http://ring.example.test"
+        let url = try writeBundle(parts)
+        let i = makeImporter()
+        let outcome6 = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome6, .invalidBundle(.badBaseURL))
+        assertNothingHappened(i, bundleAt: url)
+        let missing = await i.importer.importBundle(at: directory.appendingPathComponent("missing.ouraring"),
+                                                    passphrase: "x")
+        XCTAssertEqual(missing, .invalidBundle(.unreadable))
+        XCTAssertTrue(i.importer.discard(at: url))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testAKeychainThatRefusesKeepsThePreviousCredentials() async throws {
+        let url = try writeBundle()
+        let i = makeImporter()
+        try i.store.store.install(bundle(), identity: FakeIdentity(certificateDER: [0x30, 0]), certificateNotAfterMs: nil)
+        i.store.backend.failAt = i.store.backend.changeCount + 2
+        i.transport.then(json(200, statusBody))
+        var parts = BundleParts()
+        parts.name = "phone-new"
+        try FileManager.default.removeItem(at: url)
+        let newURL = try writeBundle(parts)
+        let outcome7 = await i.importer.importBundle(at: newURL, passphrase: "correct horse")
+        XCTAssertEqual(outcome7, .notStored)
+        XCTAssertEqual(try i.store.store.current()?.deviceName, "phone-1")
+        XCTAssertEqual(i.pause.clears, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newURL.path))
+    }
+
+    func testAPauseThatCannotBeClearedDoesNotUndoTheImport() async throws {
+        let url = try writeBundle()
+        let i = makeImporter()
+        i.pause.fail = true
+        i.transport.then(json(200, statusBody))
+        let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome, .imported(host: "ring.example.test:27443", bundleRemoved: true))
+        XCTAssertNotNil(try i.store.store.current())
+        XCTAssertTrue(i.log.text.contains("upload pause not cleared"))
+    }
+
+    func testABundleThatCannotBeRemovedIsSaid() async throws {
+        let locked = directory.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+        let url = locked.appendingPathComponent("phone.ouraring")
+        try Data(BundleParts().bytes).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        if getuid() == 0 { throw XCTSkip("root can remove from a read-only directory") }
+        let i = makeImporter()
+        i.transport.then(json(200, statusBody))
+        let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(outcome, .imported(host: "ring.example.test:27443", bundleRemoved: false))
+        XCTAssertNotNil(try i.store.store.current())
+    }
+
+    // MARK: Helpers
+
+    private func assertNothingHappened(_ i: Importer, bundleAt url: URL, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(i.transport.requests.isEmpty, file: file, line: line)
+        XCTAssertNil(try i.store.store.current(), file: file, line: line)
+        XCTAssertTrue(i.store.backend.inner.stored.isEmpty, file: file, line: line)
+        XCTAssertTrue(i.store.identities.labels.isEmpty, file: file, line: line)
+        XCTAssertEqual(i.pause.clears, 0, file: file, line: line)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "the bundle is kept", file: file, line: line)
+        XCTAssertFalse(i.log.text.contains("cor1_"), file: file, line: line)
+    }
+
+    /// No file under the test directory holds the token or the p12 bytes (the bundle itself is gone).
+    private func assertNoFileHoldsSecrets(file: StaticString = #filePath, line: UInt = #line) {
+        let p12 = Array(BundleParts().p12.prefix(64))
+        let p12Text = Array(Data(BundleParts().p12).base64EncodedString().prefix(64).utf8)
+        let token = Array(testTokenText.utf8)
+        guard let enumerator = FileManager.default.enumerator(atPath: directory.path) else { return }
+        for case let name as String in enumerator {
+            let path = directory.appendingPathComponent(name).path
+            guard let data = FileManager.default.contents(atPath: path) else { continue }
+            let bytes = [UInt8](data)
+            XCTAssertFalse(bytesContain(bytes, token) || bytesContain(bytes, p12) || bytesContain(bytes, p12Text),
+                           "a file holds a secret: \(name)", file: file, line: line)
+        }
+    }
+
+    private func assertRefused(_ text: String, _ expected: BundleError, _ note: String = "",
+                               file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try PairingBundleParser.parse(Array(text.utf8)), note, file: file, line: line) {
+            XCTAssertEqual($0 as? BundleError, expected, note, file: file, line: line)
+        }
+    }
+
+    private func removingMember(_ key: String, from text: String) -> String {
+        // The CLI's form: `"key": value` members separated by ", ".
+        var members = String(text.dropFirst().dropLast(2)).components(separatedBy: ", ")
+        members.removeAll { $0.hasPrefix("\"\(key)\":") }
+        return "{" + members.joined(separator: ", ") + "}\n"
+    }
+}
