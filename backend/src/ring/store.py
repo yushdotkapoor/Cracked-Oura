@@ -551,44 +551,11 @@ def _export_rows_after_cutover(conn: sqlite3.Connection, ring: Dict[str, Any]) -
     return total
 
 
-def _history_instant(changes: List[Tuple[datetime, tzinfo]], local: datetime) -> int:
-    """
-    The UTC instant of a naive local time under a ring's zone history (amendment 16 S):
-
-    - the latest instant the history maps to exactly `local` (a local time that occurs twice, by daylight
-      saving or by a flight west, gives its later occurrence);
-    - for a local time the history skips (a gap: clocks forward, a flight east, or rows written before a
-      zone entry arrived), the first instant after the gap: the earliest candidate whose local time is
-      later than `local`. Candidates are `local` read in each zone of the history (both folds) and the
-      instants at which the history changes zone. Around a change the result can be off by the change's
-      size, the stated limit of amendment 16.
-    """
-    tzmap = TimezoneMap(changes)
-
-    def local_of(utc_ms: int) -> datetime:
-        return tzmap.to_local(_utc(utc_ms))
-
-    readings = {(local.replace(tzinfo=zone, fold=fold) - _EPOCH) // _ONE_MS for _, zone in changes for fold in (0, 1)}
-    exact = [utc_ms for utc_ms in readings if local_of(utc_ms) == local]
-    if exact:
-        return max(exact)
-    switches = {(at - _EPOCH) // _ONE_MS for at, _ in changes}
-    after = [utc_ms for utc_ms in readings | switches if local_of(utc_ms) > local]
-    return min(after) if after else max(readings)
-
-
-def _last_record(conn: sqlite3.Connection, ring_id: int) -> Tuple[Optional[str], Optional[int]]:
-    """
-    (`last_record_local`, `last_record_utc_ms`): the newest heart_rate timestamp carrying this ring's id,
-    and its UTC instant under the ring's zone history (`_history_instant`). Both are None when the ring has
-    no heart_rate row, and only then.
-    """
+def _last_record_local(conn: sqlite3.Connection, ring_id: int) -> Optional[str]:
+    """`last_record_local` (A4): the newest heart_rate timestamp carrying this ring's id; None when it has none."""
     row = conn.execute("SELECT timestamp FROM heart_rate WHERE ring_id = ? ORDER BY timestamp DESC LIMIT 1",
                        (ring_id,)).fetchone()
-    if row is None:
-        return None, None
-    changes = _zone_changes(conn, ring_id) or [(_EPOCH, timezone.utc)]
-    return _iso_seconds(row[0]), _history_instant(changes, _parse_stored(row[0]))
+    return None if row is None else _iso_seconds(row[0])
 
 
 def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
@@ -627,8 +594,8 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     The ring object of A4 (as extended by amendments 1, 3, 10, 14 and 15) without its `key` block, or
     None when the serial is not authorised. It holds counts, times and states, never a reading value.
     `now_ms` (default: the server clock) bounds `records_24h`. `last_new_records_received_ms` is the field
-    behind the card's 36-hour warning (amendment 19 section 2). `last_record_utc_ms` is an addition for
-    the dashboard card; clients ignore keys they do not know.
+    behind the card's 36-hour warning (amendment 19 section 2); `last_record_local` stays a displayed fact
+    only. `last_record_utc_ms` is withdrawn and not served (amendment 17 section S).
     """
     ring = _ring_row(conn, serial)
     if ring is None:
@@ -650,7 +617,6 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     last_upload = None
     if last is not None:
         last_upload = {"at_ms": last[0], "device": _device_name(last[1]), "records": last[2]}
-    last_record_local, last_record_utc_ms = _last_record(conn, ring_id)
     records_24h = _records_24h(conn, ring_id, current_ms)
 
     return {
@@ -669,8 +635,7 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
         "resume_cursor_ms": _resume_cursor_ms(conn, ring_id),
         "last_upload": last_upload,
         "last_new_records_received_ms": _last_new_records_received_ms(conn, ring_id),
-        "last_record_local": last_record_local,
-        "last_record_utc_ms": last_record_utc_ms,
+        "last_record_local": _last_record_local(conn, ring_id),
         "records_24h": records_24h,
         "volume_warning": records_24h > VOLUME_WARNING_RECORDS,
         "export_rows_after_cutover": _export_rows_after_cutover(conn, ring),

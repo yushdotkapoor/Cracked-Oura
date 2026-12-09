@@ -1041,7 +1041,7 @@ def test_status_has_no_reading_values(api):
     # What it does say about them: when the newest one was, and how many export rows lie after the start.
     ring = json.loads(texts[0])["rings"][0]
     assert ring["last_record_local"] == "2027-01-16T03:04:05" and ring["export_rows_after_cutover"] == 1
-    assert ring["last_record_utc_ms"] == ms(2027, 1, 16, 3, 4, 5)
+    assert "last_record_utc_ms" not in ring                       # withdrawn (amendment 17 section S)
 
 
 def test_the_reading_check_cannot_meet_a_planted_value_by_chance(api):
