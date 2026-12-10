@@ -638,7 +638,9 @@ final class DrainFarFutureTests: XCTestCase {
     // MARK: the WP-D review: delta chains, far-past records, the repeat, and an [M 7] ring
 
     /// The reference's physical Ring 5 tail (deciseconds there, ms here): one good record, then six from
-    /// misaligned envelopes. All six are left out: two jumps, then four deltas from the second.
+    /// misaligned envelopes. All six are left out: two jumps, then four deltas from the second. This holds for
+    /// one reading of the reference's u32 deciseconds (no wrap), with these values re-encoded as records; it
+    /// does not show that the real misaligned bytes parse so.
     func testTheReferenceRing5TailIsRejected() {
         let ds: [(UInt8, UInt64)] = [(0x7e, 6_906_620), (0xd1, 2_390_248_269), (0x8c, 3_970_646_416), (0x46, 3_970_646_462),
                                      (0x60, 3_970_646_516), (0x45, 3_970_646_537), (0x61, 3_970_646_538)]
