@@ -57,6 +57,12 @@ final class ProjectSettingsTests: XCTestCase {
         }
         // One language mode for every target: no target sets another.
         XCTAssertEqual(lines.filter { $0.hasPrefix("SWIFT_VERSION") }, ["SWIFT_VERSION: \"5.0\""])
+        // iPhone only, on each of the three targets: XcodeGen's iOS preset gives a target "1,2" over the project's
+        // settings, and the iPad-capable app got Xcode's orientations warning on the first device build.
+        let targets = try XCTUnwrap(lines.firstIndex(of: "targets:"))
+        XCTAssertEqual(lines[targets...].filter { $0.hasPrefix("TARGETED_DEVICE_FAMILY") },
+                       Array(repeating: "TARGETED_DEVICE_FAMILY: \"1\"", count: 3))
+        XCTAssertFalse(lines[..<targets].contains { $0.hasPrefix("TARGETED_DEVICE_FAMILY") })
     }
 
     /// The J test build (WP-J): the live bundle id plus `.jtest`, the app's iPhone guard and "Designed for
@@ -78,6 +84,8 @@ final class ProjectSettingsTests: XCTestCase {
         for expected in [
             "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).jtest",
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS: \"$(inherited) RING_J_TEST\"",
+            "TARGETED_DEVICE_FAMILY: \"1\"",
+            "NSBluetoothAlwaysUsageDescription: Reads your ring's firmware, serial and status once, for a test.",
             "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO",
             "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO",
             "path: App/JTest/Info.plist",

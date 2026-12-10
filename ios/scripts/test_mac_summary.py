@@ -127,6 +127,7 @@ Build settings for action build and target OuraRing:
     SWIFT_VERSION = 5.10
     EFFECTIVE_SWIFT_VERSION = 5
     SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG
+    TARGETED_DEVICE_FAMILY = 1
 Build settings for action build and target OuraRing:
     CONFIGURATION = Release
     SWIFT_VERSION = 5.10
@@ -305,7 +306,7 @@ class MacSummaryTests(unittest.TestCase):
     def test_settings_and_steps(self):
         self.assertIn(
             "- Debug: SWIFT_VERSION=5.10, EFFECTIVE_SWIFT_VERSION=5, "
-            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG",
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG, TARGETED_DEVICE_FAMILY=1",
             self.summary,
         )
         self.assertIn(
