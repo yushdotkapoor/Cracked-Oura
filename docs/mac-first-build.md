@@ -119,6 +119,7 @@ directory.
 | xcode-sim-tests | `build-for-testing`: compiles the app's test bundle for the simulator |
 | xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
+| xcode-device-jtest (`--device`) | The same for the `OuraRing (J test)` scheme: the J build as it goes on the phone, with the bundle id plus `.jtest`, which it registers with your team. Installs nothing. |
 | sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
 | xcode-sim-test (`--sim-test`) | `xcodebuild test` on an iPhone simulator: the app's whole test bundle inside the app, including `SimulatorSecurityTests` (the real Keychain, PKCS#12 import and pinned server trust). A few minutes. |
 

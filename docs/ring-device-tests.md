@@ -51,8 +51,9 @@ deleting it never touches the **Ring Sync** app or its data.
 
 ## Install the J build
 
-1. Pull `main` and run `ios/scripts/mac-check.sh`. The step **xcode-sim-jtest** must pass. (It
-   runs `xcodegen generate`, which makes the J target.)
+1. Pull `main` and run `ios/scripts/mac-check.sh --device`. The steps **xcode-sim-jtest** and
+   **xcode-device-jtest** must pass. (It runs `xcodegen generate`, which makes the J target. The
+   second step signs the J build for an iPhone, so it registers the `.jtest` id with your team.)
 2. Open `ios/OuraRing.xcodeproj` in Xcode. The target **OuraRingJTest** > Signing &
    Capabilities shows the team of `ios/Local.xcconfig` and the live bundle id plus `.jtest`; do
    not change them there. Like the app, it refuses to build for an iPhone while

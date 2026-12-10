@@ -2,7 +2,7 @@
 # The iPhone app's first build on the owner's Mac (docs/mac-first-build.md).
 #   ios/scripts/mac-check.sh [--device] [--sim-run] [--sim-test]   run every check; results in ios/mac-results/<sha>/
 #   ios/scripts/mac-check.sh --save-summary          copy that run's summary.md to ios/mac-summaries/<sha>.md
-# --device: also a signed build for a real iPhone, with the team and bundle id of ios/Local.xcconfig (the docs).
+# --device: also signed builds for a real iPhone (the app, the J test build), with ios/Local.xcconfig's team and id.
 # --sim-run: also boot an iPhone simulator, install the scripted-fakes build, launch it and take a screenshot.
 # --sim-test: also run the app's test bundle on an iPhone simulator (its own Keychain; a few minutes).
 #
@@ -321,19 +321,25 @@ xcode_step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination
 # The probe-only J test build (docs/ring-device-tests.md): RingCore compiled in with RING_J_TEST.
 xcode_step xcode-sim-jtest xb -scheme "$jtest" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build
 
-# --- d: a signed build for a real iPhone, as Xcode's Run makes it: team and bundle id from ios/Local.xcconfig.
+# --- d: signed builds for a real iPhone, as Xcode's Run makes them: team and bundle id from ios/Local.xcconfig.
 # Refused without both: with the placeholder it would install a second app (docs/mac-first-build.md).
 
-if [ "$device" = 0 ]; then
-    skip xcode-device "not asked (--device)"
-elif [ "$local_include" = 1 ]; then
-    unable xcode-device "ios/Local.xcconfig includes another file: put the values directly in ios/Local.xcconfig"
-elif [ -z "$team" ] || [ -z "$bundle_id" ]; then
-    unable xcode-device "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md)"
-else
-    xcode_step xcode-device xb -scheme OuraRing -configuration Debug -destination "generic/platform=iOS" \
-        -allowProvisioningUpdates build
-fi
+# device_step <name> <scheme>
+device_step() {
+    if [ "$device" = 0 ]; then
+        skip "$1" "not asked (--device)"
+    elif [ "$local_include" = 1 ]; then
+        unable "$1" "ios/Local.xcconfig includes another file: put the values directly in ios/Local.xcconfig"
+    elif [ -z "$team" ] || [ -z "$bundle_id" ]; then
+        unable "$1" "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md)"
+    else
+        xcode_step "$1" xb -scheme "$2" -configuration Debug -destination "generic/platform=iOS" \
+            -allowProvisioningUpdates build
+    fi
+}
+device_step xcode-device OuraRing
+# The J test build as it goes on the phone (docs/ring-device-tests.md): its .jtest id, profile and iPhone guard.
+device_step xcode-device-jtest "$jtest"
 
 # --- e, f: on an iPhone simulator, the scripted-fakes build (--sim-run) and the test bundle (--sim-test).
 
