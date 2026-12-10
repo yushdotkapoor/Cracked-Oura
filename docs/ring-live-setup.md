@@ -6,9 +6,20 @@ issue the app's certificate and pairing bundle, install it into nginx, check ngi
 get the bundle onto the iPhone. The reset-day wizard on the phone comes after this and is not covered
 here.
 
-Run every step on the server, in a terminal, as the user the `cracked-oura` service runs as. Only step 7
-uses `sudo`. Each step says what you should see. If you see something else, stop there and ask: don't
-improvise a fix on the live data.
+> **STOP: do not tap Start on the app's Ring tab yet.** This page only gets the server ready. Start
+> resets the ring, and the wizard can tell a reset ring from a keyed one only with J3's result. Tap
+> Start only when all three hold:
+>
+> 1. The J tests before the reset in [ring-device-tests.md](ring-device-tests.md) have passed: J1 to
+>    J4, and J6 (J5 comes after the switch-over).
+> 2. `KEYED_PROBE_REPLY` has been set from J3's result in its own commit (see "J3 and
+>    `KEYED_PROBE_REPLY`" there; only `.refused` lets the reset day go ahead).
+> 3. The app on the phone was built from a commit that has that change.
+
+Run every step on the server, in a terminal, as the user the `cracked-oura` service runs as. Two
+commands use `sudo`: the install in step 7, and `sudo loginctl enable-linger` in backup.md's one-time
+setup if step 2 sends you there. Each step says what you should see. If you see something else, stop
+there and ask: don't improvise a fix on the live data.
 
 Set these once in that terminal:
 
@@ -51,15 +62,20 @@ This only reads. What it prints:
 ```sh
 systemctl --user show cracked-oura -p WorkingDirectory    # WorkingDirectory=/home/<you>/Oura
 git status --short                                        # prints nothing
+git rev-parse HEAD                                        # the commit running now: write it down
+```
+
+That commit is the way back if step 3 goes wrong. Then bring `~/Oura` to the `main` commit you mean to
+run (one that has this file): if `main` is newer on GitHub than here, run `git pull --ff-only`. Then:
+
+```sh
 git log --oneline -1                                      # the commit you mean to run
 $PY -m pip install -r backend/requirements.txt
 (cd frontend && npm ci --legacy-peer-deps && npm run build:web)
 ```
 
-Bring `~/Oura` to the `main` commit you mean to run (one that has this file) first. If `main` is newer
-on GitHub than here, run `git pull --ff-only`. `npm run build:web` builds the web UI into
-`frontend/dist`. Don't use `npm run build`: that one is the desktop app's build, which deletes
-`frontend/dist` and then fails on PyInstaller.
+`npm run build:web` builds the web UI into `frontend/dist`. Don't use `npm run build`: that one is the
+desktop app's build, which deletes `frontend/dist` and then fails on PyInstaller.
 
 The service keeps running the old code until step 3, so go straight on to steps 2 and 3.
 
@@ -87,19 +103,43 @@ disk. Copy it off the machine now ([backup.md](backup.md), step 6), and test tha
 
 ```sh
 systemctl --user restart cracked-oura
+for _ in $(seq 60); do curl -fs http://127.0.0.1:27419/api/health && break; sleep 0.5; done; echo
 systemctl --user is-active cracked-oura                 # active
-curl -fsS http://127.0.0.1:27419/api/health; echo       # an answer, no error
-journalctl --user -u cracked-oura --since "-5 min" --no-pager | grep -E 'Schema v|Rebuilt|Migration step|ERROR'
+journalctl --user -u cracked-oura --since "-5 min" --no-pager | grep -E 'Schema v|Rebuilt|Migration step|Could not|Cannot add|ERROR'
 ```
+
+The second line waits up to 30 seconds for the service to answer. **Pass:** it prints `{"ok":true}`.
 
 Starting runs the migrations: missing tables, columns and indexes are added, and the data is left as it
 is. The journal line `Schema v1 (was 1): …` says what was added (its table count can say 0 even when the
-ring tables were made). `Rebuilt ring_decode_state` shows the repair from step 0. Any `ERROR` line:
-stop here and send it.
+ring tables were made). `Rebuilt ring_decode_state` shows the repair from step 0. Stop here and send
+the lines if you see any of these: an `ERROR` line, `Could not add column …`, `Could not create index …`
+or `Cannot add primary key column …` (the last three are only warnings, and the service runs on without
+that column or index).
 
 Then run the query of step 0 again. Now it must print four lines, each with `|1|`.
 
+**If it goes wrong** (the second line printed only an empty line, the service is not `active`, or the
+journal shows one of the lines above): go back to the commit you wrote down in step 1 and restart.
+
+```sh
+git checkout <commit from step 1>
+$PY -m pip install -r backend/requirements.txt
+(cd frontend && npm ci --legacy-peer-deps && npm run build:web)
+systemctl --user restart cracked-oura
+```
+
+The old code runs on the migrated database: the migrations only add tables, columns and indexes (the
+repair of step 0 rebuilds one ring table with the same columns). The backup from step 2 is there if the
+data itself is in doubt ([backup.md](backup.md), "Restore onto the server"). Then send what you saw.
+`git checkout main` brings the checkout back to `main` later.
+
 ## 4. Set the instance role
+
+**This is permanent.** The role is written once into the data directory (`$DATA/instance_role`), and
+no command changes or removes it. A server with the role `live` decodes ring data and takes ring
+uploads. Run it only on the live server's data directory (the `DATA` above), and only once steps 1 to 3
+have passed.
 
 ```sh
 $PY -m backend.src.cli ring init-role live
@@ -251,6 +291,6 @@ needs a successful backup less than 48 hours old, which the daily timer keeps fr
 ## 11. After the switch-over
 
 Once the reset-day wizard has finished and the first sync has arrived (`$PY -m backend.src.cli ring
-status`), run `deploy/backup-data.sh` once more. From then on the database has the ring's registration,
-and an archive from before it cannot bring the ring back ([backup.md](backup.md), "Restore onto the
-server").
+status`), run `deploy/backup-data.sh` once more. From then on the archives have the ring's key and its
+registration. A restore from an older one needs the extra steps in [backup.md](backup.md), "Restore onto
+the server".

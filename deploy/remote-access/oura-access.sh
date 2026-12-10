@@ -188,6 +188,20 @@ state_tmp_clear() {
     rm -f -- "$1".tmp.??????????
 }
 
+# Design v3: nothing in the data directory may become root's. Under sudo (add-device, revoke-device, init and
+# icon-profile can run so), every file and directory in PKI_DIR that is root's at the end goes to the owner of
+# the directory holding PKI_DIR, as put_in_place does for the state files; root's from an earlier run too. Runs
+# from the EXIT trap, so it must not fail: a failure is a warning.
+give_pki_back() {
+    local owner
+    [ "$(id -u)" = 0 ] && [ -d "$PKI_DIR" ] || return 0
+    owner=$(stat -c %u:%g -- "$(dirname -- "$PKI_DIR")") || owner=""
+    case $owner in "" | 0:*) return 0 ;; esac
+    # -R with -h: a symbolic link is changed itself and never followed.
+    chown -R -h --from=0 -- "$owner" "$PKI_DIR" ||
+        echo "warning: could not give $PKI_DIR back to its owner; run: sudo chown -R $owner '$PKI_DIR'" >&2
+}
+
 put_in_place() {
     local tmp=$1 file=$2
     # mktemp made the new file with mode 0600 and the caller as owner, which is also what a state
@@ -883,7 +897,7 @@ cmd_install() {
     # variable and reads it when it runs: a path pasted into the trap text would be run as shell
     # code, and this command runs as root.
     INSTALL_TMP=$tmp
-    trap 'rm -f -- "$INSTALL_TMP"' EXIT
+    trap 'rm -f -- "$INSTALL_TMP"; give_pki_back || true' EXIT
     render_site "$PORT" "$NGINX_CONF_DIR" > "$tmp"
     install -m 0644 -o root -g root "$tmp" "$NGINX_SITE"
     rm -f -- "$tmp"
@@ -906,6 +920,7 @@ cmd_render() {
     render_site "${1:?listen}" "${2:?conf dir}"
 }
 
+[ "$(id -u)" != 0 ] || trap 'give_pki_back || true' EXIT
 case "${1:-}" in
     init) shift; cmd_init "$@" ;;
     add-device) shift; cmd_add_device "$@" ;;

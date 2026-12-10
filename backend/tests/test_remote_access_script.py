@@ -1868,8 +1868,9 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     assert not _leftovers(both, "new")
 
     # Owner and group were copied from the file being replaced to the new file, once per rewrite,
-    # and every new file had a name of its own next to the original.
-    calls = log.read_text().splitlines()
+    # and every new file had a name of its own next to the original. (A run as root also ends with
+    # its give-back, test_under_sudo_everything_root_leaves_in_the_pki_directory_goes_back_to_the_owner.)
+    calls = [call for call in log.read_text().splitlines() if "--from=0" not in call]
     expected = ["devices.map", "devices.map", "access.env"]
     assert len(calls) == len(expected)
     new_names = []
@@ -1895,8 +1896,8 @@ def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_pa
     for name in STATE_FILES:
         assert _owner_mode(fresh.pki("new") / name) == _owner_mode(fresh.pki("old") / name)
         assert _owner_mode(fresh.pki("new") / name) == (os.geteuid(), os.getegid(), "0o600")
-    # Nothing to copy an owner from, so no chown at all.
-    assert not log.exists()
+    # Nothing to copy an owner from, so no chown at all but a run as root's give-back.
+    assert not log.exists() or all("--from=0" in call for call in log.read_text().splitlines())
     assert _owner_mode(fresh.pki("new") / "state.lock") == (os.geteuid(), os.getegid(), "0o600")
     assert (fresh.pki("new") / "state.lock").read_bytes() == b""
     assert not (fresh.pki("old") / "state.lock").exists()
@@ -1985,6 +1986,31 @@ def test_the_lock_file_is_given_to_the_owner_of_the_pki_directory(box):
     path = box.stub_path("chown", "exit 1\n")
     done = box.run("new", "add-device", "iphone", PATH=path)
     assert done.returncode == 1 and (box.pki("new") / "devices.map").read_bytes() == original
+
+
+def test_under_sudo_everything_root_leaves_in_the_pki_directory_goes_back_to_the_owner(box):
+    """
+    Audit WP-O review: `sudo add-device` left root's 0600 key files, and the first `sudo revoke-device` a root's
+    devices/revoked, and from then on no backup of the data directory could copy pki/. No test can be root, so
+    the chown is logged: every run as root ends with one that gives root's entries to the owner of the
+    directory holding the PKI directory (here the sandbox, which is ours). As the owner nothing is given back.
+    """
+    pki = box.pki("new")
+    give_back = f"-R -h --from=0 -- {os.geteuid()}:{os.getegid()} {pki}"
+    log, path = _logging_chown(box)
+    assert box.run("new", "add-device", "iphone", PATH=path).returncode == 0
+    assert "--from=0" not in log.read_text()
+    root = box.fake_root()  # the same stub directory: now `id -u` says 0 as well
+    for args in (("add-device", "mac"), ("revoke-device", "mac"), ("icon-profile",), ("list",)):
+        log.unlink(missing_ok=True)
+        done = box.run("new", *args, PATH=root)
+        assert done.returncode == 0, (args, done.stderr)
+        assert log.read_text().splitlines()[-1] == give_back, args
+    # A give-back that fails is a warning; the command's own exit code stands.
+    path = box.stub_path("chown", f'case "$*" in *--from=0*) exit 1 ;; esac\nexec "{CHOWN}" "$@"\n')
+    done = box.run("new", "add-device", "ipad", PATH=path)
+    assert done.returncode == 0 and f"warning: could not give {pki} back to its owner" in done.stderr
+    assert box.run("new", "revoke-device", "nobody", PATH=path).returncode == 1
 
 
 def _slow_sync(box: Sandbox, seconds: float = 1.0) -> str:

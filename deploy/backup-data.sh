@@ -47,6 +47,9 @@ DB_NAME=oura_database.db
 LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role oura_config.json oura_dashboard.json)
 # oura-access.sh's CA (with its private key), devices.map, access.env and device certificates (audit m-D7).
 PKI_NAME=pki
+PKI_LOCK_NAME=state.lock
+# How long the pki/ copy waits for a running oura-access.sh to give its lock back.
+PKI_LOCK_WAIT_S=60
 ARCHIVE_RE='^cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg$'
 DEFAULT_KEEP=30
 CONF_NAME=backup.conf
@@ -241,10 +244,17 @@ else
     fi
 fi
 
-# K 10 wants the archives on another disk or machine. One device number means one filesystem; one /dev source
-# in df also catches two btrfs subvolumes of one partition, whose device numbers differ. A DEST that does not
+# K 10 wants the archives on another disk or machine. One device number means one filesystem. Btrfs gives every
+# subvolume a device number of its own, so the /dev device each path is mounted from is compared as well: findmnt
+# names it also for a subvolume that is not mounted on its own (df prints "-" there), with its "[/subvolume]"
+# suffix cut off. Not detected: another partition or LVM volume on the same physical disk. A DEST that does not
 # exist yet is judged by its nearest existing parent.
-fs_source() { df --output=source -- "$1" 2>/dev/null | tail -n 1; }
+fs_source() {
+    local source
+    source=$(findmnt -n -o SOURCE -T "$1" 2>/dev/null) ||
+        source=$(df --output=source -- "$1" 2>/dev/null | tail -n 1) || return 1
+    printf '%s\n' "${source%%[[]*}"
+}
 dest_probe=$DEST_DIR
 while [ ! -d "$dest_probe" ]; do dest_probe=$(dirname -- "$dest_probe"); done
 SAME_FS=false
@@ -253,6 +263,23 @@ if [ "$(stat -c %d -- "$dest_probe")" = "$(stat -c %d -- "$DATA_DIR")" ]; then
 else
     dest_source=$(fs_source "$dest_probe") || dest_source=""
     if [[ $dest_source == /dev/* ]] && [ "$dest_source" = "$(fs_source "$DATA_DIR")" ]; then SAME_FS=true; fi
+fi
+
+# pki/ is checked before anything is written, so that --check shows what would stop the run: a real directory of
+# regular files and directories, every one owned by and readable for this user. A file that an older
+# `sudo oura-access.sh` left as root's would otherwise stop every backup at the copy.
+PKI_DIR=$DATA_DIR/$PKI_NAME
+if [ -L "$PKI_DIR" ]; then
+    refuse "$PKI_DIR is a symbolic link; refusing to follow it."
+elif [ -d "$PKI_DIR" ]; then
+    odd=$(find "$PKI_DIR" -mindepth 1 ! -type f ! -type d -print -quit 2>/dev/null) || odd=""
+    [ -z "$odd" ] || refuse "$odd is not a regular file or directory; refusing to archive it."
+    bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
+        2>/dev/null) || bad=${bad:-$PKI_DIR}
+    [ -z "$bad" ] ||
+        refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up; run: sudo chown -R $(id -un): '$PKI_DIR'"
+elif [ -e "$PKI_DIR" ]; then
+    refuse "$PKI_DIR is not a directory."
 fi
 
 # --- 2. The public key ---------------------------------------------------------------------------
@@ -385,16 +412,17 @@ for name in "${LISTED_FILES[@]}"; do
 done
 # Restored without pki/, `oura-access.sh init` would make a new CA, which locks out every device and the ring
 # app's pinned bundle. Its CA private key is safe here: the archive is encrypted to the owner's key.
-src=$DATA_DIR/$PKI_NAME
-if [ -L "$src" ]; then
-    die "$src is a symbolic link; refusing to follow it."
-elif [ -d "$src" ]; then
-    odd=$(find "$src" -mindepth 1 ! -type f ! -type d -print -quit) || die "cannot list $src."
-    [ -z "$odd" ] || die "$odd is not a regular file or directory; refusing to archive it."
-    cp -R -p -- "$src" "$WORK/$PKI_NAME" || die "cannot copy $src."
+# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock); a shared one here keeps
+# the copy from catching a change halfway. The lock file is never created here: without it, nothing locks.
+if [ -d "$PKI_DIR" ]; then
+    if [ -f "$PKI_DIR/$PKI_LOCK_NAME" ]; then
+        exec 6<"$PKI_DIR/$PKI_LOCK_NAME" || die "cannot open $PKI_DIR/$PKI_LOCK_NAME."
+        flock -s -w "$PKI_LOCK_WAIT_S" 6 ||
+            die "oura-access.sh has held $PKI_DIR/$PKI_LOCK_NAME for $PKI_LOCK_WAIT_S seconds; no archive was written."
+    fi
+    cp -R -p -- "$PKI_DIR" "$WORK/$PKI_NAME" || die "cannot copy $PKI_DIR."
+    exec 6<&-
     members+=("$PKI_NAME")
-elif [ -e "$src" ]; then
-    die "$src is not a directory."
 fi
 
 # --- 4. Encrypt and store -------------------------------------------------------------------------

@@ -18,9 +18,14 @@ WP-B and decision K 10.)
 | `oura_dashboard.json` | your custom dashboards |
 | `pki/` | the remote-access files of `deploy/remote-access/oura-access.sh`, when present: its private CA **with the CA's private key**, `devices.map`, `access.env`, the server certificate and every device's key, certificate and password. The archive is encrypted to your key, so the CA key is as safe as the ring key next to it |
 
-`pki/` is archived only when it is inside the data directory, which is where `oura-access.sh` keeps it
-unless `CRACKED_OURA_PKI_DIR` says otherwise. The backup stops with an error if `pki/` or anything in it
-is a symbolic link or anything but a regular file or directory.
+The backup reads `pki/` from `<data dir>/pki` only. `oura-access.sh` keeps it in
+`~/.local/share/CrackedOura/pki` unless `CRACKED_OURA_PKI_DIR` is set, and it does so even when
+`CRACKED_OURA_DATA_DIR` is set: it never reads that variable. With the default data directory the two
+are the same, so `pki/` is in the archive. With another data directory, or a `CRACKED_OURA_PKI_DIR`
+somewhere else, the remote-access files are not in the archive. The backup refuses (and writes nothing)
+if `pki/` or anything in it is a symbolic link, anything but a regular file or directory, or not owned
+by or not readable for you. It copies `pki/` under `oura-access.sh`'s lock (`pki/state.lock`), so it
+waits while that script is changing `pki/`, for up to 60 seconds, and then fails.
 
 Nothing else from the data directory is archived. In particular these are **not** in it:
 
@@ -54,7 +59,9 @@ created; the path of the data directory or of `DEST`, or `HOME`, contains a newl
 that fails takes the data directory and every archive on it along. When `DEST` is on the same
 filesystem as the data directory (the default `~/backups/cracked-oura` usually is), both `--check` and
 every run print a warning, and the status file says `"dest_same_filesystem": true`. The backup itself
-still runs. Either set `DEST` to another disk, or copy the archives off this machine (step 6).
+still runs. Either set `DEST` to another disk, or copy the archives off this machine (step 6). A btrfs
+subvolume of the data directory's filesystem counts as the same filesystem. Not detected: another
+partition or LVM volume on the same physical disk. That gets no warning, but it fails with the disk too.
 
 **Failures.** If any later step fails (exit code 1), the script removes its plaintext copies and the
 partial archive, and leaves `backup_status.json` untouched.
@@ -227,14 +234,49 @@ Decrypt on the Mac and unpack over ssh, with `SERVER_DATA` set to the path the s
 
 ```sh
 SERVER_DATA=<the path printed by echo "$DATA" on the server>
-gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'"
+set -o pipefail
+gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'" && echo "both succeeded"
 ```
 
-Then, on the server:
+`set -o pipefail` (zsh, the Mac's shell, and bash both have it) makes the line fail when `gpg` fails as
+well as when `tar` does. **Pass:** it ends with `both succeeded`. If it doesn't, don't start the
+service: stop and send what `gpg` or `tar` printed.
+
+Then, on the server, from the checkout (`cd ~/Oura`):
 
 ```sh
 chmod -R u=rwX,go= "$DATA"          # directories 0700, files 0600, as the script and oura-access.sh make them
 ls -A "$DATA" "$DATA/pki"           # pki/ is there when the archive has it (see below)
+sqlite3 "$DATA/oura_database.db" "pragma integrity_check"     # must print: ok
+```
+
+If `integrity_check` prints anything but `ok`, don't start the service: try the next older archive.
+
+**Revoke again what you revoked after the archive was made.** The archive brings back `pki/devices.map`,
+`ring_devices.json` and `auth.json` as they were on its date. A phone or browser certificate you
+revoked after that date is on the list again, its ring token is active again, and `install` (below)
+would put that old list into nginx. Do this before you start the service and before any `install`:
+
+```sh
+deploy/remote-access/oura-access.sh list                       # the certificates nginx will accept
+backend/venv/bin/python -m backend.src.cli ring list-devices   # the ring device tokens: active or revoked
+```
+
+For each name on these lists that you revoked after the archive's date (your own notes; if the old data
+directory survived, `ls "$DATA.old-<date>/pki/devices/revoked"` shows every revoked certificate, with
+the time it was revoked at the end of its name):
+
+```sh
+deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it revokes the ring token too
+```
+
+Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
+Then sign out every session the archive brought back. If you changed the dashboard password after the
+archive's date, the old one is back: set it again with `backend/venv/bin/python -m backend.src.cli
+set-password`, which signs out every session as well. Otherwise:
+
+```sh
+backend/venv/bin/python -m backend.src.cli revoke-sessions
 systemctl --user start cracked-oura
 ```
 
@@ -246,9 +288,12 @@ with everything else.
 **Remote access (`pki/`).** The archive brings back the CA that `oura-access.sh` made, with its private
 key, the device list and every device's certificate. **Do not run `oura-access.sh init` before `pki/` is
 back:** with no CA there, `init` makes a new one, and nginx then accepts none of your devices, nor the
-ring app, which pins the CA from its pairing bundle. With `pki/` restored:
+ring app, which pins the CA from its pairing bundle. With `pki/` restored, and the revocations above
+done:
 
-- if nginx on this machine survived (only the data disk was lost), there is nothing more to do;
+- if nginx on this machine survived (only the data disk was lost), there is nothing more to do: nginx
+  keeps its own copy of the newer list. The next `install` (after an `add-device`, for example) puts
+  the list from `pki/` in, which is why the revocations above come first;
 - if the machine was set up again, install nginx and run `sudo deploy/remote-access/oura-access.sh
   install`: it copies the CA, the server certificate and `devices.map` from `pki/` into nginx.
 
@@ -265,12 +310,27 @@ moves forward. A way for the app to resume from what the server has (re-adopting
 WP-R) does not exist yet. Count the records between the archive's time and the loss as gone, and
 restore the newest archive you have.
 
-The same goes for an archive older than the ring app's setup. If it was made before `add-app`, the
-server does not know the app's device token (uploads get 401), and once `install` has run with the
-restored `pki/`, nginx does not know its certificate either: the app can no longer upload. If it was made
-before the app registered the ring, uploads get 403 `ring_not_registered`: the app pauses uploads and
-does not register again. The app has no fix for either yet. Take a backup right after any change to
-the ring setup ([ring-live-setup.md](ring-live-setup.md) does).
+An archive older than the ring app's setup needs more:
+
+- **Made before `add-app`:** the server does not know the app's device token (uploads get 401 and the
+  app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know its
+  certificate either. Give the app a new bundle, as in [ring-live-setup.md](ring-live-setup.md) steps 6,
+  7 and 9: `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
+  deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
+  import puts the new credentials in force and lifts the app's upload pause. **Never delete or
+  reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
+  nothing can take the ring over again yet ([mac-first-build.md](mac-first-build.md)).
+- **Made before `cli ring authorise`:** uploads get 403 `ring_not_authorised` and the app pauses them.
+  Run `cli ring authorise <SERIAL>` again (ring-live-setup.md step 5), then tap **Try again** on the
+  app's line "Uploads to your server are paused".
+- **Made before the wizard stored the ring's key on the server:** the server cannot decode the ring's
+  data. Run `cli ring set-key <SERIAL>`: if it says `A key is already stored`, the archive has the key
+  and nothing changed; otherwise type the key from your written copy.
+- **Made before the app registered the ring:** uploads get 403 `ring_not_registered`. The app pauses
+  them, registers the ring again at its next connection with the ring, and that lifts the pause.
+
+Take a backup right after any change to the ring setup ([ring-live-setup.md](ring-live-setup.md)
+does).
 
 ## Old archives
 
@@ -328,8 +388,10 @@ private half. They check that:
   uncommitted ones;
 - the snapshot waits for a write lock instead of failing, and finishes while another connection
   commits every 100 ms;
-- `DEST` on the data directory's filesystem is warned about (in `--check`, the run and the status), and
-  `DEST` on another filesystem is not;
+- `DEST` on the data directory's filesystem, or in a btrfs subvolume of it, is warned about (in
+  `--check`, the run and the status), and `DEST` on another filesystem is not;
+- `pki/` is copied only while `oura-access.sh` does not hold its lock, and an unreadable entry in it is
+  refused with the `chown` that fixes it;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
 - each archive is encrypted to the pinned key only: not to another key with the same user id, and not to
@@ -388,4 +450,6 @@ Run these on the server after setup, from the checkout the service runs from (`~
 | `another backup … is running` | wait for it to finish |
 | `SQLite snapshot (VACUUM INTO) … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |
 | `…/pki … symbolic link` / `not a regular file or directory` | move that entry out of `pki/` (or make `pki/` a real directory again) |
+| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an earlier `sudo oura-access.sh`: run the `sudo chown -R "$USER": …/pki` the message prints |
+| `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
 | warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |

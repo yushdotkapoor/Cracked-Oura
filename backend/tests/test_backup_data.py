@@ -438,16 +438,21 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
     con.close()
     stop = threading.Event()
     commits: List[float] = []
+    errors: List[BaseException] = []
 
     def write() -> None:
-        writer = sqlite3.connect(db, isolation_level=None, timeout=30)
         try:
-            while not stop.is_set():
-                writer.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-04T00:00:00', 64, 'w')")
-                commits.append(time.monotonic())
-                time.sleep(0.1)
-        finally:
-            writer.close()
+            writer = sqlite3.connect(db, isolation_level=None, timeout=30)
+            try:
+                while not stop.is_set():
+                    writer.execute(
+                        "INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-04T00:00:00', 64, 'w')")
+                    commits.append(time.monotonic())
+                    time.sleep(0.1)
+            finally:
+                writer.close()
+        except BaseException as error:  # a writer that died would make the run look fast for the wrong reason
+            errors.append(error)
 
     thread = threading.Thread(target=write)
     thread.start()
@@ -461,6 +466,7 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
     finally:
         stop.set()
         thread.join(30)
+    assert not thread.is_alive() and errors == [], errors
     assert result.returncode == 0, result.stderr
     assert sum(started <= at <= finished for at in commits) >= 3  # the writer kept committing during the run
     restored = scratch.root / "restore"
@@ -528,6 +534,24 @@ def test_check_warns_when_dest_is_on_the_data_filesystem(scratch, keys):
     result = scratch.run("--check")
     assert result.returncode == 0, result.stderr
     assert f"DEST ({scratch.dest}) is on the same filesystem as the data directory" in result.stderr
+
+
+def test_check_warns_when_dest_is_in_a_btrfs_subvolume_of_the_data_filesystem(scratch, keys):
+    """Audit: a btrfs subvolume has a device number of its own, so comparing device numbers alone missed it."""
+    btrfs = shutil.which("btrfs") or shutil.which("btrfs", path="/usr/sbin:/sbin")
+    if not btrfs:
+        pytest.skip("needs btrfs-progs")
+    subvolume = scratch.root / "subvolume"
+    if subprocess.run([btrfs, "subvolume", "create", str(subvolume)], capture_output=True).returncode != 0:
+        pytest.skip("the scratch directory is not on btrfs")
+    try:
+        assert os.stat(subvolume).st_dev != os.stat(scratch.data).st_dev
+        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={subvolume / 'dest'}\n")
+        result = scratch.run("--check")
+    finally:
+        os.rmdir(subvolume)  # an empty subvolume goes like a directory
+    assert result.returncode == 0, result.stderr
+    assert f"DEST ({subvolume / 'dest'}) is on the same filesystem as the data directory" in result.stderr
 
 
 def test_missing_listed_files_are_skipped(scratch, keys):
@@ -685,6 +709,25 @@ def test_a_run_waits_for_the_lock_on_dest(scratch, keys):
         os.close(fd)
     out, err = proc.communicate(timeout=600)
     assert waiting and written == [], (out, err)
+    assert proc.returncode == 0, err
+    assert len(scratch.archives()) == 1
+
+
+def test_the_pki_copy_waits_while_oura_access_holds_its_lock(scratch, keys):
+    """Audit: oura-access.sh changes pki/ under an exclusive flock on pki/state.lock; a copy halfway is no good."""
+    scratch.good_conf()
+    fd = os.open(scratch.data / "pki" / "state.lock", os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.Popen([str(SCRIPT)], env=scratch.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=scratch.root)
+        time.sleep(3)
+        waiting = proc.poll() is None
+        archives = scratch.archives() if scratch.dest.exists() else []
+    finally:
+        os.close(fd)
+    out, err = proc.communicate(timeout=600)
+    assert waiting and archives == [], (out, err)
     assert proc.returncode == 0, err
     assert len(scratch.archives()) == 1
 
@@ -883,6 +926,9 @@ def _refusal_cases():
             lambda s: (s.conf(f"RECIPIENT={s.keys.fpr}\nDEST={s.dest}\n"), s.dest.mkdir(mode=0o700),
                        s.dest.chmod(0o777)),
             "writable by other users"),
+        "pki is a symlink": (lambda s: (s.good_conf(), _symlinked_pki(s)), "symbolic link"),
+        "a symlink in pki": (lambda s: (s.good_conf(), _symlink_in_pki(s)), "not a regular file or directory"),
+        "a FIFO in pki": (lambda s: (s.good_conf(), _fifo_in_pki(s)), "not a regular file or directory"),
     }
 
 
@@ -897,6 +943,28 @@ def test_refusal_writes_nothing_and_keeps_the_old_status(scratch, case):
     assert "refused" in result.stderr and result.stdout == ""
     assert _tree(scratch.root) == before
     assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
+
+
+@pytest.mark.parametrize("entry, mode", [("pki/ca.key", 0o000), ("pki/devices", 0o600)])
+def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(scratch, keys, entry, mode):
+    """
+    Audit: root-owned files that oura-access.sh left in pki/ under sudo made every backup fail at the copy. An
+    entry not owned by the user gets the same refusal; making one needs root, so only unreadable ones run here.
+    """
+    scratch.good_conf()
+    before = _tree(scratch.root)
+    path = scratch.data / entry
+    original = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(mode)
+    try:
+        results = [scratch.run(*args) for args in (("--check",), ())]
+    finally:
+        path.chmod(original)
+    fix = f"run: sudo chown -R {pwd.getpwuid(os.getuid()).pw_name}: '{scratch.data / 'pki'}'"
+    for result in results:
+        assert result.returncode == 2 and "refused" in result.stderr, (result.returncode, result.stderr)
+        assert f"{path} is not owned by or not readable" in result.stderr and fix in result.stderr, result.stderr
+    assert _tree(scratch.root) == before
 
 
 def test_refuses_a_destination_inside_the_repository(scratch, keys):
@@ -956,15 +1024,19 @@ def test_refuses_a_data_directory_path_with_a_newline(scratch, keys, name, via_l
     assert _tree(scratch.root) == before
 
 
-@pytest.mark.parametrize("case", ["HOME ends in a newline", "DEST links to a name ending in a newline"])
+@pytest.mark.parametrize("case", ["HOME ends in a newline, DEST=~", "HOME ends in a newline, DEST=~/bk",
+                                  "DEST links to a name ending in a newline"])
 def test_refuses_a_home_or_dest_with_a_newline(scratch, keys, case):
-    """Audit gap-g5-3: command substitution dropped the newline, so the archive went to another directory."""
+    """
+    Audit gap-g5-3: command substitution dropped the newline, so the archive went to another directory. With
+    DEST=~ only the HOME check stops it: "~" became the scratch HOME's twin without the newline, which exists.
+    """
     env = scratch.env()
-    if case == "HOME ends in a newline":
+    if case.startswith("HOME ends in a newline"):
         home = scratch.root / "home\n"
         home.mkdir(mode=0o700)
         env = scratch.env(HOME=str(home))
-        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST=~/bk\n")
+        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={case.rsplit('=', 1)[1]}\n")
     else:
         (scratch.root / "target\n").mkdir(mode=0o700)
         (scratch.root / "target").mkdir(mode=0o700)
@@ -1177,7 +1249,13 @@ def _damaged_snapshot_index_page(s: Scratch) -> Dict[str, str]:
     return _damaged_snapshot(s)
 
 
+def _pki_lock_never_given_back(s: Scratch) -> Dict[str, str]:
+    """oura-access.sh keeps pki/state.lock past the 60 s wait: the shared flock with that bound fails."""
+    return _stub(s, "flock", 'case " $* " in *" -s -w 60 6 "*) exit 1 ;; esac\n')
+
+
 FAILURE_CASES = {
+    "oura-access.sh keeps the pki lock": (_pki_lock_never_given_back, "oura-access.sh has held"),
     "damaged database (table page)": (_corrupt_last_page, "SQLite snapshot"),
     "damaged database (index page)": (_corrupt_index_page, "SQLite snapshot"),
     "snapshot fails quick_check (table page)": (_damaged_snapshot, "failed SQLite's quick_check"),
@@ -1187,9 +1265,6 @@ FAILURE_CASES = {
     "database is not SQLite": (_corrupt_database, "SQLite snapshot"),
     "encryption fails": (_failing_gpg, "tar or gpg failed"),
     "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
-    "pki is a symlink": (_symlinked_pki, "symbolic link"),
-    "a symlink in pki": (_symlink_in_pki, "not a regular file or directory"),
-    "a FIFO in pki": (_fifo_in_pki, "not a regular file or directory"),
     "another backup is running": (_hold_lock, "another backup"),
 }
 
