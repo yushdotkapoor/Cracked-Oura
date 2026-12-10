@@ -242,8 +242,8 @@ map_create_locked() {
     [ -f "$DEVICES_MAP" ] || : >> "$DEVICES_MAP"
 }
 
-# Writes access.env. All three values are checked before they get here: the file is sourced later,
-# also by root during install, so nothing but a hostname and two numbers may ever be in it.
+# Writes access.env. All three values are checked before they get here: read_settings, also run by
+# root during install, refuses anything but a hostname and two numbers.
 write_settings() { with_state_lock write_settings_locked "$@"; }
 write_settings_locked() {
     local host=$1 port=$2 backend_port=$3 tmp want
@@ -258,8 +258,39 @@ write_settings_locked() {
 
 load_settings() {
     [ -f "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
-    # shellcheck disable=SC1090
-    . "$SETTINGS"
+    read_settings
+}
+
+# access.env is read, never sourced: install reads it as root, and pki/ can be written by the owner's uid, which
+# also runs the backend. Only the three keys write_settings writes count, each once, with a value of a form the
+# script as it was could write (its init took hostnames of letters, digits, '.' and '-', and ports with leading
+# zeros). So no value can hold shell code, or a space, ';', '{' or quote for nginx. add-app checks the address
+# more strictly (valid_host, valid_port).
+read_settings() {
+    local line key value n=0 seen=" " LC_ALL=C
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [[ $line =~ ^(HOST|PORT|BACKEND_PORT)=(.*)$ ]] \
+            || die "$SETTINGS line $n is not HOST=, PORT= or BACKEND_PORT=; refusing to use it"
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        [[ $seen != *" $key "* ]] || die "$SETTINGS has $key twice; refusing to use it"
+        seen+="$key "
+        if [ "$key" = HOST ]; then
+            [[ $value =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+                || die "$SETTINGS line $n: HOST is not a hostname (letters, digits, '.' and '-'); refusing to use it"
+        else
+            [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
+                || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
+        fi
+        case $key in
+            HOST) HOST=$value ;;
+            PORT) PORT=$value ;;
+            BACKEND_PORT) BACKEND_PORT=$value ;;
+        esac
+    done < "$SETTINGS" || die "could not read $SETTINGS"
+    for key in HOST PORT BACKEND_PORT; do
+        [[ $seen == *" $key "* ]] || die "$SETTINGS has no $key line; refusing to use it"
+    done
 }
 
 new_uuid() { tr 'a-f' 'A-F' < /proc/sys/kernel/random/uuid; }
@@ -286,8 +317,7 @@ cmd_init() {
     state_lock || die "nothing was changed"
 
     if [ -f "$SETTINGS" ]; then
-        # shellcheck disable=SC1090
-        . "$SETTINGS"
+        read_settings
         [ "$HOST" = "$host" ] || die "this CA is limited to $HOST; use a new CRACKED_OURA_PKI_DIR for $host"
         port=${port:-$PORT}
     fi
@@ -870,22 +900,31 @@ cmd_install() {
     load_settings
     [ -s "$DEVICES_MAP" ] || echo "warning: no devices yet; nobody will be able to connect" >&2
 
-    echo "Installing certificates into $NGINX_CONF_DIR..."
-    install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
-    install -m 0644 -o root -g root "$PKI_DIR/ca.crt" "$PKI_DIR/server.crt" "$DEVICES_MAP" "$NGINX_CONF_DIR/"
-    install -m 0600 -o root -g root "$PKI_DIR/server.key" "$NGINX_CONF_DIR/"
-
-    echo "Writing $NGINX_SITE (port $PORT)..."
-    local tmp
-    tmp=$(mktemp)
     # Removed on every way out, also when a later step fails under set -e. The trap names the
     # variable and reads it when it runs: a path pasted into the trap text would be run as shell
     # code, and this command runs as root.
-    INSTALL_TMP=$tmp
-    trap 'rm -f -- "$INSTALL_TMP"' EXIT
-    render_site "$PORT" "$NGINX_CONF_DIR" > "$tmp"
-    install -m 0644 -o root -g root "$tmp" "$NGINX_SITE"
-    rm -f -- "$tmp"
+    INSTALL_TMP=$(mktemp -d)
+    trap 'rm -rf -- "$INSTALL_TMP"' EXIT
+    # nginx includes devices.map in its configuration, read as root: a line other than the ones add-device and
+    # add-app write could be any directive. The copy checked here is the one installed, so a change to the file
+    # in pki/ after the check is not.
+    cat -- "$DEVICES_MAP" > "$INSTALL_TMP/devices.map"
+    local rc=0
+    LC_ALL=C grep -qvxE '[0-9a-f]{40} 1; # [a-z0-9][a-z0-9-]{0,31}' -- "$INSTALL_TMP/devices.map" || rc=$?
+    case $rc in
+        1) ;;
+        0) die "$DEVICES_MAP has a line that is not '<fingerprint> 1; # <name>'; refusing to install it" ;;
+        *) die "could not check $DEVICES_MAP" ;;
+    esac
+
+    echo "Installing certificates into $NGINX_CONF_DIR..."
+    install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
+    install -m 0644 -o root -g root "$PKI_DIR/ca.crt" "$PKI_DIR/server.crt" "$INSTALL_TMP/devices.map" "$NGINX_CONF_DIR/"
+    install -m 0600 -o root -g root "$PKI_DIR/server.key" "$NGINX_CONF_DIR/"
+
+    echo "Writing $NGINX_SITE (port $PORT)..."
+    render_site "$PORT" "$NGINX_CONF_DIR" > "$INSTALL_TMP/site"
+    install -m 0644 -o root -g root "$INSTALL_TMP/site" "$NGINX_SITE"
     ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/cracked-oura
 
     nginx -t
