@@ -399,13 +399,16 @@ where it happens:
   is not reset." means the Oura app's reset did not happen: tap **Start over**, which leads back to R2,
   and reset the ring again in the Oura app. "This is not the ring this pairing is for (its serial
   differs)." means another Oura ring answered: take it out of range and tap **Retry**. If you cannot
-  finish today, set the ring up again with the Oura app (turn its Bluetooth access back on first), then
-  tap **Abandon this pairing**: nothing of ours is on the ring.
+  finish today, tap **Abandon this pairing** (nothing of ours is on the ring; the start page then says
+  "The pairing was abandoned. …"), then set the ring up again with the Oura app (turn its Bluetooth
+  access back on first).
 - **From R9 on:** our key may be on the ring, and from then on only this phone, with our key, can
-  reach it. **Do not reset the ring in the Oura app and do not use Forget This Device** unless the page
-  itself tells you to. A page does that only when the ring refused our key outright, so that the key is
-  not on it; such a page may also offer **Abandon this pairing**. Otherwise put the ring on its charger
-  next to the phone and tap **Retry**, or **Start over** where the page offers it. A page that says
+  reach it. **Do not reset the ring in the Oura app and do not use Forget This Device.** The one
+  exception is the stop "The ring refused this app's key, so the key is not on the ring. …": the ring
+  refused every install outright, so none of our key is on it. Do what that page says: **Start over**,
+  or **Abandon this pairing** and then set the ring up again with the Oura app. On every other stop,
+  put the ring on its charger next to the phone and tap **Retry**, or **Start over** where the page
+  offers it. A page that says
   "Ring sync is stopped: …" with **Clear the stop** means the app stopped talking to the ring on
   purpose (for example, the ring refused our key twice): stop and ask before you tap anything. If
   **Retry** keeps failing, stop and ask; don't improvise.
