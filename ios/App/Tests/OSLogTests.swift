@@ -810,8 +810,9 @@ final class OSLogTests: XCTestCase {
             ("got apiKEYaxpqmemsabtqpttrrhgpqw== ok", "got <redacted> ok"),
             // What this costs: a word of `key` and 22 letters whose last is `A` `Q` `g` or `w` (the reviewer's).
             ("ble v2keychainitemsearchpending", "ble <redacted>"),
-            // A last character that cannot end 16 bytes is no key (and no 22 characters here could be one).
-            ("got v2keyaxpqmemsabtqpttrrhxpqx ok", "got v2keyaxpqmemsabtqpttrrhxpqx ok"),
+            // 21 characters in all hold 15 bytes at most: no key. (The 22 pinned here up to 4f78752,
+            // `axpqmemsabtqpttrrhxpqx`, decode to 16 bytes with `==`: a decoder leaves the last bits unchecked.)
+            ("got v2keyaxpqmemsabtqpttr ok", "got v2keyaxpqmemsabtqpttr ok"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
