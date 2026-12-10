@@ -5,7 +5,7 @@ Pure: no I/O, no database, no wall clock, no record bodies. Every function is a 
 arguments and the named constants below. The pipeline (F3) decodes the 0x42 and 0x85 records, reads the phone
 anchors and the batch rows, and passes plain values in.
 
-Specification: design v3 (/tmp/ring-design/design-v3.md) E1, as replaced by amendment 3 C3-E1 (segments in
+Specification: design v3 E1, as replaced by amendment 3 C3-E1 (segments in
 exact form, counter runs, binding, dating, the `Table` with `placed`), as stated more exactly by amendment 14
 E-1 (the ambiguous flag, run ids that are not in the table, floor division in W) and amendment 15 E-1 (wording
 only); and the clock diff of amendment 3 C3-F2 step 2, as changed by amendment 14 F-2 (an append to a last

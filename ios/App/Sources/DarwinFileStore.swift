@@ -218,6 +218,7 @@ public struct DarwinFileStore: FileStore {
     /// Confinement by the path's text is not enough: a symbolic link below the root could lead out of it.
     /// Every existing component below the root (the last one included) must not be a link. The root's
     /// own path is not checked; the system may reach it through links of its own.
+    /// Untested (audit gap-g4-2): O_NOFOLLOW, O_DIRECTORY, size's lstat, list's ENOENT skip act only in a race with it.
     private func refuseLinks(_ full: String, _ path: String) throws {
         var current = root
         for part in full.dropFirst(root.count).split(separator: "/") {

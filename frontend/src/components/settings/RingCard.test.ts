@@ -4,7 +4,7 @@
  *
  * Run from `frontend/` with `npm test` (every test file), or this file alone:
  *
- *     node --test src/components/settings/RingCard.test.ts
+ *     node --experimental-strip-types --test src/components/settings/RingCard.test.ts
  *
  * No test runner is installed in this project, so this uses Node's own (`node:test`) and loads the
  * sources through Vite's server-side module loader (no port is opened). Nothing is fetched: the

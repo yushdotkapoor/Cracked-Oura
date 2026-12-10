@@ -7,8 +7,8 @@ any order, the time-zone map, the serial, `convert_ds` and `interval`) and the n
 meant to run outside the write transaction; the pipeline (F3) reads the interval once per run, calls derive with
 it, and stops the run if the interval it re-reads inside a chunk's transaction differs (amendment 10, F-5 step 5d).
 
-Specification: design v3 (/tmp/ring-design/design-v3.md) with amendments 1, 2, 3, 4, 10 and 11
-(design-v3-amend10.md, SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9; design-v3-amend11.md,
+Specification: design v3 with amendments 1, 2, 3, 4, 10 and 11
+(amendment 10, SHA-256 c3c5e1f6...18ee, which replaces amendments 5 to 9; amendment 11,
 12b248ae...1506, which replaces rule 2 of amendment 10's F-5): F2 as changed by amendment 4 N6 (time in bed) and N7
 (repeats removed), and by amendment 10 F-1 (the series) and F-5 (the interval guard, seven rules, rule 2 as
 amendment 11 writes it). Amendment 11 is read as corrected by the Project Agent's ruling; see amendment 14: its

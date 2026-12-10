@@ -453,6 +453,10 @@ def _import_completed(now_ms: int) -> None:
     kept copy while a newer one is kept, and (b) an import with keep_on_failure=False while an older copy is
     kept, leave that other copy advised when the first write fails: retrying it imports that export over
     this one.
+
+    Known limit (amendment 15): any completed import removes every kept copy, also an import of an older export
+    the owner uploads by hand after a newer one failed. The newer readings then come back only with the next sync
+    from Oura, so only while the membership lasts; without it the owner must import the newer export again.
     """
     if not _write_import_state(now_ms, True):
         return

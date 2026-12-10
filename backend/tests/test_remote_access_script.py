@@ -38,6 +38,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import without_git_history
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "deploy" / "remote-access" / "oura-access.sh"
 TEMPLATE = REPO / "deploy" / "remote-access" / "nginx-site.conf.template"
@@ -202,7 +204,7 @@ def _git_show(path: str) -> bytes:
             ["git", "-C", str(REPO), "show", f"{OLD_COMMIT}:{path}"], check=True, capture_output=True
         ).stdout
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip("the script as it was before add-app is not available from git here")
+        without_git_history(f"the script as it was before add-app (commit {OLD_COMMIT[:7]}) is not available from git")
 
 
 def _mode(path: Path) -> int:
