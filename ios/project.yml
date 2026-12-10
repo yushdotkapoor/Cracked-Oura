@@ -4,6 +4,7 @@
 #   cd ios && xcodegen generate
 #   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing \
 #       -destination 'generic/platform=iOS' DEVELOPMENT_TEAM=<team id> build
+# ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/mac-first-build.md).
 #
 # The team is passed on the command line and is not stored here. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
@@ -11,10 +12,11 @@
 # The entry point is WP6c's `@main` type, OuraRingApp in App/Sources/UI/OuraRingApp.swift (SwiftUI),
 # which adopts WP6d's AppDelegate. Not yet built in Xcode: the first build on the Mac is the check.
 #
-# SWIFT_VERSION is the design's value (v3 G5, "Project settings"). It is an open question: swiftc
-# 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`, and
-# Xcode is expected to want "5.0" for the Swift 5 mode that ios/App/Package.swift uses. Not
-# changed here without a check in Xcode.
+# SWIFT_VERSION is the design's value (v3 G5, "Project settings"). swiftc refuses `-swift-version 5.10`,
+# but Xcode never passes it: swift-build turns a version it does not list (4.0, 4.2, 5.0, 6.0) into its
+# major one, so "5.10" compiles as `-swift-version 5`, the Swift 5 mode of ios/App/Package.swift, with no
+# warning (swift-build 699778a: Settings.swift validateSwiftVersion .validMajor, Swift.xcspec
+# SupportedLanguageVersions). mac-check.sh's summary shows EFFECTIVE_SWIFT_VERSION to confirm it.
 
 name: OuraRing
 
@@ -56,6 +58,10 @@ targets:
       properties:
         CFBundleDisplayName: Oura Ring
         UILaunchScreen: {}
+        # Xcode's SwiftUI template value: SwiftUI needs UISceneConfigurations, even empty (swift-build's InfoPlistProcessorTaskAction).
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
         NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.
         NSLocalNetworkUsageDescription: Connects to your own server on your home network.
         UIBackgroundModes:
