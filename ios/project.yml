@@ -11,10 +11,10 @@
 # The entry point is WP6c's `@main` type, OuraRingApp in App/Sources/UI/OuraRingApp.swift (SwiftUI),
 # which adopts WP6d's AppDelegate. Not yet built in Xcode: the first build on the Mac is the check.
 #
-# SWIFT_VERSION is the design's value (v3 G5, "Project settings"). It is an open question: swiftc
-# 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`, and
-# Xcode is expected to want "5.0" for the Swift 5 mode that ios/App/Package.swift uses. Not
-# changed here without a check in Xcode.
+# SWIFT_VERSION is "5.0", as ruled for WP6a, where design v3 G5 ("Project settings") says "5.10":
+# swiftc 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`,
+# and "5.0" is how Xcode names the Swift 5 mode that ios/App/Package.swift uses. The owner checks
+# it in Xcode.
 
 name: OuraRing
 
@@ -30,7 +30,7 @@ packages:
 
 settings:
   base:
-    SWIFT_VERSION: "5.10"
+    SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1"

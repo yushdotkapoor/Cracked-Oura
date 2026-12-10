@@ -58,15 +58,15 @@ final class DrainFetchTests: XCTestCase {
     func testARefusalDuringCollectLatches() {
         let w = DrainWorld()
         w.ring.fetchMode = { _, _ in .notifications([[0x2f, 0x02, 0x2f, 0x01]]) }
-        XCTAssertEqual(w.session(), .latched(reason: "the ring refused a command (2f 02 2f 01)"))
-        XCTAssertEqual(w.state.syncLatch?.reason, "the ring refused a command (2f 02 2f 01)")
+        XCTAssertEqual(w.session(), .latched(reason: "the ring refused a command, code 01"))
+        XCTAssertEqual(w.state.syncLatch?.reason, "the ring refused a command, code 01")
         XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
     }
 
     func testResult2f022f00EndsInError() {
         let w = DrainWorld()
         w.ring.fetchMode = { _, _ in .notifications([[0x2f, 0x02, 0x2f, 0x00]]) }
-        XCTAssertEqual(w.session(), .error(reason: "ring answered 2f 02 2f 00"))
+        XCTAssertEqual(w.session(), .error(reason: "the ring answered 0x2f, code 00"))
         XCTAssertNil(w.state.syncLatch)
     }
 

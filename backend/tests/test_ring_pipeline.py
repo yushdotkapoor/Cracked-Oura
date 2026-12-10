@@ -181,6 +181,8 @@ class Ring:
         s = state(self.id)
         out["counters"] = {name: s[name] for name in COUNTERS + ("collided_rows",)}
         out["collided_by_chunk"] = json.loads(s["collided_by_chunk"])
+        out["errors"] = rows("SELECT e.* FROM ring_decode_error e JOIN ring_record r ON r.id = e.record_id "
+                             "WHERE r.ring_id = ? ORDER BY e.record_id", (self.id,))
         return out
 
     def reset_to_upload_state(self) -> None:
@@ -188,6 +190,8 @@ class Ring:
             for t in READINGS:
                 c.execute(f"DELETE FROM {t} WHERE ring_id = ?", (self.id,))
             c.execute("DELETE FROM sleep_session WHERE substr(id, 1, ?) = ?", (len(self.prefix), self.prefix))
+            c.execute("DELETE FROM ring_decode_error WHERE record_id IN (SELECT id FROM ring_record WHERE ring_id = ?)",
+                      (self.id,))
             c.execute(
                 "UPDATE ring_decode_state SET decoder_version = 0, pending = 1, last_batch_pk = 0, "
                 "redecode_from_ms = NULL, fail_count = 0, next_try_at_ms = NULL, failed_chunks = '{}', "
@@ -548,6 +552,24 @@ def test_rule_b_counts_windows_of_20_minutes_to_20_hours_and_caps_their_end(env,
     ring.check()
 
 
+def test_rule_c_empties_a_session_only_chunk_after_an_end(env):
+    """Amendment 16 F-2 rule (c), its sessions part (review r3): an end before the 0x76 record drops rule (b), and
+    rule (a) stops at chunk 0, so only the session's own day (02-09, chunk 1) brings chunk 1 into the range."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    records = anchors_every(cut, cut + 10 * MIN, ms(2026, 2, 7, 12))
+    records.append(bedtime(cut, ms(2026, 2, 7, 12, 0, 1), ms(2026, 2, 8, 10), ms(2026, 2, 9, 4)))
+    ring.upload(ordered(records), received_ms=ms(2026, 2, 7, 12, 5))
+    ring.run()
+    assert session_bounds(ring) == [(ms(2026, 2, 8, 10) // 1000, ms(2026, 2, 9, 4) // 1000, "2026-02-09")]
+    with tx() as c:
+        store.end_ownership(c, ring.serial, ms(2026, 2, 7, 6), ms(2026, 2, 7, 12, 10), True)
+    ring.now = ms(2026, 2, 7, 12, 10)
+    assert ring.run().full
+    assert session_bounds(ring) == []
+    ring.check()
+
+
 def test_a_chunk_loads_a_record_at_the_start_of_its_widened_window_in_a_plus_14_zone(env):
     """Step 5a: a chunk finds its records through UTC times 14 hours wider than its local window. At UTC+14 a 0x76
     record at 00:30 local on the first day of chunk 1's widened window was written 13.5 hours before that local
@@ -645,6 +667,7 @@ def _zone_clause_ring(stored_first: bool) -> Ring:
 @pytest.mark.parametrize("stored_first, new_at, full, grid", [
     (False, ms(2026, 3, 18, 12), True, "2026-03-11"),      # earlier than every stored entry
     (True, ms(2026, 3, 5, 12), True, "2026-03-11"),        # at or before the cutover
+    (True, ms(2026, 3, 10, 12), True, "2026-03-11"),       # exactly at the moved cutover (review r3)
     (True, ms(2026, 3, 12, 12), False, "2026-03-10"),      # neither: not "everything"
 ])
 def test_vector_zone_entries_that_force_everything(env, stored_first, new_at, full, grid):
@@ -845,6 +868,27 @@ def test_appends_to_a_ring_segment_and_a_phone_segment_are_both_examined(env):
     report = ring.run()
     assert not report.full and report.dirty_from_ms == u0 + 9_000_000
     assert ring.temperature() == [(db.sql_datetime(utc(u0 + 9_003_000).replace(tzinfo=None)), 35.0)]
+    ring.check()
+
+
+def test_a_phone_append_reaches_batches_received_up_to_w_before_its_anchor(env):
+    """a3 C3-F2 step 3 with amendment 15 F-2 part 2 (review r3): a phone clock 20 minutes fast at one anchor, a
+    record above it in an unfinished session received more than ten minutes before that anchor's time, then an
+    accurate phone anchor appended in an empty final batch. Only the threshold's `- w` reaches that batch."""
+    u0 = ms(2026, 2, 3)
+    ring = Ring(u0 - DAY)
+    ring.upload([sleep_temp(u0, u0 + 9 * HOUR)], received_ms=u0 + 9 * HOUR + MIN,
+                phone_anchor=(9 * HOUR, u0 + 9 * HOUR))
+    ring.run()
+    ring.upload([sleep_temp(u0, u0 + 10 * HOUR)], received_ms=u0 + 10 * HOUR + 30_000,
+                phone_anchor=(10 * HOUR, u0 + 10 * HOUR + 20 * MIN))
+    ring.run()
+    ring.upload([sleep_temp(u0, u0 + 10 * HOUR + 5 * MIN)], received_ms=u0 + 10 * HOUR + 6 * MIN)    # no anchor
+    ring.run()
+    ring.upload([], received_ms=u0 + 11 * HOUR + 30_000, phone_anchor=(11 * HOUR, u0 + 11 * HOUR))
+    report = ring.run()
+    assert not report.full and report.dirty_from_ms == u0 + 10 * HOUR + 5 * MIN
+    assert ring.temperature() == [("2026-02-03 09:00:00.000000", 35.5), ("2026-02-03 10:05:00.000000", 35.5)]
     ring.check()
 
 
@@ -1899,6 +1943,33 @@ def test_a_record_that_decodes_again_loses_its_error_row(env, monkeypatch):
     assert ring.run().full
     assert rows("SELECT record_id FROM ring_decode_error") == []
     assert dict(ring.temperature())["2026-02-03 03:15:00.000000"] == 36.6
+    ring.check()
+
+
+@pytest.mark.parametrize("change", ["later_cutover", "end"])
+def test_an_error_row_goes_when_its_record_leaves_the_interval(env, change):
+    """Review r3 minor 4: the error rows are those of corrupt records dated inside the interval, as a decode from
+    scratch writes them. A later cutover (whose run starts again from the old one and loads the early record) or an
+    end (no chunk of the next run loads the late record) removes that record's row; status counts the other."""
+    ring = Ring(WEEKS_CUT)
+    early = wrec(ms(2026, 2, 3, 12, 0, 30) - WEEKS_CUT, layouts.TAG_TEMPERATURE, b"\x01")
+    late = wrec(ms(2026, 2, 19, 12, 0, 30) - WEEKS_CUT, layouts.TAG_TEMPERATURE, b"\x02")
+    ring.upload(ordered(anchors_every(WEEKS_CUT, WEEKS_CUT + 10 * MIN, ms(2026, 2, 20)) + [early, late]),
+                received_ms=ms(2026, 2, 20, 0, 5))
+    ring.run()
+    ids = dict(rows("SELECT body, id FROM ring_record WHERE body IN (?, ?)", (early.body, late.body)))
+    assert rows("SELECT record_id, error FROM ring_decode_error ORDER BY 1") == [
+        (ids[early.body], "LayoutError"), (ids[late.body], "LayoutError")]
+    with tx() as c:
+        if change == "later_cutover":
+            store.set_cutover(c, ring.serial, ms(2026, 2, 13), ring.now)
+        else:
+            store.end_ownership(c, ring.serial, ms(2026, 2, 10), ring.now, force=True)
+    assert ring.run().full
+    kept = late if change == "later_cutover" else early
+    assert rows("SELECT record_id FROM ring_decode_error") == [(ids[kept.body],)]
+    with contextlib.closing(db.connect()) as c:
+        assert store.ring_object(c, ring.serial)["decode"]["failed_records"] == 1
     ring.check()
 
 
