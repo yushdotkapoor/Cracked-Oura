@@ -194,6 +194,44 @@ def seeded_db(app, tmp_path_factory):
 
 # --- Ring upload (WP1a) ---
 
+def plant_special_file(path, kind: str) -> None:
+    """Puts a dangling symbolic link ("dangling") or a FIFO ("fifo") at `path`, replacing any file there."""
+    if os.path.lexists(path):
+        os.remove(path)
+    if kind == "dangling":
+        os.symlink(os.path.join(os.path.dirname(path), "missing-target"), path)
+    else:
+        os.mkfifo(path, 0o600)
+
+
+def call_without_blocking(call, fifo_path, seconds: float = 5.0):
+    """
+    Runs `call()` in a thread and returns ("returned", value) or ("raised", exception class), or fails the test
+    when it is still running after `seconds`: a reader stuck on the FIFO at `fifo_path` is then released.
+    """
+    import threading
+
+    out = []
+
+    def run():
+        try:
+            out.append(("returned", call()))
+        except BaseException as e:  # what the call raised is the result
+            out.append(("raised", type(e)))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        try:
+            os.close(os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK))  # gives the stuck reader its EOF
+        except OSError:
+            pass
+        thread.join(seconds)
+        pytest.fail(f"the call blocked on {fifo_path}")
+    return out[0]
+
+
 RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery")
 RING_FILES = ("ring_keys.json", "ring_devices.json", "backup_status.json", "instance_role")
 RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys")

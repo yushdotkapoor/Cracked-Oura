@@ -263,7 +263,7 @@ def _import_state() -> Tuple[Optional[int], bool]:
     try:
         with open(_import_state_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: a hand-written, deeply nested file
         return None, False
     if not isinstance(data, dict):
         return None, False
@@ -273,7 +273,10 @@ def _import_state() -> Tuple[Optional[int], bool]:
 
 
 def _write_import_state(last_completed_ms: int, removal_pending: bool) -> bool:
-    """Writes import_state.json in one step (temporary file, fsync, replace; 0600). False, logged, on an error."""
+    """
+    Writes import_state.json in one step (temporary file, fsync, replace, directory fsync; 0600). False, logged,
+    on an error. A directory fsync that fails is ignored: the file is in place, only its durability is weaker.
+    """
     path = _import_state_path()
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -287,6 +290,12 @@ def _write_import_state(last_completed_ms: int, removal_pending: bool) -> bool:
     except OSError as e:
         logger.error("Could not write %s: %s", path.name, e)
         return False
+    with suppress(OSError):  # final audit gap-g2-4: the rename itself survives a power cut
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     return True
 
 

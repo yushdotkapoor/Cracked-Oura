@@ -373,3 +373,103 @@ def test_init_db_runs_the_migrations():
 
     assert get_schema_version(engine) == SCHEMA_VERSION
     assert "ix_tag_start_time" in _indexes(engine, "tag")
+
+
+# --- ring_decode_state built nullable by an early WP1a branch (final audit critic-live-db-intermediate-schema-1) ---
+
+# The table as the chain 401 -> 3ae -> 075 -> 885 of that branch left it (/tmp/ring-audit/critic/
+# live-db-intermediate-schema, case c_401_3ae_075_885): the four columns added later, nullable, no default.
+_NULLABLE_STATE = """CREATE TABLE ring_decode_state (
+    ring_id INTEGER NOT NULL, decoder_version INTEGER NOT NULL, pending BOOLEAN NOT NULL,
+    last_batch_pk INTEGER DEFAULT '0' NOT NULL, redecode_from_ms BIGINT, fail_count INTEGER DEFAULT '0' NOT NULL,
+    next_try_at_ms BIGINT, failed_chunks JSON DEFAULT '{}' NOT NULL, last_run_at_ms BIGINT, last_ok_at_ms BIGINT,
+    last_error TEXT, undated_records INTEGER DEFAULT '0' NOT NULL,
+    outside_interval_records INTEGER DEFAULT '0' NOT NULL, approx_dated_records INTEGER DEFAULT '0' NOT NULL,
+    collided_rows INTEGER DEFAULT '0' NOT NULL,
+    ambiguous_records INTEGER DEFAULT '0' NOT NULL, lock_stops INTEGER DEFAULT '0' NOT NULL, collided_by_chunk JSON,
+    zone_data_version VARCHAR, undated_windows INTEGER, far_windows INTEGER, redecode_requests INTEGER,
+    PRIMARY KEY (ring_id))"""
+_STATE_ROWS = [  # one row with NULL in the four columns, one with values in all of them
+    {"ring_id": 1, "decoder_version": 3, "pending": 1, "last_batch_pk": 7, "redecode_from_ms": 1_770_000_000_000,
+     "failed_chunks": '{"2026-02-02": {"fails": 1}}', "last_error": "busy", "undated_records": 4, "lock_stops": 2,
+     "collided_by_chunk": None, "zone_data_version": "2025b", "undated_windows": None, "far_windows": None,
+     "redecode_requests": None},
+    {"ring_id": 2, "decoder_version": 3, "pending": 0, "last_batch_pk": 9, "redecode_from_ms": None,
+     "failed_chunks": "{}", "last_error": None, "undated_records": 0, "lock_stops": 0,
+     "collided_by_chunk": '{"2026-02-09": 3}', "zone_data_version": None, "undated_windows": 5, "far_windows": 6,
+     "redecode_requests": 8},
+]
+
+
+def _state_table(engine):
+    with engine.connect() as conn:
+        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE name = 'ring_decode_state'")).scalar()
+        info = [tuple(r) for r in conn.execute(text("PRAGMA table_info(ring_decode_state)"))]
+        rows = [dict(r._mapping) for r in conn.execute(text("SELECT * FROM ring_decode_state ORDER BY ring_id"))]
+    return sql, info, rows
+
+
+def _nullable_state_db(path):
+    engine = _engine(path)
+    run_migrations(engine)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE ring_decode_state"))
+        conn.execute(text(_NULLABLE_STATE))
+        for row in _STATE_ROWS:
+            conn.execute(text(f"INSERT INTO ring_decode_state ({', '.join(row)}) VALUES "
+                              f"({', '.join(':' + k for k in row)})"), row)
+    return engine
+
+
+def test_a_nullable_ring_decode_state_is_rebuilt_as_main_makes_it(tmp_path):
+    fresh = _engine(tmp_path / "fresh.db")
+    run_migrations(fresh)
+    fresh_sql, fresh_info, _ = _state_table(fresh)
+    engine = _nullable_state_db(tmp_path / "old.db")
+    _, _, before = _state_table(engine)
+    result = run_migrations(engine)
+    assert result["repaired_tables"] == ["ring_decode_state"] and result["errors"] == []
+    sql, info, after = _state_table(engine)
+    assert (sql, info) == (fresh_sql, fresh_info)
+    defaults = {"collided_by_chunk": "{}", "undated_windows": 0, "far_windows": 0, "redecode_requests": 0}
+    assert after == [{k: (defaults[k] if v is None and k in defaults else v) for k, v in row.items()}
+                     for row in before]
+    assert after[1] == before[1]                                      # a row without NULLs is copied as it is
+    assert _rows(engine, "SELECT name FROM sqlite_master WHERE name LIKE 'ring_decode_state%'") == [
+        ("ring_decode_state",)]
+    assert run_migrations(engine)["repaired_tables"] == []
+    assert _state_table(engine) == (sql, info, after)
+
+
+def test_a_correct_ring_decode_state_is_only_read(tmp_path):
+    engine = _engine(tmp_path / "current.db")
+    run_migrations(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO ring_decode_state (ring_id, decoder_version, pending) VALUES (1, 0, 1)"))
+    before = _state_table(engine)
+    statements = []
+    event.listen(engine, "before_cursor_execute",
+                 lambda conn, cursor, statement, *args: statements.append(statement))
+    result = run_migrations(engine)
+    assert result["repaired_tables"] == [] and result["errors"] == []
+    touching = [s for s in statements if "ring_decode_state" in s]
+    assert "PRAGMA table_info(ring_decode_state)" in touching and all(s.startswith("PRAGMA ") for s in touching)
+    assert "BEGIN IMMEDIATE" not in statements
+    assert _state_table(engine) == before
+
+
+def test_a_repair_that_fails_half_way_leaves_the_old_table(tmp_path, monkeypatch):
+    engine = _nullable_state_db(tmp_path / "old.db")
+    before = _state_table(engine)
+
+    def crash(self, bind=None, checkfirst=False):
+        raise RuntimeError("killed after the rename")
+
+    monkeypatch.setattr(Table, "create", crash)
+    result = run_migrations(engine)
+    assert result["errors"] == ["ring_decode_state: RuntimeError"] and result["repaired_tables"] == []
+    assert _state_table(engine) == before
+    assert _rows(engine, "SELECT name FROM sqlite_master WHERE name LIKE 'ring_decode_state%'") == [
+        ("ring_decode_state",)]
+    monkeypatch.undo()
+    assert run_migrations(engine)["repaired_tables"] == ["ring_decode_state"]

@@ -10,6 +10,7 @@ the role, the lock and the database can never refer to different directories.
 import errno
 import logging
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import List, Optional
@@ -46,11 +47,19 @@ def read_role() -> Optional[str]:
 
     The marker is valid when, after stripping ASCII whitespace, it is exactly one of the two words (case
     included). A file of more than 64 bytes is malformed even when stripping would leave a valid word.
+    Like ring_keys.json, it is opened without following a symbolic link and without waiting on a FIFO, and
+    anything but a regular file is unreadable (final audit gap-g1-1: a FIFO froze the event loop).
     """
     path = _marker_path()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(path, "rb") as f:
-            raw = f.read(_MAX_MARKER_BYTES + 1)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            raw = os.read(fd, _MAX_MARKER_BYTES + 1)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return None
     except OSError as e:

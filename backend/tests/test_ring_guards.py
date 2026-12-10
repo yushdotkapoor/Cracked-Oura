@@ -1107,6 +1107,26 @@ def test_status_with_no_directory_and_no_state(retry):
     assert retry.sync.import_retry_last_completed_ms() is None
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("[]", (None, False)), ("123", (None, False)), ("null", (None, False)),
+    ('[{"last_completed_ms": 1}]', (None, False)),
+    ('{"last_completed_ms": true, "removal_pending": true}', (None, False)),
+    ('{"last_completed_ms": 1.8e12, "removal_pending": true}', (None, False)),
+    ('{"last_completed_ms": "1800000000000", "removal_pending": true}', (None, False)),
+    ('{"last_completed_ms": 5, "removal_pending": 1}', (5, False)),
+    ('{"last_completed_ms": 5, "removal_pending": "true"}', (5, False)),
+    ('{"last_completed_ms": 5}', (5, False)),
+    ('{"last_completed_ms": 5, "removal_pending": true}', (5, True)),
+    ("[" * 100_000 + "]" * 100_000, (None, False)),
+])
+def test_a_hand_edited_import_state_is_read_through_its_guards(retry, raw, expected):
+    """Final audit gap-g2-2 (amendment 17 D-1 point 2): only an int last_completed_ms (not a bool) counts, and
+    removal_pending only when it is exactly true; a deeply nested file reads as unreadable instead of raising."""
+    (retry.data / "import_state.json").write_text(raw)
+    assert retry.sync._import_state() == expected
+    retry.sync.import_retry_status(retry.clock())                   # never raises
+
+
 def test_files_that_are_not_copies_are_not_counted(retry):
     retry.fail(retry.make("a.zip", A))
     (retry.dir / "notes.txt").write_text("x")

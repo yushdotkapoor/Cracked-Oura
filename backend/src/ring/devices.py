@@ -29,6 +29,7 @@ the role marker (ring/role.py).
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -36,6 +37,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -132,15 +134,47 @@ def _stat_key(path: Path, st: os.stat_result) -> tuple:
     return (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _read_bytes(path: Path) -> bytes:
-    return path.read_bytes()
+def read_private(path: Path) -> bytes:
+    """
+    The bytes of a private file (ring_devices.json, ring_keys.json), opened without following a symbolic
+    link (a link raises OSError) and without waiting on a FIFO; anything but a regular file raises OSError.
+    A file whose mode allows more than 0600 (group or other bits, execute, set-id) is narrowed to 0600 through
+    the open descriptor before it is read, and that is logged with the old mode only. Used by ring/keys.py too.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, "a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & ~0o600:
+            try:
+                os.fchmod(fd, 0o600)
+                logger.warning("%s had mode %o, open to more than its owner; it is now 0600.", path, mode)
+            except OSError as e:
+                logger.warning("%s has mode %o, open to more than its owner, and could not be made 0600 (%s).",
+                               path, mode, e.__class__.__name__)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+_read_bytes = read_private
 
 
 def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
     """The state in `raw`; DeviceFileError when it is not UTF-8 JSON of the expected shape."""
     try:
         data = json.loads(raw.decode("utf-8"))
-    except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+    except (ValueError, RecursionError) as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
     if not _valid_state(data):
         raise DeviceFileError(f"{path} does not have the expected structure.")
@@ -148,9 +182,11 @@ def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
 
 
 def _parse_file(path: Path) -> Dict[str, Any]:
-    """The state in `path`; DeviceFileError when it cannot be read or has an unexpected shape."""
+    """The state in `path` (empty when it does not exist); DeviceFileError when it cannot be read or is malformed."""
     try:
         raw = _read_bytes(path)
+    except FileNotFoundError:
+        return _empty_state()
     except OSError as e:
         raise DeviceFileError(f"{path} cannot be read ({e.__class__.__name__}).") from None
     return _parse_bytes(raw, path)
@@ -166,7 +202,7 @@ def _load() -> Optional[Dict[str, Any]]:
     """
     path = _path()
     try:
-        st = path.stat()
+        st = os.lstat(path)  # a symbolic link, even a dangling one, is refused by the read below
     except FileNotFoundError:
         return _empty_state()
     except OSError as e:
@@ -323,7 +359,7 @@ def _mutate(fn: Callable[[Dict[str, Any]], Tuple[_T, bool]], wait: bool = True) 
         raise _Busy()
     try:
         with file_lock(path, wait):
-            data = _parse_file(path) if path.exists() else _empty_state()
+            data = _parse_file(path)  # not path.exists(): a dangling link must not read as a missing file
             result, changed = fn(data)
             if changed:
                 write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")

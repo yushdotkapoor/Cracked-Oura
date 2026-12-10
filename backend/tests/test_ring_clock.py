@@ -38,6 +38,50 @@ def test_constants_are_the_designs():
     assert (clock.SEEN_SLACK_MS, clock.RUN_MAX_STEP_MS, clock.RUN_SLACK_MS) == (600_000, 3_600_000, 60_000)
 
 
+def test_a_date_outside_the_date_range_is_undated():
+    """Final audit server-decode-2: an anchor at an absurd ring_ms converts a low counter to before 1970 (here
+    before year 1); that record is undated, while the same table dates a record near the anchor."""
+    table = clock.build_segments([R(10 ** 15, U0, 1)])
+    assert clock.date_record(table, 5 * HOUR, U0, None) is None
+    assert clock.date_record(table, 10 ** 15 - HOUR, U0, None) == Dated(U0 - HOUR, 0, False, False)
+    low = clock.build_segments([R(U0, U0, 1)])                    # origin 0: ring_ms equals unix_ms
+    assert clock.date_record(low, 0, U0, None) == Dated(0, 0, False, False)
+    assert clock.date_record(low, -1, U0, None) is None
+    assert clock.in_date_range(clock.DATE_MAX_MS) and not clock.in_date_range(clock.DATE_MAX_MS + 1)
+
+
+def _dated_between_two_anchors(ring_of_real):
+    """The final audit's model (server-decode-1): two R anchors 3 h apart, a record every 30 s between them, all in
+    one batch, received a minute after the second anchor. Returns (true unix_ms, date) for each record."""
+    u1, r1 = U0, 50_000_000
+    u2 = u1 + 3 * HOUR
+    r2 = ring_of_real(u1, r1, u2)
+    table = clock.build_segments([R(r1, u1, 1), R(r2, u2, 2)])
+    truth = {100 + k: (ring_of_real(u1, r1, u1 + k * 30 * SEC), u1 + k * 30 * SEC) for k in range(1, 360)}
+    rows = [BatchRow(k, r, rid, False) for k, (rid, (r, _)) in enumerate(truth.items())]
+    binding = clock.bind_batch(rows + [BatchRow(len(rows), r2, 2, True)])
+    assert len(table.segments) == 2
+    return [(real, clock.date_record(table, r, u2 + MIN, binding[rid])) for rid, (r, real) in truth.items()]
+
+
+def test_a_fast_counter_between_split_anchors_is_extrapolated_a_known_limit():
+    """Pins the known limit in the module docstring: at 1.5x wall time every record is dated and the worst is
+    about 1.2 h off (E1's latest candidate; the references would leave them undated)."""
+    dated = _dated_between_two_anchors(lambda u1, r1, real: r1 + (real - u1) * 3 // 2)
+    errors = [abs(d.unix_ms - real) for real, d in dated]
+    assert len(errors) == 359 and sum(e > 5 * MIN for e in errors) == 319
+    assert 1.1 * HOUR < max(errors) < 1.2 * HOUR
+
+
+@pytest.mark.parametrize("jump", [2 * HOUR, 28 * HOUR])
+def test_a_counter_jump_between_split_anchors_is_dated_exactly(jump):
+    """What leaving the gap undated would lose: a counter that jumps by 2 h or 28 h half-way between two anchors
+    has every record at its true time."""
+    dated = _dated_between_two_anchors(
+        lambda u1, r1, real: r1 + (real - u1) + (jump if real - u1 >= 90 * MIN else 0))
+    assert [d.unix_ms for _, d in dated] == [real for real, _ in dated]
+
+
 @pytest.mark.parametrize("origin_shift, segments", [
     (1_800_000, 1), (1_800_001, 2), (-1_800_000, 1), (-1_800_001, 2),
 ])

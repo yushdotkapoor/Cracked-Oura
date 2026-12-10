@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from backend.src.ring import devices, keys
+from conftest import call_without_blocking, plant_special_file
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -830,6 +831,20 @@ def test_a_symlinked_key_file_is_refused_and_its_target_not_changed(env, tmp_pat
     assert _file(env).is_symlink()
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert json.loads(target.read_text()) == _valid_file()
+
+
+@pytest.mark.parametrize("kind", ["dangling", "fifo"])
+def test_a_dangling_link_or_fifo_key_file_is_refused_at_once_and_left(env, kind):
+    """Final audit gap-g1-2: a dangling symbolic link or a FIFO at ring_keys.json is refused without waiting, and
+    an escrow does not replace it with a new file."""
+    plant_special_file(_file(env), kind)
+    keys._reset_for_tests()
+    path = str(_file(env))
+    for call in (lambda: keys.summary(SERIAL), lambda: keys.escrow(SERIAL, KEY_A, DEVICE)):
+        assert call_without_blocking(call, path) == ("raised", keys.KeyFileError)
+    st = os.lstat(_file(env))
+    assert stat.S_ISLNK(st.st_mode) if kind == "dangling" else stat.S_ISFIFO(st.st_mode)
+    os.remove(_file(env))
 
 
 def test_replace_returns_the_fingerprint_of_the_key_it_moved(env):
