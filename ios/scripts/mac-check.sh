@@ -239,6 +239,7 @@ fi
 xb() { xcodebuild -project "$project" -derivedDataPath "$dd" "$@"; }
 sim="generic/platform=iOS Simulator"
 fakes="OuraRing (scripted fakes)"
+jtest="OuraRing (J test)"
 
 settings() {
     xb -scheme OuraRing -configuration Debug -showBuildSettings
@@ -258,8 +259,12 @@ if [ "$project_ok" = 1 ] && [ "$xcode_ok" = 1 ]; then
     step xcode-sim-fakes xb -scheme "$fakes" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build &&
         fakes_ok=1
     step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build-for-testing
+    # The probe-only J test build (docs/ring-device-tests.md): RingCore compiled in with RING_J_TEST.
+    step xcode-sim-jtest xb -scheme "$jtest" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build
 else
-    for s in xcode-settings xcode-sim-release xcode-sim-fakes xcode-sim-tests; do skip "$s" "no Xcode project or no Xcode"; done
+    for s in xcode-settings xcode-sim-release xcode-sim-fakes xcode-sim-tests xcode-sim-jtest; do
+        skip "$s" "no Xcode project or no Xcode"
+    done
 fi
 
 # --- d: a signed build for a real iPhone. The team id is never echoed; the summary removes it.

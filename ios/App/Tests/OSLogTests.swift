@@ -1405,6 +1405,11 @@ final class OSLogTests: XCTestCase {
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
                      "not_found", "-"]
         let bytes = (0 ... 255).map { String(format: "%02x", $0) }
+        // R7 and R13 log the bundling probe's reply with each byte after its label (Pairing.swift `labelledBytes`;
+        // RingCore's PairingFlowTests pins that form): replies of 4 to 40 bytes, every byte value in every place.
+        let labelled = [4, 8, 12, 40].flatMap { n in
+            (0 ... 255).map { b in (0 ..< n).map { "byte\($0)=\(bytes[($0 * 37 + b) % 256])" }.joined(separator: " ") }
+        }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
         let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + ["syncWait"]
         let outcomes: [SessionOutcome] = [.ok, .latched(reason: "any"), .error(reason: "any"), .skipped(.gateHeld),
@@ -1438,6 +1443,7 @@ final class OSLogTests: XCTestCase {
             "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
             "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
             "Self.hexByte(p[1])": bytes,
+            "Self.labelledBytes(reply)": labelled, "Self.labelledBytes(frame)": labelled,
             #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
             #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
                 + counts.map { "a 25 reply of \($0) bytes, no other status" },

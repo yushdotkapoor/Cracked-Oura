@@ -2,7 +2,10 @@
 // `TimeZoneProvider`, `IDSource`).
 
 import Foundation
+// The J test build compiles RingCore's sources into its own module (ios/project.yml).
+#if !RING_J_TEST
 import RingCore
+#endif
 
 /// Phone time: Unix milliseconds from the wall clock, the time the batch header's anchors are in.
 public struct SystemClock: RingClock {

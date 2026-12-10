@@ -60,6 +60,8 @@
 //
 // Logging follows G2 "Logging": tags, counts, lengths, status codes, never a key, nonce, block or serial.
 
+// Not in the J test build (RING_J_TEST, design v3 J): it can neither pair nor sync.
+#if !RING_J_TEST
 import Foundation
 
 /// The process's one wizard slot: `state.json` holds one wizard and the app has one gate, so at most one
@@ -666,7 +668,9 @@ public final class PairingFlow: @unchecked Sendable {
         try updateWizard(serial, at: .r7) { $0.bondProven = true }
         for command in [Command.featureStatus(feature: 0x05), .featureStatus(feature: 0x02), .capabilities(page: 0x00), .capabilities(page: 0x01)] {
             switch try await exchange(command, serial, at: .r7, timeoutMs: Self.readOnlyProbeTimeoutMs, accept: { $0.tag == 0x2f }) {
-            case .frame(let reply): log.note("pairing", "R7 read-only probe: reply of \(reply.payload.count) bytes")
+            case .frame(let reply):
+                log.note("pairing", "R7 read-only probe: reply of \(reply.payload.count) bytes")
+                if command == .featureStatus(feature: 0x05) { log.note("pairing", "R7 bundling probe reply: \(Self.labelledBytes(reply))") }
             case .timeout: log.note("pairing", "R7 read-only probe: no reply")
             case .lost: throw stop(.r7, "The link to the ring was lost. " + Self.notResetBeforeInstallText + " Try again.")
             }
@@ -983,6 +987,7 @@ public final class PairingFlow: @unchecked Sendable {
         }
         switch try await exchange(.featureStatus(feature: 0x05), serial, at: .r13, accept: Self.replyTagged(0x21)) {
         case .frame(let frame):
+            log.note("pairing", "R13 bundling probe reply: \(Self.labelledBytes(frame))")
             try latchOnRefusal(frame, serial, at: .r13)
             if Self.bundlingShowsOff(frame) { try await offerBundling(serial, lostText: lostText) }
         case .timeout: log.note("pairing", "R13 bundling probe: no reply")
@@ -1319,12 +1324,8 @@ public final class PairingFlow: @unchecked Sendable {
         return Halt(.latched(reason: reason))
     }
 
-    /// A reply to the keyless probe: a 0x0d frame, a `2f … 2f` status, or a frame of any tag other than 0x2f
-    /// and 0x25 (classified `OTHER`). A 0x2f reply to another 0x2f command is not taken for it, nor is a 0x25
-    /// frame, the install's reply: one that comes after R9's 5 s is ignored and the probe decides (review m3).
-    static let probeReply: @Sendable (Frame) -> Bool = { frame in
-        frame.tag != 0x25 && (frame.tag == 0x0d || frame.tag != 0x2f || frame.payload.first == 0x2f)
-    }
+    /// A reply to the keyless probe (`ProbeClass.isReply`).
+    static let probeReply: @Sendable (Frame) -> Bool = { ProbeClass.isReply($0) }
 
     /// A battery reply, or a refusal.
     static let batteryReply: @Sendable (Frame) -> Bool = { frame in
@@ -1342,6 +1343,13 @@ public final class PairingFlow: @unchecked Sendable {
     static func bundlingShowsOff(_ frame: Frame) -> Bool {
         let p = frame.payload
         return frame.tag == 0x2f && p.count >= 5 && p[0] == 0x21 && p[1] == 0x05 && p[2] == 0 && p[3] == 0 && p[4] == 0
+    }
+
+    /// [M 5] Every byte of a frame, each after its own label (`byte2=21`): how R7 and R13 log the bundling
+    /// probe's reply, so that the log of reset day records its layout. A feature status is no secret, and the
+    /// labels keep the app's log scrubber, which takes linked runs of hex groups for raw bytes, off it.
+    static func labelledBytes(_ frame: Frame) -> String {
+        frame.encoded().enumerated().map { "byte\($0.offset)=\(hexByte($0.element))" }.joined(separator: " ")
     }
 
     /// Evidence A or B for a probe class (a1 G1-1); nil when the class is no evidence of a reset.
@@ -1679,3 +1687,4 @@ public final class PairingFlow: @unchecked Sendable {
         }
     }
 }
+#endif

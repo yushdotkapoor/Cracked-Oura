@@ -49,6 +49,35 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.hasPrefix("SWIFT_VERSION") }, ["SWIFT_VERSION: \"5.0\""])
     }
 
+    /// The J test build (WP-J): its own bundle id and compile condition, RingCore's sources compiled in rather
+    /// than the package, and of the app only the transport, the clock and the digest. No background mode.
+    func testTheJTestTarget() throws {
+        let lines = try projectLines()
+        guard let start = lines.firstIndex(of: "OuraRingJTest:"), let end = lines[start...].firstIndex(of: "OuraRingTests:") else {
+            return XCTFail("project.yml has no OuraRingJTest target before OuraRingTests")
+        }
+        let target = Array(lines[start ..< end])
+        XCTAssertEqual(target.filter { $0.hasPrefix("- path:") || $0.hasPrefix("- package:") || $0.hasPrefix("- target:") }, [
+            "- path: RingCore/Sources/RingCore",
+            "- path: App/Sources/BLETransport.swift",
+            "- path: App/Sources/SystemClock.swift",
+            "- path: App/Sources/CryptoKitDigest.swift",
+            "- path: App/JTest/JTestApp.swift",
+        ])
+        for expected in [
+            "PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring.jtest",
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS: \"$(inherited) RING_J_TEST\"",
+            "path: App/JTest/Info.plist",
+        ] {
+            XCTAssertTrue(target.contains(expected), "the J target lacks: \(expected)")
+        }
+        XCTAssertFalse(target.contains { $0.contains("UIBackgroundModes") || $0.contains("BGTaskScheduler") })
+        guard let scheme = lines.firstIndex(of: "OuraRing (J test):") else { return XCTFail("no J test scheme") }
+        XCTAssertEqual(Array(lines[scheme...].prefix(6)),
+                       ["OuraRing (J test):", "build:", "targets:", "OuraRingJTest: all", "run:", "config: Debug"])
+        XCTAssertEqual(lines.filter { $0.contains("RING_J_TEST") }.count, 1, "only the J target sets the condition")
+    }
+
     func testNothingTheDesignForbids() throws {
         let lines = try projectLines()
         // The team is passed on the xcodebuild command line; there are no entitlements; only two background modes.

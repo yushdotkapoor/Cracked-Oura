@@ -4,7 +4,10 @@
 // the logic is built and tested) it is `SoftwareSHA256`, a plain FIPS 180-4 implementation. Both are
 // checked against the same vectors; on the Mac the tests also compare them with each other.
 
+// The J test build compiles RingCore's sources into its own module (ios/project.yml).
+#if !RING_J_TEST
 import RingCore
+#endif
 
 #if canImport(CryptoKit)
 import CryptoKit

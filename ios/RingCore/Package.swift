@@ -6,6 +6,13 @@
 
 import PackageDescription
 
+// `RING_J_TEST=1 swift test` builds the J test configuration (design v3 J; docs/ring-device-tests.md): RingCore
+// with the compile condition RING_J_TEST, which leaves out PairingFlow, DrainEngine and every command outside
+// the J set, and only the J tests. The Xcode scheme "OuraRing (J test)" sets the same condition (ios/project.yml).
+// Use its own build directory (`--scratch-path .build-jtest`) so that the two configurations never mix.
+let jTest = Context.environment["RING_J_TEST"] == "1"
+let core: [SwiftSetting] = jTest ? [.define("RING_J_TEST")] : []
+
 let package = Package(
     name: "RingCore",
     platforms: [.iOS(.v17), .macOS(.v14)],
@@ -13,7 +20,9 @@ let package = Package(
         .library(name: "RingCore", targets: ["RingCore"]),
     ],
     targets: [
-        .target(name: "RingCore"),
-        .testTarget(name: "RingCoreTests", dependencies: ["RingCore"]),
+        .target(name: "RingCore", swiftSettings: core),
+        jTest
+            ? .testTarget(name: "RingCoreJTests", dependencies: ["RingCore"], swiftSettings: core)
+            : .testTarget(name: "RingCoreTests", dependencies: ["RingCore"]),
     ]
 )

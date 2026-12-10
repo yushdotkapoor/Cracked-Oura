@@ -3,6 +3,7 @@ App/.build/
 App/.swiftpm/
 App/Package.resolved
 App/Info.plist
+App/JTest/Info.plist
 *.xcodeproj/
 # scripts/mac-check.sh: its full logs, screenshots and DerivedData stay on the Mac (only
 # mac-summaries/ is tracked), and Local.env holds the signing team id.

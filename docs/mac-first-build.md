@@ -59,6 +59,7 @@ earlier one failed. The script itself works from any directory.
 | xcode-sim-release | Builds the `OuraRing` scheme in Release for the iOS Simulator: the app as it ships, without the fakes |
 | xcode-sim-fakes | Builds the `OuraRing (scripted fakes)` scheme in Debug for the iOS Simulator |
 | xcode-sim-tests | `build-for-testing`: compiles the app's test bundle for the simulator |
+| xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`) |
 | sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
 
@@ -166,7 +167,8 @@ buttons, or a crash.
 
 > **Do not pair the real ring yet.** In the live build, do not tap **Start** on the Ring tab
 > and do not import a pairing bundle. Leave the ring with the Oura app as it is. The device
-> tests have their own plan, and that is where the first real pairing happens.
+> tests have their own plan, [ring-device-tests.md](ring-device-tests.md), and that is where the
+> first real pairing happens.
 
 1. Connect the iPhone to the Mac, tap **Trust**, and open Xcode once with the iPhone
    connected. Then, on the iPhone, turn on Settings > Privacy & Security > Developer Mode (the
