@@ -102,15 +102,25 @@ def test_reimporting_replaces_readings_stored_at_the_wrong_time(seeded_db):
 
 # --- Insights without Oura's numbers -----------------------------------------------------------------
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def without_oura_numbers(seeded_db):
-    """The seeded data with Oura's temperature deviation, readiness and lowest heart rate removed."""
+    """
+    The seeded data with Oura's temperature deviation, readiness and lowest heart rate removed for one test,
+    then put back: the module's other tests read them, and under xdist they may run after this one.
+    """
     from backend.src.database import engine
 
     with engine.begin() as conn:
+        readiness = conn.execute(text("SELECT rowid, temperature_deviation, score FROM readiness")).all()
+        sessions = conn.execute(text("SELECT rowid, lowest_heart_rate FROM sleep_session")).all()
         conn.execute(text("UPDATE readiness SET temperature_deviation = NULL, score = NULL"))
         conn.execute(text("UPDATE sleep_session SET lowest_heart_rate = NULL"))
-    return seeded_db
+    yield seeded_db
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE readiness SET temperature_deviation = :t, score = :s WHERE rowid = :r"),
+                     [{"r": r, "t": t, "s": s} for r, t, s in readiness])
+        conn.execute(text("UPDATE sleep_session SET lowest_heart_rate = :h WHERE rowid = :r"),
+                     [{"r": r, "h": h} for r, h in sessions])
 
 
 def test_illness_is_still_found_from_raw_readings(without_oura_numbers):

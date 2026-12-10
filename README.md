@@ -115,13 +115,18 @@ backend/venv/bin/python -m backend.src.devtools.synthetic_export --days 240 --se
 CRACKED_OURA_DATA_DIR=/tmp/oura-dev backend/venv/bin/python -m backend.src.api.main --reload
 ```
 
-Run the backend tests from the repository root:
+Run the backend tests from the repository root, in parallel (pytest-xdist, one worker per CPU). Point the data directory, `HOME` and `GNUPGHOME` at a throwaway directory under `/tmp`: each test process makes its own new ones inside them, and the tests refuse to run in your real home.
 ```bash
-backend/venv/bin/python -m pytest backend/tests
+D=$(mktemp -d /tmp/oura-tests.XXXXXX)
+CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
+```
+To debug, run them one at a time in a single process with `-n 0` (the whole suite then takes about 25 minutes instead of under 2):
+```bash
+CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n 0
 ```
 One migrations test reads `backend/src/models.py` at an earlier commit, so it needs git and the repository's history; without them (a source archive, a shallow clone) it fails. To skip that one test on purpose, set `CRACKED_OURA_ALLOW_NO_GIT=1`:
 ```bash
-CRACKED_OURA_ALLOW_NO_GIT=1 backend/venv/bin/python -m pytest backend/tests
+CRACKED_OURA_ALLOW_NO_GIT=1 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
 ```
 
 ### Build for Production

@@ -1046,13 +1046,15 @@ def served(app, kept):
         assert not thread.is_alive()
 
 
-def closed_port() -> int:
-    """A port on 127.0.0.1 where nothing listens."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
+@pytest.fixture
+def closed_port():
+    """
+    A port on 127.0.0.1 where nothing listens: bound for the whole test and never listened on, so a connection
+    is refused and no other process (another xdist worker, another run) can take the port meanwhile.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield sock.getsockname()[1]
 
 
 def retry_cli(capsys, monkeypatch, *argv, stdin=""):
@@ -1140,10 +1142,10 @@ def test_import_retry_reports_a_busy_service_and_a_failed_import(served, capsys,
     assert kept.files() == before
 
 
-def test_import_retry_with_the_service_stopped_imports_nothing(kept, capsys, monkeypatch):
+def test_import_retry_with_the_service_stopped_imports_nothing(kept, closed_port, capsys, monkeypatch):
     kept.keep(EXPORT_A)
     before = kept.files()
-    url = f"http://127.0.0.1:{closed_port()}"
+    url = f"http://127.0.0.1:{closed_port}"
     code, _, err = retry_cli(capsys, monkeypatch, "--newest", "--url", url)
     assert code == 1 and "does not answer" in err and "Nothing was imported" in err
     assert kept.state.imported == [] and kept.files() == before
