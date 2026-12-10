@@ -242,7 +242,11 @@ def _ca_der(pem: bytes) -> bytes:
 
 
 def _host_ok(host: str) -> bool:
-    """A DNS name (labels of letters, digits and inner '-'), a dotted IPv4 address, nothing else."""
+    """
+    A DNS name (labels of letters, digits and inner '-'), a dotted IPv4 address, nothing else. The app's address
+    rules are these (BundleCLICrossCheckTests); oura-access.sh takes only the DNS name, since its nginx site is
+    found by name and its certificates name only DNS names.
+    """
     if host and all(c.isdigit() or c == "." for c in host):
         try:
             ipaddress.IPv4Address(host)  # refuses leading zeros and values over 255

@@ -96,21 +96,20 @@ valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 # add-app cannot use.
 #
 # A host: a DNS name of at most 253 characters whose dot-separated labels are 1 to 63 letters,
-# digits and '-', not starting or ending with '-' (so no empty label, no trailing dot, no '_'); or
-# a dotted IPv4 address, four numbers from 0 to 255 without leading zeros. (The backend also takes
-# an IPv6 address in brackets; this script never took one and does not now.)
+# digits and '-', not starting or ending with '-' (so no empty label, no trailing dot, no '_'), and
+# not an IP address (ip_host). The backend and the app also take a dotted IPv4 address and an IPv6
+# address in brackets; this site cannot serve either.
 valid_host() {
-    local host=$1 octet LC_ALL=C
-    if [[ $host =~ ^[0-9.]+$ ]]; then
-        [[ $host =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
-        for octet in ${host//./ }; do
-            [ "$octet" -le 255 ] || return 1
-        done
-        return 0
-    fi
-    [ "${#host}" -le 253 ] \
+    local host=$1 LC_ALL=C
+    ! ip_host "$host" && [ "${#host}" -le 253 ] \
         && [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
+
+# An IP address, not a name: only digits and dots (IPv4, or what a resolver reads as one), or two
+# ':' or more (IPv6, in brackets or not). nginx picks this site by the name the client sends (SNI),
+# no client sends one for an address, and the CA and the server certificate name only DNS:<host>.
+ip_host() { local LC_ALL=C; [[ $1 =~ ^[0-9][0-9.]*$ || $1 == *:*:* ]]; }
+IP_HOST_WHY="which the app can never reach: nginx serves this site only by its name, and the certificates name only DNS names"
 
 # A port: 1 to 65535, written without leading zeros.
 valid_port() {
@@ -304,6 +303,8 @@ read_settings() {
             [[ $value =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
                 || die "$SETTINGS line $n: HOST is not a hostname (letters, digits, '.' and '-'); refusing to use it"
             [ "${#value}" -le 253 ] || die "$SETTINGS line $n: HOST is longer than 253 characters; refusing to use it"
+            ! ip_host "$value" || die "$SETTINGS line $n: HOST $value is an IP address, $IP_HOST_WHY; run init with a" \
+                "DNS name and a new CRACKED_OURA_PKI_DIR (see docs/ring-live-setup.md step 6); refusing to use it"
         else
             [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
                 || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
@@ -335,6 +336,7 @@ cmd_init() {
     refuse_root init
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
+    ! ip_host "$host" || die "$host is an IP address, $IP_HOST_WHY; use a DNS name (see docs/ring-live-setup.md step 6)"
     valid_host "$host" || die "invalid hostname: $host"
     host=$(echo "$host" | tr 'A-Z' 'a-z')
 

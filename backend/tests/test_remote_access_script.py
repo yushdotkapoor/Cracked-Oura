@@ -1712,13 +1712,63 @@ def test_init_never_takes_an_address_the_ring_command_refuses(tmp_path, locale):
             assert (pki / "access.env").read_text() == f"HOST={host.lower()}\nPORT={port}\nBACKEND_PORT=27419\n"
         else:
             assert done.returncode == 1 and not (pki / "access.env").exists()
-            assert done.stderr in (f"error: invalid hostname: {host}\n", f"error: invalid port: {port}\n")
+            assert done.stderr in (f"error: invalid hostname: {host}\n", f"error: invalid port: {port}\n",
+                                   _ip_refused(host))
         script.append(done.returncode == 0)
     # Nothing init takes is refused by the ring command.
     assert [a for a, mine, theirs in zip(ADDRESSES, script, cli) if mine and not theirs] == []
-    # Nor does init refuse more than it has to: only the IPv6 address, which it never took.
-    assert [a for a, mine, theirs in zip(ADDRESSES, script, cli) if theirs and not mine] == [("[::1]", "443")]
-    assert sum(script) == 13
+    # Nor does init refuse more than it has to: only the IP addresses, which this site cannot serve
+    # (test_init_refuses_an_ip_address).
+    assert [a for a, mine, theirs in zip(ADDRESSES, script, cli) if theirs and not mine] == [
+        ("1.2.3.4", "443"), ("0.0.0.0", "443"), ("255.255.255.255", "443"), ("10.0.0.1", "8"), ("[::1]", "443")]
+    assert sum(script) == 9
+
+
+_IP_WHY = ("which the app can never reach: nginx serves this site only by its name, and the certificates name only "
+           "DNS names")
+
+
+def _ip_refused(host: str) -> str:
+    return f"error: {host} is an IP address, {_IP_WHY}; use a DNS name (see docs/ring-live-setup.md step 6)\n"
+
+
+@pytest.mark.parametrize("host", ["1.2.3.4", "192.168.1.20", "0.0.0.0", "::1", "[::1]", "2001:db8::7",
+                                  "[fe80::1%25eth0]", "::ffff:1.2.3.4"])
+def test_init_refuses_an_ip_address(tmp_path, host):
+    """
+    Heavy audit critic-fu-nginx-e2e-and-ipv4-host-1: nginx picks the site by the name the client sends (SNI), which
+    no client sends for an address, so the default server rejects the handshake; and the CA's name constraint and
+    the server certificate name only DNS:<host>. init says so before it makes anything.
+    """
+    fresh = Sandbox(tmp_path)
+    fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
+    done = fresh.run("new", "init", host, PORT)
+    assert (done.returncode, done.stdout, done.stderr) == (1, "", _ip_refused(host))
+    assert not fresh.pki("new").exists()
+
+
+@pytest.mark.parametrize("host", ["1.2.3.4", "10.0.0.1"])
+def test_every_command_refuses_an_ip_address_an_older_init_wrote(box, host):
+    """
+    The init of the script as it was took a dotted IPv4 address. Every command that reads access.env refuses it,
+    install (as root) and add-app among them, and nothing is made; init with a DNS name in the same directory too,
+    since the CA is limited to the address.
+    """
+    box.set_role("live")
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env = box.pki("new") / "access.env"
+    env.write_text(f"HOST={host}\n{_REST}")
+    before = _state(box)
+    refused = (f"error: {env} line 1: HOST {host} is an IP address, {_IP_WHY}; run init with a DNS name and a new "
+               "CRACKED_OURA_PKI_DIR (see docs/ring-live-setup.md step 6); refusing to use it\n")
+    for args, extra in ((("add-app", "test1"), {}), (("init", HOST), {}), (("add-device", "ipad"), {}),
+                        (("revoke-device", "mac"), {}), (("list",), {}), (("icon-profile",), {}),
+                        (("render", "1", "/x"), {}), (("install",), {"PATH": box.fake_root()})):
+        done = box.run("new", *args, **extra)
+        assert (done.returncode, done.stdout, done.stderr) == (1, "", refused), args
+    assert box.run("new", "init", host).stderr == _ip_refused(host)
+    assert _state(box) == before and box.cli_calls() == [] and not box.has_tokens()
+    assert not (box.root / "root-commands.log").exists()
 
 
 @pytest.mark.parametrize("host,port", [("a..b", PORT), ("a" * 64 + ".example", PORT)])
