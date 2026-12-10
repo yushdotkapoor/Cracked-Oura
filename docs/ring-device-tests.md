@@ -9,9 +9,9 @@ the ring has already been reset and forgotten.
 | Test | What | Build | Ring needed |
 |---|---|---|---|
 | J1 to J4 | firmware, serial, hardware id; nonce; `0c 00`; the four read-only probes | **Ring J test** (this page) | yes, still keyed by Oura |
-| J5 | background connections overnight | not run before the reset (see J5) | |
+| J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Oura Ring** | no |
-| step d | one generated batch from the phone to the scratch server | not built yet (see step d) | no |
+| step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
 
 ## What the J build can and cannot send
 
@@ -128,14 +128,46 @@ reply to `0c 00` like this:
 | a battery frame (tag `0d`) | `.battery` | `0c 00` cannot tell a reset ring from a keyed one. By decision K 5 the wizard does not run. The switch-over waits for another measured discriminator (a design amendment). |
 | `2f 02 2f 02`, anything else, or no reply | `.unknown` | Unexpected for a keyed ring. The constant stays `.unknown`, the switch-over stays blocked, and the report is looked at first. |
 
-## J5: background connections overnight (not with this build)
+## J5: background connections overnight (after the switch-over, with the normal app)
 
-The design asks for one night with the test build connecting, sending nothing and disconnecting
-on the real app's arming rules, to count connections (measurement M 19). The J build has no
-background mode and no arming: it is the single page above. So J5 is **not run before the
-reset**. M 19 is measured after the reset with the real build, by WP6d's acceptance: one idle
-night, at most one connection per 3 hours. Until then the design's safe default holds: disconnect
-after each sync, and the 36-hour warning.
+The design asks for one night with the test build before the reset, to count connections
+(measurement M 19). The J build has no background mode and no arming: it is the single page above.
+J5 therefore runs **after the switch-over, with the normal app**, which has its real arming rules
+and its real sync. It does not block the reset.
+
+1. On the first night after the wizard has finished, leave the iPhone next to the ring. Lock it
+   and do not open the Oura Ring app until the morning. Do not force-quit it either: iOS does not
+   wake an app that was swiped away.
+2. In the morning, connect the iPhone to the Mac and collect the night's log:
+
+       sudo log collect --device --last 12h --output ring-night.logarchive
+       log show --archive ring-night.logarchive --predicate 'subsystem == "org.crackedoura.ring"' > ring-night.txt
+
+   If `log collect` finds no device, send back its error line.
+3. In `ring-night.txt`, find these lines of the background coordinator. They show under category
+   `other`.
+
+   | Line | Meaning |
+   |---|---|
+   | `armed a connect` | a pending connect to the ring was set up |
+   | `connected: session started` | the ring was in range and a sync session began |
+   | `session ended: ok` | that session drained the ring (other endings: `skipped (…)`, `latched`, `error`, any of them with `; link cancelled`) |
+   | `connect failed` | a pending connect failed |
+
+**Pass:** between going to bed and waking up, all three of these hold:
+- at least one `connected: session started` followed by `session ended: ok`, that is, at least one
+  connection and drain in the night;
+- no more than one `connected: session started` per 3 hours;
+- every `connected: session started` has a `session ended: …` after it.
+
+**Send back:** the times of those lines and their counts. The lines hold no serial, key or
+bytes, but read them before you paste.
+
+**Fail (no drain in the night):** this leads to M 20, a parked link that stays connected between
+syncs, measured for its cost to the ring's battery. That policy is not built: `RECONNECT_POLICY`
+is `.disconnectAfterSync` (`ios/RingCore/Sources/RingCore/Schedule.swift`), and nothing
+implements `.parked`. So a fail means a design and code package first. Until then the safe
+default holds: sync as often as iOS allows, and the 36-hour warning.
 
 ## J6: the server path over mobile data (normal app, no ring)
 
@@ -164,14 +196,22 @@ nginx over mobile data. It does not cover M 21: the app uploads in a foreground 
 accepted limit), so whether a background session gets the client-certificate challenge is not
 measured.
 
-## Step d: one batch from the phone to the scratch server (not built yet)
+## Step d: one batch from the phone to the scratch server (not built)
 
 The design's step d: a debug-only button in the app posts one generated batch through the real
 upload client to the scratch instance. A second nginx server block exposes that instance, and the
-button checks for role "scratch" first. Neither the button nor the second server block exists
-yet, and the J build cannot upload. Until they exist, the phone's upload client is first used on
-the live server after the reset. The rehearsal ([ring-rehearsal.md](ring-rehearsal.md)) covers
-the server side of the upload path with synthetic records.
+button checks for role "scratch" first. Neither the button nor the second server block is built,
+and the J build cannot upload.
+
+What covers the path instead:
+- **J6** covers the client certificate and the network path: the phone, mobile data, nginx and
+  mutual TLS, up to `GET /api/ring/v1/status`.
+- The rehearsal ([ring-rehearsal.md](ring-rehearsal.md)) covers the server side of an upload
+  with synthetic records.
+- The first real `POST` from the phone happens at the first sync after the switch-over.
+
+**Remaining risk:** a proxy limit on that `POST`, either body size or timeout. The check for it is
+in the live-setup runbook, not here.
 
 ## The device measurements: before and after the reset
 
@@ -188,8 +228,8 @@ The design's table M lists 23 measurements; amendment 1 adds M 24.
 | 11 to 16 | skin temperature source, stamps, plausibility, RMSSD, 0x76, record types | after, first days and week | server raw store |
 | 17 | retention and overwrite | after, weeks | |
 | 18 | decode chunk effect on the dashboard | after, real volume | |
-| 19 | background refresh frequency, wake length | after (J5 not run, see J5) | |
-| 20 | ring battery with a parked link | after, only if 19 fails | |
+| 19 | background refresh frequency, wake length | after | J5, first night after the switch-over, normal app |
+| 20 | ring battery with a parked link | after, only if J5 fails | needs `.parked` built first |
 | 21 | background URLSession and the client-certificate challenge | not measured (accepted limit) | |
 | 22 | `SecPKCS12Import` on the phone | **before** | J6 (normal app, no ring) |
 | 23 | BlueZ bond across the install | never: the server is not bonded (K 6) | |
