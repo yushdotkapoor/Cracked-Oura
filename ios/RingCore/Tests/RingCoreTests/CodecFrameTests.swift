@@ -1,7 +1,7 @@
 // Frame encoding and strict / lenient frame parsing (design v3 G2, "Frames").
 //
 // Some vectors below are test data ported from open_oura (crates/oura-protocol/src/protocol.rs:416-500,
-// device.rs:113-134), under its licence:
+// device.rs:113-134, and the head `2f0a4208` of events.rs:1205), under its licence:
 //
 //   MIT License
 //

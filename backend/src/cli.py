@@ -950,8 +950,12 @@ def _ring_lines(ring: Dict[str, Any]) -> List[str]:
     lines.append(f"  records         {ring.get('records_total', 0)} stored, {ring.get('records_24h', 0)} received "
                  "in the last 24 hours")
     upload = ring.get("last_upload")
-    lines.append(f"  last upload     {_when(upload['at_ms'])} by {upload['device']}, {upload['records']} records"
-                 if upload else "  last upload     none")
+    if upload:
+        # A sync usually ends with an empty final batch, so its count is shown only when above 0 (as the app does).
+        count = f", {upload['records']} records" if upload["records"] > 0 else ""
+        lines.append(f"  last upload     {_when(upload['at_ms'])} by {upload['device']}{count}")
+    else:
+        lines.append("  last upload     none")
     lines += _newest_data_lines(ring)
     failed_chunks = decode.get("failed_chunks") or []
     pending = "pending" if decode.get("pending") else "idle"

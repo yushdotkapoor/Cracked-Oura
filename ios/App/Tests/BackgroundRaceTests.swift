@@ -1,5 +1,5 @@
 // Controlled interleavings of the background sync, ported from the independent review of WP6d
-// (/tmp/rev-wp6d-tools/ReviewerTests.swift, findings 1 and 2): each pauses one call at a chosen point,
+// (its findings 1 and 2): each pauses one call at a chosen point,
 // lets the other side move, then resumes it.
 
 import Foundation
@@ -164,7 +164,7 @@ final class BackgroundRaceTests: XCTestCase {
     /// saw the completion, `enterPairing` returns, and the wizard connects at once (as PairingFlow's R13
     /// does, through `RingLink.withConnection`). The old link still holds `BLECentral`; the wizard must
     /// not fail with `busy` (R13's "could not connect … tap Retry"), but get the ring once the old link
-    /// is let go. Ported from /tmp/rev-wp6d-delta-tools/DeltaReviewTests.swift:32.
+    /// is let go. Ported from the WP6d delta review's tests.
     func testWizardDoesNotSurfaceBusyFromCancelledBackgroundArm() async throws {
         let serial = "RINGA", peripheral = BackgroundLinksTests.ringA
         let w = try BackgroundWorld()
