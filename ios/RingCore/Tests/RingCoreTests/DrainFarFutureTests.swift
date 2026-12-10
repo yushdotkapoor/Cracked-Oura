@@ -341,6 +341,40 @@ final class DrainFarFutureTests: XCTestCase {
         }
     }
 
+    /// Round 3 item 8 (the review's P17): a session of several fetches, 4 records a fetch, whose last accepting
+    /// fetch skips a stored far-future record. That fetch gives no anchor, and the first fetch's pair is not sent
+    /// either: its last record lay 40 minutes below the top at its summary time.
+    func testAnAnchorComesOnlyFromTheLastAcceptingFetch() {
+        for storage in [false, true] {
+            let label = "storage order \(storage)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in false }
+            ring.order = storage ? .storageOrder : .filter
+            ring.perFetch = 4
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.pass(Self.hour)
+            ring.add(3, step: Self.step)
+            let at = ring.store.count
+            ring.add(2, step: Self.step)
+            let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
+                                     body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+            ring.fetchMode = { _, start in
+                var store = ring.store
+                store.insert(bad, at: at)
+                return Self.answer(Self.delivered(store, from: start, ring))
+            }
+            let before = Self.anchors(w)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(Self.anchors(w), before, "\(label): no anchor from this session")
+            XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+        }
+    }
+
     /// Round 3 item 1 addendum: when the record taken back was its ACCEPT's only new record, that ACCEPT's
     /// evidence goes back too. `accepted_any` and `last_evidence_ms` back, so the 6-hour rule still rebases a
     /// ring quiet for 7 hours; `unreachable_suspected` and `last_new_data_ms` back as they were.
