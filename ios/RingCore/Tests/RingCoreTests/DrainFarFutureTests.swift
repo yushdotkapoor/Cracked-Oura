@@ -322,7 +322,10 @@ final class DrainFarFutureTests: XCTestCase {
                 let k = ring.fetchStarts.count + 1
                 ring.fetchMode = { i, start in i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal }
                 let anchorsBefore = Self.anchors(w)
+                let newDataBefore = w.ringState.lastNewDataMs
                 XCTAssertEqual(w.session(), .ok, label)
+                // The true records of that ACCEPT keep their evidence (a found marker only: steady).
+                XCTAssertEqual(w.ringState.lastNewDataMs > newDataBefore, steady, label)
                 w.upload()
                 XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
                 XCTAssertEqual(Self.anchors(w), anchorsBefore, "\(label): no anchor from the ACCEPT that was taken back")
@@ -336,6 +339,61 @@ final class DrainFarFutureTests: XCTestCase {
                 XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
             }
         }
+    }
+
+    /// Round 3 item 1 addendum: when the record taken back was its ACCEPT's only new record, that ACCEPT's
+    /// evidence goes back too. `accepted_any` and `last_evidence_ms` back, so the 6-hour rule still rebases a
+    /// ring quiet for 7 hours; `unreachable_suspected` and `last_new_data_ms` back as they were.
+    func testARollbackOfTheOnlyNewRecordTakesBackItsEvidence() {
+        for quiet in [true, false] {
+            let label = "quiet \(quiet)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.logsClock = { _ in false }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            if !quiet { w.setRing { $0.unreachableSuspected = true } }
+            w.pass(quiet ? 7 * Self.hour : Self.hour)
+            let before = w.ringState
+            let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                       body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+            let k = ring.fetchStarts.count + 1
+            ring.fetchMode = { i, start in i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+            XCTAssertEqual(w.log.count(containing: "rebase: nothing for 6 hours"), quiet ? 1 : 0, label)
+            XCTAssertEqual(w.ringState.lastNewDataMs, before.lastNewDataMs, label)
+            if !quiet {
+                XCTAssertEqual(w.ringState.lastEvidenceMs, before.lastEvidenceMs, label)
+                XCTAssertTrue(w.ringState.unreachableSuspected, label)
+            }
+        }
+    }
+
+    /// Round 3 item 1 addendum: the ACCEPT taken back also took true records, so `accepted_any` stays. On a ring
+    /// whose clock record is known but missing in this session, FRESH takes the row for a session that accepted
+    /// records (`own_clock_missed`), not the clock rule's rebase.
+    func testARollbackKeepsAcceptedAnyForTheTrueRecordsOfItsAccept() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.emptyIsFF = true
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertTrue(w.ringState.clockRecordKnown)
+        ring.logsClock = { _ in false }
+        w.pass(Self.hour)
+        ring.add(3, step: Self.step)
+        let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                   body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertEqual(w.log.count(containing: "rebase"), 0)
+        XCTAssertTrue(w.ringState.ownClockMissed)
     }
 
     /// Round 3 item 5 (N3): the rollback takes the cursor back too. The fetch made again drops the old marker's

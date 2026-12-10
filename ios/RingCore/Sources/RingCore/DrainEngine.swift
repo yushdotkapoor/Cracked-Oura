@@ -250,13 +250,18 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// A marker one fetch delivered, with that fetch's start and the marker, cursor and anchor held before its ACCEPT.
+    /// A marker one fetch delivered, with that fetch's start and the marker, cursor and anchor held before its ACCEPT,
+    /// and the evidence fields and `accepted_any` as that ACCEPT would have left them without the marker's record.
     struct Unconfirmed {
         let key: RecordKey
         let start: UInt64
         let marker: Marker?
         let cursorMs: UInt64
         let lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
+        let lastNewDataMs: UInt64
+        let lastEvidenceMs: UInt64
+        let unreachableSuspected: Bool
+        let acceptedAny: Bool
     }
 
     /// A record's identity, (tag, ring_ms, body); `ctl` is not part of it (v3 A1).
@@ -653,8 +658,12 @@ public final class DrainEngine: @unchecked Sendable {
                 if let end = persist(s, { ring in
                     ring.marker = c.marker
                     ring.cursorMs = c.cursorMs
+                    ring.lastNewDataMs = c.lastNewDataMs
+                    ring.lastEvidenceMs = c.lastEvidenceMs
+                    ring.unreachableSuspected = c.unreachableSuspected
                 }) { return end }
                 s.lastAccepted = c.lastAccepted
+                s.acceptedAny = c.acceptedAny
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
             }
         }
@@ -797,10 +806,17 @@ public final class DrainEngine: @unchecked Sendable {
             s.seq += 1
         }
         let newData = new.count > own.count
-        let held = (marker: s.ring.marker, cursorMs: s.ring.cursorMs)
+        let held = (marker: s.ring.marker, cursorMs: s.ring.cursorMs, acceptedAny: s.acceptedAny)
+        // The evidence without the last record, for a rollback that takes it back (round 3, item 1).
+        let rest = new.dropLast()
+        let restOwn = rest.contains { isOwnClock($0, s) }
+        let restNewData = rest.contains { !isOwnClock($0, s) }
+        var without = (lastNewDataMs: UInt64(0), lastEvidenceMs: UInt64(0), unreachableSuspected: false)
         do {
             let state = try deps.state.update(sealing: batches) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                without = (ring.lastNewDataMs, ring.lastEvidenceMs, ring.unreachableSuspected && !restOwn)
+                if !ring.replaying, markerFound, restNewData { without = (now, now, false) }
                 ring.marker = marker
                 ring.cursorMs = last.ringMs
                 ring.fetchBackMs = s.fetchBackMs
@@ -830,7 +846,10 @@ public final class DrainEngine: @unchecked Sendable {
         // An earlier fetch of this session, or of an earlier session, delivered the marker's record too.
         let twice = s.accepted.contains(RecordKey(last)) || s.startMarker.map { position(of: $0, in: [last]) != nil } ?? false
         s.unconfirmed = twice ? nil : Unconfirmed(key: RecordKey(last), start: start, marker: held.marker, cursorMs: held.cursorMs,
-                                                  lastAccepted: s.lastAccepted)
+                                                  lastAccepted: s.lastAccepted, lastNewDataMs: without.lastNewDataMs,
+                                                  lastEvidenceMs: without.lastEvidenceMs,
+                                                  unreachableSuspected: without.unreachableSuspected,
+                                                  acceptedAny: held.acceptedAny || !rest.isEmpty)
         for record in new { s.accepted.insert(RecordKey(record)) }
         // The anchor never comes from the first record of a fetch, lone or not: nothing checks its ring_ms
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
