@@ -427,20 +427,26 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertEqual(w.neverUploaded.map(\.uid), [])
     }
 
-    /// Round 3 item 5 (N2): the fetch made again answers 00 with no record: the design row, so the ff before was
-    /// the top. No rollback, no more back-off.
-    func testAnEmpty00AnswerToTheFetchMadeAgainLearnsTheTop() {
-        let w = DrainWorld()
-        let ring = w.ring
-        ring.logsClock = { _ in false }
-        ring.add(6, step: Self.step)
-        let c = ring.store.last!.ringMs
-        ring.fetchMode = { n, _ in n == 1 ? .normal : n == 5 ? .result(0x00) : .ff }
-        XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(ring.fetchStarts, [0, c, c - 100, c - 1000, 0])
-        XCTAssertTrue(w.ringState.ffAtTop)
-        XCTAssertEqual(w.ringState.cursorMs, c)
-        XCTAssertEqual(w.log.count(containing: "not delivered again"), 0)
+    /// Round 3 item 9 (replacing item 5's N2): the fetch made again answers with no record. ff is the design row
+    /// (learn `ff_at_top`). 00 is a refusal that proves nothing: no `ff_at_top`, no rollback, no anchor from the
+    /// unconfirmed record, and no more back-off.
+    func testAnEmptyAnswerToTheFetchMadeAgainLearnsTheTopOnlyOnFF() {
+        for result: UInt8 in [0xff, 0x00] {
+            let label = "result \(result)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in false }
+            ring.add(6, step: Self.step)
+            let c = ring.store.last!.ringMs
+            ring.fetchMode = { n, _ in n == 1 ? .normal : n == 5 ? .result(result) : .ff }
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(ring.fetchStarts, [0, c, c - 100, c - 1000, 0], label)
+            XCTAssertEqual(w.ringState.ffAtTop, result == 0xff, label)
+            XCTAssertEqual(w.ringState.cursorMs, c, label)
+            XCTAssertEqual(w.log.count(containing: "not delivered again"), 0, label)
+            XCTAssertEqual(Self.anchors(w), result == 0xff ? [c] : [], label)
+        }
     }
 
     /// Round 3 item 5 (N1): a ring answering ff while still delivering the marker's record. That record came

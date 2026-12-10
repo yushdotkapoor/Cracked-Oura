@@ -646,13 +646,16 @@ public final class DrainEngine: @unchecked Sendable {
                 // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
                 if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
                 deps.log.note("drain", "ff at the top: the marker's record was delivered again")
-            } else if records.isEmpty {
-                if summary.result == 0x00 || summary.result == 0xff {   // ff or nothing: the ff row below, as designed
-                    if let end = persist(s, { $0.ffAtTop = true }) { return end }
-                    s.freshAfterEmpty = true
-                    return .fresh
-                }
-            } else {
+            } else if records.isEmpty, summary.result == 0xff {   // ff: the ff row below, as designed
+                if let end = persist(s, { $0.ffAtTop = true }) { return end }
+                s.freshAfterEmpty = true
+                return .fresh
+            } else if records.isEmpty, summary.result == 0x00 {
+                // Round 3 item 9: 00 with nothing, from a start that just delivered records, proves nothing. No
+                // `ff_at_top`, no rollback, and no anchor from the unconfirmed record; the next session reads again.
+                s.lastAccepted = nil
+                return .fresh
+            } else if !records.isEmpty {
                 // The marker's record was damaged in transit: back to the marker before it, read from this fetch.
                 // The anchor goes back too: that ACCEPT took it from the damaged record.
                 if let end = persist(s, { ring in
