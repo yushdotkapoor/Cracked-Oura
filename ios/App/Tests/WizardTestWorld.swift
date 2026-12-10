@@ -120,6 +120,8 @@ final class WizardWorld: @unchecked Sendable {
     private var _rechecks = 0
     private var _pages: [WizardPage] = []
     private var _flowMadeAt: [Int] = []
+    private var _readyPages = 0
+    private var _runTimes: [String] = []
     /// What the transport reports as the ring's identifier (nil: not yet known).
     var reportsPeripheral = true
     /// Runs each time the model reads the ring's identifier from the flow (R5, before it records it).
@@ -131,6 +133,9 @@ final class WizardWorld: @unchecked Sendable {
     var rechecks: Int { lock.withLock { _rechecks } }
     /// For each flow, how many lines `log` held when it was made.
     var flowMadeAt: [Int] { lock.withLock { _flowMadeAt } }
+    /// P5's `readyPage` calls, and the `duringRun` begins and ends, in order.
+    var readyPages: Int { lock.withLock { _readyPages } }
+    var runTimes: [String] { lock.withLock { _runTimes } }
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
 
@@ -151,7 +156,12 @@ final class WizardWorld: @unchecked Sendable {
         modelLog = ModelLog(base: log)
         model = WizardModel(prompt: prompt, state: store, clock: clock, log: modelLog,
                             makeFlow: { [unowned self] _ in makeFlow() },
-                            recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } })
+                            recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } },
+                            readyPage: { [unowned self] in lock.withLock { _readyPages += 1 } },
+                            duringRun: { [unowned self] in
+                                lock.withLock { _runTimes.append("begin") }
+                                return { [unowned self] in lock.withLock { _runTimes.append("end") } }
+                            })
         model.onChange { [unowned self] in note(model.page) }
     }
 

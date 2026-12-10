@@ -56,7 +56,7 @@ targets:
       # Written by XcodeGen at generate time.
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Oura Ring
+        CFBundleDisplayName: Ring Sync
         UILaunchScreen: {}
         # Xcode's SwiftUI template value: SwiftUI needs UISceneConfigurations, even empty (swift-build's InfoPlistProcessorTaskAction).
         UIApplicationSceneManifest:

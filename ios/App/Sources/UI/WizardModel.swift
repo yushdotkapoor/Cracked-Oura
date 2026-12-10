@@ -16,6 +16,12 @@
 //   for another serial, after a Start over (which empties the old one's memory anyway), and once its
 //   transport reached a ring the wizard did not record (R5 refused its serial), so that Retry scans again.
 // - A stop with no wizard of its ring (a mistyped serial stops at P1) also offers "Change the serial".
+// - A stop or latch page offers "Abandon this pairing" only while `PairingFlow.abandonAllowed` (no install of
+//   the wizard may have reached the ring); it closes the wizard and the start page shows again
+//   (ios-core-state-2, ios-app-flow-1).
+// - P5's page asks iOS for the Bluetooth and notification permissions (`readyPage`), before the reset rather
+//   than at R5 (ios-app-flow-3, m-D10). Each run is wrapped in `duringRun` (a background task in the app), so
+//   a lock or a switch away does not suspend R12's 30 s hold or R16 at once (ios-app-flow-4).
 // - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
 //   sync latch is set they show its reason and offer "Clear the stop" in place of Retry; "Start over" is
 //   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
@@ -46,7 +52,7 @@ public struct WizardPage: Equatable, Sendable {
     }
 
     public enum Action: Equatable, Sendable {
-        case start, yes, no, submit, cancel, retry, startOver, clearStop, done
+        case start, yes, no, submit, cancel, retry, startOver, clearStop, done, abandon
     }
 
     /// What the owner types or reads on the page.
@@ -144,6 +150,7 @@ public final class WizardModel: @unchecked Sendable {
     private let log: Log
     private let makeFlow: @Sendable (String) -> WizardFlow
     private let recheckArming: @Sendable () -> Void
+    private let duringRun: @Sendable () async -> @Sendable () async -> Void
 
     /// Lock order: this one, then the adapter's (which calls out only with its own lock released).
     private let lock = NSLock()
@@ -169,18 +176,25 @@ public final class WizardModel: @unchecked Sendable {
     private(set) var runsStarted = 0
 
     /// `makeFlow` makes the flow for a serial; it is called with this model's lock held and must not call
-    /// the model. `recheckArming` is WP6d's `coordinator.recheckArming()`.
+    /// the model. `recheckArming` is WP6d's `coordinator.recheckArming()`. `readyPage` runs when P5's page is
+    /// shown; `duringRun` begins what a run is wrapped in and returns its end.
     public init(prompt: OwnerPromptAdapter, state: StateStore, clock: RingClock, log: Log,
-                makeFlow: @escaping @Sendable (String) -> WizardFlow, recheckArming: @escaping @Sendable () -> Void) {
+                makeFlow: @escaping @Sendable (String) -> WizardFlow, recheckArming: @escaping @Sendable () -> Void,
+                readyPage: @escaping @Sendable () -> Void = {},
+                duringRun: @escaping @Sendable () async -> @Sendable () async -> Void = { {} }) {
         self.prompt = prompt
         self.state = state
         self.clock = clock
         self.log = log
         self.makeFlow = makeFlow
         self.recheckArming = recheckArming
+        self.duringRun = duringRun
         prompt.onChange { [weak self] in self?.notify() }
         prompt.beforeAsking { [weak self] question in
             if case .pairingPromptSeen = question { self?.recordPeripheral() }
+        }
+        prompt.beforeShowing { step in
+            if step == .p5 { readyPage() }
         }
     }
 
@@ -299,6 +313,9 @@ public final class WizardModel: @unchecked Sendable {
         if !startedOver, startOverAllowed(state?.wizard, serial: serial) {
             page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over"))
         }
+        if let w = state?.wizard, w.serial == serial, PairingFlow.abandonAllowed(w) {
+            page.buttons.append(WizardPage.Button(action: .abandon, title: "Abandon this pairing"))
+        }
         // No wizard of this ring: nothing of it to keep, so the serial may have been mistyped (review item 6).
         if !latched, state?.wizard?.serial != serial {
             page.buttons.append(WizardPage.Button(action: .done, title: "Change the serial"))
@@ -339,6 +356,8 @@ public final class WizardModel: @unchecked Sendable {
             await start(serial: serial, epoch: mine, tapped: .retry)
         case .startOver:
             await startOver(epoch: mine)
+        case .abandon:
+            abandon(epoch: mine)
         case .clearStop:
             await clearStop(epoch: mine, shown: button.latch)
         case .done:
@@ -407,6 +426,7 @@ public final class WizardModel: @unchecked Sendable {
             return made.flow
         }
         log.note("pairing", "wizard: run started")
+        let endRun = await duringRun()
         let outcome = await withTaskGroup(of: PairingOutcome?.self) { group -> PairingOutcome in
             group.addTask { await run.run(serial: serial) }
             group.addTask {
@@ -425,6 +445,7 @@ public final class WizardModel: @unchecked Sendable {
             }
             return ended
         }
+        await endRun()
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown
         lock.withLock {   // `running` kept every other writer out since the claim: this run's epoch is current
@@ -463,6 +484,30 @@ public final class WizardModel: @unchecked Sendable {
             return
         }
         await start(serial: claim.serial, epoch: mine)
+    }
+
+    /// "Abandon this pairing" (`PairingFlow.abandon(serial:)`), which RingCore refuses unless no install of the
+    /// wizard may have reached the ring; then the start page, and a new flow for whatever is started next.
+    private func abandon(epoch mine: Int) {
+        let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
+            guard !running, epoch == mine, offered(.abandon), let serial = result?.serial, let made = flow, made.serial == serial
+            else { return nil }
+            return (serial, made.made.flow)
+        }
+        guard let claim else { return }
+        do {
+            try claim.flow.abandon(serial: claim.serial)
+        } catch {
+            log.note("pairing", "wizard: abandon refused")
+            return notify()
+        }
+        lock.withLock {
+            flow = nil
+            result = nil
+            epoch += 1
+        }
+        log.note("pairing", "wizard: abandoned")
+        notify()
     }
 
     /// "Clear the stop": `StateStore.clearLatch(shown:)` for the latch the page showed, after which the same

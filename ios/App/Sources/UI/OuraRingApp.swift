@@ -6,6 +6,7 @@
 import Foundation
 import RingCore
 import SwiftUI
+import UIKit
 
 @main
 struct OuraRingApp: App {
@@ -19,7 +20,8 @@ struct OuraRingApp: App {
             // AppServices.shared: the same one instance AppDelegate gets (one CredentialStore, one Uploader).
             if let services = try? AppServices.shared({ try AppDelegate.liveParts() }) {
                 screens = AppScreens(services: services, pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
-                                     cleaner: BundleFileCleaner.appDefault())
+                                     cleaner: BundleFileCleaner.appDefault(),
+                                     askPermissions: { AppDelegate.askNotificationPermission() })
             } else {
                 screens = nil
             }
@@ -75,6 +77,9 @@ struct WizardView: View {
     let model: WizardModel
     @StateObject private var redraw: Redraw
     @State private var typed = ""
+    /// P4's key is hidden unless the app is in front, so the app switcher's snapshot does not hold it
+    /// (ios-app-security-5).
+    @Environment(\.scenePhase) private var scenePhase
 
     init(model: WizardModel) {
         self.model = model
@@ -106,8 +111,13 @@ struct WizardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        // Leaving the waiting page cancels the run (A23:27); on any other page this does nothing.
-        .onDisappear { model.leave() }
+        // The phone does not lock while the wizard's tab is up: a lock suspends the app, and with it R12's
+        // 30 s hold or R16 (ios-app-flow-4).
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            model.leave()   // leaving the waiting page cancels the run (A23:27); on any other page this does nothing
+        }
     }
 
     @ViewBuilder
@@ -130,7 +140,7 @@ struct WizardView: View {
                 .textFieldStyle(.roundedBorder)
                 .privacySensitive()
         case .keyGroups(let groups):
-            Text(groups.joined(separator: " "))
+            Text(scenePhase == .active ? groups.joined(separator: " ") : "Hidden while the app is not in front.")
                 .font(.title3.monospaced())
                 .textSelection(.disabled)
                 .privacySensitive()

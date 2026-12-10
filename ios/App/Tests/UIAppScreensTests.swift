@@ -21,6 +21,8 @@ final class UIAppScreensTests: XCTestCase {
         let keychain: KeychainStore
         let services: AppServices
         let screens: AppScreens
+        /// The app's notification permission requests (`askPermissions`).
+        let permissionAsks = Counter()
 
         /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed).
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
@@ -35,7 +37,8 @@ final class UIAppScreensTests: XCTestCase {
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
                 central: BLECentral(driver: driver), runTime: { {} }))
-            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []))
+            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
+                                 askPermissions: { [permissionAsks] in permissionAsks.add() })
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }
@@ -68,6 +71,21 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(w.services.coordinator.debugCounters.sessionsFailed, 1)
         XCTAssertEqual(w.retries, 1)
         XCTAssertEqual(w.screens.wizard.runsStarted, 0, "a retry is not a run")
+    }
+
+    /// ios-app-flow-3, m-D10: P5's page makes the Bluetooth central (iOS asks for Bluetooth then, before the
+    /// reset) and asks for the notification permission; an earlier page does neither.
+    func testP5PreparesTheCentralAndAsksForTheNotificationPermission() async throws {
+        let w = try World()
+        await w.screens.prompt.show(step: .p4, message: "")
+        XCTAssertEqual(w.driver.prepares, 0)
+        XCTAssertEqual(w.permissionAsks.value, 0)
+        let p5 = Task { await w.screens.prompt.show(step: .p5, message: "") }   // P5 waits for the owner
+        await waitUntil("P5 is up") { w.screens.prompt.lastShown?.step == .p5 }
+        XCTAssertEqual(w.driver.prepares, 1)
+        XCTAssertEqual(w.permissionAsks.value, 1)
+        p5.cancel()
+        await p5.value
     }
 
     /// A28 §7.11 through the real coordinator: leaving the waiting page re-checks the arming once, which

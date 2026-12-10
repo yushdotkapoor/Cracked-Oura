@@ -38,6 +38,7 @@ public final class OwnerPromptAdapter: OwnerPrompt, @unchecked Sendable {
     private var lastId = 0
     private var changed: @Sendable () -> Void = {}
     private var asking: @Sendable (OwnerQuestion) -> Void = { _ in }
+    private var showing: @Sendable (PairingStep) -> Void = { _ in }
 
     public init(clock: RingClock) { self.clock = clock }
 
@@ -47,6 +48,9 @@ public final class OwnerPromptAdapter: OwnerPrompt, @unchecked Sendable {
     /// `handler` runs when `run` asks a question, before the question is open.
     func beforeAsking(_ handler: @escaping @Sendable (OwnerQuestion) -> Void) { lock.withLock { asking = handler } }
 
+    /// `handler` runs when `run` shows a page, before it is shown.
+    func beforeShowing(_ handler: @escaping @Sendable (PairingStep) -> Void) { lock.withLock { showing = handler } }
+
     public var lastShown: Shown? { lock.withLock { shown } }
 
     public var question: Open? { lock.withLock { open.map { Open(id: $0.id, question: $0.question) } } }
@@ -55,6 +59,7 @@ public final class OwnerPromptAdapter: OwnerPrompt, @unchecked Sendable {
     func clear() { lock.withLock { shown = nil } }
 
     public func show(step: PairingStep, message: String) async {
+        lock.withLock { showing }(step)
         let now = clock.nowMs()
         let handler = lock.withLock {
             shown = Shown(step: step, message: message, atMs: now)

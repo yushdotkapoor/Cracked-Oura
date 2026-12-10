@@ -403,6 +403,8 @@ public enum PKCS12Error: Error, Equatable, Sendable {
 public protocol PKCS12Importing: Sendable {
     /// The identity of the p12, in memory.
     func importIdentity(p12: [UInt8], passphrase: String) throws -> ClientIdentity
+    /// True when the identity's certificate chains to `caDER` as the only anchor (ios-app-security-3).
+    func isIssued(_ identity: ClientIdentity, byCA caDER: [UInt8]) -> Bool
 }
 
 /// Where identities are kept: the Keychain, under a label.
@@ -438,6 +440,20 @@ public struct SecPKCS12Importer: PKCS12Importing {
               CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID(),
               let identity = SecClientIdentity(identity: value as! SecIdentity) else { throw PKCS12Error.noIdentity }
         return identity
+    }
+
+    /// `SecTrustEvaluateWithError` with the basic X.509 policy and the bundle's CA as the only anchor.
+    /// An expired client certificate fails here too.
+    public func isIssued(_ identity: ClientIdentity, byCA caDER: [UInt8]) -> Bool {
+        guard let leaf = SecCertificateCreateWithData(nil, Data(identity.certificateDER) as CFData),
+              let ca = SecCertificateCreateWithData(nil, Data(caDER) as CFData) else { return false }
+        var made: SecTrust?
+        guard SecTrustCreateWithCertificates(leaf, SecPolicyCreateBasicX509(), &made) == errSecSuccess,
+              let trust = made,
+              SecTrustSetAnchorCertificates(trust, [ca] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else { return false }
+        var error: CFError?
+        return SecTrustEvaluateWithError(trust, &error)
     }
 }
 
@@ -1177,6 +1193,8 @@ public enum BundleImportOutcome: Equatable, Sendable {
     case wrongPassphrase
     /// The p12 cannot be read, or holds no identity.
     case unusableIdentity
+    /// The p12's certificate was not issued by the bundle's CA (ios-app-security-3); nothing was asked.
+    case identityNotFromCA
     case hostNotConfirmed
     /// A status call (before the store, or after it with the stored credentials) was answered with
     /// something other than a 200 and the status object.
@@ -1243,6 +1261,10 @@ public struct BundleImporter: Sendable {
         } catch {
             log.note("upload", "bundle: no usable identity")
             return .unusableIdentity
+        }
+        guard pkcs12.isIssued(identity, byCA: bundle.caDER) else {
+            log.note("upload", "bundle: the client certificate is not from the bundle's CA")
+            return .identityNotFromCA
         }
 
         guard await confirmer.confirm(host: bundle.address.displayHost) else { return .hostNotConfirmed }

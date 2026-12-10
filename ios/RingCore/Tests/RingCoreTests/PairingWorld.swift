@@ -62,8 +62,16 @@ final class WizRing: RingTransport, @unchecked Sendable {
     /// The answer to the nth nonce request `2f 01 2b` (from 1), instead of the nonce (or the refusal of a
     /// reset ring).
     var nonceAnswer: (Int) -> ProbeAnswer? = { _ in nil }
-    /// The nth connect (from 1) fails.
+    /// The nth connect (from 1) fails, throwing `connectFailure`.
     var connectFails: (Int) -> Bool = { _ in false }
+    var connectFailure: Error = Gone()
+    /// The nth write (from 1) takes this long before it reaches the ring (a write with response that iOS holds
+    /// while the owner reads its pairing prompt).
+    var writeHoldMs: (Int) -> UInt64 = { _ in 0 }
+    /// The extended fetch is refused with `2f 02 00 41` while bundling is off.
+    var refuseFetchWhileBundlingOff = false
+    /// The reply to the bundling probe `2f 02 20 05`, when not the default for `bundlingOff`.
+    var bundlingReply: [UInt8]?
     /// The ring does not answer the firmware read on the nth connection (from 1).
     var firmwareSilent: (Int) -> Bool = { _ in false }
     /// The answer to `0c 00` after authentication.
@@ -150,7 +158,7 @@ final class WizRing: RingTransport, @unchecked Sendable {
         connecting = false
         if connectFails(n) {
             trace.add("\(name) connect failed")
-            throw Gone()
+            throw connectFailure
         }
         open()
     }
@@ -166,6 +174,8 @@ final class WizRing: RingTransport, @unchecked Sendable {
             hungAtWrite = true
             await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }   // never resumed: the app is killed here
         }
+        let hold = writeHoldMs(writes.count + 1)
+        if hold > 0 { await after(hold) }
         if firstBlockSeen == nil, bytes.count == 19, bytes.starts(with: [0x2f, 0x11, 0x2d]) { firstBlockSeen = flagSetNow() }
         writes.append(bytes)
         trace.add("\(name) write \(Self.hex(Array(bytes.prefix(3))))")
@@ -310,6 +320,8 @@ final class WizRing: RingTransport, @unchecked Sendable {
             deliver([[0x2f, 0x02, 0x2f, x]])
         } else if b == [0x2f, 0x03, 0x22, 0x02, 0x01] {
             deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
+        } else if b == [0x2f, 0x02, 0x20, 0x05], let reply = bundlingReply {
+            deliver([reply])
         } else if b == [0x2f, 0x02, 0x20, 0x05] {
             deliver([bundlingOff ? [0x2f, 0x06, 0x21, 0x05, 0, 0, 0, 0] : [0x2f, 0x06, 0x21, 0x05, 1, 0, 1, 0]])
         } else if b == [0x2f, 0x02, 0x20, 0x02] {
@@ -327,6 +339,10 @@ final class WizRing: RingTransport, @unchecked Sendable {
             append(tag: 0x42, prefix: littleEndianBytes(seconds, count: 4))
         } else if b.count == 14, b.starts(with: [0x2f, 0x0c, 0x41]) {
             fetches += 1
+            if refuseFetchWhileBundlingOff && bundlingOff {
+                deliver([[0x2f, 0x02, 0x00, 0x41]])
+                return
+            }
             if dropOnFetch(fetches) {
                 dropLink()
                 return

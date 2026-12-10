@@ -38,8 +38,32 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.step, .r2)
         XCTAssertEqual(page.text, "The ring was not reset. Nothing has been changed.")
         XCTAssertNil(page.latchReason)
-        XCTAssertEqual(page.actions, [.retry, .startOver])
+        XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
         assertNoAdviceOfItsOwn(w.pages)
+    }
+
+    /// ios-core-state-2, ios-app-flow-1: a stop before any install offers "Abandon this pairing". It sends
+    /// nothing, closes the wizard, and the start page shows again; a new run then opens a new wizard at P1.
+    /// (With an install sent, the next test's stop offers no Abandon.)
+    func testAbandonBeforeAnInstallShowsTheStartPageAgain() throws {
+        let w = try WizardWorld()
+        w.ring.connectFails = { _ in true }
+        let stop = w.run()
+        XCTAssertEqual(stop.step, .r5)
+        XCTAssertEqual(stop.actions, [.retry, .startOver, .abandon])
+        let calls = w.ring.totalCalls
+        let done = w.tap(.abandon)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.model.page.kind, .start)
+        XCTAssertEqual(w.model.page.entry, .serial)
+        XCTAssertEqual(w.ring.totalCalls, calls, "abandoning sends nothing to the ring")
+        XCTAssertTrue(w.log.lines.contains("[pairing] wizard: abandoned"))
+        w.ring.connectFails = { _ in false }
+        let before = w.pages.count
+        XCTAssertEqual(w.run().kind, .finished)
+        let steps = Array(w.pages.dropFirst(before)).compactMap { [.working, .question].contains($0.kind) ? $0.step : nil }
+        XCTAssertEqual(steps.first, .p1, "a new wizard: \(steps)")
     }
 
     /// A28 §3.2 and §3.4: with the flag true (an install of this wizard was sent and refused) the stop shows
@@ -276,7 +300,7 @@ final class WizardStopTests: XCTestCase {
                     XCTAssertTrue(w.log.lines.contains("[pairing] wizard: start over"), context)
                     XCTAssertEqual(w.model.runsStarted, runs, "\(context): no run while the latch is set")
                     XCTAssertEqual(w.ring.connectCalls, connects, context)
-                    XCTAssertEqual(w.model.page.actions, [.clearStop], "\(context): Start over is done")
+                    XCTAssertEqual(w.model.page.actions, c.flag ? [.clearStop] : [.clearStop, .abandon], "\(context): Start over is done")
                     XCTAssertEqual(w.model.page.text, latchedPage.text, "\(context): RingCore's text stays")
                     end = w.run(.clearStop)
                 } else {
@@ -334,7 +358,7 @@ final class WizardStopTests: XCTestCase {
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
-        XCTAssertEqual(page.actions, [.retry, .startOver])
+        XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
         let other: (inout WizardState) -> Void = { wz in
             wz.serial = "RING0002"
             wz.installState = .refused
@@ -365,7 +389,7 @@ final class WizardStopTests: XCTestCase {
         for n in 1 ... 10 {
             let w = try WizardWorld()
             let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
-            XCTAssertEqual(page.actions, [.retry, .startOver])
+            XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
             let startOver = page.button(.startOver)   // as drawn, before the change
             let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
             let swapped = ResultFlag()
@@ -530,7 +554,7 @@ final class WizardStopTests: XCTestCase {
         XCTAssertTrue(w.modelLog.waitHeld(), "Start over never reached PairingFlow.startOver()")
         w.tap(.clearStop)
         XCTAssertNil(w.state.syncLatch)
-        XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
+        XCTAssertEqual(w.model.page.actions, [.retry, .startOver, .abandon])
         w.ring.connectFails = { _ in true }
         let r5 = w.run(.retry)
         XCTAssertEqual(r5.kind, .stopped)
@@ -555,7 +579,7 @@ final class WizardStopTests: XCTestCase {
         let over = try XCTUnwrap(latched.button(.startOver))
         let first = w.perform(over)
         XCTAssertTrue(w.drive(until: { first.isSet }))
-        XCTAssertEqual(w.model.page.actions, [.clearStop])
+        XCTAssertEqual(w.model.page.actions, [.clearStop, .abandon])
         let resets = { w.log.lines.filter { $0 == "[pairing] wizard: start over" }.count }
         XCTAssertEqual(resets(), 1)
         let retried = w.spawn { await w.model.retryPending(serial: w.serial) }

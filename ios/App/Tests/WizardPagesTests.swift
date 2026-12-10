@@ -138,6 +138,20 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertEqual(w.flows.count, 1)
     }
 
+    /// ios-app-flow-3, m-D10, ios-app-flow-4: P5's page calls `readyPage` (the app asks iOS for Bluetooth and
+    /// notifications there), once; each run is wrapped in `duringRun` (a background task in the app).
+    func testP5CallsReadyPageAndEachRunIsWrapped() throws {
+        let w = try WizardWorld()
+        let run = w.tap(.start, text: w.serial)
+        XCTAssertTrue(w.drive(until: { w.pages.contains { $0.step == .p5 } }))
+        XCTAssertEqual(w.readyPages, 1)
+        XCTAssertEqual(w.runTimes, ["begin"], "the run is in flight")
+        XCTAssertTrue(w.drive(until: { run.isSet }))
+        XCTAssertEqual(w.model.page.kind, .finished)
+        XCTAssertEqual(w.readyPages, 1)
+        XCTAssertEqual(w.runTimes, ["begin", "end"])
+    }
+
     /// v3:1614 and the brief: the wizard does not retry a stop by itself (WP6d's connect waits for a
     /// background cleanup); the owner's Retry is the next run.
     func testAStopIsNotRetriedByTheWizard() throws {

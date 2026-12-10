@@ -18,6 +18,12 @@ public protocol RingTransport: AnyObject, Sendable {
     var lastAttErrorWasInsufficientSecurity: Bool { get }
 }
 
+/// An error a transport's `connect()` throws that can say Bluetooth is off, or that this app may not use it
+/// (ios-app-flow-3): the wizard then asks the owner to fix that in iOS Settings, not to move the ring.
+public protocol BluetoothStateError: Error {
+    var bluetoothUnavailable: Bool { get }
+}
+
 /// One AES-128 block encryption (the app's AESCipher, WP6a).
 public protocol BlockCipher: Sendable {
     func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8]

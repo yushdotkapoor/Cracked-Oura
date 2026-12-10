@@ -26,7 +26,6 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             MainActor.assumeIsolated { self?.refresh(task) }
         }
         UNUserNotificationCenter.current().delegate = self   // before launch ends, as the system asks
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         do {
             let services = try AppServices.shared {
                 guard AppPartsChoice.from(CommandLine.arguments) == .live else { preconditionFailure("-scriptedFakes: OuraRingApp makes AppServices") }
@@ -45,6 +44,12 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             MainActor.assumeIsolated { self?.scheduleRefresh() }
         }
         return true
+    }
+
+    /// The notification permission, asked at the wizard's P5 (AppScreens' `askPermissions`), not at launch
+    /// (m-D10): the latch and pause notifications matter only once a ring is being paired.
+    nonisolated static func askNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     /// The background refresh task: schedules the next one first, then arms where due and uploads.
