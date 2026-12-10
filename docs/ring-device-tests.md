@@ -88,7 +88,9 @@ Make at most three runs, and send every report.
 then each reply with its time, tag, length and bytes. Three things are left out:
 - the nonce bytes: J2 counts them and checks there are exactly 15;
 - the serial: J1 gives only its shape, for example `AA9999999999`, and its padding; any run of
-  bytes equal to the serial is cut from every other reply too;
+  bytes equal to the serial is cut from every other reply too. If the run cannot tell which reply
+  is the serial, it shows no text at all: every `19` reply and every run of six or more printable
+  bytes in any reply appear by their shape only;
 - the Bluetooth address inside the firmware reply.
 
 The last lines are `J3 result: KEYED_PROBE_REPLY = …` and the transport's notes (`ble: ready`, ATT
@@ -97,6 +99,19 @@ errors).
 The order on the link is J1, then J3, then J2, then J4. `0c 00` comes straight after the three
 reads because the reset-day wizard sends them in that order (R5, then R6). So J3 sees the keyed
 ring as R6 will see the reset one.
+
+### Pass or fail
+
+- **J1 passes** when the report has all three replies: the firmware reply (`09 …; api …, firmware
+  …`), the serial reply (`19 …, status 00, text of … bytes shaped …`) and the hardware id reply
+  (`19 …; text "…"`), and the page shows a serial. It fails when any of them is missing, or the
+  report says `no serial was recognised`.
+- **J2 passes** on `J2 wants 15: ok`. It fails on `J2 wants 15: NOT 15` or `no reply`.
+- **J3** has no fail: every result is a measurement. Its table is in the next section.
+- **J4 passes** when each of the four `J4 …` steps has at least one `after … ms:` reply line. It
+  fails when any of them says `no reply`.
+
+A run that ends early (`the write failed`, `the link was lost`) is neither: run again.
 
 ### Afterwards
 
@@ -157,16 +172,25 @@ and its real sync. It does not block the reset.
 **Pass:** between going to bed and waking up, all three of these hold:
 - at least one `connected: session started` followed by `session ended: ok`, that is, at least one
   connection and drain in the night;
-- no more than one `connected: session started` per 3 hours;
+- after each `session ended: ok`, no new `connected: session started` for 3 hours. After a
+  `session ended: error` or a `connect failed` the retries come sooner, by design: 1, 5, 15 and 60
+  minutes later, then every 3 hours (`ios/RingCore/Sources/RingCore/Schedule.swift`,
+  `failureDelaysMs`);
 - every `connected: session started` has a `session ended: …` after it.
 
 **Send back:** the times of those lines and their counts. The lines hold no serial, key or
-bytes, but read them before you paste.
+bytes, but read them before you paste. Keep `ring-night.logarchive` and `ring-night.txt` on the
+Mac, never paste or upload them, and delete both once you have counted the lines: the archive
+holds 12 hours of the whole phone's log.
 
-**Fail (no drain in the night):** this leads to M 20, a parked link that stays connected between
-syncs, measured for its cost to the ring's battery. That policy is not built: `RECONNECT_POLICY`
-is `.disconnectAfterSync` (`ios/RingCore/Sources/RingCore/Schedule.swift`), and nothing
-implements `.parked`. So a fail means a design and code package first. Until then the safe
+**Inconclusive (attempts, but no drain):** `connected: session started` or `connect failed` lines
+in the night, but no `session ended: ok`. Repeat the night, and send back both nights' lines.
+
+**Fail (no attempt at all):** no `connected: session started` and no `connect failed` in the
+night, while the phone stayed locked. An `armed a connect` alone is not an attempt. Only this
+leads to M 20, a parked link that stays connected between syncs, measured for its cost to the
+ring's battery. That policy is not built: `RECONNECT_POLICY` is `.disconnectAfterSync`
+(`ios/RingCore/Sources/RingCore/Schedule.swift`), and nothing implements `.parked`. So a fail means a design and code package first. Until then the safe
 default holds: sync as often as iOS allows, and the 36-hour warning.
 
 ## J6: the server path over mobile data (normal app, no ring)
@@ -185,9 +209,9 @@ device list, and its `install` step needs `sudo`.
    password, tap **Import** and confirm the host when asked. The import then calls
    `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless
    that call answers 200.
-5. Expected: "This phone now uses your server at …". Send back the message with the host
-   replaced by `<host>`. A "Not imported: …" message is the result too: send it back the same
-   way.
+5. Send back the message the app shows, with the host replaced by `<host>`.
+   **Pass:** "This phone now uses your server at …", and only that. **Fail:** any other
+   message, a "Not imported: …" one included.
 6. Delete the bundle file on the server, as `add-app` says. **Do not** tap **Start** on the Ring
    tab.
 
@@ -210,8 +234,11 @@ What covers the path instead:
   with synthetic records.
 - The first real `POST` from the phone happens at the first sync after the switch-over.
 
-**Remaining risk:** a proxy limit on that `POST`, either body size or timeout. The check for it is
-in the live-setup runbook, not here.
+**Remaining risk:** a proxy limit on that `POST`, either body size or timeout. The repo's nginx
+template allows it: `client_max_body_size 2100m` and 300 s read and send timeouts
+(`deploy/remote-access/nginx-site.conf.template`, lines 61 to 66). What is left to check is that
+the live nginx matches the template. That check belongs in `docs/ring-live-setup.md` (planned, not
+written yet), not here.
 
 ## The device measurements: before and after the reset
 
@@ -229,7 +256,7 @@ The design's table M lists 23 measurements; amendment 1 adds M 24.
 | 17 | retention and overwrite | after, weeks | |
 | 18 | decode chunk effect on the dashboard | after, real volume | |
 | 19 | background refresh frequency, wake length | after | J5, first night after the switch-over, normal app |
-| 20 | ring battery with a parked link | after, only if J5 fails | needs `.parked` built first |
+| 20 | ring battery with a parked link | after, only if J5 fails (no attempt at all) | needs `.parked` built first |
 | 21 | background URLSession and the client-certificate challenge | not measured (accepted limit) | |
 | 22 | `SecPKCS12Import` on the phone | **before** | J6 (normal app, no ring) |
 | 23 | BlueZ bond across the install | never: the server is not bonded (K 6) | |

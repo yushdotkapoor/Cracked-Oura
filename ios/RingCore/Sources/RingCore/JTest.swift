@@ -11,6 +11,8 @@
 // The report is for a public paste. It gives each reply's tag, length and bytes, except: the nonce (counted,
 // never shown), the serial (its shape only; the page shows the serial apart, for `cli ring authorise`), and
 // the Bluetooth address in the firmware reply. A run of bytes equal to the serial is cut from every reply.
+// When no serial is recognised (`serialFrame`) it fails closed: no product-info text is shown, and every
+// printable run of six or more bytes in any reply is shown by its shape only.
 
 #if RING_J_TEST
 import Foundation
@@ -136,10 +138,9 @@ public enum JTest {
 
     static func report(_ done: [Exchange], connectedAfterMs: UInt64, insecure: Bool, totalMs: UInt64,
                        notes: [String]) -> Result {
-        let serial = done.first { $0.command == .serial }.flatMap { exchange in
-            exchange.notifications.lazy.flatMap { frames($0.bytes) }.first { $0.tag == 0x19 }.flatMap(Replies.productText)
-        }
-        let serialBytes = serial.map { Array($0.utf8) }
+        let found = serialFrame(done)
+        let serial = found.flatMap(Replies.productText)
+        let serialBytes = found.map(rawText).flatMap { $0.count >= 4 ? $0 : nil }
         var lines = ["connect: ready after \(connectedAfterMs) ms; insufficient security seen: \(insecure ? "yes" : "no")"]
         for exchange in done {
             lines.append("\(exchange.name): sent \(hex(exchange.command.encoded()))")
@@ -155,6 +156,27 @@ public enum JTest {
         lines.append("J3 result: KEYED_PROBE_REPLY = .\(j3.value) (\(j3.why))")
         return Result(text: header + lines.joined(separator: "\n") + "\n" + noteLine(notes), serial: serial,
                       keyedProbeReply: j3.value)
+    }
+
+    /// The serial's reply: the run's first product-info frame (tag 0x19, status 00, some text), as the serial is
+    /// read before the hardware id. It is taken when it came in the serial read's window or a second one (the
+    /// hardware id's) came after it; alone outside that window it could be either, so none is taken.
+    static func serialFrame(_ done: [Exchange]) -> Frame? {
+        let texts: [(step: Command, frame: Frame)] = done.flatMap { exchange in
+            exchange.notifications.flatMap { frames($0.bytes) }.filter { Replies.productText($0) != nil }
+                .map { (exchange.command, $0) }
+        }
+        guard let first = texts.first, first.step == .serial || texts.count > 1 else { return nil }
+        return first.frame
+    }
+
+    /// A product-info frame's text as it arrived: the bytes after the status, without NUL or white space at
+    /// either end. The serial is cut as these bytes, so a text that is not UTF-8 is cut too.
+    static func rawText(_ frame: Frame) -> [UInt8] {
+        let blank: Set<UInt8> = [0x00, 0x09, 0x0a, 0x0d, 0x20]
+        var bytes = frame.payload.dropFirst().drop { blank.contains($0) }
+        while let last = bytes.last, blank.contains(last) { bytes.removeLast() }
+        return Array(bytes)
     }
 
     /// J3: `.refused` when the first reply the wizard's R6 would take is a refusal (`2f 02 2f 01` or `03`),
@@ -177,7 +199,7 @@ public enum JTest {
         let parsed = frames(bytes)
         guard !parsed.isEmpty else {
             let secret = step == .serial || step == .nonce
-            return "\(bytes.count) bytes that are not whole frames" + (secret ? " [not shown]" : ": " + cut(bytes, serial))
+            return "\(bytes.count) bytes that are not whole frames" + (secret ? " [not shown]" : ": " + masked(bytes, serial))
         }
         return parsed.map { describe($0, step: step, serial: serial) }.joined(separator: " | ")
     }
@@ -189,7 +211,8 @@ public enum JTest {
             let count = p.count - 1
             return "\(head) 2c [\(count) bytes not shown: the nonce]; J2 wants 15: \(count == 15 ? "ok" : "NOT 15")"
         }
-        if step == .serial, frame.tag == 0x19 {
+        // The serial's reply wherever it came, and with no serial recognised every product-info reply.
+        if frame.tag == 0x19, step == .serial || serial.map({ contains(p, $0) }) ?? true {
             var text = Array(p.dropFirst())
             var zeros = 0
             while text.last == 0x00 {
@@ -198,17 +221,18 @@ public enum JTest {
             }
             let status = p.first.map(hexByte) ?? "none"
             return "\(head), status \(status), text of \(text.count) bytes shaped \(shape(text)), then \(zeros) zero bytes"
-                + " [the serial is on the page, not here]"
+                + (serial == nil ? " [not shown: no serial was recognised, so no product-info text is]"
+                    : " [the serial is on the page, not here]")
         }
         if frame.tag == 0x09, p.count >= 18 {
             var line = "\(head) \(hex(Array(p[0 ..< 12]))) [6 bytes not shown: the Bluetooth address]"
-            if p.count > 18 { line += " \(hex(Array(p[18...])))" }
+            if p.count > 18 { line += " \(masked(Array(p[18...]), serial))" }
             if let info = Replies.firmware(frame) {
                 line += "; api \(info.api), firmware \(info.firmware), bootloader \(info.bootloader), bt stack \(info.btStack)"
             }
             return line
         }
-        var line = cut(frame.encoded(), serial)
+        var line = masked(frame.encoded(), serial)
         if frame.tag == 0x19, let text = Replies.productText(frame), serial.map({ !contains(Array(text.utf8), $0) }) ?? true {
             line += "; text \"\(text)\""
         }
@@ -220,24 +244,32 @@ public enum JTest {
         (try? FrameParser.parse(bytes, lenient: true)) ?? []
     }
 
-    /// `bytes` in hex, with every run equal to `serial` replaced.
-    static func cut(_ bytes: [UInt8], _ serial: [UInt8]?) -> String {
-        guard let serial, serial.count >= 4 else { return hex(bytes) }
+    /// `bytes` in hex, with every run equal to `serial` cut; with no serial, every printable run of six or more
+    /// bytes is shown by its shape only, as any of them may be the serial.
+    static func masked(_ bytes: [UInt8], _ serial: [UInt8]?) -> String {
         var parts: [String] = []
-        var run: [UInt8] = []
+        var plain: [UInt8] = []
         var i = 0
+        func flush() {
+            if !plain.isEmpty { parts.append(hex(plain)) }
+            plain = []
+        }
         while i < bytes.count {
-            if bytes[i...].starts(with: serial) {
-                if !run.isEmpty { parts.append(hex(run)) }
-                run = []
+            let printable = bytes[i...].prefix { (0x20 ... 0x7e).contains($0) }
+            if let serial, !serial.isEmpty, bytes[i...].starts(with: serial) {
+                flush()
                 parts.append("[the serial, not shown]")
                 i += serial.count
+            } else if serial == nil, printable.count >= 6 {
+                flush()
+                parts.append("[\(printable.count) printable bytes shaped \(shape(Array(printable)))]")
+                i += printable.count
             } else {
-                run.append(bytes[i])
+                plain.append(bytes[i])
                 i += 1
             }
         }
-        if !run.isEmpty { parts.append(hex(run)) }
+        flush()
         return parts.joined(separator: " ")
     }
 

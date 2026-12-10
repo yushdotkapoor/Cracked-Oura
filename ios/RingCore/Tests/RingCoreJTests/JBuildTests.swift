@@ -52,6 +52,12 @@ final class JCommandSetTests: XCTestCase {
         (try? Allowlist.check(bytes, context: context, digest: Self.digest)) != nil
     }
 
+    /// The table itself, so that a row added to it is caught even before a command could encode it.
+    func testTheJTableIsTheNineFrames() {
+        XCTAssertEqual(Allowlist.jTest.count, 9)
+        XCTAssertEqual(Set(Allowlist.jTest), Self.jSet)
+    }
+
     func testTheEncoderCanProduceOnlyTheJCommandSet() {
         let commands = Self.everyCommand()
         XCTAssertEqual(commands.count, 5 + 256 + 256)
@@ -189,6 +195,43 @@ final class JTestRunTests: XCTestCase {
         XCTAssertTrue(text.contains("J3 keyless probe: sent 0c 00\n  after "), text)
         XCTAssertTrue(text.contains("ms: 2f 02 2f 01\n"), text)
         XCTAssertTrue(text.contains("ms: 2f 06 21 05 01 00 01 00\n"), text)
+    }
+
+    /// The serial's reply late, in the hardware id's window, ahead of the hardware id's: still found, still cut.
+    func testALateSerialIsFoundAndNotShown() async {
+        var replies = Self.keyedRing()
+        replies[fromHex("1803180010")] = replies[fromHex("1803080010")]! + replies[fromHex("1803180010")]!
+        replies[fromHex("1803080010")] = nil
+        let result = await runOnce(ScriptedRing(replies: replies))
+        XCTAssertEqual(result.serial, Self.serial)
+        assertNoSerial(result.text)
+        XCTAssertTrue(result.text.contains("J1 serial: sent 18 03 08 00 10\n  no reply\n"), result.text)
+        XCTAssertTrue(result.text.contains("19 11, status 00, text of 12 bytes shaped AA9999999999, then 4 zero bytes"
+                                           + " [the serial is on the page, not here]"), result.text)
+        XCTAssertTrue(result.text.contains("text \"BLB_03\""), result.text)
+        XCTAssertTrue(result.text.contains("2f 0f 02 01 [the serial, not shown] 07"), result.text)
+    }
+
+    /// One product-info reply alone outside the serial's window could be either: no serial is taken, and no
+    /// text that could be it is shown anywhere.
+    func testWithNoSerialRecognisedTheReportFailsClosed() async {
+        var replies = Self.keyedRing()
+        replies[fromHex("1803180010")] = replies[fromHex("1803080010")]!
+        replies[fromHex("1803080010")] = nil
+        let result = await runOnce(ScriptedRing(replies: replies))
+        XCTAssertNil(result.serial)
+        assertNoSerial(result.text)
+        XCTAssertTrue(result.text.contains("19 11, status 00, text of 12 bytes shaped AA9999999999, then 4 zero bytes"
+                                           + " [not shown: no serial was recognised, so no product-info text is]"), result.text)
+        XCTAssertTrue(result.text.contains("2f 0f 02 01 [12 printable bytes shaped AA9999999999] 07"), result.text)
+        XCTAssertTrue(result.text.contains("ms: 2f 06 21 05 01 00 01 00\n"), "short runs stay in hex")
+    }
+
+    private func assertNoSerial(_ text: String, line: UInt = #line) {
+        let serial = Array(Self.serial.utf8)
+        XCTAssertFalse(text.contains(Self.serial), text, line: line)
+        XCTAssertFalse(text.contains(JTest.hex(serial)), text, line: line)
+        XCTAssertFalse(text.contains(JTest.hex(Array(serial.prefix(4)))), text, line: line)
     }
 
     func testABatteryReplyGivesBattery() async {
