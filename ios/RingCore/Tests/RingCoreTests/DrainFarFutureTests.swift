@@ -430,6 +430,118 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertTrue(w.ringState.ownClockMissed)
     }
 
+    /// Round 3 item 10: the rollback persists the marker before the spurious record, below records the
+    /// rolled-back ACCEPT sealed, and sets `replaying` until a marker past it is committed. Either the commit
+    /// after it fails, or the session ends with no marker past it (the back-off answered ff and the ff row
+    /// learned the top). Then the next session reads those records again as a replay, with no evidence and no
+    /// anchor on them, though the ring was idle. Before, it took them as new data and anchored on an old record.
+    func testARollbackKeepsReplayingUntilAMarkerPastItIsCommitted() {
+        for commitFails in [true, false] {
+            let label = "commit fails \(commitFails)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.logsClock = { _ in false }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.pass(Self.hour)
+            ring.add(3, step: Self.step)
+            let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                       body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+            let k = ring.fetchStarts.count + 1
+            ring.fetchMode = { i, start in
+                switch i - k {
+                case 0: return Self.answer(ring.selected(from: start) + [extra])
+                case 4 where !commitFails: return Self.answer(Array(ring.selected(from: start).dropFirst()))
+                case 5, 6: return commitFails ? .normal : .ff
+                default: return .normal
+                }
+            }
+            if commitFails {
+                w.log.onNote = { if $0.contains("was not delivered again") { w.files.failNextMutation = true } }
+            }
+            XCTAssertEqual(w.session(), commitFails ? .error(reason: "state commit failed") : .ok, label)
+            w.log.onNote = nil
+            XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+            XCTAssertTrue(w.ringState.replaying, label)
+            w.upload()
+            ring.fetchMode = { _, _ in .normal }
+            w.pass(Self.hour)
+            let anchorsBefore = Self.anchors(w)
+            let newDataBefore = w.ringState.lastNewDataMs
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.ringState.lastNewDataMs, newDataBefore, "\(label): a replay moves no evidence")
+            w.upload()
+            XCTAssertEqual(Self.anchors(w), anchorsBefore, "\(label): no anchor on an old record")
+            XCTAssertFalse(w.ringState.replaying, "\(label): the replay ended at the top")
+            w.pass(Self.hour)
+            ring.add(2, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+        }
+    }
+
+    /// Round 3 item 10: the fetch made again also delivers a record written since, so the ACCEPT after the
+    /// rollback commits a marker past it, and with it clears the `replaying` the rollback set: that record is
+    /// new data, with its evidence (the spurious one was the only other new record).
+    func testTheAcceptAfterARollbackClearsItsReplaying() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.emptyIsFF = true
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.pass(Self.hour)
+        let newDataBefore = w.ringState.lastNewDataMs
+        let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                   body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in
+            if i - k == 4 { ring.add(1, step: Self.step) }   // written before the fetch made again
+            return i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertGreaterThan(w.ringState.lastNewDataMs, newDataBefore)
+        XCTAssertFalse(w.ringState.replaying)
+        w.upload()
+        XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs)
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Round 3 item 10: a rebase after a rollback starts a replay, whose `replaying` is the rebase's: the
+    /// replay's ACCEPT leaves it set. Here the replay does not reach the top (the marker is lost again).
+    func testARebaseAfterARollbackKeepsItsReplay() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.emptyIsFF = true
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.pass(Self.hour)
+        ring.add(3, step: Self.step)
+        let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                   body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in
+            switch i - k {
+            case 0: return Self.answer(ring.selected(from: start) + [extra])
+            case 4: return Self.answer(Array(ring.selected(from: start).dropFirst()))   // the old marker dropped too
+            case 5, 6, 8...: return .result(0x00)   // the marker lost: a rebase, and after the replay again
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .error(reason: "marker lost"))
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertEqual(w.log.count(containing: "rebase: marker lost"), 1)
+        XCTAssertTrue(w.ringState.replaying)
+    }
+
     /// Round 3 item 5 (N3): the rollback takes the cursor back too. The fetch made again drops the old marker's
     /// record as well, so the drain backs off from the cursor: from the old marker, not from the record taken back.
     func testARollbackTakesTheCursorBack() {

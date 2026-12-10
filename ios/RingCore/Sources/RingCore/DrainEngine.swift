@@ -231,6 +231,8 @@ public final class DrainEngine: @unchecked Sendable {
         var unconfirmed: Unconfirmed?
         /// The one fetch again from that ACCEPT's start, in flight.
         var confirming: Unconfirmed?
+        /// A rollback set `replaying`; the next commit of a marker past it clears it (round 3 item 10).
+        var replayingByRollback = false
         /// The marker at the start of the session: an earlier session delivered it.
         let startMarker: Marker?
         /// Flush-released frames (tag, then the payload after the reference's u32 time) no fetch delivered yet.
@@ -657,13 +659,19 @@ public final class DrainEngine: @unchecked Sendable {
             } else if !records.isEmpty {
                 // The marker's record was damaged in transit: back to the marker before it, read from this fetch.
                 // No anchor: that ACCEPT took it from the damaged record, and an earlier fetch's is none (item 8).
+                // `replaying` until a marker past the rollback is committed (item 10): if that commit fails, the
+                // next session reads the records the rolled-back ACCEPT sealed as a replay, with no evidence and
+                // no anchor from them.
+                let setReplaying = !s.ring.replaying
                 if let end = persist(s, { ring in
                     ring.marker = c.marker
                     ring.cursorMs = c.cursorMs
+                    ring.replaying = true
                     ring.lastNewDataMs = c.lastNewDataMs
                     ring.lastEvidenceMs = c.lastEvidenceMs
                     ring.unreachableSuspected = c.unreachableSuspected
                 }) { return end }
+                if setReplaying { s.replayingByRollback = true }
                 s.lastAccepted = nil
                 s.acceptedAny = c.acceptedAny
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
@@ -756,6 +764,7 @@ public final class DrainEngine: @unchecked Sendable {
         s.rebaseUsed = true
         s.replayed = true
         s.fetchBackMs = 0
+        s.replayingByRollback = false   // a replay now
         s.unconfirmed = nil   // defensive: after a rebase only an ACCEPT, which sets it anew, leads to the ff row
         return .fetch
     }
@@ -777,7 +786,9 @@ public final class DrainEngine: @unchecked Sendable {
                     ring.marker = marker
                     ring.cursorMs = last.ringMs
                     ring.fetchBackMs = s.fetchBackMs
+                    if s.replayingByRollback { ring.replaying = false }
                 }) { return end }
+                s.replayingByRollback = false
             }
             s.hadOkFetch = true
             // Deviation (conservative; reported): `fresh_after_empty` only when the fetch reached the top, i.e.
@@ -817,6 +828,7 @@ public final class DrainEngine: @unchecked Sendable {
         do {
             let state = try deps.state.update(sealing: batches) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                if s.replayingByRollback { ring.replaying = false }
                 without = (ring.lastNewDataMs, ring.lastEvidenceMs, ring.unreachableSuspected && !restOwn)
                 if !ring.replaying, markerFound, restNewData { without = (now, now, false) }
                 ring.marker = marker
@@ -841,6 +853,7 @@ public final class DrainEngine: @unchecked Sendable {
         } catch {
             return .end(.error(reason: "state commit failed"))
         }
+        s.replayingByRollback = false
         if !own.isEmpty { s.ownClockSeen = true }
         s.acceptedAny = true
         s.hadOkFetch = true
@@ -907,8 +920,9 @@ public final class DrainEngine: @unchecked Sendable {
         let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
                                 ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
         // A yielding FINAL never clears `replaying` (amendment 20 section 2, with its known cost; review of
-        // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done.
-        let clearReplaying = s.freshAfterEmpty && entered != .yield
+        // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done. Nor does one after a
+        // rollback that committed no marker past it (round 3 item 10).
+        let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
