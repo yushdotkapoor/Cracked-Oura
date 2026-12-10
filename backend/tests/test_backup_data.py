@@ -713,9 +713,14 @@ def test_a_run_waits_for_the_lock_on_dest(scratch, keys):
     assert len(scratch.archives()) == 1
 
 
-def test_the_pki_copy_waits_while_oura_access_holds_its_lock(scratch, keys):
-    """Audit: oura-access.sh changes pki/ under an exclusive flock on pki/state.lock; a copy halfway is no good."""
+def test_the_pki_check_and_copy_wait_while_oura_access_holds_its_lock(scratch, keys):
+    """
+    Audit: oura-access.sh changes pki/ under an exclusive flock on pki/state.lock, and under sudo its new files are
+    root's until it gives them back, before it lets the lock go. The check of pki/ waits for the lock too, so it
+    neither refuses for a file that is about to be given back nor writes anything while it waits.
+    """
     scratch.good_conf()
+    data_before = _tree(scratch.data)
     fd = os.open(scratch.data / "pki" / "state.lock", os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -723,11 +728,11 @@ def test_the_pki_copy_waits_while_oura_access_holds_its_lock(scratch, keys):
                                 text=True, cwd=scratch.root)
         time.sleep(3)
         waiting = proc.poll() is None
-        archives = scratch.archives() if scratch.dest.exists() else []
+        written = scratch.dest.exists() or _tree(scratch.data) != data_before
     finally:
         os.close(fd)
     out, err = proc.communicate(timeout=600)
-    assert waiting and archives == [], (out, err)
+    assert waiting and not written, (out, err)
     assert proc.returncode == 0, err
     assert len(scratch.archives()) == 1
 
@@ -1249,13 +1254,21 @@ def _damaged_snapshot_index_page(s: Scratch) -> Dict[str, str]:
     return _damaged_snapshot(s)
 
 
-def _pki_lock_never_given_back(s: Scratch) -> Dict[str, str]:
-    """oura-access.sh keeps pki/state.lock past the 60 s wait: the shared flock with that bound fails."""
-    return _stub(s, "flock", 'case " $* " in *" -s -w 60 6 "*) exit 1 ;; esac\n')
+def _pki_lock_never_given_back(s: Scratch, from_call: int = 1) -> Dict[str, str]:
+    """
+    oura-access.sh keeps pki/state.lock past the 60 s wait: the shared flock with that bound fails, from its
+    `from_call`-th call on (the check of pki/ takes it first, the copy second).
+    """
+    count = s.root / "stub-bin" / "pki-lock-calls"
+    return _stub(s, "flock", f'case " $* " in *" -s -w 60 6 "*)\n'
+                             f'  n=$(( $(cat "{count}" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{count}"\n'
+                             f'  [ "$n" -lt {from_call} ] || exit 1 ;;\nesac\n')
 
 
 FAILURE_CASES = {
     "oura-access.sh keeps the pki lock": (_pki_lock_never_given_back, "oura-access.sh has held"),
+    "oura-access.sh takes the pki lock before the copy": (
+        lambda s: _pki_lock_never_given_back(s, from_call=2), "oura-access.sh has held"),
     "damaged database (table page)": (_corrupt_last_page, "SQLite snapshot"),
     "damaged database (index page)": (_corrupt_index_page, "SQLite snapshot"),
     "snapshot fails quick_check (table page)": (_damaged_snapshot, "failed SQLite's quick_check"),

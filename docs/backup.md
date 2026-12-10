@@ -24,8 +24,9 @@ The backup reads `pki/` from `<data dir>/pki` only. `oura-access.sh` keeps it in
 are the same, so `pki/` is in the archive. With another data directory, or a `CRACKED_OURA_PKI_DIR`
 somewhere else, the remote-access files are not in the archive. The backup refuses (and writes nothing)
 if `pki/` or anything in it is a symbolic link, anything but a regular file or directory, or not owned
-by or not readable for you. It copies `pki/` under `oura-access.sh`'s lock (`pki/state.lock`), so it
-waits while that script is changing `pki/`, for up to 60 seconds, and then fails.
+by or not readable for you. It checks and copies `pki/` under `oura-access.sh`'s lock
+(`pki/state.lock`), so it waits while that script is changing `pki/`, for up to 60 seconds, and then
+fails. Under `sudo`, `oura-access.sh` gives what it made back to you before it lets that lock go.
 
 Nothing else from the data directory is archived. In particular these are **not** in it:
 
@@ -320,8 +321,9 @@ An archive older than part of the ring setup needs more. `cli` below is `backend
 backend.src.cli`, run from the checkout. The step numbers are those of
 [ring-live-setup.md](ring-live-setup.md).
 
-- **Made before `ring init-role` (step 4):** every ring request gets 503 `role_not_set`. Run `cli ring
-  init-role live` (never `scratch`).
+- **Made before `ring init-role` (step 4):** every ring request gets 503 `role_not_set`, and `cli ring
+  authorise` refuses: it says the data directory has no instance role and to run `ring init-role live`
+  first. Run `cli ring init-role live` (never `scratch`) before anything below.
 - **Made before `cli ring authorise` (step 5):** uploads get 403 `ring_not_authorised` and the app pauses
   them. Run `cli ring authorise <SERIAL>` again at once, then tap **Try again** on the app's line
   "Uploads to your server are paused". Authorising sets the ring's authorisation time to now, and no
@@ -426,8 +428,8 @@ private half. They check that:
   commits every 100 ms;
 - `DEST` on the data directory's filesystem, or in a btrfs subvolume of it, is warned about (in
   `--check`, the run and the status), and `DEST` on another filesystem is not;
-- `pki/` is copied only while `oura-access.sh` does not hold its lock, and an unreadable entry in it is
-  refused with the `chown` that fixes it;
+- `pki/` is checked and copied only while `oura-access.sh` does not hold its lock, and an unreadable
+  entry in it is refused with the `chown` that fixes it;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
 - each archive is encrypted to the pinned key only: not to another key with the same user id, and not to

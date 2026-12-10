@@ -1994,18 +1994,29 @@ def test_under_sudo_everything_root_leaves_in_the_pki_directory_goes_back_to_the
     devices/revoked, and from then on no backup of the data directory could copy pki/. No test can be root, so
     the chown is logged: every run as root ends with one that gives root's entries to the owner of the
     directory holding the PKI directory (here the sandbox, which is ours). As the owner nothing is given back.
+    A command that changes the PKI directory gives it back while it still holds the state lock, under which
+    backup-data.sh copies it (WP-O review nit 3); install's own EXIT trap gives it back as well (nit 1).
     """
     pki = box.pki("new")
     give_back = f"-R -h --from=0 -- {os.geteuid()}:{os.getegid()} {pki}"
-    log, path = _logging_chown(box)
+    log = box.root / "chown.log"
+    # Each give-back is logged with whether another process could take the state lock at that moment.
+    path = box.stub_path("chown", f'case "$*" in *--from=0*)\n'
+                                  f'  if flock -n -s "{pki / "state.lock"}" true; then held=no; else held=yes; fi\n'
+                                  f'  echo "lock held: $held: $*" >> "{log}" ;;\n'
+                                  f'*) echo "$*" >> "{log}" ;;\nesac\nexec "{CHOWN}" "$@"\n')
     assert box.run("new", "add-device", "iphone", PATH=path).returncode == 0
     assert "--from=0" not in log.read_text()
     root = box.fake_root()  # the same stub directory: now `id -u` says 0 as well
-    for args in (("add-device", "mac"), ("revoke-device", "mac"), ("icon-profile",), ("list",)):
+    for args, changes_pki in ((("add-device", "mac"), True), (("revoke-device", "mac"), True),
+                              (("icon-profile",), True), (("list",), False), (("install",), False)):
         log.unlink(missing_ok=True)
         done = box.run("new", *args, PATH=root)
         assert done.returncode == 0, (args, done.stderr)
-        assert log.read_text().splitlines()[-1] == give_back, args
+        backs = [line for line in log.read_text().splitlines() if "--from=0" in line]
+        assert backs[-1].endswith(f": {give_back}"), args  # the EXIT trap, every run as root
+        if changes_pki:
+            assert backs[0] == f"lock held: yes: {give_back}", (args, backs)
     # A give-back that fails is a warning; the command's own exit code stands.
     path = box.stub_path("chown", f'case "$*" in *--from=0*) exit 1 ;; esac\nexec "{CHOWN}" "$@"\n')
     done = box.run("new", "add-device", "ipad", PATH=path)

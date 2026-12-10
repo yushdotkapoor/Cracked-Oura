@@ -265,6 +265,17 @@ else
     if [[ $dest_source == /dev/* ]] && [ "$dest_source" = "$(fs_source "$DATA_DIR")" ]; then SAME_FS=true; fi
 fi
 
+# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock), and under sudo gives
+# what it made back to the owner before it lets that lock go. A shared lock here (fd 6) keeps the check and the
+# copy below from catching a change halfway. A lock file this user cannot read is left to the check, which
+# names it. The lock file is never created here: without it, nothing locks.
+lock_pki() {
+    [ -f "$PKI_DIR/$PKI_LOCK_NAME" ] && [ -r "$PKI_DIR/$PKI_LOCK_NAME" ] || return 0
+    exec 6<"$PKI_DIR/$PKI_LOCK_NAME" || die "cannot open $PKI_DIR/$PKI_LOCK_NAME."
+    flock -s -w "$PKI_LOCK_WAIT_S" 6 ||
+        die "oura-access.sh has held $PKI_DIR/$PKI_LOCK_NAME for $PKI_LOCK_WAIT_S seconds; no archive was written."
+}
+
 # pki/ is checked before anything is written, so that --check shows what would stop the run: a real directory of
 # regular files and directories, every one owned by and readable for this user. A file that an older
 # `sudo oura-access.sh` left as root's would otherwise stop every backup at the copy.
@@ -272,12 +283,14 @@ PKI_DIR=$DATA_DIR/$PKI_NAME
 if [ -L "$PKI_DIR" ]; then
     refuse "$PKI_DIR is a symbolic link; refusing to follow it."
 elif [ -d "$PKI_DIR" ]; then
+    lock_pki
     odd=$(find "$PKI_DIR" -mindepth 1 ! -type f ! -type d -print -quit 2>/dev/null) || odd=""
     [ -z "$odd" ] || refuse "$odd is not a regular file or directory; refusing to archive it."
     bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
         2>/dev/null) || bad=${bad:-$PKI_DIR}
     [ -z "$bad" ] ||
         refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up; run: sudo chown -R $(id -un): '$PKI_DIR'"
+    exec 6<&-
 elif [ -e "$PKI_DIR" ]; then
     refuse "$PKI_DIR is not a directory."
 fi
@@ -412,14 +425,9 @@ for name in "${LISTED_FILES[@]}"; do
 done
 # Restored without pki/, `oura-access.sh init` would make a new CA, which locks out every device and the ring
 # app's pinned bundle. Its CA private key is safe here: the archive is encrypted to the owner's key.
-# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock); a shared one here keeps
-# the copy from catching a change halfway. The lock file is never created here: without it, nothing locks.
+# Under oura-access.sh's lock (lock_pki, above).
 if [ -d "$PKI_DIR" ]; then
-    if [ -f "$PKI_DIR/$PKI_LOCK_NAME" ]; then
-        exec 6<"$PKI_DIR/$PKI_LOCK_NAME" || die "cannot open $PKI_DIR/$PKI_LOCK_NAME."
-        flock -s -w "$PKI_LOCK_WAIT_S" 6 ||
-            die "oura-access.sh has held $PKI_DIR/$PKI_LOCK_NAME for $PKI_LOCK_WAIT_S seconds; no archive was written."
-    fi
+    lock_pki
     cp -R -p -- "$PKI_DIR" "$WORK/$PKI_NAME" || die "cannot copy $PKI_DIR."
     exec 6<&-
     members+=("$PKI_NAME")

@@ -190,8 +190,11 @@ state_tmp_clear() {
 
 # Design v3: nothing in the data directory may become root's. Under sudo (add-device, revoke-device, init and
 # icon-profile can run so), every file and directory in PKI_DIR that is root's at the end goes to the owner of
-# the directory holding PKI_DIR, as put_in_place does for the state files; root's from an earlier run too. Runs
-# from the EXIT trap, so it must not fail: a failure is a warning.
+# the directory holding PKI_DIR, as put_in_place does for the state files; root's from an earlier run too.
+# A command that changes PKI_DIR gives it back before the state lock goes (backup-data.sh copies PKI_DIR under
+# that lock): those that hold the lock to the end do so in the EXIT trap, which runs before the lock is let go;
+# revoke-device, which lets it go earlier, also calls it first. The EXIT trap is the safety net for every run as
+# root, so this must not fail: a failure is a warning.
 give_pki_back() {
     local owner
     [ "$(id -u)" = 0 ] && [ -d "$PKI_DIR" ] || return 0
@@ -756,6 +759,7 @@ cmd_revoke_device() {
     for f in "$PKI_DIR/devices/$name".*; do
         [ -e "$f" ] && mv "$f" "$PKI_DIR/devices/revoked/$(basename "$f").$(date +%Y%m%d%H%M%S)"
     done
+    give_pki_back || true   # a devices/revoked made under sudo is root's
     state_unlock
 
     # The certificate is off the list before the token is looked at, and whatever happens to the
@@ -796,6 +800,8 @@ cmd_list() {
 # which keeps "no response without a key" intact.
 cmd_icon_profile() {
     load_settings
+    # Held to the end, so a run under sudo gives its new file back before a backup can copy it.
+    state_lock || die "nothing was changed"
     local icon="$SCRIPT_DIR/../../frontend/public/apple-touch-icon.png"
     local out="$PKI_DIR/home-screen-icon.mobileconfig"
     [ -f "$icon" ] || die "icon not found: $icon"
