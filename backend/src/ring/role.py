@@ -2,7 +2,8 @@
 The instance role of a data directory, and the server lock (design A5).
 
 `<data_dir>/instance_role` holds the single word `live` or `scratch`. It is written once and never
-changed by code. A missing file means "no marker"; so does a malformed one, which is logged.
+changed by code. A missing file means "no marker"; so does a malformed one, which is logged once
+until the marker changes (the decode loop reads it every tick).
 
 The data directory is the one holding the database this process opened (`database.BASE_DIR`), so
 the role, the lock and the database can never refer to different directories.
@@ -10,7 +11,9 @@ the role, the lock and the database can never refer to different directories.
 import errno
 import logging
 import os
+import stat
 import tempfile
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -24,6 +27,10 @@ _MAX_MARKER_BYTES = 64
 # Lock files taken by this process, kept referenced so the lock lasts as long as the process even
 # if a caller drops the returned object.
 _held: List[object] = []
+
+# The marker problem last logged, so a marker that stays bad is logged once, not on every read.
+_problem_lock = threading.Lock()
+_logged_problem: Optional[str] = None
 
 
 class RoleError(RuntimeError):
@@ -46,24 +53,54 @@ def read_role() -> Optional[str]:
 
     The marker is valid when, after stripping ASCII whitespace, it is exactly one of the two words (case
     included). A file of more than 64 bytes is malformed even when stripping would leave a valid word.
+    It is opened like devices.read_private opens ring_keys.json (no symbolic link, no waiting on a FIFO, only a
+    regular file; final audit gap-g1-1: a FIFO froze the event loop), but with its own open, which reads at most
+    65 bytes and leaves the mode alone. A problem is logged when it starts or changes, and a recovery once.
     """
     path = _marker_path()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(path, "rb") as f:
-            raw = f.read(_MAX_MARKER_BYTES + 1)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            raw = os.read(fd, _MAX_MARKER_BYTES + 1)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
+        _note(None, None)
         return None
     except OSError as e:
-        logger.warning("The instance role marker could not be read (%s); treated as no marker.",
-                       e.__class__.__name__)
+        _note(f"could not be read ({e.__class__.__name__})", None)
         return None
     if len(raw) <= _MAX_MARKER_BYTES:
         word = raw.strip()  # ASCII whitespace only; the word itself is matched exactly, case included
         for role in ROLES:
             if word == role.encode("ascii"):
+                _note(None, role)
                 return role
-    logger.warning("The instance role marker is malformed; treated as no marker.")
+    _note("is malformed", None)
     return None
+
+
+def _note(problem: Optional[str], role: Optional[str]) -> None:
+    """Logs the marker's problem only when it differs from the one last logged; a recovery is logged once."""
+    global _logged_problem
+    with _problem_lock:
+        if problem == _logged_problem:
+            return
+        _logged_problem = problem
+    if problem is not None:
+        logger.warning("The instance role marker %s; treated as no marker.", problem)
+    else:
+        logger.info("The instance role marker is now %s.", role or "missing")
+
+
+def _reset_for_tests() -> None:
+    """Forgets the problem last logged (the conftest removes the marker itself)."""
+    global _logged_problem
+    with _problem_lock:
+        _logged_problem = None
 
 
 def write_role(role: str) -> None:

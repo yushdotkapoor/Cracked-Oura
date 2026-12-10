@@ -9,6 +9,8 @@
 // link. Every END disconnects (except a skip because the link is another's: a session of the same ring runs,
 // or the wizard holds the gate), then applies `Schedule.afterSession` once.
 
+// Not in the J test build (RING_J_TEST, design v3 J): it can neither pair nor sync.
+#if !RING_J_TEST
 import Foundation
 
 public struct DrainDependencies: Sendable {
@@ -958,3 +960,4 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 }
+#endif

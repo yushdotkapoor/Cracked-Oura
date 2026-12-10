@@ -311,19 +311,22 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
 
 # --- Upload ----------------------------------------------------------------------------------------
 
-def _stored_batch(conn: sqlite3.Connection, batch_id: str) -> Optional[Tuple[int, int, str, int]]:
-    """(id, ring_id, body_sha256, record_count) of the stored batch with this id."""
-    return conn.execute("SELECT id, ring_id, body_sha256, record_count FROM ring_upload_batch WHERE batch_id = ?",
-                        (batch_id,)).fetchone()
+def _stored_batch(conn: sqlite3.Connection, batch_id: str) -> Optional[Tuple[int, int, str, int, int]]:
+    """(id, ring_id, body_sha256, record_count, new_count) of the stored batch with this id."""
+    return conn.execute("SELECT id, ring_id, body_sha256, record_count, new_count FROM ring_upload_batch "
+                        "WHERE batch_id = ?", (batch_id,)).fetchone()
 
 
-def _duplicate_or_conflict(conn: sqlite3.Connection, stored: Tuple[int, int, str, int], ring: Dict[str, Any],
+def _duplicate_or_conflict(conn: sqlite3.Connection, stored: Tuple[int, int, str, int, int], ring: Dict[str, Any],
                            body_sha256: str) -> IngestResult:
-    """A batch id that is already stored: the same bytes are a duplicate, anything else a conflict (A3)."""
-    _, stored_ring_id, stored_sha, record_count = stored
+    """
+    A batch id that is already stored: the same bytes are a duplicate, anything else a conflict (A3). A duplicate
+    answers the stored `new`, so a phone that never got the first 200 still learns the batch added records.
+    """
+    _, stored_ring_id, stored_sha, record_count, new_count = stored
     if stored_sha != body_sha256 or stored_ring_id != ring["id"]:
         raise RingError(409, "batch_conflict")
-    return IngestResult(status="duplicate", received=record_count, new=0, serial=ring["serial"],
+    return IngestResult(status="duplicate", received=record_count, new=new_count, serial=ring["serial"],
                         resume_cursor_ms=_resume_cursor_ms(conn, ring["id"]),
                         records_total=_records_total(conn, ring["id"]))
 

@@ -203,7 +203,8 @@ def _cmd_ring_init_role(args: argparse.Namespace) -> int:
         return _error(str(e))
     except OSError as e:
         return _error(f"The role marker could not be written ({e.__class__.__name__}).")
-    print(f"The data directory {_data_dir()} has the role {args.role}.")
+    print(f"The data directory {_data_dir()} has the role {args.role}. A running server uses it at once and starts "
+          "decoding within a minute; no restart is needed.")
     return 0
 
 
@@ -834,8 +835,8 @@ def _cmd_ring_redecode(args: argparse.Namespace) -> int:
     if not done and not skipped:
         print("No ring is authorised on this server; nothing to decode.")
     for serial, x in done:
-        print(f"Ring {serial}: a re-decode from {_when(x)} is requested and its failed chunks are cleared. The "
-              "server's decode loop runs it.")
+        print(f"Ring {serial}: a re-decode from {_when(x)} is requested and its failed chunks are cleared. A "
+              "running server starts it within a minute; a stopped one when it starts.")
     for serial in skipped:
         print(f"Ring {serial} has no stored upload yet: there is nothing to decode.")
     return 0
@@ -964,6 +965,8 @@ def _ring_lines(ring: Dict[str, Any]) -> List[str]:
         proven = "proven" if key.get("verified") else "not yet proven"
         lines.append(f"  key             fingerprint {key.get('fingerprint')}; {key.get('confirmed_copies', 0)} of 2 "
                      f"copies confirmed (offline copy {offline}); {proven} on the ring")
+    elif key.get("escrowed") is None:  # service.UNKNOWN_KEY_BLOCK: ring_keys.json could not be read
+        lines.append("  key             unknown (key file unreadable)")
     else:
         lines.append("  key             none stored on this server")
     lines += [f"  Warning: {warning}" for warning in _ring_warnings(ring)]
@@ -1017,8 +1020,17 @@ def _cmd_ring_status(_args: argparse.Namespace) -> int:
     except sqlite3.Error as e:
         return _database_error(e, changed=False)
     for line in _status_lines(status) + _device_lines():
-        print(line)
+        print(_printable(line))
     return 0
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _printable(text: str) -> str:
+    """`text` with each C0 or C1 control character and DEL shown as \\xNN, so an attribute a device sent at
+    registration cannot drive the owner's terminal (final audit server-upload-2)."""
+    return _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
 # --- Failed imports kept for retry (amendment 15 D-1 points 6 and 7; amendment 18 W D-1 point 6; WP2b) ----

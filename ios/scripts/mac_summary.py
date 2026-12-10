@@ -4,7 +4,8 @@
 
 Reads the run's steps.tsv, info.tsv and *.log files. MAC_CHECK_SECRETS (environment,
 one per line) holds the words to remove besides the patterns below: user, full and
-host names, the team id. Every line of the summary is redacted: HOME becomes ~, paths
+host names, the team id. Whatever ios/Local.xcconfig sets goes too (the team, the live
+bundle id). Every line of the summary is redacted: HOME becomes ~, paths
 in the repository become relative, other absolute paths keep only their last part,
 and team ids, signing identities, profile names, UUIDs, UDIDs and emails go.
 Python 3.9 (the Command Line Tools' python3): no match statements, no X | Y types.
@@ -16,12 +17,16 @@ import re
 import sys
 from urllib.parse import unquote
 
+# steps.tsv's exit column for a step that did not run: not asked for, or asked for but
+# unable to run here (no Xcode, no team, no simulator), which counts as failed.
+NOT_RUN = ("skipped", "unable")
 MAX_ERRORS = 50
 MAX_WARNINGS = 30
 MAX_TESTS = 30
 MAX_CRASHES = 10
 TAIL = 5
 MAX_LINE = 300
+DETAIL = 6  # indented lines kept after an error that ends in ":"
 
 UUID = re.compile(
     r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"
@@ -49,6 +54,15 @@ QUOTED_NAME = re.compile(r"\b(?:device|profile|network) \"([^\"<]+)\"", re.I)
 DEVICE_STATE = re.compile(
     r"\berror: ?([^\":<>()]{3,64}?) is (?:not available because|busy: )"
 )
+# Signing.xcconfig's neutral bundle id: public, so not redacted.
+PLACEHOLDER_ID = "org.crackedoura.ring"
+XCCONFIG_SETTING = re.compile(r"^\s*\w+(?:\[[^\]]*\])?\s*=\s*(?P<value>.*)$")
+XCCONFIG_INCLUDE = re.compile(r"^\s*#include")
+# A bundle id's first label that is only a domain ending, and names no one.
+DOMAIN_ENDINGS = {
+    "com", "org", "net", "io", "dev", "app", "co", "me", "uk", "de", "fr", "eu", "us",
+    "ca", "au", "nl", "ch", "se", "jp", "info", "biz", "edu",
+}  # fmt: skip
 # A name that is only a product word names no one, and is in every simulator's name.
 PRODUCT_WORDS = {"iphone", "ipad", "mac"}
 # An absolute path (or one under ~) outside the repository; not in a URL.
@@ -56,8 +70,10 @@ ABS_PATH = re.compile(
     r"(?<![\w.~/:\-…])(~?)/(?:[^\s:'\"(),\[\]{}<>]+/)*([^\s:'\"(),\[\]{}<>/]+)"
 )
 
+# At a file's line, or at a file without one (signing: "<project>.xcodeproj: error: …").
 DIAG = re.compile(
-    r"^(?P<loc>[^\s:][^:]*:\d+(?::\d+)?): (?P<kind>error|warning): (?P<msg>.*)$"
+    r"^(?P<loc>[^\s:][^:]*(?::\d+(?::\d+)?|\.[A-Za-z]\w*)): "
+    r"(?P<kind>error|warning): (?P<msg>.*)$"
 )
 GLOBAL = re.compile(
     r"^(?:(?:xcodebuild|ld|clang|swift-build|xcodegen)\S*: )?"
@@ -93,6 +109,79 @@ def secrets():
     # shortcut: words under 3 characters stay (they would erase common text);
     # upgrade if a real name is that short
     return sorted((w for w in found if len(w) >= 3), key=len, reverse=True)
+
+
+def local_values(repo):
+    """Every value ios/Local.xcconfig assigns, and whether it includes another file
+    (whose values are not read: mac-check.sh refuses --device then)."""
+    values, includes = [], False
+    for line in read_lines(os.path.join(repo, "ios", "Local.xcconfig")):
+        if XCCONFIG_INCLUDE.match(line):
+            includes = True
+        m = XCCONFIG_SETTING.match(line.split("//")[0])
+        if m:
+            values.append(m.group("value").strip().rstrip(";").strip())
+    return values, includes
+
+
+def project_words(repo, step_names):
+    """The names the repository shows anyway, lower case and split at dots and the like:
+    project.yml's target and scheme names and its one-word values (the product name, the
+    identifiers, the paths), the Swift sources' names and the step names. Not its
+    comments or sentences, so a company label that is an ordinary word ("Home") stays
+    redacted."""
+    names = list(step_names)
+    for top in ("App/Sources", "RingCore/Sources"):
+        for _, _, files in os.walk(os.path.join(repo, "ios", top)):
+            names += [f[: -len(".swift")] for f in files if f.endswith(".swift")]
+    section = None
+    for line in read_lines(os.path.join(repo, "ios", "project.yml")):
+        text = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if not text:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            section = text.rstrip(":")
+        if section in ("targets", "schemes") and indent == 2 and text.endswith(":"):
+            names.append(text[:-1])  # "OuraRing", "OuraRing (scripted fakes)"
+            continue
+        value = text[2:] if text.startswith("- ") else text
+        if ": " in value:
+            value = value.split(": ", 1)[1]
+        elif value.endswith(":"):
+            continue
+        value = value.strip().strip("\"'")
+        if value and not re.search(r"\s", value):
+            names.append(value)
+    return {w.lower() for w in re.findall(r"[A-Za-z0-9]+", "\n".join(names))}
+
+
+def local_words(repo, step_names=()):
+    """Words to redact for what ios/Local.xcconfig sets. Each value the repository does
+    not show, with and without quotes; for a bundle id also with "-", "_" or " " for its
+    dots, and its labels the repository does not show (a company name: never the first
+    label when it is a domain ending like "com"), alone and joined."""
+    known = project_words(repo, step_names)
+    words = set()
+    for value in local_values(repo)[0]:
+        bare = value.strip("\"'")
+        if not bare or bare == PLACEHOLDER_ID or bare.lower() in known:
+            continue
+        words |= {value, bare}
+        labels = bare.split(".")
+        if len(labels) < 2:
+            continue
+        words |= {sep.join(labels) for sep in "-_ "}
+        private = [
+            label
+            for i, label in enumerate(labels)
+            if label.lower() not in known
+            and not (i == 0 and label.lower() in DOMAIN_ENDINGS)
+        ]
+        words |= set(private)
+        if len(private) > 1:
+            words |= {sep.join(private) for sep in ("", " ", "_", "-")}
+    return {w for w in words if len(w) >= 3}
 
 
 class Redactor:
@@ -172,9 +261,9 @@ def read_tsv(path):
     return [line.split("\t") for line in read_lines(path) if line.strip()]
 
 
-def short(text):
+def short(text, cap=MAX_LINE):
     text = text.strip()
-    return text if len(text) <= MAX_LINE else text[: MAX_LINE - 1] + "…"
+    return text if len(text) <= cap else text[: cap - 1] + "…"
 
 
 def test_name(raw):
@@ -199,7 +288,7 @@ class Run:
         self.tails = {}  # step -> its log's last non-empty lines
 
     def note(self, kind, text, step):
-        key = (kind, short(text))
+        key = (kind, short(text, 2 * MAX_LINE))
         if key not in self.diags:
             self.diags[key] = []
             self.order.append(key)
@@ -216,7 +305,7 @@ class Run:
         failed_here = set()
         issues = set()
         in_failed_commands = False
-        for line in lines:
+        for i, line in enumerate(lines):
             text = line.rstrip()
             stripped = text.strip()
             if stripped == "The following build commands failed:":
@@ -245,22 +334,10 @@ class Run:
                         issues.add(key)
                         self.failed.append((step, name, m.group("loc"), short(msg)))
                 continue
-            m = DIAG.match(stripped)
-            if m:
-                self.note(
-                    m.group("kind"),
-                    "{}: {}: {}".format(
-                        m.group("loc"), m.group("kind"), m.group("msg")
-                    ),
-                    step,
-                )
-                continue
-            m = GLOBAL.match(stripped)
-            if m:
-                self.note(m.group("kind").lower(), stripped, step)
-                continue
-            if LINKER.match(stripped):
-                self.note("error", stripped, step)
+            m = DIAG.match(stripped) or GLOBAL.match(stripped)
+            kind = m.group("kind").lower() if m else "error"
+            if m or LINKER.match(stripped):
+                self.note(kind, with_detail(stripped, lines[i + 1 :]), step)
                 continue
             m = CASE_START.match(stripped)
             if m:
@@ -302,6 +379,25 @@ class Run:
             )
 
 
+def with_detail(text, after):
+    """An error that ends in ":" with the indented lines that follow it, which hold its
+    cause: the undefined symbols, the package that does not resolve, the platform that
+    is not installed."""
+    if not text.endswith(":"):
+        return text
+    detail = []
+    for line in after:
+        if line.strip() and not line[0].isspace():
+            break
+        if line.strip():
+            detail.append(line.strip())
+    return " ".join([text] + detail[:DETAIL])
+
+
+# DEVELOPMENT_TEAM shows as "team=set" or "team=none" ("DEVELOPMENT_TEAM=" is redacted).
+SHOWN = {"DEVELOPMENT_TEAM": "team"}
+
+
 def settings_lines(path):
     """The OuraRing target's settings of interest, per configuration."""
     keys = [
@@ -313,6 +409,7 @@ def settings_lines(path):
         "PRODUCT_BUNDLE_IDENTIFIER",
         "INFOPLIST_FILE",
         "CODE_SIGN_STYLE",
+        "DEVELOPMENT_TEAM",
     ]
     out = []
     target = None
@@ -325,7 +422,9 @@ def settings_lines(path):
                 "- {}: {}".format(
                     config,
                     ", ".join(
-                        "{}={}".format(k, values[k]) for k in keys if k in values
+                        "{}={}".format(SHOWN.get(k, k), values[k])
+                        for k in keys
+                        if k in values
                     ),
                 )
             )
@@ -341,6 +440,8 @@ def settings_lines(path):
         m = re.match(r"^\s+(\w+) = (.*)$", line)
         if m and target and (m.group(1) in keys or m.group(1) == "CONFIGURATION"):
             values[m.group(1)] = m.group(2).strip()
+            if m.group(1) == "DEVELOPMENT_TEAM":  # whether there is one, not which
+                values[m.group(1)] = "set" if values[m.group(1)] else "none"
     flush()
     return out
 
@@ -382,7 +483,10 @@ def plist_lines(repo, results, built_now):
 
 
 def summarize(results, repo):
-    redact = Redactor(repo, os.environ.get("HOME", ""), secrets())
+    steps = read_tsv(os.path.join(results, "steps.tsv"))
+    local = local_words(repo, [row[0] for row in steps])
+    words = sorted(set(secrets()) | local, key=len, reverse=True)
+    redact = Redactor(repo, os.environ.get("HOME", ""), words)
     info = {}
     notes = []
     for row in read_tsv(os.path.join(results, "info.tsv")):
@@ -390,10 +494,14 @@ def summarize(results, repo):
             notes.append(row[1] if len(row) > 1 else "")
         elif len(row) > 1:
             info[row[0]] = row[1].strip()
-    steps = read_tsv(os.path.join(results, "steps.tsv"))
+    if local_values(repo)[1]:
+        notes.append(
+            "ios/Local.xcconfig includes another file, whose values this summary does "
+            "not remove: read it with care, and put the values in ios/Local.xcconfig"
+        )
     run = Run(redact)
     for row in steps:
-        if len(row) >= 2 and row[1] != "skipped":
+        if len(row) >= 2 and row[1] not in NOT_RUN:
             run.scan(row[0], os.path.join(results, row[0] + ".log"))
 
     out = ["# mac-check {}".format(info.get("sha", "?")), ""]
@@ -403,6 +511,7 @@ def summarize(results, repo):
         ("xcodegen", "XcodeGen"),
         ("macos", "macOS"),
         ("git", "Git"),
+        ("signing", "Signing"),
         ("python", "Cross-checks"),
         ("runtimes", "Simulator runtimes"),
     ):
@@ -423,10 +532,13 @@ def summarize(results, repo):
         if code not in ("0", "skipped"):
             failed_steps += 1
         out.append("| {} | {} | {} | {} |".format(name, code, seconds, detail))
+    unable = len([r for r in steps if r[1] == "unable"])
     out.append("")
     out.append(
-        "{} of {} steps failed.".format(
-            failed_steps, len([r for r in steps if r[1] != "skipped"])
+        "{} of {} steps failed{}.".format(
+            failed_steps,
+            len([r for r in steps if r[1] != "skipped"]),
+            " ({} unable to run here)".format(unable) if unable else "",
         )
     )
 
@@ -487,7 +599,7 @@ def summarize(results, repo):
     quiet = [
         row[0]
         for row in steps
-        if len(row) > 1 and row[1] not in ("0", "skipped") and row[0] not in explained
+        if len(row) > 1 and row[1] not in ("0",) + NOT_RUN and row[0] not in explained
     ]
     if quiet:
         out += ["", "## Failed steps without an error line: their logs' last lines"]

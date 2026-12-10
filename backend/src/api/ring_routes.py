@@ -54,7 +54,8 @@ MIN_FREE_BYTES = 3 * 1024 ** 3                   # 507 `disk_low` below this on 
 DAY_S = 86400
 
 _SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
-_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+# shortcut: a method outside this list (a custom one) still gets FastAPI's bare 405; list it here if one matters.
+_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"]
 
 router = APIRouter(prefix=PREFIX, include_in_schema=False)
 

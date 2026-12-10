@@ -2,12 +2,17 @@
 #
 #   brew install xcodegen            # once, on the Mac
 #   cd ios && xcodegen generate
-#   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing \
-#       -destination 'generic/platform=iOS' DEVELOPMENT_TEAM=<team id> build
+#   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing -destination 'generic/platform=iOS' build
 # ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/mac-first-build.md).
 #
-# The team is passed on the command line and is not stored here. The generated project and
+# The team and the live app's bundle id are not stored here: Signing.xcconfig (configFiles) reads them
+# from the owner's untracked Local.xcconfig, and every bundle id below derives from CRACKED_OURA_BUNDLE_ID
+# (a test build for the phone: $(CRACKED_OURA_BUNDLE_ID).jtest). Not set here, or it would override that file.
+# The identifiers inside the app (the background task, Bluetooth restoration, Keychain labels, the
+# .ouraring type) are fixed names that do not follow the bundle id. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
+#
+# A third scheme, "OuraRing (J test)", builds the probe-only J test build (target OuraRingJTest, below).
 #
 # The entry point is WP6c's `@main` type, OuraRingApp in App/Sources/UI/OuraRingApp.swift (SwiftUI),
 # which adopts WP6d's AppDelegate. Not yet built in Xcode: the first build on the Mac is the check.
@@ -20,8 +25,8 @@
 
 name: OuraRing
 
+# No bundleIdPrefix: a target without its own bundle id fails to build instead of getting a made-up one.
 options:
-  bundleIdPrefix: org.crackedoura
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -29,6 +34,10 @@ options:
 packages:
   RingCore:
     path: RingCore
+
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
 
 settings:
   base:
@@ -47,10 +56,24 @@ targets:
       - path: App/Sources
     dependencies:
       - package: RingCore
+    preBuildScripts:
+      # The placeholder on a phone would install a second app beside the live one (docs/mac-first-build.md).
+      - name: Refuse the placeholder bundle id on an iPhone
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        script: |
+          if [ "$PLATFORM_NAME" = iphoneos ] && { [ -z "$CRACKED_OURA_BUNDLE_ID" ] || [ "$CRACKED_OURA_BUNDLE_ID" = org.crackedoura.ring ]; }; then
+            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)"
+            exit 1
+          fi
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)
         PRODUCT_NAME: OuraRing
+        # No "My Mac (Designed for iPhone)" or Vision Pro destination: they build with the iphoneos SDK, so
+        # the guard above lets the live id through, and they would install the app on that device.
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
         # No entitlements: the default Keychain group, and per-file protection needs none.
     info:
       # Written by XcodeGen at generate time.
@@ -85,6 +108,52 @@ targets:
               public.filename-extension:
                 - ouraring
 
+  # The J test build (design v3 J; docs/ring-device-tests.md): probe-only, for the ring while it still holds
+  # the Oura app's key. Xcode passes no compile condition to a Swift package, so this target compiles RingCore's
+  # sources itself, with RING_J_TEST: PairingFlow, DrainEngine and every command outside the J set are left
+  # out, and the guard holds only the J set. It takes three of the app's files and its own page, nothing else:
+  # no key store, no state, no server, no background mode. Its own bundle id, so installing or deleting it
+  # never touches the live app's container.
+  OuraRingJTest:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: RingCore/Sources/RingCore
+      - path: App/Sources/BLETransport.swift
+      - path: App/Sources/SystemClock.swift
+      - path: App/Sources/CryptoKitDigest.swift
+      - path: App/JTest/JTestApp.swift
+    preBuildScripts:
+      # The app's guard, copied as it is: on a phone, the placeholder would make this org.crackedoura.ring.jtest.
+      - name: Refuse the placeholder bundle id on an iPhone
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        script: |
+          if [ "$PLATFORM_NAME" = iphoneos ] && { [ -z "$CRACKED_OURA_BUNDLE_ID" ] || [ "$CRACKED_OURA_BUNDLE_ID" = org.crackedoura.ring ]; }; then
+            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)"
+            exit 1
+          fi
+    settings:
+      base:
+        # The live app's id plus `.jtest`; CRACKED_OURA_BUNDLE_ID and the team come from the project's configFiles.
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).jtest
+        PRODUCT_NAME: OuraRingJTest
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) RING_J_TEST"
+        # As for the app: no "Designed for iPhone" destination on a Mac or a Vision Pro.
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+    info:
+      # Written by XcodeGen at generate time.
+      path: App/JTest/Info.plist
+      properties:
+        CFBundleDisplayName: Ring J test
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
+        NSBluetoothAlwaysUsageDescription: Reads your ring's firmware, serial and status once, for a test.
+
   OuraRingTests:
     type: bundle.unit-test
     platform: iOS
@@ -96,7 +165,7 @@ targets:
       - package: RingCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:
@@ -118,3 +187,10 @@ schemes:
       config: Debug
       commandLineArguments:
         "-scriptedFakes": true
+  # The J test build (target OuraRingJTest; docs/ring-device-tests.md).
+  OuraRing (J test):
+    build:
+      targets:
+        OuraRingJTest: all
+    run:
+      config: Debug

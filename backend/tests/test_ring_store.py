@@ -288,7 +288,7 @@ def test_a_duplicate_batch_writes_nothing(env):
                       battery={"percent": 1, "charging_progress": 0, "charging_recommended": 0, "at_ms": NOW + HOUR},
                       tz_log=[{"at_ms": NOW + 1, "tz": NEW_YORK, "utc_offset_s": -18000}])
     assert first.status == "stored"
-    assert again == store.IngestResult("duplicate", 2, 0, SERIAL, first.resume_cursor_ms, 2)
+    assert again == store.IngestResult("duplicate", 2, 2, SERIAL, first.resume_cursor_ms, 2)   # the stored new
     assert snapshot() == before
 
 

@@ -152,7 +152,7 @@ it refused.
 | (printed, not a check) the server serves the ring of D | the binding above: `run` refuses, and sends nothing more, unless both tokens are D's devices, the server accepts them, and its ring view equals D's database |
 | registration over HTTP answers 200 and is an update | endpoint 3 works with a device token, and a registration never moves an existing start or its registration time |
 | every batch answers 200 | the generator's ORB1 bodies pass the real parser, the size and rate limits and the store, phone and second device alike |
-| re-posting a batch gives "duplicate" | a retried upload (same batch id, same bytes) is answered 200 `duplicate` and stores nothing (`new = 0`) |
+| re-posting a batch gives "duplicate" with its stored count | a retried upload (same batch id, same bytes) is answered 200 `duplicate`, stores nothing, and repeats the `new` of the first answer |
 | a second token posting the same records gives new = 0 | a second device re-uploading every record from cursor 0, in batches of its own, adds no record: the raw store keys records by their identity, not by device or batch |
 | status shows pending | an upload marks the ring for decoding (`decode.pending` in `GET /api/ring/v1/status`) |
 | status then shows last_ok, decode.pending false | the server's decode loop picked the ring up and finished a run that covered every upload (`decode.last_ok_at_ms` after the last upload's `server_time_ms`, `last_error` null). It ticks every 30 s; `run` waits up to 180 s |

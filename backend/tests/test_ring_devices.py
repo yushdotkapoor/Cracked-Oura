@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from backend.src.ring import devices
+from conftest import call_without_blocking, plant_special_file
 
 CERT = "0123456789abcdef0123456789abcdef01234567"
 TOKEN_RE = re.compile(r"cor1_([0-9a-f]{8})_([A-Za-z0-9_-]{43})")
@@ -262,6 +263,29 @@ def test_a_read_error_refuses_that_request_only(scratch, monkeypatch):
     assert devices.verify(token, None) is None
     monkeypatch.setattr(devices, "_read_bytes", real)
     assert devices.verify(token, None) == device_id
+
+
+@pytest.mark.parametrize("kind", ["dangling", "fifo"])
+def test_a_dangling_link_or_fifo_device_file_is_refused_at_once_and_left(scratch, kind):
+    """Final audit gap-g1-1/-2: ring_devices.json is read like ring_keys.json. A dangling symbolic link or a FIFO
+    is refused without waiting (a FIFO froze the event loop), no token verifies, and no write replaces it."""
+    _, token = devices.create_device("phone")
+    plant_special_file(_file(scratch), kind)
+    devices._reset_for_tests()
+    path = str(_file(scratch))
+    assert call_without_blocking(lambda: devices.verify(token, None), path) == ("returned", None)
+    assert call_without_blocking(devices.list_devices, path) == ("raised", devices.DeviceFileError)
+    assert call_without_blocking(lambda: devices.create_device("other"), path) == ("raised", devices.DeviceFileError)
+    st = os.lstat(_file(scratch))
+    assert stat.S_ISLNK(st.st_mode) if kind == "dangling" else stat.S_ISFIFO(st.st_mode)
+    os.remove(_file(scratch))
+
+
+def test_a_deeply_nested_device_file_is_malformed(scratch):
+    _file(scratch).write_text("[" * 100_000 + "]" * 100_000)
+    devices._reset_for_tests()
+    with pytest.raises(devices.DeviceFileError):
+        devices.list_devices()
 
 
 def test_list_devices_reads_through_the_stat_cache(scratch, monkeypatch):
