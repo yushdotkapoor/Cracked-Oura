@@ -1273,10 +1273,11 @@ final class OSLogTests: XCTestCase {
 
     /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
     func testEveryMessageTheAppLogsPassesUnchanged() throws {
-        // Each `.note(<category>, <message>)` in the app's and RingCore's sources: its message is literals
-        // joined by `+`, or a choice `c ? a : b` of them, filled with realistic samples of what it
-        // interpolates. A message of another form, or an interpolation with no samples here, fails with
-        // "add samples for <file:line>", so a package that adds a log call must register it here.
+        // Each call of a method of `Log` (`.note(<category>, <message>)`, with or without space or a line break
+        // before `(`) in the app's and RingCore's sources: its message is literals joined by `+`, or a choice
+        // `c ? a : b` of them, filled with realistic samples of what it interpolates. A message of another
+        // form fails, and an interpolation with no samples here fails with "add samples for <file:line>", so a
+        // package that adds a log call must register it here.
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         var sources: [(name: String, text: [Character])] = []
@@ -1370,15 +1371,31 @@ final class OSLogTests: XCTestCase {
             + reasons.sorted().flatMap { ["latched (\($0))", "error (\($0))"] }
         values["DrainEngine.swift: Self.describe(outcome)"] = drainOutcomes
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
+        // Each method of `Log`, so that a method added to it is read as well.
+        let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
+        let body = try XCTUnwrap(protocols.range(of: "public protocol Log:")).upperBound
+        let methods = protocols[body...].prefix(while: { $0 != "}" }).components(separatedBy: "func ").dropFirst()
+            .map { String($0.prefix(while: { $0 != "(" })) }
+        XCTAssertEqual(methods, ["note"])
         var calls = 0
+        var unsupported: [String] = []
         func read(_ s: [Character], _ name: String) -> [String] {
             var messages: [String] = []
-            for start in s.indices where s[start...].starts(with: ".note(") {
+            for start in s.indices where s[start] == "." {
+                // `.note(` and `.note (`, which Swift reads as a call; and `.note` with `(` on the next line,
+                // which Swift does not compile, read as one too, so that no spelling is skipped.
+                let open = methods.compactMap { method -> Int? in
+                    guard s[(start + 1)...].starts(with: method) else { return nil }
+                    var open = start + 1 + method.count
+                    while open < s.count, s[open].isWhitespace { open += 1 }
+                    return open < s.count && s[open] == "(" ? open : nil
+                }.first
+                guard let open else { continue }
                 let place = "\(name):\(s[..<start].filter { $0 == "\n" }.count + 1)"
-                let open = start + 5, close = groupEnd(s, open)
+                let close = groupEnd(s, open)
                 let arguments = split(s, open + 1 ..< close - 1, at: ",")
                 guard arguments.count == 2, let made = templates(s, arguments[1]) else {
-                    XCTFail("a log call of another form at \(place): \(String(s[start ..< close]))")
+                    unsupported.append("a log call of another form at \(place): \(String(s[start ..< close]))")
                     continue
                 }
                 calls += 1
@@ -1387,18 +1404,25 @@ final class OSLogTests: XCTestCase {
             return messages
         }
         // The reader on the forms the calls take: a choice, literals joined by `+`, a literal inside an
-        // interpolation.
+        // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped);
+        // and a message of another form, which is reported, not skipped.
         let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
-            + #"log.note("ble", "new \(unsampled)")"#
+            + #"log.note("ble", "new \(unsampled)")"# + "\n"
+            + #"log?.note ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + "log?.note\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + #"log?.note("ble", message)"#
         XCTAssertEqual(read(Array(sample), "sample"),
                        durations.map { "in \($0) ms" } + codes.flatMap { code in
                            ["before the store", "with the stored credentials"].map { "x \(code), \($0)" }
                        })
-        XCTAssertEqual(missing, ["add samples for sample:2: unsampled"])
+        XCTAssertEqual(missing, (2 ... 4).map { "add samples for sample:\($0): unsampled" })
+        XCTAssertEqual(unsupported, [#"a log call of another form at sample:6: .note("ble", message)"#])
         calls = 0
         missing = []
+        unsupported = []
         let messages = sources.flatMap { read($0.text, $0.name) }
         XCTAssertEqual(missing, [], "\(missing.count) interpolations without samples")
+        XCTAssertEqual(unsupported, [])
         // On the tree merged with main at 8409f86 (WP5b, WP5c, WP6b, WP6d), 100 calls give 27,091 messages.
         // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
         // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
