@@ -207,9 +207,16 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     /// When a Retry-After holds the server of the last pass, the time it ends.
     public var heldUntilMs: UInt64? {
         lock.withLock {
-            guard let lastServer, let until = holds[lastServer], clock.nowMs() < until else { return nil }
+            guard let lastServer, let until = holds[lastServer], Self.stillHolds(until, nowMs: clock.nowMs())
+            else { return nil }
             return until
         }
+    }
+
+    /// A hold still to come and at most the longest Retry-After away; one further ahead was set before the
+    /// clock moved back and has expired (as m-D8 treats `next_attempt_ms`).
+    private static func stillHolds(_ until: UInt64, nowMs now: UInt64) -> Bool {
+        until > now && until - now <= UInt64(RetryAfter.maxSeconds) * 1000
     }
 
     // MARK: BatchSink
@@ -282,7 +289,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
                 _lastStop = nil
             }
             let now = clock.nowMs()
-            holds = holds.filter { $0.value > now }
+            holds = holds.filter { Self.stillHolds($0.value, nowMs: now) }
             guard let until = holds[server.id] else { return nil }
             return until
         }
