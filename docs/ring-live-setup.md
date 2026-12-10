@@ -205,8 +205,10 @@ as the app sends no server name for one and the certificates name DNS names only
   ask. The way out the message names, `init` with a DNS name and a new `CRACKED_OURA_PKI_DIR`, starts
   remote access over: a new CA, so every device's certificate is issued again (`add-device`) and
   imported again; that variable set on every later run of the script; step 7's `install` again; and
-  the router's port forward checked against the port `list` then prints. A `pki/` outside the data
-  directory is not in the backup ([backup.md](backup.md)).
+  the router's port forward checked against the port `list` then prints. Step 7 then needs the
+  variable on the `sudo` line itself, `sudo CRACKED_OURA_PKI_DIR=<that directory>
+  deploy/remote-access/oura-access.sh install`, as `sudo` drops an exported one. Only
+  `<data dir>/pki` is in the backup ([backup.md](backup.md)), so a `pki/` anywhere else is not.
 
 Then, **not** with `sudo`:
 
@@ -282,10 +284,10 @@ The server is Linux, so it can't AirDrop. Copy the bundle to the Mac over ssh, A
 then delete every copy. The bundle holds the app's device token in clear, and its certificate is
 protected only by the password.
 
-On the Mac, in Terminal:
+On the Mac, in Terminal. The folder is not in Desktop or Documents, which may sync to iCloud:
 
 ```sh
-mkdir -m 700 ~/oura-bundle       # not in Desktop or Documents: those may sync to iCloud
+mkdir -m 700 ~/oura-bundle
 scp '<server>:/tmp/oura-app-bundle.<random>/<name>.ouraring' ~/oura-bundle/
 open ~/oura-bundle
 ```
@@ -395,7 +397,10 @@ A stop page shows the reason and buttons: **Retry**, and where they are safe, **
 **Abandon this pairing**. The app offers only what is safe at that point: Start over goes back to R5 or
 to R2, and Abandon closes the wizard, which it allows only while none of our key can have reached the
 ring. Read the page's text first: it says what happened and what to do. What a stop means depends on
-where it happens:
+where it happens. The pages never show the step names, but two things on a stop tell the cases apart: a
+stop that says "do not use Forget This Device" is the case "From the first time the wizard reaches R9"
+below; a stop that offers **Abandon this pairing** is one of the two cases before it, or the
+refused-outright stop of that case.
 
 - **Before R2's Done** (P1 to R2, including "The ring was not reset. Nothing has been changed."): the
   ring is untouched and still the Oura app's. Fix what the page names, then tap **Retry**. The usual
@@ -418,7 +423,7 @@ where it happens:
   in the Oura app and do not use Forget This Device.** Put the ring on its charger next to the phone and
   tap **Retry**, or **Start over** where the page offers it. These stops offer no **Abandon this
   pairing**, except one: "The ring refused this app's key, so the key is not on the ring." There the
-  ring refused every install outright, so none of our key is on it, and the page gives two choices:
+  ring refused every install outright, so none of our key is on it, and its text gives two choices:
   tap **Start over** to send the key again, or tap **Abandon this pairing** and set the ring up again
   with the Oura app. Abandon there means: turn the Oura app's Bluetooth access back on (Settings >
   Privacy & Security > Bluetooth > **Oura**) and set the ring up in the Oura app; the start page says
@@ -466,12 +471,12 @@ the ring's key and its registration.
 
 Then test a restore of this archive on the Mac, with the key lines: "Test a restore" in
 [backup.md](backup.md). Write down the fingerprint on the `key` line that `ring status` printed above
-(`key             fingerprint <16 hex characters>; …`). **Pass:** that `key` line ends with `proven on
-the ring`; the restore prints `both succeeded` and `ok`; and the Python line prints `<SERIAL> <that
-fingerprint>` (and `show-key`, if you run it, the same fingerprint and the key of your written copy).
-If `ring_keys.json` is missing, the serial is not printed, or the fingerprint differs, the archives do
-not hold the ring's key: stop and ask, and send only the lines of the restore block, never `show-key`'s
-output: it is the key in clear.
+(`key             fingerprint <16 hex characters>; …`). **Pass:** that `key` line ends with `; proven on
+the ring` (not `not yet proven on the ring`); the restore prints `both succeeded` and `ok`; and the
+Python line prints `<SERIAL> <that fingerprint>` (and `show-key`, if you run it, the same fingerprint
+and the key of your written copy). If `ring_keys.json` is missing, the serial is not printed, or the
+fingerprint differs, the archives do not hold the ring's key: stop and ask, and send only the lines of
+the restore block, never `show-key`'s output: it is the key in clear.
 
 **From now on, until the app can take the ring over again (WP-R), never** (the details are in
 [mac-first-build.md](mac-first-build.md), "Keep the app, its team and its bundle id"):

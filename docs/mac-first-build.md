@@ -33,7 +33,10 @@ should surface every problem at once.
 >   **Erase All Content and Settings**. Each of them drops the phone's Bluetooth pairings, as
 >   Forget This Device does, so the phone loses the ring in the same way. **Never try any of them
 >   on this phone** to see whether the pairing survives: if it does not, there is no way back;
-> - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again.
+> - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again;
+> - **give the Oura app Bluetooth access again** (Settings > Privacy & Security > Bluetooth >
+>   **Oura** stays off; on a new install of the Oura app, tap **Don't Allow**): with it, the Oura
+>   app could replace the ring's key with its own.
 >
 > Also don't force-quit the app (swipe it away in the app switcher): that does not lock you out, but
 > iOS stops waking it for the ring, so it stops syncing until you open it again.

@@ -309,9 +309,8 @@ curl -s --noproxy '*' -H "Authorization: Bearer $REHEARSAL_TOKEN" http://127.0.0
 
 **Compare.** Stop the servers and run `prepare` on each of the three directories (not on
 `/tmp/ring-scratch-clean`). Its `ring rows before the import` and `all rows before the import` lines must be
-equal for all three. (Each `prepare` then also does the
-re-import check. Compare before you do the re-import check on any one of them: the re-import changes its export
-rows.)
+equal for all three. (Each `prepare` then also does the re-import check. Compare before you do the re-import
+check on any one of them: the re-import changes its export rows.)
 
 ## Not covered here
 
