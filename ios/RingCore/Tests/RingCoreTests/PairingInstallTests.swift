@@ -224,7 +224,7 @@ final class PairingInstallTests: XCTestCase {
     // MARK: A refused install
 
     /// A 0x25 frame with a status other than 00, or `2f 02 2f xx`, is a refusal: `install_state` "refused", no
-    /// authentication, then or after a relaunch.
+    /// authentication, then or after a relaunch. The only install, refused outright: wizard-1's stop.
     func testARefusedInstallStopsWithNoAuthenticationAlsoAfterARelaunch() {
         let cases: [(String, WizRing.InstallMode)] = [
             ("25 01 01", .status(0x01)),
@@ -235,14 +235,14 @@ final class PairingInstallTests: XCTestCase {
         for (name, mode) in cases {
             let w = PairingWorld()
             w.ring.installMode = { _ in mode }
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop), name)
             XCTAssertEqual(w.wizard?.installState, .refused, name)
             XCTAssertEqual(w.wizard?.installAttempts, 1, name)
             XCTAssertEqual(w.ring.writes.auths, 0, name)
             XCTAssertFalse(w.ring.writes.contains(Frames.nonce), "\(name): no nonce request")
             let calls = w.ring.totalCalls
             w.relaunch()
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): the ring is not touched again")
             XCTAssertNil(w.state.syncLatch, name)
         }

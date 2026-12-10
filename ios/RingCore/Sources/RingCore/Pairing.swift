@@ -31,8 +31,9 @@
 // amendment 28 changes it). While the flag is true a `.keyed` probe at R6 or R8 does not stop: the
 // acknowledgement is inferred and R10 authenticates once, without R7 or R8's server checks; "Start over"
 // leads to R5; a "no" to bond question 1 goes on to R6 (R7 still precedes every install); and no page or
-// stop advises a reset or Forget This Device (§3.2's text replaces such advice); every stop says not to use
-// Forget This Device (`warnedAgainstForget`, audit wizard-2). Only a result 01 or 03
+// stop advises a reset or Forget This Device (§3.2's text replaces such advice), except R9's stop once every
+// install was refused outright (`everyInstallRefused`, audit wizard-1); every stop says not to use Forget This
+// Device (`warnedAgainstForget`, audit wizard-2). Only a result 01 or 03
 // (after the block, or refusing the nonce request) clears the flag; it latches and sets "refused", and Start
 // over then leads to R2.
 //
@@ -148,6 +149,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// Also the resumed page after R10's authentication was refused, which sets "refused" too (gap-g5-1).
     static let refusedCause = "The ring refused the key, at its install or at the authentication that checks it; it probably holds another one. No authentication is attempted until you start over."
     static let refusedText = refusedCause + " " + startOverToR2Text
+    /// R9's refusal stop while `everyInstallRefused` (audit wizard-1, the PA's ruling): no install changed the
+    /// ring, so the reset advice §3.2 forbids is given (`withoutResetAdvice` leaves this text).
+    static let everyInstallRefusedText = "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take."
     static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection. " + noForgetText
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
@@ -411,10 +415,21 @@ public final class PairingFlow: @unchecked Sendable {
     /// No install of this wizard may have reached the ring: none outstanding, none acknowledged, and the flag
     /// (`install_sent_before`, A25 §2 as A28 §4 changes it: only a result 01 or 03, a ring keyed by another
     /// host, clears it) false. A wizard that ever sent an install keeps it until that result, and a Start over
-    /// to R2 then sets the counters to 0 (a1:395).
+    /// to R2 then sets the counters to 0 (a1:395). Or every install of it was refused outright
+    /// (`everyInstallRefused`).
     public static func abandonAllowed(_ w: WizardState) -> Bool {
-        !w.installSentBefore && w.installState == .none && w.installAttempts == 0 && !w.authOk && !w.reconnectOk
+        (!w.installSentBefore && w.installState == .none && w.installAttempts == 0 && !w.authOk && !w.reconnectOk)
+            || everyInstallRefused(w)
     }
+
+    /// Audit wizard-1 (the PA's ruling): after the owner's reset, every install of this wizard was refused
+    /// outright at R9, so none reached the ring (v3 R9: a refusal changes nothing) and Abandon is allowed too.
+    public static func everyInstallRefused(_ w: WizardState) -> Bool {
+        w.ownerResetConfirmed && w.installState == .refused && w.installRefusedOnly && w.installSentBefore
+    }
+
+    /// R9's refusal stop for `w`.
+    static func refusedStopText(_ w: WizardState) -> String { everyInstallRefused(w) ? everyInstallRefusedText : refusedText }
 
     /// The retries of R11 (`PUT key/verified`) and R15 (`PUT rings/{serial}`) for `serial`, at launch and after
     /// every sync session (a1 G1-2, C3-G5, a14 G-1). No ring traffic. Neither runs while a pairing of `serial`
@@ -522,7 +537,7 @@ public final class PairingFlow: @unchecked Sendable {
         guard w.ownerResetConfirmed else { return .r1 }
         switch w.installState {
         case .refused:
-            throw stop(.r9, Self.refusedText)
+            throw stop(.r9, Self.refusedStopText(w))
         case .sent, .unknown:
             return .unknownInstall
         case .acked:
@@ -930,11 +945,13 @@ public final class PairingFlow: @unchecked Sendable {
     private func r9(_ serial: String, _ link: RingLink) async throws -> InstallReply {
         try await show(.r9, "Installing the key.")
         let key = try ringKey(serial, at: .r9)
-        let sentBefore = Self.anInstallWasSent(try wizard(serial, at: .r9))   // read before this install's persist
+        let before = try wizard(serial, at: .r9)   // read before this install's persist
+        let sentBefore = Self.anInstallWasSent(before)
         try updateWizard(serial, at: .r9) { w in
             w.installState = .sent
             w.installAttempts += 1
             w.installSentBefore = true
+            w.installRefusedOnly = false   // until this install is refused outright (wizard-1)
         }
         // Strict: a truncated `25 05 00` is no acknowledgement (ios-protocol-safety-5); unread, the probe decides.
         let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, lenient: false, accept: { frame in
@@ -954,8 +971,11 @@ public final class PairingFlow: @unchecked Sendable {
             return .refusedAfterAnEarlierInstall
         case .frame:
             log.note("pairing", "R9 install refused")
-            try updateWizard(serial, at: .r9) { $0.installState = .refused }
-            throw stop(.r9, Self.refusedText)
+            let w = try updateWizard(serial, at: .r9) { w in
+                w.installState = .refused
+                w.installRefusedOnly = !sentBefore || before.installRefusedOnly
+            }
+            throw stop(.r9, Self.refusedStopText(w))
         case .timeout, .lost:
             unread = nil
         }
@@ -1046,6 +1066,7 @@ public final class PairingFlow: @unchecked Sendable {
             w.probeClass = ProbeClass.keyed.rawValue
             w.installState = .acked
             w.installAckInferred = true
+            w.installRefusedOnly = false   // an acknowledgement, if only inferred (wizard-1)
         }
     }
 
@@ -1514,7 +1535,10 @@ public final class PairingFlow: @unchecked Sendable {
             try state.update { s in
                 s.syncLatch = Pause(reason: reason, atMs: now)
                 if var w = s.wizard, w.serial == serial {
-                    if refuseInstall { w.installState = .refused }
+                    if refuseInstall {
+                        w.installState = .refused
+                        w.installRefusedOnly = false   // R10 ran: an install was acknowledged (wizard-1)
+                    }
                     if let noResult { w.authNoResult = noResult }
                     if clearInstallSentBefore { w.installSentBefore = false }
                     s.wizard = w
@@ -1821,7 +1845,8 @@ public final class PairingFlow: @unchecked Sendable {
     private func withoutResetAdvice(_ text: String) -> String {
         // `noForgetText` forbids Forget This Device: no advice.
         let advice = text.replacingOccurrences(of: Self.noForgetText, with: "")
-        guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: advice.contains) else { return text }
+        guard text != Self.reconnectFailureText, text != Self.everyInstallRefusedText,
+              Self.resetAdvice.contains(where: advice.contains) else { return text }
         guard let s = try? state.read() else { return Self.keepingTheCause(text, advice: Self.flagText) }
         guard s.wizard?.installSentBefore == true else {
             guard s.syncLatch != nil, text.hasSuffix(Self.startOverToR2Text) else { return text }

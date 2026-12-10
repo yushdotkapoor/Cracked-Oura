@@ -35,7 +35,7 @@ final class PairingRecoveryTests: XCTestCase {
     func testStartOverAfterARefusedInstallGoesToR5WhileTheFlagIsTrue() {
         let w = PairingWorld()
         w.ring.installMode = { n in n == 1 ? .status(0x01) : .ack }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop))
         XCTAssertEqual(w.wizard?.installSentBefore, true)
         XCTAssertNoThrow(try w.flow.startOver())
         XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
@@ -200,7 +200,7 @@ final class PairingRecoveryTests: XCTestCase {
     func testStartOverForAnotherSerialIsRefusedAndWritesNothing() throws {
         let w = PairingWorld()
         w.ring.installMode = { n in n == 1 ? .status(0x01) : .ack }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop))
         let before = w.files.contents("/app/state.json")
         XCTAssertNotNil(before)
         XCTAssertThrowsError(try w.flow.startOver(serial: "OTHER0001")) { XCTAssertEqual($0 as? GuardError, .notAllowed) }

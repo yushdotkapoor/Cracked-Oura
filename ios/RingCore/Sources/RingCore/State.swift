@@ -253,6 +253,9 @@ public struct WizardState: Codable, Equatable, Sendable {
     /// An install of this wizard was sent (amendment 25): set with every "sent", cleared only by an
     /// authentication result other than 00; false when the key is absent.
     public var installSentBefore: Bool
+    /// Every install of this wizard was refused outright at R9 (audit wizard-1, the PA's ruling): set false by
+    /// each "sent", restored only by R9's plain refusal, and false when the key is absent.
+    public var installRefusedOnly: Bool
     /// R3 (the Oura app cut off) and R4 (Forget This Device) confirmed since the last R2 (ios-app-flow-2): a
     /// resume asks the first one not confirmed. False when the key is absent (an earlier build's record asks
     /// both again).
@@ -266,7 +269,7 @@ public struct WizardState: Codable, Equatable, Sendable {
                 installState: InstallState, installAttempts: Int, installAckInferred: Bool,
                 authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool,
                 authNoResult: Int = 0, installSentBefore: Bool = false,
-                ouraAppCutOffConfirmed: Bool = false, forgottenConfirmed: Bool = false) {
+                ouraAppCutOffConfirmed: Bool = false, forgottenConfirmed: Bool = false, installRefusedOnly: Bool = false) {
         self.serial = serial
         self.part = part
         self.keySha256 = keySha256
@@ -293,6 +296,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         self.installSentBefore = installSentBefore
         self.ouraAppCutOffConfirmed = ouraAppCutOffConfirmed
         self.forgottenConfirmed = forgottenConfirmed
+        self.installRefusedOnly = installRefusedOnly
     }
 
     enum CodingKeys: String, CodingKey {
@@ -306,9 +310,10 @@ public struct WizardState: Codable, Equatable, Sendable {
         case reconnectOk = "reconnect_ok", bundlingApproved = "bundling_approved"
         case authNoResult = "auth_no_result", installSentBefore = "install_sent_before"
         case ouraAppCutOffConfirmed = "oura_app_cut_off_confirmed", forgottenConfirmed = "forgotten_confirmed"
+        case installRefusedOnly = "install_refused_only"
     }
 
-    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25, ios-app-flow-2)
+    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25, ios-app-flow-2, wizard-1)
     /// default when absent, so a record written by an earlier build still decodes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -338,6 +343,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         installSentBefore = try c.decodeIfPresent(Bool.self, forKey: .installSentBefore) ?? false
         ouraAppCutOffConfirmed = try c.decodeIfPresent(Bool.self, forKey: .ouraAppCutOffConfirmed) ?? false
         forgottenConfirmed = try c.decodeIfPresent(Bool.self, forKey: .forgottenConfirmed) ?? false
+        installRefusedOnly = try c.decodeIfPresent(Bool.self, forKey: .installRefusedOnly) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -368,6 +374,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         try c.encode(installSentBefore, forKey: .installSentBefore)
         try c.encode(ouraAppCutOffConfirmed, forKey: .ouraAppCutOffConfirmed)
         try c.encode(forgottenConfirmed, forKey: .forgottenConfirmed)
+        try c.encode(installRefusedOnly, forKey: .installRefusedOnly)
     }
 }
 

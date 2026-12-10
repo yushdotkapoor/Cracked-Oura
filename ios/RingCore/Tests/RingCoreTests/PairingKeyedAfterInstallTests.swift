@@ -135,14 +135,16 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
     /// `25 01 01` to the first install, and `25 01 02` to a second one: "refused" as before, with no probe after
     /// the refusal and no authentication.
     func testOtherInstallRefusalsAreRefusedWithoutAProbe() {
-        let cases: [(String, (Int) -> WizRing.InstallMode, Int)] = [
-            ("25 01 01 at the first install", { _ in .status(0x01) }, 2),
-            ("25 01 02 at the second install", { $0 == 1 ? .ignore : .status(0x02) }, 4),
+        // The first install refused outright gives wizard-1's stop; after an unanswered one, §3.2's text.
+        let cases: [(String, (Int) -> WizRing.InstallMode, Int, String)] = [
+            ("25 01 01 at the first install", { _ in .status(0x01) }, 2, PairingWorld.everyInstallRefusedStop),
+            ("25 01 02 at the second install", { $0 == 1 ? .ignore : .status(0x02) }, 4,
+             PairingFlow.refusedCause + " " + PairingFlow.flagText),
         ]
-        for (name, mode, probes) in cases {
+        for (name, mode, probes, text) in cases {
             let w = PairingWorld()
             w.ring.installMode = mode
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.wizard?.installState, .refused, name)
             XCTAssertEqual(w.ring.probes, probes, "\(name): none after the refusal")
             XCTAssertEqual(w.ring.auths, 0, name)

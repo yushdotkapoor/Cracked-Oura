@@ -41,9 +41,10 @@ final class PairingRobustnessTests: XCTestCase {
     /// Abandoning is refused once an install of this wizard may have reached the ring: with the flag set,
     /// with an install outstanding, and once acknowledged; and while a run is in flight. Nothing is written.
     func testAbandonIsRefusedOnceAnInstallWasSent() {
-        // Refused by the ring (`25 01 01`): "refused", the flag true.
+        // Refused by the ring (`25 01 02`) after an unanswered install: "refused", the flag true. (Every install
+        // refused outright allows Abandon: PairingEveryInstallRefusedTests.)
         let refused = PairingWorld()
-        refused.ring.installMode = { _ in .status(0x01) }
+        refused.ring.installMode = { $0 == 1 ? .ignore : .status(0x02) }
         guard case .stopped(at: .r9, _) = refused.run() else { return XCTFail() }
         XCTAssertEqual(refused.wizard?.installSentBefore, true)
         assertAbandonRefused(refused)
