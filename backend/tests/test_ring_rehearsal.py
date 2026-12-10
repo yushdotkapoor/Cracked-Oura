@@ -599,6 +599,44 @@ def test_a_data_directory_in_the_live_one_is_refused_by_any_path(tmp_path):
     assert tree(live) == before
 
 
+WATCHED = """
+import runpy, sys
+try:
+    runpy.run_module("backend.src.devtools.ring_rehearsal", run_name="__main__")
+finally:
+    import backend.src.devtools.synthetic_ring  # all `run` imports after the point where it stops here
+    print("database module imported:", "backend.src.database" in sys.modules, file=sys.stderr)
+"""
+
+
+@pytest.mark.parametrize("variable", ["unset", "another directory"])
+def test_the_database_file_is_created_in_the_data_directory_never_under_home(tmp_path, variable):
+    """
+    Importing database.py creates oura_database.db, before prepare can take the lock. It is created in --data-dir,
+    whatever CRACKED_OURA_DATA_DIR said, and never in the default directory of HOME. `run` never imports it.
+    """
+    home, d, other = tmp_path / "home", tmp_path / "scratch", tmp_path / "other"
+    for directory in (home, d, other):
+        directory.mkdir()
+    (d / rr.MARKER_NAME).write_bytes(b"scratch\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CRACKED_OURA_")}
+    env.update(HOME=str(home), CRACKED_OURA_API_TOKEN=API_TOKEN)  # HOME is fake: its default directory is in tmp
+    if variable == "another directory":
+        env["CRACKED_OURA_DATA_DIR"] = str(other)
+
+    def watched(*args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-c", WATCHED, *map(str, args)], cwd=REPO, env=env,
+                              capture_output=True, text=True, timeout=600)
+
+    out = watched("prepare", "--data-dir", d)
+    assert out.returncode == 0 and "database module imported: True" in out.stderr, out.stdout + out.stderr
+    assert (d / "oura_database.db").is_file()
+    out = watched("run", "--data-dir", d, "--url", "http://127.0.0.1:1", "--token", DEVICE_TOKENS[0],
+                  "--second-token", DEVICE_TOKENS[1])
+    assert out.returncode == 2 and "database module imported: False" in out.stderr, out.stdout + out.stderr
+    assert tree(home) == {} and tree(other) == {}  # nothing under $HOME/.local/share/CrackedOura or ~/.cracked_oura
+
+
 HOOKED_PREPARE = """
 import sys
 from pathlib import Path
@@ -725,6 +763,21 @@ def test_a_token_that_is_not_a_device_of_the_data_directory_is_refused_before_an
         out = tool(d, home, "run", "--data-dir", d, "--url", server.url, "--token", pair[0], "--second-token", pair[1])
         assert out.returncode == 2 and f"{option} is not a device of {d}" in out.stderr, out.stdout + out.stderr
     assert server.requests == []
+
+
+def test_device_file_has_follows_the_backends_token_check(prepared, tmp_path):
+    """device_file_has calls devices.py's private _parse_token, _parse_bytes and _entry_accepts: pin their behaviour."""
+    home, d, tokens = prepared
+    assert rr.device_file_has(d, tokens[0]) and rr.device_file_has(d, tokens[1])
+    wrong_secret = tokens[0][:14] + DEVICE_TOKENS[0][14:]  # cor1_ + the device id + _, then another secret
+    for token in (DEVICE_TOKENS[0], wrong_secret, tokens[0][:-1], tokens[0] + "A", "", "cor1_"):
+        assert not rr.device_file_has(d, token)
+    copy = tmp_path / "copy"
+    shutil.copytree(d, copy)
+    assert cli(copy, home, "ring", "revoke-device", "rehearsal").returncode == 0
+    assert not rr.device_file_has(copy, tokens[0]) and rr.device_file_has(copy, tokens[1])
+    (copy / "ring_devices.json").write_text("{")
+    assert not rr.device_file_has(copy, tokens[1])
 
 
 def test_mask_hides_every_credential(monkeypatch):

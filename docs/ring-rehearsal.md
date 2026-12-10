@@ -16,7 +16,9 @@ The tool only works against a scratch instance:
   writes could belong to another directory, the live one included. This is checked before any backend module is
   imported. `--data-dir` itself must be the directory, not a symbolic link to it. The marker and the lock are opened
   with `O_NOFOLLOW`. `prepare` writes the export's zip to a new file in the directory (created with `O_EXCL` and
-  `O_NOFOLLOW`), and removes it after the import.
+  `O_NOFOLLOW`), and removes it after the import. These checks are for a link left there by accident, not for a
+  process that swaps one in while the tool runs: the backend then opens the lock and the database by path
+  (`role.take_server_lock`, `database.py`), a moment after the last check.
 - `prepare` repeats every check after it takes the server lock and again before each write (the import and the
   ring's registration). It holds the lock until it exits.
 - `run` first asks the server at `--url` for its role (`GET /api/ring/v1/status`). It continues only when the answer
@@ -68,7 +70,11 @@ data directory's server lock before it starts, so only one server can run per di
 `backend/src/database.py` fixes the database path when it is first imported. It refuses unless the marker says
 `scratch`. It takes the server lock with `role.take_server_lock()`, so it cannot run while a server uses the
 directory. Then it imports the synthetic export and authorises `SYNTHETIC0001` in-process with
-`store.authorise_ring` (and registers it; see the first point below).
+`store.authorise_ring` (and registers it; see the first point below). Importing `database.py` creates an empty
+`oura_database.db` when there is none, before the lock is taken. It is created in `--data-dir`, whatever
+`CRACKED_OURA_DATA_DIR` said before, and never in the default directory (tested with a fake HOME). The one exception
+is a race again: if the directory vanished after the checks and could not be created again, `paths.py` would fall
+back to `~/.cracked_oura`.
 
 `run` never imports the database module and writes nothing to the database. **`run` proves the server uses
 `--data-dir` or a copy of it**, before it sends anything but the role request:
@@ -82,8 +88,9 @@ directory. Then it imports the synthetic export and authorises `SYNTHETIC0001` i
 
 C and the start alone are the same for every `prepare` on the same UTC day, but tokens are random, so a directory
 prepared on its own is refused at step 2 and gets no batch. A byte copy passes, which is harmless: it is still
-scratch, and a live instance answers role "live" and is refused before any of this. With a copy, the check "the
-uploads are in D" then fails, because the batches went to the copy. A copy that has diverged (other uploads) is
+scratch, and a live instance answers role "live" and is refused before any of this. With a copy, `run` ends with
+exactly one FAIL (12 PASS, 1 FAIL at the default 5 nights): the check "the uploads are in D", because the batches
+went to the copy. A copy that has diverged (other uploads) is
 refused at step 3. It registers the ring
 (`PUT /api/ring/v1/rings/SYNTHETIC0001`) and uploads every batch (`POST /api/ring/v1/batches`) over HTTP. Then it
 prints `PASS` or `FAIL` for each check and a `RESULT:` line, and exits 0 only when every check passed. Exit 2 means
