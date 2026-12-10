@@ -622,7 +622,7 @@ public final class DrainEngine: @unchecked Sendable {
             s.confirming = nil
             if records.contains(where: { RecordKey($0) == c.key }) {
                 // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
-                if let end = persist(s, { $0.ffAtTop = true }) { return end }
+                if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
                 deps.log.note("drain", "ff at the top: the marker's record was delivered again")
             } else if records.isEmpty {
                 if summary.result == 0x00 || summary.result == 0xff {   // ff or nothing: the ff row below, as designed
@@ -661,9 +661,10 @@ public final class DrainEngine: @unchecked Sendable {
                 s.fetchBackMs = s.ring.fetchBackMs
                 // WP-D (critic-far-future-record-cursor-3): this session took the marker from a record that one
                 // fetch delivered and none since. A corrupt last record, under 180 days ahead, also gets ff here,
-                // and learning from it kept `ff_at_top` and later `own_clock_missed` set for good. That fetch is
-                // made once again, without a rebase: EVAL learns if it delivers the record again.
-                if !s.ring.ffAtTop, let u = s.unconfirmed {
+                // and FRESH on it sent a FINAL anchor at its ring_ms, kept the cursor above the data, and set
+                // `ff_at_top` and later `own_clock_missed` for good. That fetch is made once again, without a
+                // rebase, on a ring that learned `ff_at_top` too: EVAL learns if it delivers the record again.
+                if let u = s.unconfirmed {
                     if let yield = yieldToWizard(s) { return yield }
                     s.unconfirmed = nil
                     s.confirming = u

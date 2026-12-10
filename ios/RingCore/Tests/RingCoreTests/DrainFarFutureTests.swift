@@ -239,6 +239,43 @@ final class DrainFarFutureTests: XCTestCase {
             XCTAssertEqual(w.log.count(containing: "rebase: own clock record missing"), 1, label)
         }
     }
+    /// The same on a ring that already learned `ff_at_top` (the review's residual 2). Before, the ff row went
+    /// straight to FRESH on the corrupt marker: FINAL's anchor was at its ring_ms, the cursor stayed above the
+    /// data, and on a ring logging the clock the next session set `own_clock_missed` for good. Now the accepting
+    /// fetch is made again here too, and the drain goes back to the marker before the corrupt record.
+    func testOnARingThatLearnedTheTopACorruptLastRecordIsFetchedAgain() {
+        for logs in [false, true] {
+            let label = "logs \(logs)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.logsClock = { _ in logs }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.setRing { $0.ffAtTop = true }
+            w.pass(Self.hour)
+            ring.add(3, step: Self.step)
+            Self.corrupt(ring, fetch: ring.fetchStarts.count + 1, index: nil) { $0 + 10_000_000_000 }
+            let lines = w.log.lines.count
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(w.log.lines[lines...].filter { $0.contains("ff at the top: the marker's record was not delivered again") }.count, 1, label)
+            XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, "\(label): the anchor is the true top")
+            XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
+            w.pass(Self.hour)
+            ring.add(2, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+            XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+        }
+    }
+
     // MARK: the WP-D review: delta chains, far-past records, the repeat, and an [M 7] ring
 
     /// The reference's physical Ring 5 tail (deciseconds there, ms here): one good record, then six from
