@@ -22,7 +22,10 @@ The tool only works against a scratch instance:
   - the lock, by `role.take_server_lock` (`O_CREAT`);
   - the marker, when the backend reads it again (`role.read_role`);
   - the database and its journals, by `database.py` and SQLite;
-  - the database, by `run`'s read-only view.
+  - the database, by `run`'s read-only view;
+  - the export's zip, read again by path by the import (`sync.ingest_export`);
+  - `last_import_report.json.tmp` and `import_state.json.tmp`, written by the import with `O_CREAT` and `O_TRUNC`
+    before each is renamed into place.
   Only the link scans protect those files. `prepare` scans before the lock, after it, and before each write;
   `run` scans once, at its start.
 - `prepare` repeats every check after it takes the server lock and again before each write (the import and the
@@ -32,8 +35,10 @@ The tool only works against a scratch instance:
 - `run` never follows a redirect. Any 3xx answer stops the tool, so a token goes only to `--url`. `--url` must be
   `http://HOST:PORT` and nothing else: no credentials, path or query.
 - The tool never prints a response body or a request header. From an error it prints only the HTTP status and the
-  server's short error code. As a second safeguard, every line it prints passes through a filter that masks the
-  launch token, both device tokens and anything that looks like a token (`cor1_…`, `Bearer …`) as `***`.
+  server's short error code. A value from a response is printed only as a number or a short word, and as `?` when
+  it holds 8 or more consecutive characters of a credential the tool was given. As a second safeguard, every line
+  it prints, argument errors included, passes through a filter that masks the launch token, both device tokens and
+  anything that looks like a token (`cor1_…`, `Bearer …`) as `***`.
 - There is **no option to post to the live instance**.
 
 Accepted limits, by the project lead's ruling:
@@ -43,6 +48,8 @@ Accepted limits, by the project lead's ruling:
 - Binding check 1 (below) calls private helpers of `backend/src/ring/devices.py` (`_parse_token`, `_parse_bytes`,
   `_entry_accepts`), so that it reuses the backend's own token check. A test fails if their behaviour changes.
 - Bind mounts are not detected. A bind mount is not a link, so the scans cannot see one inside the directory.
+- The default directory is recognised by its exact spelling. On a file system that ignores letter case (macOS by
+  default), a spelling in other case would not be; the tool is meant for the Linux server.
 - Free-text server fields are never printed: not an error's detail, and not the decoder's `last_error`. The tool
   says only that `last_error` is set, so read it from `GET /api/ring/v1/status`.
 
@@ -85,7 +92,7 @@ data directory's server lock before it starts, so only one server can run per di
 `prepare` sets `CRACKED_OURA_DATA_DIR` itself from `--data-dir`, before it imports any backend module, because
 `backend/src/database.py` fixes the database path when it is first imported. It refuses unless the marker says
 `scratch`. It takes the server lock with `role.take_server_lock()`, so it cannot run while a server uses the
-directory. Then it imports the synthetic export and authorises `SYNTHETIC0001` in-process with
+directory (it refuses, exit 2; exit 1 is a FAIL of the re-import check). Then it imports the synthetic export and authorises `SYNTHETIC0001` in-process with
 `store.authorise_ring` (and registers it; see the first point below). Importing `database.py` creates an empty
 `oura_database.db` when there is none, before the lock is taken. It is created in `--data-dir`, whatever
 `CRACKED_OURA_DATA_DIR` said before, and never in the default directory (tested with a fake HOME). The one exception

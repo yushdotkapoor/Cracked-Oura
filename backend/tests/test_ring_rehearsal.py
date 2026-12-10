@@ -7,6 +7,7 @@ subprocess gets CRACKED_OURA_DATA_DIR and HOME set explicitly.
 The end-to-end test takes about two minutes: the decode loop ticks every 30 s.
 """
 import errno
+import fcntl
 import hashlib
 import http.server
 import io
@@ -394,6 +395,17 @@ def test_prepare_is_idempotent_and_refuses_a_ring_it_did_not_register(tmp_path):
         assert ring_rows(other) == before
 
 
+def test_prepare_refuses_with_exit_2_while_the_lock_is_held(tmp_path):
+    """Exit 1 is a FAIL of the re-import check; a server (or tool) holding the lock is a refusal, exit 2."""
+    home, d = tmp_path / "home", tmp_path / "scratch"
+    assert cli(d, home, "ring", "init-role", "scratch").returncode == 0
+    with open(d / "server.lock", "a+b") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # as a running server holds it (role.py)
+        out = tool(d, home, "prepare", "--data-dir", d)
+    assert out.returncode == 2 and "REFUSED: Another Cracked Oura server or tool is using" in out.stderr, out.stderr
+    assert "imported" not in out.stdout
+
+
 # --- the rehearsal, the re-import check and crash safety ---------------------------------------------
 
 NO_TEMPERATURE = "from backend.src.ring import layouts\nfor tag in (0x46, 0x75):\n    del layouts._DECODERS[tag]"
@@ -438,7 +450,7 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
 
     a = servers(base, home).start()
     out = tool(base, home, "prepare", "--data-dir", base)
-    assert out.returncode != 0 and "Another Cracked Oura server or tool is using" in out.stderr
+    assert out.returncode == 2 and "REFUSED: Another Cracked Oura server or tool is using" in out.stderr
     out = tool(base, home, "run", "--data-dir", base, "--url", a.url, *run_args, api_token="wrong")
     assert out.returncode == 2 and "did not report its role (HTTP 401" in out.stderr
 
@@ -789,7 +801,7 @@ def _echo(h):
 
 
 ECHOES = {
-    "role request fails": (_echo, "did not report its role (HTTP 401, ***)"),
+    "role request fails": (_echo, "did not report its role (HTTP 401, ?)"),
     "role is the credential": (lambda h: (200, {}, {"role": h.headers.get("Authorization")}), 'reports role "?"'),
     "ring request fails": (lambda h: (200, {}, {"role": "scratch"}) if h.path.endswith("/status") else _echo(h),
                            "does not accept --token (HTTP 401"),
@@ -836,6 +848,56 @@ def test_device_file_has_follows_the_backends_token_check(prepared, tmp_path):
     assert not rr.device_file_has(copy, tokens[0]) and rr.device_file_has(copy, tokens[1])
     (copy / "ring_devices.json").write_text("{")
     assert not rr.device_file_has(copy, tokens[1])
+
+
+def test_a_piece_of_a_secret_is_never_shown(monkeypatch):
+    """A value holding 8 or more consecutive characters of a credential the tool was given prints as "?"."""
+    launch, device = secrets.token_urlsafe(32), DEVICE_TOKENS[0]
+    monkeypatch.setattr(rr, "_SECRETS", [launch, device])
+    for secret in (launch, device, device.split("_", 2)[2]):
+        for length in (8, 13, 21, 40):
+            for start in (0, 3, len(secret) - length):
+                piece = secret[start:start + length]
+                assert rr._shown(piece) == "?" and rr._shown(f"x{piece[:38]}") == "?", (start, length)
+        assert rr._shown(secret[5:12]) == secret[5:12]  # 7 characters: below the threshold
+    assert rr._shown("scratch") == "scratch" and rr._shown(1764000000000) == "1764000000000"
+
+
+TRUNCATED_ECHOES = {  # (the credential echoed, the slice of it, what the tool prints instead)
+    "launch token [:40] as the role": ("launch", slice(0, 40), 'reports role "?"'),
+    "launch token [3:] as the role": ("launch", slice(3, 43), 'reports role "?"'),
+    "launch token [20:28] as the role": ("launch", slice(20, 28), 'reports role "?"'),
+    "device secret [:40] as the code": ("device", slice(14, 54), "does not accept --token (HTTP 401, ?)"),
+    "device secret [35:] as the code": ("device", slice(49, 57), "does not accept --token (HTTP 401, ?)"),
+}
+
+
+@pytest.mark.parametrize("case", TRUNCATED_ECHOES)
+def test_a_server_echoing_part_of_a_credential_gets_question_marks(prepared, fakes, case):
+    home, d, tokens = prepared
+    which, part, said = TRUNCATED_ECHOES[case]
+    launch = secrets.token_urlsafe(32)
+    if which == "launch":
+        server = fakes(lambda h: (200, {}, {"role": h.headers["Authorization"].split(" ")[-1][part]}))
+    else:
+        server = fakes(lambda h: (200, {}, {"role": "scratch"}) if h.path.endswith("/status") else
+                       (401, {}, {"code": h.headers["Authorization"].split(" ")[-1][part]}))
+    out = tool(d, home, "run", "--data-dir", d, "--url", server.url, "--token", tokens[0], "--second-token", tokens[1],
+               api_token=launch)
+    printed = out.stdout + out.stderr
+    assert out.returncode == 2 and said in printed, printed
+    assert (launch if which == "launch" else tokens[0])[part] not in printed
+
+
+def test_an_argument_error_does_not_print_the_launch_token(tmp_path):
+    """argparse prints its errors before the arguments are known; the launch token comes from the environment."""
+    home, d = tmp_path / "home", tmp_path / "scratch"
+    launch = "fake-launch-token-" + secrets.token_hex(8)
+    for args in (("run", "--data-dir", d, "--url", "http://127.0.0.1:1", "--token", DEVICE_TOKENS[0],
+                  "--second-token", DEVICE_TOKENS[1], "--api-token", launch), ("prepare", "--data-dir", d, launch)):
+        out = tool(d, home, *args, api_token=launch)
+        assert out.returncode == 2 and "unrecognized arguments: " in out.stderr, out.stderr
+        assert launch not in out.stdout + out.stderr and "***" in out.stderr
 
 
 def test_mask_hides_every_credential(monkeypatch):
