@@ -360,6 +360,32 @@ def test_refusals_without_a_scratch_marker_or_on_the_live_path(tmp_path):
     assert out.returncode == 2 and "CRACKED_OURA_API_TOKEN" in out.stderr
 
 
+def test_run_names_a_database_it_cannot_read_instead_of_asking_for_prepare(tmp_path):
+    """
+    Audit gap-g2-4: a server killed while it wrote leaves a hot journal, which `run`'s read-only connection cannot
+    roll back. `run` said "run `prepare` first", which on a prepared copy would import the export again.
+    """
+    home, scratch = tmp_path / "home", tmp_path / "scratch"
+    assert cli(scratch, home, "ring", "init-role", "scratch").returncode == 0
+    db = scratch / "oura_database.db"
+    killed = ("import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('PRAGMA cache_size=1'); "
+              "c.execute('CREATE TABLE ring_device(id)'); c.commit(); c.execute('BEGIN'); "
+              "c.executemany('INSERT INTO ring_device VALUES (?)', [(b'x' * 4000,)] * 200); os.kill(os.getpid(), 9)")
+    assert subprocess.run([sys.executable, "-I", "-c", killed, str(db)]).returncode == -9
+    journal = scratch / "oura_database.db-journal"
+    before = journal.read_bytes()
+    run_args = ("--url", "http://127.0.0.1:1", "--token", "cor1_a", "--second-token", "cor1_b")
+    out = tool(scratch, home, "run", "--data-dir", scratch, *run_args)
+    assert out.returncode == 2 and f"the database of {scratch} cannot be read" in out.stderr, out.stderr
+    assert "prepare" not in out.stderr
+    assert journal.read_bytes() == before  # read-only: the interrupted write is left to the server
+
+    db.unlink()
+    journal.unlink()
+    out = tool(scratch, home, "run", "--data-dir", scratch, *run_args)
+    assert out.returncode == 2 and "run `prepare` first" in out.stderr, out.stderr  # no database: not prepared
+
+
 def test_prepare_is_idempotent_and_refuses_a_ring_it_did_not_register(tmp_path):
     home, first = tmp_path / "home", tmp_path / "first"
     assert cli(first, home, "ring", "init-role", "scratch").returncode == 0

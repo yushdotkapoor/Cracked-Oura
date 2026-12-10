@@ -505,7 +505,9 @@ class Report:
 def local_view(directory: Path) -> Optional[dict]:
     """
     SYNTHETIC0001 as D's own database holds it, opened read-only (`run` writes nothing there): what the server's
-    ring view must report. None when there is no such ring (or no database).
+    ring view must report. None when there is no such ring (or no database). sqlite3.Error when the database cannot
+    be read, which `prepare` would not cure: a hot journal of a server killed while it wrote (audit gap-g2-4), a
+    lock held past the timeout, damage.
     """
     uri = (directory / "oura_database.db").as_uri() + "?mode=ro"
     try:
@@ -518,8 +520,10 @@ def local_view(directory: Path) -> Optional[dict]:
                                    (ring[0],)).fetchone()[0]
             last = conn.execute("SELECT received_at_ms FROM ring_upload_batch WHERE ring_id = ? ORDER BY id DESC "
                                 "LIMIT 1", (ring[0],)).fetchone()
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as e:
+        if e.sqlite_errorname in ("SQLITE_CANTOPEN", "SQLITE_ERROR"):  # no database, or no ring table in it
+            return None
+        raise
     return {"registered_at_ms": ring[1], "cutover_utc_ms": ring[2], "records_total": records,
             "last_upload_ms": last[0] if last else None}
 
@@ -568,7 +572,12 @@ def run(args: argparse.Namespace) -> int:
     # Bound to D, before anything but the role request is sent: (a) both tokens are devices of D's device file,
     # (b) the server accepts them, so its device file holds them too, and (c) it reports D's ring exactly. A byte
     # copy of D passes; a directory prepared on its own (other tokens) does not.
-    local = local_view(directory)
+    try:
+        local = local_view(directory)
+    except sqlite3.Error as e:
+        raise Refused(f"the database of {directory} cannot be read ({e}). If a server was killed while it wrote "
+                      "there, start a server on that directory (docs/ring-rehearsal.md, step 3) and run again: the "
+                      "server's first read rolls the interrupted write back. Nothing was sent.") from None
     if local is None or local["cutover_utc_ms"] is None:
         raise Refused(f"the database of {directory} has no ring {SERIAL} with a start; run `prepare` first. "
                       "Nothing was sent.")
@@ -653,10 +662,13 @@ def run(args: argparse.Namespace) -> int:
                  + (", last_error is set: see GET /api/ring/v1/status)" if done and done["last_error"] else ")"))
 
     status, ring = http.call("GET", f"{RING_API}/rings/{SERIAL}", args.token)
-    after = local_view(directory)
+    try:
+        after, unread = local_view(directory), "no ring"
+    except sqlite3.Error as e:  # the server was killed while it wrote (the doc's kill between batches)
+        after, unread = None, f"its database cannot be read: {e}"
     report.check(status == 200 and after is not None and server_view(ring) == after,
                  f"the uploads are in {directory}: the server's ring view matches its database "
-                 f"({_described(after) if after else 'no ring'})")
+                 f"({_described(after) if after else unread})")
 
     _check_pages(http, api_token, synthetic, args.nights, report)
     passed = sum(report.results)
