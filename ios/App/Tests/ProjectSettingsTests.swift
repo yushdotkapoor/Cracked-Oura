@@ -1,27 +1,34 @@
-// ios/project.yml against the table of design v3 G5 ("Project settings"). XcodeGen and Xcode are not
-// available where these tests also run, so this checks the text of the file, not the generated project.
+// ios/project.yml against the table of design v3 G5 ("Project settings"), and its signing files. XcodeGen
+// and Xcode are not available where these tests also run, so this checks the text of the files, not the
+// generated project.
 
 import Foundation
 import XCTest
 
 final class ProjectSettingsTests: XCTestCase {
-    private func projectLines() throws -> [String] {
-        // ios/App/Tests/ProjectSettingsTests.swift -> ios/project.yml
+    /// The lines of a file in ios/, trimmed, without blank lines and lines starting with `comment`.
+    private func lines(of name: String, comment: String = "#") throws -> [String] {
+        // ios/App/Tests/ProjectSettingsTests.swift -> ios/<name>
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("project.yml")
+            .deletingLastPathComponent().appendingPathComponent(name)
         // Inside a test bundle on a phone the source tree is not there; the check belongs to the build host.
         guard FileManager.default.isReadableFile(atPath: url.path) else {
-            throw XCTSkip("project.yml is not readable here: \(url.path)")
+            throw XCTSkip("\(name) is not readable here: \(url.path)")
         }
         let text = try String(contentsOf: url, encoding: .utf8)
         return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.hasPrefix("#") && !$0.isEmpty }
+            .filter { !$0.hasPrefix(comment) && !$0.isEmpty }
     }
+
+    private func projectLines() throws -> [String] { try lines(of: "project.yml") }
 
     func testSettingsOfTheDesign() throws {
         let lines = try projectLines()
         for expected in [
-            "PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring",
+            "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)",
+            "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests",
+            "Debug: Signing.xcconfig",
+            "Release: Signing.xcconfig",
             "CODE_SIGN_STYLE: Automatic",
             "iOS: \"17.0\"",
             "TARGETED_DEVICE_FAMILY: \"1\"",
@@ -51,7 +58,7 @@ final class ProjectSettingsTests: XCTestCase {
 
     func testNothingTheDesignForbids() throws {
         let lines = try projectLines()
-        // The team is passed on the xcodebuild command line; there are no entitlements; only two background modes.
+        // The team lives in the untracked Local.xcconfig; there are no entitlements; only two background modes.
         XCTAssertFalse(lines.contains { $0.hasPrefix("DEVELOPMENT_TEAM") })
         XCTAssertFalse(lines.contains { $0.lowercased().contains("entitlements:") })
         XCTAssertFalse(lines.contains { $0.contains("CODE_SIGN_IDENTITY") || $0.contains("PROVISIONING_PROFILE") })
@@ -59,5 +66,24 @@ final class ProjectSettingsTests: XCTestCase {
                      "- bluetooth-peripheral", "- external-accessory"]
         XCTAssertFalse(lines.contains { modes.contains($0) })
         XCTAssertFalse(lines.contains { $0.contains("NSAllowsArbitraryLoads") })
+    }
+
+    /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in
+    /// project.yml may set it (project settings beat a project's .xcconfig) or make one up (bundleIdPrefix).
+    func testTheBundleIdAndTeamComeFromLocalXcconfig() throws {
+        let project = try projectLines()
+        XCTAssertFalse(project.contains { $0.hasPrefix("bundleIdPrefix") })
+        XCTAssertFalse(project.contains { $0.hasPrefix("CRACKED_OURA_BUNDLE_ID") })
+        let ids = project.filter { $0.hasPrefix("PRODUCT_BUNDLE_IDENTIFIER") }
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertTrue(ids.allSatisfy { $0.hasPrefix("PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)") }, "\(ids)")
+
+        let placeholder = "org.crackedoura.ring"
+        XCTAssertEqual(try lines(of: "Signing.xcconfig", comment: "//"),
+                       ["CRACKED_OURA_BUNDLE_ID = \(placeholder)", "#include? \"Local.xcconfig\""])
+        // The iPhone guard refuses that same placeholder.
+        XCTAssertTrue(project.contains { $0.contains("[ \"$CRACKED_OURA_BUNDLE_ID\" = \(placeholder) ]") })
+        XCTAssertTrue(project.contains { $0.hasPrefix("if [ \"$PLATFORM_NAME\" = iphoneos ]") })
+        XCTAssertTrue(try lines(of: ".gitignore").contains("Local.xcconfig"))
     }
 }

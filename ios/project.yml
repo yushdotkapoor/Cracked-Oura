@@ -2,11 +2,14 @@
 #
 #   brew install xcodegen            # once, on the Mac
 #   cd ios && xcodegen generate
-#   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing \
-#       -destination 'generic/platform=iOS' DEVELOPMENT_TEAM=<team id> build
+#   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing -destination 'generic/platform=iOS' build
 # ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/mac-first-build.md).
 #
-# The team is passed on the command line and is not stored here. The generated project and
+# The team and the live app's bundle id are not stored here: Signing.xcconfig (configFiles) reads them
+# from the owner's untracked Local.xcconfig, and every bundle id below derives from CRACKED_OURA_BUNDLE_ID
+# (a test build for the phone: $(CRACKED_OURA_BUNDLE_ID).jtest). Not set here, or it would override that file.
+# The identifiers inside the app (the background task, Bluetooth restoration, Keychain labels, the
+# .ouraring type) are fixed names that do not follow the bundle id. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
 #
 # The entry point is WP6c's `@main` type, OuraRingApp in App/Sources/UI/OuraRingApp.swift (SwiftUI),
@@ -20,8 +23,8 @@
 
 name: OuraRing
 
+# No bundleIdPrefix: a target without its own bundle id fails to build instead of getting a made-up one.
 options:
-  bundleIdPrefix: org.crackedoura
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -29,6 +32,10 @@ options:
 packages:
   RingCore:
     path: RingCore
+
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
 
 settings:
   base:
@@ -47,9 +54,19 @@ targets:
       - path: App/Sources
     dependencies:
       - package: RingCore
+    preBuildScripts:
+      # The placeholder on a phone would install a second app beside the live one (docs/mac-first-build.md).
+      - name: Refuse the placeholder bundle id on an iPhone
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        script: |
+          if [ "$PLATFORM_NAME" = iphoneos ] && { [ -z "$CRACKED_OURA_BUNDLE_ID" ] || [ "$CRACKED_OURA_BUNDLE_ID" = org.crackedoura.ring ]; }; then
+            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)"
+            exit 1
+          fi
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)
         PRODUCT_NAME: OuraRing
         # No entitlements: the default Keychain group, and per-file protection needs none.
     info:
@@ -96,7 +113,7 @@ targets:
       - package: RingCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.crackedoura.ring.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:

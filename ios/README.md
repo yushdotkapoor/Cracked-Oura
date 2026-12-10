@@ -12,6 +12,22 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
   so that their logic builds and is tested on Linux; the parts inside
   `#if canImport(CoreBluetooth / Security / os)` compile only with Apple's SDK.
 
+## Never delete the app
+
+> [!CAUTION]
+> After the switch-over (once the app has put its key on the ring), the app's data cannot be
+> rebuilt yet: lose it and the app can never sync that ring again (a way back, WP-R, is
+> planned). Until then **never** delete the app, change its team or bundle id (both are
+> fixed from the first install on the phone), count on a backup restore or a new iPhone,
+> tap Forget This Device for the ring in iOS Settings, or run `cli ring end-ownership`.
+> Install every new build over the app instead, with the same team and bundle id: an update
+> keeps its data and Keychain. The details:
+> [docs/mac-first-build.md](../docs/mac-first-build.md#keep-the-app-its-team-and-its-bundle-id).
+
+The team and the live bundle id live in the gitignored `ios/Local.xcconfig`, which
+`ios/Signing.xcconfig` reads (`DEVELOPMENT_TEAM` and `CRACKED_OURA_BUNDLE_ID`; the
+repository's `org.crackedoura.ring` is for the simulator only).
+
 ## Swift toolchain on the Linux server
 
 A user-level toolchain is installed with swiftly (the official swift.org

@@ -200,7 +200,7 @@ Spec validation error: Target "OuraRing" has a missing source directory \
 REVIEW_STEPS = [(name[: -len(".log")], "1", "3") for name in REVIEW_LOGS]
 
 
-def summarize(results, logs, steps, info):
+def summarize(results, logs, steps, info, repo=REPO):
     for name, text in logs.items():
         with open(os.path.join(results, name), "w", encoding="utf-8") as f:
             f.write(text)
@@ -213,7 +213,7 @@ def summarize(results, logs, steps, info):
         "HOME": HOME,
         "MAC_CHECK_SECRETS": "\n".join(SECRETS),
     }
-    subprocess.run([sys.executable, "-I", SCRIPT, results, REPO], env=env, check=True)
+    subprocess.run([sys.executable, "-I", SCRIPT, results, repo], env=env, check=True)
     with open(os.path.join(results, "summary.md"), encoding="utf-8") as f:
         return f.read()
 
@@ -311,6 +311,102 @@ class MacSummaryTests(unittest.TestCase):
             "| xcode-sim-fakes | 65 | 120 | xcode-sim-fakes.log |", self.summary
         )
         self.assertIn("4 of 7 steps failed.", self.summary)
+
+    def test_a_step_unable_to_run_counts_as_failed(self):
+        steps = STEPS[:3] + [
+            ("xcode-device", "unable", "0", "ios/Local.xcconfig needs both"),
+            ("sim-run", "skipped", "0", "not asked (--sim-run)"),
+        ]
+        with tempfile.TemporaryDirectory() as results:
+            summary = summarize(results, LOGS, steps, INFO)
+        self.assertIn(
+            "| xcode-device | unable | 0 | ios/Local.xcconfig needs both |", summary
+        )
+        self.assertIn("2 of 4 steps failed (1 unable to run here).", summary)
+        self.assertNotIn("- xcode-device:", summary)  # no log to show
+
+    def test_errors_keep_their_cause(self):
+        # As in the critic's runs: errors on the project file (signing), and errors
+        # whose cause is on the indented lines after them.
+        project = REPO + "/ios/OuraRing.xcodeproj"
+        logs = {
+            "xcode-device.log": f"""\
+{project}: error: No profiles for 'org.crackedoura.ring' were found: Xcode couldn't \
+find any iOS App Development provisioning profiles matching 'org.crackedoura.ring'. \
+(in target 'OuraRing' from project 'OuraRing')
+** BUILD FAILED **
+""",
+            "xcode-sim-release.log": """\
+Undefined symbols for architecture arm64:
+  "_OBJC_CLASS_$_BGTaskScheduler", referenced from:
+       in AppDelegate.o
+ld: symbol(s) not found for architecture arm64
+xcodebuild: error: Unable to find a destination matching the provided \
+destination specifier:
+\t\t{ generic:1, platform:iOS Simulator }
+
+\tIneligible destinations for the "OuraRing" scheme:
+\t\t{ platform:iOS, id:dvtdevice-DVTiPhonePlaceholder-iphoneos:placeholder, \
+name:Any iOS Device, error:iOS 26.6 is not installed. }
+""",
+            "xcode-sim-tests.log": f"""\
+xcodebuild: error: Could not resolve package dependencies:
+  package 'ringcore' is using Swift tools version 6.3.0 but the installed version \
+is 6.2.0 in {REPO}/ios/RingCore
+Next line
+""",
+        }
+        steps = [(name[: -len(".log")], "65", "9") for name in logs]
+        with tempfile.TemporaryDirectory() as results:
+            summary = summarize(results, logs, steps, [("sha", "x")])
+        for line in [
+            "- ios/OuraRing.xcodeproj: error: No profiles for 'org.crackedoura.ring' "
+            "were found",
+            'Undefined symbols for architecture arm64: "_OBJC_CLASS_$_BGTaskScheduler",'
+            " referenced from: in AppDelegate.o  [xcode-sim-release]",
+            "the provided destination specifier: { generic:1, platform:iOS Simulator } "
+            'Ineligible destinations for the "OuraRing" scheme:',
+            "error:iOS 26.6 is not installed.",
+            "xcodebuild: error: Could not resolve package dependencies: package "
+            "'ringcore' is using Swift tools version 6.3.0 but the installed version "
+            "is 6.2.0 in ios/RingCore  [xcode-sim-tests]",
+        ]:
+            self.assertIn(line, summary)
+        self.assertNotIn("Next line", summary)  # not indented: not the cause
+        self.assertNotIn("Failed steps without an error line", summary)
+
+    def test_what_local_xcconfig_sets_is_redacted(self):
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, "ios"))
+            with open(os.path.join(repo, "ios", "Local.xcconfig"), "w") as f:
+                f.write(
+                    "// the owner's\nDEVELOPMENT_TEAM = Q1W2E3R4T5 // paid\n"
+                    'CRACKED_OURA_BUNDLE_ID = "com.AcmeFake.CrackedOura"\n'
+                )
+            logs = {
+                "xcode-settings.log": """\
+Build settings for action build and target OuraRing:
+    CONFIGURATION = Debug
+    DEVELOPMENT_TEAM = Q1W2E3R4T5
+    PRODUCT_BUNDLE_IDENTIFIER = com.AcmeFake.CrackedOura
+""",
+                "xcode-device.log": """\
+error: No profiles for 'com.AcmeFake.CrackedOura.tests' were found
+error: the team AcmeFake has no devices; org.crackedoura.ring stays
+""",
+            }
+            steps = [("xcode-settings", "0", "1"), ("xcode-device", "65", "1")]
+            with tempfile.TemporaryDirectory() as results:
+                summary = summarize(results, logs, steps, [("sha", "x")], repo)
+        self.assertNotIn("acmefake", summary.lower())
+        self.assertNotIn("Q1W2E3R4T5", summary)
+        for line in [
+            "- Debug: PRODUCT_BUNDLE_IDENTIFIER=<redacted>, team=set",
+            "error: No profiles for '<redacted>.tests' were found",
+            # The placeholder is public; so is the app's name.
+            "error: the team <redacted> has no devices; org.crackedoura.ring stays",
+        ]:
+            self.assertIn(line, summary)
 
     def test_size_is_capped(self):
         many = {name: text for name, text in LOGS.items()}
@@ -552,6 +648,228 @@ class GuardedTestTests(unittest.TestCase):
             self.assertEqual(rc, 1, out)
             self.assertIn(said, out)
             self.assertNotIn("SWIFT RAN", out)
+
+
+SIM = "6F1A2B3C-4D5E-6F70-8192-A3B4C5D6E7F8"
+# Apple's tools as mac-check.sh calls them; xcodebuild logs its arguments to $STUB_LOG.
+STUBS = {
+    "sw_vers": "#!/bin/sh\necho 15.5\n",
+    "open": "#!/bin/sh\nexit 0\n",
+    "nm": STUB_NM,
+    "xcodegen": '#!/bin/sh\n[ "$1" != --version ] || echo "Version: 2.42.0"\n',
+    "swift": r"""#!/bin/sh
+case $1 in
+--version) echo "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.1)" ;;
+build) mkdir -p .build/debug/P.xctest/Contents/MacOS &&
+    printf '\317\372\355\376 clean' >.build/debug/P.xctest/Contents/MacOS/P ;;
+test) echo "Executed 1 test, with 0 failures (0 unexpected) in 0.1 (0.1) seconds" ;;
+esac
+""",
+    "xcrun": f"""#!/bin/sh
+[ -n "${{STUB_SIM:-}}" ] || exit 0
+case "$*" in
+"simctl list runtimes") echo "iOS 18.2 (18.2 - 22C150) - com.apple.iOS-18-2" ;;
+"simctl list devices available") printf '%s\\n' "-- iOS 18.2 --" \\
+    "    iPhone 16 ({SIM}) (Shutdown)" ;;
+esac
+""",
+    "xcodebuild": r"""#!/bin/sh
+echo "xcodebuild $*" >>"$STUB_LOG"
+if [ -n "${STUB_NO_XCODE:-}" ]; then
+    echo "xcode-select: error: tool 'xcodebuild' requires Xcode" >&2
+    exit 1
+fi
+case "$*" in
+-version) printf 'Xcode 26.6\nBuild version 17F42\n' ;;
+*-showBuildSettings*)
+    config=Release
+    case "$*" in *Debug*) config=Debug ;; esac
+    [ -z "${STUB_DEBUG_FAILS:-}" ] || [ $config = Release ] || exit 65
+    printf '%s\n' "Build settings for action build and target OuraRing:" \
+        "    CONFIGURATION = $config" "    DEVELOPMENT_TEAM = ${STUB_TEAM:-}" \
+        "    PRODUCT_BUNDLE_IDENTIFIER = ${STUB_BUNDLE:-org.crackedoura.ring}" ;;
+*"scripted fakes"*) mkdir -p "$STUB_APP" ;;
+*"generic/platform=iOS -allowProvisioningUpdates"*)
+    echo "error: No profiles for '${STUB_BUNDLE:-}' were found (team ${STUB_TEAM:-})"
+    exit 65 ;;
+esac
+""",
+}
+
+
+class MacCheckRunTests(unittest.TestCase):
+    """mac-check.sh end to end in a scratch repository, with the stub tools above first
+    on PATH (bash as in GuardedTestTests)."""
+
+    def run_check(self, *args, local=None, env_file=None, **stub_env):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = os.path.join(tmp.name, "repo")
+        bins = os.path.join(tmp.name, "bin")
+        files = {os.path.join(bins, name): text for name, text in STUBS.items()}
+        for name in ("mac-check.sh", "mac_summary.py"):
+            with open(os.path.join(HERE, name), encoding="utf-8") as f:
+                files[os.path.join(repo, "ios", "scripts", name)] = f.read()
+        for name, text in (("Local.xcconfig", local), ("Local.env", env_file)):
+            if text is not None:
+                files[os.path.join(repo, "ios", name)] = text
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        for d in ("RingCore", "App"):
+            os.makedirs(os.path.join(repo, "ios", d))
+        env = dict(
+            PATH=bins + os.pathsep + os.environ.get("PATH", ""),
+            HOME=tmp.name,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@example.invalid",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@example.invalid",
+            STUB_LOG=os.path.join(tmp.name, "xcodebuild.log"),
+            STUB_APP=os.path.join(
+                repo,
+                "ios/mac-results/DerivedData/Build/Products",
+                "Debug-iphonesimulator/OuraRing.app",
+            ),
+            **stub_env,
+        )
+        for git in (["init", "-q"], ["add", "ios/scripts"], ["commit", "-qm", "x"]):
+            subprocess.run(["git"] + git, cwd=repo, env=env, check=True)
+        script = os.path.join(repo, "ios", "scripts", "mac-check.sh")
+        run = subprocess.run(
+            ["bash", "-u", script] + list(args),
+            cwd=tmp.name,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        results = os.path.join(repo, "ios", "mac-results")
+        (sha,) = [d for d in os.listdir(results) if d != "DerivedData"]
+
+        def read(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return f.read()
+            except OSError:
+                return ""
+
+        steps = {
+            row[0]: row[1:]
+            for row in (
+                line.split("\t")
+                for line in read(os.path.join(results, sha, "steps.tsv")).splitlines()
+            )
+        }
+        summary = read(os.path.join(results, sha, "summary.md"))
+        return run, steps, summary, read(env["STUB_LOG"])
+
+    def test_a_bare_run_under_set_u_passes(self):
+        run, steps, summary, _ = self.run_check(STUB_SIM="1")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn("unbound", run.stderr)
+        self.assertEqual(
+            [name for name, row in steps.items() if row[0] != "0"],
+            ["xcode-device", "sim-run", "xcode-sim-test"],
+        )
+        self.assertIn("0 of 9 steps failed.", summary)
+        self.assertIn("; 0 failed steps)", run.stdout)
+
+    def test_a_step_asked_for_that_cannot_run_fails_the_run(self):
+        run, steps, summary, _ = self.run_check(
+            "--device", "--sim-run", "--sim-test", STUB_NO_XCODE="1"
+        )
+        self.assertEqual(run.returncode, 1)
+        for name in [
+            "xcode-settings",
+            "xcode-sim-release",
+            "xcode-sim-fakes",
+            "xcode-sim-tests",
+            "xcode-sim-test",
+        ]:
+            self.assertEqual(
+                steps[name][0:3:2], ["unable", "xcodebuild does not run (Xcode)"]
+            )
+        self.assertEqual(steps["xcode-device"][0], "unable")
+        self.assertEqual(steps["sim-run"][0], "skipped")  # xcode-sim-fakes says why
+        self.assertIn("6 of 11 steps failed (6 unable to run here).", summary)
+
+    def test_the_simulator_steps(self):
+        run, steps, _, _ = self.run_check("--sim-run", "--sim-test")
+        self.assertEqual(run.returncode, 1)
+        for name in ["sim-run", "xcode-sim-test"]:
+            self.assertEqual(
+                steps[name][0:3:2],
+                ["unable", "no available iPhone simulator with iOS 17 or later"],
+            )
+        run, steps, _, calls = self.run_check("--sim-test", STUB_SIM="1")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(steps["xcode-sim-test"][0], "0")
+        self.assertIn(
+            f"-configuration Debug -destination platform=iOS Simulator,id={SIM} test\n",
+            calls,
+        )
+
+    def test_the_settings_step_fails_when_debug_fails(self):
+        run, steps, _, _ = self.run_check(STUB_DEBUG_FAILS="1")
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(steps["xcode-settings"][0], "65")
+        self.assertEqual(steps["xcode-sim-release"][0], "0")
+
+    def test_the_device_build_needs_team_and_bundle_id_in_local_xcconfig(self):
+        team, bundle = "Q1W2E3R4T5", "com.acmefake.ring"
+        needs = (
+            "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID"
+        )
+        for local, env_file in [
+            (None, None),
+            (None, f'export DEVELOPMENT_TEAM="{team}"\n'),
+            (f"DEVELOPMENT_TEAM = {team}\n", None),
+            (f"CRACKED_OURA_BUNDLE_ID = {bundle}\n", None),
+            (
+                f"DEVELOPMENT_TEAM = {team}\n"
+                "CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring\n",
+                None,
+            ),
+            (f"DEVELOPMENT_TEAM = ABC\nCRACKED_OURA_BUNDLE_ID = {bundle}\n", None),
+        ]:
+            run, steps, summary, calls = self.run_check(
+                "--device", local=local, env_file=env_file
+            )
+            shown = run.stdout + run.stderr + summary
+            self.assertEqual(run.returncode, 1, local)
+            self.assertEqual(steps["xcode-device"][0], "unable", local)
+            self.assertIn(needs, steps["xcode-device"][2])
+            self.assertNotIn("-allowProvisioningUpdates", calls)
+            self.assertNotIn(team, shown)
+            self.assertNotIn("acmefake", shown)
+            if env_file:
+                self.assertIn("Xcode does not read ios/Local.env", run.stdout)
+
+    def test_the_device_build_takes_local_xcconfig_and_never_shows_it(self):
+        team, bundle = "Q1W2E3R4T5", "com.acmefake.ring"
+        local = (
+            f"DEVELOPMENT_TEAM = {team} // the paid team\n"
+            f"CRACKED_OURA_BUNDLE_ID = {bundle}\n"
+        )
+        run, steps, summary, calls = self.run_check(
+            "--device", local=local, STUB_TEAM=team, STUB_BUNDLE=bundle
+        )
+        self.assertEqual(steps["xcode-device"][0], "65")
+        (device,) = [c for c in calls.splitlines() if "ProvisioningUpdates" in c]
+        self.assertTrue(device.endswith(" -allowProvisioningUpdates build"), device)
+        self.assertNotIn("DEVELOPMENT_TEAM", device)  # Xcode reads Local.xcconfig
+        for shown in (run.stdout, run.stderr, summary):
+            self.assertNotIn(team, shown)
+            self.assertNotIn("acmefake", shown.lower())
+        for line in [
+            "- Signing: ios/Local.xcconfig: a team and a bundle id (neither shown)",
+            "- Debug: PRODUCT_BUNDLE_IDENTIFIER=<redacted>, team=set",
+            "error: No profiles for '<redacted>' were found",
+        ]:
+            self.assertIn(line, summary)
 
 
 if __name__ == "__main__":
