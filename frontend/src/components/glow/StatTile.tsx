@@ -26,17 +26,19 @@ export interface StatTileProps {
     accent?: string;
     onClick?: () => void;
     className?: string;
+    /** Added to a clickable tile's accessible name, which replaces the tile's own text for screen readers. */
+    description?: string;
 }
 
 /** A single metric on glass: label, big tabular number + unit, delta chip, optional sparkline. */
-export function StatTile({ label, value, unit, delta, sparkline, accent, onClick, className }: StatTileProps) {
+export function StatTile({ label, value, unit, delta, sparkline, accent, onClick, className, description }: StatTileProps) {
     const empty = value == null || value === '';
     const display = empty ? '–' : typeof value === 'number' ? value.toLocaleString() : value;
 
     return (
         <GlassCard
             onClick={onClick ? () => onClick() : undefined}
-            aria-label={onClick ? `${label}: ${empty ? 'no data' : `${display}${unit ? ` ${unit}` : ''}`}` : undefined}
+            aria-label={onClick ? `${label}: ${empty ? 'no data' : `${display}${unit ? ` ${unit}` : ''}`}${description ? `. ${description}` : ''}` : undefined}
             className={cn('flex min-h-[112px] flex-col gap-2 overflow-hidden p-4', className)}
             style={accent ? ({ '--glow-color': accent } as CSSProperties) : undefined}
         >
