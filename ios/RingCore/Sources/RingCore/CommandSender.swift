@@ -57,17 +57,18 @@ public final class CommandSender: @unchecked Sendable {
         try await transport.write(bytes)
     }
 
-    /// Sends `command`, then waits up to `timeoutMs` for a frame for which `accept` is true. Notifications
-    /// received before the write are dropped; frames that `accept` refuses are dropped. A notification is
-    /// split leniently, which the frame parser never applies to a 0x2f notification (G2). Throws
-    /// `GuardError.notAllowed`, `LinkError.timeout`, `LinkError.linkLost` (also when the write throws) or
-    /// `LinkError.notConnected`.
-    public func request(_ command: Command, context: SendContext, timeoutMs: UInt64,
+    /// Sends `command`, then waits up to `timeoutMs` after the write returned for a frame for which `accept`
+    /// is true. Notifications received before the write are dropped; frames that `accept` refuses are dropped.
+    /// A notification is split leniently unless `lenient` is false, and the frame parser never applies that to
+    /// a 0x2f notification (G2). Throws `GuardError.notAllowed`, `LinkError.timeout`, `LinkError.linkLost`
+    /// (also when the write throws) or `LinkError.notConnected`.
+    ///
+    /// The wait starts once the write returned (ios-protocol-safety-3): a write with response that iOS holds
+    /// while the owner reads its pairing prompt (R5's first write) does not use up the reply's time.
+    public func request(_ command: Command, context: SendContext, timeoutMs: UInt64, lenient: Bool = true,
                         accept: @Sendable (Frame) -> Bool) async throws -> Frame {
         guard let link else { throw LinkError.notConnected }
         link.dropNotifications()
-        let timer = link.arm(afterMs: timeoutMs)
-        defer { link.disarm(timer) }
         do {
             try await send(command, context: context)
         } catch let error as GuardError {
@@ -75,10 +76,12 @@ public final class CommandSender: @unchecked Sendable {
         } catch {
             throw LinkError.linkLost
         }
+        let timer = link.arm(afterMs: timeoutMs)
+        defer { link.disarm(timer) }
         while true {
             switch await link.next() {
             case .notification(let bytes):
-                guard let frames = try? FrameParser.parse(bytes, lenient: true) else { continue }
+                guard let frames = try? FrameParser.parse(bytes, lenient: lenient) else { continue }
                 if let frame = frames.first(where: accept) { return frame }
             case .timeout(let id) where id == timer:
                 throw LinkError.timeout
@@ -129,6 +132,8 @@ final class RingLink: @unchecked Sendable {
     private var ended = false
     private var streamFinished = false
     private var connectSucceeded = false
+    /// `connect()` threw an error that says Bluetooth is off or not allowed (`BluetoothStateError`).
+    private var bluetoothOff = false
     /// When the ticker will next wake, and the continuation that wakes it sooner.
     private var plannedWake: UInt64 = .max
     private var wake: CheckedContinuation<Void, Never>?
@@ -141,7 +146,8 @@ final class RingLink: @unchecked Sendable {
     /// The outcome of opening a connection.
     enum Opened<T: Sendable>: Sendable {
         case ran(T)
-        case connectFailed
+        /// `bluetoothOff`: `connect()` threw a `BluetoothStateError` that says Bluetooth is unavailable.
+        case connectFailed(bluetoothOff: Bool)
         case connectTimedOut
     }
 
@@ -160,6 +166,8 @@ final class RingLink: @unchecked Sendable {
                     link.lock.withLock { link.connectSucceeded = true }
                     link.post(.connected)
                 } catch {
+                    let off = (error as? BluetoothStateError)?.bluetoothUnavailable == true
+                    link.lock.withLock { link.bluetoothOff = off }
                     link.post(.connectFailed)
                 }
             }
@@ -180,11 +188,11 @@ final class RingLink: @unchecked Sendable {
                     sender?.link = nil
                     opened = .ran(result)
                 case .connectFailed:
-                    opened = .connectFailed
+                    opened = .connectFailed(bluetoothOff: link.lock.withLock { link.bluetoothOff })
                 case .timeout(let id) where id == connectTimer:
                     opened = .connectTimedOut
                 case .lost:
-                    opened = .connectFailed   // only when the caller's task was cancelled
+                    opened = .connectFailed(bluetoothOff: false)   // only when the caller's task was cancelled
                 default:
                     continue
                 }

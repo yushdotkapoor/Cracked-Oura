@@ -21,9 +21,13 @@ final class UIAppScreensTests: XCTestCase {
         let keychain: KeychainStore
         let services: AppServices
         let screens: AppScreens
+        /// The app's notification permission requests (`askPermissions`).
+        let permissionAsks = Counter()
 
-        /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed).
+        /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed). `server`:
+        /// the wizard's server in place of the credentials' (AppScreens' `server`).
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
+             server: ServerAPI? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30]))) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
@@ -35,7 +39,8 @@ final class UIAppScreensTests: XCTestCase {
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
                 central: BLECentral(driver: driver), runTime: { {} }))
-            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []))
+            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
+                                 server: server, askPermissions: { [permissionAsks] in permissionAsks.add() })
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }
@@ -70,6 +75,21 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(w.screens.wizard.runsStarted, 0, "a retry is not a run")
     }
 
+    /// ios-app-flow-3, m-D10: P5's page makes the Bluetooth central (iOS asks for Bluetooth then, before the
+    /// reset) and asks for the notification permission; an earlier page does neither.
+    func testP5PreparesTheCentralAndAsksForTheNotificationPermission() async throws {
+        let w = try World()
+        await w.screens.prompt.show(step: .p4, message: "")
+        XCTAssertEqual(w.driver.prepares, 0)
+        XCTAssertEqual(w.permissionAsks.value, 0)
+        let p5 = Task { await w.screens.prompt.show(step: .p5, message: "") }   // P5 waits for the owner
+        await waitUntil("P5 is up") { w.screens.prompt.lastShown?.step == .p5 }
+        XCTAssertEqual(w.driver.prepares, 1)
+        XCTAssertEqual(w.permissionAsks.value, 1)
+        p5.cancel()
+        await p5.value
+    }
+
     /// A28 §7.11 through the real coordinator: leaving the waiting page re-checks the arming once, which
     /// arms the due ring the wait held back.
     func testLeavingTheSyncWaitRechecksTheCoordinatorsArming() async throws {
@@ -88,6 +108,46 @@ final class UIAppScreensTests: XCTestCase {
         w.services.gate.endSession(serial: "OTHER")
         w.services.links.cancel(serial: serial)
     }
+
+    #if DEBUG   // UIServer and WizardWorld's owner are the debug build's scripted fakes
+    /// WP-P B through the app's wiring: with Parts as AppDelegate builds them (the shipped KEYED_PROBE_REPLY)
+    /// and AppScreens' flow, a fresh serial passes P1-P5 (phone and server) and stops before R1, with no
+    /// Bluetooth connect and no write.
+    func testTheShippedKeyedProbeReplyStopsAFreshWizardBeforeTheReset() async throws {
+        try XCTSkipIf(KEYED_PROBE_REPLY == .refused, "a build that pairs: nothing to stop")
+        let fresh = "RING0009"
+        let server = UIServer(clock: SystemClock())
+        server.rings[fresh] = RingInfo(serial: fresh, state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
+                                       keyEscrowed: false, keyFingerprint: nil, keyVerified: false, confirmedCopies: 0)
+        server.backupLastOkMs = UIAppScreensTests.start
+        let w = try World(server: server)
+        XCTAssertEqual(w.services.parts.keyedProbeReply, KEYED_PROBE_REPLY)
+        let model = w.screens.wizard
+        let run = Task { await model.start(serial: fresh) }
+        var groups: [String] = [], answered: Int?
+        while true {
+            let last = answered
+            await waitUntil("a new question or the run's end") {
+                let page = model.page
+                return page.kind == .question ? page.questionId != last : [.stopped, .latched, .finished].contains(page.kind)
+            }
+            let page = model.page
+            guard page.kind == .question, let step = page.step, [.p1, .p2, .p3, .p4, .p5].contains(step) else { break }
+            if case .keyGroups(let shown) = page.entry { groups = shown }
+            let (action, text) = WizardWorld.defaultAnswer(page, groups: groups) ?? (.yes, "")
+            answered = page.questionId
+            await model.perform(try XCTUnwrap(page.button(action)), text: text)
+        }
+        run.cancel()
+        await run.value
+        XCTAssertEqual(model.page.kind, .stopped)
+        XCTAssertEqual(model.page.step, .r1)
+        XCTAssertEqual(model.page.text, PairingFlow.keyedProbeNotRefusedText)
+        XCTAssertEqual(w.driver.prepares, 1, "P5's page was up")
+        XCTAssertEqual(w.driver.starts.count, 0, "no connect")
+        XCTAssertEqual(w.driver.writes.count, 0, "no write")
+    }
+    #endif
 
     /// The launch finishes an interrupted import with the held bundle; with none interrupted the bundle stays.
     /// A real interrupted import's completion deletes the bundle it holds (review item 13, M21).
@@ -142,6 +202,47 @@ final class UIAppScreensTests: XCTestCase {
         }
         let recorded = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
         XCTAssertEqual(recorded.peripheralId(), BackgroundLinksTests.ringA, "the wizard's record")
+    }
+
+    /// WP-P review, fix 1: R5's "no" clears the wizard's identifier. The next flow scans, and when the scan
+    /// finds the same ring its transport becomes the ring's (before: `ringHasTransport` on every Retry, as the
+    /// earlier flow's idle link kept the old transport). A link with a pending connect is never let go.
+    func testAfterTheIdentifierIsClearedTheScanFindsTheSameRingAgain() async throws {
+        let w = try World()
+        let ring = BackgroundLinksTests.ringA
+        func record(_ id: String?) throws {
+            try w.services.state.update { state in
+                state.wizard = WizardState(serial: "RING0001", part: "reset", keySha256: nil, escrowConfirmed: true,
+                                           offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: id,
+                                           hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                           probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                           installAttempts: 0, installAckInferred: false, authOk: false,
+                                           verifiedReported: false, reconnectOk: false, bundlingApproved: false)
+            }
+        }
+        try record(ring)
+        var first: WizardFlow? = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
+        XCTAssertEqual(first?.peripheralId(), ring, "over the ring's link")
+        try record(nil)   // R5's "no" (ios-protocol-safety-4)
+        first = nil
+        let fresh = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
+        let transport = try XCTUnwrap(fresh.transport)
+        let connect = Task { try await transport.connect() }
+        await waitUntil("the scan starts") { w.driver.starts.count == 1 }
+        XCTAssertNil(w.driver.starts.first?.peripheralId, "a scan")
+        w.driver.emit(.ready(peripheralId: ring))
+        try await connect.value
+        XCTAssertEqual(fresh.peripheralId(), ring)
+        XCTAssertTrue(w.services.links.transport(serial: "RING0001", peripheralId: ring).base === (transport as? RoutedTransport)?.scanning,
+                      "one transport for the ring")
+        await transport.disconnect()
+
+        // A pending connect keeps its link: a flow made meanwhile does not drop it.
+        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB)
+        XCTAssertEqual(w.services.links.pending, ["RING0002"])
+        _ = AppScreens.flow(serial: "RING0002", services: w.services, owner: w.screens.prompt)
+        XCTAssertEqual(w.services.links.pending, ["RING0002"])
+        w.services.links.cancel(serial: "RING0002")
     }
 
     /// With no credentials, a server call fails as one with no answer; the status screen says so.

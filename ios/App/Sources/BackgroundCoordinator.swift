@@ -618,6 +618,13 @@ public final class BLERingLinks: RingLinks, @unchecked Sendable {
         lock.withLock { rings[serial] }?.cancelArmed()
     }
 
+    /// Lets go of the ring's link unless it has a connection or a pending connect: its base transport then
+    /// goes once nothing else holds it, so a scan that finds the same identifier can make it the ring's.
+    func dropIdle(serial: String) {
+        guard let link = lock.withLock({ rings[serial] }), link.current == .idle else { return }
+        lock.withLock { if rings[serial] === link { rings[serial] = nil } }
+    }
+
     public var pending: Set<String> { serials { $0 == .pending } }
     public var connected: Set<String> { serials { $0 == .armed || $0 == .taken } }
 
@@ -669,6 +676,8 @@ public final class AppServices: @unchecked Sendable {
         public var central: BLECentral
         /// Begins a background task and returns, once it has begun, its end (`RunTime.begin`).
         public var runTime: @Sendable () async -> @Sendable () async -> Void
+        /// The wizard's `KEYED_PROBE_REPLY`: the shipped value, but the scripted ring's (`-scriptedFakes`).
+        public var keyedProbeReply = KEYED_PROBE_REPLY
 
         public init(files: FileStore, directory: String, keychain: KeychainStore, accounts: KeychainAccountListing,
                     identities: IdentityKeychain, connections: ConnectionFactory, cipher: BlockCipher,

@@ -101,6 +101,7 @@ final class UIServerTests: XCTestCase {
             ServerModel.text(.serverRefused(failure)),
             ServerModel.text(.serverUnreachable(.tls)),
             ServerModel.text(.notStored),
+            ServerModel.text(.identityNotFromCA),
         ]
         XCTAssertEqual(Set(texts).count, texts.count)
         XCTAssertEqual(texts[5], "Not imported: the server refused the test call (401 bad_token). Nothing changed.")

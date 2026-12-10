@@ -232,7 +232,8 @@ final class PairingRecoveryTests: XCTestCase {
         let resumesAt: [PairingStep: PairingStep] = [
             .p1: .p1, .p2: .p2, .p3: .p3, .p4: .p4, .p5: .p5,
             .r1: .r1, .r2: .r1,                                   // owner_reset_confirmed is set when R2 is answered
-            .r3: .r5, .r4: .r5, .r5: .r5, .r6: .r5, .r7: .r5, .r8: .r5,
+            .r3: .r3, .r4: .r4,                                   // the first not confirmed since R2 (ios-app-flow-2)
+            .r5: .r5, .r6: .r5, .r7: .r5, .r8: .r5,
             .r9: .r5,                                             // R9's page comes before "sent" is persisted
             .r10: .r10, .r11: .r11, .r12: .r12,
             .r13: .r13, .r14: .r13, .r15: .r13, .r16: .r13, .r17: .r13,

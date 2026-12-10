@@ -38,8 +38,32 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.step, .r2)
         XCTAssertEqual(page.text, "The ring was not reset. Nothing has been changed.")
         XCTAssertNil(page.latchReason)
-        XCTAssertEqual(page.actions, [.retry, .startOver])
+        XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
         assertNoAdviceOfItsOwn(w.pages)
+    }
+
+    /// ios-core-state-2, ios-app-flow-1: a stop before any install offers "Abandon this pairing". It sends
+    /// nothing, closes the wizard, and the start page shows again; a new run then opens a new wizard at P1.
+    /// (With an install sent, the next test's stop offers no Abandon.)
+    func testAbandonBeforeAnInstallShowsTheStartPageAgain() throws {
+        let w = try WizardWorld()
+        w.ring.connectFails = { _ in true }
+        let stop = w.run()
+        XCTAssertEqual(stop.step, .r5)
+        XCTAssertEqual(stop.actions, [.retry, .startOver, .abandon])
+        let calls = w.ring.totalCalls
+        let done = w.tap(.abandon)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.model.page.kind, .start)
+        XCTAssertEqual(w.model.page.entry, .serial)
+        XCTAssertEqual(w.ring.totalCalls, calls, "abandoning sends nothing to the ring")
+        XCTAssertTrue(w.log.lines.contains("[pairing] wizard: abandoned"))
+        w.ring.connectFails = { _ in false }
+        let before = w.pages.count
+        XCTAssertEqual(w.run().kind, .finished)
+        let steps = Array(w.pages.dropFirst(before)).compactMap { [.working, .question].contains($0.kind) ? $0.step : nil }
+        XCTAssertEqual(steps.first, .p1, "a new wizard: \(steps)")
     }
 
     /// A28 §3.2 and §3.4: with the flag true (an install of this wizard was sent and refused) the stop shows
@@ -276,7 +300,7 @@ final class WizardStopTests: XCTestCase {
                     XCTAssertTrue(w.log.lines.contains("[pairing] wizard: start over"), context)
                     XCTAssertEqual(w.model.runsStarted, runs, "\(context): no run while the latch is set")
                     XCTAssertEqual(w.ring.connectCalls, connects, context)
-                    XCTAssertEqual(w.model.page.actions, [.clearStop], "\(context): Start over is done")
+                    XCTAssertEqual(w.model.page.actions, c.flag ? [.clearStop] : [.clearStop, .abandon], "\(context): Start over is done")
                     XCTAssertEqual(w.model.page.text, latchedPage.text, "\(context): RingCore's text stays")
                     end = w.run(.clearStop)
                 } else {
@@ -334,7 +358,7 @@ final class WizardStopTests: XCTestCase {
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
-        XCTAssertEqual(page.actions, [.retry, .startOver])
+        XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
         let other: (inout WizardState) -> Void = { wz in
             wz.serial = "RING0002"
             wz.installState = .refused
@@ -365,7 +389,7 @@ final class WizardStopTests: XCTestCase {
         for n in 1 ... 10 {
             let w = try WizardWorld()
             let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
-            XCTAssertEqual(page.actions, [.retry, .startOver])
+            XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
             let startOver = page.button(.startOver)   // as drawn, before the change
             let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
             let swapped = ResultFlag()
@@ -530,7 +554,7 @@ final class WizardStopTests: XCTestCase {
         XCTAssertTrue(w.modelLog.waitHeld(), "Start over never reached PairingFlow.startOver()")
         w.tap(.clearStop)
         XCTAssertNil(w.state.syncLatch)
-        XCTAssertEqual(w.model.page.actions, [.retry, .startOver])
+        XCTAssertEqual(w.model.page.actions, [.retry, .startOver, .abandon])
         w.ring.connectFails = { _ in true }
         let r5 = w.run(.retry)
         XCTAssertEqual(r5.kind, .stopped)
@@ -555,7 +579,7 @@ final class WizardStopTests: XCTestCase {
         let over = try XCTUnwrap(latched.button(.startOver))
         let first = w.perform(over)
         XCTAssertTrue(w.drive(until: { first.isSet }))
-        XCTAssertEqual(w.model.page.actions, [.clearStop])
+        XCTAssertEqual(w.model.page.actions, [.clearStop, .abandon])
         let resets = { w.log.lines.filter { $0 == "[pairing] wizard: start over" }.count }
         XCTAssertEqual(resets(), 1)
         let retried = w.spawn { await w.model.retryPending(serial: w.serial) }
@@ -624,6 +648,77 @@ final class WizardStopTests: XCTestCase {
         XCTAssertNil(page.latchReason)
         XCTAssertFalse(page.actions.contains(.clearStop), "\(page.actions)")
         XCTAssertEqual(page.actions, [.retry, .startOver])
+    }
+
+    /// P1's key restore sends nothing to the ring, so its stop keeps Retry while the absent-key latch is set:
+    /// a mistyped key, Retry, then the right key restores it (WP-P C).
+    func testAMistypedRestoreKeyCanBeRetriedWhileTheLatchIsSet() throws {
+        let w = try WizardWorld()
+        XCTAssertEqual(w.run().kind, .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        try w.keys.store(key: [], serial: w.serial)   // no usable key on this phone (WP-P E)
+        try w.store.update { $0.syncLatch = Pause(reason: DrainEngine.noKeyReason, atMs: 1) }
+        w.tap(.done)
+        let writes = w.ring.writes.count
+        let mistyped = w.run(owner: { $0.entry == .key ? (.submit, hexString(key.map { $0 ^ 0xff })) : nil })
+        XCTAssertEqual(mistyped.step, .p2)
+        XCTAssertEqual(mistyped.actions, [.retry, .clearStop])
+        let restored = w.run(.retry, owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
+        XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
+        XCTAssertEqual(restored.actions, [.clearStop], "the key is back: Retry would change nothing")
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
+        XCTAssertNotNil(w.state.syncLatch, "cleared by the owner")
+        XCTAssertEqual(w.ring.writes.count, writes, "nothing sent to the ring")
+    }
+
+    /// The restore's stops keep Retry while latched only where Retry can change the outcome (WP-P C): a
+    /// mistyped key, no escrow yet, the server not reached; not once the key is back, nor while R11's report
+    /// is pending. Only the restore's: not a stop at another step, nor a P2 stop of an open wizard (a pairing).
+    func testOnlyRestoreStopsThatRetryCanChangeKeepRetryWhileLatched() {
+        let latched = AppState(v: 1, rings: [:], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
+                               syncLatch: Pause(reason: DrainEngine.noKeyReason, atMs: 1), uploadPause: nil,
+                               drainPause: nil, wizard: nil)
+        func actions(_ reason: String) -> [WizardPage.Action] {
+            WizardModel.outcomePage(.stopped(at: .p2, reason: reason), serial: "RING0001", lastShown: nil, state: latched).actions
+        }
+        for reason in ["That key is not the one your server holds (its fingerprint differs).",
+                       PairingFlow.noEscrowToRestoreText, "Your server could not be reached."] {
+            XCTAssertEqual(actions(reason), [.retry, .clearStop], reason)
+        }
+        for reason in [PairingFlow.keyRestoredText, PairingFlow.restoreUnverifiedText] {
+            XCTAssertEqual(actions(reason), [.clearStop], reason)
+        }
+        let mistyped = "That key is not the one your server holds (its fingerprint differs)."
+        XCTAssertEqual(WizardModel.outcomePage(.stopped(at: .p1, reason: mistyped), serial: "RING0001", lastShown: nil,
+                                               state: latched).actions, [.clearStop], "not P2")
+        var pairing = latched
+        pairing.wizard = WizardState(serial: "RING0001", part: "prepare", keySha256: nil, escrowConfirmed: false,
+                                     offlineCopyConfirmed: false, ownerResetConfirmed: false, peripheralId: nil,
+                                     hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                     probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                     installAttempts: 0, installAckInferred: false, authOk: false,
+                                     verifiedReported: false, reconnectOk: false, bundlingApproved: false)
+        XCTAssertEqual(WizardModel.outcomePage(.stopped(at: .p2, reason: mistyped), serial: "RING0001", lastShown: nil,
+                                               state: pairing).actions, [.clearStop, .abandon], "a wizard of this ring is open")
+    }
+
+    /// Ruling E with the shipped key store: a Keychain item that is not 16 bytes makes KeychainStore throw
+    /// `keyLength`. The drain latches as for no key, and P1 then restores the server's key over the item.
+    func testAKeychainItemOfTheWrongLengthLatchesAndIsRestored() throws {
+        let backend = InMemoryKeychain()
+        let w = try WizardWorld(keys: KeychainStore(backend: backend, random: FixedRandom(output: Array(0x40 ..< 0x50))))
+        XCTAssertEqual(w.run().kind, .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        backend.plant(KeychainItem(service: "ring-key", account: w.serial, data: Array(key.prefix(15))))
+        XCTAssertThrowsError(try w.keys.key(serial: w.serial)) { XCTAssertEqual($0 as? KeychainError, .keyLength) }
+        let engine = w.makeEngine()
+        let done = w.spawn { [serial = w.serial] in _ = await engine.runSession(serial: serial) }
+        XCTAssertTrue(w.drive(until: { done.isSet }), "the session never ended")
+        XCTAssertEqual(w.state.syncLatch?.reason, DrainEngine.noKeyReason)
+        w.tap(.done)
+        let restored = w.run(owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
+        XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
     }
 }
 #endif

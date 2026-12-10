@@ -35,5 +35,6 @@ public enum KeyedProbeReply: Sendable {
 }
 
 /// Set from test J3; `.unknown` until then. While it is not `.refused`, a battery reply to the probe cannot
-/// tell a keyed ring from a reset one and the wizard stops (amendment 1 G1-1).
+/// tell a keyed ring from a reset one: the wizard does not start its reset part, and one already past R2 stops
+/// at R6 on a battery reply (amendment 1 G1-1, WP-P).
 public let KEYED_PROBE_REPLY: KeyedProbeReply = .unknown

@@ -44,6 +44,12 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
         get { lock.withLock { _tornWrites } }
         set { lock.withLock { _tornWrites = newValue } }
     }
+    private var _failNextMutation = false
+    /// The next mutating call throws and changes nothing; the store goes on (a failed save, not a crash).
+    var failNextMutation: Bool {
+        get { lock.withLock { _failNextMutation } }
+        set { lock.withLock { _failNextMutation = newValue } }
+    }
 
     static func parent(_ path: String) -> String {
         guard let slash = path.lastIndex(of: "/") else { return "" }
@@ -78,6 +84,10 @@ final class MemoryFileStore: FileStore, @unchecked Sendable {
     private func mutate(_ description: String, torn: (() -> Void)? = nil, _ body: () throws -> Void) throws {
         try lock.withLock {
             guard !crashed else { throw Crashed() }
+            if _failNextMutation {
+                _failNextMutation = false
+                throw Crashed()
+            }
             if let at = _crashAtOperation, mutatingCount == at {
                 crashed = true
                 if _tornWrites { torn?() }

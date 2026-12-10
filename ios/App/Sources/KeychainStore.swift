@@ -38,7 +38,7 @@ public struct KeychainItem: Equatable, Sendable {
     }
 }
 
-public enum KeychainError: Error, Equatable {
+public enum KeychainError: Error, Equatable, KeyStoreError {
     /// `add` found an item with the same service and account.
     case duplicate
     /// `update` found no item.
@@ -51,6 +51,9 @@ public enum KeychainError: Error, Equatable {
     case keyLength
     /// The random source failed or returned something other than 16 bytes.
     case random
+
+    /// `keyLength`: the stored item is no key (RingCore's `KeyStoreError`, WP-P ruling E).
+    public var wrongKeyLength: Bool { self == .keyLength }
 }
 
 /// The four operations the store needs, in the shape of `SecItemAdd`, `SecItemCopyMatching`,

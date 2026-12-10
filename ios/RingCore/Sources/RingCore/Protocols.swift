@@ -18,6 +18,18 @@ public protocol RingTransport: AnyObject, Sendable {
     var lastAttErrorWasInsufficientSecurity: Bool { get }
 }
 
+/// An error a transport's `connect()` throws that can say Bluetooth is off, or that this app may not use it
+/// (ios-app-flow-3): the wizard then asks the owner to fix that in iOS Settings, not to move the ring.
+public protocol BluetoothStateError: Error {
+    var bluetoothUnavailable: Bool { get }
+}
+
+/// A key store's error for a stored key that is not 16 bytes (the app's `KeychainError.keyLength`). Such an
+/// item is no key: P1 restores over it and the drain latches as for a missing key (WP-P ruling E).
+public protocol KeyStoreError: Error {
+    var wrongKeyLength: Bool { get }
+}
+
 /// One AES-128 block encryption (the app's AESCipher, WP6a).
 public protocol BlockCipher: Sendable {
     func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8]
@@ -75,7 +87,9 @@ public protocol KeyStore: Sendable {
 
 public enum OwnerQuestion: Sendable {
     case confirmReset, pairingPromptSeen, pairingPromptSeenAgain
-    case showKey(groups: [String]), enterKey, enterExistingKey(fingerprint: String), approveBundling
+    case showKey(groups: [String]), enterKey, enterExistingKey(fingerprint: String)
+    /// `fetchRefused`: asked because R16's extended fetch was refused (`2f 02 00 41`), not for the probe's "off".
+    case approveBundling(fetchRefused: Bool)
     case confirmOuraAppCutOff, confirmForgotten
 }
 
