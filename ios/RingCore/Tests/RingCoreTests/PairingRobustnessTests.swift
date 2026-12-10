@@ -217,6 +217,21 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertNil(w.wizard)
     }
 
+    /// Any other key store error (a locked phone) is not a missing key: P1 stops with the unreadable text and
+    /// asks for no key (ruling E maps only `wrongKeyLength` to no key).
+    func testALockedKeyStoreIsNotAMissingKey() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        let asked = w.owner.asked.count, writes = w.ring.writes.count, pages = w.owner.shown.count
+        w.keys.locked = true
+        XCTAssertEqual(w.run(), .stopped(at: .p1, reason: "The key store on this phone cannot be read now. Unlock the phone and try again."))
+        XCTAssertEqual(w.owner.asked.count, asked, "no restore asked")
+        XCTAssertEqual(w.shown(from: pages), [.p1], "no restore page")
+        XCTAssertEqual(w.ring.writes.count, writes)
+        w.keys.locked = false
+        XCTAssertEqual(w.run(), .stopped(at: .p1, reason: PairingFlow.alreadyPairedText), "the key was there all along")
+    }
+
     /// A stored key that is not 16 bytes counts as missing: the fingerprint-checked restore replaces it (WP-P E).
     func testAKeyOfTheWrongLengthIsRestored() throws {
         let w = PairingWorld()

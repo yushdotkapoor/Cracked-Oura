@@ -673,7 +673,7 @@ final class WizardStopTests: XCTestCase {
 
     /// The restore's stops keep Retry while latched only where Retry can change the outcome (WP-P C): a
     /// mistyped key, no escrow yet, the server not reached; not once the key is back, nor while R11's report
-    /// is pending.
+    /// is pending. Only the restore's: not a stop at another step, nor a P2 stop of an open wizard (a pairing).
     func testOnlyRestoreStopsThatRetryCanChangeKeepRetryWhileLatched() {
         let latched = AppState(v: 1, rings: [:], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
                                syncLatch: Pause(reason: DrainEngine.noKeyReason, atMs: 1), uploadPause: nil,
@@ -688,6 +688,18 @@ final class WizardStopTests: XCTestCase {
         for reason in [PairingFlow.keyRestoredText, PairingFlow.restoreUnverifiedText] {
             XCTAssertEqual(actions(reason), [.clearStop], reason)
         }
+        let mistyped = "That key is not the one your server holds (its fingerprint differs)."
+        XCTAssertEqual(WizardModel.outcomePage(.stopped(at: .p1, reason: mistyped), serial: "RING0001", lastShown: nil,
+                                               state: latched).actions, [.clearStop], "not P2")
+        var pairing = latched
+        pairing.wizard = WizardState(serial: "RING0001", part: "prepare", keySha256: nil, escrowConfirmed: false,
+                                     offlineCopyConfirmed: false, ownerResetConfirmed: false, peripheralId: nil,
+                                     hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                     probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                     installAttempts: 0, installAckInferred: false, authOk: false,
+                                     verifiedReported: false, reconnectOk: false, bundlingApproved: false)
+        XCTAssertEqual(WizardModel.outcomePage(.stopped(at: .p2, reason: mistyped), serial: "RING0001", lastShown: nil,
+                                               state: pairing).actions, [.clearStop, .abandon], "a wizard of this ring is open")
     }
 
     /// Ruling E with the shipped key store: a Keychain item that is not 16 bytes makes KeychainStore throw
