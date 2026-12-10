@@ -224,8 +224,8 @@ public final class DrainEngine: @unchecked Sendable {
         /// The last accepted record's ring_ms and the phone time at its fetch's summary: the anchor.
         var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
         var firstFetchStart: UInt64?
-        /// The latest fetch start that skipped records, and the records it skipped: a repeat at that start may
-        /// skip only those (WP-D). An earlier start is forgotten.
+        /// The latest fetch start that skipped records, and the records it skipped: the ACCEPT of a repeat at that
+        /// start stops before a record only the repeat skips (WP-D round 3). An earlier start is forgotten.
         var skipRepeat: (start: UInt64, skipped: Set<RecordKey>)?
         /// The marker an ACCEPT of this session took from a record only that fetch delivered (WP-D, cursor-3).
         var unconfirmed: Unconfirmed?
@@ -724,6 +724,8 @@ public final class DrainEngine: @unchecked Sendable {
             return .end(.error(reason: "marker lost"))
         }
         if result == 0xff, marker == nil {
+            // Unreachable today: no marker comes with cursor 0 on every path that writes them (WP-D choice (a),
+            // checked by DrainWorld.session). A resume cursor (WP-R) would reach it: see Envelope.swift's jump check.
             if s.ring.cursorMs > 0 {
                 if let yield = yieldToWizard(s) { return yield }
                 deps.log.note("drain", "cursor reset: ff without a marker")

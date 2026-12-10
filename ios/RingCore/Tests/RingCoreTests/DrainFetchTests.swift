@@ -16,6 +16,7 @@ final class DrainFetchTests: XCTestCase {
     func testWithoutAMarkerTheFetchStartsAtTheCursor() {
         let w = DrainWorld()
         w.ring.add(10)
+        w.markerlessCursorAllowed = true   // unreachable today (WP-D choice (a)); the row stays for WP-R
         w.setRing { $0.cursorMs = 5000; $0.fetchBackMs = 100 }
         w.session()
         XCTAssertEqual(w.ring.fetchStarts.first, 5000)
@@ -380,6 +381,7 @@ final class DrainFetchTests: XCTestCase {
     func testFFWithoutAMarkerResetsTheCursor() {
         let w = DrainWorld()
         w.ring.add(5)
+        w.markerlessCursorAllowed = true   // unreachable today (WP-D choice (a)); the row stays for WP-R
         w.setRing { $0.cursorMs = 4000 }
         w.ring.fetchMode = { n, _ in n == 1 ? .ff : .normal }
         XCTAssertEqual(w.session(), .ok)

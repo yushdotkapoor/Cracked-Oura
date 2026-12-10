@@ -170,6 +170,11 @@ final class DrainWorld {
         XCTAssertEqual(returned, .entered, "enterPairing did not return .entered", file: file, line: line)
     }
 
+    /// WP-D choice (a): no marker means cursor 0, which every path that writes them keeps (rebase,
+    /// recoverAtLaunch, R12, ACCEPT, rollback). `session()` checks it at both ends; a test that starts outside it
+    /// on purpose sets this. A resume cursor (WP-R) breaks it: see the jump check in Envelope.swift.
+    var markerlessCursorAllowed = false
+
     /// Runs one session to its end. Fails the test on a deadlock. `linkStaysUp`: a link the session found up
     /// is not its own (the wizard's) and stays up.
     @discardableResult
@@ -178,6 +183,13 @@ final class DrainWorld {
         let engine = self.engine
         let serial = self.serial
         let connectsBefore = ring.connectCalls
+        let markerless = { (when: String) in
+            guard !self.markerlessCursorAllowed, let r = (try? self.store.read())?.rings[serial] else { return }
+            XCTAssertTrue(r.marker != nil || r.cursorMs == 0, "no marker and cursor \(r.cursorMs) \(when) the session",
+                          file: file, line: line)
+        }
+        markerless("before")
+        defer { markerless("after") }
         guard let outcome = sim.run({ await engine.runSession(serial: serial, fromPairing: fromPairing) }) else {
             XCTFail("the session never ended", file: file, line: line)
             return .error(reason: "deadlock")
