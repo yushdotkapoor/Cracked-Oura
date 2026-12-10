@@ -369,7 +369,7 @@ ring. Put the ring on its charger next to the phone.
 | step | the page shows | you do |
 |---|---|---|
 | R1 | "Checking your server again before the ring is touched." | nothing |
-| R2 | "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. …" and "Done?" | In the Oura app, sync the ring and wait until the sync has finished. Then reset the ring in the Oura app (its factory reset). Then tap **Done**. From here the ring takes the key of any phone in range: finish today |
+| R2 | "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. …" and "Done?" | In the Oura app, sync the ring and wait until the sync has finished. Then reset the ring in the Oura app (its factory reset), and note the time you reset it: the check after R16 uses it. Then tap **Done**. From here the ring takes the key of any phone in range: finish today |
 | R3 | "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, …" and "Done?" | Settings > Privacy & Security > Bluetooth > **Oura**: off (or delete the Oura app). **Done** |
 | R4 | "In iOS Settings, Bluetooth: tap the ring and choose Forget This Device. …" and "Done?" | Settings > Bluetooth, tap ⓘ next to the ring, **Forget This Device**. **Done**. Forget the ring only where the wizard asks you to, before the key is installed; never after |
 | R5 | "Connecting to the ring. If iOS asks to pair, tap Pair." then "Did iOS show a Bluetooth pairing request, and did you tap Pair?" | iOS shows a Bluetooth pairing request for the ring: tap **Pair**. Then answer **Yes**. If no pairing request appeared, answer **No**: the wizard stops before the install and says what to do. (After a **Start over** from R9 or later the phone is still paired, so iOS asks nothing: answer **No**, and the wizard goes on) |
@@ -436,8 +436,9 @@ If a page or a stop is not described here, stop and send its text. No page shows
 ### After the wizard
 
 1. Run the M 8 check of [ring-device-tests.md](ring-device-tests.md#m-8-from-the-servers-raw-store)
-   ("The reset-day check, after R16"), and follow what it says: if it asks you to, stop and ask before
-   the app's next sync, which is due about three hours after R16.
+   ("The reset-day check, after R16"), with the reset time you noted at R2, and follow what it says:
+   if it asks you to, stop and ask before the app's next sync, which is due about three hours after
+   R16.
 2. Do step 11 below.
 3. Request the final Oura export now: let the dashboard's Oura export automation request it, or
    request it yourself at https://membership.ouraring.com/data-export. Any export requested from now
