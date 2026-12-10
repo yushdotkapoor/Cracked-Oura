@@ -61,7 +61,7 @@ from backend.src.api import routes as api_routes
 from backend.src.ring import db, devices, keys, service, store
 
 from conftest import TEST_TOKEN
-from test_ring_store import (DAY, HOUR, NEW_YORK, NOW, OTHER, SERIAL, authorise, ingest, ms, one, rec,
+from test_ring_store import (CREATED, DAY, HOUR, NEW_YORK, NOW, OTHER, SERIAL, authorise, ingest, ms, one, rec,
                              register, rows, snapshot, tx)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -651,6 +651,17 @@ def test_redecode_from_a_date_covers_that_whole_local_date_in_any_zone(env, caps
         conn.execute("UPDATE ring_decode_state SET redecode_from_ms = 7")
     assert run(capsys, monkeypatch, "ring", "redecode", "--from", "2027-01-08").code == 0
     assert decode_state(ring_id)[1:3] == (7, 2)                          # the MIN form: a lower request stays
+
+
+@pytest.mark.parametrize("day", ["0001-01-01", "2026-12-31"])
+def test_redecode_from_before_the_ring_was_authorised_asks_from_its_authorisation(env, capsys, monkeypatch, day):
+    """Heavy audit server-2: 0001-01-01 was stored as is (before year 1), no decode run could then finish, and the
+    CLI raised after its commit. No row of a ring is older than its authorisation, which no start precedes (D2)."""
+    ring_id = registered()
+    r = run(capsys, monkeypatch, "ring", "redecode", "--from", day)
+    assert (r.code, r.err) == (0, "")
+    assert decode_state(ring_id) == (1, CREATED, 1, "{}")
+    assert "(when it was authorised: none of its readings is older)" in r.out
 
 
 def test_redecode_every_ring_by_default_and_only_the_named_one_with_serial(env, capsys, monkeypatch):

@@ -14,6 +14,7 @@ by `clock` with every anchor, built here from clock, layouts and derive only (no
 
 Every value here is invented: no reading comes from a real ring or person.
 """
+import argparse
 import asyncio
 import contextlib
 import json
@@ -28,6 +29,7 @@ import pytest
 
 from conftest import _clear_ring_state, _empty_data_tables
 
+from backend.src import cli
 from backend.src.devtools import synthetic_ring as sr
 from backend.src.ingestion.timezones import TimezoneMap
 from backend.src.ring import clock, db, derive, intervals, layouts, pipeline, store, wire
@@ -1344,6 +1346,30 @@ def test_a_request_written_after_the_last_chunk_survives_the_run(env, monkeypatc
     ring.check()
 
 
+@pytest.mark.parametrize("how", ["cli", "stored"])
+def test_a_request_from_year_one_neither_wedges_decoding_nor_reaches_before_the_ring(env, capsys, how):
+    """Heavy audit server-2: `ring redecode --from 0001-01-01` stored a request before year 1; every run then raised
+    OverflowError before step 6 could clear it, and the CLI raised after its commit. The CLI now asks from no
+    earlier than the ring's authorisation, and a run reads an older request (one an earlier CLI stored) as that."""
+    ring = Ring(WEEKS_CUT)                                              # authorised a day before the cutover
+    ring.upload(weeks_records(WEEKS_CUT + 10 * MIN, WEEKS_CUT + 6 * HOUR), received_ms=WEEKS_CUT + 6 * HOUR + MIN)
+    ring.run()
+    if how == "cli":
+        assert cli._cmd_ring_redecode(argparse.Namespace(serial=None, from_date="0001-01-01")) == 0
+        assert state(ring.id)["redecode_from_ms"] == WEEKS_CUT - DAY
+    else:
+        with tx() as c:
+            store.request_redecode(c, ring.id, -62_135_647_200_000)   # what the CLI stored for 0001-01-01
+    ring.upload(weeks_records(WEEKS_CUT + 6 * HOUR + 10 * MIN, WEEKS_CUT + 12 * HOUR),
+                received_ms=WEEKS_CUT + 12 * HOUR + MIN)
+    report = ring.run()
+    assert report.full and report.dirty_from_ms == WEEKS_CUT - DAY and not report.chunks_failed
+    s = state(ring.id)
+    assert (s["last_error"], s["fail_count"], s["redecode_from_ms"], s["pending"]) == (None, 0, None, 0)
+    assert len(ring.temperature()) == 10
+    ring.check()
+
+
 def _lock_error(*_args):
     raise sqlite3.OperationalError("database is locked")
 
@@ -2002,9 +2028,32 @@ def test_an_incremental_run_dates_only_the_error_rows_it_changed(env, monkeypatc
     ring.check()
 
 
+def test_an_incremental_run_writes_no_error_row_for_a_record_dated_before_the_cutover(env):
+    """Heavy audit server-1: chunks -1 and 0 load records up to two days before the cutover. A full run's sweep
+    removed a corrupt one's error row, but an incremental run re-wrote it and its bounded sweep (gap-g2-1) never
+    dated it, so status showed a failed record a decode from scratch does not have."""
+    origin = WEEKS_CUT - 10 * DAY
+    ring = Ring(WEEKS_CUT)
+    records = anchors_every(origin, WEEKS_CUT - 2 * DAY, WEEKS_CUT + DAY)
+    records += [sleep_temp(origin, WEEKS_CUT + h * HOUR + 30_000) for h in range(24)]
+    bad = wrec(WEEKS_CUT - 2 * HOUR - origin, layouts.TAG_SLEEP_TEMPERATURE, b"\x01\x02\x03")
+    ring.upload(ordered(records + [bad]), received_ms=WEEKS_CUT + DAY + 5 * MIN)
+    assert ring.run().full
+    assert rows("SELECT record_id FROM ring_decode_error") == []
+    more = anchors_every(origin, WEEKS_CUT + DAY + 10 * MIN, WEEKS_CUT + 2 * DAY)
+    more += [sleep_temp(origin, WEEKS_CUT + DAY + h * HOUR + 30_000) for h in range(1, 24)]
+    ring.upload(ordered(more), received_ms=WEEKS_CUT + 2 * DAY + 5 * MIN)
+    assert not ring.run().full
+    assert rows("SELECT record_id FROM ring_decode_error") == []
+    with contextlib.closing(db.connect()) as c:
+        assert store.ring_object(c, ring.serial)["decode"]["failed_records"] == 0
+    ring.check()
+
+
 def test_an_incremental_run_drops_the_error_row_of_a_record_it_re_dates_before_the_cutover(env):
-    """WP-S1 review minor 1: the incremental sweep is the only step that removes this row, since no chunk loads a
-    record dated before the cutover. An inserted anchor moves a corrupt record from cutover+1 min to cutover-3.8 min."""
+    """WP-S1 review minor 1: the incremental sweep is the only step that removes this row, since no chunk records an
+    error for a record dated before the cutover. An inserted anchor moves a corrupt record from cutover+1 min to
+    cutover-3.8 min."""
     cut = ms(2026, 2, 2)
     ring = Ring(cut)
     bad = wrec(116 * MIN + 12_000, layouts.TAG_TEMPERATURE, b"\x01")     # ring 1 h 56.2 min
