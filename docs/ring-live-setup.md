@@ -255,7 +255,7 @@ open ~/oura-bundle
 ```
 
 Use the exact path `add-app` printed. In the Finder window that opens, Control-click the file, choose
-**Share** → **AirDrop** and pick your iPhone. On the iPhone, open it with **Oura Ring**. On its
+**Share** → **AirDrop** and pick your iPhone. On the iPhone, open it with **Ring Sync**. On its
 **Server** tab, type the password, tap **Import** and confirm the host when asked.
 
 Read the password on the server and type it on the phone:

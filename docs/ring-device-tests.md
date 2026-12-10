@@ -199,25 +199,39 @@ default holds: sync as often as iOS allows, and the 36-hour warning.
 
 ## J6: the server path over mobile data (normal app, no ring)
 
-This touches the live server. Run it only once you have decided to. `add-app` edits the
-device list, and its `install` step needs `sudo`.
+This touches the live server. Run it only once you have decided to. J6 is steps 6, 7 and 9 of
+[ring-live-setup.md](ring-live-setup.md), done over mobile data, so it comes after that page's steps
+1 to 4. Step 4 (`ring init-role live`) is **permanent**, and the import below needs it: until the role
+is set, the server's ring status answers 503 `role_not_set` and the app imports nothing. The bundle J6
+imports is the app's real one; don't repeat steps 6, 7 and 9 afterwards.
 
-1. On the server, issue an app certificate, token and pairing bundle under a new name:
-   `deploy/remote-access/oura-access.sh add-app <name>`, then
-   `sudo deploy/remote-access/oura-access.sh install`. It prints where the bundle
-   (`<name>.ouraring`) and its password are.
+1. On the server, steps 6 and 7 of the runbook. The first **not** with `sudo`, and with a name never
+   used before:
+
+       deploy/remote-access/oura-access.sh add-app <name>
+       sudo deploy/remote-access/oura-access.sh install
+
+   Keep `add-app`'s output on screen: the bundle's path, its password file and the line that deletes
+   the bundle.
 2. Install the normal app (scheme **OuraRing**) on the iPhone, as in
    [mac-first-build.md](mac-first-build.md) section 4.
-3. On the iPhone, turn **Wi-Fi off** so that the test goes over mobile data.
-4. AirDrop the bundle to the iPhone and open it with **Ring Sync**. On the Server tab, type the
-   password, tap **Import** and confirm the host when asked. The import then calls
-   `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless
-   that call answers 200.
+3. Step 9 of the runbook, up to the import. The server can't AirDrop: copy the bundle to the Mac with
+   `scp` into `~/oura-bundle`, AirDrop it from the Mac (Wi-Fi and Bluetooth on: AirDrop needs both)
+   and open it on the iPhone with **Ring Sync**.
+4. Now turn **Wi-Fi off** on the iPhone (Settings > Wi-Fi), so that the import goes over mobile data.
+   On the Server tab, type the password (read it on the server; never copy the password file to the
+   Mac), tap **Import** and confirm the host when asked. The import then calls
+   `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless that
+   call answers 200.
 5. Send back the message the app shows, with the host replaced by `<host>`.
    **Pass:** "This phone now uses your server at …", and only that. **Fail:** any other
    message, a "Not imported: …" one included.
-6. Delete the bundle file on the server, as `add-app` says. **Do not** tap **Start** on the Ring
-   tab.
+6. Delete both other copies of the bundle, as step 9 says (the app deletes its own): on the Mac
+   `rm -r ~/oura-bundle`, and on the server the `rm -r /tmp/oura-app-bundle.<random>` line that
+   `add-app` printed.
+7. **Do not** tap **Start** on the Ring tab: J6 does not pair. Until J3's `.refused` is committed, the
+   wizard stops before its reset page anyway, with "This build does not pair: KEYED_PROBE_REPLY must be
+   .refused (test J3, …)"; after that, **Start** begins the real switch-over.
 
 This covers M 22 (`SecPKCS12Import` of the bundle on the phone) and the certificate path through
 nginx over mobile data. It does not cover M 21: the app uploads in a foreground session (its
@@ -241,8 +255,7 @@ What covers the path instead:
 **Remaining risk:** a proxy limit on that `POST`, either body size or timeout. The repo's nginx
 template allows it: `client_max_body_size 2100m` and 300 s read and send timeouts
 (`deploy/remote-access/nginx-site.conf.template`, lines 61 to 66). What is left to check is that
-the live nginx matches the template. That check belongs in `docs/ring-live-setup.md` (planned, not
-written yet), not here.
+the live nginx matches the template. That check is step 8 of [ring-live-setup.md](ring-live-setup.md).
 
 ## The device measurements: before and after the reset
 
