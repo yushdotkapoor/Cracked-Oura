@@ -1,12 +1,13 @@
 // The J test build's one run (design v3 J, tests J1 to J4), on the ring while it still holds the Oura app's
 // key. The owner's steps are in docs/ring-device-tests.md.
 //
-// One connection: J1's reads (firmware, serial, hardware id), then J3's `0c 00`, then J2's nonce request,
-// which is never answered, then J4's four read-only probes; then the disconnect. `0c 00` comes straight after
+// One connection: J1's reads (firmware, serial, hardware id), then J3's `0c 00`, then J4's four read-only
+// probes, then J2's nonce request, which is never answered; then the disconnect. `0c 00` comes straight after
 // the reads because R5 and R6 send them in that order on reset day, so J3 sees the keyed ring as R6 will see
-// the reset one. Every frame goes through CommandSender, so through the Allowlist, which in this build holds
-// only these nine. After each frame the run keeps every notification until 1 s passes without one (5 s for
-// the first).
+// the reset one. The nonce request is last: should a keyed ring end an unauthenticated link after a nonce it
+// does not see answered, J4 has already run. Every frame goes through CommandSender, so through the
+// Allowlist, which in this build holds only these nine. After each frame the run keeps every notification
+// until 1 s passes without one (5 s for the first).
 //
 // The report is for a public paste. It gives each reply's tag, length and bytes, except: the nonce (counted,
 // never shown), the serial (its shape only; the page shows the serial apart, for `cli ring authorise`), and
@@ -48,11 +49,11 @@ public enum JTest {
         ("J1 serial", .serial),
         ("J1 hardware id", .hardwareId),
         ("J3 keyless probe", .battery),
-        ("J2 nonce request", .nonce),
         ("J4 bundling status", .featureStatus(feature: 0x05)),
         ("J4 daytime heart rate status", .featureStatus(feature: 0x02)),
         ("J4 capabilities, page 0", .capabilities(page: 0x00)),
         ("J4 capabilities, page 1", .capabilities(page: 0x01)),
+        ("J2 nonce request", .nonce),
     ]
 
     /// What one frame brought back.
