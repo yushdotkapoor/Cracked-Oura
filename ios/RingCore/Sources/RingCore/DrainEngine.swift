@@ -131,7 +131,7 @@ public final class DrainEngine: @unchecked Sendable {
         do {
             let state = try deps.state.read()
             guard state.rings[serial] != nil else { return await skip("no ring entry") }
-            guard let k = try deps.keys.key(serial: serial), k.count == 16 else { return await skip("no ring key") }
+            guard let k = try deps.keys.key(serial: serial), k.count == 16 else { return await noKey() }
             key = k
         } catch {
             return await skip("state or key unreadable")
@@ -144,6 +144,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
 
         let outcome: SessionOutcome
+        var battery: BatchHeader.Battery?
         do {
             let zone = deps.zone.current()
             let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
@@ -153,6 +154,7 @@ public final class DrainEngine: @unchecked Sendable {
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
             }
+            battery = session.battery
             switch opened {
             case .ran(let result): outcome = result
             case .connectFailed: outcome = .error(reason: "connect failed")
@@ -170,6 +172,10 @@ public final class DrainEngine: @unchecked Sendable {
             try deps.state.update { state in
                 guard var ring = state.rings[serial] else { return }
                 Schedule.afterSession(&ring, outcome: outcome, nowMs: now)
+                if let battery {   // for the status screen (v3:1338)
+                    ring.batteryPercent = battery.percent
+                    ring.batteryAtMs = battery.atMs
+                }
                 state.rings[serial] = ring
             }
         } catch {
@@ -280,6 +286,35 @@ public final class DrainEngine: @unchecked Sendable {
         await deps.transport.disconnect()
         deps.log.note("drain", "skipped: \(reason)")
         return .skipped(.other)
+    }
+
+    public static let noKeyReason = "this ring's key is not on this phone"
+
+    /// START with the ring's key absent from the key store (a phone restored from a backup, which carries no
+    /// this-device-only item): as a skip, one disconnect; and the latch, so that no connect is armed for a
+    /// session that cannot authenticate and the status screen says why (critic-signing-identity-keychain-4).
+    /// Deviation from a3:299-300 (audit critic-4), accepted by the Project Agent: that START row skipped.
+    private func noKey() async -> SessionOutcome {
+        await deps.transport.disconnect()
+        let now = deps.clock.nowMs()
+        var latched = false
+        do {
+            try deps.state.update { state in
+                guard state.syncLatch == nil else { return }   // a latch already set stays as it is
+                state.syncLatch = Pause(reason: Self.noKeyReason, atMs: now)
+                latched = true
+            }
+        } catch {
+            deps.log.note("drain", "skipped: no ring key; latch not persisted")
+            return .skipped(.other)
+        }
+        guard latched else {
+            deps.log.note("drain", "skipped: no ring key")
+            return .skipped(.other)
+        }
+        deps.log.note("drain", "latched: no ring key")
+        deps.notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(Self.noKeyReason). Open the app to see why.")
+        return .latched(reason: Self.noKeyReason)
     }
 
     // MARK: AUTH, AUTH_NONCE, AUTH_RESULT

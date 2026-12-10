@@ -13,6 +13,7 @@ final class ManualClock: RingClock, @unchecked Sendable {
     init(_ now: UInt64 = 1_800_000_000_000) { self.now = now }
     func nowMs() -> UInt64 { lock.withLock { now } }
     func advance(ms: UInt64) { lock.withLock { now += ms } }
+    func back(ms: UInt64) { lock.withLock { now -= ms } }
     func sleep(ms: UInt64) async {}
 }
 

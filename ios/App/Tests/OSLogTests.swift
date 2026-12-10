@@ -1790,6 +1790,8 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.category("ble"), "ble")
         XCTAssertEqual(LogScrubber.category("drain"), "drain")
         XCTAssertEqual(LogScrubber.category("upload"), "upload")
+        XCTAssertEqual(LogScrubber.category("pairing"), "pairing", "gap-g4-6")
+        XCTAssertEqual(LogScrubber.category("background"), "background", "gap-g4-6")
         XCTAssertEqual(LogScrubber.category("BLE"), "other")
         XCTAssertEqual(LogScrubber.category("x\ny"), "other")
     }

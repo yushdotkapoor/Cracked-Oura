@@ -43,15 +43,26 @@ public final class AppScreens: @unchecked Sendable {
         wizard = WizardModel(prompt: prompt, state: services.state, clock: parts.clock, log: parts.log,
                              makeFlow: { serial in Self.flow(serial: serial, services: services, owner: prompt, server: scripted) },
                              recheckArming: { services.coordinator.recheckArming() })
-        let server = CurrentServerAPI(credentials: services.credentials, connections: parts.connections)
+        let expiry = CertificateExpiry(), credentials = services.credentials
+        let server = CurrentServerAPI(credentials: credentials, connections: parts.connections, expiry: expiry)
         let report: @Sendable () async -> ServerReport
         if let scripted {
-            report = { (try? await scripted.status()).map { .status($0) } ?? .unreachable }
+            report = {
+                expiry.set((try? credentials.current())?.certificateNotAfterMs)
+                return (try? await scripted.status()).map { .status($0) } ?? .unreachable
+            }
         } else {
             report = { await server.report() }
         }
+        let uploader = services.uploader
         status = StatusModel(state: services.state, files: parts.files, clock: parts.clock, log: parts.log,
-                             server: report, wake: { _ = services.wake() })
+                             server: report,
+                             extras: {
+                                 StatusExtras(certificateProblem: uploader.certificateProblem, lastStop: uploader.lastStop,
+                                              certificateNotAfterMs: expiry.notAfterMs,
+                                              counters: services.coordinator.debugCounters)
+                             },
+                             wake: { _ = services.wake() })
         let hosts = HostQuestion()
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
                                   credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log)
@@ -185,25 +196,43 @@ protocol LinkedRing: RingTransport {
 
 extension LinkedTransport: LinkedRing {}
 
+/// The expiry of the credentials in force, read with them by each status refresh (the screen shown or
+/// pulled, so after an import too): drawing the lines every 30 s reads no Keychain on the main thread.
+final class CertificateExpiry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ms: UInt64?
+    var notAfterMs: UInt64? { lock.withLock { ms } }
+    func set(_ value: UInt64?) { lock.withLock { ms = value } }
+}
+
 /// RingCore's `ServerAPI` with the credentials in force at each call. With none, a call fails as one
-/// with no answer (R11 and R15 retry later).
+/// with no answer (R11 and R15 retry later) whose code is `ServerError.noServer`, so that the wizard says so.
 struct CurrentServerAPI: ServerAPI {
     let credentials: CredentialStore
     let connections: ConnectionFactory
+    var expiry: CertificateExpiry?
 
     private func client() throws -> ServerClient {
-        guard let current = try? credentials.current(), let client = current.client(connections: connections)
-        else { throw ServerError(status: nil, code: nil, retryAfter: nil) }
+        let noAnswer = ServerError(status: nil, code: nil, retryAfter: nil)
+        let current: ServerCredentials?
+        do { current = try credentials.current() } catch { throw noAnswer }
+        guard let current else { throw ServerError(status: nil, code: ServerError.noServer, retryAfter: nil) }
+        guard let client = current.client(connections: connections) else { throw noAnswer }
         return client
     }
 
-    /// `GET status` for the status screen; a Keychain that cannot be read now counts as no answer.
+    /// `GET status` for the status screen, with the reason when it fails; a Keychain that cannot be read now,
+    /// or credentials that cannot be used, count as unreachable.
     func report() async -> ServerReport {
-        do {
-            guard try credentials.current() != nil else { return .none }
-            return .status(try await status())
-        } catch {
-            return .unreachable
+        let current: ServerCredentials?
+        do { current = try credentials.current() } catch { return .unreachable }
+        expiry?.set(current?.certificateNotAfterMs)
+        guard let current else { return .none }
+        guard let client = current.client(connections: connections) else { return .unreachable }
+        switch await client.statusCall() {
+        case .ok(let status): return .status(status)
+        case .refused(let error): return .refused(error)
+        case .noAnswer(let failure): return .noAnswer(failure)
         }
     }
 

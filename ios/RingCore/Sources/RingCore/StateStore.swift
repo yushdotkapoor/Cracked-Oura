@@ -161,14 +161,17 @@ public final class StateStore: @unchecked Sendable {
     // MARK: Uploads (a1 A3-1)
 
     /// What the uploader may send now, in seal order: nothing while `upload_pause` is set; never a batch of a
-    /// ring whose `registration_pending` is true, nor one whose `next_try_ms` is in the future.
+    /// ring whose `registration_pending` is true, nor one whose `next_try_ms` is in the future. A `next_try_ms`
+    /// further ahead than the longest wait set here (6 hours) comes only from a phone clock corrected
+    /// backwards (m-D8), and counts as come. No answer sets more: back-off and showBug (507 included) end at
+    /// 6 hours, a Retry-After is clamped to 1 hour (testEveryWaitAnAnswerSetsIsWithinTheBound).
     public func uploadable(nowMs: UInt64) throws -> [OutboxEntry] {
         try lock.withLock {
             let state = try load()
             guard state.uploadPause == nil else { return [] }
             return state.outbox.filter { entry in
                 if let ring = state.rings[entry.serial], ring.registrationPending { return false }
-                return entry.nextTryMs <= nowMs
+                return entry.nextTryMs <= nowMs || entry.nextTryMs - nowMs > Self.uploadBackoffLastMs
             }
         }
     }
@@ -180,7 +183,8 @@ public final class StateStore: @unchecked Sendable {
     ///   `fetched_at_ms`, and `unreachable_suspected` is cleared;
     /// - reject(code): the file moves to `Outbox/rejected/` and the entry is removed; the third rejection in a
     ///   row sets `upload_pause` with that code;
-    /// - pauseUploads(code), stopAuth(code): the file stays; `upload_pause` is set with the code;
+    /// - pauseUploads(code), stopAuth(code): the file stays; `upload_pause` is set with the code; for
+    ///   `ring_not_registered` the ring's `registration_pending` is set too, so that it is registered again;
     /// - retryAfter(seconds): the file stays; the next try waits that long, clamped to 1 to 3,600 seconds;
     /// - backoff, showBug: the file stays; the next try waits 1, 5, 15, 60 minutes, then 6 hours.
     /// An unknown batch id changes nothing. A file is never removed except on `done`.
@@ -221,6 +225,9 @@ public final class StateStore: @unchecked Sendable {
             case .pauseUploads(let code), .stopAuth(let code):
                 state.outbox[index].attempts = Self.bumped(entry.attempts)
                 if state.uploadPause == nil { state.uploadPause = Pause(reason: code, atMs: nowMs) }
+                // The server no longer knows the registration (restored from an older archive): register
+                // again, as R15's retry does (ios-core-state-3).
+                if code == "ring_not_registered" { state.rings[entry.serial]?.registrationPending = true }
             case .retryAfter(let seconds):
                 state.outbox[index].attempts = Self.bumped(entry.attempts)
                 state.outbox[index].nextTryMs = saturatingAdd(nowMs, Self.retryAfterMs(seconds))

@@ -47,6 +47,30 @@ final class PairingEvidenceTests: XCTestCase {
         XCTAssertEqual(w.owner.shown, [.p1, .p2, .p3, .p4, .p5, .r1, .r2])
     }
 
+    /// m-D6: at P2 a server that cannot read its ring-key file (escrowed unknown) stops the wizard before
+    /// the phone makes or keeps a key: no key is stored, nothing is escrowed, the ring is not touched.
+    func testP2StopsWhileTheServersKeyFileIsUnreadable() {
+        let w = PairingWorld()
+        let base = w.owner.onShow
+        w.owner.onShow = { step in
+            base?(step)
+            if step == .p2 { w.server.rings[w.serial]?.keyEscrowed = nil }
+        }
+        let outcome = w.run()
+        guard case .stopped(.p2, let reason) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(reason.contains("cannot read its ring-key file"), reason)
+        XCTAssertNil(try? w.keys.key(serial: w.serial))
+        XCTAssertFalse(w.server.calls.contains { $0.hasPrefix("escrow") }, "\(w.server.calls)")
+        XCTAssertEqual(w.ring.totalCalls, 0)
+    }
+
+    /// ios-app-flow-10: with no server credentials on the phone the wizard says so, not "could not be reached".
+    func testNoServerIsNotUnreachable() {
+        XCTAssertTrue(PairingFlow.serverText(ServerError(status: nil, code: ServerError.noServer, retryAfter: nil))
+            .hasPrefix("No server is set up on this phone."))
+        XCTAssertTrue(PairingFlow.serverText(ServerError(status: nil, code: nil, retryAfter: nil)).contains("could not be reached"))
+    }
+
     /// Each stop of R1 (role, authorisation, other active ring, backup age, our fingerprint, the server down):
     /// before the ring is touched, with `owner_reset_confirmed` not set, so the next run resumes at R1.
     func testEachStopOfR1() {
@@ -57,6 +81,7 @@ final class PairingEvidenceTests: XCTestCase {
             ("backup old", { $0.server.backupLastOkMs = PairingWorld.start - 49 * 3_600_000 }, "more than 48 hours"),
             ("fingerprint", { $0.server.rings[$0.serial]?.keyFingerprint = "0000000000000000" }, "fingerprints differ"),
             ("key not escrowed", { $0.server.rings[$0.serial]?.keyEscrowed = false }, "fingerprints differ"),
+            ("key file unreadable", { $0.server.rings[$0.serial]?.keyEscrowed = nil }, "cannot read its ring-key file"),
             ("unreachable", { $0.server.unreachable = ["ring"] }, "could not be reached"),
         ]
         for (name, setUp, text) in cases {

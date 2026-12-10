@@ -177,8 +177,9 @@ import Foundation
 
 public enum LogScrubber {
     public static let placeholder = "<redacted>"
-    /// The categories of the design; anything else is filed under `other`.
-    public static let categories: Set<String> = ["ble", "drain", "upload"]
+    /// The categories of the design, and the wizard's and the background's (gap-g4-6); anything else is
+    /// filed under `other`.
+    public static let categories: Set<String> = ["ble", "drain", "upload", "pairing", "background"]
     /// A longer message is cut: nothing the app may log needs more.
     public static let maxLength = 500
 

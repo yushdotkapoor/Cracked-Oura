@@ -31,8 +31,8 @@ pairing wizard (PairingFlow), the sync (DrainEngine) and those commands are comp
 above. It has no key, no saved state, no server and no background mode. It connects only when you
 tap **Run**, and it disconnects when the run is over.
 
-It has its own bundle id (`org.crackedoura.ring.jtest`). Installing or deleting it never touches
-the **Oura Ring** app or its data.
+It has its own bundle id: the live app's, from `ios/Local.xcconfig`, plus `.jtest`. Installing or
+deleting it never touches the **Oura Ring** app or its data.
 
 ## Before you start
 
@@ -45,21 +45,23 @@ the **Oura Ring** app or its data.
   2. Force-quit the Oura app (swipe it away in the app switcher).
   3. Settings > Bluetooth: off, then on again. This drops any link iOS still holds for Oura. (The
      switch in Control Center is not enough.)
-- On the Mac: Xcode, XcodeGen and the iPhone in Developer Mode, as in
-  [mac-first-build.md](mac-first-build.md) section 4.
+- On the Mac: `ios/Local.xcconfig` with your team and the live bundle id
+  ([mac-first-build.md](mac-first-build.md) section 1), and Xcode, XcodeGen and the iPhone in
+  Developer Mode, as in its section 4.
 
 ## Install the J build
 
 1. Pull `main` and run `ios/scripts/mac-check.sh`. The step **xcode-sim-jtest** must pass. (It
    runs `xcodegen generate`, which makes the J target.)
-2. Open `ios/OuraRing.xcodeproj` in Xcode. Select the target **OuraRingJTest** > Signing &
-   Capabilities, and choose the same team as for the OuraRing target. Like that target, repeat
-   this after every `xcodegen generate`.
+2. Open `ios/OuraRing.xcodeproj` in Xcode. The target **OuraRingJTest** > Signing &
+   Capabilities shows the team of `ios/Local.xcconfig` and the live bundle id plus `.jtest`; do
+   not change them there. Like the app, it refuses to build for an iPhone while
+   `ios/Local.xcconfig` has no `CRACKED_OURA_BUNDLE_ID`.
 3. Choose the scheme **OuraRing (J test)** and your iPhone, then press Run. The app
    **Ring J test** opens and appears on the home screen.
 
-If Xcode cannot register `org.crackedoura.ring.jtest` or make a profile for it, stop and send
-back the error line.
+If Xcode cannot register that `.jtest` id or make a profile for it, stop and send back the error
+line, with your bundle id and team replaced by `<bundle id>` and `<team>`.
 
 ## J1 to J4: one run
 
@@ -160,7 +162,7 @@ and its real sync. It does not block the reset.
 
    If `log collect` finds no device, send back its error line.
 3. In `ring-night.txt`, find these lines of the background coordinator. They show under category
-   `other`.
+   `background`.
 
    | Line | Meaning |
    |---|---|

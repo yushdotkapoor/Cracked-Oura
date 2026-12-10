@@ -153,10 +153,63 @@ final class UIAppScreensTests: XCTestCase {
             XCTFail("no credentials")
         } catch let error as ServerError {
             XCTAssertNil(error.status)
-            XCTAssertNil(error.code)
+            XCTAssertEqual(error.code, ServerError.noServer, "the wizard says no server is set up (ios-app-flow-10)")
         }
         let report = await api.report()
         XCTAssertEqual(report, ServerReport.none)
+    }
+
+    /// M4: the status screen's `GET status` keeps why it failed: no answer with its reason (a TLS failure is
+    /// how nginx refuses a certificate), or the answer that was not the status object (a redirect, a page).
+    func testTheReportKeepsWhyTheStatusFailed() async throws {
+        let backend = InMemoryKeychain(), transport = ScriptedTransport()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        let generation = try credentials.install(
+            try PairingBundleParser.parse(BundleParts().bytes),
+            identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)), certificateNotAfterMs: nil)
+        XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
+        let api = CurrentServerAPI(credentials: credentials, connections: FakeConnections(transport))
+        transport.then(.failure(.tls))
+        transport.then(plain(302, "<html>moved</html>", headers: ["Location": "https://elsewhere.example.test/"]))
+        transport.then(plain(200, "<html>Welcome to nginx!</html>"))
+        transport.then(json(200, "{\"contract\": 1, \"role\": \"live\", \"server_time_ms\": 5, \"rings\": [], "
+            + "\"backup\": {\"last_ok_at_ms\": null}}"))
+        let first = await api.report(), second = await api.report(), third = await api.report(), fourth = await api.report()
+        XCTAssertEqual(first, .noAnswer(.tls))
+        XCTAssertEqual(second, .refused(ServerError(status: 302, code: nil, retryAfter: nil)))
+        XCTAssertEqual(third, .refused(ServerError(status: 200, code: ServerClient.badResponse, retryAfter: nil)))
+        XCTAssertEqual(fourth, .status(ServerStatus(role: "live", serverTimeMs: 5, rings: [], backupLastOkMs: nil)))
+    }
+
+    /// The certificate's expiry is read with the credentials by each status refresh and kept, so drawing the
+    /// lines reads no Keychain; a refresh with no credentials forgets it.
+    func testTheStatusRefreshKeepsTheCertificatesExpiry() async throws {
+        let backend = InMemoryKeychain(), transport = ScriptedTransport()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        let expiry = CertificateExpiry()
+        let api = CurrentServerAPI(credentials: credentials, connections: FakeConnections(transport), expiry: expiry)
+        expiry.set(1)
+        _ = await api.report()
+        XCTAssertNil(expiry.notAfterMs, "no server")
+        let generation = try credentials.install(
+            try PairingBundleParser.parse(BundleParts().bytes),
+            identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)),
+            certificateNotAfterMs: 1_893_456_000_000)
+        XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
+        XCTAssertNil(expiry.notAfterMs, "not read until the next refresh")
+        transport.then(.failure(.tls))
+        _ = await api.report()
+        XCTAssertEqual(expiry.notAfterMs, 1_893_456_000_000)
+    }
+
+    /// The status screen reads the facts held in memory from the process's one uploader, credentials and
+    /// background (M4, design-app-7): here the background's debug counters.
+    func testTheStatusScreenShowsTheBackgroundsCounters() throws {
+        let w = try World()
+        let line = try XCTUnwrap(w.screens.status.lines.first { $0.text.hasPrefix("Background since launch:") })
+        XCTAssertEqual(line.text, "Background since launch: 0 connects armed, 0 connections, 0 failed connects; sessions 0 ok, 0 skipped, 0 failed. Now: 0 pending, 0 connected, 0 running.")
     }
 
     // MARK: Review item 13: M21 and M22

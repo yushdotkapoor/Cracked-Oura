@@ -43,14 +43,53 @@ final class DrainStartTests: XCTestCase {
         XCTAssertEqual(w.files.operations, [], "a key that cannot be read changes nothing")
     }
 
-    func testMissingKeyOrRingEntryIsSkipped() {
-        let w = DrainWorld()
-        w.keys.remove(serial: w.serial)
-        assertSkipped(w)
+    func testMissingRingEntryIsSkipped() {
         let v = DrainWorld()
         try! v.store.update { $0.rings = [:] }
         XCTAssertEqual(v.session(), .skipped(.other))
         XCTAssertEqual(v.ring.events, ["disconnect"])
+    }
+
+    /// critic-signing-identity-keychain-4: a ring key absent from the key store is not skipped silently.
+    /// START disconnects once, as a skip does, and sets the latch with its notification; the schedule is
+    /// unchanged and the ring is no longer due, so no arming moment connects again. A latch set before stays
+    /// as it was, and the session is a plain skip.
+    func testAMissingKeyLatches() {
+        let w = DrainWorld()
+        w.keys.remove(serial: w.serial)
+        let before = w.ringState
+        XCTAssertTrue(Schedule.due(w.state, serial: w.serial, nowMs: w.now))
+        XCTAssertEqual(w.session(), .latched(reason: "this ring's key is not on this phone"))
+        XCTAssertEqual(w.ring.events, ["disconnect"])
+        XCTAssertEqual(w.ring.connectCalls + w.ring.writeCalls, 0)
+        XCTAssertEqual(w.state.syncLatch?.reason, "this ring's key is not on this phone")
+        XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
+        XCTAssertEqual(w.ringState, before, "the schedule unchanged")
+        XCTAssertFalse(Schedule.due(w.state, serial: w.serial, nowMs: w.now))
+
+        let v = DrainWorld()
+        v.keys.remove(serial: v.serial)
+        try! v.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) }
+        assertSkipped(v)
+        XCTAssertEqual(v.state.syncLatch, Pause(reason: "x", atMs: 1))
+        XCTAssertEqual(v.notifier.kinds, [])
+    }
+
+    /// v3:1338: the battery of the session's `0c 00` reply is kept in the ring's entry at END, for the status
+    /// screen; a session the ring sends no battery reply in keeps the last one.
+    func testTheBatteryReplyIsKeptAtEnd() throws {
+        let w = DrainWorld()
+        w.ring.add(3)
+        XCTAssertNil(w.ringState.batteryPercent)
+        let start = w.now
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.batteryPercent, 0x50)
+        let at = try XCTUnwrap(w.ringState.batteryAtMs)
+        XCTAssertTrue(at >= start && at <= w.now)
+        w.ring.batteryMode = .silence
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.batteryPercent, 0x50)
+        XCTAssertEqual(w.ringState.batteryAtMs, at)
     }
 
     func testLatchIsSkipped() {

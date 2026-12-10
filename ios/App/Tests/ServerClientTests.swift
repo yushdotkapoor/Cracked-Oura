@@ -63,6 +63,23 @@ final class ServerClientTests: XCTestCase {
         assertAuthorised(request)
     }
 
+    /// m-D6: the server's actual answers while ring_keys.json cannot be read (its `UNKNOWN_KEY_BLOCK`, bytes as
+    /// backend/src/api/ring_routes.py sends them, generated with the backend in a scratch directory): the key's
+    /// flags are null, which is "unknown", not a bad answer. ServerContractCrossCheckTests makes them afresh.
+    static let unknownKeyStatus = #"{"contract":1,"role":"live","server_time_ms":1796887574617,"rings":[{"serial":"MADEUP0007","hardware_id":"HW5TEST","firmware":"2.10.4","state":"registered","registered_at_ms":1796887574575,"cutover_at":"2026-12-10T08:26:14","cutover_utc_ms":1796887574575,"cutover_clamped_from_ms":null,"end_at":null,"end_utc_ms":null,"battery":null,"records_total":0,"resume_cursor_ms":0,"last_upload":null,"last_new_records_received_ms":null,"last_record_local":null,"records_24h":0,"volume_warning":false,"export_rows_after_cutover":0,"decode":{"version":0,"pending":false,"last_ok_at_ms":null,"last_error":null,"undated_records":0,"outside_interval_records":0,"approx_dated_records":0,"ambiguous_records":0,"collided_rows":0,"failed_records":0,"failed_chunks":[],"undated_windows":0,"far_windows":0},"key":{"escrowed":null,"fingerprint":null,"verified":null,"offline_copy_confirmed":null,"confirmed_copies":0,"warning":"The ring-key file cannot be read, so the key's copies are unknown. Check ring_keys.json in the data folder; uploads still work."}}],"backup":{"last_ok_at_ms":null},"import_retry":{"count":0,"oldest_age_s":null,"retryable_sha256":null,"retryable_age_s":null}}"#
+    static let unknownKeyRing = #"{"serial":"MADEUP0007","hardware_id":"HW5TEST","firmware":"2.10.4","state":"registered","registered_at_ms":1796887574575,"cutover_at":"2026-12-10T08:26:14","cutover_utc_ms":1796887574575,"cutover_clamped_from_ms":null,"end_at":null,"end_utc_ms":null,"battery":null,"records_total":0,"resume_cursor_ms":0,"last_upload":null,"last_new_records_received_ms":null,"last_record_local":null,"records_24h":0,"volume_warning":false,"export_rows_after_cutover":0,"decode":{"version":0,"pending":false,"last_ok_at_ms":null,"last_error":null,"undated_records":0,"outside_interval_records":0,"approx_dated_records":0,"ambiguous_records":0,"collided_rows":0,"failed_records":0,"failed_chunks":[],"undated_windows":0,"far_windows":0},"key":{"escrowed":null,"fingerprint":null,"verified":null,"offline_copy_confirmed":null,"confirmed_copies":0,"warning":"The ring-key file cannot be read, so the key's copies are unknown. Check ring_keys.json in the data folder; uploads still work."}}"#
+
+    func testTheServersUnknownKeyBlockDecodes() async throws {
+        let unknown = RingInfo(serial: "MADEUP0007", state: "registered", cutoverUtcMs: 1_796_887_574_575, resumeCursorMs: 0,
+                               recordsTotal: 0, keyEscrowed: nil, keyFingerprint: nil, keyVerified: nil, confirmedCopies: 0)
+        transport.then(json(200, Self.unknownKeyStatus))
+        let status = try await client.status()
+        XCTAssertEqual(status, ServerStatus(role: "live", serverTimeMs: 1_796_887_574_617, rings: [unknown], backupLastOkMs: nil))
+        transport.then(json(200, Self.unknownKeyRing))
+        let ring = try await client.ring(serial: "MADEUP0007")
+        XCTAssertEqual(ring, unknown)
+    }
+
     func testStatusWithNoBackupAndNoRings() async throws {
         transport.then(json(200, "{\"contract\": 1, \"role\": \"scratch\", \"server_time_ms\": 5, \"rings\": [], "
             + "\"backup\": {\"last_ok_at_ms\": null}}"))

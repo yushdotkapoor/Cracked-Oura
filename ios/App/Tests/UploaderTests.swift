@@ -254,6 +254,25 @@ final class UploaderTests: XCTestCase {
         XCTAssertEqual(after.end, .finished)
     }
 
+    /// A hold more than the longest Retry-After ahead (the clock moved back a day after the 429) has
+    /// expired, as m-D8 treats `next_attempt_ms`; it does not hold the server for a day and an hour.
+    func testAHoldTheClockMovedFarAheadHasExpired() async {
+        outbox.add(testBatchId(1), body: sealedBatch(testBatchId(1)))
+        transport.then(errorBody(429, "rate", retryAfter: "3600"))
+        let first = await uploader.uploadPass()
+        XCTAssertEqual(first.end, .stopped(.retryAfter(seconds: 3_600)))
+        XCTAssertNotNil(uploader.heldUntilMs)
+
+        // Batch 1's own next_try_ms is the outbox's to judge (OutboxStoreTests); batch 2 shows the server.
+        clock.back(ms: 24 * 3_600_000)
+        XCTAssertNil(uploader.heldUntilMs)
+        outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
+        transport.then(stored(testBatchId(2)))
+        let after = await uploader.uploadPass()
+        XCTAssertEqual(after.done, 1)
+        XCTAssertEqual(after.end, .finished)
+    }
+
     func testOnlyARetryAfterHoldsTheServer() async {
         for (n, answer) in [(1, errorBody(429, "rate")), (2, errorBody(503, "busy")), (3, errorBody(507, "disk_low")),
                             (4, errorBody(429, "rate", retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT")),
