@@ -240,7 +240,10 @@ def prepare(data_dir: str) -> int:
     from backend.src.ring import role
 
     _still_scratch(directory)
-    role.take_server_lock()  # SystemExit while a server (or another tool) uses D; held until this process ends
+    try:
+        role.take_server_lock()  # held until this process ends
+    except SystemExit as e:  # role.py's message: a server or another tool uses D, or the lock cannot be taken
+        raise Refused(str(e.code)) from None  # exit 2, as every refusal; exit 1 is a FAIL of the re-import check
     _still_scratch(directory)  # what was checked before the lock may have changed until it was taken
     print(f"prepare: data directory {directory}, role scratch; the server lock is taken.")
 
@@ -423,13 +426,25 @@ def _why(body: Any) -> str:
 
 
 _WORD = re.compile(r"[\w.:+-]{1,40}")
+SECRET_PIECE = 8  # a printed value never holds this many consecutive characters of a credential (a server's echo)
 
 
 def _shown(value: Any) -> str:
-    """A value from a response as printed: a number or a short word; anything else (free text) as "?"."""
+    """
+    A value from a response as printed: a number or a short word. "?" for anything else (free text), and for a value
+    that holds SECRET_PIECE or more consecutive characters of a credential the tool was given.
+    """
     if value is None or isinstance(value, (bool, int, float)):
-        return str(value)
-    return value if isinstance(value, str) and _WORD.fullmatch(value) else "?"
+        text = str(value)
+    elif isinstance(value, str) and _WORD.fullmatch(value):
+        text = value
+    else:
+        return "?"
+    for secret in _SECRETS:
+        n = min(SECRET_PIECE, len(secret))
+        if any(secret[i:i + n] in text for i in range(len(secret) - n + 1)):
+            return "?"
+    return text
 
 
 def _base_url(text: str) -> str:
@@ -747,9 +762,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--token", required=True, help="a device token of the scratch instance (cor1_...)")
     r.add_argument("--second-token", required=True, help="the token of a second device, for the new = 0 check")
     r.add_argument("--nights", type=int, default=5)
+    _SECRETS[:] = [s for s in (os.environ.get(API_TOKEN_ENV),) if s]  # before argparse, which may print an error
     args = parser.parse_args(argv)
-    _SECRETS[:] = [s for s in (os.environ.get(API_TOKEN_ENV), getattr(args, "token", None),
-                               getattr(args, "second_token", None)) if s]
+    _SECRETS.extend(s for s in (getattr(args, "token", None), getattr(args, "second_token", None)) if s)
     if args.command == "prepare":
         return prepare(args.data_dir)
     return run(args)
