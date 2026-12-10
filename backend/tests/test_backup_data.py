@@ -19,6 +19,7 @@ import pty
 import pwd
 import re
 import select
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -993,22 +994,47 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(tmp_path, keys, entr
         assert result.returncode == 2 and line in result.stderr.splitlines(), (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
 
-    # Pasted into bash from anywhere, the line gets to sudo (which only shows its arguments here) in pki/ ...
-    shell = 'sudo() { printf "%s\\n" "$PWD" "$@"; }; ' + fix
-    ran = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, cwd="/")
-    shown = ran.stdout.splitlines()[:3]
-    assert ran.returncode == 0 and shown == [os.path.realpath(scratch.data / "pki"), "find", "."], ran
+    # Pasted into bash from /, the one line runs find in pki/ itself. No test can be root, so this sudo runs it
+    # as this user, with `-user 0` read as this user's uid, an absolute PATH (-execdir refuses a relative entry,
+    # and plain sudo's secure_path has none) and a chown that only logs where it ran and on what.
+    assert "\n" not in fix
+    pki = Path(os.path.realpath(scratch.data / "pki"))
+    stub, log, outside = scratch.root / "stub", scratch.root / "chown.log", scratch.root / "outside"
+    stub.mkdir()
+    (stub / "chown").write_text(f"#!/bin/sh\nprintf '%s\\t%s\\n' \"$PWD\" \"$*\" >> {shlex.quote(str(log))}\n")
+    (stub / "chown").chmod(0o755)
+    outside.write_text("not pki's\n")
+    os.link(outside, pki / "linked")                       # a second link: skipped
+    sudo = ('sudo() { local a=() p= x; for x in "$@"; do [ "$p" = -user ] && x=$(id -u); a+=("$x"); p=$x; done; '
+            f'PATH={shlex.quote(str(stub))}:/usr/bin:/bin "${{a[@]}}"; }}; ')
+    try:
+        ran = subprocess.run(["bash", "-c", sudo + fix], capture_output=True, text=True, cwd="/",
+                             env={"PATH": "/usr/bin:/bin"})
+        assert ran.returncode == 0, ran
+        calls = [line.split("\t") for line in log.read_text().splitlines()]
+        # pki/ itself is changed, as ./. from pki/; every other name from its own directory.
+        assert [str(pki), f"-h -- {user}: ./."] in calls
+        changed = set()
+        for where, args in calls:
+            assert args.startswith(f"-h -- {user}: ./"), args
+            changed |= {os.path.normpath(os.path.join(where, name)) for name in args.split(" ")[3:]}
+        expected = {str(pki)} | {os.path.join(d, n) for d, dirs, files in os.walk(pki)
+                                 for n in dirs + [f for f in files if os.lstat(os.path.join(d, f)).st_nlink == 1]}
+        assert changed == expected and str(pki / "linked") not in changed
+    finally:
+        (pki / "linked").unlink()
     # ... and nowhere else: with a parent of pki/ swapped for a link to a copy, cd lands outside the printed
     # path, `pwd -P` says so, and sudo never runs.
     moved = scratch.root / "data-moved"
     scratch.data.rename(moved)
     scratch.data.symlink_to(moved)
     try:
-        ran = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, cwd="/")
+        ran = subprocess.run(["bash", "-c", sudo + fix], capture_output=True, text=True, cwd="/",
+                             env={"PATH": "/usr/bin:/bin"})
     finally:
         scratch.data.unlink()
         moved.rename(scratch.data)
-    assert (ran.returncode, ran.stdout) == (1, ""), ran
+    assert (ran.returncode, ran.stdout) == (1, "") and len(log.read_text().splitlines()) == len(calls), ran
 
 
 def test_refuses_a_destination_inside_the_repository(scratch, keys):
@@ -1539,6 +1565,15 @@ def _section(text: str, heading: str) -> str:
     start = text.index(heading)
     ends = [i for i in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if i != -1]
     return text[start:min(ends) if ends else len(text)]
+
+
+def test_no_doc_or_hint_suggests_sudo_e():
+    # GNU find's -execdir refuses a PATH with a relative entry; plain sudo's secure_path has none. `sudo -E`
+    # would keep the owner's PATH (and TMPDIR) for root.
+    for path in (DOCS, REPO / "docs" / "ring-live-setup.md", REPO / "README.md", SCRIPT,
+                 REPO / "deploy" / "remote-access" / "oura-access.sh"):
+        text = path.read_text()
+        assert "sudo -E" not in text and "--preserve-env" not in text, path
 
 
 def test_docs_say_gpg_conf_is_not_read():
