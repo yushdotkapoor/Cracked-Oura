@@ -6,8 +6,8 @@ import Foundation
 import XCTest
 
 final class ProjectSettingsTests: XCTestCase {
-    /// The lines of a file in ios/, trimmed, without blank lines and lines starting with `comment`.
-    private func lines(of name: String, comment: String = "#") throws -> [String] {
+    /// The lines of a file in ios/, trimmed (or not), without blank lines and lines starting with `comment`.
+    private func lines(of name: String, comment: String = "#", trimmed: Bool = true) throws -> [String] {
         // ios/App/Tests/ProjectSettingsTests.swift -> ios/<name>
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(name)
@@ -16,8 +16,9 @@ final class ProjectSettingsTests: XCTestCase {
             throw XCTSkip("\(name) is not readable here: \(url.path)")
         }
         let text = try String(contentsOf: url, encoding: .utf8)
-        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.hasPrefix(comment) && !$0.isEmpty }
+        return text.split(separator: "\n").map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix(comment) && !$0.allSatisfy(\.isWhitespace) }
+            .map { trimmed ? $0.trimmingCharacters(in: .whitespaces) : $0 }
     }
 
     private func projectLines() throws -> [String] { try lines(of: "project.yml") }
@@ -109,11 +110,46 @@ final class ProjectSettingsTests: XCTestCase {
         ]
         let at = try XCTUnwrap(project.firstIndex(of: guardLines[0]))
         XCTAssertEqual(Array(project[at...].prefix(guardLines.count)), guardLines)
-        XCTAssertEqual(project.filter { $0.contains("showEnvVars") }, ["showEnvVars: false"])
         let printed = project.filter { line in
             ["$CRACKED_OURA_BUNDLE_ID", "${CRACKED_OURA_BUNDLE_ID", "$DEVELOPMENT_TEAM", "${DEVELOPMENT_TEAM",
              "$(DEVELOPMENT_TEAM)"].contains { line.contains($0) }
         }
-        XCTAssertEqual(printed, [guardLines[4]])
+        XCTAssertFalse(printed.isEmpty)
+        XCTAssertTrue(printed.allSatisfy { $0 == guardLines[4] }, "\(printed)") // a copy of the guard may come
+    }
+
+    /// Unless told not to, Xcode writes a script phase's whole environment, team and bundle id included, into
+    /// the build log (XcodeGen's showEnvVars defaults to true): every phase of every target says it must not.
+    func testNoScriptPhaseWritesItsEnvironmentIntoTheLog() throws {
+        let raw = try lines(of: "project.yml", trimmed: false)
+        func indent(_ line: String) -> Int { line.prefix { $0 == " " }.count }
+        var phases: [[String]] = []
+        var outside: [String] = []
+        var block: (indent: Int, items: Int?)?   // inside preBuildScripts, postCompileScripts, postBuildScripts
+        for line in raw {
+            let text = line.trimmingCharacters(in: .whitespaces).filter { $0 != "\"" && $0 != "'" }
+            if let open = block, indent(line) <= open.indent { block = nil }
+            if block == nil, let key = text.range(of: "^[A-Za-z]*[Ss]cripts\\s*:", options: .regularExpression) {
+                block = (indent(line), nil)
+                let rest = text[key.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty { phases.append([rest]) }   // `postBuildScripts: [{ script: env }]`
+            } else if let open = block {
+                if text.hasPrefix("- "), open.items == nil || indent(line) == open.items {
+                    block = (open.indent, indent(line))
+                    phases.append([text])
+                } else if !phases.isEmpty {
+                    phases[phases.count - 1].append(text)
+                }
+            } else if text.range(of: "(^|[-{,\\s])script\\s*:", options: .regularExpression) != nil {
+                outside.append(text)
+            }
+        }
+        XCTAssertFalse(phases.isEmpty, "the iPhone guard is a script phase")
+        let hidden = "showEnvVars\\s*:\\s*false"
+        for phase in phases {
+            XCTAssertTrue(phase.contains { $0.range(of: hidden, options: .regularExpression) != nil },
+                          "a script phase without showEnvVars: false: \(phase.first ?? "")")
+        }
+        XCTAssertEqual(outside, [], "a script outside preBuildScripts, postCompileScripts and postBuildScripts")
     }
 }
