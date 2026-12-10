@@ -90,8 +90,9 @@
 // A URL (a scheme of up to ten letters and `://` at a word start) is judged as any text first. What that
 // replaces in its scheme, host and path is then given back, so that an address, a port and the words of a
 // path stay (`https://10.20.30.40:8080/api/v2/ring/upload`, `https://[2001:db8::1]:8443/...`), unless it
-// holds an escape (`%`) or the URL's own judging below replaces some of it too; then it is replaced, with
-// what the URL's judging replaces, so a URL never shows more of a key than the same text outside one.
+// holds an escape (`%`), a capital or 16 hex digits in pieces of hex digits alone (a port after `]:` not
+// counted), or the URL's own judging below replaces some of it too; then it is replaced, with what the
+// URL's judging replaces.
 // The URL's own judging searches for a key across its signs first: rules 1, 2 (16 bytes, not a frame)
 // and 4 (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`), and standard base64 of whole pieces
 // between `/` or glued to an escape, 22 characters that could be 16 bytes with a capital among them, or
@@ -134,7 +135,11 @@
 //     query, the fragment, an IPv6 address in `[...]` as the host): none passed;
 //   - on the review's URL matrix (57 ways to write a key, raw and escaped, in 9 places of a URL, 20,000
 //     uniformly random keys each: 1,026 cells) and its 72 URL-attack cells: no cell passed more lines than
-//     at bc0ec79, and 12 passed fewer.
+//     at bc0ec79, and 12 passed fewer;
+//   - on 400,000 random lines of two to eight URLs, keys in 9 forms and words, glued or parted by signs
+//     (953,577 keys): none passed; 11 keys left 8 to 10 bytes readable, each as many as the same text
+//     judged outside a URL (hex parted by spaces without leading zeros, outside any URL); a URL left at
+//     most 2 bytes of a key more than the same text outside one (60 keys 2, 241 keys 1).
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -219,9 +224,9 @@ public enum LogScrubber {
     }
 
     /// Rules 1 to 6 and the kept forms over a stretch that holds no bytes literal, as over any text; then
-    /// what they replace in a URL's scheme, host and path is given back unless it holds an escape (`%`) or
-    /// the URL's own judging (`urlRedactions`) replaces some of it too. So an address and the words of a
-    /// path stay, and a URL that holds anything a key would show is replaced at least as plain text is.
+    /// what they replace in a URL's scheme, host and path is given back unless it holds an escape (`%`),
+    /// could hold 8 bytes of a key (`mayHoldKey`) or the URL's own judging (`urlRedactions`) replaces some
+    /// of it too. So an address and the words of a path stay.
     private static func scrubbedStretch(_ bytes: [UInt8]) -> [UInt8] {
         let whole = redactions(bytes)
         var ranges: [Range<Int>] = []
@@ -241,7 +246,7 @@ public enum LogScrubber {
             while next < whole.count, whole[next].lowerBound < url.path {
                 let range = whole[next]
                 while met < found.count, found[met].upperBound <= range.lowerBound { met += 1 }
-                if range.upperBound > url.path || bytes[range].contains(0x25)
+                if range.upperBound > url.path || bytes[range].contains(0x25) || mayHoldKey(bytes, range)
                     || (met < found.count && found[met].overlaps(range)) {
                     ranges.append(range)
                 }
@@ -266,6 +271,24 @@ public enum LogScrubber {
             position = range.upperBound
         }
         return out + bytes[position...].map { isLineBreak($0) ? 0x20 : $0 }
+    }
+
+    /// Whether a range that a URL would give back could hold 8 bytes of a key: a capital (base64 glued to a
+    /// word, `x://bYa5Dvc01MAq/XW6vwlIXxQ`), or 16 hex digits in its pieces of hex digits alone
+    /// (`10.20.30.40:8080` holds 12; a port after `]:` does not count).
+    private static func mayHoldKey(_ bytes: [UInt8], _ range: Range<Int>) -> Bool {
+        if bytes[range].contains(where: isUpper) { return true }
+        func isWord(_ byte: UInt8) -> Bool { isDigit(byte) || isLower(byte) }
+        var digits = 0, start = range.lowerBound
+        while start < range.upperBound {
+            guard isWord(bytes[start]) else { start += 1; continue }
+            var end = start
+            while end < range.upperBound, isWord(bytes[end]) { end += 1 }
+            let port = start >= 2 && bytes[start - 2] == 0x5d && bytes[start - 1] == 0x3a
+            if !port, bytes[start ..< end].allSatisfy(isHex) { digits += end - start }
+            start = end
+        }
+        return digits >= 16
     }
 
     /// Rules 1 to 6 and the kept forms, left to right: what they replace.

@@ -964,11 +964,13 @@ final class OSLogTests: XCTestCase {
                     "https://oura.example.com/status?count=412&elapsed_ms=1840",
                     "https://oura.example.com/download/sync%20batch%20status",
                     "https://oura.example.com/batches/6f1c2a34-9b7e-4c1d-8a2f-0123456789ab",
-                    "https://ring.example.org/api/ring/upload?since=2026-12-08T18:25:48Z&limit=100",
-                    "wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream"] {
+                    "https://ring.example.org/api/ring/upload?since=2026-12-08T18:25:48Z&limit=100"] {
             let line = "upload url=" + url + " status=200"
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
+        // An IPv6 address of 16 digits or more could hold 8 bytes of a key: replaced, as at bc0ec79.
+        XCTAssertEqual(LogScrubber.scrub("upload url=wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream status=200"),
+                       "upload url=wss://[<redacted> status=200")
         // A key in a URL is still redacted: a path segment, a query value, a host label, the user part.
         for (line, expected) in [
             ("put https://oura.example.com/keys/RDGWfYuswmWXQxQraDkdmg/install ok",
@@ -1057,15 +1059,15 @@ final class OSLogTests: XCTestCase {
              "get https://[2001:db8::1]:<redacted> status=200"),
             // An IPv6 address of eight full words holds 16 bytes, as a key written so does (at 3820071, 4,000
             // of 4,000 lines passed); one of fewer than 16 digits stays (`[2001:db8:1:2:3:4:5:6]` above), and one
-            // shortened by `::` holds too few bytes to be taken. The rest of the URL goes with it, as above.
+            // of 16 or more could hold 8 bytes, so it is replaced even when shortened by `::` (as at bc0ec79).
+            // The rest of the URL goes with it, as above.
             ("get https://[7904:6175:d95d:39db:dfae:8046:fcc9:ccf4]:8443/up status=200",
              "get https://[<redacted> status=200"),
             ("get https://[7904:6175:d95d:39db:dfae:46:fcc9:f4]/up status=200",
              "get https://[<redacted>]/up status=200"),
             ("get https://[2001:db8:10:20:30:4:5:6]/up status=200", "get https://[<redacted>]/up status=200"),
             ("get https://[2001:db8:10:20:3:4:5:6]/up status=200", "get https://[2001:db8:10:20:3:4:5:6]/up status=200"),
-            ("get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200",
-             "get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200"),
+            ("get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200", "get https://[<redacted> status=200"),
             // The review of 81504bd's final URL matrix, against 84a60ee: a key glued to the escape of an
             // IPv6 zone (`/MnM9A` was left, 12 bytes), and printable keys written as Python bytes and
             // escaped, which rules 1 to 6 take across the signs that part a URL's pieces (each passed whole).
@@ -1108,6 +1110,62 @@ final class OSLogTests: XCTestCase {
                                  "https://ring.example.org/keys/{k}/install", "https://ring.example.org/up/{k}",
                                  "https://ring.example.org/up?key={k}&n=1", "https://ring.example.org/up#{k}",
                                  "https://[2001:db8::1]:8443/keys/{k}"] {
+                    let line = "get " + template.replacingOccurrences(of: "{k}", with: spelling) + " status=200"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    if (0 ... (characters.count - shown)).contains(where: {
+                        out.contains(String(characters[$0 ..< $0 + shown]))
+                    }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// A key glued to a word of a URL, which plain text takes and the URL's own judging a piece at a time
+    /// does not: at 3233286 such a range was given back (200,000 random lines of URLs and keys: 638 keys
+    /// showed 8 bytes or more, against 17 as plain text). A range that holds a capital or 16 hex digits in
+    /// pieces of hex digits alone stays replaced.
+    func testAURLGivesNothingBackThatCouldHoldAKey() {
+        for (line, expected) in [
+            ("get x://bYa5Dvc01MAq/XW6vwlIXxQ/ab/1 status=200", "get x:<redacted> status=200"),
+            ("get https://hV2Ktt/KlFsirhBljCEGCng status=200", "get https:<redacted> status=200"),
+            ("get https://[2001:db8::1]:d5:47:44:4b:a1:b1:9b:41:46:57:2b:06:98:b1:d5:3a-GETdc.0f.8b.f9.b4.40.3e.c9.a7"
+                + ".20.35.8a.55.8c.e2.c4/up status=200",
+             "get https://[<redacted>.<redacted> status=200"),
+            // What stays: an address and the words of a path; an IPv6 address of 16 digits or more does not.
+            ("get https://10.20.30.40:8080/api/v2/ring/upload status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+            ("get https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring status=200",
+             "get https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring status=200"),
+            ("get wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream status=200", "get wss://[<redacted> status=200"),
+            // The bound: 15 hex digits in pieces of hex digits alone stay, 16 do not.
+            ("get https://10.20.30.40:8080/api/v2/ring/b0c status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/b0c status=200"),
+            ("get https://10.20.30.40:8080/api/v2/ring/b0c1 status=200", "get https://<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: keys glued to a host or a word of the path.
+        var random = SplitMix(state: 0x91ed_0a11_ba5e_0b64)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 60 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let hex = key.map { String(format: "%02x", $0) }
+            let base64 = Data(key).base64EncodedString()
+            // Each form, and how many of its characters in a row show 8 bytes.
+            let forms: [(String, Int)] = [
+                (base64, 11), (String(base64.dropLast(2)), 11),
+                (base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_"), 11),
+                (hex.joined(separator: "."), 23), (hex.joined(separator: ":"), 23),
+            ]
+            for (spelling, shown) in forms {
+                for template in ["x://b{k}/ab/1", "https://h{k}", "https://ring.example.org/api/v2/ring{k}/up",
+                                 "https://10.20.30.40:8080/up{k}", "https://u:p@h{k}/up", "a://b/{k}x/c"] {
                     let line = "get " + template.replacingOccurrences(of: "{k}", with: spelling) + " status=200"
                     let out = LogScrubber.scrub(line)
                     let characters = Array(spelling)
