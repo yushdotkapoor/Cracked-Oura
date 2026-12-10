@@ -1966,6 +1966,26 @@ def test_an_incremental_run_dates_only_the_error_rows_it_changed(env, monkeypatc
     ring.check()
 
 
+def test_an_incremental_run_drops_the_error_row_of_a_record_it_re_dates_before_the_cutover(env):
+    """WP-S1 review minor 1: the incremental sweep is the only step that removes this row, since no chunk loads a
+    record dated before the cutover. An inserted anchor moves a corrupt record from cutover+1 min to cutover-3.8 min."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    bad = wrec(116 * MIN + 12_000, layouts.TAG_TEMPERATURE, b"\x01")     # ring 1 h 56.2 min
+    ring.upload([anchor(0, cut - 2 * HOUR), bad, anchor(4 * HOUR, cut + 2 * HOUR + 10 * MIN)],
+                received_ms=cut + 2 * HOUR + 11 * MIN)
+    ring.run()                                                         # 25/24 of the counter: cut + 1.04 min
+    bad_id = rows("SELECT id FROM ring_record WHERE body = ?", (bad.body,))[0][0]
+    assert rows("SELECT record_id FROM ring_decode_error") == [(bad_id,)]
+    assert state(ring.id)["outside_interval_records"] == 1          # the anchor at ring 0
+    ring.check()
+    ring.upload([anchor(2 * HOUR, cut)], received_ms=cut + 2 * HOUR + 12 * MIN)
+    report = ring.run()                                                # 1:1 up to the new anchor: cut - 3.8 min
+    assert not report.full and state(ring.id)["outside_interval_records"] == 2
+    assert rows("SELECT record_id FROM ring_decode_error") == []
+    ring.check()
+
+
 @pytest.mark.parametrize("start, chunks", [
     (ms(2026, 2, 9, 4, 40), 3),                     # exactly 20 minutes: a session, and rule (b) reaches chunk 1
     (ms(2026, 2, 9, 4, 40, 0, 100_000), 2),         # 19 min 59.9 s: no session, and rule (b) does not count it
@@ -2157,6 +2177,46 @@ def test_a_role_written_while_the_loop_runs_is_decoded_within_two_ticks(env, mon
 
     asyncio.run(main())
     assert len(ring.temperature()) == 3 * 24 - 1
+
+
+def test_a_bad_marker_is_logged_once_per_change_not_on_every_tick(env, monkeypatch, caplog):
+    """WP-S1 review nit 2: the loop reads the marker on every tick (2,880 a day). A marker that stays malformed warns
+    once in 10 ticks; a different problem warns once more, and the recovery is logged once."""
+    import logging
+
+    from conftest import plant_special_file
+    ticks = []
+    read_role = pipeline.role.read_role
+    monkeypatch.setattr(pipeline.role, "read_role", lambda: ticks.append(1) or read_role())
+
+    async def ten_ticks():
+        ticks.clear()
+        loop = asyncio.create_task(pipeline.decode_loop(interval_s=0.001))
+        while len(ticks) < 10:
+            await asyncio.sleep(0.001)
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    def logged():
+        return [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "RingRole"]
+
+    env.set_role("LIVE")
+    with caplog.at_level(logging.INFO, logger="RingRole"):
+        asyncio.run(ten_ticks())
+        assert logged() == [("WARNING", "The instance role marker is malformed; treated as no marker.")]
+        env.set_role(None)
+        plant_special_file(os.path.join(env.data_dir, pipeline.role.MARKER_NAME), "dangling")
+        asyncio.run(ten_ticks())
+        env.set_role(None)
+        env.set_role("live")
+        asyncio.run(ten_ticks())
+        asyncio.run(ten_ticks())
+    assert logged() == [
+        ("WARNING", "The instance role marker is malformed; treated as no marker."),
+        ("WARNING", "The instance role marker could not be read (OSError); treated as no marker."),
+        ("INFO", "The instance role marker is now live."),
+    ]
 
 
 def test_an_anchor_at_an_absurd_ring_ms_leaves_its_window_undated(env):

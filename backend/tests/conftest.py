@@ -234,13 +234,13 @@ def call_without_blocking(call, fifo_path, seconds: float = 5.0):
 
 RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery")
 RING_FILES = ("ring_keys.json", "ring_devices.json", "backup_status.json", "instance_role")
-RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys")
+RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys", "backend.src.ring.role")
 
 
 def _clear_ring_state() -> None:
     """
     Empties the ring tables, deletes ring rows from the reading tables and ring sessions, removes the
-    ring files and the role marker, and clears the module caches of ring.devices and ring.keys.
+    ring files and the role marker, and clears the module state of ring.devices, ring.keys and ring.role.
     Rows from an export (ring_id null, other session ids) are kept.
     """
     import sys
