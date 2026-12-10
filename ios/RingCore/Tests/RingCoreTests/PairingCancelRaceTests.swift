@@ -53,7 +53,7 @@ final class PairingCancelRaceTests: XCTestCase {
         XCTAssertEqual(w.wizard?.authNoResult, 1)
         XCTAssertEqual(w.ring.writes.auths, 1)
         w.ring.nonceAnswer = { $0 == 2 ? .status(0x00) : nil }
-        XCTAssertEqual(runCancelling(w, on: "nonce request: a reply of"), .stopped(at: .r10, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(runCancelling(w, on: "nonce request: a reply of"), .stopped(at: .r10, reason: PairingWorld.interruptedWarned))
         XCTAssertEqual(w.state.syncLatch?.reason, PairingFlow.noResultLatchReason, "the unusable reply makes the count 2 and latches")
         XCTAssertEqual(w.wizard?.authNoResult, 0)
         let nonces = w.ring.nonceRequests
@@ -67,7 +67,7 @@ final class PairingCancelRaceTests: XCTestCase {
     func testAnUnusableNonceReplyThenACancelAtCount0StillCounts() {
         let w = PairingWorld()
         w.ring.nonceAnswer = { $0 == 1 ? .status(0x00) : nil }
-        XCTAssertEqual(runCancelling(w, on: "nonce request: a reply of"), .stopped(at: .r10, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(runCancelling(w, on: "nonce request: a reply of"), .stopped(at: .r10, reason: PairingWorld.interruptedWarned))
         XCTAssertEqual(w.wizard?.authNoResult, 1, "the reply counts")
         XCTAssertNil(w.state.syncLatch)
         w.ring.authMode = { _ in .silence }
@@ -81,7 +81,7 @@ final class PairingCancelRaceTests: XCTestCase {
     func testAResult01ThenACancelStillLatches() {
         let w = PairingWorld()
         w.ring.authMode = { _ in .result(0x01) }
-        XCTAssertEqual(runCancelling(w, on: "authentication refused (result 01)"), .stopped(at: .r10, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(runCancelling(w, on: "authentication refused (result 01)"), .stopped(at: .r10, reason: PairingFlow.interruptedText), "result 01 cleared the flag: no warning")
         XCTAssertEqual(w.state.syncLatch?.reason, "authentication refused (result 01)")
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.authNoResult, 0)
@@ -123,7 +123,7 @@ final class PairingCancelRaceTests: XCTestCase {
             }, disarm: { XorCipher.onEncrypt = nil }) else { return }
             XCTAssertEqual(w.state, c.before, "start \(start): nothing persisted after the cancel")
             XCTAssertEqual(w.ring.writes.auths, blocks, "start \(start): no block")
-            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingFlow.interruptedText), "start \(start)")
+            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingWorld.interruptedWarned), "start \(start)")
             w.ring.authMode = { _ in .silence }
             for _ in 0 ..< 3 where w.state.syncLatch == nil { _ = w.run() }
             XCTAssertNotNil(w.state.syncLatch, "start \(start)")
@@ -142,7 +142,7 @@ final class PairingCancelRaceTests: XCTestCase {
                 if step == .r17 { fire() }
             }
         }, disarm: {}) else { return }
-        XCTAssertEqual(c.outcome, .stopped(at: .r17, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(c.outcome, .stopped(at: .r17, reason: PairingWorld.interruptedWarned))
         XCTAssertNotNil(w.wizard, "R17's commit did not run")
         XCTAssertEqual(w.state, c.before, "nothing persisted after the cancel")
     }
@@ -184,7 +184,7 @@ final class PairingCancelRaceTests: XCTestCase {
             guard let c = runCancelling(b, arm: { fire in b.notifier.onNotify = { if $0 == "sync_latch" { fire() } } },
                                         disarm: { b.notifier.onNotify = nil }) else { continue }
             XCTAssertNotNil(b.state.syncLatch, p.name)
-            if case .stopped(_, PairingFlow.interruptedText)? = c.outcome {} else {
+            if case .stopped(_, let reason)? = c.outcome, reason.hasPrefix(PairingFlow.interruptedText) {} else {
                 XCTFail("\(p.name): \(String(describing: c.outcome))")
             }
             XCTAssertEqual(b.run(), withoutCancel, "\(p.name): the next run is as without the cancel")
@@ -217,7 +217,7 @@ final class PairingCancelRaceTests: XCTestCase {
             XCTAssertEqual(wizardCallsAfter(w, c), ["wizard: disconnect"], "start \(start)")
             XCTAssertEqual(w.owner.shown.count, c.shown, "start \(start): no page")
             XCTAssertEqual(w.notifier.kinds.count - c.notes, start == 1 ? 1 : 0, "start \(start): only the latch's notification")
-            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingFlow.interruptedText), "start \(start)")
+            XCTAssertEqual(c.outcome, .stopped(at: .r10, reason: PairingWorld.interruptedWarned), "start \(start)")
         }
     }
 }

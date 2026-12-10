@@ -262,6 +262,21 @@ final class PairingEvidenceTests: XCTestCase {
         XCTAssertEqual(w.ring.totalCalls, calls, "nothing is sent to a keyed ring before Start over")
     }
 
+    /// Abandon on R6's keyed stop: the owner's reset did not take, so the start page's notice hedges it as
+    /// v3:990 does and does not call the ring reset (the review).
+    func testAnAbandonAfterAKeyedR6DoesNotCallTheRingReset() throws {
+        let w = PairingWorld()
+        w.ring.key = Array(200 ..< 216)   // another host's key
+        XCTAssertEqual(w.run(), .stopped(at: .r6, reason: PairingFlow.keyedText))
+        let calls = w.ring.totalCalls
+        let said = try XCTUnwrap(w.flow.abandon(serial: w.serial))
+        XCTAssertEqual(said, PairingFlow.abandonedAfterResetText)
+        XCTAssertTrue(said.contains("If the ring's reset took, it is open to any phone in range"), said)
+        XCTAssertFalse(said.contains("stays reset"), said)
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.ring.totalCalls, calls, "abandoning sends nothing to the ring")
+    }
+
     /// `KEYED` at R6 for each keyed status the probe class knows (01 and 03).
     func testKeyedStatus03IsKeyedToo() {
         let w = PairingWorld()

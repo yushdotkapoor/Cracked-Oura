@@ -21,7 +21,7 @@ final class CodecStateTests: XCTestCase {
         "peripheral_id", "hardware_id", "firmware", "bootloader", "api", "prompt_seen", "probe_class",
         "bond_proven", "reset_evidence", "install_state", "install_attempts", "install_ack_inferred",
         "auth_ok", "verified_reported", "reconnect_ok", "bundling_approved", "auth_no_result",
-        "install_sent_before", "oura_app_cut_off_confirmed", "forgotten_confirmed",
+        "install_sent_before", "oura_app_cut_off_confirmed", "forgotten_confirmed", "install_refused_only",
     ]
     static let appKeys: Set<String> = [
         "v", "rings", "outbox", "tz_log", "last_tz", "rejections_in_a_row", "sync_latch", "upload_pause",
@@ -102,6 +102,7 @@ final class CodecStateTests: XCTestCase {
         wizard.bundlingApproved = true
         wizard.ouraAppCutOffConfirmed = true
         wizard.forgottenConfirmed = true
+        wizard.installRefusedOnly = true
         var state = allNil()
         state.rings["SYNTHETIC0001"] = ring
         state.outbox[0].tzAtMs = [1798700000000, 1798750000000]
@@ -227,6 +228,22 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(decoded, wizard)
         XCTAssertFalse(decoded.ouraAppCutOffConfirmed)
         XCTAssertFalse(decoded.forgottenConfirmed)
+    }
+
+    /// A wizard written before `install_refused_only` existed decodes with it false, so an older record never
+    /// gets wizard-1's stop or its Abandon (the PA's ruling).
+    func testAWizardWithoutTheRefusedOnlyKeyDecodesFalse() throws {
+        var wizard = Self.bareWizard()
+        wizard.ownerResetConfirmed = true
+        wizard.installState = .refused
+        wizard.installSentBefore = true
+        wizard.installRefusedOnly = true
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(wizard)) as? [String: Any])
+        XCTAssertEqual(object.removeValue(forKey: "install_refused_only") as? Bool, true)
+        let decoded = try JSONDecoder().decode(WizardState.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertFalse(decoded.installRefusedOnly)
+        XCTAssertFalse(PairingFlow.everyInstallRefused(decoded))
+        XCTAssertFalse(PairingFlow.abandonAllowed(decoded))
     }
 
     /// A ring written before `battery_percent` and `battery_at_ms` existed decodes, with no battery.

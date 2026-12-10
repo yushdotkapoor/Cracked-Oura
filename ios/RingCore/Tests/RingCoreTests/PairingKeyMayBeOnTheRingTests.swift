@@ -114,13 +114,14 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
     // MARK: §3.2
 
     /// §3 test 3, the common case: a ring keyed by another host refuses our first install with `25 01 02` →
-    /// "refused", the flag true, §3.2's text. Start over → R5 (no R1 to R4); R6 `.keyed` → exactly one
+    /// "refused", the flag true, and (every install refused outright) wizard-1's stop in place of §3.2's text, with
+    /// Start over still offered. Start over → R5 (no R1 to R4); R6 `.keyed` → exactly one
     /// authentication; result 01 → latch, "refused", the flag false, and the latch's page gives a1:390's text.
     /// `clearLatch`, Start over → R2; a new run whose R6 answers `.keyed` stops and writes no block.
     func testAForeignKeyCostsOneResultThenStartOverLeadsToR2() throws {
         let w = PairingWorld()
         w.ring.installMode = { _ in .status(0x02) }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop))
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.installSentBefore, true)
         w.ring.key = Self.foreign   // the other host's key, behind the refusal
@@ -150,7 +151,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
     func testAForeignKeysNonceRefusal03ClearsTheFlagAndStartOverLeadsToR2() throws {
         let w = PairingWorld()
         w.ring.installMode = { _ in .status(0x02) }
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop))
         w.ring.key = Self.foreign
         w.ring.nonceAnswer = { _ in .status(0x03) }
         try w.flow.startOver()
