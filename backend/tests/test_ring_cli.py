@@ -275,6 +275,26 @@ def test_set_cutover_later_requests_from_the_old_start_and_never_raises_a_reques
     assert decode_state(ring_id) == (1, 5, 2, "{}")  # the standing lower request stays; the request is counted
 
 
+def test_the_start_line_noted_with_its_offset_gives_the_old_start_back_after_a_restore(env, capsys, monkeypatch):
+    """
+    docs/ring-live-setup.md step 11 and docs/backup.md: the owner notes the `start` line of `ring status` with the
+    zone's UTC offset. After a restore from an archive taken before registration, the app registers the ring again
+    and its start is that moment; `set-cutover <serial> <noted start> --force` with the typed serial puts it back.
+    """
+    register(SERIAL, tz=NEW_YORK, now=CUTOVER)
+    (noted,) = [line.split()[1] for line in status_run(capsys, monkeypatch).splitlines()
+                if line.strip().startswith("start ")]
+    assert noted == "2027-01-06T07:00:00"
+    with tx() as conn:  # the restored archive: authorised, never registered
+        conn.execute("DELETE FROM ring_timezone")
+        conn.execute("UPDATE ring_device SET cutover_utc_ms = NULL, cutover_at = NULL, registered_at_ms = NULL")
+    register(SERIAL, tz=NEW_YORK, now=NOW - DAY)
+    assert one("SELECT cutover_utc_ms FROM ring_device") == (NOW - DAY,)
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, noted + "-05:00", "--force", lines=[SERIAL])
+    assert r.code == 0 and r.prompts == 1, r.err
+    assert one("SELECT cutover_utc_ms FROM ring_device") == (CUTOVER,)
+
+
 def test_set_cutover_refuses_without_force(env, capsys, monkeypatch):
     registered()
     before = snapshot()

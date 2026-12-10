@@ -310,24 +310,60 @@ moves forward. A way for the app to resume from what the server has (re-adopting
 WP-R) does not exist yet. Count the records between the archive's time and the loss as gone, and
 restore the newest archive you have.
 
-An archive older than the ring app's setup needs more:
+With an archive from before the app registered the ring (such as the one from
+[ring-live-setup.md](ring-live-setup.md) step 10), that is every ring reading the server had, not only
+those after the archive: the server stores nothing for a ring before its registration. That is why step
+11 there takes a backup right after the first sync. If the phone changed time zone during the lost
+stretch, later readings may show in the old zone's local time until the phone's next zone change.
 
-- **Made before `add-app`:** the server does not know the app's device token (uploads get 401 and the
-  app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know its
-  certificate either. Give the app a new bundle, as in [ring-live-setup.md](ring-live-setup.md) steps 6,
-  7 and 9: `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
+An archive older than part of the ring setup needs more. `cli` below is `backend/venv/bin/python -m
+backend.src.cli`, run from the checkout. The step numbers are those of
+[ring-live-setup.md](ring-live-setup.md).
+
+- **Made before `ring init-role` (step 4):** every ring request gets 503 `role_not_set`. Run `cli ring
+  init-role live` (never `scratch`).
+- **Made before `cli ring authorise` (step 5):** uploads get 403 `ring_not_authorised` and the app pauses
+  them. Run `cli ring authorise <SERIAL>` again at once, then tap **Try again** on the app's line
+  "Uploads to your server are paused". Authorising sets the ring's authorisation time to now, and no
+  command can put the ring's start before it: what the phone held from before it is stored but can
+  never be shown. The registration bullet below then applies too.
+- **Made before `add-app` (step 6):** the server does not know the app's device token (uploads get 401
+  and the app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know
+  its certificate either. Give the app a new bundle, as in steps 6, 7 and 9: `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
   deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
   import puts the new credentials in force and lifts the app's upload pause. **Never delete or
   reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
   nothing can take the ring over again yet ([mac-first-build.md](mac-first-build.md)).
-- **Made before `cli ring authorise`:** uploads get 403 `ring_not_authorised` and the app pauses them.
-  Run `cli ring authorise <SERIAL>` again (ring-live-setup.md step 5), then tap **Try again** on the
-  app's line "Uploads to your server are paused".
-- **Made before the wizard stored the ring's key on the server:** the server cannot decode the ring's
-  data. Run `cli ring set-key <SERIAL>`: if it says `A key is already stored`, the archive has the key
-  and nothing changed; otherwise type the key from your written copy.
-- **Made before the app registered the ring:** uploads get 403 `ring_not_registered`. The app pauses
-  them, registers the ring again at its next connection with the ring, and that lifts the pause.
+- **Made before the wizard stored the ring's key on the server:** the server has no copy of the key.
+  Decoding does not need it, but the server is one of the key's three copies. Run `cli ring set-key
+  <SERIAL>`: if it says `A key is already stored`, the archive has the key and nothing changed;
+  otherwise type the key from your written copy.
+- **Made before the app registered the ring** (such as the step 10 archive): uploads get 403
+  `ring_not_registered`. The app shows "Registration pending", keeps reading the ring and keeps the data
+  on the phone. After its next session with the ring, or at its next launch, it registers the ring
+  again, which lifts the pause. The server then gives the ring a new start, the moment of this
+  registration, because the archive does not say when the ring took its key. Everything the phone
+  uploads from before that moment is stored but not shown: `cli ring status` says `… records are dated
+  outside this ring's interval and are not decoded`, and the ring card on the dashboard says they are
+  not shown. To show them:
+  1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`.
+  2. Import again any Oura export you had imported after the archive's date. Do it first: the next
+     command checks the new start against the Oura readings that are there when it runs.
+  3. Run `cli ring set-cutover <SERIAL> '<start>' --force` and type the serial when asked. `<start>` is
+     the `start` line you wrote down in step 11 with its UTC offset, for example
+     `'2027-01-15T07:00:00-05:00'`. Without that note, use the time you started the reset-day wizard,
+     with its offset. The command deletes nothing. It moves the start and asks for a re-decode, after
+     which the readings show. The date where the baselines switch from Oura's readings to the ring's
+     moves with the start.
+  4. If it refuses with `The start would be before the newest reading imported from Oura.`, choose a
+     time just after that reading. Don't add `--allow-overlap`.
+
+  `cli ring status` then keeps saying `The key is not yet proven on the ring.`: the app reports that
+  proof only once, during the wizard. That line changes nothing else. If `start` already shows the
+  start you wrote down (an archive taken during the wizard can give that), there is nothing to do.
+- **Made before you ended an earlier ring's ownership:** the registration gets 409
+  `another_ring_active` and uploads stay paused. Run `cli ring end-ownership <old serial> --at <time>`
+  again, with the end it had.
 
 Take a backup right after any change to the ring setup ([ring-live-setup.md](ring-live-setup.md)
 does).

@@ -290,7 +290,18 @@ needs a successful backup less than 48 hours old, which the daily timer keeps fr
 
 ## 11. After the switch-over
 
-Once the reset-day wizard has finished and the first sync has arrived (`$PY -m backend.src.cli ring
-status`), run `deploy/backup-data.sh` once more. From then on the archives have the ring's key and its
-registration. A restore from an older one needs the extra steps in [backup.md](backup.md), "Restore onto
-the server".
+Once the reset-day wizard has finished and the first sync has arrived:
+
+```sh
+$PY -m backend.src.cli ring status       # Ring <SERIAL>: registered, then its start line
+deploy/backup-data.sh
+```
+
+Write down the `start` line, for example `start           2027-01-15T07:00:00`, with the UTC offset the
+phone's time zone had that day added: `2027-01-15T07:00:00-05:00`. The line is the ring's local time
+and carries no offset itself. After a restore from an archive older than this backup, the server gives
+the ring a new, later start, and `cli ring set-cutover` needs this note to put the old one back
+([backup.md](backup.md), "Restore onto the server").
+
+Copy this archive off the machine now ([backup.md](backup.md), step 6). From here on the archives have
+the ring's key and its registration.
