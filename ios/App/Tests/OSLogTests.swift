@@ -1481,6 +1481,19 @@ final class OSLogTests: XCTestCase {
                 (codes.dropLast() + [""]).map { "\(status) \($0)" }
             },
             "Pairing.swift: Self.describe(outcome)": ["latched"] + steps.map { "stopped at \($0)" },
+            // The drain's per-fetch, FINAL and clock lines (audit PKG-5): back-off steps, one status byte, counts,
+            // durations and fixed words. Few samples each, as the line multiplies them; a group of digits between
+            // two words links to no other.
+            "DrainEngine.swift: back": ["none", "again", "0", "100", "1000"],
+            "DrainEngine.swift: result": ["none", "00", "ff", "2f"], "DrainEngine.swift: n": ["none", "0", "65535"],
+            "DrainEngine.swift: parser.envelopes": ["0", "4096"], "DrainEngine.swift: records.count": ["0", "4096"],
+            "DrainEngine.swift: s.fetchNew": ["0", "4096"], "DrainEngine.swift: far": ["0", "12"],
+            "DrainEngine.swift: below": ["0", "4096"], "DrainEngine.swift: descents": ["0", "4095"],
+            "DrainEngine.swift: chunkBytes": ["0", "16777216"], "DrainEngine.swift: ms": ["0", "120000"],
+            "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared"],
+            "DrainEngine.swift: s.confirmation": ["none", "delivered", "ff empty", "rolled back"],
+            "DrainEngine.swift: anchorNote": ["sent"] + ["nothing accepted", "a replay", "the pass limit", "the wizard waits",
+                                                         "the last fetch gives none"].map { "none (\($0))" },
             // The background coordinator (WP6d), as it describes a session's end.
             "BackgroundCoordinator.swift: Self.describe(outcome)": outcomes.map(BackgroundCoordinator.describe),
             #"cancelled ? "; link cancelled" : """#: ["", "; link cancelled"],
@@ -1597,7 +1610,11 @@ final class OSLogTests: XCTestCase {
         // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
         XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
                            "session ended: latched; link cancelled", "gate set: 0 pending connects cancelled",
-                           "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02"])
+                           "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02",
+                           "fetch: back 100, result ff, n 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
+                           "fetch: back none, result 00, n 65535, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
+                           "final: replay yes, replaying kept, confirmation ff empty, anchor none (a replay)",
+                           "clock record known: the ring logs the clock command"])
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
         let changed = messages.filter { LogScrubber.scrub($0) != $0 }
         XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
