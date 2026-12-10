@@ -10,20 +10,34 @@ import Foundation
 import XCTest
 @testable import RingCore
 
-final class SimExecutor: TaskExecutor, @unchecked Sendable {
+/// A TaskExecutor, which macOS has from 15 (iOS 18) while the package builds for macOS 14 (iOS 17): gated for
+/// that, as the app's tests do (WizardTestWorld.swift). On an older OS a simulation stops at its first job.
+/// A stop, not a skip (PA ruling): the owner's Mac runs a newer macOS, and a skip needs `try` at every world.
+final class SimExecutor: @unchecked Sendable {
     private let lock = NSLock()
     private var jobs: [UnownedJob] = []
 
-    func enqueue(_ job: consuming ExecutorJob) {
-        let unowned = UnownedJob(job)
-        lock.withLock { jobs.append(unowned) }
+    /// Starts `body` in a task whose jobs this executor runs.
+    @discardableResult
+    func start(_ body: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        guard #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) else { preconditionFailure("no TaskExecutor") }
+        return Task(executorPreference: self) { await body() }
     }
 
     /// Runs queued jobs, and the jobs they queue, until none is left.
     func runUntilIdle() {
+        guard #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) else { preconditionFailure("no TaskExecutor") }
         while let job = lock.withLock({ jobs.isEmpty ? nil : jobs.removeFirst() }) {
             job.runSynchronously(on: asUnownedTaskExecutor())
         }
+    }
+}
+
+@available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
+extension SimExecutor: TaskExecutor {
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unowned = UnownedJob(job)
+        lock.withLock { jobs.append(unowned) }
     }
 }
 
@@ -145,7 +159,7 @@ final class Sim: @unchecked Sendable {
     /// Nil on a deadlock (no job ready, no sleeper, no event) or after `maxSteps` clock moves.
     func run<T: Sendable>(maxSteps: Int = 5_000_000, _ body: @escaping @Sendable () async -> T) -> T? {
         let box = ResultBox<T>()
-        Task(executorPreference: executor) {
+        executor.start {
             box.set(await body())
         }
         var steps = 0
@@ -159,7 +173,7 @@ final class Sim: @unchecked Sendable {
 
     /// Starts a task on the executor without waiting for it; `runUntil` drives it.
     func spawn(_ body: @escaping @Sendable () async -> Void) {
-        Task(executorPreference: executor) { await body() }
+        executor.start { await body() }
         executor.runUntilIdle()
     }
 

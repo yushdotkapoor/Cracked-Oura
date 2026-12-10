@@ -8,9 +8,8 @@
 # The team is passed on the command line and is not stored here. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
 #
-# Not buildable yet: the target OuraRing is an application, and none of WP6a's files (design v3
-# I1, WP6a) is its entry point. The `@main` type belongs to WP6d (`AppDelegate.swift`), as ruled
-# for WP6a; the project generates and builds once WP6d has merged. There is no stand-in here.
+# The entry point is WP6c's `@main` type, OuraRingApp in App/Sources/UI/OuraRingApp.swift (SwiftUI),
+# which adopts WP6d's AppDelegate. Not yet built in Xcode: the first build on the Mac is the check.
 #
 # SWIFT_VERSION is "5.0", as ruled for WP6a, where design v3 G5 ("Project settings") says "5.10":
 # swiftc 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`,
@@ -103,3 +102,13 @@ schemes:
     test:
       targets:
         - OuraRingTests
+  # The app over scripted fakes (App/Sources/UI/Debug): no Keychain, Bluetooth, network or app directory.
+  # Debug configuration only; a release build compiles none of it and ignores the argument.
+  OuraRing (scripted fakes):
+    build:
+      targets:
+        OuraRing: all
+    run:
+      config: Debug
+      commandLineArguments:
+        "-scriptedFakes": true

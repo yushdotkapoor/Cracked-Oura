@@ -299,7 +299,7 @@ final class PairingGateTests: XCTestCase {
         XCTAssertTrue(w.advance(until: { other.connected }))
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        let task = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
         XCTAssertTrue(w.gate.pairingWaits)
         task.cancel()
@@ -336,7 +336,7 @@ final class PairingGateTests: XCTestCase {
         let left = w.log.count(containing: "left the gate")
         let flow = w.flow
         let ended = ResultBox<PairingOutcome>()
-        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        let task = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { w.owner.pages.count > pages }))
         XCTAssertEqual(w.owner.pages.last?.step, .syncWait)
         task.cancel()
@@ -561,7 +561,7 @@ final class PairingGateTests: XCTestCase {
             w.trace.add("gate \(active)")
             if active { task.value?.cancel() }
         }
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: PairingFlow.interruptedText))
         XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])
@@ -586,7 +586,7 @@ final class PairingGateTests: XCTestCase {
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         XCTAssertEqual(ended.value, .stopped(at: .r6, reason: PairingFlow.interruptedText))
         let lines = w.trace.lines
@@ -613,7 +613,7 @@ final class PairingGateTests: XCTestCase {
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         XCTAssertEqual(ended.value, .stopped(at: .r10, reason: PairingFlow.interruptedText))
         XCTAssertNil(w.state.syncLatch, "no latch after the cancel")
@@ -638,7 +638,7 @@ final class PairingGateTests: XCTestCase {
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         w.settle()
         XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingFlow.interruptedText))
@@ -666,7 +666,7 @@ final class PairingGateTests: XCTestCase {
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         w.settle()
         XCTAssertEqual(ended.value, .stopped(at: .r7, reason: PairingFlow.interruptedText))
@@ -736,7 +736,7 @@ final class PairingGateTests: XCTestCase {
         w.gate.addObserver { active in w.trace.add("gate \(active)") }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        let task = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        let task = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { !w.owner.pages.isEmpty }))
         XCTAssertTrue(gate.pairingWaits)
         task.cancel()
