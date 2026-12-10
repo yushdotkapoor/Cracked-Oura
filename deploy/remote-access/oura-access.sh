@@ -74,6 +74,13 @@ SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
 STATE_LOCK="$PKI_DIR/state.lock"
 LOCK_WAIT=30   # seconds
+READ_MAX=1048576   # bytes: the most read from access.env or a file install takes; each is a few KiB at most
+
+# Writes the file $1 to stdout: opened once, never through a symbolic link, without waiting for a
+# FIFO's writer, and at most 17 blocks of 64 KiB, so a link to /dev/zero or a FIFO put into pki/
+# can neither fill a disk nor hang a command (install runs as root). The caller refuses more than
+# READ_MAX bytes.
+read_capped() { dd if="$1" iflag=nofollow,nonblock bs=64k count=17 status=none; }
 
 # A device name: also the only names a line of devices.map or a ring token can have.
 valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
@@ -257,7 +264,8 @@ write_settings_locked() {
 }
 
 load_settings() {
-    [ -f "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
+    # Not -f, which follows a link: read_settings refuses a link, and reads a FIFO as empty.
+    [ -e "$SETTINGS" ] || [ -L "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
     read_settings
 }
 
@@ -267,7 +275,13 @@ load_settings() {
 # zeros). So no value can hold shell code, or a space, ';', '{' or quote for nginx. add-app checks the address
 # more strictly (valid_host, valid_port).
 read_settings() {
-    local line key value n=0 seen=" " LC_ALL=C
+    local text line key value n=0 seen=" " LC_ALL=C
+    # Read once (read_capped). The "." keeps the newlines at the end, which $(...) would cut; bash drops a NUL (with
+    # a warning, sent to /dev/null here), as `read` did, and the checks below see what is left.
+    { text=$(read_capped "$SETTINGS" && echo .); } 2>/dev/null \
+        || die "$SETTINGS could not be read, or is a symbolic link; refusing to use it"
+    text=${text%.}
+    [ "${#text}" -le "$READ_MAX" ] || die "$SETTINGS is over 1 MiB; refusing to use it"
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
         [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || die "$SETTINGS line $n is not KEY=VALUE; refusing to use it"
@@ -282,6 +296,7 @@ read_settings() {
         if [ "$key" = HOST ]; then
             [[ $value =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
                 || die "$SETTINGS line $n: HOST is not a hostname (letters, digits, '.' and '-'); refusing to use it"
+            [ "${#value}" -le 253 ] || die "$SETTINGS line $n: HOST is longer than 253 characters; refusing to use it"
         else
             [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
                 || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
@@ -291,7 +306,7 @@ read_settings() {
             PORT) PORT=$value ;;
             BACKEND_PORT) BACKEND_PORT=$value ;;
         esac
-    done < "$SETTINGS" || die "could not read $SETTINGS"
+    done < <(printf '%s' "$text")
     for key in HOST PORT BACKEND_PORT; do
         [[ $seen == *" $key "* ]] || die "$SETTINGS has no $key line; refusing to use it"
     done
@@ -909,13 +924,16 @@ cmd_install() {
     # code, and this command runs as root.
     INSTALL_TMP=$(mktemp -d)
     trap 'rm -rf -- "$INSTALL_TMP"' EXIT
-    # Each file root takes from pki/ is read once, into root's own directory, and only that copy is checked and
-    # installed: a change to pki/ after this is not installed.
+    # Each file root takes from pki/ is read once (read_capped), into root's own directory, and only that copy is
+    # checked and installed: a change to pki/ after this is not installed.
     local name
     for name in ca.crt server.crt server.key devices.map; do
         [ ! -L "$PKI_DIR/$name" ] && [ -f "$PKI_DIR/$name" ] \
             || die "$PKI_DIR/$name is a symbolic link or not a regular file; refusing to install it"
-        cat -- "$PKI_DIR/$name" > "$INSTALL_TMP/$name"
+        read_capped "$PKI_DIR/$name" > "$INSTALL_TMP/$name" 2>/dev/null \
+            || die "$PKI_DIR/$name could not be read, or is a symbolic link; refusing to install it"
+        [ "$(stat -c %s -- "$INSTALL_TMP/$name")" -le "$READ_MAX" ] \
+            || die "$PKI_DIR/$name is over 1 MiB; refusing to install it"
     done
     # nginx includes devices.map in its configuration, read as root: a line other than the ones add-device and
     # add-app write (or a comment, or a blank line) could be any directive.

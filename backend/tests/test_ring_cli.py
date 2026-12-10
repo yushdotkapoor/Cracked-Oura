@@ -49,7 +49,7 @@ import sys
 import threading
 import time
 import types
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -400,30 +400,38 @@ def test_set_cutover_with_allow_overlap_says_what_it_does_to_the_nights(env, cap
     assert decode_state(ring_id)[:3] == (1, NEW_START_MS, 1)
 
 
-@pytest.mark.parametrize("newest_in", ["heart_rate", "temperature"])
-def test_set_cutover_refusal_names_the_newest_export_reading_of_both_tables(env, capsys, monkeypatch, newest_in):
+@pytest.mark.parametrize("newest_in, newest, suggested, short", [
+    ("heart_rate", datetime(2027, 1, 5, 10, 15, 30, 500000), "2027-01-05T10:15:31-05:00", "2027-01-05T10:15:30-05:00"),
+    ("temperature", datetime(2027, 1, 5, 10, 15, 30, 500000), "2027-01-05T10:15:31-05:00", "2027-01-05T10:15:30-05:00"),
+    # New York skips from 02:00 to 03:00 that night. A second after the reading, with the offset after the change,
+    # is 01:00 in New York: refused. The suggestion is the first instant after the gap.
+    ("heart_rate", datetime(2027, 3, 14, 1, 59, 59, 400000), "2027-03-14T03:00:00-04:00", "2027-03-14T02:00:00-04:00"),
+], ids=["heart_rate", "temperature", "dst-gap"])
+def test_set_cutover_refusal_names_the_newest_export_reading_and_a_start_after_it(env, capsys, monkeypatch, newest_in,
+                                                                                  newest, suggested, short):
     """
-    WP-O item 17: backup.md says to choose a time just after the newest Oura reading, so the refusal names it.
-    It is the value the check compares against, the newest of both tables, printed to the second in local time
-    without an offset (the export has none). Typed back with a second and the ring's offset, it is accepted.
+    WP-O items 17 and 19: backup.md says to start just after the newest Oura reading, so the refusal names it (the
+    value the check compares against, the newest of both tables, to the second, local time without an offset: the
+    export has none) and the earliest start after it in the ring's zone, which the same check takes. Typed back, that
+    start is accepted; the reading's own time, or a second later in a DST gap, is not.
     """
     ring_id = registered()
+    env.clock.now = ms(2027, 3, 20)                                       # after every suggested start
     other = "temperature" if newest_in == "heart_rate" else "heart_rate"
-    add_reading(other, datetime(2027, 1, 5, 9, 0))
-    add_reading(newest_in, datetime(2027, 1, 5, 10, 15, 30, 500000))
-    add_reading(other, datetime(2027, 1, 6, 9, 0), ring_id=ring_id)    # the ring's own reading does not count
+    add_reading(other, newest - timedelta(hours=1))
+    add_reading(newest_in, newest)
+    add_reading(other, newest + timedelta(days=1), ring_id=ring_id)    # the ring's own reading does not count
     r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, NEW_START, "--force", lines=[SERIAL])
     assert (r.code, r.prompts) == (1, 0)
-    assert r.err == (f"Error: {store.INTERVAL_REFUSALS['before_export_rows']} The newest is at 2027-01-05T10:15:30 "
-                     "local time (Oura's export has no UTC offset). Choose a time after it: add a second and the "
-                     "ring's UTC offset at that time. Or, to move it there anyway, add --allow-overlap. Nothing was "
-                     "changed.\n")
-    # New York is at -05:00 in January. The printed time itself is half a second short; a second later is not.
-    assert run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, "2027-01-05T10:15:30-05:00", "--force",
-               lines=[SERIAL]).code == 1
-    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, "2027-01-05T10:15:31-05:00", "--force", lines=[SERIAL])
+    assert r.err == (f"Error: {store.INTERVAL_REFUSALS['before_export_rows']} The newest is at "
+                     f"{newest.replace(microsecond=0).isoformat()} local time (Oura's export has no UTC offset). The "
+                     f"earliest start after it, in the ring's time zone, is {suggested}: run the command again with "
+                     "that time. Or, to move it there anyway, add --allow-overlap. Nothing was changed.\n")
+    assert run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, short, "--force", lines=[SERIAL]).code == 1
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, suggested, "--force", lines=[SERIAL])
     assert r.code == 0, r.err
-    assert one("SELECT cutover_utc_ms FROM ring_device WHERE serial = ?", (SERIAL,))[0] == ms(2027, 1, 5, 15, 15, 31)
+    expected = int(datetime.fromisoformat(suggested).timestamp() * 1000)
+    assert one("SELECT cutover_utc_ms FROM ring_device WHERE serial = ?", (SERIAL,))[0] == expected
 
 
 @pytest.mark.parametrize("answer", ["RING0002", "", None])  # a wrong serial, an empty line, end of input

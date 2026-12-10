@@ -1925,6 +1925,101 @@ def test_install_refuses_a_pki_file_that_is_a_symbolic_link(box, name):
     assert box.run("new", "install", PATH=root).returncode == 0
 
 
+READ_MAX = 1 << 20   # the script's READ_MAX
+
+
+def _bounded(box: Sandbox, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    """box.run, failing instead of hanging: after 20 seconds the script and everything it started are killed."""
+    proc = subprocess.Popen([BASH, str(box.script("new")), *args], env=box.env("new", **extra), cwd=str(box.root),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail(f"oura-access.sh {' '.join(args)} hung")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _make(path: Path, kind: str, good: bytes) -> None:
+    path.unlink()
+    if kind == "link-to-dev-zero":
+        path.symlink_to("/dev/zero")
+    elif kind == "link-to-a-good-copy":
+        (path.parent / "good-copy").write_bytes(good)
+        path.symlink_to(path.parent / "good-copy")
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:  # over READ_MAX, though it would be read
+        path.write_bytes(good + b"#" * (READ_MAX + 1 - len(good)) + b"\n")
+
+
+@pytest.mark.parametrize("name", ["ca.crt", "server.crt", "server.key", "devices.map"])
+@pytest.mark.parametrize("kind", ["link-to-dev-zero", "fifo", "over-1-MiB"])
+def test_install_reads_no_pki_file_without_bound(box, name, kind):
+    """
+    WP-O item 19: a pki/ file swapped for a link to /dev/zero or a FIFO must not make root's install write without
+    end or wait for ever. Each one is checked, then read once, capped and not through a link (read_capped); more
+    than READ_MAX bytes is refused.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    path = box.pki("new") / name
+    _make(path, kind, path.read_bytes())
+    done = _bounded(box, "install", PATH=box.fake_root())
+    why = "is over 1 MiB" if kind == "over-1-MiB" else "is a symbolic link or not a regular file"
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr.splitlines()[-1] == f"error: {path} {why}; refusing to install it"
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+@pytest.mark.parametrize("kind", ["link-to-dev-zero", "link-to-a-good-copy", "fifo", "over-1-MiB"])
+def test_no_command_reads_access_env_without_bound(box, kind):
+    """
+    WP-O item 19: every command reads access.env once, capped, not through a link and without waiting for a FIFO's
+    writer (read_capped): a link is refused, even to a good copy; a FIFO with no writer reads as empty.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env = box.pki("new") / "access.env"
+    _make(env, kind, env.read_bytes())
+    why = {"fifo": "has no HOST line",
+           "over-1-MiB": "is over 1 MiB"}.get(kind, "could not be read, or is a symbolic link")
+    root = box.fake_root()
+    for args, extra in ((("install",), {"PATH": root}), (("list",), {"PATH": root}), (("render", "1", "/x"), {})):
+        done = _bounded(box, *args, **extra)
+        assert (done.returncode, done.stdout, done.stderr) == (1, "", f"error: {env} {why}; refusing to use it\n")
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+def test_access_env_is_checked_in_the_c_locale(box):
+    """
+    WP-O item 19: in en_US.UTF-8, bash's [A-Za-z] matches ä, so without read_settings' LC_ALL=C a HOST no hostname
+    has would pass.
+    """
+    probe = subprocess.run([BASH, "-c", "[[ ä =~ ^[A-Za-z]$ ]]"], env={"LC_ALL": "en_US.UTF-8"}, capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("this test needs a locale in which bash's [A-Za-z] matches ä, and en_US.UTF-8 is not one here")
+    env = box.pki("new") / "access.env"
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env.write_text(f"HOST=exämple.com\n{_REST}", encoding="utf-8")
+    for args, extra in ((("install",), {"PATH": box.fake_root()}), (("list",), {}), (("render", "1", "/x"), {})):
+        done = box.run("new", *args, LC_ALL="en_US.UTF-8", **extra)
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr == f"error: {env} {_NOT_A_HOST}; refusing to use it\n"
+
+
+def test_access_env_takes_a_host_of_at_most_253_characters(box):
+    env = box.pki("new") / "access.env"
+    for host in (".".join([LABEL63] * 3 + ["b" * 61]), ".".join([LABEL63] * 3 + ["b" * 62])):
+        env.write_text(f"HOST={host}\n{_REST}")
+        done = box.run("new", "list")
+        if len(host) == 253:
+            assert done.returncode == 0 and done.stdout.startswith(f"Address: https://{host}:{PORT} "), done.stderr
+        else:
+            assert (done.returncode, done.stdout) == (1, "")
+            assert done.stderr == f"error: {env} line 1: HOST is longer than 253 characters; refusing to use it\n"
+
+
 # --- State files keep their owner, group and mode -------------------------------------------------
 
 # A group this user is in besides the primary one: a state file given to it shows whether a rewrite
