@@ -807,6 +807,22 @@ def test_read_role_unreadable_marker(ring_env, caplog):
         _marker(ring_env).rmdir()
 
 
+@pytest.mark.parametrize("kind", ["dangling", "fifo"])
+def test_read_role_of_a_dangling_link_or_fifo_is_no_marker_at_once(ring_env, caplog, kind):
+    """Final audit gap-g1-1: a FIFO at the marker froze every ring request; now it reads as no marker at once."""
+    from conftest import call_without_blocking, plant_special_file
+
+    from backend.src.ring.role import read_role
+
+    plant_special_file(_marker(ring_env), kind)
+    try:
+        with caplog.at_level(logging.WARNING, logger="RingRole"):
+            assert call_without_blocking(read_role, str(_marker(ring_env))) == ("returned", None)
+        assert "could not be read" in caplog.text
+    finally:
+        os.remove(_marker(ring_env))
+
+
 def test_read_role_missing(ring_env, caplog):
     from backend.src.ring.role import read_role
 

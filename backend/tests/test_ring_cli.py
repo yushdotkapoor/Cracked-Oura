@@ -616,6 +616,30 @@ def test_status_prints_the_key_warning_until_both_copies_are_confirmed(env, caps
     assert "4431967d" not in out and "4431" not in out.replace("bdf60c75ce75c838", "")   # never the key
 
 
+def test_status_with_an_unreadable_key_file_says_the_key_is_unknown(env, capsys, monkeypatch):
+    """Final audit m-D6, the CLI half: the server answers UNKNOWN_KEY_BLOCK, which is not "none stored"."""
+    registered()
+    path = Path(env.data_dir) / keys.FILE_NAME
+    path.mkdir()                                                      # a read error
+    try:
+        keys._reset_for_tests()
+        out = status_run(capsys, monkeypatch)
+    finally:
+        path.rmdir()
+    assert "key             unknown (key file unreadable)" in out and "none stored" not in out
+    assert service.KEY_FILE_WARNING in out
+
+
+def test_status_escapes_control_characters_a_device_registered(env, capsys, monkeypatch):
+    """Final audit server-upload-2: registration attributes may hold ESC, BEL and C1 controls; status shows them
+    escaped, so a device token cannot hide warning lines or drive the owner's terminal."""
+    register(attrs={"hardware_id": "HW\x1b]0;owned\x07", "firmware": "2.0\x1b[8m\x9b2J\x7f"}, now=CUTOVER)
+    ingest([rec(1)], now=CUTOVER + HOUR)
+    out = status_run(capsys, monkeypatch)
+    assert "hardware        HW\\x1b]0;owned\\x07, firmware 2.0\\x1b[8m\\x9b2J\\x7f" in out
+    assert not any(c in out for c in "\x1b\x07\x9b\x7f")
+
+
 def test_status_prints_what_get_status_returns_and_no_reading_value(env, capsys, monkeypatch):
     ring_id = registered()
     device_id, _ = devices.create_device("phone", CERT)

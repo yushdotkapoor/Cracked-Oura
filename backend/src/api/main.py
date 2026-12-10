@@ -100,8 +100,9 @@ RING_PIPELINE_MODULE = "backend.src.ring.pipeline"
 
 def _start_ring_decoder() -> Optional[asyncio.Task]:
     """
-    Starts the ring decode loop when the decoder is part of this build and the data directory has a
-    role marker (design A5: no marker, no decode loop). The pipeline is a later package and is known here
+    Starts the ring decode loop when the decoder is part of this build. The loop itself reads the role marker on
+    every tick and decodes nothing without one (design A5), so a role written while the server runs takes effect
+    without a restart. The pipeline is a later package and is known here
     only by name; without it the server stores uploads and decodes nothing. A pipeline that exists but
     fails to import is logged as an error (class name only) and not started: uploads are still stored.
     """
@@ -115,9 +116,6 @@ def _start_ring_decoder() -> Optional[asyncio.Task]:
     except ImportError as e:
         logger.error("The ring decoder could not be loaded (%s); uploads are stored, nothing is decoded.",
                      e.__class__.__name__)
-        return None
-    if ring_role.read_role() is None:
-        logger.info("No instance role is set: the ring decode loop is not started.")
         return None
     return asyncio.create_task(decode_loop(), name="ring-decode-loop")
 
