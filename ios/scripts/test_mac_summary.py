@@ -468,5 +468,79 @@ class MacSummaryTests(unittest.TestCase):
             ast.parse(f.read(), feature_version=(3, 9))
 
 
+# As Apple's nm: it refuses what is not an object file.
+STUB_NM = """#!/bin/sh
+case $(od -An -tx1 -N 4 "$2" | tr -d ' ') in cffaedfe) ;; *)
+    echo "nm: error: $2: The file was not recognized as a valid object file" >&2
+    exit 1 ;;
+esac
+if grep -q NMFAIL "$2"; then echo "nm: error: $2: truncated" >&2; exit 1; fi
+if grep -q DENIED "$2"; then echo "                 U _SecItemAdd"; fi
+echo "                 U _objc_msgSend"
+"""
+
+
+class GuardedTestTests(unittest.TestCase):
+    """mac-check.sh's guarded_test on a fake .build, with stub nm and swift.
+
+    With `bash` on PATH: /bin/bash 3.2 on a Mac; to try 3.2 elsewhere, put a bash
+    3.2 first on PATH."""
+
+    def guard(self, binary, dsym=True):
+        with open(os.path.join(HERE, "mac-check.sh"), encoding="utf-8") as f:
+            script = re.search(
+                r"^unsafe=.*?^guarded_test\(\) \(\n.*?^\)$", f.read(), re.S | re.M
+            )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bins = os.path.join(tmp.name, "bin")
+        macos = os.path.join(tmp.name, "pkg/.build/debug/P.xctest/Contents/MacOS")
+        res = os.path.join(macos, "P.dSYM/Contents/Resources")
+        files = {"bin/nm": STUB_NM, "bin/swift": '#!/bin/sh\necho "SWIFT RAN: $*"\n'}
+        files[os.path.join(macos, "notes.txt")] = "not an object file"
+        if dsym:  # as Xcode 26 lays it out; its DWARF copy would be refused if read
+            files[res + "/Relocations/aarch64/P.yml"] = "---\n"
+            files[res + "/DWARF/P"] = "\xcf\xfa\xed\xfe DENIED"
+            files[os.path.join(macos, "P.dSYM/Contents/Info.plist")] = "<plist/>"
+        if binary is not None:
+            files[os.path.join(macos, "P")] = "\xcf\xfa\xed\xfe " + binary
+        for path, text in files.items():
+            path = os.path.join(tmp.name, path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="latin-1") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        env = dict(os.environ, PATH=bins + os.pathsep + os.environ.get("PATH", ""))
+        run = subprocess.run(
+            [
+                "bash",
+                "-c",
+                script.group() + '\nguarded_test "$1"',
+                "guard",
+                tmp.name + "/pkg",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return run.returncode, run.stdout + run.stderr
+
+    def test_the_dsym_is_skipped_and_the_tests_run(self):
+        rc, out = self.guard("clean")
+        self.assertEqual((rc, out), (0, "SWIFT RAN: test --skip-build\n"))
+
+    def test_refusals(self):
+        for binary, dsym, said in [
+            ("DENIED", True, "links what can reach your Keychain"),
+            ("NMFAIL", True, "could not list the test binary's symbols (nm)"),
+            (None, True, "no test binary under .build"),
+            (None, False, "no test binary under .build"),
+        ]:
+            rc, out = self.guard(binary, dsym)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(said, out)
+            self.assertNotIn("SWIFT RAN", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -139,7 +139,8 @@ final class UIRoutedTransportTests: XCTestCase {
     private func runAgainstACleanup(_ w: World, _ made: WizardFlow, run n: Int,
                                     file: StaticString = #filePath, line: UInt = #line) async -> PairingOutcome {
         XCTAssertEqual(w.log.entered.wait(timeout: .now() + 5), .success, "run \(n): the pending connect is held", file: file, line: line)
-        let run = Task { [flow = made.flow] in await flow.run(serial: Self.serial) }
+        // `serial` captured: Swift 6.3's region checker warns on dynamic `Self` inside a Task's closure.
+        let run = Task { [flow = made.flow, serial = Self.serial] in await flow.run(serial: serial) }
         try? await Task.sleep(nanoseconds: 300_000_000)
         w.log.hold()   // for the next run: the connect the background arms when this run ends
         w.log.resume.signal()
