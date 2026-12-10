@@ -93,7 +93,8 @@ should surface every problem at once.
   1 in RingCore, `CodecWireCrossCheckTests` (1), and 4 in the app, `UploadWireCrossCheckTests`
   (1), `ServerContractCrossCheckTests` (1) and `BundleCLICrossCheckTests` (2). The summary
   shows them as 1 skip in ringcore-test and 4 in app-test. They feed what Swift writes to the
-  server's own parser and CLI, and what the server answers to Swift's decoder. The backend needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
+  server's own parser and CLI, and what the server answers to Swift's decoder. The backend
+  needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
   From the repository root:
 
       brew install python@3.12

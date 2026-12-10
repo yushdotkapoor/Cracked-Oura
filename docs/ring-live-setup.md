@@ -402,11 +402,13 @@ where it happens:
   finish today, set the ring up again with the Oura app (turn its Bluetooth access back on first), then
   tap **Abandon this pairing**: nothing of ours is on the ring.
 - **From R9 on:** our key may be on the ring, and from then on only this phone, with our key, can
-  reach it. **Do not reset the ring in the Oura app and do not use Forget This Device**, whatever
-  happens. Put the ring on its charger next to the phone and tap **Retry**, or **Start over** where the
-  page offers it. A page that says "Ring sync is stopped: …" with **Clear the stop** means the app
-  stopped talking to the ring on purpose (for example, the ring refused our key twice): stop and ask
-  before you tap anything. If **Retry** keeps failing, stop and ask; don't improvise.
+  reach it. **Do not reset the ring in the Oura app and do not use Forget This Device** unless the page
+  itself tells you to. A page does that only when the ring refused our key outright, so that the key is
+  not on it; such a page may also offer **Abandon this pairing**. Otherwise put the ring on its charger
+  next to the phone and tap **Retry**, or **Start over** where the page offers it. A page that says
+  "Ring sync is stopped: …" with **Clear the stop** means the app stopped talking to the ring on
+  purpose (for example, the ring refused our key twice): stop and ask before you tap anything. If
+  **Retry** keeps failing, stop and ask; don't improvise.
 - **R16:** "The first reading of the ring did not finish. …": tap **Retry**; the phone also reads the
   ring by itself later. "The ring refused to send its history (2f 02 00 41); …": tap **Retry**, and
   answer **Turn it on** when the bundling question comes.
@@ -416,8 +418,9 @@ If a page or a stop is not described here, stop and send its text. No page shows
 
 ### After the wizard
 
-1. Run the M 8 check after the reset in [ring-device-tests.md](ring-device-tests.md) once the first
-   sync has reached the server, and follow what it says.
+1. Run the M 8 check of [ring-device-tests.md](ring-device-tests.md#m-8-from-the-servers-raw-store)
+   ("The reset-day check, after R16"), and follow what it says: if it asks you to, stop and ask before
+   the app's next sync, which is due about three hours after R16.
 2. Do step 11 below.
 3. Request the final Oura export now: let the dashboard's Oura export automation request it, or
    request it yourself at https://membership.ouraring.com/data-export. Any export requested from now
