@@ -99,9 +99,10 @@ then each reply with its time, tag, length and bytes. Three things are left out:
 The last lines are `J3 result: KEYED_PROBE_REPLY = …` and the transport's notes (`ble: ready`, ATT
 errors).
 
-The order on the link is J1, then J3, then J2, then J4. `0c 00` comes straight after the three
+The order on the link is J1, then J3, then J4, then J2. `0c 00` comes straight after the three
 reads because the reset-day wizard sends them in that order (R5, then R6). So J3 sees the keyed
-ring as R6 will see the reset one.
+ring as R6 will see the reset one. The nonce request comes last: should the keyed ring end the
+link after a nonce that is not answered, the other tests have already run.
 
 ### Pass or fail
 

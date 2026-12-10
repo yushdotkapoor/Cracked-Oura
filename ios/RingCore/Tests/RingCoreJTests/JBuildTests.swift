@@ -193,8 +193,8 @@ final class JTestRunTests: XCTestCase {
         let ring = ScriptedRing(replies: Self.keyedRing())
         let result = await runOnce(ring)
         XCTAssertEqual(ring.writes, JTest.steps.map { $0.command.encoded() })
-        XCTAssertEqual(ring.writes.map(hexOf), ["0803000000", "1803080010", "1803180010", "0c00", "2f012b",
-                                                "2f022005", "2f022002", "2f020100", "2f020101"])
+        XCTAssertEqual(ring.writes.map(hexOf), ["0803000000", "1803080010", "1803180010", "0c00",
+                                                "2f022005", "2f022002", "2f020100", "2f020101", "2f012b"])
         XCTAssertEqual(ring.disconnects, 1)
         XCTAssertEqual(result.serial, Self.serial)
         XCTAssertEqual(result.keyedProbeReply, .refused)
@@ -320,6 +320,17 @@ final class JTestRunTests: XCTestCase {
         XCTAssertEqual(ring.writes.count, 4)
         XCTAssertTrue(result.text.contains("ms: 2f 02 2f 01\n  the link was lost\ndisconnected"), result.text)
         XCTAssertEqual(result.keyedProbeReply, .refused, "the reply came before the link was lost")
+    }
+
+    /// The nonce request is last, so a keyed ring that ends the link after it costs no other test.
+    func testALinkEndedAfterTheNonceRequestCostsNoOtherTest() async {
+        let ring = ScriptedRing(replies: Self.keyedRing())
+        ring.dropAfterWrite = fromHex("2f012b")
+        let result = await runOnce(ring)
+        XCTAssertEqual(ring.writes.count, JTest.steps.count)
+        XCTAssertFalse(result.text.contains("no reply"), result.text)
+        XCTAssertTrue(result.text.contains("J2 wants 15: ok\n  the link was lost\ndisconnected"), result.text)
+        XCTAssertEqual(result.serial, Self.serial)
     }
 }
 
