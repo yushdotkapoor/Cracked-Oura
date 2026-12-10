@@ -368,6 +368,7 @@ sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/ring-m-rows.sq
 ```
 
 Send back the file. The rule, read in this order:
+
 0. **A `fetch:` line of the sync log with `below start` above 0: storage order,** whatever the
    steps below show (the sync log, below). F3 applies, as in step 1.
 1. **Q8a or Q8a2 has rows: storage order.** The ring returned records below a fetch's start. The
@@ -377,8 +378,8 @@ Send back the file. The rule, read in this order:
    (records lost silently after a reboot), and so does WP-D's residual 4 in its sorted form (a
    stored far-future record parks the cursor for up to 6 hours).
 3. **Otherwise, if Q8e has rows: storage or filter order, not sorted.** A reboot inside one envelope
-   (below) hides Q8a, Q8a2 and Q8d's tail gap. Decide which from the sync log's `below start`, or
-   from Q8a and Q8a2 after a later session.
+   (below) hides Q8a, Q8a2 and Q8d's tail gap. Decide which after a later session, from Q8a and
+   Q8a2 or a `below start` above 0 (step 0); `below start` 0 so far decides nothing.
 4. **Otherwise: filter order.** The audit's drain-4 applies: when a reboot comes soon after
    another, the new boot's first hours are lost silently.
 
@@ -409,11 +410,13 @@ is decisive only on a ring that logs the clock command (M 10).
 
 **The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
 below depends on it. Run the file after R16 and before the next background sync, about 3 hours
-later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.`; until then
-some of R16's records have not reached the server. A Q8f with no row is not a pass: stop and ask. On reset
-day the server holds only R16's sessions: neither the J build nor the rehearsal uploads to it, and
-R16's retries, yours or the phone's own, each add a row. The check passes only when every Q8f row
-passes all three of these, and the rows together pass the fourth:
+later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.` and no
+`Rejected batches:` line. Until then some of R16's records have not reached the server. A
+`Rejected batches:` line means some never will: stop and ask. If `Batches waiting` does not reach
+0, stop and ask. A Q8f with no row is not a pass: stop and ask. On reset day the server holds only
+R16's sessions: neither the J build nor the rehearsal uploads to it, and R16's retries, yours or
+the phone's own, each add a row. The check passes only when every Q8f row passes all three of
+these, and the rows together pass the fourth:
 - `own_ms` is filled: that session's own 0x42 came back. An empty `own_ms` is not a pass. Either
   the ring does not log the clock command, or it filters by ring_ms and kept records fill more than
   one fetch, so its own 0x42 was never delivered.
