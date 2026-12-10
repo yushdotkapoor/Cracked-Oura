@@ -154,10 +154,12 @@
 //     52,757 with no capital of 6,000,000,000): 150 and 762,894 lines left 8 bytes or more, as at bc0ec79,
 //     none of them more of its key than there;
 //   - on 400,000 random lines of two to eight URLs, keys in 9 forms and words, glued or parted by signs
-//     (953,577 keys), at 1c9617b (since then a URL only replaces more): none passed; 11 keys left 8 to 10
+//     (953,577 keys), at 1c9617b and again since, with the same counts: none passed; 11 keys left 8 to 10
 //     bytes readable, each as many as the same text judged outside a URL (hex parted by spaces without
 //     leading zeros, outside any URL); a URL left at most 2 bytes of a key more than the same text outside
-//     one (60 keys 2, 241 keys 1).
+//     one (60 keys 2, 241 keys 1). Since 1c9617b a URL replaces more in 8 of those lines and less in none,
+//     but not more everywhere: it keeps some text with no 22 base64 characters in a row that 1c9617b
+//     replaced (`get https://h/x.%2b/55/ea/xyzxyzxyzxyzwdone/install` stays whole).
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight

@@ -28,7 +28,7 @@ Oura ring paywalls the data behind a subscription, but luckily you can export yo
 ### Oura ring data without subscription
 See all of your Oura ring data without subscription. Thanks to EU's right to data portability, you can export your data from Oura and import it to Cracked Oura. 
 
-**Automation that requests your data from Oura and imports it to Cracked Oura.** This populates the local database with your data. Population can also be done manually by importing a zip file from Oura that you can find in https://membership.ouraring.com/data-export. 
+**Automation that requests your data from Oura and imports it to Cracked Oura.** This populates the local database with your data. Population can also be done manually by importing a zip file from Oura that you can find in https://membership.ouraring.com/data-export. An import that fails keeps a private copy of its zip for a retry, but any import that completes removes every such copy, also when it imported an older export. The newer readings then come back with the next automatic sync, which needs a membership; without one, keep the newer zip and import it again.
 
 <img width="1470" height="916" alt="Cracked Oura automation" src="https://github.com/user-attachments/assets/8aa42539-f014-4254-8885-9d6dfabf13b2" />
 <img width="1470" height="916" alt="Cracked Oura logn term charts" src="https://github.com/user-attachments/assets/6cbd5345-d81e-4000-ade0-a0ea4e21508c" />
@@ -91,7 +91,7 @@ We welcome contributions.
 -   **Backend:** Python, FastAPI, SQLite
 
 ### Build from Source
-Requires Python 3.11+ and Node.js 20+.
+Requires Python 3.11+ and Node.js 22.12+ (Vite 7 needs 20.19+ or 22.12+, and `npm test` needs 22.6+ for `--experimental-strip-types`).
 ```bash
 # 1. Clone Repository
 git clone https://github.com/EIrno/Cracked-Oura.git
@@ -120,13 +120,13 @@ Run the backend tests from the repository root, in parallel (pytest-xdist, one w
 D=$(mktemp -d /tmp/oura-tests.XXXXXX)
 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
 ```
-That takes about 3 minutes. The floor is one test, `test_ring_rehearsal.py::test_rehearsal_reimport_and_kills_match_an_uninterrupted_run`, which alone takes 2 to 3 minutes, mostly waiting on the server's decode loop; it is run first. Remove `$D` afterwards (`rm -rf "$D"`): a parallel run leaves about 130 MB there.
+That takes about 3 minutes. The floor is one test, `test_ring_rehearsal.py::test_rehearsal_reimport_and_kills_match_an_uninterrupted_run`, which alone takes 2 to 3 minutes, mostly waiting on the server's decode loop; it is run first. Each test process removes the directories it made when it ends, so only the three empty ones are left in `$D`; remove it afterwards (`rm -rf "$D"`).
 
 To debug, run them one at a time in a single process with `-n 0` (the whole suite then takes about 25 to 28 minutes):
 ```bash
 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n 0
 ```
-One migrations test reads `backend/src/models.py` at an earlier commit, so it needs git and the repository's history; without them (a source archive, a shallow clone) it fails. To skip that one test on purpose, set `CRACKED_OURA_ALLOW_NO_GIT=1`:
+One migrations test and the remote-access script tests read files at earlier commits (`backend/src/models.py` at 3bfbbf8, `deploy/remote-access/` at 2736ebc), so they need git and the repository's history; without them (a source archive, a shallow clone) they fail. To skip them on purpose, set `CRACKED_OURA_ALLOW_NO_GIT=1`:
 ```bash
 CRACKED_OURA_ALLOW_NO_GIT=1 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
 ```
