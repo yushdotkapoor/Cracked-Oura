@@ -77,12 +77,14 @@ class IngestResult:
 class IntervalError(ValueError):
     """
     `set_cutover` or `end_ownership` refused; nothing was changed. `reason` is a fixed identifier and
-    the message a fixed text: neither holds a reading.
+    the message a fixed text: neither holds a reading. For "before_export_rows", `newest_export` is the
+    value the check compared against: the newest export reading's local time, naive, as stored.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, newest_export: Optional[datetime] = None) -> None:
         super().__init__(INTERVAL_REFUSALS[reason])
         self.reason = reason
+        self.newest_export = newest_export
 
 
 INTERVAL_REFUSALS: Dict[str, str] = {
@@ -457,7 +459,7 @@ def set_cutover(conn: sqlite3.Connection, serial: str, new_utc_ms: int, now_ms: 
     if not allow_overlap:
         newest = _newest_export_reading(conn)
         if newest is not None and new_local < newest:
-            raise IntervalError("before_export_rows")
+            raise IntervalError("before_export_rows", newest_export=newest)
 
     conn.execute("UPDATE ring_device SET cutover_utc_ms = ?, cutover_at = ?, cutover_clamped_from_ms = NULL "
                  "WHERE id = ?", (new_utc_ms, sql_datetime(new_local), ring_id))
