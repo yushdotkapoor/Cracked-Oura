@@ -574,13 +574,17 @@ public final class DrainEngine: @unchecked Sendable {
         // WP-D (critic-far-future-record-cursor-1): a record more than 180 days above what the fetch delivered
         // before it is no longer damage, which a record stored on the ring repeats at every fetch from that
         // cursor, re-pairing included. The fetch is repeated once, so that damage in transit is still read again
-        // (G2 rule 7's intent). The repeat may skip only records the first read skipped too: those are left out
-        // for good and the rest is accepted. A record only the repeat skips jumped in transit: damage.
-        var damaged = damaged
+        // (G2 rule 7's intent). What both reads skip is left out for good. A record only the repeat skips jumped
+        // in transit, or was written between the reads as a delta from a skipped record: the ACCEPT stops before
+        // it, so the cursor never passes it, and a later fetch reads it again.
+        var keep = parse.records.count
         if !damaged, !parse.skipped.isEmpty {
             let skipped = Set(parse.skipped.map(RecordKey.init))
             if let first = s.skipRepeat, first.start == start {
-                damaged = !skipped.isSubset(of: first.skipped)
+                if let i = parse.skipped.firstIndex(where: { !first.skipped.contains(RecordKey($0)) }) {
+                    keep = parse.skippedAt[i]
+                    deps.log.note("drain", "fetch: stopping before a record only the repeat skipped")
+                }
             } else {
                 if let yield = yieldToWizard(s) { return yield }
                 s.skipRepeat = (start, skipped)
@@ -645,13 +649,15 @@ public final class DrainEngine: @unchecked Sendable {
         let marker = s.ring.marker
         let result = summary.result
         if result == 0x00, marker == nil {
-            return accept(s, new: records.filter { !s.accepted.contains(RecordKey($0)) }, fetched: records,
+            let kept = Array(records.prefix(keep))
+            return accept(s, new: kept.filter { !s.accepted.contains(RecordKey($0)) }, fetched: kept,
                           markerFound: false, reachedTop: records.isEmpty, skipped: !parse.skipped.isEmpty, summary: summary,
                           start: start, summaryAtMs: summaryAtMs)
         }
         if result == 0x00, let marker, let position = position(of: marker, in: records) {
-            return accept(s, new: records[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) },
-                          fetched: records, markerFound: true, reachedTop: position == records.count - 1,
+            let kept = Array(records.prefix(max(keep, position + 1)))
+            return accept(s, new: kept[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) },
+                          fetched: kept, markerFound: true, reachedTop: position == records.count - 1,
                           skipped: !parse.skipped.isEmpty, summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if marker != nil, result == 0x00 || result == 0xff {

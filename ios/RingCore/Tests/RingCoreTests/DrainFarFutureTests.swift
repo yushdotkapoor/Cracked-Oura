@@ -438,8 +438,9 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertNil(w.batches().last!.anchor, "no anchor from a fetch that skipped")
     }
 
-    /// The repeat skips a record the first read did not: that record jumped in transit, so the repeat is damage
-    /// (no seal, no cursor move) and the record is sealed later. Accepting the repeat would lose it for good.
+    /// The repeat skips a record the first read delivered intact: that record jumped in transit. The ACCEPT stops
+    /// before it, with no damage row, so the cursor never passes it and the next fetch seals it. Accepting the
+    /// whole repeat would lose it for good.
     func testARecordOnlyTheRepeatSkipsIsNotLost() {
         let w = DrainWorld()
         let ring = w.ring
@@ -453,30 +454,132 @@ final class DrainFarFutureTests: XCTestCase {
         let at = ring.store.count
         let victim = ring.store[ring.store.count - 2].uid
         let repeatFetch = ring.fetchStarts.count + 2
-        let stored: (Int, UInt64) -> [SimRing.Stored] = { _, start in
+        ring.fetchMode = { k, start in
             var store = ring.store
             store.insert(bad, at: at)
-            return Self.delivered(store, from: start, ring)
-        }
-        ring.fetchMode = { k, start in
-            Self.answer(stored(k, start).map { r in
+            return Self.answer(Self.delivered(store, from: start, ring).map { r in
                 k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 200 * 86_400_000, tag: r.tag, uid: r.uid, body: r.body) : r
             })
         }
-        let cursor = w.ringState.cursorMs
-        let sealed = w.sealedRecords().count
         w.pass(Self.hour)
-        XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
-        XCTAssertEqual(w.ringState.cursorMs, cursor)
-        XCTAssertEqual(w.sealedRecords().count, sealed)
-        XCTAssertEqual(w.ringState.damagedStreak, 1)
-        ring.fetchMode = { k, start in Self.answer(stored(k, start)) }
+        let lines = w.log.lines.count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.lines[lines...].filter { $0.contains("stopping before a record only the repeat skipped") }.count, 1)
+        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        XCTAssertNil(w.state.drainPause)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
+    }
+
+    /// Round 3 item 2: a record written between the first read and its repeat, so beyond the first read's
+    /// records, jumps in transit in the repeat. The ACCEPT stops before it: the record after it, kept by the
+    /// repeat, does not take the cursor past it. The next fetch seals both.
+    func testARecordWrittenBetweenTheReadsAndCorruptInTheRepeatIsNotLost() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.add(3, step: Self.step)
+        let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
+                                 body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+        let at = ring.store.count
+        let repeatFetch = ring.fetchStarts.count + 2
+        var victim: UInt32?
+        ring.fetchMode = { k, start in
+            if k == repeatFetch {
+                ring.add(2, step: Self.step)   // written between the reads, after the stored far-future record
+                victim = ring.store[ring.store.count - 2].uid
+            }
+            var store = ring.store
+            store.insert(bad, at: at)
+            return Self.answer(Self.delivered(store, from: start, ring).map { r in
+                k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 2_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) : r
+            })
+        }
+        w.pass(Self.hour)
+        let lines = w.log.lines.count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.lines[lines...].filter { $0.contains("stopping before a record only the repeat skipped") }.count, 1)
+        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        XCTAssertNil(w.state.drainPause)
+        w.upload()
+        XCTAssertNotNil(victim)
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
+    }
+
+    /// Round 3 item 2: the repeat skips a record before the marker that the first read delivered intact. Its
+    /// jump raises the bar for what follows, so the stored far-future record the first read skipped is kept by
+    /// the repeat: nothing past the marker is accepted from that fetch, and that record is never sealed.
+    func testAJumpInTheRepeatBeforeTheMarkerAcceptsNothingPastIt() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: 300)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000 }
+        ring.add(3, step: Self.step)
+        let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
+                                 body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+        let at = ring.store.count
+        let victim = ring.store[4].uid   // the record before the marker
+        let repeatFetch = ring.fetchStarts.count + 2
+        ring.fetchMode = { k, start in
+            var store = ring.store
+            store.insert(bad, at: at)
+            return Self.answer(Self.delivered(store, from: start, ring).map { r in
+                k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 2_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) : r
+            })
+        }
+        w.pass(Self.hour)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        w.upload()
+        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
         w.pass(Self.hour)
         XCTAssertEqual(w.session(), .ok)
         w.upload()
         XCTAssertEqual(w.neverUploaded.map(\.uid), [])
         XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
-        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
+    }
+
+    /// The review's P13: a genuine idle gap of more than 180 days (its first envelope skipped, an accepted cost),
+    /// and the ring writing a record between the first read and its repeat, a delta in that envelope. The fix 4
+    /// subset rule took that for damage and paused the drain; now nothing reaches the damage row and only the
+    /// gap's first envelope is lost.
+    func testARecordWrittenIntoTheGapEnvelopeBetweenTheReadsIsNoDamage() {
+        for writeBetween in [false, true] {
+            let label = "writeBetween \(writeBetween)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in false }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            ring.add(1, step: 200 * 86_400_000)   // the ring idle for 200 days
+            let gap = ring.store.count - 1
+            ring.add(2, step: 60_000)             // deltas in the same envelope
+            for n in 1 ... 3 {
+                w.pass(Self.hour)
+                let repeatFetch = ring.fetchStarts.count + 2
+                ring.fetchMode = { k, _ in
+                    if writeBetween && k == repeatFetch { ring.add(1, step: 30_000) }
+                    return .normal
+                }
+                XCTAssertEqual(w.session(), .ok, "\(label) s\(n)")
+                XCTAssertEqual(w.ringState.damagedStreak, 0, "\(label) s\(n)")
+                XCTAssertNil(w.state.drainPause, "\(label) s\(n)")
+                w.upload()
+            }
+            XCTAssertEqual(w.neverUploaded.map(\.uid), ring.store[gap...].map(\.uid), label)
+        }
     }
 
     /// Runs `count` sessions an hour apart, adding `adding` records before each (before the first too when

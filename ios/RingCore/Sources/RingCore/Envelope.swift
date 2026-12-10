@@ -26,11 +26,14 @@ public struct FetchParse: Sendable {
     /// a jump no longer damages the fetch (critic-far-future-record-cursor-1): one stored on the ring would
     /// otherwise damage every fetch from that cursor for good.
     public var skipped: [RingRecord]
+    /// For each record of `skipped`, how many of `records` were delivered before it.
+    public var skippedAt: [Int]
 
-    public init(records: [RingRecord], damaged: Bool, skipped: [RingRecord] = []) {
+    public init(records: [RingRecord], damaged: Bool, skipped: [RingRecord] = [], skippedAt: [Int] = []) {
         self.records = records
         self.damaged = damaged
         self.skipped = skipped
+        self.skippedAt = skippedAt
     }
 }
 
@@ -56,6 +59,7 @@ public struct EnvelopeParser {
     private var envelope: [UInt8] = []
     private var records: [RingRecord] = []
     private var skipped: [RingRecord] = []
+    private var skippedAt: [Int] = []
     private var highestMs: UInt64?             // skipped records included, so one far-past record hides nothing
     private var damaged = false
 
@@ -96,7 +100,7 @@ public struct EnvelopeParser {
     /// Ends the fetch. A partial length prefix or a partial envelope left in the joiner makes it damaged.
     public mutating func finish() -> FetchParse {
         if !lengthBytes.isEmpty || expected != nil { damaged = true }
-        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false, skipped: skipped)
+        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false, skipped: skipped, skippedAt: skippedAt)
     }
 
     /// Records follow each other as `ctl | tag | ext_len | ext bytes`; the ext bytes are a LEB128 varint of
@@ -129,7 +133,12 @@ public struct EnvelopeParser {
             }
             if let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
             let record = RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(envelope[(extStart + used) ..< extEnd]))
-            if skip { skipped.append(record) } else { records.append(record) }
+            if skip {
+                skipped.append(record)
+                skippedAt.append(records.count)
+            } else {
+                records.append(record)
+            }
             highestMs = max(highestMs ?? 0, ringMs)
             previousInEnvelope = ringMs
             previousSkipped = skip
