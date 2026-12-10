@@ -79,7 +79,7 @@ class IntervalError(ValueError):
     `set_cutover` or `end_ownership` refused; nothing was changed. `reason` is a fixed identifier and
     the message a fixed text: neither holds a reading. For "before_export_rows", `newest_export` is the
     value the check compared against: the newest export reading's local time, naive, as stored; and
-    `suggested_start` the earliest start that check takes (`_start_after_export`), or None.
+    `suggested_start` a start that check takes (`_start_after_export`), or None.
     """
 
     def __init__(self, reason: str, newest_export: Optional[datetime] = None,
@@ -246,15 +246,16 @@ def _before_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinf
 def _start_after_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinfo]],
                         newest: datetime) -> Optional[datetime]:
     """
-    The earliest start `_before_export` lets through, as an aware time in the ring's zone there, or None: `newest`
-    up to the whole second, read in each zone of the ring's log (a time in a DST gap as the instant after the
-    gap, a time that occurs twice as its later occurrence: the export's time has no offset).
+    A start `_before_export` lets through, as an aware time in the ring's zone there, or None: `newest` up to the
+    whole second, read in each zone of the ring's log with the offset from before a change (fold 0: in a DST gap
+    the instant after the gap, in a repeated hour its first occurrence, whose local time is already past the
+    reading's), and the earliest of those the check takes.
     """
     local = newest.replace(microsecond=0)
     if local < newest:
         local += timedelta(seconds=1)
     zones = [zone for _, zone in changes] or [timezone.utc]
-    for utc_ms in sorted({_local_to_utc_ms(local, zone) for zone in zones}):
+    for utc_ms in sorted({(local.replace(tzinfo=zone) - _EPOCH) // _ONE_MS for zone in zones}):
         if _before_export(conn, changes, utc_ms) is None:
             ring_local = _to_local(changes, utc_ms)
             return ring_local.replace(tzinfo=timezone(ring_local - _utc(utc_ms).replace(tzinfo=None)))

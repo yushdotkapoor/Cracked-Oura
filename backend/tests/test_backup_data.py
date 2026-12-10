@@ -987,11 +987,13 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(tmp_path, keys, entr
     assert (pki == os.path.realpath(scratch.data / "pki")) == (root_name == "plain")
     fix = (f'cd -- {pki} && [ "$(pwd -P)" = {pki} ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) '
            f"-execdir chown -h -- {user}: {{}} +")
-    line = (f"backup-data: refused: {path} is not owned by or not readable for {user}, so pki/ cannot be backed up."
-            f" If root owns it (an older oura-access.sh run with sudo), run: {fix}"
-            " If anything root owns with more than one link is left after that, stop and look at it; do not chown it.")
+    # Item 19: the command is a line of its own, so the owner can copy exactly that line.
+    lines = [f"backup-data: refused: {path} is not owned by or not readable for {user}, so pki/ cannot be backed up."
+             " If root owns it (an older oura-access.sh run with sudo), run this line:",
+             fix,
+             "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."]
     for result in results:
-        assert result.returncode == 2 and line in result.stderr.splitlines(), (result.returncode, result.stderr)
+        assert result.returncode == 2 and result.stderr.splitlines()[-3:] == lines, (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
 
     # Pasted into bash from /, the one line runs find in pki/ itself. No test can be root, so this sudo runs it

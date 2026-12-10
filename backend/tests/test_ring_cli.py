@@ -406,7 +406,10 @@ def test_set_cutover_with_allow_overlap_says_what_it_does_to_the_nights(env, cap
     # New York skips from 02:00 to 03:00 that night. A second after the reading, with the offset after the change,
     # is 01:00 in New York: refused. The suggestion is the first instant after the gap.
     ("heart_rate", datetime(2027, 3, 14, 1, 59, 59, 400000), "2027-03-14T03:00:00-04:00", "2027-03-14T02:00:00-04:00"),
-], ids=["heart_rate", "temperature", "dst-gap"])
+    # 01:00 to 02:00 comes twice that night. 01:30:01 the first time (-04:00) is already after the reading by its
+    # local time, so that is the suggestion, not the same time an hour later (-05:00).
+    ("heart_rate", datetime(2027, 11, 7, 1, 30, 0, 500000), "2027-11-07T01:30:01-04:00", "2027-11-07T01:30:00-04:00"),
+], ids=["heart_rate", "temperature", "dst-gap", "dst-fold"])
 def test_set_cutover_refusal_names_the_newest_export_reading_and_a_start_after_it(env, capsys, monkeypatch, newest_in,
                                                                                   newest, suggested, short):
     """
@@ -416,7 +419,7 @@ def test_set_cutover_refusal_names_the_newest_export_reading_and_a_start_after_i
     start is accepted; the reading's own time, or a second later in a DST gap, is not.
     """
     ring_id = registered()
-    env.clock.now = ms(2027, 3, 20)                                       # after every suggested start
+    env.clock.now = ms(2027, 12, 1)                                       # after every suggested start
     other = "temperature" if newest_in == "heart_rate" else "heart_rate"
     add_reading(other, newest - timedelta(hours=1))
     add_reading(newest_in, newest)

@@ -298,9 +298,10 @@ elif [ -d "$PKI_DIR" ]; then
         # shellcheck disable=SC2016
         printf -v fix 'cd -- %q && [ "$(pwd -P)" = %q ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) -execdir chown -h -- %q: {} +' \
             "$pki_real" "$pki_real" "$(id -un)"
+        # The command on a line of its own, so the owner can copy exactly that line.
         refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
-            "If root owns it (an older oura-access.sh run with sudo), run: $fix" \
-            "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."
+            "If root owns it (an older oura-access.sh run with sudo), run this line:"$'\n'"$fix"$'\n'"If anything" \
+            "root owns with more than one link is left after that, stop and look at it; do not chown it."
     fi
     exec 6<&-
 elif [ -e "$PKI_DIR" ]; then
