@@ -978,6 +978,9 @@ final class OSLogTests: XCTestCase {
              "put https://oura.example.<redacted> ok"),
             ("put https://oura.example.com/keys/axpqmemsabtqpttrrhgpqw/install ok",
              "put https://oura.example.<redacted> ok"),
+            // Small letters in URL-safe base64: only the judging of the path a piece at a time finds it.
+            ("put https://oura.example.com/keys/axpqmemsab_qpttrrhgpqw/install ok",
+             "put https://oura.example.<redacted> ok"),
             ("put https://oura.example.com/keys/4431967d8bacc2659743142b68391d9a/install ok",
              "put https://oura.example.com/keys/<redacted> ok"),
             ("put https://oura.example.com/keys/44:31:96:7d:8b:ac:c2:65:97:43:14:2b:68:39:1d:9a ok",
@@ -1156,11 +1159,12 @@ final class OSLogTests: XCTestCase {
             ("get https://10.20.30.40:8080/api/v2/ring/b0c1 status=200", "get https://<redacted> status=200"),
             // The review of 4f78752 (mutants that every test passed): each URL of a line is judged, not only the
             // first; and a range with an escape stays replaced, as what it stands for is not judged here (the
-            // second is the key `phvmstuye/jawjgfundtuw` with its `/` escaped).
+            // key `phvm/tuye/jawjgfundtuw` with its second `/` escaped, which only the escape keeps: no piece
+            // holds 22 characters, and the escape breaks the 22 in a row).
             ("get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200",
              "get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200"),
             ("get https://h/keys/phvmstuye/jawjgfundtuw%3d%3d/install status=200", "get https:<redacted> status=200"),
-            ("get https://h/keys/phvmstuye%2fjawjgfundtuw/install status=200", "get https:<redacted> status=200"),
+            ("get https://h/keys/phvm/tuye%2fjawjgfundtuw/install status=200", "get https:<redacted> status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
@@ -1230,6 +1234,10 @@ final class OSLogTests: XCTestCase {
             // What this costs: a path of words whose 22 characters in a row end in `g` or `w` (as at bc0ec79).
             ("upload url=https://oura.example.com/api/v2/ring/upload/logs status=200",
              "upload url=https://oura.example.<redacted> status=200"),
+            // The bound: 21 such characters in a row stay (`8080/api/v2/ring/blog`), 22 do not.
+            ("get https://10.20.30.40:8080/api/v2/ring/blog status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/blog status=200"),
+            ("get https://10.20.30.40:8080/api/v2/ring/xblog status=200", "get https://<redacted> status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
