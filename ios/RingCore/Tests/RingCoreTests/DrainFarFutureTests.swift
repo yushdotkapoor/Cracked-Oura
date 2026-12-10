@@ -1002,39 +1002,141 @@ final class DrainFarFutureTests: XCTestCase {
 
     /// Round 3 item 2: the repeat skips a record before the marker that the first read delivered intact. Its
     /// jump raises the bar for what follows, so the stored far-future record the first read skipped is kept by
-    /// the repeat: nothing past the marker is accepted from that fetch, and that record is never sealed.
+    /// the repeat: nothing past the marker is accepted from that fetch, and that record is never sealed. Round 4
+    /// item 19: that cut ends the session with none of FRESH's rules, so on a ring logging the clock its own 0x42
+    /// above the cut sets no `own_clock_missed` and starts no rebase; the next session reads on from the marker.
     func testAJumpInTheRepeatBeforeTheMarkerAcceptsNothingPastIt() {
+        for logs in [false, true] {
+            let label = "logs \(logs)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in logs }
+            ring.add(6, step: 300)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.setRing { $0.fetchBackMs = 1000 }
+            ring.add(3, step: Self.step)
+            let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
+                                     body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+            let at = ring.store.count
+            let markerMs = w.ringState.cursorMs
+            let victim = ring.store.last { $0.ringMs < markerMs }!.uid   // the record before the marker
+            let repeatFetch = ring.fetchStarts.count + 2
+            ring.fetchMode = { k, start in
+                var store = ring.store
+                store.insert(bad, at: at)
+                return Self.answer(Self.delivered(store, from: start, ring).map { r in
+                    k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 2_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) : r
+                })
+            }
+            w.pass(Self.hour)
+            let anchors = Self.anchors(w)
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, label)
+            XCTAssertEqual(w.ringState.damagedStreak, 0, label)
+            XCTAssertEqual(w.ringState.cursorMs, markerMs, label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+            w.upload()
+            XCTAssertEqual(Self.anchors(w), anchors, label)
+            XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid }, label)
+            w.pass(Self.hour)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid }, label)
+            XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+        }
+    }
+
+    /// Round 4 item 19 (the review's P20): the first fetch stops at the event cap (4 records here); the next one's
+    /// first read skips a late record that jumped in transit, and its repeat a different one, either the record
+    /// right after the marker (nothing new: the cut ends the session) or the one after that (one new record, the
+    /// usual ACCEPT). Before, the first ended at FRESH as if at the top: FINAL anchored on the capped fetch's last
+    /// record, 100 minutes below the top, and on a ring logging the clock `own_clock_missed` was set for good. Now
+    /// no anchor and no flag, and the next session reads on and anchors at the top.
+    func testACutRightAfterTheMarkerEndsTheSessionWithNoAnchor() {
+        for logs in [false, true] {
+            for cutRight in [true, false] {
+                let label = "logs \(logs), cut right \(cutRight)"
+                let w = DrainWorld()
+                let ring = w.ring
+                ring.logsClock = { _ in logs }
+                ring.add(6, step: Self.step)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                w.pass(Self.hour)
+                ring.perFetch = 4
+                ring.add(8, step: Self.step)
+                let k = ring.fetchStarts.count + 1
+                let far = { (r: SimRing.Stored) in SimRing.Stored(ringMs: r.ringMs + 1_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) }
+                ring.fetchMode = { i, start in
+                    var recs = ring.selected(from: start)
+                    guard i == k + 1 || i == k + 2, recs.count == 4 else { return .normal }
+                    let j = i == k + 1 ? 3 : cutRight ? 1 : 2
+                    recs[j] = far(recs[j])
+                    return Self.answer(recs)
+                }
+                let before = Self.anchors(w)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, label)
+                let fresh = Array(Self.anchors(w).dropFirst(before.count))
+                XCTAssertEqual(fresh, cutRight ? [] : [ring.store.last!.ringMs], label)
+                XCTAssertEqual(w.ringState.cursorMs == ring.store.last!.ringMs, !cutRight, label)
+                XCTAssertFalse(w.ringState.ownClockMissed, label)
+                XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+                ring.fetchMode = { _, _ in .normal }
+                w.pass(Self.hour)
+                ring.add(3, step: Self.step)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+                XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+                XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+                XCTAssertFalse(w.ringState.ownClockMissed, label)
+                XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+            }
+        }
+    }
+
+    /// Round 4 item 19: a cut record that is the last one the fetch delivered is not the top. Here a replay an
+    /// earlier session left unfinished meets it, and keeps `replaying` (FINAL clears it only at the top); the next
+    /// session reads that record as part of the replay.
+    func testACutAtTheLastRecordDeliveredIsNotTheTop() {
         let w = DrainWorld()
         let ring = w.ring
         ring.logsClock = { _ in false }
-        ring.add(6, step: 300)
+        ring.add(6, step: Self.step)
         XCTAssertEqual(w.session(), .ok)
         w.upload()
-        w.setRing { $0.fetchBackMs = 1000 }
-        ring.add(3, step: Self.step)
-        let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
-                                 body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
-        let at = ring.store.count
-        let victim = ring.store[4].uid   // the record before the marker
-        let repeatFetch = ring.fetchStarts.count + 2
-        ring.fetchMode = { k, start in
-            var store = ring.store
-            store.insert(bad, at: at)
-            return Self.answer(Self.delivered(store, from: start, ring).map { r in
-                k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 2_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) : r
-            })
+        w.setRing { $0.replaying = true }
+        w.pass(Self.hour)
+        ring.add(1, step: Self.step)
+        let markerMs = w.ringState.cursorMs
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in
+            var recs = ring.selected(from: start)
+            guard i == k || i == k + 1 else { return .normal }
+            let r = recs[recs.count - 1]   // jumps in transit, differently in each read
+            recs[recs.count - 1] = SimRing.Stored(ringMs: r.ringMs + UInt64(i - k + 1) * 1_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body)
+            return Self.answer(recs)
         }
-        w.pass(Self.hour)
+        let newDataBefore = w.ringState.lastNewDataMs
         XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.ringState.damagedStreak, 0)
+        XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1)
+        XCTAssertEqual(w.ringState.cursorMs, markerMs)
+        XCTAssertTrue(w.ringState.replaying, "not at the top")
         w.upload()
-        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
+        ring.fetchMode = { _, _ in .normal }
         w.pass(Self.hour)
         XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.lastNewDataMs, newDataBefore, "read as a replay")
+        XCTAssertFalse(w.ringState.replaying)
         w.upload()
         XCTAssertEqual(w.neverUploaded.map(\.uid), [])
-        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
-        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
     }
 
     /// The review's P13: a genuine idle gap of more than 180 days (its first envelope skipped, an accepted cost),

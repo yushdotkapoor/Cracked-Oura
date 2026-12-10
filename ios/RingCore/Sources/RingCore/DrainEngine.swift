@@ -596,11 +596,13 @@ public final class DrainEngine: @unchecked Sendable {
         // in transit, or was written between the reads as a delta from a skipped record: the ACCEPT stops before
         // it, so the cursor never passes it, and a later fetch reads it again.
         var keep = parse.records.count
+        var cut = false
         if !damaged, !parse.skipped.isEmpty {
             let skipped = Set(parse.skipped.map(RecordKey.init))
             if let first = s.skipRepeat, first.start == start {
                 if let i = parse.skipped.firstIndex(where: { !first.skipped.contains(RecordKey($0)) }) {
                     keep = parse.skippedAt[i]
+                    cut = true
                     deps.log.note("drain", "fetch: stopping before a record only the repeat skipped")
                 }
             } else {
@@ -680,14 +682,14 @@ public final class DrainEngine: @unchecked Sendable {
         if result == 0x00, marker == nil {
             let kept = Array(records.prefix(keep))
             return accept(s, new: kept.filter { !s.accepted.contains(RecordKey($0)) }, fetched: kept,
-                          markerFound: false, reachedTop: records.isEmpty, skipped: !parse.skipped.isEmpty, summary: summary,
-                          start: start, summaryAtMs: summaryAtMs)
+                          markerFound: false, reachedTop: records.isEmpty, skipped: !parse.skipped.isEmpty, cut: cut,
+                          summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if result == 0x00, let marker, let position = position(of: marker, in: records) {
             let kept = Array(records.prefix(max(keep, position + 1)))
             return accept(s, new: kept[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) },
-                          fetched: kept, markerFound: true, reachedTop: position == records.count - 1,
-                          skipped: !parse.skipped.isEmpty, summary: summary, start: start, summaryAtMs: summaryAtMs)
+                          fetched: kept, markerFound: true, reachedTop: !cut && position == records.count - 1,
+                          skipped: !parse.skipped.isEmpty, cut: cut, summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if marker != nil, result == 0x00 || result == 0xff {
             if s.fetchBackMs < 1000 {
@@ -773,8 +775,9 @@ public final class DrainEngine: @unchecked Sendable {
 
     /// `reachedTop`: the fetch delivered nothing beyond the marker (or nothing at all).
     /// `skipped`: the fetch skipped records (no anchor from it).
+    /// `cut`: the repeat stopped before a record only it skipped, which is still to be read (round 3 item 2).
     private func accept(_ s: Session, new: [RingRecord], fetched: [RingRecord], markerFound: Bool, reachedTop: Bool,
-                        skipped: Bool, summary: FetchSummary,
+                        skipped: Bool, cut: Bool, summary: FetchSummary,
                         start: UInt64, summaryAtMs: UInt64) -> Next {
         let now = deps.clock.nowMs()
         guard let last = fetched.last, !new.isEmpty else {
@@ -803,6 +806,9 @@ public final class DrainEngine: @unchecked Sendable {
             // Round 4 item 18: a fetch that skipped records need not have ended at the top, so an earlier fetch's
             // pair (cut at the event cap, perhaps) is no anchor; the next clean session anchors.
             if skipped { s.lastAccepted = nil }
+            // Round 4 item 19: after a cut a record above is still to be read, so this is no top. None of FRESH's
+            // rules (its own 0x42 may lie above the cut) and no third read: the next session reads from here.
+            if cut { return .final(.normal) }
             return .fresh
         }
         let own = new.filter { isOwnClock($0, s) }
