@@ -152,6 +152,10 @@ target is built there only:
     cd ios && xcodegen generate
     xcodebuild -scheme OuraRing ...
 
+`ios/scripts/mac-check.sh` runs all of it on the Mac and writes a redacted
+summary to send back; see `docs/mac-first-build.md`. Its summarizer's test
+runs anywhere: `python3 -I ios/scripts/test_mac_summary.py`.
+
 ## Reinstalling the toolchain
 
 Follow https://www.swift.org/install/linux/ : download
