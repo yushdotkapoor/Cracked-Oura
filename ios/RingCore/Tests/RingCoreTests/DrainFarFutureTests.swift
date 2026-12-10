@@ -600,6 +600,64 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertTrue(w.ringState.replaying)
     }
 
+    /// Item 20 (the review's P21): read 1 skips a transit copy; the repeat accepts a spurious last record; the fetch
+    /// made again goes back to the marker, and there either a record right after it jumps in transit (the ACCEPT is
+    /// cut at the marker) or it delivers the marker alone (its later envelopes lost in transit). Nothing is new and
+    /// the marker did not move past the rollback, so `replaying` stays, at the commit and at FINAL: the next session
+    /// reads the records the rolled-back ACCEPT sealed as a replay. Before, it took them as new data and anchored on
+    /// the last of them, an old record.
+    func testARollbackThenNothingPastTheOldMarkerKeepsReplaying() {
+        for cut in [true, false] {
+            let label = cut ? "cut" : "the marker alone"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.logsClock = { _ in false }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.pass(Self.hour)
+            ring.add(3, step: Self.step)
+            let markerMs = w.ringState.cursorMs
+            let k = ring.fetchStarts.count + 1
+            let far = { (r: SimRing.Stored) in SimRing.Stored(ringMs: r.ringMs + 1_000_000_000_000, tag: r.tag, uid: r.uid, body: r.body) }
+            let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                       body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+            ring.fetchMode = { i, start in
+                var recs = ring.selected(from: start)
+                switch i - k {
+                case 0: recs[recs.count - 1] = far(recs[recs.count - 1])   // read 1: the last record jumps in transit
+                case 1: recs.append(extra)                                  // the repeat: a spurious last record
+                case 5 where cut: recs[1] = far(recs[1])                    // the fetch made again
+                case 5: recs = Array(recs.prefix(1))
+                default: return .normal
+                }
+                return Self.answer(recs)
+            }
+            let anchors = Self.anchors(w)
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.log.count(containing: "the marker's record was not delivered again"), 1, label)
+            XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), cut ? 1 : 0, label)
+            XCTAssertEqual(w.ringState.cursorMs, markerMs, label)
+            XCTAssertTrue(w.ringState.replaying, "\(label): the marker never moved past the rollback")
+            w.upload()
+            ring.fetchMode = { _, _ in .normal }
+            w.pass(Self.hour)
+            let newDataBefore = w.ringState.lastNewDataMs
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.ringState.lastNewDataMs, newDataBefore, "\(label): a replay moves no evidence")
+            XCTAssertFalse(w.ringState.replaying, "\(label): the replay ended at the top")
+            w.upload()
+            XCTAssertEqual(Self.anchors(w), anchors, "\(label): no anchor on an old record")
+            w.pass(Self.hour)
+            ring.add(2, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+        }
+    }
+
     /// Round 4 item 15 (the review's R18): a rollback during a replay an earlier session left unfinished (it read
     /// up to the top, then the link was lost before FINAL). The `replaying` is that replay's, so the ACCEPT after
     /// the rollback, which commits a marker past it, does not end it: no evidence from it, and when the session

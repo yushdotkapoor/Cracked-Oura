@@ -785,13 +785,14 @@ public final class DrainEngine: @unchecked Sendable {
             // record is the marker found or one accepted earlier in this session: delivered twice.
             if let last = fetched.last {
                 let marker = Marker(tag: last.tag, ringMs: last.ringMs, bodySha256: KeyHash.sha256Hex(key: last.body, digest: deps.digest))
+                let moved = s.ring.marker != marker   // item 20: only a marker past the rollback ends its `replaying`
                 if let end = persist(s, { ring in
                     ring.marker = marker
                     ring.cursorMs = last.ringMs
                     ring.fetchBackMs = s.fetchBackMs
-                    if s.replayingByRollback { ring.replaying = false }
+                    if s.replayingByRollback, moved { ring.replaying = false }
                 }) { return end }
-                s.replayingByRollback = false
+                if moved { s.replayingByRollback = false }
             }
             s.hadOkFetch = true
             // Deviation (conservative; reported): `fresh_after_empty` only when the fetch reached the top, i.e.
