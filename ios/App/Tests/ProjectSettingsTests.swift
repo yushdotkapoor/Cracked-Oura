@@ -25,7 +25,8 @@ final class ProjectSettingsTests: XCTestCase {
             "CODE_SIGN_STYLE: Automatic",
             "iOS: \"17.0\"",
             "TARGETED_DEVICE_FAMILY: \"1\"",
-            "SWIFT_VERSION: \"5.10\"",
+            // Ruled for WP6a in place of the design's "5.10", which is not a Swift language mode.
+            "SWIFT_VERSION: \"5.0\"",
             "SWIFT_STRICT_CONCURRENCY: complete",
             "NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.",
             "NSLocalNetworkUsageDescription: Connects to your own server on your home network.",
@@ -44,6 +45,8 @@ final class ProjectSettingsTests: XCTestCase {
         ] {
             XCTAssertTrue(lines.contains(expected), "project.yml lacks: \(expected)")
         }
+        // One language mode for every target: no target sets another.
+        XCTAssertEqual(lines.filter { $0.hasPrefix("SWIFT_VERSION") }, ["SWIFT_VERSION: \"5.0\""])
     }
 
     func testNothingTheDesignForbids() throws {

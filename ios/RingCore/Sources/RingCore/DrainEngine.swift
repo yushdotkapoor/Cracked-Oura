@@ -483,7 +483,7 @@ public final class DrainEngine: @unchecked Sendable {
                     } else if let end = refusal(s, in: [frame]) {
                         return end
                     } else if frame.tag == 0x2f, frame.payload == [0x2f, 0x00] {
-                        return .end(.error(reason: "ring answered 2f 02 2f 00"))
+                        return .end(.error(reason: "the ring answered 0x2f, code 00"))
                     } else {
                         s.ignored += 1
                     }
@@ -761,7 +761,7 @@ public final class DrainEngine: @unchecked Sendable {
     /// only in COLLECT (END(error), C3-G2); in the other states it matches no row and is ignored and counted.
     private func refusal(_ s: Session, in frames: [Frame]) -> Next? {
         for frame in frames where frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2f && frame.payload[1] != 0x00 {
-            return latch(s, reason: "the ring refused a command (2f 02 2f \(Self.hexByte(frame.payload[1])))")
+            return latch(s, reason: "the ring refused a command, code \(Self.hexByte(frame.payload[1]))")
         }
         return nil
     }

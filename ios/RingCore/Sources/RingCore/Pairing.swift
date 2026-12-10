@@ -764,7 +764,7 @@ public final class PairingFlow: @unchecked Sendable {
         case .frame(let frame) where frame.tag == 0x25 && frame.payload.first ?? 0x00 == 0x00:
             unread = "a 25 reply of \(frame.payload.count) bytes, no other status"
         case .frame(let frame) where frame.tag == 0x25 && frame.payload == [0x01] && sentBefore:
-            log.note("pairing", "R9 install refused with 25 01 01 after an earlier install: one probe decides")
+            log.note("pairing", "R9 install refused with code 01 after an earlier install: one probe decides")
             try updateWizard(serial, at: .r9) { $0.installState = .unknown }
             return .refusedAfterAnEarlierInstall
         case .frame:
@@ -835,7 +835,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(.r9, "The ring did not answer the check whether the key arrived. Put the ring next to the phone and try again.")
         }
         let probe = ProbeClass.classify(frame)
-        log.note("pairing", "R9 probe after 25 01 01: \(probe.rawValue)")
+        log.note("pairing", "R9 probe after install code 01: \(probe.rawValue)")
         guard probe == .keyed else {
             try updateWizard(serial, at: .r9) { $0.installState = .refused }
             throw stop(.r9, Self.refusedText)
@@ -1164,7 +1164,7 @@ public final class PairingFlow: @unchecked Sendable {
         }
         let p = nonceFrame.payload
         if p.count == 2, p[0] == 0x2f, p[1] != 0x00 {
-            log.note("pairing", "\(step.rawValue) nonce request refused (2f 02 2f \(Self.hexByte(p[1])))")
+            log.note("pairing", "\(step.rawValue) nonce request refused, code \(Self.hexByte(p[1]))")
             throw try await latchPage(latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
                                             refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1])), at: step)
         }

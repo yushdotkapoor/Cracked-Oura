@@ -161,14 +161,14 @@ final class DrainAuthTests: XCTestCase {
     func testARefusalAfterAuthenticationLatches() {
         let w = DrainWorld()
         w.ring.refuseClock = true
-        XCTAssertEqual(w.session(), .latched(reason: "the ring refused a command (2f 02 2f 01)"))
+        XCTAssertEqual(w.session(), .latched(reason: "the ring refused a command, code 01"))
         XCTAssertEqual(w.notifier.kinds, ["sync_latch"])
         let v = DrainWorld()
         v.ring.batteryMode = .refuse(0x03)
-        XCTAssertEqual(v.session(), .latched(reason: "the ring refused a command (2f 02 2f 03)"))
+        XCTAssertEqual(v.session(), .latched(reason: "the ring refused a command, code 03"))
         let u = DrainWorld()
         u.ring.flushMode = .refuse(0x01)
-        XCTAssertEqual(u.session(), .latched(reason: "the ring refused a command (2f 02 2f 01)"))
+        XCTAssertEqual(u.session(), .latched(reason: "the ring refused a command, code 01"))
     }
 
     /// v3 G3 (ruling m6): `2f 02 2f xx` with xx not 00 latches in every state that reads the ring, the two
@@ -189,14 +189,14 @@ final class DrainAuthTests: XCTestCase {
                 w.ring.strayAfterWrite = write
                 let outcome = w.session()
                 if x != 0x00 {
-                    let reason = "the ring refused a command (2f 02 2f \(String(format: "%02x", x)))"
+                    let reason = "the ring refused a command, code \(String(format: "%02x", x))"
                     XCTAssertEqual(outcome, .latched(reason: reason), label)
                     XCTAssertEqual(w.state.syncLatch?.reason, reason, label)
                     XCTAssertEqual(w.notifier.kinds, ["sync_latch"], label)
                     XCTAssertEqual(w.ring.writes.count, write, "nothing more is written; " + label)
                     XCTAssertEqual(w.ringState.authFailStreak, 0, label)
                 } else if state == "COLLECT" {
-                    XCTAssertEqual(outcome, .error(reason: "ring answered 2f 02 2f 00"), label)
+                    XCTAssertEqual(outcome, .error(reason: "the ring answered 0x2f, code 00"), label)
                     XCTAssertNil(w.state.syncLatch, label)
                 } else {
                     XCTAssertEqual(outcome, .ok, label)

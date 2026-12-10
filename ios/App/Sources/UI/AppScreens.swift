@@ -120,8 +120,6 @@ public final class AppScreens: @unchecked Sendable {
 /// before that. The transport that made the current connection also gets its `disconnect()`; writes and
 /// notifications go to the base, as LinkedTransport sends them there too.
 final class RoutedTransport: RingTransport, @unchecked Sendable {
-    static let mismatchNote = "wizard: the ring's link has another transport; connecting directly"
-
     let scanning: BLETransport
     /// The ring's linked transport for an identifier.
     private let link: @Sendable (String) -> LinkedRing
@@ -154,7 +152,7 @@ final class RoutedTransport: RingTransport, @unchecked Sendable {
         guard let id = scanning.peripheralId else { return scanning }
         let linked = link(id)
         if linked.base === scanning { return linked }
-        log.note("ble", Self.mismatchNote)
+        log.note("ble", "wizard: the ring's link has another transport; connecting directly")
         return scanning
     }
 
