@@ -461,6 +461,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(.p2, Self.serverText(error))
         }
         guard let info else { throw stop(.p2, Self.unknownRingText) }
+        guard let escrowed = info.keyEscrowed else { throw stop(.p2, Self.keyFileUnreadableText) }
         let stored: [UInt8]?
         do {
             stored = try keys.key(serial: serial)
@@ -469,7 +470,7 @@ public final class PairingFlow: @unchecked Sendable {
         }
         if let stored, stored.count != 16 { throw stop(.p2, "The key stored on this phone for this ring is not 16 bytes.") }
         let key: [UInt8]
-        if info.keyEscrowed {
+        if escrowed {
             // The app never mints. The Keychain's key if its fingerprint is the server's, else the owner's copy.
             guard let fingerprint = info.keyFingerprint else { throw stop(.p2, "Your server holds a key for this ring but reports no fingerprint.") }
             if let stored, KeyHash.fingerprint(key: stored, digest: digest) == fingerprint {
@@ -1452,17 +1453,23 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(step, "This ring is \(ring.state) on your server, not authorised for a new pairing.")
         }
         if let fingerprint {
-            guard ring.keyEscrowed, ring.keyFingerprint == fingerprint else {
+            guard ring.keyEscrowed != nil else { throw stop(step, Self.keyFileUnreadableText) }
+            guard ring.keyEscrowed == true, ring.keyFingerprint == fingerprint else {
                 throw stop(step, "Your server does not hold this phone's key for the ring (the fingerprints differ).")
             }
         }
     }
 
     static let unknownRingText = "This ring is not authorised on your server. Run `cli ring authorise` with its serial first."
+    /// The server's `UNKNOWN_KEY_BLOCK` (m-D6): it cannot say whether it holds a key.
+    static let keyFileUnreadableText = "Your server cannot read its ring-key file (ring_keys.json in its data folder), so whether it holds a key for this ring is unknown. Nothing was sent to the ring; fix the file and try again."
 
     /// The page text for a failed server call (v3 A3's table, for the wizard's endpoints).
     static func serverText(_ error: Error) -> String {
         guard let e = error as? ServerError, let status = e.status else {
+            if (error as? ServerError)?.code == ServerError.noServer {
+                return "No server is set up on this phone. Import a pairing bundle on the Server screen, then try again."
+            }
             return "Your server could not be reached. Nothing was sent to the ring; try again."
         }
         switch (status, e.code ?? "") {

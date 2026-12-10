@@ -123,7 +123,9 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   An engine already running a session returns `.skipped(.alreadyRunning)` the
   same way (T G-5). A START row's skip
   (state or key unreadable, latch, drain pause) is `.skipped(.other)` and
-  calls `disconnect()` once. No rule reads the reason (amendment 18 G-5 (d)):
+  calls `disconnect()` once. A ring key absent from the key store sets the
+  latch instead ("this ring's key is not on this phone", `.latched`, one
+  `disconnect()`): a deviation from a3:299-300 (audit critic-4). No rule reads the reason (amendment 18 G-5 (d)):
   it is for the log and the tests.
 - `gate.addObserver` is called with `true` when the gate is set and `false`
   when it is cleared, before `enterPairing` or `leavePairing` returns.

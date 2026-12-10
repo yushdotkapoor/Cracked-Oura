@@ -45,18 +45,18 @@ final class UIStatusTests: XCTestCase {
         .status(ServerStatus(role: role, serverTimeMs: Self.now, rings: [info(copies: copies)], backupLastOkMs: backup))
     }
 
-    func lines(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil) -> [StatusLine] {
-        StatusLines.lines(state: s, rejected: rejected, server: server, nowMs: Self.now, time: { "t\($0)" })
+    func lines(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil, extras: StatusExtras = StatusExtras()) -> [StatusLine] {
+        StatusLines.lines(state: s, rejected: rejected, server: server, extras: extras, nowMs: Self.now, time: { "t\($0)" })
     }
 
-    func warnings(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil) -> [StatusLine] {
-        lines(s, rejected: rejected, server: server).filter { $0.kind == .warning }
+    func warnings(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil, extras: StatusExtras = StatusExtras()) -> [StatusLine] {
+        lines(s, rejected: rejected, server: server, extras: extras).filter { $0.kind == .warning }
     }
 
     /// The warning `s` adds to a quiet screen, with its button.
-    func added(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil,
+    func added(_ s: AppState, rejected: Int = 0, server: ServerReport? = nil, extras: StatusExtras = StatusExtras(),
                file: StaticString = #filePath, line: UInt = #line) -> StatusLine? {
-        let w = warnings(s, rejected: rejected, server: server)
+        let w = warnings(s, rejected: rejected, server: server, extras: extras)
         XCTAssertEqual(w.count, 1, "\(w)", file: file, line: line)
         return w.first
     }
@@ -65,8 +65,88 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(warnings(state(), server: live()), [])
         let all = lines(state(), server: live()).map(\.text)
         XCTAssertEqual(all, ["Ring RING0001", "Last sync: t\(Self.now - Self.hour).",
-                             "Newest ring data: t\(Self.now - Self.hour).", "Batches waiting: 0.", "Server: reachable.",
+                             "Newest ring data: t\(Self.now - Self.hour).", "Batches waiting: 0.",
+                             "The ring syncs about every 3 hours while it is near this phone.", "Server: reachable.",
                              "Your server's last backup is under 48 hours old."])
+    }
+
+    // MARK: - M4: the uploader, the credentials, the server's answer
+
+    /// v3:147: five TLS failures or closed connections in a row (`Uploader.certificateProblem`).
+    func testTheCertificateProblemShows() {
+        XCTAssertEqual(added(state(), extras: StatusExtras(certificateProblem: true))?.text, StatusLines.certificateProblemText)
+        XCTAssertTrue(StatusLines.certificateProblemText.hasPrefix("Certificate problem:"))
+    }
+
+    /// v3:145: the 507 `disk_low` that stopped the last upload pass shows as "server disk is low"; another
+    /// back-off or wait shows with its answer; one the ring service never gives (a 200 that is not the receipt,
+    /// a redirect, a 404) as a set-up problem; a pause's answer only on the pause's own line.
+    func testTheStopAnswerShows() {
+        func stop(_ status: Int, _ code: String?) -> String? {
+            added(state(), extras: StatusExtras(lastStop: ServerAnswer(status: status, code: code)))?.text
+        }
+        XCTAssertEqual(stop(507, "disk_low"), "Your server's disk is low (507 disk_low). Ring data is kept on this phone; uploads are retried.")
+        XCTAssertEqual(stop(503, "busy"), "Your server is not taking uploads now (503 busy). Ring data is kept on this phone; uploads are retried.")
+        XCTAssertEqual(stop(502, nil), "Your server is not taking uploads now (502). Ring data is kept on this phone; uploads are retried.")
+        let setUp = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app. Ring data is kept on this phone."
+        XCTAssertEqual(stop(302, nil), "Your server's answer to an upload (302) " + setUp)
+        XCTAssertEqual(stop(404, nil), "Your server's answer to an upload (404) " + setUp)
+        XCTAssertEqual(stop(404, "not_found"), "Your server's answer to an upload (404 not_found) " + setUp)
+        XCTAssertEqual(stop(200, nil), "Your server's answer to an upload (200) " + setUp)
+        XCTAssertEqual(warnings(state(), extras: StatusExtras(lastStop: ServerAnswer(status: 401, code: "bad_token"))), [])
+        XCTAssertEqual(warnings(state(), extras: StatusExtras(lastStop: ServerAnswer(status: 403, code: "ring_not_registered"))), [])
+    }
+
+    /// v3:354: the warning from 30 days before the client certificate expires, and once it has.
+    func testTheCertificateExpiryWarnsFrom30DaysBefore() {
+        let day = 24 * Self.hour
+        func expiry(_ notAfter: UInt64) -> String? {
+            warnings(state(), extras: StatusExtras(certificateNotAfterMs: notAfter)).first?.text
+        }
+        XCTAssertNil(expiry(Self.now + 30 * day + 1))
+        XCTAssertEqual(expiry(Self.now + 30 * day), "This phone's certificate for your server expires on t\(Self.now + 30 * day). Import a new pairing bundle before then.")
+        XCTAssertEqual(expiry(Self.now), "This phone's certificate for your server expired on t\(Self.now). Import a new pairing bundle.")
+        XCTAssertEqual(warnings(state(), extras: StatusExtras(certificateNotAfterMs: nil)), [], "no expiry known")
+    }
+
+    /// critic-signing-identity-keychain-4: the drain latches when the ring's key is absent (DrainEngine's
+    /// reason, word for word); the screen states it and offers to clear it, and offers no "Sync now".
+    func testAnAbsentRingKeyShowsAsTheLatch() {
+        let s = state { $0.syncLatch = Pause(reason: "this ring's key is not on this phone", atMs: Self.now) }
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone.", .clearLatch(s.syncLatch!)))
+        XCTAssertFalse(lines(s).contains { $0.action == .syncNow })
+    }
+
+    /// v3:1338: the ring's battery from its last `0c 00` reply, when one was read.
+    func testTheRingBatteryShows() {
+        let read = state {
+            $0.rings[serial]!.batteryPercent = 64
+            $0.rings[serial]!.batteryAtMs = Self.now - 2 * Self.hour
+        }
+        XCTAssertEqual(lines(read).map(\.text)[2], "Ring battery: 64% (t\(Self.now - 2 * Self.hour)).")
+        XCTAssertEqual(warnings(read), [])
+        XCTAssertFalse(lines(state()).contains { $0.text.hasPrefix("Ring battery") }, "none read yet")
+    }
+
+    /// The server's `GET status` failures say what they were; m-D6's unknown key copies show as unknown.
+    func testTheServersFailuresAndUnknownKeyCopiesShow() {
+        let cert = "Your server's status could not be read: the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."
+        XCTAssertEqual(added(state(), server: .noAnswer(.tls))?.text, cert)
+        XCTAssertEqual(added(state(), server: .noAnswer(.closedWithoutResponse))?.text, cert)
+        XCTAssertEqual(added(state(), server: .noAnswer(.timeout))?.text, "Your server's status could not be read.")
+        XCTAssertEqual(added(state(), server: .refused(ServerError(status: 302, code: nil, retryAfter: nil)))?.text,
+                       "Your server's answer to a status request (302) is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app.")
+        XCTAssertEqual(added(state(), server: .refused(ServerError(status: 200, code: "bad_response", retryAfter: nil)))?.text,
+                       "Your server's answer to a status request (200 bad_response) is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app.")
+        XCTAssertEqual(added(state(), server: .refused(ServerError(status: 401, code: "bad_token", retryAfter: nil)))?.text,
+                       "Your server refused the status request (401 bad_token).")
+        var unknown = info(copies: 0)
+        unknown.keyEscrowed = nil
+        unknown.keyVerified = nil
+        unknown.keyFingerprint = nil
+        let report = ServerReport.status(ServerStatus(role: "live", serverTimeMs: Self.now, rings: [unknown], backupLastOkMs: Self.now))
+        XCTAssertEqual(added(state(), server: report)?.text,
+                       "Ring RING0001: the copies of its key are unknown: your server cannot read its ring-key file (ring_keys.json in its data folder).")
     }
 
     func testTheSyncLatchShowsItsReasonAndClearTheStop() {
@@ -268,6 +348,69 @@ final class UIStatusTests: XCTestCase {
             n += 1
         }
         XCTAssertGreaterThan(n, 1, "the tap reads the state")
+    }
+
+    // MARK: Sync now (m-D5)
+
+    /// "Sync now" makes every ring's next attempt now and wakes the background, whose rule 3 arms it (G-5).
+    /// It is not offered, and its tap does nothing, while the latch or a drain pause is set (G3), also when one
+    /// was set after the line was drawn.
+    func testSyncNowRefusesWhileLatchedAndOtherwiseMakesTheRingDue() throws {
+        let (m, store, _, syncs, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let later = Self.now + 2 * Self.hour
+        try store.update { $0.rings[serial] = ring { $0.nextAttemptMs = later } }
+        XCTAssertFalse(Schedule.due(try store.read(), serial: serial, nowMs: Self.now))
+
+        try store.update { $0.syncLatch = Pause(reason: "authentication failed twice without a result", atMs: Self.now) }
+        XCTAssertFalse(m.lines.contains { $0.action == .syncNow }, "not offered while latched")
+        m.perform(.syncNow)
+        XCTAssertEqual(try store.read().rings[serial]!.nextAttemptMs, later, "refused while latched")
+        XCTAssertEqual(syncs.value, 0)
+
+        try store.clearLatch()
+        try store.update { $0.drainPause = Pause(reason: "damaged", atMs: Self.now) }
+        XCTAssertFalse(m.lines.contains { $0.action == .syncNow }, "nor while the drain is paused")
+        m.perform(.syncNow)
+        XCTAssertEqual(try store.read().rings[serial]!.nextAttemptMs, later)
+        try store.clearDrainPause()
+        XCTAssertTrue(m.lines.contains(StatusLine(.info, "The ring syncs about every 3 hours while it is near this phone.", .syncNow)))
+        XCTAssertEqual(StatusAction.syncNow.title, "Sync now")
+        m.perform(.syncNow)
+        XCTAssertEqual(try store.read().rings[serial]!.nextAttemptMs, Self.now)
+        XCTAssertTrue(Schedule.due(try store.read(), serial: serial, nowMs: Self.now))
+        XCTAssertEqual(syncs.value, 1, "woken: the background re-arms and the uploader runs")
+    }
+
+    /// Drawn while clear, latched before any read the tap makes: refused, by the line check or in the tap's
+    /// own update (G3), with no change and no wake.
+    func testSyncNowRefusesALatchSetAfterTheLineWasDrawn() throws {
+        let later = Self.now + 2 * Self.hour
+        var n = 1
+        while true {
+            let root = NSTemporaryDirectory() + "uistatus-" + UUID().uuidString
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let darwin = try DarwinFileStore(root: root + "/Ring")
+            let files = HookedFiles(base: darwin)
+            let store = StateStore(files: files, directory: darwin.root, notifier: SilentNotifier())
+            let syncs = Syncs()
+            let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
+                                server: { .unreachable }, wake: { syncs.add() }, time: { "t\($0)" })
+            try store.update { $0.rings[self.serial] = self.ring { $0.nextAttemptMs = later } }
+            XCTAssertTrue(m.lines.contains { $0.action == .syncNow })
+            let direct = StateStore(files: darwin, directory: darwin.root, notifier: SilentNotifier())
+            let latched = ResultFlag()
+            files.beforeRead(n) {
+                try! direct.update { $0.syncLatch = Pause(reason: "x", atMs: Self.now) }
+                latched.set()
+            }
+            m.perform(.syncNow)
+            guard latched.isSet else { break }   // past the last read the tap makes
+            XCTAssertEqual(try store.read().rings[serial]!.nextAttemptMs, later, "read \(n)")
+            XCTAssertEqual(syncs.value, 0, "read \(n)")
+            n += 1
+        }
+        XCTAssertGreaterThan(n, 2, "the line check and the update each read the state")
     }
 
     func testRefreshShowsTheServersAnswer() async throws {

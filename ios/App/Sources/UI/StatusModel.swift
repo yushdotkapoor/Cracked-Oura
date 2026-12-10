@@ -10,8 +10,16 @@
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
 // - the sync latch with its reason ("Clear the stop"), the upload pause ("Try again"), the drain pause
 //   ("Resume" for `damaged` only: `outbox_full` clears itself), rejected batches ("Retry rejected");
-// - from the server's `GET status`: unreachable, not the live server, no backup or one over 48 hours old
-//   (by the server's clock), and a ring's key with fewer than two confirmed copies.
+// - from the server's `GET status`: unreachable (a failed secure connection, the way nginx refuses a
+//   certificate, said so), an answer that is not the ring service's (3xx, 404, a page from nginx), not the
+//   live server, no backup or one over 48 hours old (by the server's clock), and a ring's key with fewer than
+//   two confirmed copies, or with its copies unknown while the server cannot read its key file (m-D6);
+// - from the uploader and the credentials, in memory (M4): "certificate problem" after 5 TLS failures or
+//   closed connections in a row (v3:147), the answer that stopped the last upload (507 `disk_low` as "server
+//   disk is low", v3:145; an answer the ring service never gives as a server set-up problem), and the client
+//   certificate's expiry from 30 days before it (v3:354).
+// Also each ring's battery from its last `0c 00` reply, "Sync now" (v3:1338; refused while the latch or a
+// drain pause is set, G3) and the background's debug counters (WP6d acceptance, M19).
 
 import Foundation
 import RingCore
@@ -35,6 +43,9 @@ public enum StatusAction: Equatable, Sendable {
     /// The latch the line showed: the tap clears that one only (review item 15).
     case clearLatch(Pause)
     case tryAgainUploads, resumeSync, retryRejected
+    /// Every ring's next attempt now: armed by the background's rule 3 (gate, `Schedule.due`) as at any
+    /// arming moment.
+    case syncNow
 
     public var title: String {
         switch self {
@@ -42,6 +53,7 @@ public enum StatusAction: Equatable, Sendable {
         case .tryAgainUploads: return "Try again"
         case .resumeSync: return "Resume"
         case .retryRejected: return "Retry rejected"
+        case .syncNow: return "Sync now"
         }
     }
 
@@ -52,6 +64,7 @@ public enum StatusAction: Equatable, Sendable {
         case .tryAgainUploads: return "tryAgainUploads"
         case .resumeSync: return "resumeSync"
         case .retryRejected: return "retryRejected"
+        case .syncNow: return "syncNow"
         }
     }
 }
@@ -60,8 +73,34 @@ public enum StatusAction: Equatable, Sendable {
 public enum ServerReport: Equatable, Sendable {
     /// No server credentials on this phone.
     case none
+    /// The credentials could not be read or used.
     case unreachable
+    /// No HTTP answer, and why.
+    case noAnswer(TransportFailure)
+    /// An HTTP answer that is not the status object (`ServerCallResult.refused`).
+    case refused(ServerError)
     case status(ServerStatus)
+}
+
+/// What the screen shows that state.json does not hold (M4, WP6d): the uploader's and the credentials'
+/// facts, which live in memory, and the background's debug counters.
+public struct StatusExtras: Equatable, Sendable {
+    /// `Uploader.certificateProblem`.
+    public var certificateProblem: Bool
+    /// `Uploader.lastStop`.
+    public var lastStop: ServerAnswer?
+    /// `ServerCredentials.certificateNotAfterMs` of the credentials in force.
+    public var certificateNotAfterMs: UInt64?
+    /// `BackgroundCoordinator.debugCounters`.
+    public var counters: BackgroundCoordinator.DebugCounters?
+
+    public init(certificateProblem: Bool = false, lastStop: ServerAnswer? = nil, certificateNotAfterMs: UInt64? = nil,
+                counters: BackgroundCoordinator.DebugCounters? = nil) {
+        self.certificateProblem = certificateProblem
+        self.lastStop = lastStop
+        self.certificateNotAfterMs = certificateNotAfterMs
+        self.counters = counters
+    }
 }
 
 public enum StatusLines {
@@ -73,10 +112,30 @@ public enum StatusLines {
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
 
-    /// The screen's lines for `state`, `rejected` files in `Outbox/rejected/` and the server's last report,
-    /// at phone time `nowMs`. `time` writes a phone time for the owner.
-    public static func lines(state: AppState, rejected: Int, server: ServerReport?, nowMs: UInt64,
-                             time: (UInt64) -> String) -> [StatusLine] {
+    static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
+    static let notTheRingService = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app."
+
+    /// The line for the answer that stopped the last upload pass, unless a pause line shows it already.
+    static func stopText(_ answer: ServerAnswer) -> String? {
+        let named = String(answer.status) + (answer.code.map { " " + $0 } ?? "")
+        let bug = "Your server's answer to an upload (\(named)) \(notTheRingService) Ring data is kept on this phone."
+        if answer.status == 200 { return bug }   // a 200 that is not this batch's receipt
+        switch uploadAction(status: answer.status, code: answer.code, retryAfter: nil) {
+        case .showBug:   // 3xx, 404, ...
+            return bug
+        case .backoff, .retryAfter:
+            return answer.status == 507
+                ? "Your server's disk is low (\(named)). Ring data is kept on this phone; uploads are retried."
+                : "Your server is not taking uploads now (\(named)). Ring data is kept on this phone; uploads are retried."
+        case .done, .reject, .pauseUploads, .stopAuth:
+            return nil
+        }
+    }
+
+    /// The screen's lines for `state`, `rejected` files in `Outbox/rejected/`, the server's last report and
+    /// the facts in memory, at phone time `nowMs`. `time` writes a phone time for the owner.
+    public static func lines(state: AppState, rejected: Int, server: ServerReport?, extras: StatusExtras = StatusExtras(),
+                             nowMs: UInt64, time: (UInt64) -> String) -> [StatusLine] {
         var lines: [StatusLine] = []
         if let latch = state.syncLatch { lines.append(StatusLine(.warning, "Ring sync is stopped: \(latch.reason).", .clearLatch(latch))) }
         if let pause = state.drainPause {
@@ -89,6 +148,13 @@ public enum StatusLines {
             lines.append(StatusLine(.warning, "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads))
         }
         if rejected > 0 { lines.append(StatusLine(.warning, "Rejected batches: \(rejected).", .retryRejected)) }
+        if extras.certificateProblem { lines.append(StatusLine(.warning, certificateProblemText)) }
+        if let stop = extras.lastStop, let text = stopText(stop) { lines.append(StatusLine(.warning, text)) }
+        if let expiry = extras.certificateNotAfterMs, CertificateValidity.expiresSoon(notAfterMs: expiry, nowMs: nowMs) {
+            lines.append(StatusLine(.warning, expiry <= nowMs
+                ? "This phone's certificate for your server expired on \(time(expiry)). Import a new pairing bundle."
+                : "This phone's certificate for your server expires on \(time(expiry)). Import a new pairing bundle before then."))
+        }
         if let w = state.wizard, w.installState == .acked, !w.reconnectOk {
             lines.append(StatusLine(.warning, "Pairing unfinished: reconnect test."))
         }
@@ -96,6 +162,9 @@ public enum StatusLines {
             let ring = state.rings[serial]!
             lines.append(StatusLine(.info, "Ring \(serial)"))
             lines.append(StatusLine(.info, ring.lastDrainMs == 0 ? "Last sync: none yet." : "Last sync: \(time(ring.lastDrainMs))."))
+            if let percent = ring.batteryPercent, let at = ring.batteryAtMs {
+                lines.append(StatusLine(.info, "Ring battery: \(percent)% (\(time(at)))."))
+            }
             if ring.lastNewDataMs == 0 {
                 lines.append(StatusLine(.warning, "No ring data yet."))
             } else if nowMs >= ring.lastNewDataMs, nowMs - ring.lastNewDataMs > newDataWarnMs {
@@ -112,13 +181,25 @@ public enum StatusLines {
             if ring.registrationPending { lines.append(StatusLine(.warning, registrationPendingText)) }
             if ring.verificationPending { lines.append(StatusLine(.warning, verificationPendingText)) }
         }
+        if !state.rings.isEmpty, state.syncLatch == nil, state.drainPause == nil {
+            lines.append(StatusLine(.info, "The ring syncs about every 3 hours while it is near this phone.", .syncNow))
+        }
         switch server {
         case nil:
             break
         case .none?:
             lines.append(StatusLine(.warning, "No server is set up on this phone. Import a pairing bundle on the Server screen."))
-        case .unreachable?:
+        case .unreachable?, .noAnswer(.timeout)?, .noAnswer(.network)?, .noAnswer(.cancelled)?:
             lines.append(StatusLine(.warning, "Your server's status could not be read."))
+        case .noAnswer(.tls)?, .noAnswer(.closedWithoutResponse)?:
+            lines.append(StatusLine(.warning, "Your server's status could not be read: the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."))
+        case .refused(let error)?:
+            let status = error.status ?? 0
+            let named = String(status) + (error.code.map { " " + $0 } ?? "")
+            // A 200 that is not the status object (bad_response), a redirect, a 404: not the ring service.
+            lines.append(status == 200 || (300 ..< 400).contains(status) || status == 404
+                ? StatusLine(.warning, "Your server's answer to a status request (\(named)) \(notTheRingService)")
+                : StatusLine(.warning, "Your server refused the status request (\(named))."))
         case .status(let status)?:
             lines.append(status.role == "live" ? StatusLine(.info, "Server: reachable.")
                 : StatusLine(.warning, "This server is not your live server (its role is \(status.role))."))
@@ -131,9 +212,16 @@ public enum StatusLines {
             }
             // v3:415: a ring with an entry, or the open wizard's once its key is escrowed (before R12 makes the entry).
             let escrowed = state.wizard.flatMap { $0.escrowConfirmed ? $0.serial : nil }
-            for ring in status.rings where (state.rings[ring.serial] != nil || ring.serial == escrowed) && ring.confirmedCopies < 2 {
-                lines.append(StatusLine(.warning, "Ring \(ring.serial): fewer than two copies of its key are confirmed (the server's copy verified, your written copy)."))
+            for ring in status.rings where state.rings[ring.serial] != nil || ring.serial == escrowed {
+                if ring.keyEscrowed == nil {
+                    lines.append(StatusLine(.warning, "Ring \(ring.serial): the copies of its key are unknown: your server cannot read its ring-key file (ring_keys.json in its data folder)."))
+                } else if ring.confirmedCopies < 2 {
+                    lines.append(StatusLine(.warning, "Ring \(ring.serial): fewer than two copies of its key are confirmed (the server's copy verified, your written copy)."))
+                }
             }
+        }
+        if let c = extras.counters {
+            lines.append(StatusLine(.info, "Background since launch: \(c.armed) connects armed, \(c.connections) connections, \(c.failedConnects) failed connects; sessions \(c.sessionsOk) ok, \(c.sessionsSkipped) skipped, \(c.sessionsFailed) failed. Now: \(c.pendingConnects) pending, \(c.connectedPeripherals) connected, \(c.sessionsInFlight) running."))
         }
         return lines
     }
@@ -145,21 +233,26 @@ public final class StatusModel: @unchecked Sendable {
     private let clock: RingClock
     private let log: Log
     private let server: @Sendable () async -> ServerReport
+    private let extras: @Sendable () -> StatusExtras
     private let wake: @Sendable () -> Void
     private let time: @Sendable (UInt64) -> String
     private let lock = NSLock()
     private var report: ServerReport?
 
-    /// `server` asks `GET status` with the credentials in force; `wake` (AppServices.wake) re-arms the
-    /// background and kicks the uploader after a clear.
+    /// `server` asks `GET status` with the credentials in force; `extras` reads the facts held in memory each
+    /// time the lines are drawn; `wake` (AppServices.wake) re-arms the background and kicks the uploader
+    /// after a clear or "Sync now".
     public init(state: StateStore, files: FileStore, clock: RingClock, log: Log,
-                server: @escaping @Sendable () async -> ServerReport, wake: @escaping @Sendable () -> Void,
+                server: @escaping @Sendable () async -> ServerReport,
+                extras: @escaping @Sendable () -> StatusExtras = { StatusExtras() },
+                wake: @escaping @Sendable () -> Void,
                 time: @escaping @Sendable (UInt64) -> String = StatusModel.phoneTime) {
         self.state = state
         self.files = files
         self.clock = clock
         self.log = log
         self.server = server
+        self.extras = extras
         self.wake = wake
         self.time = time
     }
@@ -167,7 +260,8 @@ public final class StatusModel: @unchecked Sendable {
     public var lines: [StatusLine] {
         guard let now = try? state.read() else { return [StatusLine(.warning, "The app's state cannot be read now. Unlock the phone and try again.")] }
         let rejected = ((try? files.list(state.rejectedDirectory)) ?? []).filter { $0.hasSuffix(".orb") }.count
-        return StatusLines.lines(state: now, rejected: rejected, server: lock.withLock { report }, nowMs: clock.nowMs(), time: time)
+        return StatusLines.lines(state: now, rejected: rejected, server: lock.withLock { report }, extras: extras(),
+                                 nowMs: clock.nowMs(), time: time)
     }
 
     /// Asks the server again.
@@ -185,9 +279,18 @@ public final class StatusModel: @unchecked Sendable {
             case .tryAgainUploads: try state.clearUploadPause()
             case .resumeSync: try state.clearDrainPause()
             case .retryRejected: try state.retryRejected()
+            case .syncNow:
+                let now = clock.nowMs()
+                try state.update { s in
+                    // G3: no sync, manual or not, while the latch is set; nor while the drain is paused.
+                    guard s.syncLatch == nil, s.drainPause == nil else { throw GuardError.notAllowed }
+                    for serial in s.rings.keys where s.rings[serial]!.nextAttemptMs > now { s.rings[serial]!.nextAttemptMs = now }
+                }
             }
         } catch GuardError.notAllowed {
-            return   // a latch set since the line was drawn is not the one it showed: it stays (review item 15)
+            // A latch set since the line was drawn is not the one it showed: it stays (review item 15). Sync now
+            // with a latch or drain pause set since: refused.
+            return
         } catch {
             log.note("pairing", "status: the owner's \(action.name) could not be saved")
             return

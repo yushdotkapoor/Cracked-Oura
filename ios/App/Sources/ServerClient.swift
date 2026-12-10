@@ -454,10 +454,12 @@ enum ErrorBody {
     }
 }
 
+/// `escrowed` and `verified` are null while the server cannot read its ring-key file (its
+/// `UNKNOWN_KEY_BLOCK`, m-D6): unknown, not a malformed answer.
 private struct KeyWire: Decodable {
-    let escrowed: Bool
+    let escrowed: Bool?
     let fingerprint: String?
-    let verified: Bool
+    let verified: Bool?
     let confirmed_copies: Int
 }
 

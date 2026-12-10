@@ -476,7 +476,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB"])
     }
 
-    // MARK: didConnect: the session first, then retryPending (C3-G5), inside a background task
+    // MARK: didConnect: the session first, then retryPending (C3-G5), then an upload pass, inside a background task
 
     func testRetryPendingRunsAfterTheSessionAndInsideTheRunTime() async throws {
         let w = try W()
@@ -486,22 +486,55 @@ final class BackgroundCoordinatorTests: XCTestCase {
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
             runTime: { order.add("begin"); return { order.add("end") } },
-            retryPending: { serial in order.add("retry \(serial)") }, wake: w.timers.wake)
+            retryPending: { serial in order.add("retry \(serial)") }, upload: { order.add("upload") }, wake: w.timers.wake)
         w.links.coordinator = coordinator
         coordinator.start()
         w.links.seen("RINGA")
         await coordinator.idle()
-        XCTAssertEqual(order.all, ["begin", "session RINGA", "retry RINGA", "end"])
+        XCTAssertEqual(order.all, ["begin", "session RINGA", "retry RINGA", "upload", "end"])
 
         // After a failed session too (C3-G5: "after each session"), but not after a skipped one.
         session.outcome = .error(reason: "test")
         w.links.raceConnect("RINGA")
         await coordinator.idle()
-        XCTAssertEqual(order.all.suffix(4), ["begin", "session RINGA", "retry RINGA", "end"])
+        XCTAssertEqual(order.all.suffix(5), ["begin", "session RINGA", "retry RINGA", "upload", "end"])
         session.outcome = .skipped(.gateHeld)
         w.links.raceConnect("RINGA")
         await coordinator.idle()
-        XCTAssertEqual(order.all.suffix(3), ["begin", "session RINGA", "end"])
+        XCTAssertEqual(order.all.suffix(4), ["begin", "session RINGA", "upload", "end"])
+    }
+
+    /// design-app-6: a batch the session sealed (the uploader's `sealed` kick) is answered before the
+    /// session's background task ends, through the app's own wiring (`AppServices`' upload is one
+    /// `uploadPass`, which runs after the kicked pass).
+    func testASealedBatchIsUploadedBeforeTheBackgroundTaskEnds() async throws {
+        final class SealingSession: RingSession, @unchecked Sendable {
+            let order: CallList, sink: BatchSink, id: String
+            init(order: CallList, sink: BatchSink, id: String) { (self.order, self.sink, self.id) = (order, sink, id) }
+            func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+                order.add("session")
+                sink.sealed(batchId: id)
+                return .ok
+            }
+        }
+        let w = try W()
+        try w.addRing("RINGA")
+        let id = testBatchId(1), outbox = FakeOutbox(), transport = ScriptedTransport(), order = CallList()
+        outbox.add(id, body: sealedBatch(id))
+        transport.then { _ in order.add("answered"); return stored(id) }
+        let uploader = Uploader(outbox: outbox, server: ServerClient(address: testAddress, token: testToken, transport: transport),
+                                clock: ManualClock(), log: RecordingLog())
+        let session = SealingSession(order: order, sink: uploader, id: id)
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
+            runTime: { order.add("begin"); return { order.add("end") } },
+            upload: { _ = await uploader.uploadPass() }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin", "session", "answered", "end"])
+        XCTAssertNil(outbox.file(id), "delivered inside the background task")
     }
 
     /// Review finding 3: the background task has begun before the session starts, even when the main actor
@@ -579,6 +612,17 @@ final class BackgroundCoordinatorTests: XCTestCase {
         try w.addRing("RINGA", nextAttemptMs: 50)
         try w.addRing("RINGB", nextAttemptMs: 40)
         XCTAssertEqual(w.coordinator.nextWakeMs(), 40)
+    }
+
+    /// m-D8: a next attempt a clock corrected backwards left 30 days ahead wakes the refresh task now, not
+    /// in 30 days; and the timer after a session is not set for it.
+    func testANextAttemptFarAheadWakesNow() async throws {
+        let w = try W()
+        let now = w.clock.nowMs()
+        try w.addRing("RINGA", nextAttemptMs: now + 30 * 24 * 3_600_000)
+        XCTAssertEqual(w.coordinator.nextWakeMs(), now)
+        try w.addRing("RINGB", nextAttemptMs: now + 3_600_000)
+        XCTAssertEqual(w.coordinator.nextWakeMs(), now, "the far one counts as now")
     }
 }
 
