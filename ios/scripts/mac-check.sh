@@ -20,7 +20,7 @@ usage() {
 }
 
 device=0 simrun=0 simtest=0 save=0
-for arg do # not `in "$@"`: under set -u, bash 3.2 can call an empty "$@" unbound
+for arg do # the portable form of `for arg in "$@"`
     case $arg in
     --device) device=1 ;;
     --sim-run) simrun=1 ;;
@@ -149,10 +149,11 @@ info runtimes "${runtimes:-none}"
 
 # Signing: the paid team and the live app's bundle id, from ios/Local.xcconfig, which Xcode reads through
 # ios/Signing.xcconfig (so they survive `xcodegen generate`). Checked, never echoed; the summary removes them.
-# value_of <file> <name> [<prefix>]: the value of its first `<name> = <value>` line, after the optional prefix.
+# value_of <file> <name> [<prefix>]: the value of its last `<name> = <value>` line (the one Xcode uses), after
+# the optional prefix, without a `//` comment, a final `;` and the spaces around it. Quotes stay (and fail below).
 value_of() {
-    sed -n "s/^[[:space:]]*${3:-}$2[[:space:]]*=[[:space:]]*//p" "$1" 2>/dev/null | head -n 1 |
-        sed 's#//.*##; s/#.*//' | tr -d "\"' \r\t"
+    sed -n "s/^[[:space:]]*${3:-}$2[[:space:]]*=[[:space:]]*//p" "$1" 2>/dev/null | tail -n 1 | tr -d '\r' |
+        sed 's#//.*##; s/[[:space:]]*$//; s/;$//; s/[[:space:]]*$//'
 }
 placeholder=org.crackedoura.ring # Signing.xcconfig's neutral id, which an iPhone build refuses
 team=$(value_of "$ios/Local.xcconfig" DEVELOPMENT_TEAM)
@@ -160,16 +161,25 @@ printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$' || team=
 bundle_id=$(value_of "$ios/Local.xcconfig" CRACKED_OURA_BUNDLE_ID)
 printf '%s' "$bundle_id" | grep -Eq '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' || bundle_id=
 [ "$bundle_id" != "$placeholder" ] || bundle_id=
+# An included file's values are neither checked here nor removed from the summary.
+local_include=0
+grep -Eq '^[[:space:]]*#include' "$ios/Local.xcconfig" 2>/dev/null && local_include=1
 signing="ios/Local.xcconfig:"
-if [ -n "$team" ]; then signing="$signing a team"; else signing="$signing no team (a 10-character DEVELOPMENT_TEAM)"; fi
+if [ -n "$team" ]; then
+    signing="$signing a team"
+else
+    signing="$signing no team (a DEVELOPMENT_TEAM line of 10 capital letters or digits, no quotes)"
+fi
 if [ -n "$bundle_id" ]; then
     signing="$signing and a bundle id (neither shown)"
 else
-    signing="$signing and no bundle id (CRACKED_OURA_BUNDLE_ID, not $placeholder)"
+    signing="$signing and no bundle id (a CRACKED_OURA_BUNDLE_ID line, not $placeholder, no quotes)"
 fi
+[ "$local_include" = 0 ] || signing="$signing; it includes another file, which this script does not read"
 info signing "$signing"
 # Shell syntax (`export DEVELOPMENT_TEAM=…`, quotes): fine for the older ios/Local.env, not in an .xcconfig.
-old_team=$(value_of "$ios/Local.env" DEVELOPMENT_TEAM '\(export[[:space:]]\{1,\}\)\{0,1\}')
+old_team=$(value_of "$ios/Local.env" DEVELOPMENT_TEAM '\(export[[:space:]]\{1,\}\)\{0,1\}' | sed 's/#.*//' |
+    tr -d "\"' \t")
 [ -n "$team" ] || [ -z "$old_team" ] ||
     note "Xcode does not read ios/Local.env: put its team in ios/Local.xcconfig as DEVELOPMENT_TEAM = <id> (docs/mac-first-build.md)"
 
@@ -313,6 +323,8 @@ xcode_step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination
 
 if [ "$device" = 0 ]; then
     skip xcode-device "not asked (--device)"
+elif [ "$local_include" = 1 ]; then
+    unable xcode-device "ios/Local.xcconfig includes another file: put the values directly in ios/Local.xcconfig"
 elif [ -z "$team" ] || [ -z "$bundle_id" ]; then
     unable xcode-device "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md)"
 else

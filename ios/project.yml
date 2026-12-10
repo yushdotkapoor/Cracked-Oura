@@ -68,6 +68,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)
         PRODUCT_NAME: OuraRing
+        # No "My Mac (Designed for iPhone)" or Vision Pro destination: they build with the iphoneos SDK, so
+        # the guard above lets the live id through, and they would install the app on that device.
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
         # No entitlements: the default Keychain group, and per-file protection needs none.
     info:
       # Written by XcodeGen at generate time.

@@ -20,6 +20,15 @@ final class SimulatorSecurityTests: XCTestCase {
     private static let service = "simulator-security-tests"
     private static let label = "simulator-security-tests.identity"
 
+    // What an earlier run that crashed left behind would fail the adds below.
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        for account in try SecItemAccountListing().accounts(service: Self.service) {
+            try SecItemBackend().delete(service: Self.service, account: account)
+        }
+        try SecIdentityKeychain().delete(label: Self.label)
+    }
+
     func testTheKeychainRoundTrip() throws {
         let keychain = SecItemBackend()
         let account = UUID().uuidString

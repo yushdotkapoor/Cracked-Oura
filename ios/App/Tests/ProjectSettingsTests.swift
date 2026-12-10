@@ -71,19 +71,49 @@ final class ProjectSettingsTests: XCTestCase {
     /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in
     /// project.yml may set it (project settings beat a project's .xcconfig) or make one up (bundleIdPrefix).
     func testTheBundleIdAndTeamComeFromLocalXcconfig() throws {
-        let project = try projectLines()
-        XCTAssertFalse(project.contains { $0.hasPrefix("bundleIdPrefix") })
-        XCTAssertFalse(project.contains { $0.hasPrefix("CRACKED_OURA_BUNDLE_ID") })
-        let ids = project.filter { $0.hasPrefix("PRODUCT_BUNDLE_IDENTIFIER") }
-        XCTAssertEqual(ids.count, 2)
-        XCTAssertTrue(ids.allSatisfy { $0.hasPrefix("PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)") }, "\(ids)")
+        // Without quotes, a `"CRACKED_OURA_BUNDLE_ID":` key (or one in a `{ … }` map) reads as the key it is.
+        let project = try projectLines().map { $0.filter { $0 != "\"" && $0 != "'" } }
+        func sets(_ key: String) -> [String] {
+            project.filter { $0.range(of: "\\b\(key)\\s*:", options: .regularExpression) != nil }
+        }
+        XCTAssertEqual(sets("bundleIdPrefix"), [])
+        XCTAssertEqual(sets("CRACKED_OURA_BUNDLE_ID"), [])
+        XCTAssertEqual(sets("DEVELOPMENT_TEAM"), [])
+        XCTAssertEqual(sets("PRODUCT_BUNDLE_IDENTIFIER"), ["PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)",
+                                                           "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests"])
+        // "Designed for iPhone" on a Mac or a Vision Pro builds with the iphoneos SDK: the guard would let the
+        // live id through, onto that device.
+        XCTAssertEqual(sets("SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD"), ["SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO"])
+        XCTAssertEqual(sets("SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD"), ["SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO"])
 
-        let placeholder = "org.crackedoura.ring"
         XCTAssertEqual(try lines(of: "Signing.xcconfig", comment: "//"),
-                       ["CRACKED_OURA_BUNDLE_ID = \(placeholder)", "#include? \"Local.xcconfig\""])
-        // The iPhone guard refuses that same placeholder.
-        XCTAssertTrue(project.contains { $0.contains("[ \"$CRACKED_OURA_BUNDLE_ID\" = \(placeholder) ]") })
-        XCTAssertTrue(project.contains { $0.hasPrefix("if [ \"$PLATFORM_NAME\" = iphoneos ]") })
+                       ["CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring", "#include? \"Local.xcconfig\""])
         XCTAssertTrue(try lines(of: ".gitignore").contains("Local.xcconfig"))
+    }
+
+    /// The iPhone guard, as it is: it refuses Signing.xcconfig's placeholder, and neither it nor anything else in
+    /// project.yml prints the bundle id or the team, or has Xcode write the build's environment into the log.
+    func testTheIPhoneGuard() throws {
+        let project = try projectLines()
+        let guardLines = [
+            "- name: Refuse the placeholder bundle id on an iPhone",
+            "basedOnDependencyAnalysis: false",
+            "showEnvVars: false",
+            "script: |",
+            "if [ \"$PLATFORM_NAME\" = iphoneos ] && { [ -z \"$CRACKED_OURA_BUNDLE_ID\" ] || "
+                + "[ \"$CRACKED_OURA_BUNDLE_ID\" = org.crackedoura.ring ]; }; then",
+            "echo \"error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)\"",
+            "exit 1",
+            "fi",
+            "settings:",
+        ]
+        let at = try XCTUnwrap(project.firstIndex(of: guardLines[0]))
+        XCTAssertEqual(Array(project[at...].prefix(guardLines.count)), guardLines)
+        XCTAssertEqual(project.filter { $0.contains("showEnvVars") }, ["showEnvVars: false"])
+        let printed = project.filter { line in
+            ["$CRACKED_OURA_BUNDLE_ID", "${CRACKED_OURA_BUNDLE_ID", "$DEVELOPMENT_TEAM", "${DEVELOPMENT_TEAM",
+             "$(DEVELOPMENT_TEAM)"].contains { line.contains($0) }
+        }
+        XCTAssertEqual(printed, [guardLines[4]])
     }
 }

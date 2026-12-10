@@ -11,6 +11,7 @@ assertion line and the skipped tests.
 import ast
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -375,38 +376,135 @@ Next line
         self.assertNotIn("Next line", summary)  # not indented: not the cause
         self.assertNotIn("Failed steps without an error line", summary)
 
-    def test_what_local_xcconfig_sets_is_redacted(self):
-        with tempfile.TemporaryDirectory() as repo:
-            os.makedirs(os.path.join(repo, "ios"))
-            with open(os.path.join(repo, "ios", "Local.xcconfig"), "w") as f:
-                f.write(
-                    "// the owner's\nDEVELOPMENT_TEAM = Q1W2E3R4T5 // paid\n"
-                    'CRACKED_OURA_BUNDLE_ID = "com.AcmeFake.CrackedOura"\n'
-                )
-            logs = {
-                "xcode-settings.log": """\
+    def local_repo(self, local):
+        """A repository with ios/Local.xcconfig, the real project.yml and the names of
+        the real Swift sources: what mac_summary.py reads to know the project's words.
+        """
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ios = os.path.join(tmp.name, "ios")
+        sources = os.path.join(ios, "App", "Sources")
+        os.makedirs(sources)
+        shutil.copy(os.path.join(HERE, "..", "project.yml"), ios)
+        for name in os.listdir(os.path.join(HERE, "..", "App", "Sources")):
+            if name.endswith(".swift"):
+                open(os.path.join(sources, name), "w").close()
+        with open(os.path.join(ios, "Local.xcconfig"), "w") as f:
+            f.write(local)
+        return tmp.name
+
+    def test_what_local_xcconfig_sets_is_redacted_and_the_project_stays(self):
+        # The realistic id: a company label, then the project's own name.
+        repo = self.local_repo(
+            "// the owner's\nDEVELOPMENT_TEAM = AAAAAAAAAA\n"
+            "DEVELOPMENT_TEAM = Q1W2E3R4T5; // paid\n"
+            "CRACKED_OURA_BUNDLE_ID = com.ExampleCo.CrackedOura;\n"
+        )
+        logs = {
+            "xcode-settings.log": """\
 Build settings for action build and target OuraRing:
     CONFIGURATION = Debug
     DEVELOPMENT_TEAM = Q1W2E3R4T5
-    PRODUCT_BUNDLE_IDENTIFIER = com.AcmeFake.CrackedOura
+    PRODUCT_BUNDLE_IDENTIFIER = com.ExampleCo.CrackedOura
 """,
-                "xcode-device.log": """\
-error: No profiles for 'com.AcmeFake.CrackedOura.tests' were found
-error: the team AcmeFake has no devices; org.crackedoura.ring stays
+            "xcode-device.log": """\
+ios/OuraRing.xcodeproj: error: No profiles for 'com.ExampleCo.CrackedOura' were found \
+(in target 'OuraRing' from project 'OuraRing')
+error: The app ID "com.exampleco.crackedoura.tests" cannot be registered; \
+org.crackedoura.ring can
+error: Failed to install COM-EXAMPLECO-CRACKEDOURA: the application-identifier \
+entitlement does not match that of the installed application
+error: Signing for "OuraRing" requires a development team (see developer.apple.com)
+error: missing com%2EExampleCo%2ECrackedOura in CrackedOura.app
+error: ExampleCo_CrackedOura.xcent: the team ExampleCo has no devices
 """,
-            }
-            steps = [("xcode-settings", "0", "1"), ("xcode-device", "65", "1")]
-            with tempfile.TemporaryDirectory() as results:
-                summary = summarize(results, logs, steps, [("sha", "x")], repo)
-        self.assertNotIn("acmefake", summary.lower())
-        self.assertNotIn("Q1W2E3R4T5", summary)
+            "xcode-sim-release.log": """\
+ld: framework not found CrackedOuraKit for architecture arm64
+ios/App/Sources/UI/OuraRingApp.swift:12:5: error: cannot find 'RingCore' in scope
+""",
+        }
+        steps = [
+            ("xcode-settings", "0", "1"),
+            ("xcode-device", "65", "1"),
+            ("xcode-sim-release", "65", "1"),
+        ]
+        with tempfile.TemporaryDirectory() as results:
+            summary = summarize(results, logs, steps, [("sha", "x")], repo)
+        lower = summary.lower()
+        for leak in ["exampleco", "q1w2e3r4t5", "aaaaaaaaaa", "%2e"]:
+            self.assertNotIn(leak, lower)
+        self.assertIn("## Errors (8 unique)", summary)
         for line in [
             "- Debug: PRODUCT_BUNDLE_IDENTIFIER=<redacted>, team=set",
-            "error: No profiles for '<redacted>.tests' were found",
-            # The placeholder is public; so is the app's name.
-            "error: the team <redacted> has no devices; org.crackedoura.ring stays",
+            "- ios/OuraRing.xcodeproj: error: No profiles for '<redacted>' were found "
+            "(in target 'OuraRing' from project 'OuraRing')  [xcode-device]",
+            'error: The app ID "<redacted>.tests" cannot be registered; '
+            "org.crackedoura.ring can  [xcode-device]",
+            "error: Failed to install <redacted>: the application-identifier",
+            'error: Signing for "OuraRing" requires a development team '
+            "(see developer.apple.com)  [xcode-device]",
+            "error: missing <redacted> in CrackedOura.app  [xcode-device]",
+            "error: <redacted>_CrackedOura.xcent: the team <redacted> has no devices",
+            "- ld: framework not found CrackedOuraKit for architecture arm64  "
+            "[xcode-sim-release]",
+            "- ios/App/Sources/UI/OuraRingApp.swift:12:5: error: cannot find "
+            "'RingCore' in scope  [xcode-sim-release]",
+            "| xcode-sim-release | 65 | 1 | xcode-sim-release.log |",
         ]:
             self.assertIn(line, summary)
+
+    def test_the_words_of_local_xcconfig(self):
+        sys.path.insert(0, HERE)
+        sys.dont_write_bytecode = True
+        try:
+            import mac_summary
+        finally:
+            sys.path.remove(HERE)
+
+        def words(local):
+            return mac_summary.local_words(self.local_repo(local), ["xcode-device"])
+
+        got = words("CRACKED_OURA_BUNDLE_ID = com.ExampleCo.CrackedOura\n")
+        for word in [
+            "com.ExampleCo.CrackedOura",
+            "com-ExampleCo-CrackedOura",
+            "ExampleCo",
+        ]:
+            self.assertIn(word, got)
+        for word in ["com", "CrackedOura"]:  # a domain ending; the project's name
+            self.assertNotIn(word, got)
+        # A first label that is no domain ending; labels joined without their dots;
+        # a final ";" and quotes are not part of the value.
+        got = words('CRACKED_OURA_BUNDLE_ID = "Example.Co.Ring";\n')
+        for word in [
+            "Example.Co.Ring",
+            "Example",
+            "ExampleCo",
+            "Example Co",
+            "Example_Co",
+        ]:
+            self.assertIn(word, got)
+        for word in ["Ring", "Example.Co.Ring;", "Co"]:  # "Co": too short alone
+            self.assertNotIn(word, got)
+        self.assertNotIn("dev", words("CRACKED_OURA_BUNDLE_ID = dev.ExampleCo.ring\n"))
+        # A value the project shows anyway, and the placeholder, stay.
+        got = words(
+            "CODE_SIGN_STYLE = Automatic\n"
+            "CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring\n"
+        )
+        self.assertEqual(got, set())
+
+    def test_an_included_file_is_not_read_and_the_summary_says_so(self):
+        repo = self.local_repo(
+            '#include "Mine.xcconfig"\nDEVELOPMENT_TEAM = Q1W2E3R4T5\n'
+        )
+        with tempfile.TemporaryDirectory() as results:
+            summary = summarize(results, {}, [], [("sha", "x")], repo)
+        self.assertIn(
+            "- ios/Local.xcconfig includes another file, whose values this summary "
+            "does not remove",
+            summary,
+        )
 
     def test_size_is_capped(self):
         many = {name: text for name, text in LOGS.items()}
@@ -823,17 +921,23 @@ class MacCheckRunTests(unittest.TestCase):
         needs = (
             "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID"
         )
-        for local, env_file in [
-            (None, None),
-            (None, f'export DEVELOPMENT_TEAM="{team}"\n'),
-            (f"DEVELOPMENT_TEAM = {team}\n", None),
-            (f"CRACKED_OURA_BUNDLE_ID = {bundle}\n", None),
+        include = "ios/Local.xcconfig includes another file: put the values directly"
+        both = f"DEVELOPMENT_TEAM = {team}\nCRACKED_OURA_BUNDLE_ID = {bundle}\n"
+        for local, env_file, why in [
+            (None, None, needs),
+            (None, f'export DEVELOPMENT_TEAM="{team}"\n', needs),
+            (f"DEVELOPMENT_TEAM = {team}\n", None, needs),
+            (f"CRACKED_OURA_BUNDLE_ID = {bundle}\n", None, needs),
+            (both + "CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring\n", None, needs),
             (
-                f"DEVELOPMENT_TEAM = {team}\n"
-                "CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring\n",
+                f"DEVELOPMENT_TEAM = ABC\nCRACKED_OURA_BUNDLE_ID = {bundle}\n",
                 None,
+                needs,
             ),
-            (f"DEVELOPMENT_TEAM = ABC\nCRACKED_OURA_BUNDLE_ID = {bundle}\n", None),
+            # The last assignment counts (as in Xcode); spaces and quotes stay.
+            (both + "DEVELOPMENT_TEAM = Q1W2E R4T5X\n", None, needs),
+            (both + f'DEVELOPMENT_TEAM = "{team}"\n', None, needs),
+            ('#include "Mine.xcconfig"\n' + both, None, include),
         ]:
             run, steps, summary, calls = self.run_check(
                 "--device", local=local, env_file=env_file
@@ -841,7 +945,7 @@ class MacCheckRunTests(unittest.TestCase):
             shown = run.stdout + run.stderr + summary
             self.assertEqual(run.returncode, 1, local)
             self.assertEqual(steps["xcode-device"][0], "unable", local)
-            self.assertIn(needs, steps["xcode-device"][2])
+            self.assertIn(why, steps["xcode-device"][2])
             self.assertNotIn("-allowProvisioningUpdates", calls)
             self.assertNotIn(team, shown)
             self.assertNotIn("acmefake", shown)
@@ -851,8 +955,10 @@ class MacCheckRunTests(unittest.TestCase):
     def test_the_device_build_takes_local_xcconfig_and_never_shows_it(self):
         team, bundle = "Q1W2E3R4T5", "com.acmefake.ring"
         local = (
-            f"DEVELOPMENT_TEAM = {team} // the paid team\n"
-            f"CRACKED_OURA_BUNDLE_ID = {bundle}\n"
+            "DEVELOPMENT_TEAM = AAAAAAAAAA\n"
+            "CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring\n"
+            f"DEVELOPMENT_TEAM = {team}; // the paid team\n"
+            f"CRACKED_OURA_BUNDLE_ID = {bundle} ;\n"
         )
         run, steps, summary, calls = self.run_check(
             "--device", local=local, STUB_TEAM=team, STUB_BUNDLE=bundle
@@ -863,6 +969,7 @@ class MacCheckRunTests(unittest.TestCase):
         self.assertNotIn("DEVELOPMENT_TEAM", device)  # Xcode reads Local.xcconfig
         for shown in (run.stdout, run.stderr, summary):
             self.assertNotIn(team, shown)
+            self.assertNotIn("AAAAAAAAAA", shown)
             self.assertNotIn("acmefake", shown.lower())
         for line in [
             "- Signing: ios/Local.xcconfig: a team and a bundle id (neither shown)",

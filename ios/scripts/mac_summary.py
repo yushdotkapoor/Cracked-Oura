@@ -57,6 +57,12 @@ DEVICE_STATE = re.compile(
 # Signing.xcconfig's neutral bundle id: public, so not redacted.
 PLACEHOLDER_ID = "org.crackedoura.ring"
 XCCONFIG_SETTING = re.compile(r"^\s*\w+(?:\[[^\]]*\])?\s*=\s*(?P<value>.*)$")
+XCCONFIG_INCLUDE = re.compile(r"^\s*#include")
+# A bundle id's first label that is only a domain ending, and names no one.
+DOMAIN_ENDINGS = {
+    "com", "org", "net", "io", "dev", "app", "co", "me", "uk", "de", "fr", "eu", "us",
+    "ca", "au", "nl", "ch", "se", "jp", "info", "biz", "edu",
+}  # fmt: skip
 # A name that is only a product word names no one, and is in every simulator's name.
 PRODUCT_WORDS = {"iphone", "ipad", "mac"}
 # An absolute path (or one under ~) outside the repository; not in a URL.
@@ -105,18 +111,55 @@ def secrets():
     return sorted((w for w in found if len(w) >= 3), key=len, reverse=True)
 
 
-def local_words(repo):
-    """The values ios/Local.xcconfig sets, and a bundle id's labels after the first
-    that the placeholder lacks (a company name): words to redact."""
-    words = set()
+def local_values(repo):
+    """Every value ios/Local.xcconfig assigns, and whether it includes another file
+    (whose values are not read: mac-check.sh refuses --device then)."""
+    values, includes = [], False
     for line in read_lines(os.path.join(repo, "ios", "Local.xcconfig")):
+        if XCCONFIG_INCLUDE.match(line):
+            includes = True
         m = XCCONFIG_SETTING.match(line.split("//")[0])
-        value = m.group("value").strip().strip("\"'") if m else ""
-        if not value or value == PLACEHOLDER_ID:
+        if m:
+            values.append(m.group("value").strip().rstrip(";").strip())
+    return values, includes
+
+
+def project_words(repo, step_names):
+    """The words the repository shows anyway, lower case: project.yml's, the names of
+    the Swift sources and the step names."""
+    names = list(step_names)
+    for top in ("App/Sources", "RingCore/Sources"):
+        for _, _, files in os.walk(os.path.join(repo, "ios", top)):
+            names += [f[: -len(".swift")] for f in files if f.endswith(".swift")]
+    text = "\n".join(read_lines(os.path.join(repo, "ios", "project.yml")) + names)
+    return {w.lower() for w in re.findall(r"[A-Za-z0-9]+", text)}
+
+
+def local_words(repo, step_names=()):
+    """Words to redact for what ios/Local.xcconfig sets. Each value the repository does
+    not show, with and without quotes; for a bundle id also with "-", "_" or " " for its
+    dots, and its labels the repository does not show (a company name: never the first
+    label when it is a domain ending like "com"), alone and joined."""
+    known = project_words(repo, step_names)
+    words = set()
+    for value in local_values(repo)[0]:
+        bare = value.strip("\"'")
+        if not bare or bare == PLACEHOLDER_ID or bare.lower() in known:
             continue
-        words.add(value)
-        public = PLACEHOLDER_ID.lower().split(".")
-        words |= {w for w in value.split(".")[1:] if w.lower() not in public}
+        words |= {value, bare}
+        labels = bare.split(".")
+        if len(labels) < 2:
+            continue
+        words |= {sep.join(labels) for sep in "-_ "}
+        private = [
+            label
+            for i, label in enumerate(labels)
+            if label.lower() not in known
+            and not (i == 0 and label.lower() in DOMAIN_ENDINGS)
+        ]
+        words |= set(private)
+        if len(private) > 1:
+            words |= {sep.join(private) for sep in ("", " ", "_", "-")}
     return {w for w in words if len(w) >= 3}
 
 
@@ -419,7 +462,9 @@ def plist_lines(repo, results, built_now):
 
 
 def summarize(results, repo):
-    words = sorted(set(secrets()) | local_words(repo), key=len, reverse=True)
+    steps = read_tsv(os.path.join(results, "steps.tsv"))
+    local = local_words(repo, [row[0] for row in steps])
+    words = sorted(set(secrets()) | local, key=len, reverse=True)
     redact = Redactor(repo, os.environ.get("HOME", ""), words)
     info = {}
     notes = []
@@ -428,7 +473,11 @@ def summarize(results, repo):
             notes.append(row[1] if len(row) > 1 else "")
         elif len(row) > 1:
             info[row[0]] = row[1].strip()
-    steps = read_tsv(os.path.join(results, "steps.tsv"))
+    if local_values(repo)[1]:
+        notes.append(
+            "ios/Local.xcconfig includes another file, whose values this summary does "
+            "not remove: read it with care, and put the values in ios/Local.xcconfig"
+        )
     run = Run(redact)
     for row in steps:
         if len(row) >= 2 and row[1] not in NOT_RUN:

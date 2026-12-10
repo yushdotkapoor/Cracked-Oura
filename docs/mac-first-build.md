@@ -19,8 +19,11 @@ should surface every problem at once.
 >
 > - **delete the app** from the iPhone (and so never reinstall it);
 > - **change the team or the bundle id** in `ios/Local.xcconfig`. Both are fixed from the
->   first install on the phone: iOS ties the app's data and Keychain to them, and with
->   another team or bundle id Xcode installs a second, empty app beside it;
+>   first install on the phone: iOS ties the app's data and Keychain to them. With another
+>   bundle id, Xcode installs a second, empty app beside it. With another team and the same
+>   bundle id, iOS refuses the install ("the application-identifier entitlement does not
+>   match that of the installed application") and Xcode offers to delete the app and
+>   install again: **do not accept**;
 > - **restore the iPhone from a backup or move to a new iPhone** and expect the app to carry
 >   on: its ring data is left out of backups;
 > - **tap Forget This Device for the ring** in iOS Settings > Bluetooth: the phone loses its
@@ -59,6 +62,8 @@ should surface every problem at once.
     app's bundle id, the one you were given. The repository's neutral id,
     `org.crackedoura.ring`, is for the simulator only: a build for an iPhone refuses it, as
     it would install a second app. The app's test bundle gets the same id plus `.tests`.
+    (Before that refusal, Xcode's Run may already have registered `org.crackedoura.ring` as
+    an App ID in your team. That is harmless: nothing is installed.)
   - **Settle both before the first install on the phone, then never change them** (see
     "Keep the app, its team and its bundle id" above).
   - The file is gitignored. The script never prints either value, and the summary removes
