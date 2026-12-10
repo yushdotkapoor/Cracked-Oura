@@ -544,6 +544,47 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(w.model.page, r5, "the stale Start over's page was dropped")
     }
 
+    /// Final review (O3), from the reviewer's probe: the latched page's Start over, tapped once, leaves the page
+    /// without Start over (same epoch). After the background's retry has made the flow again, a second tap of
+    /// that same drawn button does nothing: no second reset.
+    func testAStartOverTappedAgainAfterItsOwnStartOverDoesNothing() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let latched = w.run()
+        XCTAssertEqual(latched.actions, [.clearStop, .startOver])
+        let over = try XCTUnwrap(latched.button(.startOver))
+        let first = w.perform(over)
+        XCTAssertTrue(w.drive(until: { first.isSet }))
+        XCTAssertEqual(w.model.page.actions, [.clearStop])
+        let resets = { w.log.lines.filter { $0 == "[pairing] wizard: start over" }.count }
+        XCTAssertEqual(resets(), 1)
+        let retried = w.spawn { await w.model.retryPending(serial: w.serial) }
+        XCTAssertTrue(w.drive(until: { retried.isSet }))
+        let second = w.perform(over)
+        XCTAssertTrue(w.drive(until: { second.isSet }))
+        XCTAssertEqual(resets(), 1, "the drawn Start over acted again after the page stopped offering it")
+    }
+
+    /// Final review (O3), with the latch cleared on the status screen in between: the page then offers Retry,
+    /// not Start over, and the Start over drawn on the latched page starts no run.
+    func testAStartOverTappedAgainAfterTheStatusClearStartsNoRun() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let over = try XCTUnwrap(w.run().button(.startOver))
+        let first = w.perform(over)
+        XCTAssertTrue(w.drive(until: { first.isSet }))
+        let status = StatusModel(state: w.store, files: w.files, clock: w.clock, log: w.log, server: { .none }, wake: {})
+        status.perform(try XCTUnwrap(status.clearAction))
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertFalse(w.model.page.actions.contains(.startOver), "\(w.model.page.actions)")
+        let retried = w.spawn { await w.model.retryPending(serial: w.serial) }
+        XCTAssertTrue(w.drive(until: { retried.isSet }))
+        let runs = w.model.runsStarted
+        let second = w.perform(over)
+        XCTAssertTrue(w.drive(until: { second.isSet }, owner: { $0.step == .r2 ? (.no, "") : nil }))
+        XCTAssertEqual(w.model.runsStarted, runs, "a Start over the page no longer offered started a run")
+    }
+
     // MARK: Review item 3+
 
     /// Review item 3+: on R9's, R10's, R12's and R13's pages the text the view shows (`lines`, which it
