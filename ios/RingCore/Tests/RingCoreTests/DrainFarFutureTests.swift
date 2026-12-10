@@ -406,6 +406,39 @@ final class DrainFarFutureTests: XCTestCase {
         }
     }
 
+    /// Round 4 item 16 (the review's R20): the ACCEPT taken back also took the session's own 0x42, which shows the
+    /// ring reachable, so `unreachable_suspected` stays cleared after the rollback. This matters where nothing else
+    /// clears it: the rest is only own 0x42 records, or a replay, or no marker was found. Neither time moves.
+    func testARollbackKeepsUnreachableClearedByItsOwnClockRecord() {
+        for shape in ["own only", "replay", "no marker"] {
+            let label = shape
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.add(6, step: Self.step)
+            if shape != "no marker" {
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                w.pass(Self.hour)
+                if shape == "replay" { ring.add(3, step: Self.step) }
+            }
+            w.setRing {
+                $0.unreachableSuspected = true
+                if shape == "replay" { $0.replaying = true }
+            }
+            let before = w.ringState
+            let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                       body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+            let k = ring.fetchStarts.count + 1
+            ring.fetchMode = { i, start in i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+            XCTAssertFalse(w.ringState.unreachableSuspected, label)
+            XCTAssertEqual(w.ringState.lastNewDataMs, before.lastNewDataMs, label)
+            XCTAssertEqual(w.ringState.lastEvidenceMs, before.lastEvidenceMs, label)
+        }
+    }
+
     /// Round 3 item 1 addendum: the ACCEPT taken back also took true records, so `accepted_any` stays. On a ring
     /// whose clock record is known but missing in this session, FRESH takes the row for a session that accepted
     /// records (`own_clock_missed`), not the clock rule's rebase.
