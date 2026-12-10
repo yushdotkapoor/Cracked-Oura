@@ -12,6 +12,7 @@ import XCTest
 
 /// A TaskExecutor, which macOS has from 15 (iOS 18) while the package builds for macOS 14 (iOS 17): gated for
 /// that, as the app's tests do (WizardTestWorld.swift). On an older OS a simulation stops at its first job.
+/// A stop, not a skip (PA ruling): the owner's Mac runs a newer macOS, and a skip needs `try` at every world.
 final class SimExecutor: @unchecked Sendable {
     private let lock = NSLock()
     private var jobs: [UnownedJob] = []
