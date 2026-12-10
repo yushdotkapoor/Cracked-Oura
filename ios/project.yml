@@ -4,6 +4,7 @@
 #   cd ios && xcodegen generate
 #   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing \
 #       -destination 'generic/platform=iOS' DEVELOPMENT_TEAM=<team id> build
+# ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/mac-first-build.md).
 #
 # The team is passed on the command line and is not stored here. The generated project and
 # App/Info.plist are not committed (ios/.gitignore).
@@ -15,6 +16,7 @@
 # swiftc 6.4.3 accepts only 4, 4.2, 5 and 6 as a language mode and refuses `-swift-version 5.10`,
 # and "5.0" is how Xcode names the Swift 5 mode that ios/App/Package.swift uses. The owner checks
 # it in Xcode.
+# swift-build maps "5.0" and "5.10" alike to `-swift-version 5`; mac-check.sh's summary shows EFFECTIVE_SWIFT_VERSION.
 
 name: OuraRing
 
@@ -56,6 +58,10 @@ targets:
       properties:
         CFBundleDisplayName: Oura Ring
         UILaunchScreen: {}
+        # Xcode's SwiftUI template value: SwiftUI needs UISceneConfigurations, even empty (swift-build's InfoPlistProcessorTaskAction).
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
         NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.
         NSLocalNetworkUsageDescription: Connects to your own server on your home network.
         UIBackgroundModes:

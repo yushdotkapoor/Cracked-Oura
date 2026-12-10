@@ -11,7 +11,7 @@
 //                         connection with unbounded buffering, one write at a time, what a lost link does
 //                         to whoever is waiting, which ATT errors count as "insufficient security".
 //                         No CoreBluetooth. Driven by events from a `BLEDriver`.
-//   CoreBluetoothDriver   the thin real driver (only where CoreBluetooth exists): scan or retrieve,
+//   CoreBluetoothDriver   the thin real driver (iOS only): scan or retrieve,
 //                         connect, discover, subscribe, write with response, and turn each delegate
 //                         callback into one event. Callbacks hand bytes over and return (G5).
 //   PendingCancels        the driver's record of the connections it cancelled itself, so that the late
@@ -138,7 +138,7 @@ public final class BLECentral: @unchecked Sendable {
         driver.setHandler { [weak self] attempt, event in self?.route(attempt: attempt, event: event) }
     }
 
-    #if canImport(CoreBluetooth)
+    #if canImport(CoreBluetooth) && os(iOS)
     /// The central over CoreBluetooth: the only central manager of the app.
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif
@@ -544,7 +544,8 @@ public struct PendingCancels: Equatable, Sendable {
     }
 }
 
-#if canImport(CoreBluetooth)
+// iOS only: on macOS only `swift test` builds this, and a central manager there asks the owner for Bluetooth.
+#if canImport(CoreBluetooth) && os(iOS)
 /// The real driver. Everything runs on one serial queue, which is also the central manager's queue.
 /// This type compiles only with Apple's SDK and has never run anywhere else; it holds no policy.
 public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDelegate, CBPeripheralDelegate,
