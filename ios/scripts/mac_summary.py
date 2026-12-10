@@ -125,14 +125,35 @@ def local_values(repo):
 
 
 def project_words(repo, step_names):
-    """The words the repository shows anyway, lower case: project.yml's, the names of
-    the Swift sources and the step names."""
+    """The names the repository shows anyway, lower case and split at dots and the like:
+    project.yml's target and scheme names and its one-word values (the product name, the
+    identifiers, the paths), the Swift sources' names and the step names. Not its
+    comments or sentences, so a company label that is an ordinary word ("Home") stays
+    redacted."""
     names = list(step_names)
     for top in ("App/Sources", "RingCore/Sources"):
         for _, _, files in os.walk(os.path.join(repo, "ios", top)):
             names += [f[: -len(".swift")] for f in files if f.endswith(".swift")]
-    text = "\n".join(read_lines(os.path.join(repo, "ios", "project.yml")) + names)
-    return {w.lower() for w in re.findall(r"[A-Za-z0-9]+", text)}
+    section = None
+    for line in read_lines(os.path.join(repo, "ios", "project.yml")):
+        text = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if not text:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            section = text.rstrip(":")
+        if section in ("targets", "schemes") and indent == 2 and text.endswith(":"):
+            names.append(text[:-1])  # "OuraRing", "OuraRing (scripted fakes)"
+            continue
+        value = text[2:] if text.startswith("- ") else text
+        if ": " in value:
+            value = value.split(": ", 1)[1]
+        elif value.endswith(":"):
+            continue
+        value = value.strip().strip("\"'")
+        if value and not re.search(r"\s", value):
+            names.append(value)
+    return {w.lower() for w in re.findall(r"[A-Za-z0-9]+", "\n".join(names))}
 
 
 def local_words(repo, step_names=()):

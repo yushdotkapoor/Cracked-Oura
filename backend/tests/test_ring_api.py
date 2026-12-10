@@ -178,7 +178,7 @@ def test_duplicate_and_batch_conflict(api):
     api.clock.now = NOW + HOUR
     again = upload(client, body)
     assert again.status_code == 200
-    assert again.json() == {"status": "duplicate", "batch_id": batch_id, "received": 2, "new": 0,
+    assert again.json() == {"status": "duplicate", "batch_id": batch_id, "received": 2, "new": 2,   # the stored new
                             "server_time_ms": NOW + HOUR, "ring": first["ring"]}
     assert snapshot() == before
     # The same id with any other bytes is a conflict and changes nothing.
@@ -219,7 +219,7 @@ def test_concurrent_uploads_of_one_batch_store_it_once(api):
         thread.join(120)
     assert sorted(r.status_code for r in results) == [200] * 8
     assert sorted(r.json()["status"] for r in results) == ["duplicate"] * 7 + ["stored"]
-    assert sum(r.json()["new"] for r in results) == 500
+    assert [r.json()["new"] for r in results] == [500] * 8         # a duplicate answers the stored new
     assert one("SELECT COUNT(*) FROM ring_upload_batch")[0] == 1
     assert one("SELECT COUNT(*) FROM ring_record")[0] == 500
 
@@ -283,6 +283,7 @@ def test_role_not_set_comes_after_authentication_and_before_everything_else(api)
     ("GET", f"/rings/{REAL}/key"), ("POST", f"/rings/{REAL}/key"), ("DELETE", f"/rings/{REAL}/key"),
     ("GET", f"/rings/{REAL}/key/verified"), ("PUT", f"/rings/{REAL}/key/verified/x"), ("GET", "/rings"),
     ("GET", "/rings/"), ("HEAD", "/status"), ("GET", f"/rings/{REAL}/"),
+    ("TRACE", "/status"), ("TRACE", "/nothing"),                       # final audit design-server-2
 ])
 def test_any_other_path_or_method_is_not_found(api, method, path):
     _, client = api.ready()
@@ -1302,7 +1303,8 @@ def test_generated_series_end_to_end(api, name):
     api.clock.now = plan[-1].received_at_ms + DAY
     for planned in reversed(plan):
         res = upload(clients[synthetic.sessions[planned.session].device], planned.body)
-        assert res.status_code == 200 and (res.json()["status"], res.json()["new"]) == ("duplicate", 0)
+        stored_new = one("SELECT new_count FROM ring_upload_batch WHERE batch_id = ?", (res.json()["batch_id"],))
+        assert res.status_code == 200 and (res.json()["status"], res.json()["new"]) == ("duplicate", stored_new[0])
     assert snapshot() == final_state
 
     # 3. A fresh server, the same batches in a shuffled order: the same records, anchors and zones.
@@ -1460,7 +1462,8 @@ def test_a_pipeline_that_fails_to_import_is_logged_and_not_started(api, monkeypa
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-def test_the_decode_loop_starts_only_with_a_role_marker(api, monkeypatch):
+def test_the_decode_loop_starts_with_or_without_a_role_marker(api, monkeypatch):
+    """Final audit M2: the loop itself reads the marker on every tick, so it starts in every case."""
     started = []
 
     async def decode_loop():
@@ -1483,9 +1486,9 @@ def test_the_decode_loop_starts_only_with_a_role_marker(api, monkeypatch):
 
     assert asyncio.run(run()) == "ring-decode-loop" and started == ["started"]
     api.role(None)
-    assert asyncio.run(run()) is None and started == ["started"]
+    assert asyncio.run(run()) == "ring-decode-loop" and started == ["started"] * 2
     api.role("scratch")
-    assert asyncio.run(run()) == "ring-decode-loop" and started == ["started", "started"]
+    assert asyncio.run(run()) == "ring-decode-loop" and started == ["started"] * 3
 
 
 def test_lifespan_runs_and_cancels_the_decode_loop(api, monkeypatch):

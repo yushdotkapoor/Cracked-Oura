@@ -112,7 +112,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 from ..datalock import data_write_lock
 from ..ingestion import base as ingestion_base
 from ..ingestion.timezones import TimezoneMap
-from . import clock, db, derive, intervals, layouts, store
+from . import clock, db, derive, intervals, layouts, role, store
 
 __all__ = ["DecodeReport", "run_decode", "decode_loop", "zone_data_version", "DECODE_DAYS_PER_TXN"]
 
@@ -262,9 +262,11 @@ def _bound_ms(table: clock.Table, segment: int, record_id: int, ds: int) -> Opti
     """
     A 0x76 bound (deciseconds of the record's counter) in UTC ms, by the segment chosen for the record (v3:780;
     a4 N8 point 1 as corrected by a10 F-7). This is derive's `convert_ds` and the bounds of a 0x76 result.
-    `clock.convert` always returns a time, so this never returns None; a10 F-4's counter reports it if it did.
+    None when the time is outside `clock.in_date_range` (an absurd anchor, final audit server-decode-2): an undated
+    window, which a10 F-4's counter reports.
     """
-    return clock.convert(table.segments[segment], ds * derive.MS_PER_DECISECOND)
+    t = clock.convert(table.segments[segment], ds * derive.MS_PER_DECISECOND)
+    return t if clock.in_date_range(t) else None
 
 
 def _feeds_a_session(bounds: Optional[Tuple[Optional[int], Optional[int]]]) -> bool:
@@ -437,6 +439,9 @@ class _Run:
         """The matching records, ids read first and then bodies a page at a time; no read stays open while the caller
         dates them, since an open SELECT holds the rollback journal's shared lock and every other COMMIT waits."""
         ids = [row[0] for row in self.conn.execute(f"SELECT id FROM ring_record WHERE {where}", tuple(args)).fetchall()]
+        yield from self._records_by_id(ids)
+
+    def _records_by_id(self, ids: Sequence[int]) -> Iterator[_Rec]:
         for i in range(0, len(ids), RECORD_PAGE_SIZE):
             page = ids[i:i + RECORD_PAGE_SIZE]
             yield from self._records(f"id IN ({', '.join('?' * len(page))})", page)
@@ -539,10 +544,12 @@ class _Run:
         self.full = (self.version_behind or self.Q is not None or self.change.kind == "full" or zone_forces
                      or self.state["zone_data_version"] != self.zone_version)
         self.counters = {name: self.state[name] for name in _COUNTERS}
+        self.redated: Optional[set] = None      # every record may have changed; else the ids whose result changed
         if self.full:
             self.dirty_from = cutover if self.Q is None else min(cutover, self.Q)
             self._recount()
             return
+        self.redated = set()
 
         sources = [self._iter_records("batch_pk > ? AND batch_pk <= ? AND ring_id = ?",
                                       (self.last, self.B, self.ring_id))]
@@ -566,6 +573,7 @@ class _Run:
                 new = self.result(self.t_new, rec)
                 if old != new:
                     dirty += _dirty_times(old, new)
+                    self.redated.add(rec.id)
                 for name, before, after in zip(_COUNTERS, self.counts(rec, old), self.counts(rec, new)):
                     self.counters[name] += after - before
         dirty += new_entries
@@ -846,10 +854,14 @@ class _Run:
         now = self.now_ms()
         counters = ", ".join(f"{name} = ?" for name in _COUNTERS)
         c = self.conn
-        # shortcut: dates each error row's record every run, sweep only on interval or clock changes if they grow
-        outside = [(rec.id,) for rec in self._iter_records(
-            "id IN (SELECT record_id FROM ring_decode_error) AND ring_id = ? AND batch_pk <= ?", (self.ring_id, self.B))
-            if not self.dated_inside(rec)]
+        # An error row whose record is no longer dated inside the interval is removed. Only a record whose result
+        # changed in this run can have left it, so an incremental run dates only those (final audit gap-g2-1).
+        if self.redated is None:
+            swept = self._iter_records("id IN (SELECT record_id FROM ring_decode_error) AND ring_id = ? "
+                                       "AND batch_pk <= ?", (self.ring_id, self.B))
+        else:
+            swept = self._records_by_id(sorted(self.redated & self.error_ids))
+        outside = [(rec.id,) for rec in swept if not self.dated_inside(rec)]
         c.execute("BEGIN IMMEDIATE")
         try:
             c.executemany("DELETE FROM ring_decode_error WHERE record_id = ?", outside)
@@ -1049,16 +1061,18 @@ def due_rings(now: int) -> List[int]:
 
 async def decode_loop(interval_s: float = LOOP_INTERVAL_S, now_ms: Callable[[], int] = store.clock_ms) -> None:
     """
-    The decode loop (v3 F3 "Scheduling"), started by main.py when a role marker exists. Every `interval_s`: for each
-    due ring, unless `data_write_lock` is held (then the tick is skipped), one `run_decode` in a worker thread; one
-    run at a time. It never takes the lock on the event loop. Without the import guard it does not start (X P-4).
+    The decode loop (v3 F3 "Scheduling"), started by main.py. Every `interval_s`: when the data directory has a role
+    marker (A5; read on every tick, so `init-role` takes effect without a restart), for each due ring, unless
+    `data_write_lock` is held (then the tick is skipped), one `run_decode` in a worker thread; one run at a time. It
+    never takes the lock on the event loop. Without the import guard it does not start (X P-4).
     """
     if not _guard_present():
         logger.error("The ring decode loop is not started: the import of this build does not guard ring rows.")
         return
     while True:
         try:
-            for ring_id in await asyncio.to_thread(due_rings, now_ms()):
+            due = await asyncio.to_thread(due_rings, now_ms()) if await asyncio.to_thread(role.read_role) else []
+            for ring_id in due:
                 if data_write_lock.locked():
                     break
                 report = await asyncio.to_thread(run_decode, ring_id, now_ms)

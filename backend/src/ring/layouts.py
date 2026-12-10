@@ -263,6 +263,7 @@ def _decode_debug_data(body: bytes) -> Optional[Battery]:
         return None
     if all(_is_printable(byte) for byte in body):
         return None  # a text record that happens to start with "$"
+    # shortcut: no value range defined (design v3:754); revisit with M13 device data
     return Battery(percent=body[1], voltage_mv=_u16(body, 2))
 
 

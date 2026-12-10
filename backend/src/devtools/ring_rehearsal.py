@@ -614,11 +614,13 @@ def run(args: argparse.Namespace) -> int:
                  f"stays {_utc_iso(cutover)} and the registration time stays C")
 
     # Step b: every batch 200, and status pending after an upload.
-    answers, second, pending_after, last_upload_ms = [], [], None, 0
+    answers, second, pending_after, last_upload_ms, first_new = [], [], None, 0, None
     for i, planned in enumerate(plan, 1):
         token = args.second_token if is_second_device(synthetic, planned) else args.token
         status, body = http.post_batch(token, planned.body)
         answers.append(status)
+        if i == 1:
+            first_new = body.get("new") if isinstance(body, dict) else None
         if isinstance(body, dict):
             last_upload_ms = max(last_upload_ms, body.get("server_time_ms") or 0)
         if token == args.second_token:
@@ -632,10 +634,11 @@ def run(args: argparse.Namespace) -> int:
 
     status, body = http.post_batch(args.token, plan[0].body)
     report.check(status == 200 and isinstance(body, dict) and body.get("status") == "duplicate"
-                 and body.get("new") == 0,
-                 f're-posting a batch gives "duplicate" (HTTP {status}, '
+                 and isinstance(first_new, int) and body.get("new") == first_new,
+                 f're-posting a batch gives "duplicate" with its stored count (HTTP {status}, '
                  f'{_shown(body.get("status")) if isinstance(body, dict) else "?"}, new = '
-                 f'{_shown(body.get("new")) if isinstance(body, dict) else "?"})')
+                 f'{_shown(body.get("new")) if isinstance(body, dict) else "?"}, first answer new = '
+                 f'{_shown(first_new)})')
 
     received = sum(b.get("received", 0) for s, b in second if isinstance(b, dict))
     new = sum(b.get("new", 0) for s, b in second if isinstance(b, dict))
