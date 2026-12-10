@@ -959,7 +959,7 @@ final class OSLogTests: XCTestCase {
                        "upload url=https://10.20.30.40:8080/api/v2/ring/upload status=200")
         // The reviewer's URLs and the rest of its corpus's: no key, so nothing changes.
         for url in ["https://10.20.30.40:8080/api/v2/ring/upload", "https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring",
-                    "https://oura.example.com/api/v2/ring/upload-pending", "https://oura.example.com/api/v2/ring/upload",
+                    "https://oura.example.com/api/v2/ring/upload",
                     "https://ring-owner.example.net:8443/api/v2/ring", "https://localhost:8443/health",
                     "http://127.0.0.1:8000/api/v2/ring", "https://192.168.1.100:8443/api/v2/ring",
                     "https://oura.example.com/status?count=412&elapsed_ms=1840",
@@ -969,6 +969,10 @@ final class OSLogTests: XCTestCase {
             let line = "upload url=" + url + " status=200"
             XCTAssertEqual(LogScrubber.scrub(line), line)
         }
+        // But words that `-` joins into 22 characters ending in `g` or `w` read as a key in URL-safe base64
+        // glued to a word (`<key>done`, the review of 1c9617b): replaced, as at bc0ec79.
+        XCTAssertEqual(LogScrubber.scrub("upload url=https://oura.example.com/api/v2/ring/upload-pending status=200"),
+                       "upload url=https://oura.example.<redacted> status=200")
         // An IPv6 address of 16 digits or more could hold 8 bytes of a key: replaced, as at bc0ec79.
         XCTAssertEqual(LogScrubber.scrub("upload url=wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream status=200"),
                        "upload url=wss://[<redacted> status=200")
@@ -1238,6 +1242,10 @@ final class OSLogTests: XCTestCase {
             ("get https://10.20.30.40:8080/api/v2/ring/blog status=200",
              "get https://10.20.30.40:8080/api/v2/ring/blog status=200"),
             ("get https://10.20.30.40:8080/api/v2/ring/xblog status=200", "get https://<redacted> status=200"),
+            // The review of 1c9617b: the run is counted from the range's first character, which may hold a key's
+            // head (a mutant that skipped it passed every test).
+            ("get https://x.afhtygatrxy/xoqg++05hw/up status=200", "get https://x.<redacted> status=200"),
+            ("get https://user:afhtygatrxy/xoqg++05hw@h/up status=200", "get https://user:<redacted>@h/up status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
@@ -1261,6 +1269,85 @@ final class OSLogTests: XCTestCase {
                 if (0 ... 11).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
                     failures += 1
                     if example.isEmpty { example = "\(line) -> \(out)" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// The review of 1c9617b: keys with no capital that a URL gave back whole where bc0ec79, which judged a URL
+    /// as any text, replaced them: in URL-safe base64 glued to four or more letters or digits (`<key>done`),
+    /// two back to back, and keys whose tail alone rule 5 or 3 takes (`authaowf/c5/...`), also after `%2b`.
+    func testAKeyWithNoCapitalGluedToWordsInAURLIsRedacted() {
+        let host = "get https://ring.example.org/keys/"
+        for (path, expected) in [
+            // Corpus key 585329 (69f86dca...) in URL-safe base64, as the review glued it.
+            ("abafhtygatrxy_xoqg--05hwcd", "get https://ring.example.<redacted> status=200"),
+            ("afhtygatrxy_xoqg--05hwdone", "get https://ring.example.<redacted> status=200"),
+            ("abcdafhtygatrxy_xoqg--05hwwxyz", "get https://ring.example.<redacted> status=200"),
+            ("authafhtygatrxy_xoqg--05hwdone", "get https://ring.example.<redacted> status=200"),
+            ("12afhtygatrxy_xoqg--05hw34", "get https://ring.example.<redacted> status=200"),
+            ("afhtygatrxy_xoqg--05hw5678", "get https://ring.example.<redacted> status=200"),
+            ("abcafhtygatrxy_xoqg--05hwd", "get https://ring.example.<redacted> status=200"),
+            ("afhtygatrxy_xoqg--05hwabcde", "get https://ring.example.<redacted> status=200"),
+            ("abh4fm-g3g5ehwz_6zygdzhgcd", "get https://ring.example.<redacted> status=200"),
+            // Two keys back to back.
+            ("tc_zgywiulbzywpd_wvlagusuyfkatru_zx_vkvyolmw", "get https://ring.example.<redacted> status=200"),
+            // Keys of small letters, digits and signs, hex digits and signs, or digits and signs, of whose
+            // 22 characters rule 5 or 3 takes the tail alone, after a sign (`/`, `+`, `%2b`).
+            ("authaowf/c5/55+ea/uhf3z75wdone", "get https://ring.example.org/keys/authaowf/<redacted> status=200"),
+            ("/74724+05/889+795+758wdone", "get https://ring.example.org/keys//<redacted> status=200"),
+            ("ab1/8+a4+5bb748//a9/6e/wcd", "get https://ring.example.org/keys/ab1/8+<redacted> status=200"),
+            ("abcde81+7/544d/72+74/23f+wwxyz", "get https://ring.example.org/keys/abcde81+7/<redacted> status=200"),
+            ("1229543094/53/+b7/43/57w34", "get https://ring.example.org/keys/1229543094/<redacted> status=200"),
+            ("+275b+77aa6/abf/dea+bgdone", "get https://ring.example.org/keys/+<redacted> status=200"),
+            ("auth/3+d0+2d494/08/a6/+a3gdone", "get https://ring.example.org/keys/auth/3+<redacted> status=200"),
+            ("7/3e/dbbb4+0912/27+ecg5678", "get https://ring.example.org/keys/7/<redacted> status=200"),
+            ("abc36/0+c2+164/be1/9cf/3gd", "get https://ring.example.org/keys/abc36/0+<redacted> status=200"),
+            ("auth8a%2bd/30cc0/014/89//04wdone", "get https://ring.example.org/keys/auth8a%<redacted> status=200"),
+            ("9/e%2b/a6/f71//8a036d4/gabcde", "get https://ring.example.org/keys/9/e%<redacted> status=200"),
+            ("ab792/8%2b74/827/741/30/2wcd", "get https://ring.example.org/keys/ab792/8%<redacted> status=200"),
+            ("/4%2b420/56/5967/5074//wdone", "get https://ring.example.org/keys//4%<redacted> status=200"),
+            ("auth413%2b33/31/791/27681/2gdone", "get https://ring.example.org/keys/auth413%<redacted> status=200"),
+            ("12567215455891%2b/83/75/0g34", "get https://ring.example.org/keys/12567215455891%<redacted> status=200"),
+            ("209/1%2b392//33/52/675/w5678", "get https://ring.example.org/keys/209/1%<redacted> status=200"),
+            ("90/2%2b4/45/43/491//978wabcde", "get https://ring.example.org/keys/90/2%<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(host + path + "/install status=200"), expected, path)
+        }
+        // What stands before a range counts only toward 22 characters that end inside it: an address after a
+        // key stays.
+        XCTAssertEqual(LogScrubber.scrub("get https://h/keys/afhtygatrxy_xoqg--05hw https://10.20.30.40:8080/up status=200"),
+                       "get https:<redacted> https://10.20.30.40:8080/up status=200")
+        // Seeded: such keys in standard and URL-safe base64 and with `+` as `%2b`, glued to words, one after
+        // another: the URL leaves none that the same text outside a URL replaces.
+        var random = SplitMix(state: 0x1c96_17b0_91e5_da5e)
+        var failures = 0
+        var example = ""
+        for alphabet in ["abcdefghijklmnopqrstuvwxyz0123456789+/", "0123456789abcdef+/", "0123456789+/"].map(Array.init) {
+            for _ in 0 ..< 40 {
+                let keys = (0 ..< 2).map { _ in
+                    (0 ..< 21).map { _ in alphabet[Int(random.next() % UInt64(alphabet.count))] }
+                        + [random.next() % 2 == 0 ? "g" : "w"]
+                }
+                XCTAssertEqual(Data(base64Encoded: String(keys[0]) + "==")?.count, 16, String(keys[0]))
+                for spelling in [["+": "+", "/": "/"], ["+": "-", "/": "_"], ["+": "%2b", "/": "/"]] {
+                    let spelled = keys.map { $0.map { spelling[String($0)] ?? String($0) } }
+                    // 11 characters hold 8 bytes at the best alignment.
+                    func leaves(_ out: String) -> Bool {
+                        spelled.contains { key in (0 ... 11).contains { out.contains(key[$0 ..< $0 + 11].joined()) } }
+                    }
+                    for template in ["{k}done", "ab{k}cd", "auth{k}done", "12{k}34", "abcd{k}wxyz", "{k}{k2}", "x/{k}5678"] {
+                        let path = template.replacingOccurrences(of: "{k}", with: spelled[0].joined())
+                            .replacingOccurrences(of: "{k2}", with: spelled[1].joined())
+                        let out = LogScrubber.scrub(host + path + "/install status=200")
+                        let plain = LogScrubber.scrub(host.replacingOccurrences(of: "https://", with: "") + path
+                            + "/install status=200")
+                        if leaves(out), !leaves(plain) {
+                            failures += 1
+                            if example.isEmpty { example = "\(path) -> \(out)" }
+                        }
+                    }
                 }
             }
         }
