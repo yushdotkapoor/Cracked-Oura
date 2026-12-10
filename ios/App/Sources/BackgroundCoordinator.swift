@@ -11,8 +11,10 @@
 //   `next_attempt_ms` after a session or a failed connect while the app still runs), and only when the gate
 //   is clear, no `enterPairing()` waits, `Schedule.due` is true and no session of that ring runs or is
 //   being started. `didConnect` and `didFailToConnect` never arm.
-// - `didConnect`: one session (`runSession`, not `fromPairing`), then `retryPending`, inside a background
-//   task. A failed connect with no session running steps the back-off (`afterConnectFailure`).
+// - `didConnect`: one session (`runSession`, not `fromPairing`), then `retryPending`, then an upload pass for
+//   what the session sealed, inside one background task (design-app-6: a Bluetooth wake's batches reach the
+//   server before the task ends, not at the next wake). A failed connect with no session running steps the
+//   back-off (`afterConnectFailure`).
 // - After `.skipped`, whatever the reason (rule 4, a16 rule 2): the app cancels that ring's connection
 //   unless a session of that ring runs or is being started, or the wizard holds that ring's link
 //   (`pairingSerial`). This holds while the gate is set too (A21).
@@ -80,6 +82,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let wake: Wake
     private let runTime: @Sendable () async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
+    private let upload: @Sendable () async -> Void
     /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
     private let lock = NSLock()
     // All below is guarded by `lock`.
@@ -94,11 +97,13 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`).
     /// `retryPending` is `PairingFlow.retryPending` (R11 and R15 retries), run after each session that was
-    /// not skipped. `wake` defaults to a task sleeping on `clock`.
+    /// not skipped. `upload` is one upload pass (`Uploader.uploadPass`), run after them in the same background
+    /// task. `wake` defaults to a task sleeping on `clock`.
     public init(state: StateStore, gate: SessionGate, links: RingLinks, clock: RingClock, log: Log,
                 sessions: @escaping @Sendable (String) -> RingSession?,
                 runTime: @escaping @Sendable () async -> @Sendable () async -> Void = { {} },
                 retryPending: @escaping @Sendable (String) async -> Void = { _ in },
+                upload: @escaping @Sendable () async -> Void = {},
                 wake: Wake? = nil) {
         self.state = state
         self.gate = gate
@@ -108,6 +113,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         self.sessions = sessions
         self.runTime = runTime
         self.retryPending = retryPending
+        self.upload = upload
         self.wake = wake ?? { ms, fire in Task { await clock.sleep(ms: ms); fire() } }
     }
 
@@ -143,9 +149,11 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         lock.withLock { armAll() }
     }
 
-    /// The earliest `next_attempt_ms` of the rings: when the background refresh task should next run.
+    /// The earliest next attempt of the rings: when the background refresh task should next run. A
+    /// `next_attempt_ms` a clock corrected backwards left far ahead counts as now (`Schedule.waitMs`).
     public func nextWakeMs() -> UInt64? {
-        (try? state.read())?.rings.values.map(\.nextAttemptMs).min()
+        let now = clock.nowMs()
+        return (try? state.read())?.rings.values.map { Schedule.waitMs($0, nowMs: now) == 0 ? min($0.nextAttemptMs, now) : $0.nextAttemptMs }.min()
     }
 
     // MARK: Events of the links
@@ -184,11 +192,12 @@ public final class BackgroundCoordinator: @unchecked Sendable {
 
     // MARK: Rules
 
-    /// One session and its `retryPending`, inside a background task that has begun before the session
-    /// starts (C3-G5; WP6d review finding 3) and is ended after both, whatever the outcome.
+    /// One session, its `retryPending` and an upload pass, inside a background task that has begun before
+    /// the session starts (C3-G5; WP6d review finding 3) and is ended after them, whatever the outcome.
     private func session(_ serial: String, task id: Int) async {
         let endRunTime = await runTime()
         await runOnce(serial)
+        await upload()
         await endRunTime()
         lock.withLock { tasks[id] = nil }
     }
@@ -266,8 +275,10 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// it (a1 G5-1). An older timer that fires later finds the ring not due, pending or connected.
     private func setTimer(_ serial: String) {
         let now = clock.nowMs()
-        guard let next = (try? state.read())?.rings[serial]?.nextAttemptMs, next > now else { return }
-        wake(next - now) { [weak self] in self?.timerFired(serial) }
+        guard let ring = (try? state.read())?.rings[serial] else { return }
+        let wait = Schedule.waitMs(ring, nowMs: now)
+        guard wait > 0 else { return }
+        wake(wait) { [weak self] in self?.timerFired(serial) }
     }
 
     private func timerFired(_ serial: String) {
@@ -720,7 +731,8 @@ public final class AppServices: @unchecked Sendable {
         coordinator = BackgroundCoordinator(
             state: state, gate: gate, links: links, clock: parts.clock, log: parts.log,
             sessions: { [weak self] serial in self?.engine(serial: serial) }, runTime: parts.runTime,
-            retryPending: { [weak self] serial in await self?.retryPending(serial) })
+            retryPending: { [weak self] serial in await self?.retryPending(serial) },
+            upload: { [weak self] in _ = await self?.uploader.uploadPass() })
         links.report(to: coordinator)
     }
 

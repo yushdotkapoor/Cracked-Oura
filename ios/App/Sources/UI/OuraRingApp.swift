@@ -58,7 +58,7 @@ struct OuraRingApp: App {
                 }
                 .onOpenURL { screens.server.receive($0) }
             } else {
-                Text("The app's storage could not be opened. Unlock the phone and open the app again.").padding()
+                Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
             }
         }
     }

@@ -85,7 +85,7 @@ final class DrainGateTests: XCTestCase {
         let reasons: [(String, (DrainWorld) -> Void)] = [
             ("state unreadable", { $0.files.seed("/app/state.json", Array("{\"v\":2}".utf8)) }),
             ("no ring entry", { w in try! w.store.update { $0.rings = [:] } }),
-            ("no key", { $0.keys.remove(serial: $0.serial) }),
+            ("no key", { $0.keys.remove(serial: $0.serial) }),   // latched as well (testAMissingKeyLatches)
             ("phone locked", { $0.keys.locked = true }),
             ("sync latch", { w in try! w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) } }),
             ("drain pause", { w in try! w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) } }),
@@ -98,7 +98,9 @@ final class DrainGateTests: XCTestCase {
             setUp(w)
             w.ring.didConnect()
             let gate = reason == "gate"
-            XCTAssertEqual(w.session(linkStaysUp: gate), .skipped(gate ? .gateHeld : .other), reason)
+            let expected: SessionOutcome = reason == "no key" ? .latched(reason: "this ring's key is not on this phone")
+                : .skipped(gate ? .gateHeld : .other)
+            XCTAssertEqual(w.session(linkStaysUp: gate), expected, reason)
             XCTAssertEqual(w.ring.events, gate ? ["didConnect"] : ["didConnect", "disconnect"], reason)
             XCTAssertEqual(w.ring.totalCalls, gate ? 0 : 1, reason)
             XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), reason)
