@@ -463,6 +463,9 @@ hold the ring's key: stop and ask.
 - change the team or the bundle id in `ios/Local.xcconfig`;
 - restore the iPhone from a backup, or move to a new iPhone, and expect the app to carry on;
 - tap **Forget This Device** for the ring in iOS Settings > Bluetooth;
+- give the Oura app Bluetooth access again (Settings > Privacy & Security > Bluetooth > **Oura** stays
+  off; if you install the Oura app again, tap **Don't Allow** when it asks for Bluetooth): with it, the
+  Oura app could replace the ring's key with its own;
 - reset the iPhone's settings or erase it: Settings > General > Transfer or Reset iPhone > Reset >
   **Reset All Settings** or **Reset Network Settings**, and Transfer or Reset iPhone > **Erase All
   Content and Settings**. Each of them drops the phone's Bluetooth pairings, as Forget This Device does.
