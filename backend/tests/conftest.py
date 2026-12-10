@@ -2,7 +2,7 @@
 Shared pytest setup.
 
 Run from the repository root so `backend` is importable, with the data directory, HOME and GNUPGHOME
-under /tmp, in parallel (pytest-xdist, one worker per CPU; pyproject.toml adds --dist worksteal):
+under /tmp, in parallel (pytest-xdist, one worker per CPU; the pytest_cmdline_main below adds --dist worksteal):
     D=$(mktemp -d /tmp/oura-tests.XXXXXX)
     CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
 or one test at a time in one process, for debugging (`-n 0`):
@@ -50,13 +50,12 @@ def _claim(path: str) -> None:
 def _own_dir(variable: str) -> str:
     """
     A new directory of this process only, inside the one the environment variable `variable` names (the system
-    temp directory if none), claimed and set as `variable`. Under xdist the controller, which runs no test, makes
-    its own first, so each worker's is inside the controller's.
+    temp directory if none), claimed and set as `variable`. That one is checked before anything is made in it.
+    Under xdist the controller, which runs no test, makes its own first, so each worker's is inside the controller's.
     """
-    given = os.environ.get(variable)
-    if given:
-        os.makedirs(_outside_real_home(given), mode=0o700, exist_ok=True)
-    path = _outside_real_home(tempfile.mkdtemp(prefix=f"cracked-oura-test-{_WORKER}-", dir=given or None))
+    parent = _outside_real_home(os.environ.get(variable) or tempfile.gettempdir())
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    path = _outside_real_home(tempfile.mkdtemp(prefix=f"cracked-oura-test-{_WORKER}-", dir=parent))
     _claim(path)
     os.environ[variable] = path
     return path
@@ -68,6 +67,26 @@ _own_dir("GNUPGHOME")
 os.environ["CRACKED_OURA_API_TOKEN"] = "test-token"
 
 TEST_TOKEN = "test-token"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config):
+    """
+    With -n (pytest-xdist) and no --dist, --dist worksteal: an idle worker takes tests still waiting on a busy one,
+    so a few long tests do not hold up the run. Set here, not in addopts, so pytest also runs without xdist.
+    """
+    if getattr(config.option, "dist", None) == "no":  # xdist's default; no attribute without xdist
+        config.option.dist = "worksteal"
+    return (yield)
+
+
+def pytest_collection_modifyitems(items):
+    """
+    The slowest test (2 to 3 minutes, mostly waiting on a server's decode loop) first, so under xdist it starts at
+    once instead of after the tests before it in its worker's share, and the run takes little longer than it.
+    """
+    # shortcut: picked by name, so a rename only makes the run slower again; use a marker if more tests need it.
+    items.sort(key=lambda item: item.name != "test_rehearsal_reimport_and_kills_match_an_uninterrupted_run")
 
 
 @pytest.fixture(scope="session")

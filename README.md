@@ -120,7 +120,9 @@ Run the backend tests from the repository root, in parallel (pytest-xdist, one w
 D=$(mktemp -d /tmp/oura-tests.XXXXXX)
 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
 ```
-To debug, run them one at a time in a single process with `-n 0` (the whole suite then takes about 25 minutes instead of under 2):
+That takes about 3 minutes. The floor is one test, `test_ring_rehearsal.py::test_rehearsal_reimport_and_kills_match_an_uninterrupted_run`, which alone takes 2 to 3 minutes, mostly waiting on the server's decode loop; it is run first. Remove `$D` afterwards (`rm -rf "$D"`): a parallel run leaves about 130 MB there.
+
+To debug, run them one at a time in a single process with `-n 0` (the whole suite then takes about 25 to 28 minutes):
 ```bash
 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n 0
 ```

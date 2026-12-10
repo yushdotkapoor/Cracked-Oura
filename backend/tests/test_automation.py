@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import time
+from pathlib import Path
 
 import pytest
 
@@ -79,12 +80,19 @@ def _mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
-def test_session_path_is_in_user_data_dir(data_dir):
+@pytest.mark.parametrize("layout", ["as run", "cwd a prefix of the data dir"])
+def test_session_path_is_in_user_data_dir(data_dir, tmp_path, monkeypatch, layout):
+    if layout != "as run":
+        # /x/oura-integ-data is not inside /x/oura-integ, though one path starts with the other.
+        data_dir = str(tmp_path / "oura-integ-data")
+        monkeypatch.setenv("CRACKED_OURA_DATA_DIR", data_dir)
+        (tmp_path / "oura-integ").mkdir()
+        monkeypatch.chdir(tmp_path / "oura-integ")
     path = get_session_path()
     assert os.path.dirname(path) == data_dir
     assert os.path.basename(path) == "oura_session.json"
     assert OuraAutomator().storage_state_path == path
-    assert not path.startswith(os.getcwd())
+    assert not Path(path).is_relative_to(os.getcwd())
 
 
 def test_legacy_session_is_migrated_once(tmp_path):

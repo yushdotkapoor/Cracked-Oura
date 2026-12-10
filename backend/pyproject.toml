@@ -5,6 +5,3 @@ target-version = ['py311']
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = "test_*.py"
-# With -n (pytest-xdist): an idle worker takes tests still waiting on a busy one, so a few long tests do not
-# hold up the run. Without -n it does nothing.
-addopts = "--dist worksteal"

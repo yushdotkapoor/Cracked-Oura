@@ -1,5 +1,6 @@
 """conftest's guard: each test process (each xdist worker) has its own data directory, HOME and GNUPGHOME."""
 import os
+import tempfile
 
 import pytest
 
@@ -27,6 +28,22 @@ def test_the_real_home_and_anything_in_it_are_refused(tmp_path):
     for path in (conftest._REAL_HOME, str(link), os.path.join(conftest._REAL_HOME, "cracked-oura-test-never-made")):
         with pytest.raises(RuntimeError, match="in the real home"):
             _outside_real_home(path)
+
+
+def test_nothing_is_made_in_the_home_before_the_refusal(tmp_path, monkeypatch):
+    """A directory under tmp_path stands in for the real home, so the real one is never written to."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(conftest, "_REAL_HOME", os.path.realpath(home))
+    monkeypatch.setattr(tempfile, "tempdir", str(home))          # what TMPDIR=<in the home> gives
+    for given in (None, str(home / "given")):                    # unset: the temp directory; set: made if missing
+        if given is None:
+            monkeypatch.delenv("CRACKED_OURA_TEST_SCRATCH", raising=False)
+        else:
+            monkeypatch.setenv("CRACKED_OURA_TEST_SCRATCH", given)
+        with pytest.raises(RuntimeError, match="in the real home"):
+            _own_dir("CRACKED_OURA_TEST_SCRATCH")
+        assert list(home.iterdir()) == []
 
 
 def test_a_new_directory_is_made_inside_the_given_one(tmp_path, monkeypatch):
