@@ -91,12 +91,15 @@
 // replaces in its scheme, host and path is then given back, so that an address, a port and the words of a
 // path stay (`https://10.20.30.40:8080/api/v2/ring/upload`, `https://[2001:db8::1]:8443/...`), unless it
 // holds an escape (`%`), a capital, 16 hex digits in pieces of hex digits alone (a port after `]:` not
-// counted) or 22 characters in a row of small letters, digits, `+` and `/` whose last is `g` or `w`
-// (standard base64 of 16 bytes with no capital, which a `/` parts: `/keys/afhtygatrxy/xoqg++05hw/install`),
-// or the URL's own judging below replaces some of it too; then it is replaced, with what the URL's judging
-// replaces. So a path of words whose 22 characters end so is replaced as plain text is
-// (`https://oura.example.com/api/v2/ring/upload/logs`): of 200,000 random URLs of one to eight common words,
-// 144,296 stay whole, against 199,999 at 4f78752 and 125,050 at bc0ec79.
+// counted) or 22 base64 characters in a row (`-`, `_` and `%2B` too) whose last, in it, is `g` or `w`,
+// counted from up to 21 before it: base64 of 16 bytes with no capital, which a `/` parts
+// (`/keys/afhtygatrxy/xoqg++05hw/install`), glued to words (`/keys/afhtygatrxy_xoqg--05hwdone/install`) or
+// with its head before what was replaced (`/keys/authaowf/c5/55+ea/uhf3z75wdone`, where rule 5 takes
+// `c5/...`); or the URL's own judging below replaces some of it too. Then it is replaced, with what the URL's
+// judging replaces. So a path of words whose 22 characters end so is replaced as plain text is
+// (`https://oura.example.com/api/v2/ring/upload/logs`, `.../upload-pending`): of 200,000 random URLs of one
+// to eight common words, 142,426 stay whole, against 144,296 at 1c9617b, 199,999 at 4f78752 and 125,050 at
+// bc0ec79.
 // The URL's own judging searches for a key across its signs first: rules 1, 2 (16 bytes, not a frame)
 // and 4 (`user:79:04:...@`, a host `79.04.61...`, `/79/04/...`), and standard base64 of whole pieces
 // between `/` or glued to an escape, 22 characters that could be 16 bytes with a capital among them, or
@@ -143,10 +146,18 @@
 //   - in `get https://ring.example.org/keys/<key>/install`, 1,000,000 uniformly random keys in standard and
 //     URL-safe base64, each with and without padding: none passed (at 4f78752, 5 in standard base64 with
 //     and 5 without padding);
+//   - on the review of 1c9617b's adversarial cells (6,696: uniformly random keys in 16 spellings and keys
+//     with no capital of 26 kinds in up to 9, each in 54 places of a URL, glued to words or to another key
+//     among them; 20,000 keys each): no line left more of a key than at bc0ec79 (at 1c9617b, 698,185 lines
+//     of 100,000 keys per cell left 8 bytes or more where bc0ec79 left fewer); and its uniformly random keys
+//     in 13 of those places, in both alphabets with and without padding (1,000,000 keys in full, and the
+//     52,757 with no capital of 6,000,000,000): 150 and 762,894 lines left 8 bytes or more, as at bc0ec79,
+//     none of them more of its key than there;
 //   - on 400,000 random lines of two to eight URLs, keys in 9 forms and words, glued or parted by signs
-//     (953,577 keys): none passed; 11 keys left 8 to 10 bytes readable, each as many as the same text
-//     judged outside a URL (hex parted by spaces without leading zeros, outside any URL); a URL left at
-//     most 2 bytes of a key more than the same text outside one (60 keys 2, 241 keys 1).
+//     (953,577 keys), at 1c9617b (since then a URL only replaces more): none passed; 11 keys left 8 to 10
+//     bytes readable, each as many as the same text judged outside a URL (hex parted by spaces without
+//     leading zeros, outside any URL); a URL left at most 2 bytes of a key more than the same text outside
+//     one (60 keys 2, 241 keys 1).
 // Also known to pass, as the review of round 5 measured them; nothing in the app prints a key so:
 //   - a key split into two log arguments of 8 bytes each (`left=MJIbeYUWPS8= right=3HSeNkn0qDg=`): two
 //     base64 halves passed in 14,000 of 14,000 lines over seven contexts, two unpadded hex lists of eight
@@ -282,17 +293,26 @@ public enum LogScrubber {
 
     /// Whether a range that a URL would give back could hold 8 bytes of a key: a capital (base64 glued to a
     /// word, `x://bYa5Dvc01MAq/XW6vwlIXxQ`), 16 hex digits in its pieces of hex digits alone
-    /// (`10.20.30.40:8080` holds 12; a port after `]:` does not count), or 22 characters in a row of small
-    /// letters, digits, `+` and `/` whose last is `g` or `w`: standard base64 of 16 bytes with no capital,
-    /// which a `/` parts into pieces too short for the URL's own judging (`/keys/afhtygatrxy/xoqg++05hw/`).
+    /// (`10.20.30.40:8080` holds 12; a port after `]:` does not count), or 22 base64 characters in a row
+    /// whose last, in the range, is `g` or `w`: base64 of 16 bytes with no capital, which a `/` parts into
+    /// pieces too short for the URL's own judging (`/keys/afhtygatrxy/xoqg++05hw/`), glued to words
+    /// (`<key>done`), or whose head stands before the range (`authaowf/c5/...`, where rule 5 takes `c5/...`).
     private static func mayHoldKey(_ bytes: [UInt8], _ range: Range<Int>) -> Bool {
         if bytes[range].contains(where: isUpper) { return true }
-        func isWord(_ byte: UInt8) -> Bool { isDigit(byte) || isLower(byte) }
-        var digits = 0, start = range.lowerBound, run = 0
-        for byte in bytes[range] {
-            run = isWord(byte) || byte == 0x2b || byte == 0x2f ? run + 1 : 0
-            if run >= 22, byte == 0x67 || byte == 0x77 { return true }
+        // From up to 21 characters before the range, of three bytes each at most (`%2B`).
+        var position = max(0, range.lowerBound - 63), run = 0
+        while position < range.upperBound {
+            guard let next = base64CharacterEnd(bytes, at: position) else {
+                (position, run) = (position + 1, 0)
+                continue
+            }
+            (position, run) = (next, run + 1)
+            if run >= 22, position > range.lowerBound, bytes[position - 1] == 0x67 || bytes[position - 1] == 0x77 {
+                return true
+            }
         }
+        func isWord(_ byte: UInt8) -> Bool { isDigit(byte) || isLower(byte) }
+        var digits = 0, start = range.lowerBound
         while start < range.upperBound {
             guard isWord(bytes[start]) else { start += 1; continue }
             var end = start
@@ -329,6 +349,7 @@ public enum LogScrubber {
     private static func urlRedactions(_ bytes: [UInt8], _ span: Range<Int>, host: Int) -> [Range<Int>] {
         var found: [Range<Int>] = []
         var piece = span.lowerBound, position = span.lowerBound
+        var slash = position  // the first `/` from a key's end on, or the end of the text when the span has none
         while position < span.upperBound {
             if position < host, bytes[position] == 0x5b, let close = ipv6End(bytes, from: position + 1, before: host) {
                 position = close
@@ -336,8 +357,12 @@ public enum LogScrubber {
                 position = kept
             } else if let end = keyEnd(bytes, from: position) {
                 found += pieceRedactions(bytes, piece ..< position, host: host)
-                // Not past a `/`: the words of the path after a key are not the URL's to replace.
-                let stop = extended(bytes, end)
+                // Not past a `/`: the words of the path after a key are not the URL's to replace. Nor read past
+                // it, so that each piece of a long run is not read to the run's end (`/0123456789abcdef+/...`).
+                if slash < end {
+                    slash = bytes[min(end, span.upperBound) ..< span.upperBound].firstIndex(of: 0x2f) ?? bytes.count
+                }
+                let stop = extended(bytes, end, before: slash)
                 found.append(position ..< (bytes[end ..< stop].firstIndex(of: 0x2f) ?? stop))
                 position = found[found.count - 1].upperBound
                 piece = position
@@ -368,18 +393,19 @@ public enum LogScrubber {
     /// The end of what is replaced, with the escapes linked to it, however few (`... 6708=%22\x3c\x42`,
     /// whose `22` ended a chain of groups). An end on a letter or digit inside a base64 run takes the rest of
     /// the run: in `bfae6fDf/WXeZqOh/DovYw==` rule 5 takes the head, and the tail alone is too short for
-    /// rule 6.
-    private static func extended(_ bytes: [UInt8], _ end: Int) -> Int {
+    /// rule 6. No further than `limit` (a URL's next `/`).
+    private static func extended(_ bytes: [UInt8], _ end: Int, before limit: Int = .max) -> Int {
         var end = end
-        while true {
+        while end < limit {
             if let next = nextEscape(bytes, from: end) {
                 end = next.end
             } else if isWordByte(bytes[end - 1]), base64CharacterEnd(bytes, at: end) != nil {
-                end = padding(bytes, from: base64BodyEnd(bytes, from: end)).end
+                end = padding(bytes, from: base64BodyEnd(bytes, from: end, before: limit)).end
             } else {
                 return end
             }
         }
+        return limit
     }
 
     // MARK: Bytes
@@ -952,11 +978,12 @@ public enum LogScrubber {
             && (0x41 ... 0x50).contains(bytes[start + 1])
     }
 
-    /// The end of the base64 characters from `start` on. A kept item after a `-` or `_` (`batch-<uuid>`)
-    /// is not taken into the run.
-    private static func base64BodyEnd(_ bytes: [UInt8], from start: Int) -> Int {
+    /// The end of the base64 characters from `start` on, up to `limit`. A kept item after a `-` or `_`
+    /// (`batch-<uuid>`) is not taken into the run.
+    private static func base64BodyEnd(_ bytes: [UInt8], from start: Int, before limit: Int = .max) -> Int {
         var end = start
-        while let next = base64CharacterEnd(bytes, at: end), end == start || readableEnd(bytes, from: end) == nil {
+        while end < limit, let next = base64CharacterEnd(bytes, at: end),
+              end == start || readableEnd(bytes, from: end) == nil {
             end = next
         }
         return end
