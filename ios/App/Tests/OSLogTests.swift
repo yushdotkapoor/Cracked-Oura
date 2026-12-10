@@ -1716,11 +1716,15 @@ final class OSLogTests: XCTestCase {
                      // Each URL here starts inside one chain of groups that runs to the end of the line; judging
                      // every URL anew scanned the rest of the chain again (40 KB of `a://b ` took 616 ms -O).
                      "a://b ", "ab://c?", "a:// "]
-        for unit in units {
+        // The review of 1c9617b: in one URL, each piece of 16 hex digits scanned the run to the line's end
+        // (40 KB took 7,965 ms); and many keys in one piece look for the next `/` once (looked for anew,
+        // 40 KB took 642 ms and 400 KB 62 s), so these go to 160 KB as well.
+        let urls = [("https://h/", "0123456789abcdef+/"), ("https://h/", "0123456789abcdef.")]
+        for (head, unit) in units.map({ ("", $0) }) + urls {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
-            for size in [4_000, 40_000] {
-                let line = String(repeating: unit, count: size / unit.utf8.count)
+            for size in [4_000, 40_000] + (head.isEmpty ? [] : [160_000]) {
+                let line = head + String(repeating: unit, count: (size - head.utf8.count) / unit.utf8.count)
                 let limit = Double(size) / 40_000
                 let started = Date()
                 _ = LogScrubber.scrub(line)

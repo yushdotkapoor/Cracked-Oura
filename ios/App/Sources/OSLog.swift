@@ -349,6 +349,7 @@ public enum LogScrubber {
     private static func urlRedactions(_ bytes: [UInt8], _ span: Range<Int>, host: Int) -> [Range<Int>] {
         var found: [Range<Int>] = []
         var piece = span.lowerBound, position = span.lowerBound
+        var slash = position  // the first `/` from a key's end on, or the end of the text when the span has none
         while position < span.upperBound {
             if position < host, bytes[position] == 0x5b, let close = ipv6End(bytes, from: position + 1, before: host) {
                 position = close
@@ -356,8 +357,12 @@ public enum LogScrubber {
                 position = kept
             } else if let end = keyEnd(bytes, from: position) {
                 found += pieceRedactions(bytes, piece ..< position, host: host)
-                // Not past a `/`: the words of the path after a key are not the URL's to replace.
-                let stop = extended(bytes, end)
+                // Not past a `/`: the words of the path after a key are not the URL's to replace. Nor read past
+                // it, so that each piece of a long run is not read to the run's end (`/0123456789abcdef+/...`).
+                if slash < end {
+                    slash = bytes[min(end, span.upperBound) ..< span.upperBound].firstIndex(of: 0x2f) ?? bytes.count
+                }
+                let stop = extended(bytes, end, before: slash)
                 found.append(position ..< (bytes[end ..< stop].firstIndex(of: 0x2f) ?? stop))
                 position = found[found.count - 1].upperBound
                 piece = position
@@ -388,18 +393,19 @@ public enum LogScrubber {
     /// The end of what is replaced, with the escapes linked to it, however few (`... 6708=%22\x3c\x42`,
     /// whose `22` ended a chain of groups). An end on a letter or digit inside a base64 run takes the rest of
     /// the run: in `bfae6fDf/WXeZqOh/DovYw==` rule 5 takes the head, and the tail alone is too short for
-    /// rule 6.
-    private static func extended(_ bytes: [UInt8], _ end: Int) -> Int {
+    /// rule 6. No further than `limit` (a URL's next `/`).
+    private static func extended(_ bytes: [UInt8], _ end: Int, before limit: Int = .max) -> Int {
         var end = end
-        while true {
+        while end < limit {
             if let next = nextEscape(bytes, from: end) {
                 end = next.end
             } else if isWordByte(bytes[end - 1]), base64CharacterEnd(bytes, at: end) != nil {
-                end = padding(bytes, from: base64BodyEnd(bytes, from: end)).end
+                end = padding(bytes, from: base64BodyEnd(bytes, from: end, before: limit)).end
             } else {
                 return end
             }
         }
+        return limit
     }
 
     // MARK: Bytes
@@ -972,11 +978,12 @@ public enum LogScrubber {
             && (0x41 ... 0x50).contains(bytes[start + 1])
     }
 
-    /// The end of the base64 characters from `start` on. A kept item after a `-` or `_` (`batch-<uuid>`)
-    /// is not taken into the run.
-    private static func base64BodyEnd(_ bytes: [UInt8], from start: Int) -> Int {
+    /// The end of the base64 characters from `start` on, up to `limit`. A kept item after a `-` or `_`
+    /// (`batch-<uuid>`) is not taken into the run.
+    private static func base64BodyEnd(_ bytes: [UInt8], from start: Int, before limit: Int = .max) -> Int {
         var end = start
-        while let next = base64CharacterEnd(bytes, at: end), end == start || readableEnd(bytes, from: end) == nil {
+        while end < limit, let next = base64CharacterEnd(bytes, at: end),
+              end == start || readableEnd(bytes, from: end) == nil {
             end = next
         }
         return end
