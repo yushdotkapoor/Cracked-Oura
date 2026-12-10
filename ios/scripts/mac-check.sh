@@ -1,27 +1,30 @@
 #!/bin/bash
 # The iPhone app's first build on the owner's Mac (docs/mac-first-build.md).
-#   ios/scripts/mac-check.sh [--device] [--sim-run]   run every check; results in ios/mac-results/<sha>/
+#   ios/scripts/mac-check.sh [--device] [--sim-run] [--sim-test]   run every check; results in ios/mac-results/<sha>/
 #   ios/scripts/mac-check.sh --save-summary          copy that run's summary.md to ios/mac-summaries/<sha>.md
-# --device: also a signed build for a real iPhone, with DEVELOPMENT_TEAM from ios/Local.env (untracked).
+# --device: also a signed build for a real iPhone, with the team and bundle id of ios/Local.xcconfig (the docs).
 # --sim-run: also boot an iPhone simulator, install the scripted-fakes build, launch it and take a screenshot.
+# --sim-test: also run the app's test bundle on an iPhone simulator (its own Keychain; a few minutes).
 #
-# Every step runs whatever the one before it did, with its own log and exit code. The summary
+# Every step runs whatever the one before it did, with its own log and exit code. A step that was asked
+# for but cannot run here (no Xcode, no team, no simulator) is "unable" and counts as failed. The summary
 # (mac_summary.py) is redacted for pasting into a chat; the logs and the screenshot stay on this Mac.
-# Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}.
+# Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}, no "$@" under set -u.
 
 set -u
 export GIT_TERMINAL_PROMPT=0
 
 usage() {
-    sed -n '3,6p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
-device=0 simrun=0 save=0
-for arg in "$@"; do
+device=0 simrun=0 simtest=0 save=0
+for arg do # the portable form of `for arg in "$@"`
     case $arg in
     --device) device=1 ;;
     --sim-run) simrun=1 ;;
+    --sim-test) simtest=1 ;;
     --save-summary) save=1 ;;
     -h | --help) usage ;;
     *)
@@ -84,9 +87,16 @@ step() {
     return $rc
 }
 
+# skip: not asked for, or a failed step before it already says why.
 skip() {
     printf '%s\tskipped\t0\t%s\n' "$1" "$2" >>"$out/steps.tsv"
     echo "== $1: skipped ($2)"
+}
+
+# unable: asked for (every run asks for the steps without a flag) but cannot run here; counts as failed.
+unable() {
+    printf '%s\tunable\t0\t%s\n' "$1" "$2" >>"$out/steps.tsv"
+    echo "== $1: UNABLE ($2)"
 }
 
 in_dir() (
@@ -136,6 +146,42 @@ fi
 runtimes=$(xcrun simctl list runtimes 2>/dev/null | sed -n 's/^\(iOS [0-9.]*\).*/\1/p' | tr '\n' ' ')
 info runtimes "${runtimes:-none}"
 [ -n "$runtimes" ] || note "no iOS simulator runtime: Xcode > Settings > Components, or: xcodebuild -downloadPlatform iOS"
+
+# Signing: the paid team and the live app's bundle id, from ios/Local.xcconfig, which Xcode reads through
+# ios/Signing.xcconfig (so they survive `xcodegen generate`). Checked, never echoed; the summary removes them.
+# value_of <file> <name> [<prefix>]: the value of its last `<name> = <value>` line (the one Xcode uses), after
+# the optional prefix, without a `//` comment, a final `;` and the spaces around it. Quotes stay (and fail below).
+value_of() {
+    sed -n "s/^[[:space:]]*${3:-}$2[[:space:]]*=[[:space:]]*//p" "$1" 2>/dev/null | tail -n 1 | tr -d '\r' |
+        sed 's#//.*##; s/[[:space:]]*$//; s/;$//; s/[[:space:]]*$//'
+}
+placeholder=org.crackedoura.ring # Signing.xcconfig's neutral id, which an iPhone build refuses
+team=$(value_of "$ios/Local.xcconfig" DEVELOPMENT_TEAM)
+printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$' || team=
+bundle_id=$(value_of "$ios/Local.xcconfig" CRACKED_OURA_BUNDLE_ID)
+printf '%s' "$bundle_id" | grep -Eq '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' || bundle_id=
+[ "$bundle_id" != "$placeholder" ] || bundle_id=
+# An included file's values are neither checked here nor removed from the summary.
+local_include=0
+grep -Eq '^[[:space:]]*#include' "$ios/Local.xcconfig" 2>/dev/null && local_include=1
+signing="ios/Local.xcconfig:"
+if [ -n "$team" ]; then
+    signing="$signing a team"
+else
+    signing="$signing no team (a DEVELOPMENT_TEAM line of 10 capital letters or digits, no quotes)"
+fi
+if [ -n "$bundle_id" ]; then
+    signing="$signing and a bundle id (neither shown)"
+else
+    signing="$signing and no bundle id (a CRACKED_OURA_BUNDLE_ID line, not $placeholder, no quotes)"
+fi
+[ "$local_include" = 0 ] || signing="$signing; it includes another file, which this script does not read"
+info signing "$signing"
+# Shell syntax (`export DEVELOPMENT_TEAM=…`, quotes): fine for the older ios/Local.env, not in an .xcconfig.
+old_team=$(value_of "$ios/Local.env" DEVELOPMENT_TEAM '\(export[[:space:]]\{1,\}\)\{0,1\}' | sed 's/#.*//' |
+    tr -d "\"' \t")
+[ -n "$team" ] || [ -z "$old_team" ] ||
+    note "Xcode does not read ios/Local.env: put its team in ios/Local.xcconfig as DEVELOPMENT_TEAM = <id> (docs/mac-first-build.md)"
 
 changed=$(git -C "$repo" status --porcelain | wc -l | tr -d ' ')
 tree="tree clean"
@@ -240,43 +286,53 @@ xb() { xcodebuild -project "$project" -derivedDataPath "$dd" "$@"; }
 sim="generic/platform=iOS Simulator"
 fakes="OuraRing (scripted fakes)"
 
+# Both configurations' settings; failing when either call fails.
 settings() {
     xb -scheme OuraRing -configuration Debug -showBuildSettings
-    xb -scheme OuraRing -configuration Release -showBuildSettings
+    debug=$?
+    xb -scheme OuraRing -configuration Release -showBuildSettings && return $debug
+}
+
+# xcode_step <name> <command...>: a step that needs Xcode and the generated project; false unless it ran and passed.
+xcode_step() {
+    if [ "$xcode_ok" = 0 ]; then
+        unable "$1" "xcodebuild does not run (Xcode)"
+        return 1
+    elif [ "$project_ok" = 0 ]; then
+        skip "$1" "no Xcode project (the xcodegen step)"
+        return 1
+    fi
+    step "$@"
 }
 
 project_ok=0 fakes_ok=0
 if [ "$xcodegen_ok" = 0 ]; then
-    skip xcodegen "xcodegen missing: brew install xcodegen"
+    unable xcodegen "xcodegen missing: brew install xcodegen"
 elif step xcodegen in_dir "$ios" xcodegen generate; then
     project_ok=1
 fi
-if [ "$project_ok" = 1 ] && [ "$xcode_ok" = 1 ]; then
-    step xcode-settings settings
-    # Release: the app as it ships, without the DEBUG-only fakes. Debug: the scripted-fakes scheme.
-    step xcode-sim-release xb -scheme OuraRing -configuration Release -destination "$sim" CODE_SIGNING_ALLOWED=NO build
-    step xcode-sim-fakes xb -scheme "$fakes" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build &&
-        fakes_ok=1
-    step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build-for-testing
-else
-    for s in xcode-settings xcode-sim-release xcode-sim-fakes xcode-sim-tests; do skip "$s" "no Xcode project or no Xcode"; done
-fi
+xcode_step xcode-settings settings
+# Release: the app as it ships, without the DEBUG-only fakes. Debug: the scripted-fakes scheme.
+xcode_step xcode-sim-release xb -scheme OuraRing -configuration Release -destination "$sim" CODE_SIGNING_ALLOWED=NO build
+xcode_step xcode-sim-fakes xb -scheme "$fakes" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build &&
+    fakes_ok=1
+xcode_step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build-for-testing
 
-# --- d: a signed build for a real iPhone. The team id is never echoed; the summary removes it.
+# --- d: a signed build for a real iPhone, as Xcode's Run makes it: team and bundle id from ios/Local.xcconfig.
+# Refused without both: with the placeholder it would install a second app (docs/mac-first-build.md).
 
-team=$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*//p' "$ios/Local.env" 2>/dev/null | head -n 1 | tr -d "\"' \r\t")
 if [ "$device" = 0 ]; then
     skip xcode-device "not asked (--device)"
-elif ! printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$'; then
-    skip xcode-device "ios/Local.env has no DEVELOPMENT_TEAM=<10-character team id>"
-elif [ "$project_ok" = 0 ] || [ "$xcode_ok" = 0 ]; then
-    skip xcode-device "no Xcode project or no Xcode"
+elif [ "$local_include" = 1 ]; then
+    unable xcode-device "ios/Local.xcconfig includes another file: put the values directly in ios/Local.xcconfig"
+elif [ -z "$team" ] || [ -z "$bundle_id" ]; then
+    unable xcode-device "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md)"
 else
-    step xcode-device xb -scheme OuraRing -configuration Debug -destination "generic/platform=iOS" \
-        -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" build
+    xcode_step xcode-device xb -scheme OuraRing -configuration Debug -destination "generic/platform=iOS" \
+        -allowProvisioningUpdates build
 fi
 
-# --- e: the scripted-fakes build on a simulator: boot, install, launch with -scriptedFakes, screenshot.
+# --- e, f: on an iPhone simulator, the scripted-fakes build (--sim-run) and the test bundle (--sim-test).
 
 # The newest iOS (17 or later) iPhone simulator, a booted one first: "<udid>\t<name> (iOS <version>)".
 pick_simulator() {
@@ -310,20 +366,35 @@ sim_run() {
     fi
 }
 
+udid=
+if [ "$simrun" = 1 ] || [ "$simtest" = 1 ]; then
+    picked=$(pick_simulator)
+    udid=$(printf '%s\n' "$picked" | cut -f 1)
+    [ -z "$udid" ] || info sim_device "$(printf '%s\n' "$picked" | cut -f 2)"
+fi
+no_simulator="no available iPhone simulator with iOS 17 or later"
+
 if [ "$simrun" = 0 ]; then
     skip sim-run "not asked (--sim-run)"
 elif [ "$fakes_ok" = 0 ] || [ ! -d "$app" ]; then
     # DerivedData outlives a run: an app left by an earlier run is not this run's build.
     skip sim-run "no scripted-fakes build from this run (xcode-sim-fakes failed or did not run)"
+elif [ -z "$udid" ]; then
+    unable sim-run "$no_simulator"
 else
-    picked=$(pick_simulator)
-    if [ -z "$picked" ]; then
-        skip sim-run "no available iPhone simulator with iOS 17 or later"
-    else
-        udid=$(printf '%s\n' "$picked" | cut -f 1)
-        info sim_device "$(printf '%s\n' "$picked" | cut -f 2)"
-        step sim-run sim_run
-    fi
+    step sim-run sim_run
+fi
+
+# `xcodebuild test` installs the app and runs the test bundle inside it, in the simulator: the simulator's
+# own Keychain, folders and permission prompts, never this Mac's, so the SwiftPM steps' nm guard is not
+# needed. Signed, as Xcode signs any app it runs in a simulator: the simulator's Keychain needs the app's
+# entitlements. App/Tests/SimulatorSecurityTests.swift uses the real Keychain, PKCS#12 import and SecTrust.
+if [ "$simtest" = 0 ]; then
+    skip xcode-sim-test "not asked (--sim-test)"
+elif [ -z "$udid" ] && [ "$xcode_ok" = 1 ]; then
+    unable xcode-sim-test "$no_simulator"
+else
+    xcode_step xcode-sim-test xb -scheme OuraRing -configuration Debug -destination "platform=iOS Simulator,id=$udid" test
 fi
 
 # --- The summary: redacted of these words (and of the patterns in mac_summary.py).
@@ -340,7 +411,7 @@ secrets() {
     scutil --get ComputerName
     scutil --get LocalHostName
     scutil --get HostName
-    printf '%s\n' "$team"
+    printf '%s\n' "$team" "$old_team" # mac_summary.py also reads ios/Local.xcconfig itself
 }
 
 info sha "$sha"
