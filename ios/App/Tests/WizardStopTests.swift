@@ -330,8 +330,9 @@ final class WizardStopTests: XCTestCase {
 
     /// The same through `startOver()`'s own check: a page of RING0001's offered Start over, and the saved
     /// wizard is RING0002's by the time it is tapped. The page is read from the state at each draw (review
-    /// item 8), so a later draw no longer offers it; a change between the tap's page check and Start over's
-    /// claim (another thread, between the two reads) is caught by the claim. Both leave RING0002's alone.
+    /// item 8), so a later draw no longer offers it; a change after the tap's page check (another thread,
+    /// between the two reads) is caught by `PairingFlow.startOver(serial:)`'s own update (review item 16). Both
+    /// leave RING0002's alone.
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
@@ -341,7 +342,7 @@ final class WizardStopTests: XCTestCase {
             wz.installState = .refused
             wz.installAttempts = 1
         }
-        // Read 1: the tap's page check (still RING0001's, Start over offered). Read 2: Start over's claim.
+        // Read 1: the tap's page check (still RING0001's, Start over offered). Read 2: Start over's own update.
         let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
         w.hooks.beforeRead(2) { try! direct.update { s in other(&s.wizard!) } }
         let runs = w.model.runsStarted
@@ -354,6 +355,40 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(w.model.runsStarted, runs, "no run")
         XCTAssertFalse(w.log.lines.contains("[pairing] wizard: start over"))
         XCTAssertEqual(w.model.page.actions, [.retry, .done], "a later draw offers no Start over")
+    }
+
+    /// Review item 16: the same change before each read a Start over makes, up to and including
+    /// `PairingFlow.startOver`'s own update (the reviewer's `beforeRead(3)` at 0d40327). The serial is checked
+    /// inside that update, so RING0002's wizard is untouched whichever read the change lands before.
+    func testAStartOverChecksTheSerialInsideItsOwnUpdate() throws {
+        var refusedInTheUpdate = false
+        for n in 1 ... 10 {
+            let w = try WizardWorld()
+            XCTAssertEqual(w.run(owner: { $0.step == .r2 ? (.no, "") : nil }).actions, [.retry, .startOver])
+            let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
+            let swapped = ResultFlag()
+            w.hooks.beforeRead(n) {
+                try! direct.update { s in
+                    s.wizard!.serial = "RING0002"
+                    s.wizard!.installState = .refused
+                    s.wizard!.installAttempts = 1
+                }
+                swapped.set()
+            }
+            let runs = w.model.runsStarted
+            let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
+            XCTAssertTrue(w.drive(until: { done.isSet }), "read \(n)")
+            guard swapped.isSet else { break }   // past the last read the Start over makes
+            let saved = try XCTUnwrap(w.state.wizard)
+            XCTAssertEqual(saved.serial, "RING0002", "read \(n)")
+            XCTAssertEqual(saved.installState, .refused, "read \(n): the saved ring's wizard is untouched")
+            XCTAssertEqual(saved.installAttempts, 1, "read \(n)")
+            refusedInTheUpdate = refusedInTheUpdate || w.log.lines.contains("[pairing] wizard: start over refused")
+            // A change after the reset is not a race with it: its run follows, and stops at P1 for RING0002's.
+            if w.log.lines.contains("[pairing] wizard: start over") { break }
+            XCTAssertEqual(w.model.runsStarted, runs, "read \(n): no run")
+        }
+        XCTAssertTrue(refusedInTheUpdate, "a change landed just before PairingFlow.startOver's own update")
     }
 
     // MARK: Stale actions

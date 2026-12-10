@@ -401,15 +401,15 @@ public final class WizardModel: @unchecked Sendable {
     /// "Start over" (`PairingFlow.startOver()`), then a run from where it leads; while the latch is set, the
     /// run waits for "Clear the stop" (run connects only once the latch is cleared).
     private func startOver(epoch mine: Int) async {
-        let open = (try? state.read())?.wizard?.serial   // `startOver()` resets this ring's wizard: only the page's own
         let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
-            guard !running, epoch == mine, let serial = result?.serial, open == serial, let made = flow, made.serial == serial
+            guard !running, epoch == mine, let serial = result?.serial, let made = flow, made.serial == serial
             else { return nil }
             return (serial, made.made.flow)
         }
         guard let claim else { return }
         do {
-            try claim.flow.startOver()
+            // Only the page's own ring: the serial is checked inside the update that resets it (review item 16).
+            try claim.flow.startOver(serial: claim.serial)
         } catch {
             log.note("pairing", "wizard: start over refused")
             return

@@ -195,6 +195,23 @@ final class PairingRecoveryTests: XCTestCase {
         XCTAssertEqual(box.value, .finished)
     }
 
+    /// "Start over" for a serial resets only that ring's wizard: with another's open (or none) it is refused
+    /// inside the same state update, so nothing is written (WP6c review item 16).
+    func testStartOverForAnotherSerialIsRefusedAndWritesNothing() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { n in n == 1 ? .status(0x01) : .ack }
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        let before = w.files.contents("/app/state.json")
+        XCTAssertNotNil(before)
+        XCTAssertThrowsError(try w.flow.startOver(serial: "OTHER0001")) { XCTAssertEqual($0 as? GuardError, .notAllowed) }
+        XCTAssertEqual(w.files.contents("/app/state.json"), before, "state.json byte-identical")
+        XCTAssertEqual(w.wizard?.installState, .refused)
+        XCTAssertEqual(w.wizard?.installAttempts, 1)
+        XCTAssertNoThrow(try w.flow.startOver(serial: w.serial))
+        XCTAssertEqual(w.wizard?.installState, InstallState.none)
+        XCTAssertEqual(w.wizard?.installAttempts, 0)
+    }
+
     /// With no wizard, or one still in part 1, "Start over" changes nothing.
     func testStartOverWithoutAResetPartDoesNothing() {
         let w = PairingWorld()

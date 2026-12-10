@@ -280,9 +280,12 @@ public final class PairingFlow: @unchecked Sendable {
     /// "unknown" with an attempt) and the probe said `.keyed` (amendment 22 item 1: "Retry" checks that the
     /// key is ours). Allowed while the sync latch is set, which it leaves set (amendment 28 §3.2).
     /// `install_sent_before` is kept (amendment 25). No change without an open wizard in part "reset".
-    public func startOver() throws {
+    /// With `serial`: refused, in the same state update and so without a write, unless the open wizard is
+    /// that ring's (the app's page may be about another ring than the one the state now holds).
+    public func startOver(serial: String? = nil) throws {
         guard !Self.slot.isTaken else { throw GuardError.notAllowed }
         try state.update { s in
+            if let serial, s.wizard?.serial != serial { throw GuardError.notAllowed }
             guard var w = s.wizard, w.part == Self.partReset else { return }
             guard w.installState != .acked, !w.authOk else { throw GuardError.notAllowed }
             let outstanding = (w.installState == .sent || w.installState == .unknown) && w.installAttempts >= 1
