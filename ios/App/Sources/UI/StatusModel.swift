@@ -117,7 +117,9 @@ public enum StatusLines {
             } else {
                 lines.append(StatusLine(.warning, "Your server has no successful backup."))
             }
-            for ring in status.rings where state.rings[ring.serial] != nil && ring.confirmedCopies < 2 {
+            // v3:415: a ring with an entry, or the open wizard's once its key is escrowed (before R12 makes the entry).
+            let escrowed = state.wizard.flatMap { $0.escrowConfirmed ? $0.serial : nil }
+            for ring in status.rings where (state.rings[ring.serial] != nil || ring.serial == escrowed) && ring.confirmedCopies < 2 {
                 lines.append(StatusLine(.warning, "Ring \(ring.serial): fewer than two copies of its key are confirmed (the server's copy verified, your written copy)."))
             }
         }

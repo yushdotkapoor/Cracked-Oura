@@ -233,4 +233,30 @@ final class UIStatusTests: XCTestCase {
         await m.refresh()
         XCTAssertTrue(m.lines.contains { $0.text == "Your server's status could not be read." })
     }
+
+    // MARK: Review item 9
+
+    /// Item 9, v3:415: below two confirmed copies the key warning is shown. An open wizard before R12 (no
+    /// ring entry yet) whose escrow is confirmed has a key on the server: the warning shows for 0 and 1
+    /// copies, and not for 2. (X G-1's rule is the "may hold data" warning of a ring entry: not this state.)
+    func testTheKeyCopyWarningShowsForAnOpenWizardWithItsEscrowConfirmed() {
+        let open = state { s in
+            s.rings = [:]
+            s.wizard = WizardState(serial: serial, part: "reset", keySha256: nil, escrowConfirmed: true,
+                                   offlineCopyConfirmed: true, ownerResetConfirmed: false, peripheralId: nil, hardwareId: nil,
+                                   firmware: nil, bootloader: nil, api: nil, promptSeen: false, probeClass: nil,
+                                   bondProven: false, resetEvidence: nil, installState: .none, installAttempts: 0,
+                                   installAckInferred: false, authOk: false, verifiedReported: false, reconnectOk: false,
+                                   bundlingApproved: false)
+        }
+        for copies in 0 ... 2 {
+            let shown = warnings(open, server: live(copies: copies)).contains { $0.text.contains("fewer than two copies of its key") }
+            XCTAssertEqual(shown, copies < 2, "\(copies) confirmed copies")
+        }
+        // Before the escrow there is no key on the server, and no warning about its copies.
+        var before = open
+        before.wizard?.escrowConfirmed = false
+        XCTAssertFalse(warnings(before, server: live(copies: 0)).contains { $0.text.contains("copies of its key") })
+    }
 }
+
