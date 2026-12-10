@@ -21,12 +21,13 @@ public struct RingRecord: Equatable, Sendable {
 public struct FetchParse: Sendable {
     public var records: [RingRecord]
     public var damaged: Bool
-    /// Records left out of `records` because each was more than 180 days above the record delivered just
-    /// before it. Such a jump no longer damages the fetch (critic-far-future-record-cursor-1): one stored on
-    /// the ring would otherwise damage every fetch from that cursor for good.
-    public var skipped: Int
+    /// Records left out of `records`, in delivery order: each was more than 180 days above every ring_ms the
+    /// fetch delivered before it, or is a delta from such a record. Such
+    /// a jump no longer damages the fetch (critic-far-future-record-cursor-1): one stored on the ring would
+    /// otherwise damage every fetch from that cursor for good.
+    public var skipped: [RingRecord]
 
-    public init(records: [RingRecord], damaged: Bool, skipped: Int = 0) {
+    public init(records: [RingRecord], damaged: Bool, skipped: [RingRecord] = []) {
         self.records = records
         self.damaged = damaged
         self.skipped = skipped
@@ -44,8 +45,8 @@ public struct EnvelopeParser {
     static let deltaLimit: UInt64 = 100_000_000
     /// No `ringMs`, and no sum, may reach 2^53 (G2 rule 6).
     static let ringMsLimit: UInt64 = 1 << 53
-    /// A record more than 180 days above the one delivered before it in the same fetch is skipped (G2 rule 6,
-    /// changed by WP-D from damage to a skip).
+    /// A record more than 180 days above every ring_ms delivered before it in the same fetch is skipped (G2
+    /// rule 6, changed by WP-D from damage to a skip).
     static let maxForwardJumpMs: UInt64 = 15_552_000_000
     static let chunkSubTag: UInt8 = 0x43
     static let minTag: UInt8 = 0x41
@@ -54,8 +55,8 @@ public struct EnvelopeParser {
     private var expected: Int?                 // the length of the envelope being filled
     private var envelope: [UInt8] = []
     private var records: [RingRecord] = []
-    private var lastDeliveredMs: UInt64?       // skipped records included: rule 6 compares with the delivery
-    private var skipped = 0
+    private var skipped: [RingRecord] = []
+    private var highestMs: UInt64?             // skipped records included, so one far-past record hides nothing
     private var damaged = false
 
     public init() {}
@@ -103,6 +104,7 @@ public struct EnvelopeParser {
     private mutating func parseEnvelope() {
         var index = 0
         var previousInEnvelope: UInt64?
+        var previousSkipped = false
         while envelope.count - index >= 3 {
             let ctl = envelope[index]
             let tag = envelope[index + 1]
@@ -116,21 +118,21 @@ public struct EnvelopeParser {
                 return
             }
             var ringMs = value
+            var skip = false
             if let previous = previousInEnvelope, value < Self.deltaLimit {
                 ringMs = previous + value   // both below 2^53, so this cannot overflow
                 guard ringMs < Self.ringMsLimit else {
                     damaged = true
                     return
                 }
+                skip = previousSkipped   // a delta from a skipped record shares its corrupt base
             }
-            if let last = lastDeliveredMs, ringMs > last, ringMs - last > Self.maxForwardJumpMs {
-                skipped += 1
-            } else {
-                records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl,
-                                          body: Array(envelope[(extStart + used) ..< extEnd])))
-            }
-            lastDeliveredMs = ringMs
+            if let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
+            let record = RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(envelope[(extStart + used) ..< extEnd]))
+            if skip { skipped.append(record) } else { records.append(record) }
+            highestMs = max(highestMs ?? 0, ringMs)
             previousInEnvelope = ringMs
+            previousSkipped = skip
             index = extEnd
         }
     }

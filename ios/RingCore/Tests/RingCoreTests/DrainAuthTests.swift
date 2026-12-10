@@ -236,6 +236,19 @@ final class DrainAuthTests: XCTestCase {
         XCTAssertEqual(w.sealedRecords().filter { $0 == RingRecord(ringMs: first.ringMs, tag: first.tag, ctl: 0x11, body: first.body) }.count, 1)
     }
 
+    /// A released frame shorter than the reference's u32 time has no body to compare: never "also fetched", not
+    /// even against a fetched record of its tag with an empty body (WP-D review).
+    func testAShortFlushFrameIsNeverAlsoFetched() {
+        let w = DrainWorld()
+        w.ring.logsClock = { _ in false }
+        w.ring.flushMode = .releasing([[0x61, 0x02, 0x01, 0x02]])
+        let empty = SimRing.Stored(ringMs: 1000, tag: 0x61, uid: 1, body: [])
+        let summary: [UInt8] = [0x2f, 0x0a, 0x42, 1, 0, 100, 0, 0, 0, 0, 0x00, 0x00]
+        w.ring.fetchMode = { _, _ in .notifications(SimRing.chunks([empty], size: 240) + [summary]) }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "flush: 2 released, 0 also fetched"), 1, "two flushes of 1")
+    }
+
     func testFlushSilenceOf6Seconds() {
         let w = DrainWorld()
         w.ring.flushMode = .silence

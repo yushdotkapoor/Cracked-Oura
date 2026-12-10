@@ -297,32 +297,55 @@ final class CodecEnvelopeTests: XCTestCase {
     }
 
     /// WP-D (critic-far-future-record-cursor-1): a jump of more than 180 days skips that record; it no longer
-    /// damages the fetch.
+    /// damages the fetch. The check is against the highest ring_ms the fetch delivered before (skipped ones
+    /// included), and a delta from a skipped record is skipped with it.
     func testAJumpOfMoreThan180DaysIsSkipped() {
         let start: UInt64 = 1_000_000_000
         let jump = start + 15_552_000_001
-        // Across envelopes, against the record delivered just before.
+        // Across envelopes.
         let across = run([chunk(envelope(bundled(varint: leb128(start))) + envelope(bundled(varint: leb128(jump))))])
         XCTAssertFalse(across.damaged)
         XCTAssertEqual(across.records.map(\.ringMs), [start])
-        XCTAssertEqual(across.skipped, 1)
+        XCTAssertEqual(across.skipped.map(\.ringMs), [jump])
         // Inside one envelope, through a delta chain is impossible (deltas are below 10^8), but an absolute
         // value inside the envelope can jump.
         let inside = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump))))])
         XCTAssertEqual(inside.records.map(\.ringMs), [start])
-        XCTAssertEqual(inside.skipped, 1)
-        // The record after a skipped one is checked against it, the record delivered just before: a delta from
-        // it is kept, and so is a step back.
+        XCTAssertEqual(inside.skipped.map(\.ringMs), [jump])
+        // A delta from a skipped record shares its base and is skipped too (this kept jump + 5 before the WP-D
+        // review); a step back below the highest is kept.
         let after = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump))
                                         + bundled(varint: leb128(5)) + bundled(varint: leb128(start + 7))))])
-        XCTAssertEqual(after.records.map(\.ringMs), [start, jump + 5, start + 7])
-        XCTAssertEqual(after.skipped, 1)
+        XCTAssertEqual(after.records.map(\.ringMs), [start, start + 7])
+        XCTAssertEqual(after.skipped.map(\.ringMs), [jump, jump + 5])
         // The first record of a fetch has nothing before it: never skipped.
-        XCTAssertEqual(run([chunk(envelope(bundled(varint: leb128((1 << 53) - 1))))]).skipped, 0)
+        XCTAssertEqual(run([chunk(envelope(bundled(varint: leb128((1 << 53) - 1))))]).skipped, [])
         // Damage still discards everything, skips included.
         let damaged = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump)))), [0x42]])
         XCTAssertTrue(damaged.damaged)
         XCTAssertEqual(damaged.records, [])
+    }
+
+    /// WP-D review (P2): a corrupt far-past record hides nothing after it. Before, the record after it was checked
+    /// against it alone and skipped for good.
+    func testAFarPastRecordDoesNotSkipTheRecordAfterIt() {
+        let base: UInt64 = 200 * 86_400_000   // a counter past 180 days
+        let parse = run([chunk(envelope(bundled(varint: leb128(base))) + envelope(bundled(varint: leb128(5)))
+                               + envelope(bundled(varint: leb128(base + 1_200_000))))])
+        XCTAssertEqual(parse.records.map(\.ringMs), [base, 5, base + 1_200_000])
+        XCTAssertEqual(parse.skipped, [])
+    }
+
+    /// A genuine idle gap of more than 180 days loses the first envelope after it, and only that (accepted cost of
+    /// the WP-D review): the next envelope is checked against the highest delivered, the skipped one included.
+    func testAGenuineIdleGapLosesOnlyItsFirstEnvelope() {
+        let base: UInt64 = 1_000_000_000
+        let woke = base + 181 * 86_400_000
+        let parse = run([chunk(envelope(bundled(varint: leb128(base)))
+                               + envelope(bundled(varint: leb128(woke)) + bundled(varint: leb128(1_200_000)))
+                               + envelope(bundled(varint: leb128(woke + 200_000_000)) + bundled(varint: leb128(1_200_000))))])
+        XCTAssertEqual(parse.records.map(\.ringMs), [base, woke + 200_000_000, woke + 201_200_000])
+        XCTAssertEqual(parse.skipped.map(\.ringMs), [woke, woke + 1_200_000])
     }
 
     func testDamageChunkPayloadWithoutThe43SubTag() {

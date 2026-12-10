@@ -1,6 +1,12 @@
 // WP-D: far-future and corrupt records (audit critic-far-future-record-cursor-1 to -4). A record more than 180
-// days above the one before it is skipped, not damage, after one repeat of its fetch; the anchor never comes
-// from the first record of a fetch; and `ff_at_top` is not learned from a marker that only one fetch delivered.
+// days above every ring_ms its fetch delivered before it is skipped, not damage, after one repeat of its fetch,
+// and so is a delta from it; the anchor never comes from the first record of a fetch, nor from a fetch that
+// skipped; and `ff_at_top` is learned from a marker only one fetch delivered only after that fetch is made again.
+//
+// The vector in testTheReferenceRing5TailIsRejected is the tail of a physical Ring 5 drain from the tests of
+// open_oura (crates/oura-link/src/history.rs, test rejects_cursor_poison_from_physical_ring_5_vector), used here
+// as test data under its licence:
+//     MIT License. Copyright (c) 2026 Thomas Marchand.
 
 import XCTest
 @testable import RingCore
@@ -81,14 +87,14 @@ final class DrainFarFutureTests: XCTestCase {
                 XCTAssertEqual(w.ringState.damagedStreak, 0, label)
                 XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == badUid }, label)
                 XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
-                XCTAssertEqual(w.log.count(containing: "fetch: 1 skipped, more than 180 days above the record before"), 1, label)
+                XCTAssertEqual(w.log.count(containing: "fetch: 1 skipped, more than 180 days above the records before"), 1, label)
                 XCTAssertEqual(w.log.count(containing: "fetch summary n"), 0, "n counts the skipped record: \(label)")
                 XCTAssertTrue(Self.anchors(w).allSatisfy { $0 < badMs }, label)
                 XCTAssertFalse(w.ringState.ownClockMissed, label)
                 // Re-pairing (a ring entry from 0) meets it again, and skips it again.
                 w.setRing { $0.cursorMs = 0; $0.marker = nil }
                 XCTAssertEqual(w.session(), .ok, label)
-                XCTAssertEqual(w.log.count(containing: "fetch: 1 skipped, more than 180 days above the record before"), 2, label)
+                XCTAssertEqual(w.log.count(containing: "fetch: 1 skipped, more than 180 days above the records before"), 2, label)
                 XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == badUid }, label)
                 XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
             }
@@ -103,7 +109,7 @@ final class DrainFarFutureTests: XCTestCase {
         Self.corrupt(ring, fetch: 1, index: 2) { $0 + 200 * 86_400_000 }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(Array(ring.fetchStarts.prefix(2)), [0, 0])
-        XCTAssertEqual(w.log.count(containing: "fetch: 1 more than 180 days above the record before; fetching again"), 1)
+        XCTAssertEqual(w.log.count(containing: "fetch: 1 more than 180 days above the records before; fetching again"), 1)
         XCTAssertEqual(w.log.count(containing: "skipped"), 0)
         XCTAssertEqual(w.sealedRecords().map(\.ringMs), ring.store.map(\.ringMs))
     }
@@ -186,8 +192,10 @@ final class DrainFarFutureTests: XCTestCase {
 
     /// A session with a marker whose last record arrives 1e10 ms (about 116 days) ahead, in transit. Before
     /// WP-D the cursor stayed there: on a ring answering ff, `ff_at_top` was learned from it and the next
-    /// session's clock rule set `own_clock_missed` for good. Now the same session re-reads: the cursor ends on
-    /// the newest true record, no flag is set, and a counter restart later is still found by the clock rule.
+    /// session's clock rule set `own_clock_missed` for good. Now the same session reads again: a ring answering
+    /// ff gets the accepting fetch made once more, which does not deliver that record, so the drain goes back to
+    /// the marker before it; a ring answering 00 rebases as before. Either way the cursor ends on the newest true
+    /// record, no flag is set, and a counter restart later is still found by the clock rule.
     func testACorruptLastRecordUnder180DaysAheadSetsNoFlag() {
         for emptyIsFF in [true, false] {
             let label = "emptyIsFF \(emptyIsFF)"
@@ -206,7 +214,9 @@ final class DrainFarFutureTests: XCTestCase {
             Self.corrupt(ring, fetch: ring.fetchStarts.count + 1, index: nil) { $0 + 10_000_000_000 }
             let lines = w.log.lines.count
             XCTAssertEqual(w.session(), .ok, label)
-            XCTAssertEqual(w.log.lines[lines...].filter { $0.contains("drain: rebase: marker lost") }.count, 1, label)
+            let reread = emptyIsFF ? "drain: ff at the top: the marker's record was not delivered again" : "drain: rebase: marker lost"
+            XCTAssertEqual(w.log.lines[lines...].filter { $0.contains(reread) }.count, 1, label)
+            XCTAssertEqual(w.rebases(in: Array(w.log.lines[lines...])), emptyIsFF ? 0 : 1, label)
             XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, "\(label): the cursor is not past the data")
             XCTAssertFalse(w.ringState.ffAtTop, label)
             XCTAssertFalse(w.ringState.ownClockMissed, label)
@@ -227,6 +237,244 @@ final class DrainFarFutureTests: XCTestCase {
             ring.reboot()
             XCTAssertEqual(w.session(), .ok, label)
             XCTAssertEqual(w.log.count(containing: "rebase: own clock record missing"), 1, label)
+        }
+    }
+    // MARK: the WP-D review: delta chains, far-past records, the repeat, and an [M 7] ring
+
+    /// The reference's physical Ring 5 tail (deciseconds there, ms here): one good record, then six from
+    /// misaligned envelopes. All six are left out: two jumps, then four deltas from the second.
+    func testTheReferenceRing5TailIsRejected() {
+        let ds: [(UInt8, UInt64)] = [(0x7e, 6_906_620), (0xd1, 2_390_248_269), (0x8c, 3_970_646_416), (0x46, 3_970_646_462),
+                                     (0x60, 3_970_646_516), (0x45, 3_970_646_537), (0x61, 3_970_646_538)]
+        let records = ds.enumerated().map { i, r in
+            SimRing.Stored(ringMs: r.1 * 100, tag: r.0, uid: UInt32(i + 1), body: [UInt8(i + 1), 0, 0, 0])
+        }
+        var parser = EnvelopeParser()
+        for chunk in SimRing.chunks(records, size: 240) { parser.push(chunkPayload: Array(chunk[2...])) }
+        let parse = parser.finish()
+        XCTAssertFalse(parse.damaged)
+        XCTAssertEqual(parse.records.map(\.tag), [0x7e])
+        XCTAssertEqual(parse.skipped.map(\.tag), [0xd1, 0x8c, 0x46, 0x60, 0x45, 0x61])
+    }
+
+    /// The review's P6: a far-future delta chain stored at the tail comes back in every fetch. No record of it is
+    /// sealed, and neither the cursor nor an anchor moves to it.
+    func testAStoredFarFutureChainAtTheTailIsNeverSealed() {
+        for logs in [false, true] {
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in logs }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok)
+            w.upload()
+            let base = ring.store.last!.ringMs + 1_000_000_000_000
+            let chain = (0 ..< 3).map { i in
+                SimRing.Stored(ringMs: base + UInt64(i) * 60_000, tag: 0x60, uid: 0x7fff_0000 + UInt32(i),
+                               body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000 + i), count: 4))
+            }
+            let at = ring.store.count
+            ring.fetchMode = { _, start in
+                var store = ring.store
+                store.insert(contentsOf: chain, at: at)
+                return Self.answer(Self.delivered(store, from: start, ring))
+            }
+            for n in 1 ... 3 {
+                w.pass(Self.hour)
+                ring.add(2, step: Self.step)
+                XCTAssertEqual(w.session(), .ok, "logs \(logs), session \(n)")
+                w.upload()
+            }
+            let label = "logs \(logs)"
+            XCTAssertEqual(w.sealedRecords().filter { $0.ringMs >= base }.count, 0, label)
+            XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            XCTAssertTrue(Self.anchors(w).allSatisfy { $0 < base }, "\(label): \(Self.anchors(w))")
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            XCTAssertNil(w.state.drainPause, label)
+        }
+    }
+
+    /// The review's P2: a far-past record (ring_ms 5, the same in every fetch) before a genuine one, on a counter
+    /// past 180 days. Before, the genuine record was checked against 5 alone and skipped for good.
+    func testAFarPastRecordHidesNothingAfterIt() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.add(1, step: 200 * 86_400_000)
+        ring.add(4, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.add(3, step: Self.step)
+        let pastUid = ring.store[ring.store.count - 2].uid
+        ring.fetchMode = { _, start in
+            Self.answer(ring.selected(from: start).map { r in
+                r.uid == pastUid ? SimRing.Stored(ringMs: 5, tag: r.tag, uid: r.uid, body: r.body) : r
+            })
+        }
+        for _ in 1 ... 2 {
+            w.pass(Self.hour)
+            XCTAssertEqual(w.session(), .ok)
+            w.upload()
+        }
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+        XCTAssertEqual(w.log.count(containing: "180 days"), 0)
+        XCTAssertNil(w.state.drainPause)
+    }
+
+    /// A genuine idle gap of more than 180 days, through the drain: the first envelope after it is lost (an
+    /// accepted cost), and only that.
+    func testAGenuineIdleGapLosesOnlyItsFirstEnvelope() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(3, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.add(1, step: 181 * 86_400_000)
+        let lost = ring.store.last!.uid
+        ring.add(3, step: 200_000_000)   // each in an envelope of its own
+        w.pass(Self.hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [lost])
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
+        XCTAssertNil(w.batches().last!.anchor, "no anchor from a fetch that skipped")
+    }
+
+    /// The repeat skips a record the first read did not: that record jumped in transit, so the repeat is damage
+    /// (no seal, no cursor move) and the record is sealed later. Accepting the repeat would lose it for good.
+    func testARecordOnlyTheRepeatSkipsIsNotLost() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.add(3, step: Self.step)
+        let bad = SimRing.Stored(ringMs: ring.store.last!.ringMs + 1_000_000_000_000, tag: 0x60, uid: 0x7fff_0000,
+                                 body: [0xbb] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+        let at = ring.store.count
+        let victim = ring.store[ring.store.count - 2].uid
+        let repeatFetch = ring.fetchStarts.count + 2
+        let stored: (Int, UInt64) -> [SimRing.Stored] = { _, start in
+            var store = ring.store
+            store.insert(bad, at: at)
+            return Self.delivered(store, from: start, ring)
+        }
+        ring.fetchMode = { k, start in
+            Self.answer(stored(k, start).map { r in
+                k == repeatFetch && r.uid == victim ? SimRing.Stored(ringMs: r.ringMs + 200 * 86_400_000, tag: r.tag, uid: r.uid, body: r.body) : r
+            })
+        }
+        let cursor = w.ringState.cursorMs
+        let sealed = w.sealedRecords().count
+        w.pass(Self.hour)
+        XCTAssertEqual(w.session(), .error(reason: "damaged fetch"))
+        XCTAssertEqual(w.ringState.cursorMs, cursor)
+        XCTAssertEqual(w.sealedRecords().count, sealed)
+        XCTAssertEqual(w.ringState.damagedStreak, 1)
+        ring.fetchMode = { k, start in Self.answer(stored(k, start)) }
+        w.pass(Self.hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+        XCTAssertFalse(w.sealedRecords().contains { SimRing.uid(ofBody: $0.body) == bad.uid })
+        XCTAssertEqual(w.ringState.damagedStreak, 0)
+    }
+
+    /// Runs `count` sessions an hour apart, adding `adding` records before each (before the first too when
+    /// `addFirst`): per session the outcome, the fetch count, `ff_at_top` after it, and the FINAL anchor.
+    private static func sessions(_ w: DrainWorld, _ count: Int, adding: Int, addFirst: Bool = false)
+        -> [(outcome: SessionOutcome, fetches: Int, ffAtTop: Bool, anchor: UInt64?)] {
+        (1 ... count).map { n in
+            if n > 1 || addFirst {
+                w.pass(Self.hour)
+                w.ring.add(adding, step: Self.step)
+            }
+            let before = w.ring.fetchStarts.count
+            let outcome = w.session()
+            w.upload()
+            let anchor = (w.batches().last?.anchor?["ring_ms"] as? NSNumber)?.uint64Value
+            return (outcome, w.ring.fetchStarts.count - before, w.ringState.ffAtTop, anchor)
+        }
+    }
+
+    /// The review's P3: an [M 7] ring (ff when no record lies more than 1 s above the start) whose buffer takes
+    /// several fetches. Round 1 of WP-D rebased every session here and never learned the ff. Now: learned in
+    /// session 1, every session ends at FINAL with an anchor, a flat fetch count, and nothing lost.
+    func testAnM7RingWithABufferOfSeveralFetchesLearnsTheTop() {
+        for per in [4096, 4] {
+            for logs in [true, false] {
+                let label = "per \(per), logs \(logs)"
+                let w = DrainWorld()
+                let ring = w.ring
+                ring.perFetch = per
+                ring.logsClock = { _ in logs }
+                ring.add(20, step: Self.step)
+                ring.fetchMode = { _, start in ring.store.contains { $0.ringMs > start + 1000 } ? .normal : .ff }
+                let runs = Self.sessions(w, 6, adding: 3)
+                XCTAssertEqual(runs.map(\.outcome), Array(repeating: .ok, count: 6), label)
+                XCTAssertTrue(runs[0].ffAtTop, label)
+                XCTAssertTrue(runs.allSatisfy { $0.anchor != nil }, "\(label): \(runs.map(\.anchor))")
+                // Flat: never more than the session before after the first, and equal from the third (the second
+                // also reads the own 0x42 records the first left within 1 s of its top; base WP-D does the same).
+                let fetches = runs.map(\.fetches)
+                XCTAssertTrue(zip(fetches.dropFirst(), fetches.dropFirst(2)).allSatisfy { $1 <= $0 }, "\(label): \(fetches)")
+                XCTAssertEqual(Set(fetches.dropFirst(2)).count, 1, "\(label): \(fetches)")
+                XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+                XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+                XCTAssertFalse(w.ringState.replaying, label)
+                XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            }
+        }
+    }
+
+    /// The review's P4: ff to every fetch after the first, from 0 too. Round 1 of WP-D ended with cursor 0, no
+    /// marker and no anchor; now the ff is learned in session 1 as designed.
+    func testARingAnsweringFFEvenFrom0LearnsTheTop() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.ring.logsClock = { _ in false }
+        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        let runs = Self.sessions(w, 3, adding: 0)
+        XCTAssertEqual(runs.map(\.outcome), [.ok, .ok, .ok])
+        XCTAssertTrue(runs[0].ffAtTop)
+        XCTAssertEqual(runs[0].anchor, w.ring.store.last!.ringMs)
+        XCTAssertEqual(runs.map(\.fetches), [5, 3, 3])
+        XCTAssertEqual(w.ringState.cursorMs, w.ring.store.last!.ringMs)
+        XCTAssertFalse(w.ringState.replaying)
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// The review's P8: an [M 7] ring whose session 1 ends after its accepts reached the top (the next fetch is
+    /// never answered). Round 1 of WP-D ended every later session with "marker lost". Now session 2 learns the
+    /// ff, every later session ends at FINAL, the fetch count is flat, and nothing is lost.
+    func testAnM7RingStartingAtTheTopLearnsItNextSession() {
+        for newData in [false, true] {
+            for per in [4096, 4] {
+                let label = "new data \(newData), per \(per)"
+                let w = DrainWorld()
+                let ring = w.ring
+                ring.perFetch = per
+                ring.logsClock = { _ in false }
+                ring.add(10, step: 1_200_000)
+                let m7: (UInt64) -> SimRing.FetchMode = { start in ring.store.contains { $0.ringMs > start + 1000 } ? .normal : .ff }
+                ring.fetchMode = { n, start in n == (per == 4 ? 4 : 2) ? .silence : m7(start) }
+                XCTAssertEqual(w.session(), .error(reason: "fetch timed out"), label)
+                ring.fetchMode = { _, start in m7(start) }
+                w.upload()
+                let runs = Self.sessions(w, 5, adding: newData ? 3 : 0, addFirst: true)   // sessions 2 to 6
+                XCTAssertEqual(runs.map(\.outcome), Array(repeating: .ok, count: 5), label)
+                XCTAssertTrue(runs.first!.ffAtTop, label)
+                if !newData {
+                    // As at base: the re-read after the rebase ends on the session-start marker, which an earlier
+                    // session delivered, so it is confirmed and no fetch is made again.
+                    XCTAssertEqual(runs.first!.fetches, per == 4 ? 9 : 7, label)
+                }
+                XCTAssertEqual(Set(runs.dropFirst().map(\.fetches)).count, 1, "\(label): \(runs.map(\.fetches))")
+                if newData { XCTAssertTrue(runs.dropFirst().allSatisfy { $0.anchor != nil }, "\(label): \(runs.map(\.anchor))") }
+                XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+                XCTAssertFalse(w.ringState.replaying, label)
+                XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+            }
         }
     }
 }

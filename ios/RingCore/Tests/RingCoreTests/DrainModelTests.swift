@@ -60,6 +60,7 @@ final class DrainModelTests: XCTestCase {
         ring.add(rng.chance(20) ? 0 : rng.int(1 ... 200))
 
         var sealedTimes: [UInt32: Int] = [:]
+        var sealedCopies = Set<[UInt64]>()   // (uid, ring_ms) of every record sealed
         var rebooted = false
         var sessionNumber = 0
 
@@ -75,6 +76,7 @@ final class DrainModelTests: XCTestCase {
 
             // One fault for this session, or none.
             var fault = "none"
+            var transitCopy = false
             let fetchesSoFar = ring.fetchStarts.count
             switch rng.int(0 ... 19) {
             case 0: fault = "drop after a write"; ring.dropAfterWrite = ring.writeCalls + rng.int(1 ... 12)
@@ -108,6 +110,7 @@ final class DrainModelTests: XCTestCase {
                 let first = rng.chance(30)
                 let n = fetchesSoFar + rng.int(1 ... 4)
                 fault = "fetch \(n - fetchesSoFar): \(first ? "first" : "last") record +\(shift)"
+                transitCopy = true
                 ring.fetchMode = { k, start in
                     var recs = ring.selected(from: start)
                     guard k == n, !recs.isEmpty else { return .normal }
@@ -154,13 +157,16 @@ final class DrainModelTests: XCTestCase {
             XCTAssertLessThanOrEqual(w.rebases(in: lines), 1, context)
             let replayed = replayingBefore || lines.contains { $0.contains("drain: rebase:") || $0.contains("cursor reset") }
             let batches = w.batches(since: sealedBefore)
-            // By identity: a copy damaged in transit (fault 13) differs from its record in ring_ms only.
+            // Fault 13 only, by identity: a copy damaged in transit differs from its record in ring_ms only.
             var inSession = Set<[UInt64]>()
             for record in batches.flatMap(\.records) {
                 let uid = SimRing.uid(ofBody: record.body)
-                XCTAssertTrue(inSession.insert([UInt64(uid), record.ringMs]).inserted, "a record sealed twice in one session: \(context)")
-                if sealedTimes[uid] != nil && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
+                let copy = [UInt64(uid), record.ringMs]
+                XCTAssertTrue(inSession.insert(transitCopy ? copy : [UInt64(uid)]).inserted, "a record sealed twice in one session: \(context)")
+                let again = transitCopy ? sealedCopies.contains(copy) : sealedTimes[uid] != nil
+                if again && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
                 sealedTimes[uid, default: 0] += 1
+                sealedCopies.insert(copy)
             }
             if case .skipped(let reason) = outcome {
                 // The gate's refusal makes no call (amendment 17 G-5 rule 1); a START row's skip one disconnect.

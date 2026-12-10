@@ -1420,7 +1420,7 @@ final class OSLogTests: XCTestCase {
             "code": (0 ... 255).map(String.init),
             // The drain, the uploader and the bundle import, as they word their outcomes, counts and durations.
             "s.ignored": counts, "s.releasedCount": counts, "s.releasedFetched": counts, "summary.count": counts,
-            "parse.records.count": counts, "parse.skipped": counts, "parse.records.count + parse.skipped": counts,
+            "parse.records.count": counts, "parse.skipped.count": counts, "parse.records.count + parse.skipped.count": counts,
             "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
             "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
             #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
