@@ -47,8 +47,10 @@ DEVICE_NAME = re.compile(r"(\{ platform:iOS,[^}]*?name:)[^,}]*")
 # network "Home") or names a device by ("Jo’s iPhone is busy: …"): redacted everywhere.
 QUOTED_NAME = re.compile(r"\b(?:device|profile|network) \"([^\"<]+)\"", re.I)
 DEVICE_STATE = re.compile(
-    r"\berror: ([^\":<>()]{3,64}?) is (?:not available because|busy: )"
+    r"\berror: ?([^\":<>()]{3,64}?) is (?:not available because|busy: )"
 )
+# A name that is only a product word names no one, and is in every simulator's name.
+PRODUCT_WORDS = {"iphone", "ipad", "mac"}
 # An absolute path (or one under ~) outside the repository; not in a URL.
 ABS_PATH = re.compile(
     r"(?<![\w.~/:\-…])(~?)/(?:[^\s:'\"(),\[\]{}<>]+/)*([^\s:'\"(),\[\]{}<>/]+)"
@@ -132,7 +134,11 @@ class Redactor:
         text = DEVICE_UDID.sub("<udid>", text)
         found = QUOTED_NAME.findall(text) + DEVICE_STATE.findall(text)
         for name in (n.strip() for n in found):
-            if len(name) >= 3 and name not in self.learned:
+            if (
+                len(name) >= 3
+                and name.lower() not in PRODUCT_WORDS
+                and name not in self.learned
+            ):
                 self.learned[name] = word_pattern(name)
         learned = sorted(self.learned.items(), key=lambda kv: -len(kv[0]))
         for word in [p for _, p in learned] + self.words:

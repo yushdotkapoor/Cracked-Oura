@@ -434,6 +434,35 @@ class MacSummaryTests(unittest.TestCase):
         self.assertIn('echo "Summary: $shown/summary.md', "".join(shown))
         self.assertIn("pbcopy < $shown/summary.md", "".join(shown))
 
+    def redactor(self):
+        sys.path.insert(0, HERE)
+        sys.dont_write_bytecode = True
+        try:
+            import mac_summary
+        finally:
+            sys.path.remove(HERE)
+        return mac_summary.Redactor(REPO, HOME, [])
+
+    def test_a_name_that_is_only_a_product_word_is_not_learned(self):
+        redact = self.redactor()  # N1: the simulators' names stay
+        line = 'the currently selected device "iPhone" (identifier x)'
+        self.assertEqual(redact(line), line)
+        self.assertEqual(
+            redact("- device: iPhone 16 (iOS 18.2)"), "- device: iPhone 16 (iOS 18.2)"
+        )
+
+    def test_a_device_named_after_error_without_a_space_is_learned(self):
+        redact = self.redactor()  # N2: xcodebuild's destination form
+        self.assertEqual(
+            redact(
+                "{ platform:iOS, name:Kai’s iPad, "
+                "error:Kai’s iPad is busy: Making Kai’s iPad ready for development }"
+            ),
+            "{ platform:iOS, name:<device>, "
+            "error:<redacted> is busy: Making <redacted> ready for development }",
+        )
+        self.assertEqual(redact("Kai’s iPad was found"), "<redacted> was found")
+
     def test_runs_on_the_command_line_tools_python(self):
         with open(SCRIPT, encoding="utf-8") as f:
             ast.parse(f.read(), feature_version=(3, 9))
