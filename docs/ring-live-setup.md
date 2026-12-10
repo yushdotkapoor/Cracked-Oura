@@ -315,3 +315,10 @@ the ring a new, later start, and `cli ring set-cutover` needs this note to put t
 
 Copy this archive off the machine now ([backup.md](backup.md), step 6). From here on the archives have
 the ring's key and its registration.
+
+Then test a restore of this archive on the Mac, with the key lines: "Test a restore" in
+[backup.md](backup.md). Write down the fingerprint on the `key` line that `ring status` printed above
+(`key             fingerprint <16 hex characters>; …`). **Pass:** `both succeeded`, `ok`, and the Python
+line prints `<SERIAL> <that fingerprint>` (and `show-key`, if you run it, the same fingerprint). If
+`ring_keys.json` is missing, the serial is not printed, or the fingerprint differs, the archives do not
+hold the ring's key: stop and ask.
