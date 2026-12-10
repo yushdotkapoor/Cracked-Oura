@@ -24,8 +24,10 @@ final class UIAppScreensTests: XCTestCase {
         /// The app's notification permission requests (`askPermissions`).
         let permissionAsks = Counter()
 
-        /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed).
+        /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed). `server`:
+        /// the wizard's server in place of the credentials' (AppScreens' `server`).
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
+             server: ServerAPI? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30]))) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
@@ -38,7 +40,7 @@ final class UIAppScreensTests: XCTestCase {
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
                 central: BLECentral(driver: driver), runTime: { {} }))
             screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
-                                 askPermissions: { [permissionAsks] in permissionAsks.add() })
+                                 server: server, askPermissions: { [permissionAsks] in permissionAsks.add() })
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }
@@ -106,6 +108,46 @@ final class UIAppScreensTests: XCTestCase {
         w.services.gate.endSession(serial: "OTHER")
         w.services.links.cancel(serial: serial)
     }
+
+    #if DEBUG   // UIServer and WizardWorld's owner are the debug build's scripted fakes
+    /// WP-P B through the app's wiring: with Parts as AppDelegate builds them (the shipped KEYED_PROBE_REPLY)
+    /// and AppScreens' flow, a fresh serial passes P1-P5 (phone and server) and stops before R1, with no
+    /// Bluetooth connect and no write.
+    func testTheShippedKeyedProbeReplyStopsAFreshWizardBeforeTheReset() async throws {
+        try XCTSkipIf(KEYED_PROBE_REPLY == .refused, "a build that pairs: nothing to stop")
+        let fresh = "RING0009"
+        let server = UIServer(clock: SystemClock())
+        server.rings[fresh] = RingInfo(serial: fresh, state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
+                                       keyEscrowed: false, keyFingerprint: nil, keyVerified: false, confirmedCopies: 0)
+        server.backupLastOkMs = UIAppScreensTests.start
+        let w = try World(server: server)
+        XCTAssertEqual(w.services.parts.keyedProbeReply, KEYED_PROBE_REPLY)
+        let model = w.screens.wizard
+        let run = Task { await model.start(serial: fresh) }
+        var groups: [String] = [], answered: Int?
+        while true {
+            let last = answered
+            await waitUntil("a new question or the run's end") {
+                let page = model.page
+                return page.kind == .question ? page.questionId != last : [.stopped, .latched, .finished].contains(page.kind)
+            }
+            let page = model.page
+            guard page.kind == .question, let step = page.step, [.p1, .p2, .p3, .p4, .p5].contains(step) else { break }
+            if case .keyGroups(let shown) = page.entry { groups = shown }
+            let (action, text) = WizardWorld.defaultAnswer(page, groups: groups) ?? (.yes, "")
+            answered = page.questionId
+            await model.perform(try XCTUnwrap(page.button(action)), text: text)
+        }
+        run.cancel()
+        await run.value
+        XCTAssertEqual(model.page.kind, .stopped)
+        XCTAssertEqual(model.page.step, .r1)
+        XCTAssertEqual(model.page.text, PairingFlow.keyedProbeNotRefusedText)
+        XCTAssertEqual(w.driver.prepares, 1, "P5's page was up")
+        XCTAssertEqual(w.driver.starts.count, 0, "no connect")
+        XCTAssertEqual(w.driver.writes.count, 0, "no write")
+    }
+    #endif
 
     /// The launch finishes an interrupted import with the held bundle; with none interrupted the bundle stays.
     /// A real interrupted import's completion deletes the bundle it holds (review item 13, M21).

@@ -378,9 +378,13 @@ final class PairingRobustnessTests: XCTestCase {
     }
 
     /// The owner approved `2f 02 03 01` at R13, but the ring turned bundling off again before R16 and refused
-    /// its fetch (`2f 02 00 41`): the refusal stores no (WP-P A).
-    private func refusedAfterAnApproval() -> PairingWorld {
+    /// its fetch (`2f 02 00 41`): the refusal stores no (WP-P A). `saveFails`: that save fails (the stored yes
+    /// stays; reviewer item 4).
+    private func refusedAfterAnApproval(saveFails: Bool = false) -> PairingWorld {
         let w = PairingWorld()
+        if saveFails {
+            w.log.onNote = { [unowned w] note in if note.hasPrefix("R16 session:") { w.files.failNextMutation = true } }
+        }
         w.ring.refuseFetchWhileBundlingOff = true
         let recordAtR5 = w.owner.onShow
         var turnedOff = false
@@ -388,25 +392,29 @@ final class PairingRobustnessTests: XCTestCase {
             recordAtR5?(step)
             if step == .r16, !turnedOff { turnedOff = true; w.ring.bundlingOff = true }
         }
-        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: PairingFlow.fetchRefusedText))
+        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: saveFails ? PairingFlow.saveFailedText : PairingFlow.fetchRefusedText))
+        w.log.onNote = nil
         XCTAssertEqual(w.owner.bundlingAsks, [false], "approved at R13")
-        XCTAssertEqual(w.wizard?.bundlingApproved, false, "the refusal stores no")
+        XCTAssertEqual(w.wizard?.bundlingApproved, saveFails, "the refusal stores no, unless that save failed")
         return w
     }
 
     /// "Leave it off" on the page a refused fetch brings sticks: after an R14 stop, Retry asks again, and no
-    /// `2f 02 03 01` goes out without a new yes.
+    /// `2f 02 03 01` goes out without a new yes. Also when the refusal's save failed (reviewer item 4): this
+    /// process still asks, and the no is stored over the old yes.
     func testLeaveItOffAfterARefusedFetchSticksAcrossAnR14Stop() {
-        let w = refusedAfterAnApproval()
-        let from = w.ring.writes.count
-        w.owner.script["approveBundling"] = [.no, .no]
-        w.ring.onWrite = { [unowned ring = w.ring] bytes in if bytes.first == 0x12, bytes.count == 11 { ring.dropLink() } }
-        guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
-        XCTAssertEqual(w.owner.bundlingAsks, [false, true], "the refusal is the reason")
-        guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
-        XCTAssertEqual(w.owner.bundlingAsks, [false, true, false], "asked again")
-        XCTAssertFalse(w.ring.writes.dropFirst(from).contains(Frames.bundlingOn), "no new yes, no 2f 02 03 01")
-        XCTAssertEqual(w.wizard?.bundlingApproved, false)
+        for saveFails in [false, true] {
+            let w = refusedAfterAnApproval(saveFails: saveFails)
+            let from = w.ring.writes.count
+            w.owner.script["approveBundling"] = [.no, .no]
+            w.ring.onWrite = { [unowned ring = w.ring] bytes in if bytes.first == 0x12, bytes.count == 11 { ring.dropLink() } }
+            guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
+            XCTAssertEqual(w.owner.bundlingAsks, [false, true], "\(saveFails): the refusal is the reason")
+            guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
+            XCTAssertEqual(w.owner.bundlingAsks, [false, true, false], "\(saveFails): asked again")
+            XCTAssertFalse(w.ring.writes.dropFirst(from).contains(Frames.bundlingOn), "\(saveFails): no new yes, no 2f 02 03 01")
+            XCTAssertEqual(w.wizard?.bundlingApproved, false, "\(saveFails)")
+        }
     }
 
     /// After a refused fetch and a relaunch (the in-memory reason is gone) the stored no still holds: Retry asks

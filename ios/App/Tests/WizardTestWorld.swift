@@ -106,7 +106,7 @@ final class WizardWorld: @unchecked Sendable {
     let hooks: HookedFiles
     let store: StateStore
     let gate = SessionGate()
-    let keys = MemoryKeys()
+    let keys: KeyStore
     let log = RecordingLog()
     /// The model's own log (not the flows'): `log`, after `ModelLog.hold`.
     let modelLog: ModelLog
@@ -147,7 +147,9 @@ final class WizardWorld: @unchecked Sendable {
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
 
-    init() throws {
+    /// `keys`: the scripted fakes' by default; a test of the shipped store passes a KeychainStore.
+    init(keys: KeyStore = MemoryKeys()) throws {
+        self.keys = keys
         guard SimExecutor.isAvailable else { throw XCTSkip("the wizard's simulation needs TaskExecutor (iOS 18, macOS 15)") }
         PairingFlow.processEnded()   // each world is a new process: no run of an earlier test holds the slot
         root = NSTemporaryDirectory() + "ouraring-wizard-" + UUID().uuidString.lowercased()

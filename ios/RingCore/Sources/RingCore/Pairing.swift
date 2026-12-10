@@ -7,8 +7,9 @@
 // `run` resumes from that state as G1's interruption table says:
 //
 //   P1-P5   the first step whose flag is not set
-//   R1-R4   R1 while `owner_reset_confirmed` is not set; else, while no install of this wizard was sent, the
-//           first of R3 and R4 the owner has not confirmed since R2 (ios-app-flow-2); else R5
+//   R1-R4   R1 while `owner_reset_confirmed` is not set (refused while `KEYED_PROBE_REPLY` is not `.refused`:
+//           a stop before R1, no ring command); else, while no install of this wizard was sent, the first of
+//           R3 and R4 the owner has not confirmed since R2 (ios-app-flow-2); else R5
 //   R5-R8   R5, with `bond_proven`, `probe_class` and `reset_evidence` cleared (a `KEYED` probe is kept: the
 //           wizard then stops without touching the ring until "Start over"; unless an install of this wizard
 //           was sent before, amendment 25: then R6's probe runs again)
@@ -172,12 +173,13 @@ public final class PairingFlow: @unchecked Sendable {
     /// P1 for a ring this phone already holds an entry of (ios-core-state-2).
     static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; the Status tab shows how."
     static let alreadyPairedPendingText = "This phone already holds this ring's pairing, so there is nothing to set up again. Its registration with your server is still pending: the app tried it again just now, and retries it at every launch and after every sync. Check that your server can be reached, then tap Retry."
-    /// The reset part refused while `KEYED_PROBE_REPLY` is `.unknown` (WP-O review).
-    static let keyedProbeNotRefusedText = "This build cannot pair yet: J3 sets this (the J tests, docs/ring-device-tests.md). Until it shows that a ring holding a key refuses the reset check, the app cannot tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept for later."
-    /// The restore refused: the server's copy was never confirmed as the key the ring holds (R11's 409).
-    static let restoreUnverifiedText = "Your server's copy of this ring's key was never confirmed as the key the ring holds, so putting it on this phone could lock the phone out of the ring. Nothing was changed. Keep this ring's entry and the stop as they are; do not clear them."
+    /// The reset part refused while `KEYED_PROBE_REPLY` is not `.refused` (WP-O review; K5 for `.battery`).
+    static let keyedProbeNotRefusedText = "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, docs/ring-device-tests.md) for the app to tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept."
+    /// The restore refused: R11's report failed (any failure), so the server's copy was never confirmed as the
+    /// key the ring holds, and with the key gone `retryPending` cannot confirm it.
+    public static let restoreUnverifiedText = "This ring's key is not put back: your server's copy was never confirmed as the key the ring holds (the phone's report of it did not get through), and with the key gone from this phone that cannot be finished here. Retry and Clear the stop will not bring the key back. Nothing was changed. Keep this ring's entry and your written copy of the key for the recovery planned after the switch-over."
     /// P1 for a ring this phone holds an entry of but not its key (the absent-key latch): the restore's ends.
-    static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. On the Status tab, clear the stop: the ring syncs again at its next connect."
+    public static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. On the Status tab, clear the stop: the ring syncs again at its next connect."
     static let noEscrowToRestoreText = "This phone holds this ring's pairing but not its key, and your server holds no copy of it, so the app cannot put it back. Nothing was changed. No new key can be used: the ring holds the old one."
     /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
     static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on."
@@ -547,7 +549,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// they are. The owner then clears the stop on the Status tab.
     private func restoreKey(_ serial: String) async throws -> Halt {
         try await show(.p2, "Putting the ring's key back on this phone.")
-        // R11's PUT met another key: a restored key's hash would then be posted as verified (retryPending).
+        // R11's report failed (any failure): the key was never confirmed for this ring, and retryPending would
+        // post a restored key's hash as verified.
         if try current(at: .p2).rings[serial]?.verificationPending == true { return stop(.p2, Self.restoreUnverifiedText) }
         let (info, escrowed) = try await ringInfo(serial)
         guard escrowed else { return stop(.p2, Self.noEscrowToRestoreText) }
@@ -579,6 +582,8 @@ public final class PairingFlow: @unchecked Sendable {
     private func storedKey(_ serial: String, at step: PairingStep) throws -> [UInt8]? {
         do {
             return try keys.key(serial: serial)
+        } catch let error as KeyStoreError where error.wrongKeyLength {
+            return nil   // a stored item of another length is no key (ruling E)
         } catch {
             throw stop(step, "The key store on this phone cannot be read now. Unlock the phone and try again.")
         }
@@ -1166,12 +1171,14 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// The owner approves `2f 02 03 01` on a page that names it (G3); the answer is persisted, and only a
-    /// persisted yes skips the page. R16's refused fetch persists no (so the page is asked again, after a
-    /// relaunch too); `fetchRefused` only words the page.
+    /// persisted yes skips the page, never after R16's refused fetch in this process (`fetchRefused`, which
+    /// also words the page). R16's refusal persists no, so a relaunch asks too; if that save failed the yes
+    /// stays, and only a relaunch then skips the page: a residual, as the yes was given in this wizard.
     private func offerBundling(_ serial: String, lostText: String, fetchRefused: Bool) async throws {
-        if try !wizard(serial, at: .r13).bundlingApproved {
+        if try fetchRefused || !wizard(serial, at: .r13).bundlingApproved {
             guard case .yes = await owner.ask(.approveBundling(fetchRefused: fetchRefused)) else {
-                log.note("pairing", "R13 bundling left off by the owner")   // the stored no stays (asked only on a no)
+                log.note("pairing", "R13 bundling left off by the owner")
+                try updateWizard(serial, at: .r13) { $0.bundlingApproved = false }   // a yes left by a failed save goes
                 return
             }
             try updateWizard(serial, at: .r13) { $0.bundlingApproved = true }

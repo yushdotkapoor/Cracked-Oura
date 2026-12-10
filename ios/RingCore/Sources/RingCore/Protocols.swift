@@ -24,6 +24,12 @@ public protocol BluetoothStateError: Error {
     var bluetoothUnavailable: Bool { get }
 }
 
+/// A key store's error for a stored key that is not 16 bytes (the app's `KeychainError.keyLength`). Such an
+/// item is no key: P1 restores over it and the drain latches as for a missing key (WP-P ruling E).
+public protocol KeyStoreError: Error {
+    var wrongKeyLength: Bool { get }
+}
+
 /// One AES-128 block encryption (the app's AESCipher, WP6a).
 public protocol BlockCipher: Sendable {
     func encryptBlock(key: [UInt8], block: [UInt8]) throws -> [UInt8]

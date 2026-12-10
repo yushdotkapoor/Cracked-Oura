@@ -133,6 +133,8 @@ public final class DrainEngine: @unchecked Sendable {
             guard state.rings[serial] != nil else { return await skip("no ring entry") }
             guard let k = try deps.keys.key(serial: serial), k.count == 16 else { return await noKey() }
             key = k
+        } catch let error as KeyStoreError where error.wrongKeyLength {
+            return await noKey()   // a stored item of another length is no key (WP-P ruling E)
         } catch {
             return await skip("state or key unreadable")
         }

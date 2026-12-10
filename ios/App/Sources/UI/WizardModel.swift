@@ -26,7 +26,8 @@
 //   Oura app or Settings (R2-R4): a switch away does not suspend R12's 30 s hold or R16 at once. Auto-lock is
 //   off (`screenOn`) only while a run is in flight at one of those steps, whichever tab is up.
 // - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
-//   sync latch is set they show its reason and offer "Clear the stop" in place of Retry; "Start over" is
+//   sync latch is set they show its reason and offer "Clear the stop" in place of Retry (P1's key restore
+//   keeps Retry too where it can change the outcome: it sends nothing to the ring); "Start over" is
 //   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
 //   latched page in either order with "Clear the stop": a Start over keeps the latch, and the run it leads
 //   to starts once the stop is cleared (A28 §3.2).
@@ -354,8 +355,10 @@ public final class WizardModel: @unchecked Sendable {
         let latched = page.latchReason != nil
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
         // P1's key restore (a P2 stop with no wizard of this ring) sends nothing to the ring, so it keeps Retry
-        // while the latch is set: a mistyped key can be typed again (WP-P C).
-        if latched, case .stopped(.p2, _) = outcome, state?.wizard?.serial != serial {
+        // while the latch is set where Retry can change the outcome (a mistyped key, no server, no escrow yet):
+        // not once the key is back, nor while R11's report is pending (WP-P C).
+        if latched, case .stopped(.p2, let reason) = outcome, state?.wizard?.serial != serial,
+           ![PairingFlow.keyRestoredText, PairingFlow.restoreUnverifiedText].contains(reason) {
             page.buttons.insert(WizardPage.Button(action: .retry, title: "Retry"), at: 0)
         }
         if !startedOver, startOverAllowed(state?.wizard, serial: serial) {

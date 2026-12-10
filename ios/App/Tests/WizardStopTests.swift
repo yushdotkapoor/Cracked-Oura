@@ -665,9 +665,48 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(mistyped.actions, [.retry, .clearStop])
         let restored = w.run(.retry, owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
         XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
+        XCTAssertEqual(restored.actions, [.clearStop], "the key is back: Retry would change nothing")
         XCTAssertEqual(try w.keys.key(serial: w.serial), key)
         XCTAssertNotNil(w.state.syncLatch, "cleared by the owner")
         XCTAssertEqual(w.ring.writes.count, writes, "nothing sent to the ring")
+    }
+
+    /// The restore's stops keep Retry while latched only where Retry can change the outcome (WP-P C): a
+    /// mistyped key, no escrow yet, the server not reached; not once the key is back, nor while R11's report
+    /// is pending.
+    func testOnlyRestoreStopsThatRetryCanChangeKeepRetryWhileLatched() {
+        let latched = AppState(v: 1, rings: [:], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
+                               syncLatch: Pause(reason: DrainEngine.noKeyReason, atMs: 1), uploadPause: nil,
+                               drainPause: nil, wizard: nil)
+        func actions(_ reason: String) -> [WizardPage.Action] {
+            WizardModel.outcomePage(.stopped(at: .p2, reason: reason), serial: "RING0001", lastShown: nil, state: latched).actions
+        }
+        for reason in ["That key is not the one your server holds (its fingerprint differs).",
+                       PairingFlow.noEscrowToRestoreText, "Your server could not be reached."] {
+            XCTAssertEqual(actions(reason), [.retry, .clearStop], reason)
+        }
+        for reason in [PairingFlow.keyRestoredText, PairingFlow.restoreUnverifiedText] {
+            XCTAssertEqual(actions(reason), [.clearStop], reason)
+        }
+    }
+
+    /// Ruling E with the shipped key store: a Keychain item that is not 16 bytes makes KeychainStore throw
+    /// `keyLength`. The drain latches as for no key, and P1 then restores the server's key over the item.
+    func testAKeychainItemOfTheWrongLengthLatchesAndIsRestored() throws {
+        let backend = InMemoryKeychain()
+        let w = try WizardWorld(keys: KeychainStore(backend: backend, random: FixedRandom(output: Array(0x40 ..< 0x50))))
+        XCTAssertEqual(w.run().kind, .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        backend.plant(KeychainItem(service: "ring-key", account: w.serial, data: Array(key.prefix(15))))
+        XCTAssertThrowsError(try w.keys.key(serial: w.serial)) { XCTAssertEqual($0 as? KeychainError, .keyLength) }
+        let engine = w.makeEngine()
+        let done = w.spawn { [serial = w.serial] in _ = await engine.runSession(serial: serial) }
+        XCTAssertTrue(w.drive(until: { done.isSet }), "the session never ended")
+        XCTAssertEqual(w.state.syncLatch?.reason, DrainEngine.noKeyReason)
+        w.tap(.done)
+        let restored = w.run(owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
+        XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
     }
 }
 #endif
