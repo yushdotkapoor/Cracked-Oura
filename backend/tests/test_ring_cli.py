@@ -1380,7 +1380,7 @@ def test_import_retry_refuses_an_address_it_would_leak_credentials_to(kept, caps
 
 
 def _install_unit(home: Path, port: int) -> Path:
-    """The repository's unit template, installed as deploy/update-live.sh installs it, listening on `port`."""
+    """The repository's unit template, installed as the README installs it, listening on `port`."""
     unit = home / ".config" / "systemd" / "user" / "cracked-oura.service"
     unit.parent.mkdir(parents=True)
     template = (REPO_ROOT / "deploy" / "systemd" / "cracked-oura.service").read_text()
@@ -1412,6 +1412,14 @@ def test_import_retry_default_address_follows_the_services_settings(no_address_s
     monkeypatch.setenv("CRACKED_OURA_HOST", "::1")
     assert cli._default_service_url() == ("http://[::1]:27420", "the environment")
     assert cli._service_url("https://oura.example:8443/") == "https://oura.example:8443"
+
+
+def test_import_retry_default_address_takes_the_last_port_line_as_systemd_does(no_address_settings):
+    """Audit gap-g5-2: with two `Environment=CRACKED_OURA_PORT=` lines systemd applies the last, and so must we."""
+    unit = _install_unit(no_address_settings, 27419)
+    two = "\nEnvironment=CRACKED_OURA_PORT=27419\nEnvironment=CRACKED_OURA_PORT=27420\n"
+    unit.write_text(unit.read_text().replace("\nEnvironment=CRACKED_OURA_PORT=27419\n", two))
+    assert cli._default_service_url() == ("http://127.0.0.1:27420", str(unit))
 
 
 def test_import_retry_without_url_reaches_the_service_its_unit_names(served, no_address_settings, capsys,

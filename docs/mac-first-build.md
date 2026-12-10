@@ -28,7 +28,18 @@ should surface every problem at once.
 >   on: its ring data is left out of backups;
 > - **tap Forget This Device for the ring** in iOS Settings > Bluetooth: the phone loses its
 >   bond with a ring that already holds the key, and this build cannot pair it again;
-> - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again.
+> - **reset the iPhone's settings or erase it:** Settings > General > Transfer or Reset iPhone >
+>   Reset > **Reset All Settings** or **Reset Network Settings**, and Transfer or Reset iPhone >
+>   **Erase All Content and Settings**. Each of them drops the phone's Bluetooth pairings, as
+>   Forget This Device does, so the phone loses the ring in the same way. **Never try any of them
+>   on this phone** to see whether the pairing survives: if it does not, there is no way back;
+> - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again;
+> - **give the Oura app Bluetooth access again** (Settings > Privacy & Security > Bluetooth >
+>   **Oura** stays off; on a new install of the Oura app, tap **Don't Allow**): with it, the Oura
+>   app could replace the ring's key with its own.
+>
+> Also don't force-quit the app (swipe it away in the app switcher): that does not lock you out, but
+> iOS stops waking it for the ring, so it stops syncing until you open it again.
 >
 > **What to do instead:** install every new build *over* the app, from Xcode (Run) with the
 > same team and bundle id. An update keeps the app's data and Keychain; so does the yearly
@@ -66,7 +77,9 @@ should surface every problem at once.
     (Before that refusal, Xcode's Run may already have registered `org.crackedoura.ring` as
     an App ID in your team. That is harmless: nothing is installed.)
   - **Settle both before the first install on the phone, then never change them** (see
-    "Keep the app, its team and its bundle id" above).
+    "Keep the app, its team and its bundle id" above). Keep both values in your password
+    manager as well: this gitignored file is their only other copy, and a new Mac or a fresh
+    clone needs exactly these two.
   - The file is gitignored. The script never prints either value, and the summary removes
     them. Xcode reads the file through `ios/Signing.xcconfig`, so `xcodegen generate` keeps
     the team and the bundle id. Do not choose a team in Xcode's Signing & Capabilities; the
@@ -80,11 +93,14 @@ should surface every problem at once.
     the scheme **OuraRing** and your iPhone, and press Run. Xcode renews the profile and
     installs the new build over the app, which keeps its data. If the profile has already
     run out, the app does not start until you do this. Never delete the app to fix a
-    profile.
-- **Optional: the backend's Python, for 4 cross-check tests.** Without it, these tests skip:
-  `CodecWireCrossCheckTests` (1), `UploadWireCrossCheckTests` (1) and
-  `BundleCLICrossCheckTests` (2). They feed what Swift writes to the server's own parser and
-  CLI. The backend needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
+    profile. Note the date of the first install on the phone, and set a reminder for a month
+    before a year has passed.
+- **Optional: the backend's Python, for 5 cross-check tests.** Without it, these tests skip:
+  1 in RingCore, `CodecWireCrossCheckTests` (1), and 4 in the app, `UploadWireCrossCheckTests`
+  (1), `ServerContractCrossCheckTests` (1) and `BundleCLICrossCheckTests` (2). The summary
+  shows them as 1 skip in ringcore-test and 4 in app-test. They feed what Swift writes to the
+  server's own parser and CLI, and what the server answers to Swift's decoder. The backend
+  needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
   From the repository root:
 
       brew install python@3.12
@@ -172,7 +188,8 @@ After `--sim-run` the Simulator already shows the app. To run it again, use eith
 Do not start it by tapping its icon. The icon launches the app without `-scriptedFakes`, and
 that is the live app.
 
-On first launch iOS asks about notifications; either answer is fine. The app has three tabs:
+This build asks for no permission: no notification or Bluetooth prompt appears, not even on
+page 9 (the live app asks for both there, on the wizard's page P5). The app has three tabs:
 **Status**, **Ring** and **Server**.
 
 1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
@@ -221,9 +238,14 @@ Two stops are worth trying in a second run. Launch the app again as above first:
 starts empty.
 
 - **A wrong key on page 8:** the page reads "The key you typed does not match. Write it down
-  again from the start of this step." with **Retry**. Retry shows the key again.
+  again from the start of this step." with **Retry** and **Abandon this pairing**. Retry shows
+  the key again.
 - **Not done on page 11:** the page reads "The ring was not reset. Nothing has been changed."
-  with **Retry** and **Start over**. Retry goes on from R1.
+  with **Retry**, **Start over** and **Abandon this pairing**. Retry goes on from R1.
+
+An earlier version of this section said that iOS asks about notifications at launch and left
+**Abandon this pairing** out of these two stops. The app is right and the old text was wrong:
+neither is a difference to report.
 
 Report the number of the first page that differs, and what you saw there: its text, its
 buttons, or a crash.
@@ -232,8 +254,8 @@ buttons, or a crash.
 
 > **Do not pair the real ring yet.** In the live build, do not tap **Start** on the Ring tab
 > and do not import a pairing bundle. Leave the ring with the Oura app as it is. The device
-> tests have their own plan, [ring-device-tests.md](ring-device-tests.md), and that is where the
-> first real pairing happens.
+> tests have their own plan, [ring-device-tests.md](ring-device-tests.md); they never pair. The
+> first real pairing is the reset day of [ring-live-setup.md](ring-live-setup.md).
 
 Read "Keep the app, its team and its bundle id" at the top first: the first install fixes
 the team and the bundle id for good.
@@ -246,8 +268,11 @@ the team and the bundle id for good.
    **OuraRing** > Signing & Capabilities shows that team and bundle id; do not change them
    there. If it offers **Register Device**, press it: a team's profile only covers the
    devices registered to it.
-3. Run `ios/scripts/mac-check.sh --device`. The `xcode-device` step should pass. If it reports
-   "no devices" or "No profiles", step 2 has not registered the iPhone yet.
+3. Run `ios/scripts/mac-check.sh --device`. The steps `xcode-device` and `xcode-device-jtest`
+   should pass. The second signs the J test build for an iPhone, so it registers the bundle id
+   plus `.jtest` with your team; it installs nothing. If either reports "no devices" or "No
+   profiles", step 2 has not registered the iPhone yet. (A run with `--sim-run --sim-test
+   --device` has 14 steps.)
 4. Pick the scheme **OuraRing (scripted fakes)** and your iPhone, then press Run. If iOS says
    "Untrusted Developer", go to Settings > General > VPN & Device Management, open your
    developer app entry and tap **Trust**. Then go through section 3 on the phone. As in the
@@ -256,11 +281,14 @@ the team and the bundle id for good.
    every build goes over this app (the box at the top).
 5. Pick the scheme **OuraRing** (the live app) and press Run. The Status tab should say "No
    server is set up on this phone. Import a pairing bundle on the Server screen."
-   - **Bluetooth permission:** iOS asks the first time the app starts a Bluetooth connection.
-     In this build that only happens when you tap Start, so no Bluetooth prompt should
-     appear now. If one appears anyway, report it and tap **Don't Allow**. You can allow it
-     later in Settings > Privacy & Security > Bluetooth.
-   - The text of that prompt is "Reads your ring's recorded data.". The device tests answer
-     **Allow**.
+   - **Bluetooth permission:** the live app asks for it on the wizard's page P5, "Ready for
+     reset day. …", before the reset, together with the notifications. Nothing in this step
+     reaches P5, so no Bluetooth prompt should appear now. If one appears anyway, report it
+     and tap **Allow**. At P5, tap **Allow** for both
+     ([ring-live-setup.md](ring-live-setup.md), "Reset day"). If you ever tap **Don't Allow**,
+     turn it on before reset day in Settings > Privacy & Security > Bluetooth > **Ring Sync**:
+     the wizard finds a refusal only at R5, after the ring has been reset.
+   - The text of that prompt is "Reads your ring's recorded data.". The J test build asks
+     with its own text, and the device tests answer **Allow** there too.
 
 Send back the summary of the `--device` run, and one line per step above: what happened.

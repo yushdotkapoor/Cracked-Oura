@@ -1100,7 +1100,7 @@ def _is_loopback(host: str) -> bool:
 
 
 def _unit_file() -> Path:
-    """The systemd user unit that deploy/update-live.sh and the README install."""
+    """The systemd user unit the README installs from deploy/systemd/cracked-oura.service."""
     return Path.home() / ".config" / "systemd" / "user" / "cracked-oura.service"
 
 
@@ -1108,15 +1108,18 @@ def _default_service_url() -> tuple:
     """
     (URL, where it came from): the service's own configured local address. Each of CRACKED_OURA_HOST and
     CRACKED_OURA_PORT comes from this environment when it is set there, else from the unit file's
-    `Environment=` line (read as deploy/update-live.sh reads the port), else api/main.py's default
+    `Environment=` lines (the last one for each name, as systemd applies them), else api/main.py's default
     (127.0.0.1, 8000).
     """
     unit, in_unit = _unit_file(), {}
+    # shortcut: one unquoted assignment per line, no whitespace around the name, no empty `Environment=`
+    # reset and no drop-ins, as the README's unit has; read `systemctl --user show cracked-oura -p
+    # Environment` instead if the unit ever needs more.
     try:
         for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("Environment="):
                 name, _, value = line[len("Environment="):].partition("=")
-                in_unit.setdefault(name, value.strip())  # the first, as update-live.sh's `head -1`
+                in_unit[name] = value.strip()  # a later line overrides an earlier one, in systemd too
     except OSError:  # no unit file: a development server
         pass
 

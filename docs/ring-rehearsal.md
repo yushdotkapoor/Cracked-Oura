@@ -177,11 +177,13 @@ The checks above read the data the pages read. To see the pages themselves:
 2. Set a password for the scratch instance (it prompts):
    `CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli set-password`.
 3. Open `http://127.0.0.1:27537/` on the same machine and log in.
-4. **Today**: it opens on the newest ring day, the date `run` printed. The tiles for HRV, lowest heart rate,
-   total sleep, efficiency and latency have values. Deep sleep, REM, breathing rate, steps and temperature are
-   empty (temperature is filled from the 8th ring night), and so are the three scores.
-5. **Sleep**: the night chart shows the heart-rate and HRV lines and no stage band. The stage card reads
-   "Stages are not available for this night." with the totals it has.
+4. **Today**: it opens on the newest ring day, the date `run` printed. Under "Key metrics" the tiles **HRV**,
+   **Resting HR**, **Total sleep**, **Efficiency** and **Fell asleep in** have values. **Deep sleep**, **REM
+   sleep**, **Temperature**, **Breathing rate** and **Steps** show `–` (Temperature is filled from the 8th ring
+   night), and so do the three scores, **Sleep**, **Readiness** and **Activity**.
+5. **Sleep**: the night chart shows the HR and HRV lines. Its four stage rows (Awake, REM, Light, Deep) are
+   there but empty, with no bars. The "Stages" card reads "Stages are not available for this night." with
+   the totals it has.
 
 ## The re-import check
 
@@ -228,13 +230,14 @@ copies of one prepared directory, killed with SIGKILL: between batches (after ha
 but `schema_meta` and `sqlite_sequence`) with the uninterrupted run, leaving out only the three wall-clock columns
 of `DIGEST_EXCLUDED`.
 
-By hand, prepare once and copy the directory twice **before any server has run on it**, so that all three share
-the ring's start, the export and the tokens:
+By hand, prepare once and copy the directory three times **before any server has run on it**, so that all four
+share the ring's start, the export and the tokens:
 
 ```text
 $PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
 cp -a /tmp/ring-scratch /tmp/ring-scratch-b
 cp -a /tmp/ring-scratch /tmp/ring-scratch-d
+cp -a /tmp/ring-scratch /tmp/ring-scratch-clean     # never started: the source of a fresh copy if a kill lands late
 ```
 
 Run the uninterrupted rehearsal on `/tmp/ring-scratch` as above, and stop its server. Each kill below kills the
@@ -245,7 +248,7 @@ server_pid() { ss -ltnp | grep '127.0.0.1:27537 ' | grep -o 'pid=[0-9]*' | cut -
 kill -9 $(server_pid)
 ```
 
-**Between batches.** The batches all go up in less than a second, too fast to kill by hand. In another terminal,
+**Between batches.** The batches all go up in about a second, too fast to kill by hand. In another terminal,
 start this loop first. It waits until the server has stored the first batch, and then kills the server:
 
 ```text
@@ -256,9 +259,31 @@ sys.exit(0 if c.execute("SELECT COUNT(*) FROM ring_upload_batch").fetchone()[0] 
 ```
 
 Then start a server on `/tmp/ring-scratch-b` (step 3 with that directory) and `run` against it (step 4 with
-`--data-dir /tmp/ring-scratch-b`: `run` refuses a server on another directory). `run` then reports FAIL for the
-batches after the kill and for the checks after them. Start the server again and run `run` again. Every batch
-answers 200 (those stored before the kill as `duplicate`), and every check passes.
+`--data-dir /tmp/ring-scratch-b`). Give `--data-dir` the directory that server runs on. `run` refuses a server
+on a directory whose tokens or ring differ, but the copies here were made from one directory and are still
+equal, so it cannot tell them apart before the uploads: only its check "the uploads are in …" would show the
+mix-up.
+
+The loop kills the server while `run` uploads, and `run` reports FAIL for most checks from there on. **Read its
+line `every batch answers 200 (k of 23)`**, PASS or FAIL: k batches were answered before the kill. At
+`--nights 5`, the default, there are 23 batches: the first 15 are the phone's, the last 8 the second device's.
+
+- **k is 15 or more:** the kill came too late. Every phone batch was stored before it, so the next `run` sends
+  no new phone batch: whether its "status shows pending" passes then depends on timing, and with k = 23 so
+  does "status then shows last_ok". Nor did the kill test what it is for. Start over from a fresh copy. With
+  the loop and the server stopped (the loop ends by itself once it has killed):
+
+  ```text
+  rm -rf /tmp/ring-scratch-b && cp -a /tmp/ring-scratch-clean /tmp/ring-scratch-b
+  ```
+
+  Then start the loop again, then the server and `run`, as above.
+- **k is below 15:** start the server again and run `run` again. Every batch answers 200 (those stored before
+  the kill as `duplicate`), and every check passes. If only "status shows pending" FAILs, a phone batch was
+  stored just before the kill without its answer reaching `run`: start over from a fresh copy as above.
+
+If `run` refuses with `the database of /tmp/ring-scratch-b cannot be read`, the kill interrupted a write and
+no server has run on the directory since: start the server on it first, as above, then run `run`.
 
 **During a decode.** In another terminal, start this loop first. It waits until a decode run has committed
 readings but has not finished, and then kills the server:
@@ -282,10 +307,10 @@ curl -s --noproxy '*' -H "Authorization: Bearer $REHEARSAL_TOKEN" http://127.0.0
     | python3 -c 'import json, sys; print(json.load(sys.stdin)["rings"][0]["decode"]["pending"])'
 ```
 
-**Compare.** Stop the servers and run `prepare` on each of the three directories. Its `ring rows before the
-import` and `all rows before the import` lines must be equal for all three. (Each `prepare` then also does the
-re-import check. Compare before you do the re-import check on any one of them: the re-import changes its export
-rows.)
+**Compare.** Stop the servers and run `prepare` on each of the three directories (not on
+`/tmp/ring-scratch-clean`). Its `ring rows before the import` and `all rows before the import` lines must be
+equal for all three. (Each `prepare` then also does the re-import check. Compare before you do the re-import
+check on any one of them: the re-import changes its export rows.)
 
 ## Not covered here
 

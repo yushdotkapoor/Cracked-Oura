@@ -1575,9 +1575,51 @@ def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_
     for name in (DB_NAME, *LISTED_FILES, "pki/"):
         assert f"| `{name}` |" in table, name
     assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
-    assert "Oura-live" not in text  # the service runs from the main checkout; that plan was dropped
     assert "`KEEP` is optional and defaults to 30" in text
     assert "An empty `KEEP=` also means 30" in text
+
+
+def test_no_doc_or_deploy_file_names_the_dropped_live_checkout():
+    """
+    The service runs from the main checkout. The plan of a separate live checkout (WP0: ~/Oura-live, installed by
+    deploy/update-live.sh, which moved the unit and restarted with no backup) was dropped (audit gap-g1-1).
+    """
+    paths = [REPO / "README.md", *(REPO / "docs").rglob("*"), *(REPO / "deploy").rglob("*")]
+    for path in (p for p in paths if p.is_file()):
+        text = path.read_text(errors="replace")
+        assert "update-live" not in text and "Oura-live" not in text, path
+
+
+def test_the_restore_test_keeps_its_guards_and_shows_the_key_last():
+    """
+    Audit critic-key-1..3, ops-3: without pipefail, `test -s` and "both succeeded", a gpg that cannot decrypt (or
+    bsdtar on the Mac) still ends in "ok"; show-key prints the key in clear, so it comes after everything the owner
+    may send, and before `rm -rf`.
+    """
+    mac = _section(DOCS.read_text(), "## Test a restore (Mac)")
+    for line in ("set -o pipefail\n", 'tar -x -f - -C "$R" && echo "both succeeded"\n',
+                 'test -s "$R/oura_database.db" && sqlite3 "$R/oura_database.db" "pragma integrity_check"\n'):
+        assert line in mac, line
+    assert mac.index("**Pass:**") < mac.index("ring show-key <serial>\n") < mac.index('rm -rf "$R"\n')
+    server = _section(DOCS.read_text(), "## Restore onto the server")
+    assert 'mv "$DATA" "$DATA.failed-$(date +%Y%m%d-%H%M%S)" && mkdir -m 700 "$DATA"' in server
+
+
+MAC_BLOCKS = {  # the first line of every code block the owner runs on the Mac
+    "backup.md": ("brew install gnupg", "( umask 077; gpg --armor --export-secret-keys",
+                  "rm cracked-oura-backup-SECRET", "gpg --armor --export FPR", "rsync -a --ignore-existing",
+                  "set -o pipefail\nR=$(mktemp -d)", 'CRACKED_OURA_DATA_DIR="$R"', 'rm -rf "$R"', "SERVER_DATA="),
+    "ring-live-setup.md": ("mkdir -m 700 ~/oura-bundle",),
+}
+
+
+def test_no_block_run_on_the_mac_has_a_hash():
+    """zsh, the Mac's shell, takes `#` as a command where the owner pastes (INTERACTIVE_COMMENTS is off)."""
+    for name, firsts in MAC_BLOCKS.items():
+        blocks = [b.split("\n", 1)[1] for b in (REPO / "docs" / name).read_text().split("```")[1::2]]
+        for first in firsts:
+            found = [b for b in blocks if b.startswith(first)]
+            assert len(found) == 1 and "#" not in found[0], (name, first, found)
 
 
 def test_docs_say_which_files_in_dest_the_script_ever_deletes():

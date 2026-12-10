@@ -360,6 +360,69 @@ def test_refusals_without_a_scratch_marker_or_on_the_live_path(tmp_path):
     assert out.returncode == 2 and "CRACKED_OURA_API_TOKEN" in out.stderr
 
 
+def test_run_names_a_database_it_cannot_read_instead_of_asking_for_prepare(tmp_path):
+    """
+    Audit gap-g2-4: a server killed while it wrote leaves a hot journal, which `run`'s read-only connection cannot
+    roll back. `run` said "run `prepare` first", which on a prepared copy would import the export again.
+    """
+    home, scratch = tmp_path / "home", tmp_path / "scratch"
+    assert cli(scratch, home, "ring", "init-role", "scratch").returncode == 0
+    db = scratch / "oura_database.db"
+    killed = ("import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('PRAGMA cache_size=1'); "
+              "c.execute('CREATE TABLE ring_device(id)'); c.commit(); c.execute('BEGIN'); "
+              "c.executemany('INSERT INTO ring_device VALUES (?)', [(b'x' * 4000,)] * 200); os.kill(os.getpid(), 9)")
+    assert subprocess.run([sys.executable, "-I", "-c", killed, str(db)]).returncode == -9
+    journal = scratch / "oura_database.db-journal"
+    before = journal.read_bytes()
+    run_args = ("--url", "http://127.0.0.1:1", "--token", "cor1_a", "--second-token", "cor1_b")
+    out = tool(scratch, home, "run", "--data-dir", scratch, *run_args)
+    assert out.returncode == 2 and f"the database of {scratch} cannot be read" in out.stderr, out.stderr
+    assert "prepare" not in out.stderr
+    assert journal.read_bytes() == before  # read-only: the interrupted write is left to the server
+
+    db.unlink()
+    journal.unlink()
+    out = tool(scratch, home, "run", "--data-dir", scratch, *run_args)
+    assert out.returncode == 2 and "run `prepare` first" in out.stderr, out.stderr  # no database: not prepared
+
+
+def test_a_database_that_turns_unreadable_during_the_run_fails_one_check_and_the_run_still_reports(
+        prepared, fakes, monkeypatch, capsys):
+    """Audit gap-g2-4: the kill between batches can leave a hot journal; the killed run must still print RESULT."""
+    home, d, tokens = prepared
+    local = rr.local_view(d)
+    ring = {"serial": rr.SERIAL, "registered_at_ms": local["registered_at_ms"], "records_total": 0,
+            "cutover_utc_ms": local["cutover_utc_ms"], "last_upload": None}
+    server = fakes(lambda h: (200, {}, {"role": "scratch", "rings": []} if h.path.endswith("/status") else ring))
+    views = iter([local])  # the precondition reads D; the read after the uploads finds the hot journal
+
+    def view(directory):
+        for v in views:
+            return v
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(rr, "local_view", view)
+    monkeypatch.setattr(rr, "wait_for_decode", lambda *a: (None, 0.0))
+    monkeypatch.setattr(rr, "_check_pages", lambda *a: None)
+    monkeypatch.setenv(rr.API_TOKEN_ENV, API_TOKEN)
+    code = rr.main(["run", "--data-dir", str(d), "--url", server.url, "--token", tokens[0],
+                    "--second-token", tokens[1]])
+    out = capsys.readouterr().out
+    assert code == 1 and "FAIL  the uploads are in" in out, out
+    assert "its database cannot be read: attempt to write a readonly database" in out and "RESULT:" in out, out
+
+
+def test_the_kill_step_reads_23_batches_with_the_15_phone_batches_first(prepared):
+    """Audit gap-g2-1/2: ring-rehearsal.md's k-of-23 rule rests on this order at the default --nights 5."""
+    synthetic, plan = rr.series(rr.local_view(prepared[1])["cutover_utc_ms"], 5)
+    assert "".join("2" if rr.is_second_device(synthetic, p) else "P" for p in plan) == "P" * 15 + "2" * 8
+    doc = (REPO / "docs" / "ring-rehearsal.md").read_text()
+    for text in ("(k of 23)", "the first 15 are the phone's", "**k is 15 or more:**",
+                 "cp -a /tmp/ring-scratch /tmp/ring-scratch-clean",
+                 "rm -rf /tmp/ring-scratch-b && cp -a /tmp/ring-scratch-clean /tmp/ring-scratch-b"):
+        assert text in doc, text
+
+
 def test_prepare_is_idempotent_and_refuses_a_ring_it_did_not_register(tmp_path):
     home, first = tmp_path / "home", tmp_path / "first"
     assert cli(first, home, "ring", "init-role", "scratch").returncode == 0
