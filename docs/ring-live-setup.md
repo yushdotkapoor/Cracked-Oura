@@ -203,6 +203,10 @@ sudo deploy/remote-access/oura-access.sh install
 CA, the server certificate and `devices.map` (now with the app's certificate) into nginx, writes the
 site from `deploy/remote-access/nginx-site.conf.template`, checks it with `nginx -t` and reloads nginx.
 
+Know its limit: this step runs the checkout's own `oura-access.sh` and template as root, and the service
+runs as your user from that same checkout, so whoever takes over the service can change what this step
+runs; its checks on `pki/` do not prevent that.
+
 ## 8. Check the live nginx site for ring uploads (read-only)
 
 Nothing has sent a real ring upload through nginx yet. The phone's debug upload button (step d of the

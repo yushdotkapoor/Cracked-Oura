@@ -270,9 +270,13 @@ read_settings() {
     local line key value n=0 seen=" " LC_ALL=C
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
-        [[ $line =~ ^(HOST|PORT|BACKEND_PORT)=(.*)$ ]] \
-            || die "$SETTINGS line $n is not HOST=, PORT= or BACKEND_PORT=; refusing to use it"
+        [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || die "$SETTINGS line $n is not KEY=VALUE; refusing to use it"
         key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        # Not NGINX_CONF_DIR, NGINX_SITE, TEMPLATE, OPENSSL, PKI_DIR or any other variable of this script.
+        case $key in
+            HOST | PORT | BACKEND_PORT) ;;
+            *) die "$SETTINGS line $n sets $key, which is not HOST, PORT or BACKEND_PORT; refusing to use it" ;;
+        esac
         [[ $seen != *" $key "* ]] || die "$SETTINGS has $key twice; refusing to use it"
         seen+="$key "
         if [ "$key" = HOST ]; then
@@ -905,22 +909,30 @@ cmd_install() {
     # code, and this command runs as root.
     INSTALL_TMP=$(mktemp -d)
     trap 'rm -rf -- "$INSTALL_TMP"' EXIT
+    # Each file root takes from pki/ is read once, into root's own directory, and only that copy is checked and
+    # installed: a change to pki/ after this is not installed.
+    local name
+    for name in ca.crt server.crt server.key devices.map; do
+        [ ! -L "$PKI_DIR/$name" ] && [ -f "$PKI_DIR/$name" ] \
+            || die "$PKI_DIR/$name is a symbolic link or not a regular file; refusing to install it"
+        cat -- "$PKI_DIR/$name" > "$INSTALL_TMP/$name"
+    done
     # nginx includes devices.map in its configuration, read as root: a line other than the ones add-device and
-    # add-app write could be any directive. The copy checked here is the one installed, so a change to the file
-    # in pki/ after the check is not.
-    cat -- "$DEVICES_MAP" > "$INSTALL_TMP/devices.map"
-    local rc=0
-    LC_ALL=C grep -qvxE '[0-9a-f]{40} 1; # [a-z0-9][a-z0-9-]{0,31}' -- "$INSTALL_TMP/devices.map" || rc=$?
+    # add-app write (or a comment, or a blank line) could be any directive.
+    local bad rc=0
+    bad=$(LC_ALL=C grep -a -m 1 -nvxE '[0-9a-f]{40} 1; # [a-z0-9][a-z0-9-]{0,31}|[[:blank:]]*(#[^[:cntrl:]]*)?' \
+        -- "$INSTALL_TMP/devices.map") || rc=$?
     case $rc in
         1) ;;
-        0) die "$DEVICES_MAP has a line that is not '<fingerprint> 1; # <name>'; refusing to install it" ;;
+        0) die "$DEVICES_MAP line ${bad%%:*} is not '<fingerprint> 1; # <name>', a comment or blank; refusing to install it" ;;
         *) die "could not check $DEVICES_MAP" ;;
     esac
 
     echo "Installing certificates into $NGINX_CONF_DIR..."
     install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
-    install -m 0644 -o root -g root "$PKI_DIR/ca.crt" "$PKI_DIR/server.crt" "$INSTALL_TMP/devices.map" "$NGINX_CONF_DIR/"
-    install -m 0600 -o root -g root "$PKI_DIR/server.key" "$NGINX_CONF_DIR/"
+    install -m 0644 -o root -g root "$INSTALL_TMP/ca.crt" "$INSTALL_TMP/server.crt" "$INSTALL_TMP/devices.map" \
+        "$NGINX_CONF_DIR/"
+    install -m 0600 -o root -g root "$INSTALL_TMP/server.key" "$NGINX_CONF_DIR/"
 
     echo "Writing $NGINX_SITE (port $PORT)..."
     render_site "$PORT" "$NGINX_CONF_DIR" > "$INSTALL_TMP/site"

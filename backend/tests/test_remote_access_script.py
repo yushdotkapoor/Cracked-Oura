@@ -1821,7 +1821,11 @@ def test_install_does_not_run_text_from_the_temporary_directory_name(box):
 
 _REST = f"PORT={PORT}\nBACKEND_PORT=27419\n"
 _NOT_A_HOST = "line 1: HOST is not a hostname (letters, digits, '.' and '-')"
-_NOT_A_LINE = "line 4 is not HOST=, PORT= or BACKEND_PORT="
+_NOT_A_LINE = "line 4 is not KEY=VALUE"
+
+
+def _not_a_setting(key: str) -> str:
+    return f"line 4 sets {key}, which is not HOST, PORT or BACKEND_PORT"
 
 
 @pytest.mark.parametrize("settings, message", [
@@ -1830,26 +1834,31 @@ _NOT_A_LINE = "line 4 is not HOST=, PORT= or BACKEND_PORT="
     (f"HOST={HOST};access_log PWNED\n{_REST}", _NOT_A_HOST),
     (f'HOST="{HOST}"\n{_REST}', _NOT_A_HOST),
     (f"HOST={HOST}\n{_REST}}} server {{ access_log PWNED; }}\n", _NOT_A_LINE),
-    (f"HOST={HOST}\n{_REST}EVIL=1\n", _NOT_A_LINE),
+    (f"HOST={HOST}\n{_REST}EVIL=1\n", _not_a_setting("EVIL")),
+    *[(f"HOST={HOST}\n{_REST}{key}=/tmp/PWNED\n", _not_a_setting(key))
+      for key in ("NGINX_CONF_DIR", "NGINX_SITE", "TEMPLATE", "OPENSSL", "PKI_DIR")],
     (f"HOST={HOST}\nPORT={PORT}x\nBACKEND_PORT=27419\n", "line 2: PORT is not a port number from 1 to 65535"),
     (f"HOST={HOST}\nPORT=70000\nBACKEND_PORT=27419\n", "line 2: PORT is not a port number from 1 to 65535"),
     (f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT=\n", "line 3: BACKEND_PORT is not a port number from 1 to 65535"),
     (f"HOST={HOST}\nPORT={PORT}\n", "has no BACKEND_PORT line"),
     (f"HOST={HOST}\nHOST=other.example.test\n{_REST}", "has HOST twice"),
 ], ids=["command-substitution", "backticks", "semicolon-directive", "quotes", "newline-directive", "unknown-key",
-        "port-not-a-number", "port-too-big", "empty-backend-port", "missing-key", "key-twice"])
+        "nginx-conf-dir", "nginx-site", "template", "openssl", "pki-dir", "port-not-a-number", "port-too-big",
+        "empty-backend-port", "missing-key", "key-twice"])
 def test_install_refuses_an_access_env_it_would_not_have_written(box, settings, message):
     """
     WP-O item 16: access.env was sourced, by `sudo … install` too, and pki/ can be written by the uid that runs
     the backend. It is read as data now: only HOST, PORT and BACKEND_PORT, once each, with values that can hold
-    neither shell code nor nginx syntax. render reads it the same way; the original file installs as before.
+    neither shell code nor nginx syntax; any other key (a path or tool of the script's) is refused by name. Every
+    command reads it so (render here, and `sudo list` as well); the original file installs as before.
     """
     assert box.run("new", "add-device", "mac").returncode == 0
     env = box.pki("new") / "access.env"
     good = env.read_text()
     env.write_text(settings)
     root = box.fake_root()
-    for done in (box.run("new", "install", PATH=root), box.run("new", "render", "1", "/x")):
+    for done in (box.run("new", "install", PATH=root), box.run("new", "list", PATH=root),
+                 box.run("new", "render", "1", "/x")):
         assert (done.returncode, done.stdout) == (1, "")
         assert done.stderr == f"error: {env} {message}; refusing to use it\n"
     # Nothing was installed, nothing was left in TMPDIR, and nothing in the file ran.
@@ -1859,12 +1868,18 @@ def test_install_refuses_an_access_env_it_would_not_have_written(box, settings, 
     assert box.run("new", "install", PATH=root).returncode == 0
 
 
-@pytest.mark.parametrize("line", ["} server { listen 1; access_log PWNED; }", "include /etc/shadow;",
-                                  f"{'a' * 40} 1; # mac; access_log PWNED", f"{'A' * 40} 1; # mac", ""])
+_FP = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("line", ["include /etc/passwd;", "}", f"{_FP} 1; access_log PWNED; # mac",
+                                  "} server { listen 1; access_log PWNED; }", f"{_FP.upper()} 1; # mac",
+                                  "# a note\twith a tab"],
+                         ids=["include", "stray-brace", "semicolon", "server-block", "uppercase", "control-character"])
 def test_install_refuses_a_device_list_with_a_line_it_would_not_have_written(box, line):
     """
-    WP-O item 16: nginx includes devices.map in its configuration, read as root, so a line in it could be any
-    directive. install takes only lines add-device and add-app write, and installs the copy it checked.
+    WP-O item 16: nginx includes devices.map inside its `map` block, read as root, so a line in it could be any
+    directive. install takes only the lines add-device and add-app write, comments and blank lines, names the
+    first other line, and installs the copy it checked.
     """
     assert box.run("new", "add-device", "mac").returncode == 0
     devices = box.pki("new") / "devices.map"
@@ -1873,13 +1888,41 @@ def test_install_refuses_a_device_list_with_a_line_it_would_not_have_written(box
     root = box.fake_root()
     done = box.run("new", "install", PATH=root)
     assert (done.returncode, done.stdout) == (1, "")
-    assert done.stderr == (f"error: {devices} has a line that is not '<fingerprint> 1; # <name>'; "
+    assert done.stderr == (f"error: {devices} line 2 is not '<fingerprint> 1; # <name>', a comment or blank; "
                            "refusing to install it\n")
     assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
-    devices.write_text(good)
+
+
+def test_install_takes_the_lines_add_device_writes_with_comments_and_blank_lines(box):
+    for name in ("mac", "iphone-2"):
+        assert box.run("new", "add-device", name).returncode == 0
+    devices = box.pki("new") / "devices.map"
+    devices.write_text("# devices\n\n" + devices.read_text() + "   \n\t# revoked: ipad\n")
+    done = box.run("new", "install", PATH=box.fake_root())
+    assert done.returncode == 0, done.stderr
+    # Every file root takes from pki/ is installed from the copy it read once into its own directory.
+    log = (box.root / "root-commands.log").read_text().splitlines()
+    copies = log[1].split()[-4:-1] + log[2].split()[-2:-1]
+    for copy, name in zip(copies, ("ca.crt", "server.crt", "devices.map", "server.key")):
+        assert re.fullmatch(re.escape(f"{box.tmp}/tmp.") + r"\w+/" + re.escape(name), copy), copy
+
+
+@pytest.mark.parametrize("name", ["ca.crt", "server.crt", "server.key", "devices.map"])
+def test_install_refuses_a_pki_file_that_is_a_symbolic_link(box, name):
+    # WP-O item 16: root reads these four files at install; a link could point them anywhere.
+    assert box.run("new", "add-device", "mac").returncode == 0
+    path = box.pki("new") / name
+    real = box.root / f"real-{name}"
+    path.rename(real)
+    path.symlink_to(real)
+    root = box.fake_root()
+    done = box.run("new", "install", PATH=root)
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == f"error: {path} is a symbolic link or not a regular file; refusing to install it\n"
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+    path.unlink()
+    real.rename(path)
     assert box.run("new", "install", PATH=root).returncode == 0
-    copy = (box.root / "root-commands.log").read_text().splitlines()[1].split()[-2]
-    assert re.fullmatch(re.escape(f"{box.tmp}/tmp.") + r"\w+/devices\.map", copy), copy
 
 
 # --- State files keep their owner, group and mode -------------------------------------------------
