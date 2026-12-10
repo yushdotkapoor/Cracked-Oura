@@ -297,6 +297,47 @@ final class DrainFarFutureTests: XCTestCase {
         }
     }
 
+    /// The review's P10: one fetch delivers an extra record that is not on the ring, 1e10 ms above its last one.
+    /// The fetch made again does not deliver it, so the drain goes back to the marker before it, and the anchor
+    /// that ACCEPT took from it goes back too. Before, FINAL anchored at the extra record's ring_ms.
+    func testARollbackAlsoTakesBackTheAnchor() {
+        for steady in [false, true] {
+            for learned in [false, true] {
+                let label = "steady \(steady), learned \(learned)"
+                let w = DrainWorld()
+                let ring = w.ring
+                ring.emptyIsFF = true
+                ring.logsClock = { _ in false }
+                ring.add(6, step: Self.step)
+                if steady {
+                    XCTAssertEqual(w.session(), .ok, label)
+                    w.upload()
+                    w.pass(Self.hour)
+                    ring.add(3, step: Self.step)
+                }
+                if learned { w.setRing { $0.ffAtTop = true } }
+                let extraMs = ring.store.last!.ringMs + 10_000_000_000
+                let extra = SimRing.Stored(ringMs: extraMs, tag: 0x60, uid: 0x7ff0_0001,
+                                           body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+                let k = ring.fetchStarts.count + 1
+                ring.fetchMode = { i, start in i == k ? Self.answer(ring.selected(from: start) + [extra]) : .normal }
+                let anchorsBefore = Self.anchors(w)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+                XCTAssertEqual(Self.anchors(w), anchorsBefore, "\(label): no anchor from the ACCEPT that was taken back")
+                XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+                w.pass(Self.hour)
+                ring.add(2, step: Self.step)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+                XCTAssertFalse(Self.anchors(w).contains(extraMs), label)
+                XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            }
+        }
+    }
+
     // MARK: the WP-D review: delta chains, far-past records, the repeat, and an [M 7] ring
 
     /// The reference's physical Ring 5 tail (deciseconds there, ms here): one good record, then six from

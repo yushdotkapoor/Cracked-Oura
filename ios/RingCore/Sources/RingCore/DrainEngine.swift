@@ -242,12 +242,13 @@ public final class DrainEngine: @unchecked Sendable {
         }
     }
 
-    /// A marker one fetch delivered, with that fetch's start and the marker and cursor held before its ACCEPT.
+    /// A marker one fetch delivered, with that fetch's start and the marker, cursor and anchor held before its ACCEPT.
     struct Unconfirmed {
         let key: RecordKey
         let start: UInt64
         let marker: Marker?
         let cursorMs: UInt64
+        let lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
     }
 
     /// A record's identity, (tag, ring_ms, body); `ctl` is not part of it (v3 A1).
@@ -632,10 +633,12 @@ public final class DrainEngine: @unchecked Sendable {
                 }
             } else {
                 // The marker's record was damaged in transit: back to the marker before it, read from this fetch.
+                // The anchor goes back too: that ACCEPT took it from the damaged record.
                 if let end = persist(s, { ring in
                     ring.marker = c.marker
                     ring.cursorMs = c.cursorMs
                 }) { return end }
+                s.lastAccepted = c.lastAccepted
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
             }
         }
@@ -808,7 +811,8 @@ public final class DrainEngine: @unchecked Sendable {
         s.freshAfterEmpty = false
         // An earlier fetch of this session, or of an earlier session, delivered the marker's record too.
         let twice = s.accepted.contains(RecordKey(last)) || s.startMarker.map { position(of: $0, in: [last]) != nil } ?? false
-        s.unconfirmed = twice ? nil : Unconfirmed(key: RecordKey(last), start: start, marker: held.marker, cursorMs: held.cursorMs)
+        s.unconfirmed = twice ? nil : Unconfirmed(key: RecordKey(last), start: start, marker: held.marker, cursorMs: held.cursorMs,
+                                                  lastAccepted: s.lastAccepted)
         for record in new { s.accepted.insert(RecordKey(record)) }
         // The anchor never comes from the first record of a fetch, lone or not: nothing checks its ring_ms
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
