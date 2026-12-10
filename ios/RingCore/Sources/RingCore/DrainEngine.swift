@@ -800,6 +800,9 @@ public final class DrainEngine: @unchecked Sendable {
             // an empty fetch at the top.
             s.freshAfterEmpty = reachedTop
             if summary.bytesLeft > 0 { deps.log.note("drain", "bytes left with nothing delivered") }
+            // Round 4 item 18: a fetch that skipped records need not have ended at the top, so an earlier fetch's
+            // pair (cut at the event cap, perhaps) is no anchor; the next clean session anchors.
+            if skipped { s.lastAccepted = nil }
             return .fresh
         }
         let own = new.filter { isOwnClock($0, s) }
@@ -870,7 +873,7 @@ public final class DrainEngine: @unchecked Sendable {
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
         // may share its corrupt clock. Round 3 item 8: only the session's last accepting fetch gives the anchor, so
         // one that gives none clears an earlier fetch's (cut at the event cap, its last record may lie hours below
-        // its summary time).
+        // its summary time). So does a later fetch with nothing new that skipped (round 4 item 18, above).
         s.lastAccepted = !skipped && (new.count > 1 || new.last != fetched.first) ? (new.last!.ringMs, summaryAtMs) : nil
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1

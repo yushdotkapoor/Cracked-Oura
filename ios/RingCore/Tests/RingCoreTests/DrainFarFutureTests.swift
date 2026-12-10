@@ -375,6 +375,31 @@ final class DrainFarFutureTests: XCTestCase {
         }
     }
 
+    /// Round 4 item 18: the first fetch stops at the event cap (4 records here) right below the first envelope after
+    /// an idle gap of more than 180 days. The next fetch skips that envelope and has nothing new. Before, FINAL sent
+    /// the capped fetch's pair, whose summary time lies the whole gap above its record; now no anchor.
+    func testAnEmptyFetchThatSkippedClearsAnEarlierFetchsAnchor() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.perFetch = 4
+        ring.add(3, step: Self.step)
+        let below = ring.store.last!.ringMs
+        ring.add(1, step: 200 * 86_400_000)
+        ring.add(2, step: 300_000)
+        w.pass(Self.hour)
+        let before = Self.anchors(w)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.log.count(containing: "skipped, more than 180 days above"), 1)
+        XCTAssertEqual(w.log.count(containing: "stopping before"), 0)
+        XCTAssertEqual(w.ringState.cursorMs, below)
+        XCTAssertEqual(Self.anchors(w), before, "no anchor from the capped fetch")
+    }
+
     /// Round 3 item 1 addendum: when the record taken back was its ACCEPT's only new record, that ACCEPT's
     /// evidence goes back too. `accepted_any` and `last_evidence_ms` back, so the 6-hour rule still rebases a
     /// ring quiet for 7 hours; `unreachable_suspected` and `last_new_data_ms` back as they were.
