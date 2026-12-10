@@ -14,6 +14,10 @@
 // the raw scanning BLETransport once the scan has found the ring: that one is then the base of the
 // background's LinkedTransport, and a connect on the raw base skips LinkedTransport's wait for a cleanup
 // (the WP6d reviewer's R13 failure). `RoutedTransport` connects through the LinkedTransport from then on.
+//
+// A ring R5 refused (review item 5): no ring or wizard records it, so `WizardFlow.reusable` is false and the
+// next run gets a new flow that scans again. Accepted limit (PA ruling): that scan may find the same wrong ring,
+// which then stops at R5 again; keeping it out of the scan would need a BLEDriver change.
 
 import Foundation
 import RingCore
