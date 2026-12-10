@@ -413,13 +413,15 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
     if (uploaded === null) {
         facts.push({ id: 'last-upload', label: 'Last upload', value: 'Nothing uploaded yet' });
     } else {
-        const records = finite(up.records);
+        // The newest batch of a sync is usually its empty final one, so a count of 0 would be shown
+        // after every sync: only a count above 0 is shown ("New ring data received" says when data came).
+        const records = count(up.records);
         const device = text(up.device) ?? 'an unnamed device';
         facts.push({
             id: 'last-upload',
             label: 'Last upload',
             value: uploaded,
-            detail: records === null ? `From ${device}` : `${plural(count(records), 'record')} from ${device}`,
+            detail: records > 0 ? `${plural(records, 'record')} from ${device}` : `From ${device}`,
         });
     }
 
@@ -476,12 +478,13 @@ function describeRing(ring: RingObject, nowMs: number): RingView {
     });
     notices.push(...decodeNotices(ring));
 
-    // Stored records and volume
+    // Stored records and volume. records_total counts records stored (new ones); records_24h counts
+    // records received, so a record the phone sent again is counted again.
     facts.push({
         id: 'records',
         label: 'Records stored',
         value: nf.format(count(ring.records_total)),
-        detail: `${nf.format(count(ring.records_24h))} in the last 24 hours`,
+        detail: `${nf.format(count(ring.records_24h))} received in the last 24 hours, repeats included`,
     });
     if (ring.volume_warning === true) {
         notices.push({
