@@ -7,25 +7,28 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
-/// As PausingLog, once `hold()` was called: stops the first "ble ready" note after the background's next
-/// "armed a connect" until `resume` is signalled. `BLETransport.connect()` makes that note after its attempt
-/// is ready and before it returns, so this holds a pending connect that has completed but not yet been seen by
-/// its LinkedTransport. The scan's and the wizard's own connects pass.
+/// As PausingLog, once `hold()` was called: stops the next "ble ready" note made outside a wizard run until
+/// `resume` is signalled. `BLETransport.connect()` makes that note after its attempt is ready and before it
+/// returns, so this holds the background's pending connect that has completed but not yet been seen by its
+/// LinkedTransport. A run's own connects follow its "reset part from" note and precede its "ended:" note,
+/// which comes before the run leaves the gate, so they pass. Not keyed on "armed a connect": the coordinator
+/// notes that after `links.arm` has started the connect, so under load the "ready" can come first.
 final class HoldingLog: Log, @unchecked Sendable {
     let entered = DispatchSemaphore(value: 0)
     let resume = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var holding = false
-    private var armed = false
+    private var inRun = false
     private var lines: [String] = []
     var all: [String] { lock.withLock { lines } }
-    func hold() { lock.withLock { (holding, armed) = (true, false) } }
+    func hold() { lock.withLock { holding = true } }
     func note(_ category: String, _ text: String) {
         let block: Bool = lock.withLock {
             lines.append("\(category): \(text)")
-            if holding, category == "background", text == "armed a connect" { armed = true }
-            guard holding, armed, category == "ble", text == "ready" else { return false }
-            (holding, armed) = (false, false)
+            if category == "pairing", text.hasPrefix("reset part from") { inRun = true }
+            if category == "pairing", text.hasPrefix("ended:") { inRun = false }
+            guard holding, !inRun, category == "ble", text == "ready" else { return false }
+            holding = false
             return true
         }
         if block {
