@@ -177,12 +177,34 @@ fi
 # (the app's live parts are iOS-only: KeychainStore.swift, BundleImport.swift, BLETransport.swift).
 # shellcheck disable=SC2016 # a regex: its $ are literal
 unsafe='_SecItem(Add|CopyMatching|Update|Delete)$|_SecPKCS12Import$|_SecKeychain|_OBJC_CLASS_\$_(CBCentralManager|CBPeripheralManager|UNUserNotificationCenter|BGTaskScheduler)$'
+# Only Mach-O files (thin or fat, by their first bytes): Xcode 26's SwiftPM puts <Name>.dSYM in
+# Contents/MacOS too, whose Info.plist and .yml nm refuses, and whose DWARF copy is not the code.
 guarded_test() (
     cd "$1" || exit 1
-    symbols=$(find .build -path '*.xctest/Contents/MacOS/*' -type f -exec nm -u {} +) || {
-        echo "mac-check: could not list the test binary's symbols (nm); the tests did not run"
+    files=$(find .build -path '*.xctest/Contents/MacOS/*' ! -path '*.dSYM/*' -type f) || {
+        echo "mac-check: could not look for the test binary (find); the tests did not run"
         exit 1
     }
+    symbols=
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        magic=$(od -An -tx1 -N 4 "$f") || {
+            echo "mac-check: could not read $f; the tests did not run"
+            exit 1
+        }
+        case ${magic//[[:space:]]/} in
+        cffaedfe | cefaedfe | feedfacf | feedface | cafebabe | cafebabf) ;;
+        *) continue ;;
+        esac
+        s=$(nm -u "$f") || {
+            echo "mac-check: could not list the test binary's symbols (nm); the tests did not run"
+            exit 1
+        }
+        symbols="$symbols$s
+"
+    done <<EOF
+$files
+EOF
     if [ -z "$symbols" ]; then
         echo "mac-check: no test binary under .build to check; the tests did not run"
         exit 1

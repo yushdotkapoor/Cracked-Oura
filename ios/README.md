@@ -26,6 +26,8 @@ toolchains in `toolchains/`). `swiftly list` shows what is installed,
 `swiftly update` moves to a newer release, and deleting that directory removes
 it all.
 
+`ios/.swift-version` pins everything under `ios/` to the Swift of the owner's Xcode (Xcode 26.6 ships Swift 6.3.3); when the owner's Xcode moves, `swiftly install <its Swift>` and write that version to the file.
+
 swiftly reported that `libcurl4-openssl-dev` is not installed on this server
 (it also names `gnupg2` and `pkg-config`, which Ubuntu 24.04 already provides
 as `gnupg` and `pkgconf`). Building and testing a package that uses

@@ -196,7 +196,8 @@ public final class WizardModel: @unchecked Sendable {
 
     /// The page, its buttons stamped with what it was built from: the epoch, its question and the latch.
     func page(nowMs: UInt64) -> WizardPage {
-        let (running, result, epoch) = lock.withLock { (running, result, epoch) }
+        // `self.`: Swift 6.3 resolves a name in a `let`'s own initializer to that `let`, not the property.
+        let (running, result, epoch) = lock.withLock { (self.running, self.result, self.epoch) }
         var page: WizardPage
         var latch: Pause?
         if running {
@@ -489,9 +490,9 @@ public final class WizardModel: @unchecked Sendable {
         let flow: PairingFlow? = lock.withLock {
             if running { return nil }
             retries += 1
-            if let made = flow { return made.made.flow }
+            if let made = self.flow { return made.made.flow }   // `self.`: see page(nowMs:)
             let made = makeFlow(serial)
-            flow = (serial, made)
+            self.flow = (serial, made)
             return made.flow
         }
         guard let flow else { return log.note("pairing", "wizard: pending retries skipped, a run is in flight") }

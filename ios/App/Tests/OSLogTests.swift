@@ -244,7 +244,7 @@ final class OSLogTests: XCTestCase {
             let words16 = stride(from: 0, to: 16, by: 2).map {
                 String(UInt16(key[$0]) << 8 | UInt16(key[$0 + 1]), radix: 16)
             }
-            let words32 = stride(from: 0, to: 16, by: 4).map { i in
+            let words32 = stride(from: 0, to: 16, by: 4).map { (i: Int) -> String in   // typed: Swift 6.3 times out
                 String(UInt32(key[i]) << 24 | UInt32(key[i + 1]) << 16 | UInt32(key[i + 2]) << 8 | UInt32(key[i + 3]),
                        radix: 16)
             }
