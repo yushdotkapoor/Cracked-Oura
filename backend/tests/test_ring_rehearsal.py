@@ -6,11 +6,13 @@ subprocess gets CRACKED_OURA_DATA_DIR and HOME set explicitly.
 
 The end-to-end test takes about two minutes: the decode loop ticks every 30 s.
 """
+import errno
 import hashlib
 import http.server
 import io
 import json
 import os
+import random
 import secrets
 import shutil
 import socket
@@ -21,6 +23,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Optional, Tuple
 
 import pytest
 
@@ -29,6 +32,7 @@ from backend.src.devtools import ring_rehearsal as rr
 REPO = Path(__file__).resolve().parents[2]
 API_TOKEN = "wp8-test-launch-token"
 DEVICE_TOKENS = (f"cor1_0a1b2c3d_{secrets.token_urlsafe(32)}", f"cor1_4e5f6a7b_{secrets.token_urlsafe(32)}")
+PORTS = range(27500, 27600)
 
 
 def _env(data_dir: Path, home: Path, **extra) -> dict:
@@ -50,14 +54,25 @@ def tool(data_dir: Path, home: Path, *args, api_token: str = API_TOKEN) -> subpr
     return _python("backend.src.devtools.ring_rehearsal", args, data_dir, home, CRACKED_OURA_API_TOKEN=api_token)
 
 
-def free_port() -> int:
-    for port in range(27500, 27600):
-        with socket.socket() as s:
-            try:
+# shortcut: the UDP twin keeps only runs of this file apart; any other process can still take the TCP port before a
+# server binds it, which Server.wait_up refuses loudly. Upgrade by handing the server a bound socket if that bites.
+def reserve_port() -> Tuple[int, socket.socket]:
+    """
+    A port whose TCP port is free now, tried in random order, and the socket that reserves it until it is closed:
+    the port's UDP twin, bound here. Every run of this file skips a port whose twin is bound, so runs in parallel
+    never pick the same port. A process outside these runs can still take the TCP port before a server binds it;
+    Server.wait_up then fails loudly.
+    """
+    for port in random.sample(PORTS, len(PORTS)):
+        twin = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            twin.bind(("127.0.0.1", port))
+            with socket.socket() as s:
                 s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
+        except OSError:
+            twin.close()
+            continue
+        return port, twin
     raise RuntimeError("no free port in 27500-27599")
 
 
@@ -72,7 +87,8 @@ class Server:
 
     def __init__(self, data_dir: Path, home: Path) -> None:
         self.data_dir, self.home = data_dir, home
-        self.port = free_port()
+        self.token = secrets.token_urlsafe(32)  # this server's own launch token: how wait_up knows it is ours
+        self.port, self.reservation = reserve_port()  # held across restarts, until the fixture ends
         self.url = f"http://127.0.0.1:{self.port}"
         self.log = data_dir.parent / f"{data_dir.name}-server.log"
         self.proc = None
@@ -84,22 +100,38 @@ class Server:
         with open(self.log, "a") as log:
             self.proc = subprocess.Popen(
                 [sys.executable, *command], cwd=REPO, stdout=log, stderr=subprocess.STDOUT,
-                env=_env(self.data_dir, self.home, CRACKED_OURA_PORT=str(self.port), CRACKED_OURA_API_TOKEN=API_TOKEN))
+                env=_env(self.data_dir, self.home, CRACKED_OURA_PORT=str(self.port), CRACKED_OURA_API_TOKEN=self.token))
         if wait:
             self.wait_up()
         return self
 
     def wait_up(self) -> None:
+        """
+        Up and ours. The port was free when it was picked, but another process may have bound it before this server
+        did; this server then cannot bind it. So the answer must accept this server's own random token and refuse
+        another, and the process must still run.
+        """
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             assert self.proc.poll() is None, self.log.read_text()[-2000:]
-            try:
-                if rr.Http(self.url).call("GET", "/api/health", API_TOKEN)[0] == 200:
-                    return
-            except OSError:
-                pass
+            accepted = self._accepts(self.token)
+            if accepted is not None:
+                ours = accepted and self._accepts("not-" + self.token) is False and self.proc.poll() is None
+                assert ours, f"port {self.port} answers, but not as this server: another process took it"
+                return
             time.sleep(0.2)
         raise AssertionError("the server did not start")
+
+    def _accepts(self, token: str) -> Optional[bool]:
+        """Whether GET /api/auth/status authenticates this launch token; None while nothing answers."""
+        try:
+            status, body = rr.Http(self.url).call("GET", "/api/auth/status", token)
+        except rr.Refused:  # a redirect, which no server of ours sends
+            return False
+        if status == 0:
+            return None
+        return status == 200 and isinstance(body, dict) and body.get("method") == "token" \
+            and body.get("authenticated") is True
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -125,12 +157,13 @@ def servers():
         if server.proc and server.proc.poll() is None:
             server.proc.kill()
             server.proc.wait(30)
+        server.reservation.close()
 
 
 class FakeServer:
     """An HTTP server in this process on 127.0.0.1 that records every request and answers with answer(handler)."""
 
-    def __init__(self, answer) -> None:
+    def __init__(self, answer, port: Optional[int] = None) -> None:
         self.requests = []
         outer = self
 
@@ -152,7 +185,17 @@ class FakeServer:
             def log_message(self, *args) -> None:
                 pass
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", free_port()), Handler)
+        while True:  # `port`: bind exactly that one, as a foreign server does
+            candidate, reservation = (port, None) if port else reserve_port()
+            try:  # bound here, directly: no other process can take the port after it was picked
+                self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
+                break
+            except OSError as e:
+                if port or e.errno != errno.EADDRINUSE:
+                    raise
+            finally:
+                if reservation:
+                    reservation.close()
         self.url = f"http://127.0.0.1:{self.httpd.server_port}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -165,13 +208,28 @@ class FakeServer:
 def fakes():
     started = []
 
-    def make(answer) -> FakeServer:
-        started.append(FakeServer(answer))
+    def make(answer, port: Optional[int] = None) -> FakeServer:
+        started.append(FakeServer(answer, port))
         return started[-1]
 
     yield make
     for fake in started:
         fake.close()
+
+
+def test_a_server_whose_port_another_process_took_fails_to_start(tmp_path, servers, fakes):
+    """
+    A server's port is free when it is picked, not when the server binds it. A foreign server that takes it in
+    between and answers 200 to anything, as a FakeServer does, makes start() fail; it is never taken for ours.
+    """
+    home, d = tmp_path / "home", tmp_path / "scratch"
+    assert cli(d, home, "ring", "init-role", "scratch").returncode == 0
+    server = servers(d, home)
+    foreign = fakes(lambda h: (200, {}, {"ok": True, "authenticated": True, "method": "token", "role": "scratch"}),
+                    port=server.port)
+    with pytest.raises(AssertionError, match="not as this server: another process took it"):
+        server.start()
+    assert {request[:2] for request in foreign.requests} == {("GET", "/api/auth/status")}  # only the probe
 
 
 @pytest.fixture(scope="module")
@@ -387,20 +445,20 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
     # Bound to --data-dir: a server on a directory prepared on its own reports the same ring values, but does not
     # accept base's device token, so it gets no batch.
     sep = servers(separate, home).start()
-    out = tool(base, home, "run", "--data-dir", base, "--url", sep.url, *run_args)
+    out = tool(base, home, "run", "--data-dir", base, "--url", sep.url, *run_args, api_token=sep.token)
     assert out.returncode == 2 and "does not accept --token (HTTP 401" in out.stderr, out.stdout + out.stderr
     sep.stop()
     assert ring_rows(separate)["ring_upload_batch"] == [] and "/batches" not in sep.log.read_text()
 
     # A byte copy of base passes the binding (it is still scratch), and the run says where the batches went.
     c = servers(copies["copy"], home).start()
-    out = tool(base, home, "run", "--data-dir", base, "--url", c.url, *run_args)
+    out = tool(base, home, "run", "--data-dir", base, "--url", c.url, *run_args, api_token=c.token)
     assert out.returncode == 1 and "RESULT: 12 PASS, 1 FAIL" in out.stdout, out.stdout + out.stderr
     assert f"serves the ring of {base}" in out.stdout and f"FAIL  the uploads are in {base}" in out.stdout
     assert ring_rows(base)["ring_upload_batch"] == []  # base itself is untouched
 
     # The uninterrupted run: the tool itself, every check of step b.
-    out = tool(base, home, "run", "--data-dir", base, "--url", a.url, *run_args)
+    out = tool(base, home, "run", "--data-dir", base, "--url", a.url, *run_args, api_token=a.token)
     assert out.returncode == 0, out.stdout + out.stderr
     assert "RESULT: 13 PASS, 0 FAIL" in out.stdout and "FAIL  " not in out.stdout, out.stdout
     assert "registered by prepare with server clock C = " in out.stdout and "series of 5 nights" in out.stdout
@@ -408,7 +466,7 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
 
     # The copy has diverged now (its own upload times): refused before anything is sent.
     batches = ring_rows(copies["copy"])["ring_upload_batch"]
-    out = tool(base, home, "run", "--data-dir", base, "--url", c.url, *run_args)
+    out = tool(base, home, "run", "--data-dir", base, "--url", c.url, *run_args, api_token=c.token)
     assert out.returncode == 2 and f"does not serve the ring of {base}" in out.stderr, out.stdout + out.stderr
     c.stop()
     assert ring_rows(copies["copy"])["ring_upload_batch"] == batches
@@ -417,7 +475,7 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
     live_dir = tmp_path / "live-role"
     assert cli(live_dir, home, "ring", "init-role", "live").returncode == 0
     live = servers(live_dir, home).start()
-    out = tool(base, home, "run", "--data-dir", base, "--url", live.url, *run_args)
+    out = tool(base, home, "run", "--data-dir", base, "--url", live.url, *run_args, api_token=live.token)
     assert out.returncode == 2 and 'reports role "live", not "scratch"' in out.stderr
     live.stop()
     ring_lines = [line for line in live.log.read_text().splitlines() if "/api/ring/" in line]
@@ -428,7 +486,7 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
     # temperature check can see it, and it does.
     nt = copies["no-temperature"]
     n = servers(nt, home).start(prelude=NO_TEMPERATURE)
-    out = tool(nt, home, "run", "--data-dir", nt, "--url", n.url, *run_args)
+    out = tool(nt, home, "run", "--data-dir", nt, "--url", n.url, *run_args, api_token=n.token)
     n.stop()
     assert out.returncode == 1 and "RESULT: 12 PASS, 1 FAIL" in out.stdout, out.stdout + out.stderr
     assert "FAIL  the ring's temperature readings give a skin temperature for every ring night" in out.stdout
