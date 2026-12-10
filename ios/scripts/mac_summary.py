@@ -14,10 +14,13 @@ import os
 import plistlib
 import re
 import sys
+from urllib.parse import unquote
 
 MAX_ERRORS = 50
 MAX_WARNINGS = 30
 MAX_TESTS = 30
+MAX_CRASHES = 10
+TAIL = 5
 MAX_LINE = 300
 
 UUID = re.compile(
@@ -40,6 +43,12 @@ TEAM_PARENS = re.compile(
 )
 # A physical device's name in xcodebuild's destinations: "{ platform:iOS, name:Jo's }".
 DEVICE_NAME = re.compile(r"(\{ platform:iOS,[^}]*?name:)[^,}]*")
+# Names Xcode quotes (device "Jo’s iPhone", Provisioning profile "Jo Dev", Wi-Fi
+# network "Home") or names a device by ("Jo’s iPhone is busy: …"): redacted everywhere.
+QUOTED_NAME = re.compile(r"\b(?:device|profile|network) \"([^\"<]+)\"", re.I)
+DEVICE_STATE = re.compile(
+    r"\berror: ([^\":<>()]{3,64}?) is (?:not available because|busy: )"
+)
 # An absolute path (or one under ~) outside the repository; not in a URL.
 ABS_PATH = re.compile(
     r"(?<![\w.~/:\-…])(~?)/(?:[^\s:'\"(),\[\]{}<>]+/)*([^\s:'\"(),\[\]{}<>/]+)"
@@ -62,6 +71,7 @@ TEST_ISSUE = re.compile(
 )
 CASE_END = re.compile(r"^Test Case '(?P<test>[^']+)' (?P<how>passed|failed|skipped)")
 CASE_START = re.compile(r"^Test Case '(?P<test>[^']+)' started")
+ALL_TESTS = re.compile(r"^Test Suite '(?:All|Selected) tests' (?:passed|failed)")
 EXECUTED = re.compile(r"^\s*Executed \d+ tests?, with .*$")
 SWIFT_TESTING = re.compile(r"Test run with (?P<n>\d+) tests? .*$")
 FATAL = re.compile(
@@ -98,12 +108,11 @@ class Redactor:
         self.homes = sorted(
             (h.rstrip("/") for h in homes if h and h != "/"), key=len, reverse=True
         )
-        self.words = [
-            re.compile(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", re.I)
-            for w in words
-        ]
+        self.words = [word_pattern(w) for w in words]
+        self.learned = {}  # a name seen in the logs -> its pattern
 
     def __call__(self, text):
+        text = unquote(text)  # %2FUsers%2Fjo, Jo%20Doe
         for repo in self.repos:
             text = text.replace(repo + "/", "")
             text = re.sub(re.escape(repo) + r"(?![\w.-])", ".", text)
@@ -121,9 +130,18 @@ class Redactor:
         text = EMAIL.sub("<email>", text)
         text = UUID.sub("<uuid>", text)
         text = DEVICE_UDID.sub("<udid>", text)
-        for word in self.words:
+        found = QUOTED_NAME.findall(text) + DEVICE_STATE.findall(text)
+        for name in (n.strip() for n in found):
+            if len(name) >= 3 and name not in self.learned:
+                self.learned[name] = word_pattern(name)
+        learned = sorted(self.learned.items(), key=lambda kv: -len(kv[0]))
+        for word in [p for _, p in learned] + self.words:
             text = word.sub("<redacted>", text)
         return text
+
+
+def word_pattern(word):
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(word) + r"(?![A-Za-z0-9])", re.I)
 
 
 def reduce_path(m):
@@ -172,6 +190,7 @@ class Run:
         self.failed = []  # (step, name, loc, msg)
         self.crashes = []  # (step, text)
         self.failing_commands = {}  # step -> [lines]
+        self.tails = {}  # step -> its log's last non-empty lines
 
     def note(self, kind, text, step):
         key = (kind, short(text))
@@ -183,7 +202,10 @@ class Run:
 
     def scan(self, step, path):
         lines = [self.redact(line) for line in read_lines(path)]
+        self.tails[step] = [short(line) for line in lines if line.strip()][-TAIL:]
         totals = None
+        all_done = False  # the next totals line is the whole run's
+        executed = False
         started = None
         failed_here = set()
         issues = set()
@@ -244,8 +266,13 @@ class Run:
                     failed_here.add(test_name(m.group("test")))
                 started = None
                 continue
+            if ALL_TESTS.match(stripped):
+                all_done = True
+                continue
             if EXECUTED.match(text):
-                totals = stripped
+                executed = True
+                if all_done:
+                    totals = stripped
                 continue
             m = SWIFT_TESTING.search(stripped)
             if m and m.group("n") != "0":
@@ -256,7 +283,9 @@ class Run:
                 self.crashes.append((step, short(stripped)))
         if totals:
             self.tests.append((step, totals))
-        elif started:
+        elif executed:
+            self.tests.append((step, "no totals for 'All tests' (stopped early?)"))
+        if started:
             self.crashes.append(
                 (step, "ended inside " + test_name(started) + " (crash or hang?)")
             )
@@ -414,15 +443,17 @@ def summarize(results, repo):
             else ""
         )
         out.append("- {} ({}): {}{}".format(why, len(unique), ", ".join(listed), more))
-    out += ["", "### Failing ({})".format(len(run.failed)), ""]
+    out += ["", "### Failing ({})".format(len(run.failed) + len(run.crashes)), ""]
     if not run.failed and not run.crashes:
         out.append("- none")
     for step, name, loc, msg in run.failed[:MAX_TESTS]:
         out.append("- {} [{}] {}{}".format(name, step, loc + ": " if loc else "", msg))
     if len(run.failed) > MAX_TESTS:
         out.append("- … and {} more".format(len(run.failed) - MAX_TESTS))
-    for step, text in run.crashes[:10]:
+    for step, text in run.crashes[:MAX_CRASHES]:
         out.append("- crash [{}]: {}".format(step, text))
+    if len(run.crashes) > MAX_CRASHES:
+        out.append("- … and {} more crashes".format(len(run.crashes) - MAX_CRASHES))
 
     for kind, cap, title in (
         ("error", MAX_ERRORS, "Errors"),
@@ -441,6 +472,22 @@ def summarize(results, repo):
                 out.append("- [{}] {}".format(step, line))
             if len(lines) > 8:
                 out.append("- [{}] … and {} more".format(step, len(lines) - 8))
+
+    # A failed step that left no error line (XcodeGen's "Spec validation error: …",
+    # simctl's "Unable to boot …"): its log's last lines say why.
+    explained = {s for key, ss in run.diags.items() if key[0] == "error" for s in ss}
+    explained |= {f[0] for f in run.failed} | {c[0] for c in run.crashes}
+    explained |= set(run.failing_commands)
+    quiet = [
+        row[0]
+        for row in steps
+        if len(row) > 1 and row[1] not in ("0", "skipped") and row[0] not in explained
+    ]
+    if quiet:
+        out += ["", "## Failed steps without an error line: their logs' last lines"]
+        for step in quiet:
+            tail = run.tails.get(step) or ["(the log is empty)"]
+            out += ["", "- " + step + ":", "```"] + tail + ["```"]
 
     settings = settings_lines(os.path.join(results, "xcode-settings.log"))
     if settings:

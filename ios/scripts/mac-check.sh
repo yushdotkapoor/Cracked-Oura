@@ -40,6 +40,8 @@ ios=$repo/ios
 sha=$(git -C "$repo" rev-parse --short=12 HEAD) || exit 1
 out=$ios/mac-results/$sha
 summary=$out/summary.md
+# What the terminal shows: relative to the repository, as the path holds the user name.
+shown=ios/mac-results/$sha
 
 if [ "$save" = 1 ]; then
     if [ ! -f "$summary" ]; then
@@ -286,15 +288,15 @@ secrets() {
 
 info sha "$sha"
 MAC_CHECK_SECRETS=$(secrets 2>/dev/null) python3 -I "$here/mac_summary.py" "$out" "$repo" || {
-    echo "mac-check: the summary could not be written; the logs are in $out" >&2
+    echo "mac-check: the summary could not be written; the logs are in $shown" >&2
     exit 1
 }
 
 failed=$(awk -F '\t' '$2 != "0" && $2 != "skipped"' "$out/steps.tsv" | wc -l | tr -d ' ')
 echo
-echo "Summary: $summary ($(wc -l <"$summary" | tr -d ' ') lines; $failed failed steps)"
+echo "Summary: $shown/summary.md ($(wc -l <"$summary" | tr -d ' ') lines; $failed failed steps)"
 echo "Send it back in one of two ways:"
-echo "  1. paste it into the chat:   pbcopy < \"$summary\""
+echo "  1. paste it into the chat, from the repository root:   pbcopy < $shown/summary.md"
 echo "  2. ios/scripts/mac-check.sh --save-summary, then commit ios/mac-summaries/$sha.md"
 echo "The repository is PUBLIC: read the summary before you paste or commit it."
 [ "$failed" = 0 ]

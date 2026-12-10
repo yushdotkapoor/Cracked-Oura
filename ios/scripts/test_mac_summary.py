@@ -80,6 +80,7 @@ in 31.521 (31.600) seconds
     "app-test.log": f"""\
 {REPO}/ios/App/Tests/UploadWireCrossCheckTests.swift:23: \
 UploadWireCrossCheckTests.testUploads : Test skipped - {NO_PYTHON}
+Test Suite 'All tests' passed at 2026-12-09 10:01:00.000.
 \t Executed 362 tests, with 1 test skipped and 0 failures (0 unexpected) \
 in 30.684 (30.684) seconds
 """,
@@ -151,6 +152,52 @@ INFO = [
     ("note", f"the tree of {FULL_NAME} on {HOST} has local changes"),
     ("sha", "924c0ee1a2b3"),
 ]
+
+# The review of fe37d36's inputs (its attack.py and caps.py), with this file's names.
+NICK_DEVICE = "Jay’s iPhone"  # not built from the full name
+REVIEW_LOGS = {
+    "app-build.log": """\
+warning: module cache at %2FUsers%2Fjdoe-fake%2FLibrary%2FCaches is stale
+warning: Jane%20Quinn%20Doe is not a valid package owner
+""",
+    "app-test.log": """\
+Test Suite 'All tests' started at 2026-12-09 10:00:00.000.
+Test Suite 'AlphaTests' started at 2026-12-09 10:00:00.000.
+Test Case '-[OuraRingTests.AlphaTests testOne]' started.
+Test Case '-[OuraRingTests.AlphaTests testOne]' passed (0.001 seconds).
+Test Suite 'AlphaTests' passed at 2026-12-09 10:00:00.002.
+\t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
+Test Suite 'BetaTests' started at 2026-12-09 10:00:00.002.
+Test Case '-[OuraRingTests.BetaTests testCrashes]' started.
+""",
+    "xcode-device.log": f"""\
+error: Provisioning profile "iOS Team Provisioning Profile: org.crackedoura.ring" \
+doesn't include the currently selected device "{NICK_DEVICE}" \
+(identifier {DEVICE_UDID}).
+error: Provisioning profile "Jay Dev Profile" doesn't include signing certificate \
+"Apple Development: {FULL_NAME} (7K3M9P2QXR)".
+error: {NICK_DEVICE} is not available because it is unpaired. Pair with the device.
+error: Jay's iPad is busy: Making Jay's iPad ready for development \
+(connected via Wi-Fi network "Quinn-Doe-5G")
+""",
+    "sim-run.log": """\
+Waiting on <private>...
+An error was encountered processing the command \
+(domain=com.apple.CoreSimulator.SimError, code=405):
+Unable to boot device in current state: Booted
+An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):
+Failed to install the requested application
+The bundle identifier of the application could not be determined.
+Ensure that the application's Info.plist contains a value for CFBundleIdentifier.
+""",
+    "xcodegen.log": f"""\
+Loaded project:
+  Name: OuraRing
+Spec validation error: Target "OuraRing" has a missing source directory \
+"{REPO}/ios/App/Sourcez"
+""",
+}
+REVIEW_STEPS = [(name[: -len(".log")], "1", "3") for name in REVIEW_LOGS]
 
 
 def summarize(results, logs, steps, info):
@@ -295,6 +342,97 @@ class MacSummaryTests(unittest.TestCase):
             redact(f"{REPO}-old/a.swift and {REPO} and https://github.com/x/y"),
             "~/…/a.swift and . and https://github.com/x/y",
         )  # a sibling, under HOME
+
+    def review_summary(self):
+        with tempfile.TemporaryDirectory() as results:
+            return summarize(results, REVIEW_LOGS, REVIEW_STEPS, [("sha", "x")])
+
+    def test_a_failed_step_without_an_error_line_shows_its_last_lines(self):
+        summary = self.review_summary()
+        for line in [
+            "- xcodegen:",
+            'Spec validation error: Target "OuraRing" has a missing source directory '
+            '"ios/App/Sourcez"',
+            "- sim-run:",
+            "Unable to boot device in current state: Booted",
+            "Failed to install the requested application",
+        ]:
+            self.assertIn(line, summary)
+        self.assertNotIn("Waiting on", summary)  # 5 lines only
+        self.assertNotIn("- xcode-device:", summary)  # it has error lines
+        self.assertIn("- sim-run:\n```\n(the log is empty)\n```", self.summary)
+
+    def test_a_crash_after_a_finished_suite_is_reported(self):
+        summary = self.review_summary()
+        self.assertIn(
+            "crash [app-test]: ended inside BetaTests.testCrashes (crash or hang?)",
+            summary,
+        )
+        self.assertIn("app-test: no totals for 'All tests'", summary)
+        self.assertNotIn("Executed 1 test", summary)  # AlphaTests' alone
+
+    def test_crashes_are_counted_and_capped(self):
+        log = []
+        for n in range(40):
+            log.append(
+                f"{REPO}/ios/App/Tests/T.swift:{n}: error: -[OuraRingTests.T test{n}] "
+                ": XCTAssertTrue failed"
+            )
+            log.append(
+                f"Test Case '-[OuraRingTests.T test{n}]' failed (0.001 seconds)."
+            )
+        log += [f"Fatal error: crash number {n}" for n in range(15)]
+        with tempfile.TemporaryDirectory() as results:
+            summary = summarize(
+                results,
+                {"app-test.log": "\n".join(log) + "\n"},
+                [("app-test", "1", "9")],
+                [("sha", "x")],
+            )
+        self.assertIn("### Failing (55)", summary)
+        self.assertEqual(summary.count("- crash [app-test]"), 10)
+        self.assertIn("- … and 5 more crashes", summary)
+
+    def test_percent_encoded_names_are_redacted(self):
+        summary = self.review_summary()
+        self.assertIn("warning: module cache at ~/…/Caches is stale", summary)
+        self.assertIn("warning: <redacted> is not a valid package owner", summary)
+        self.assertNotIn("jdoe-fake", summary)
+        self.assertNotIn("Quinn", summary)
+
+    def test_quoted_and_named_devices_and_profiles_are_redacted(self):
+        summary = self.review_summary()
+        for leak in [
+            NICK_DEVICE,
+            "Jay's iPad",
+            "Jay Dev Profile",
+            "Quinn-Doe-5G",
+            "Jay",
+        ]:
+            self.assertNotIn(leak, summary)
+        for line in [
+            'currently selected device "<redacted>" (identifier <udid>)',
+            'error: Provisioning profile "<redacted>" doesn\'t include signing',
+            "error: <redacted> is not available because it is unpaired",
+            "error: <redacted> is busy: Making <redacted> ready for development",
+            'Wi-Fi network "<redacted>"',
+            # Xcode's own profile name stays (its bundle id is public).
+            'Provisioning profile "iOS Team Provisioning Profile: <profile>"',
+        ]:
+            self.assertIn(line, summary)
+
+    def test_the_terminal_shows_paths_relative_to_the_repository(self):
+        with open(os.path.join(HERE, "mac-check.sh"), encoding="utf-8") as f:
+            # What echo prints (not into a file), without its $(…) substitutions.
+            shown = [
+                re.sub(r"\$\([^)]*\)", "", ln)
+                for ln in f
+                if re.match(r"\s*echo\b", ln) and ">>" not in ln
+            ]
+        absolute = re.compile(r"\$\{?(summary|out|ios|repo|here|dd|app)\b")
+        self.assertEqual([ln for ln in shown if absolute.search(ln)], [])
+        self.assertIn('echo "Summary: $shown/summary.md', "".join(shown))
+        self.assertIn("pbcopy < $shown/summary.md", "".join(shown))
 
     def test_runs_on_the_command_line_tools_python(self):
         with open(SCRIPT, encoding="utf-8") as f:

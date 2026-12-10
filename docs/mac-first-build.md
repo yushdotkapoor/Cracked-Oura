@@ -31,6 +31,7 @@ should surface every problem at once.
   `CodecWireCrossCheckTests` (1), `UploadWireCrossCheckTests` (1) and
   `BundleCLICrossCheckTests` (2). They feed what Swift writes to the server's own parser and
   CLI. The backend needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
+  From the repository root:
 
       brew install python@3.12
       python3.12 -m venv backend/venv
@@ -40,11 +41,13 @@ should surface every problem at once.
 
 ## 2. Run the check, send back the summary
 
+From the repository root:
+
     git pull
     ios/scripts/mac-check.sh --sim-run            # add --device once ios/Local.env exists
 
 It takes a while: two SwiftPM test runs and four Xcode builds. Every step runs even when an
-earlier one failed. You can run it from any directory.
+earlier one failed. The script itself works from any directory.
 
 | step | what it does |
 |---|---|
@@ -98,7 +101,7 @@ On first launch iOS asks about notifications; either answer is fine. The app has
    to do here.
 3. **Ring:** shows a "Ring serial" field and **Start**. Type `RING0001` and tap **Start**.
 
-Pages 4 to 23 follow, one by one. A page without buttons shows a spinner and moves on by
+Pages 4 to 24 follow, one by one. A page without buttons shows a spinner and moves on by
 itself.
 
 | # | step | the page shows | tap |
