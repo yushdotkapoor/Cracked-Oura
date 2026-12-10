@@ -1,5 +1,5 @@
 // The WP6d reviewer's regression test (testR13DoesNotShowConnectionFailureFromBackgroundCleanup), copied
-// from /tmp/rev-wp6d-delta-tools/DeltaPairingIntegrationTests.swift; main's names needed no change.
+// from the reviewer's own DeltaPairingIntegrationTests.swift; main's names needed no change.
 
 import Foundation
 import XCTest

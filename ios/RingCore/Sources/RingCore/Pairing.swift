@@ -48,7 +48,7 @@
 //
 // The wizard holds the ring's connection from the first of these scopes it opens in a run (R5, or the
 // resumed step) to the hand-over before R16 (amendment 17 G-5 rule 6). Meanwhile `gate.pairingSerial` names
-// the ring (set through `setPairingSerial(_:)` on the app's executor, T G-5 rules 6 and 10, amendment 23 §4
+// the ring (set through `setPairingSerial(_:)` and the `onAppExecutor` hop, T G-5 rules 6 and 10, amendment 23 §4
 // point 4), so that the app does not cancel the wizard's link after a skipped background session (rule 4);
 // it is nil from the hand-over on and after every exit. An exit while the wizard holds the connection leaves
 // exactly one `transport.disconnect()` after the last connect or page: the end of the scope it leaves, or of a
@@ -229,7 +229,10 @@ public final class PairingFlow: @unchecked Sendable {
     /// no `disconnect()` of its own (rule 6: exactly one after the last connect or page).
     private var closedSincePage = false
     /// T G-5 rule 10: runs its argument on the app's serial executor (the one of rules 3, 4 and 5) and returns
-    /// once it ran. `pairingSerial` is set only through it.
+    /// once it ran. `pairingSerial` is set only through it. The app passes none, so the set runs in place
+    /// (audit gap-g4-5), which is safe: rules 4 and 5 act only through `LinkedTransport.cancelArmed()`, which
+    /// leaves a link the wizard's `connect()` took, so a stale read ends only a link nobody took, as a step
+    /// just before the hop could.
     private let onAppExecutor: AppExecutorHop
 
     /// Runs a closure on the app's serial executor of G-5 rules 3, 4 and 5 and returns once it ran (T rule 10).
@@ -1690,7 +1693,7 @@ public final class PairingFlow: @unchecked Sendable {
         await setPairingSerial(nil)
     }
 
-    /// `gate.setPairingSerial(_:)` (T G-5 rule 6 as amendment 23 §4 point 4 names it), on the app's executor
+    /// `gate.setPairingSerial(_:)` (T G-5 rule 6 as amendment 23 §4 point 4 names it), through `onAppExecutor`
     /// (T rule 10).
     private func setPairingSerial(_ serial: String?) async {
         let gate = self.gate

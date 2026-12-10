@@ -203,7 +203,11 @@ sudo deploy/remote-access/oura-access.sh install
 CA, the server certificate and `devices.map` (now with the app's certificate) into nginx, writes the
 site from `deploy/remote-access/nginx-site.conf.template`, checks it with `nginx -t` and reloads nginx.
 If `nginx -t` refuses it, the step puts the nginx files back as they were, does not reload, and says so:
-fix what `nginx -t` names and run the step again.
+fix what `nginx -t` names and run the step again. If it fails or is interrupted after `nginx -t` passed
+(at the reload), it still puts the files back, but says:
+
+> The nginx files are back as they were before this install, but nginx may already have loaded the new
+> ones: run 'sudo nginx -t && sudo systemctl reload nginx' to load these.
 
 Know its limit: this step runs the checkout's own `oura-access.sh` and template as root, and the service
 runs as your user from that same checkout, so whoever takes over the service can change what this step
