@@ -49,19 +49,23 @@ public final class AppScreens: @unchecked Sendable {
                                  askPermissions()
                              },
                              duringRun: parts.runTime)
-        let server = CurrentServerAPI(credentials: services.credentials, connections: parts.connections)
+        let expiry = CertificateExpiry(), credentials = services.credentials
+        let server = CurrentServerAPI(credentials: credentials, connections: parts.connections, expiry: expiry)
         let report: @Sendable () async -> ServerReport
         if let scripted {
-            report = { (try? await scripted.status()).map { .status($0) } ?? .unreachable }
+            report = {
+                expiry.set((try? credentials.current())?.certificateNotAfterMs)
+                return (try? await scripted.status()).map { .status($0) } ?? .unreachable
+            }
         } else {
             report = { await server.report() }
         }
-        let uploader = services.uploader, credentials = services.credentials
+        let uploader = services.uploader
         status = StatusModel(state: services.state, files: parts.files, clock: parts.clock, log: parts.log,
                              server: report,
                              extras: {
                                  StatusExtras(certificateProblem: uploader.certificateProblem, lastStop: uploader.lastStop,
-                                              certificateNotAfterMs: (try? credentials.current())?.certificateNotAfterMs,
+                                              certificateNotAfterMs: expiry.notAfterMs,
                                               counters: services.coordinator.debugCounters)
                              },
                              wake: { _ = services.wake() })
@@ -198,11 +202,21 @@ protocol LinkedRing: RingTransport {
 
 extension LinkedTransport: LinkedRing {}
 
+/// The expiry of the credentials in force, read with them by each status refresh (the screen shown or
+/// pulled, so after an import too): drawing the lines every 30 s reads no Keychain on the main thread.
+final class CertificateExpiry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ms: UInt64?
+    var notAfterMs: UInt64? { lock.withLock { ms } }
+    func set(_ value: UInt64?) { lock.withLock { ms = value } }
+}
+
 /// RingCore's `ServerAPI` with the credentials in force at each call. With none, a call fails as one
 /// with no answer (R11 and R15 retry later) whose code is `ServerError.noServer`, so that the wizard says so.
 struct CurrentServerAPI: ServerAPI {
     let credentials: CredentialStore
     let connections: ConnectionFactory
+    var expiry: CertificateExpiry?
 
     private func client() throws -> ServerClient {
         let noAnswer = ServerError(status: nil, code: nil, retryAfter: nil)
@@ -218,6 +232,7 @@ struct CurrentServerAPI: ServerAPI {
     func report() async -> ServerReport {
         let current: ServerCredentials?
         do { current = try credentials.current() } catch { return .unreachable }
+        expiry?.set(current?.certificateNotAfterMs)
         guard let current else { return .none }
         guard let client = current.client(connections: connections) else { return .unreachable }
         switch await client.statusCall() {

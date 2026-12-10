@@ -69,6 +69,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         }
         let result = try CrossCheck.run(python, ["-E", "-s", "-B", "-c", Self.script],
                                         environment: ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path,
+                                                      "GNUPGHOME": home.appendingPathComponent(".gnupg").path,
                                                       "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
                                         directory: CrossCheck.repo)
         XCTAssertEqual(result.status, 0, result.output)

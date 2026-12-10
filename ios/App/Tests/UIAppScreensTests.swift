@@ -200,6 +200,28 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(fourth, .status(ServerStatus(role: "live", serverTimeMs: 5, rings: [], backupLastOkMs: nil)))
     }
 
+    /// The certificate's expiry is read with the credentials by each status refresh and kept, so drawing the
+    /// lines reads no Keychain; a refresh with no credentials forgets it.
+    func testTheStatusRefreshKeepsTheCertificatesExpiry() async throws {
+        let backend = InMemoryKeychain(), transport = ScriptedTransport()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        let expiry = CertificateExpiry()
+        let api = CurrentServerAPI(credentials: credentials, connections: FakeConnections(transport), expiry: expiry)
+        expiry.set(1)
+        _ = await api.report()
+        XCTAssertNil(expiry.notAfterMs, "no server")
+        let generation = try credentials.install(
+            try PairingBundleParser.parse(BundleParts().bytes),
+            identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)),
+            certificateNotAfterMs: 1_893_456_000_000)
+        XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
+        XCTAssertNil(expiry.notAfterMs, "not read until the next refresh")
+        transport.then(.failure(.tls))
+        _ = await api.report()
+        XCTAssertEqual(expiry.notAfterMs, 1_893_456_000_000)
+    }
+
     /// The status screen reads the facts held in memory from the process's one uploader, credentials and
     /// background (M4, design-app-7): here the background's debug counters.
     func testTheStatusScreenShowsTheBackgroundsCounters() throws {

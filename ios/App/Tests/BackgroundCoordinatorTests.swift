@@ -623,6 +623,18 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.coordinator.nextWakeMs(), now)
         try w.addRing("RINGB", nextAttemptMs: now + 3_600_000)
         XCTAssertEqual(w.coordinator.nextWakeMs(), now, "the far one counts as now")
+
+        let session = OrderedSession(order: CallList())
+        session.outcome = .skipped(.gateHeld)
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
+            retryPending: { _ in }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        let timers = w.timers.count
+        w.links.raceConnect("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(coordinator.debugCounters.sessionsSkipped, 1)
+        XCTAssertEqual(w.timers.count, timers, "no 30-day timer after the skipped session")
     }
 }
 

@@ -110,11 +110,14 @@ final class UIStatusTests: XCTestCase {
     }
 
     /// critic-signing-identity-keychain-4: the drain latches when the ring's key is absent (DrainEngine's
-    /// reason, word for word); the screen states it and offers to clear it, and offers no "Sync now".
+    /// reason, word for word); the screen states it, says how to recover (the key first, then the clear) and
+    /// offers to clear it, and offers no "Sync now". Another latch's reason gets no such advice.
     func testAnAbsentRingKeyShowsAsTheLatch() {
         let s = state { $0.syncLatch = Pause(reason: "this ring's key is not on this phone", atMs: Self.now) }
-        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone.", .clearLatch(s.syncLatch!)))
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone. Restore this ring's key with the wizard on the Ring tab (its key step, P2), then clear the stop. Cleared without the key, sync stops again at the next connect.", .clearLatch(s.syncLatch!)))
         XCTAssertFalse(lines(s).contains { $0.action == .syncNow })
+        let other = state { $0.syncLatch = Pause(reason: "the ring refused this phone's key", atMs: Self.now) }
+        XCTAssertEqual(added(other), StatusLine(.warning, "Ring sync is stopped: the ring refused this phone's key.", .clearLatch(other.syncLatch!)))
     }
 
     /// v3:1338: the ring's battery from its last `0c 00` reply, when one was read.

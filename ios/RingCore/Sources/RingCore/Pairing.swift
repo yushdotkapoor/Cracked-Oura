@@ -1123,7 +1123,8 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// R15 (and its retry): `PUT rings/{serial}` with the ring's attributes and the sanitised zone. A 200
-    /// clears `registration_pending`; any failure leaves it set (a1 G1-2). False when not registered.
+    /// clears `registration_pending`, and an upload pause set by `ring_not_registered` (no other); any failure
+    /// leaves them set (a1 G1-2). False when not registered.
     private func register(_ serial: String, at step: PairingStep) async throws -> Bool {
         guard let ring = try current(at: step).rings[serial] else { return false }
         let zone = zone.current()
@@ -1139,6 +1140,7 @@ public final class PairingFlow: @unchecked Sendable {
             guard var r = s.rings[serial] else { return }
             r.registrationPending = false
             s.rings[serial] = r
+            if s.uploadPause?.reason == "ring_not_registered" { s.uploadPause = nil }
         }
         return true
     }

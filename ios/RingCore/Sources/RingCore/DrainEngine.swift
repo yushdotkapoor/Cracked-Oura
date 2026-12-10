@@ -292,7 +292,7 @@ public final class DrainEngine: @unchecked Sendable {
         return .skipped(.other)
     }
 
-    static let noKeyReason = "this ring's key is not on this phone"
+    public static let noKeyReason = "this ring's key is not on this phone"
     /// COLLECT's `2f 02 00 41` (v3:1064); the wizard's R16 then offers the bundling page (v3:1142).
     public static let fetchRefusedReason = "extended fetch refused"
 
