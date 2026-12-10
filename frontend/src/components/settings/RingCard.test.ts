@@ -2,7 +2,7 @@
  * Tests for the Settings ring card: the status fetch, what the card says for each response, the
  * rendered markup, and the signed skin-temperature format.
  *
- * Run from `frontend/`:
+ * Run from `frontend/` with `npm test` (every test file), or this file alone:
  *
  *     node --test src/components/settings/RingCard.test.ts
  *
@@ -256,7 +256,7 @@ describe('describeRingStatus', () => {
         assert.equal(fact(view.facts, 'decode').value, 'Up to date');
         assert.equal(fact(view.facts, 'decode').detail, 'Last finished 8 Dec 2026, 11:40 (20 minutes ago)');
         assert.equal(fact(view.facts, 'records').value, '1,204,331');
-        assert.equal(fact(view.facts, 'records').detail, '41,250 in the last 24 hours');
+        assert.equal(fact(view.facts, 'records').detail, '41,250 received in the last 24 hours, repeats included');
         assert.equal(fact(view.facts, 'interval').value, '8 Nov 2026, 12:00');
         assert.equal(fact(view.facts, 'key').value, '2 of 2 copies confirmed');
         assert.equal(fact(view.facts, 'key').detail, 'Server copy stored, offline copy confirmed, fingerprint 0123456789abcdef');
@@ -481,6 +481,14 @@ describe('describeRingStatus', () => {
         assert.equal(upload({ device: null }).detail, '5,120 records from an unnamed device');
         assert.equal(upload({ device: 7 }).detail, '5,120 records from an unnamed device');
         assert.equal(upload({ records: 1 }).detail, '1 record from phone');
+
+        // The empty final batch of a sync (or a count that is not one) is not shown as "0 records".
+        for (const records of [0, -3, '5']) {
+            assert.equal(upload({ records }).detail, 'From phone', JSON.stringify(records));
+            assert.doesNotMatch(visibleText(ready(fx.statusWith([{
+                ...fx.RING_HEALTHY, last_upload: { ...fx.RING_HEALTHY.last_upload, records } as RingObject['last_upload'],
+            }]))), /\b0 records/, JSON.stringify(records));
+        }
 
         const battery = (patch: object) => fact(describeOne({
             ...fx.RING_HEALTHY, battery: { ...fx.RING_HEALTHY.battery, ...patch } as RingObject['battery'],
@@ -843,8 +851,8 @@ describe('the status captured from the real server', () => {
             { id: 'key-unverified', tone: 'warning', text: 'Key not yet proven on the ring.' },
         ]);
         assert.deepEqual(view.facts, [
-            // The last batch of a session is its final one, which carries no record.
-            { id: 'last-upload', label: 'Last upload', value: '9 Dec 2026, 08:33 (just now)', detail: '0 records from phone' },
+            // The last batch of a session is its final one, which carries no record: no count is shown.
+            { id: 'last-upload', label: 'Last upload', value: '9 Dec 2026, 08:33 (just now)', detail: 'From phone' },
             // The batch before it, the last one with records, arrived in the same second.
             { id: 'new-data-received', label: 'New ring data received', value: '9 Dec 2026, 08:33 (just now)' },
             // No decoder runs on main, so there is no heart-rate row of this ring yet.
@@ -852,7 +860,7 @@ describe('the status captured from the real server', () => {
             // The battery reading is the synthetic phone's, from the generated nights.
             { id: 'battery', label: 'Battery', value: '70%', detail: 'Read 24 hours ago' },
             { id: 'decode', label: 'Decoding', value: 'New data waiting to be decoded', detail: 'No run has finished yet' },
-            { id: 'records', label: 'Records stored', value: '15,906', detail: '15,906 in the last 24 hours' },
+            { id: 'records', label: 'Records stored', value: '15,906', detail: '15,906 received in the last 24 hours, repeats included' },
             { id: 'interval', label: 'Ring data from', value: '9 Dec 2026, 08:33', detail: undefined },
             { id: 'key', label: 'Ring key', value: '0 of 2 copies confirmed', detail: 'No server copy, offline copy not confirmed' },
             { id: 'hardware', label: 'Ring', value: 'Firmware 0.0.1-synthetic, hardware synthetic-hw' },
@@ -870,9 +878,12 @@ describe('the status captured from the real server', () => {
         // Records are stored, so no line may read as "no data yet".
         assert.doesNotMatch(seen, /no (ring )?data yet/i);
         for (const text of ['This is a scratch instance', 'SYNTHETIC0001', 'Active', "Fewer than two confirmed copies of this ring's key exist.",
-            '0 records from phone', '15,906', 'New data waiting to be decoded', 'No backup of the server has completed yet.', 'phone']) {
+            'From phone', '15,906', 'New data waiting to be decoded', 'No backup of the server has completed yet.', 'phone']) {
             assert.ok(seen.includes(text), `missing: ${text}`);
         }
+        // After the empty final batch of the sync, the card does not say "0 records".
+        assert.equal(captured.rings[0].last_upload?.records, 0);
+        assert.doesNotMatch(seen, /\b0 records/);
     });
 
     test('the same response with amendment 19\'s field null, absent, 35 hours and 37 hours old', () => {
