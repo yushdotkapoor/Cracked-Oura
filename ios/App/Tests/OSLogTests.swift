@@ -1077,6 +1077,13 @@ final class OSLogTests: XCTestCase {
              "get https://[fe80::1%<redacted>]:8443/up status=200"),
             ("get https://[fe80::1%25OLTmUuRNp/I3DZ4mDicTZQ==]:8443/up status=200",
              "get https://[fe80::1%<redacted>]:8443/up status=200"),
+            // The review of 4f78752 (mutants that every test passed): a frame starting `24` glued to the escape
+            // of a zone (`24 10` and 16 key bytes), which the URL's judging alone finds; and one that starts
+            // inside the 24 characters of another and runs on past them (`/HHHHHHHHHHH` was left, 9 bytes).
+            ("get https://[fe80::1%25JBDGHHHHHHHHHHHHHHHHHHHH]:8443/up status=200",
+             "get https://[fe80::1%25<redacted>]:8443/up status=200"),
+            ("get https://[fe80::1%25JBDGHHHHHHH%2FJBDGHHHHHHHH/HHHHHHHHHHH]:8443/up status=200",
+             "get https://[fe80::1%25<redacted>]:8443/up status=200"),
             // What runs on past the path is replaced as plain text is, as the query is judged.
             ("get https://ring.example.org/up/2f.02?2f.01 status=200", "get https://ring.example.org/up/<redacted> status=200"),
             ("get https://user:b%27%3Df.BD%2B%28R2N4SVx7F%27@ring.example.org/up status=200",
@@ -1147,6 +1154,13 @@ final class OSLogTests: XCTestCase {
             ("get https://10.20.30.40:8080/api/v2/ring/b0c status=200",
              "get https://10.20.30.40:8080/api/v2/ring/b0c status=200"),
             ("get https://10.20.30.40:8080/api/v2/ring/b0c1 status=200", "get https://<redacted> status=200"),
+            // The review of 4f78752 (mutants that every test passed): each URL of a line is judged, not only the
+            // first; and a range with an escape stays replaced, as what it stands for is not judged here (the
+            // second is the key `phvmstuye/jawjgfundtuw` with its `/` escaped).
+            ("get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200",
+             "get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+            ("get https://h/keys/phvmstuye/jawjgfundtuw%3d%3d/install status=200", "get https:<redacted> status=200"),
+            ("get https://h/keys/phvmstuye%2fjawjgfundtuw/install status=200", "get https:<redacted> status=200"),
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
