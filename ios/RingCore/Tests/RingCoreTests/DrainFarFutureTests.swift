@@ -37,11 +37,11 @@ final class DrainFarFutureTests: XCTestCase {
     private static let step: UInt64 = 1_200_000
     private static let top: UInt64 = (1 << 53) - 1
 
-    /// A fetch answer delivering `records` with result 00.
-    private static func answer(_ records: [SimRing.Stored]) -> SimRing.FetchMode {
+    /// A fetch answer delivering `records` with `result`.
+    private static func answer(_ records: [SimRing.Stored], result: UInt8 = 0x00) -> SimRing.FetchMode {
         let n = records.count
         return .notifications(SimRing.chunks(records, size: 240)
-            + [[0x2f, 0x0a, 0x42, UInt8(n & 0xff), UInt8(n >> 8 & 0xff), 100] + littleEndianBytes(0, count: 4) + [0x00, 0x00]])
+            + [[0x2f, 0x0a, 0x42, UInt8(n & 0xff), UInt8(n >> 8 & 0xff), 100] + littleEndianBytes(0, count: 4) + [0x00, result]])
     }
 
     /// What `ring` would deliver from `start` if `store` were its buffer.
@@ -336,6 +336,93 @@ final class DrainFarFutureTests: XCTestCase {
                 XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
             }
         }
+    }
+
+    /// Round 3 item 5 (N3): the rollback takes the cursor back too. The fetch made again drops the old marker's
+    /// record as well, so the drain backs off from the cursor: from the old marker, not from the record taken back.
+    func testARollbackTakesTheCursorBack() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.emptyIsFF = true
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.pass(Self.hour)
+        ring.add(3, step: Self.step)
+        let markerMs = w.ringState.cursorMs
+        let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                   body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in
+            switch i - k {
+            case 0: return Self.answer(ring.selected(from: start) + [extra])
+            case 4: return Self.answer(Array(ring.selected(from: start).dropFirst()))   // the fetch made again
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertEqual(Array(ring.fetchStarts[(k + 3)...]), [markerMs, markerMs - 100], "the back-off starts from the old marker")
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Round 3 item 5 (N2): the fetch made again answers 00 with no record: the design row, so the ff before was
+    /// the top. No rollback, no more back-off.
+    func testAnEmpty00AnswerToTheFetchMadeAgainLearnsTheTop() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        let c = ring.store.last!.ringMs
+        ring.fetchMode = { n, _ in n == 1 ? .normal : n == 5 ? .result(0x00) : .ff }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts, [0, c, c - 100, c - 1000, 0])
+        XCTAssertTrue(w.ringState.ffAtTop)
+        XCTAssertEqual(w.ringState.cursorMs, c)
+        XCTAssertEqual(w.log.count(containing: "not delivered again"), 0)
+    }
+
+    /// Round 3 item 5 (N1): a ring answering ff while still delivering the marker's record. That record came
+    /// twice, so the ff row learns the top with no fetch made again.
+    func testFFDeliveringTheMarkersRecordAgainNeedsNoFetchMadeAgain() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        ring.fetchMode = { n, start in n == 1 ? .normal : Self.answer(ring.selected(from: start), result: 0xff) }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts.count, 4)
+        XCTAssertTrue(w.ringState.ffAtTop)
+        XCTAssertEqual(w.log.count(containing: "fetching the marker's record again"), 0)
+    }
+
+    /// Round 3 item 5 (N5): after a rebase, the re-read from 0 ends on a record this session accepted before. It
+    /// came twice, so the ff row at the top learns the top with no fetch made again.
+    func testAReReadEndingOnARecordAcceptedEarlierNeedsNoFetchMadeAgain() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(5, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.pass(Self.hour)
+        ring.add(5, step: Self.step)
+        let k = ring.fetchStarts.count
+        ring.fetchMode = { n, _ in
+            switch n - k {
+            case 1, 5: return .normal
+            case 2 ... 4: return .result(0x00)   // the marker lost: a rebase
+            default: return .ff
+            }
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "rebase: marker lost"), 1)
+        XCTAssertEqual(ring.fetchStarts.count - k, 8)
+        XCTAssertEqual(w.log.count(containing: "fetching the marker's record again"), 0)
+        XCTAssertTrue(w.ringState.ffAtTop)
     }
 
     // MARK: the WP-D review: delta chains, far-past records, the repeat, and an [M 7] ring

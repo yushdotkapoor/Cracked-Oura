@@ -733,7 +733,7 @@ public final class DrainEngine: @unchecked Sendable {
         s.rebaseUsed = true
         s.replayed = true
         s.fetchBackMs = 0
-        s.unconfirmed = nil
+        s.unconfirmed = nil   // defensive: after a rebase only an ACCEPT, which sets it anew, leads to the ff row
         return .fetch
     }
 
