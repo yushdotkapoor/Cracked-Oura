@@ -903,7 +903,7 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(w.ring.totalCalls, 0, "ring A untouched")
     }
 
-    // MARK: The review's amendment 17 checks (from /tmp/rev-wp5b-mut/ReviewerA17Tests.swift, kept)
+    // MARK: The review's amendment 17 checks (the WP5b reviewer's ReviewerA17Tests, kept)
 
     /// With the gate set and the wizard's link up, a background call skipped for any reason makes no
     /// transport call: the gate decides before any START row.
