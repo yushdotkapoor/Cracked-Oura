@@ -191,14 +191,17 @@ First check that remote access is set up:
 deploy/remote-access/oura-access.sh list
 ```
 
-- It prints `Address: https://<host>:<port> …`: it is set up. Don't run `init` again. Check that
-  `<host>` is a DNS name, such as `oura.example.net`, and not an IP address such as `203.0.113.7`: nginx
-  cannot serve the app at an address. The app sends no server name for an IP address, and this site
-  refuses a connection without one; the server's certificate also names DNS names only. The import
-  in step 9 would then fail. If `<host>` is an address, stop here and ask.
-- It prints `error: run 'oura-access.sh init <hostname>' first`: set it up as the README says under "A
-  normal web address, no VPN" (`deploy/remote-access/oura-access.sh init <hostname> [port]`, and the
-  router's port forward). `<hostname>` must be a DNS name, not an IP address, for the reason above.
+The host must be a DNS name that points at your home router, such as `oura.example.net` (your router's
+dynamic DNS works), never an IP address such as `203.0.113.7`: nginx cannot serve the app at an address,
+as the app sends no server name for one and the certificates name DNS names only. See
+[README.md](../README.md#headless-server), "A normal web address, no VPN".
+
+- It prints `Address: https://<host>:<port> …`: it is set up. Don't run `init` again.
+- It prints `error: run 'oura-access.sh init <hostname>' first`: set it up as that README section says
+  (`deploy/remote-access/oura-access.sh init <hostname> [port]`, and the router's port forward), with a
+  DNS name as `<hostname>`.
+- It prints `error: … HOST <address> is an IP address, …`: an earlier `init` was given an address, and
+  the app can never reach it. Stop here and ask.
 
 Then, **not** with `sudo`:
 
