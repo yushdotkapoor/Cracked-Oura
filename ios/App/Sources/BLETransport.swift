@@ -11,7 +11,7 @@
 //                         connection with unbounded buffering, one write at a time, what a lost link does
 //                         to whoever is waiting, which ATT errors count as "insufficient security".
 //                         No CoreBluetooth. Driven by events from a `BLEDriver`.
-//   CoreBluetoothDriver   the thin real driver (only where CoreBluetooth exists): scan or retrieve,
+//   CoreBluetoothDriver   the thin real driver (iOS only): scan or retrieve,
 //                         connect, discover, subscribe, write with response, and turn each delegate
 //                         callback into one event. Callbacks hand bytes over and return (G5).
 //   PendingCancels        the driver's record of the connections it cancelled itself, so that the late
@@ -76,7 +76,8 @@ public enum BLEEvent: Equatable, Sendable {
     case ready(peripheralId: String)
     /// The attempt failed before it was ready.
     case failed(BLEError)
-    /// An ATT error on a subscription or a notification (a write's error comes with `wrote`).
+    /// An ATT error on a notification. A refused subscription comes as `failed(.subscribeFailed)`, a
+    /// refused write with `wrote`.
     case attError(code: Int)
     /// One notification or indication, whole.
     case value([UInt8])
@@ -137,7 +138,7 @@ public final class BLECentral: @unchecked Sendable {
         driver.setHandler { [weak self] attempt, event in self?.route(attempt: attempt, event: event) }
     }
 
-    #if canImport(CoreBluetooth)
+    #if canImport(CoreBluetooth) && os(iOS)
     /// The central over CoreBluetooth: the only central manager of the app.
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif
@@ -261,8 +262,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var pendingWrite: CheckedContinuation<Void, Error>?
     // The bond proof's record (see `lastAttErrorWasInsufficientSecurity`).
-    /// The first ATT error reported since the record started.
-    private var firstAttError: Int?
+    /// True once a write or a subscription was refused for security since the record started.
+    private var refusedForSecurity = false
     /// True once a write has succeeded on the record's connection: nothing after that is evidence.
     private var recordClosed = false
     /// True once a connection of this transport has become ready since the record was started.
@@ -291,16 +292,13 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
     /// the ATT error "insufficient authentication" (0x05) or "insufficient encryption" (0x0f) "before it
     /// succeeded".
     ///
-    /// The record covers the attempts that lead to a connection, and that connection up to its first
-    /// successful write. Within it the first ATT error decides, whether it came from a refused
-    /// subscription, a refused write or a notification: no later error changes the answer, whatever its
-    /// kind, and nothing after the first successful write counts. Failed attempts do not end the record,
-    /// so a pairing prompt seen on one attempt is still on record when the next attempt succeeds. The
-    /// record starts afresh with the first `connect()` after a connection that was ready. False while no
-    /// ATT error is on record.
-    public var lastAttErrorWasInsufficientSecurity: Bool {
-        lock.withLock { firstAttError.map { RingGATT.isInsufficientSecurity(attCode: $0) } ?? false }
-    }
+    /// True when a write or a subscription was refused with 0x05 or 0x0f within the record. The record
+    /// covers the attempts that lead to a connection, and that connection up to its first successful
+    /// write; nothing after that write counts. Other ATT errors neither set nor clear it, whatever their
+    /// order, and an error on a notification never counts. Failed attempts do not end the record, so a
+    /// pairing prompt seen on one attempt is still on record when the next attempt succeeds. The record
+    /// starts afresh with the first `connect()` after a connection that was ready.
+    public var lastAttErrorWasInsufficientSecurity: Bool { lock.withLock { refusedForSecurity } }
 
     public func connect() async throws {
         _ = try await connectAttempt()
@@ -315,7 +313,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             phase = .connecting(nil)
             if recordHasConnection {
                 recordHasConnection = false
-                firstAttError = nil
+                refusedForSecurity = false
                 recordClosed = false
             }
             earlyFailure = nil
@@ -410,10 +408,10 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
                 outcome?.waiter?.resume()
             }
         case .failed(let error):
-            if case .subscribeFailed(let att?) = error { noteAtt(code: att, attempt: eventAttempt) }
+            if case .subscribeFailed(let att?) = error { noteAtt(code: att, attempt: eventAttempt, refusal: true) }
             end(attempt: eventAttempt, error: error)
         case .attError(let code):
-            noteAtt(code: code, attempt: eventAttempt)
+            noteAtt(code: code, attempt: eventAttempt, refusal: false)
         case .value(let bytes):
             lock.withLock {
                 guard eventAttempt == attempt else { return }
@@ -421,7 +419,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
                 _ = continuation?.yield(bytes)
             }
         case .wrote(let error):
-            if case .writeFailed(let att?) = error { noteAtt(code: att, attempt: eventAttempt) }
+            if case .writeFailed(let att?) = error { noteAtt(code: att, attempt: eventAttempt, refusal: true) }
             let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
                 guard eventAttempt == attempt else { return nil }
                 defer { pendingWrite = nil }
@@ -436,10 +434,13 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
         }
     }
 
-    private func noteAtt(code: Int, attempt eventAttempt: UInt64) {
+    /// Logs an ATT error and, for a refused write or subscription (`refusal`) of the current attempt,
+    /// puts a security refusal on the record while it is open.
+    private func noteAtt(code: Int, attempt eventAttempt: UInt64, refusal: Bool) {
         lock.withLock {
-            guard eventAttempt == attempt, !recordClosed, firstAttError == nil else { return }
-            firstAttError = code
+            guard refusal, eventAttempt == attempt, !recordClosed,
+                  RingGATT.isInsufficientSecurity(attCode: code) else { return }
+            refusedForSecurity = true
         }
         log?.note("ble", "att error \(code)")
     }
@@ -543,7 +544,8 @@ public struct PendingCancels: Equatable, Sendable {
     }
 }
 
-#if canImport(CoreBluetooth)
+// iOS only: on macOS only `swift test` builds this, and a central manager there asks the owner for Bluetooth.
+#if canImport(CoreBluetooth) && os(iOS)
 /// The real driver. Everything runs on one serial queue, which is also the central manager's queue.
 /// This type compiles only with Apple's SDK and has never run anywhere else; it holds no policy.
 public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDelegate, CBPeripheralDelegate,

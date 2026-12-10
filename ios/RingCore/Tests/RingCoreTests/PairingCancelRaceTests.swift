@@ -23,7 +23,7 @@ final class PairingCancelRaceTests: XCTestCase {
         }
         let flow = w.flow, serial = w.serial
         let ended = ResultBox<PairingOutcome>()
-        task.value = Task(executorPreference: w.sim.executor) { ended.set(await flow.run(serial: serial)) }
+        task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         w.settle()
         disarm()

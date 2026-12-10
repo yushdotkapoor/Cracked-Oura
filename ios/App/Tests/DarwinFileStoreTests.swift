@@ -345,7 +345,7 @@ final class DarwinFileStoreTests: XCTestCase {
     }
 
     func testApplicationSupportStoreEndsInRing() throws {
-        #if canImport(Darwin)
+        #if os(iOS)  // it makes the folder: in the app's sandbox on iOS, the owner's own on macOS
         let shared = try DarwinFileStore.applicationSupport()
         XCTAssertTrue(shared.root.hasSuffix("/Application Support/Ring"), shared.root)
         #endif

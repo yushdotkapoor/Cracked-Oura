@@ -106,7 +106,7 @@ final class PairingKeyMayBeOnTheRingTests: XCTestCase {
         let atR11 = w.firstSight(of: .r11)
         XCTAssertEqual(w.run(), .finished)
         XCTAssertEqual(w.ring.installs, 2)
-        XCTAssertEqual(w.log.count(containing: "R9 probe after 25 01 01: keyed"), 1)
+        XCTAssertEqual(w.log.count(containing: "R9 probe after install code 01: keyed"), 1)
         XCTAssertEqual(atR11.value?.auths, 1)
         XCTAssertEqual(atR11.value?.wizard?.installAckInferred, true)
     }

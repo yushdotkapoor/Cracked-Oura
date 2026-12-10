@@ -476,6 +476,28 @@ final class OutboxStoreTests: XCTestCase {
         XCTAssertEqual(try store.read().rings[serial]!.authFailStreak, 0)
     }
 
+    /// The owner clears the latch a page showed (WP6c review item 15): a stale one, another latch since or
+    /// none, is refused inside the same update and nothing is written.
+    func testClearLatchShownClearsOnlyThatLatch() throws {
+        var ring = newRingState()
+        ring.authFailStreak = 6
+        try withRing(ring)
+        let shown = Pause(reason: "authentication refused", atMs: 1)
+        let newer = Pause(reason: "authentication refused", atMs: 2)
+        try store.update { $0.syncLatch = newer }
+        let path = dir + "/state.json"
+        let before = files.contents(path)
+        XCTAssertNotNil(before)
+        XCTAssertThrowsError(try store.clearLatch(shown: shown)) { XCTAssertEqual($0 as? GuardError, .notAllowed) }
+        XCTAssertEqual(files.contents(path), before, "state.json byte-identical")
+        try store.clearLatch(shown: newer)
+        XCTAssertNil(try store.read().syncLatch)
+        XCTAssertEqual(try store.read().rings[serial]!.authFailStreak, 0)
+        let cleared = files.contents(path)
+        XCTAssertThrowsError(try store.clearLatch(shown: newer), "no latch is not the one shown")
+        XCTAssertEqual(files.contents(path), cleared)
+    }
+
     // MARK: zones
 
     func testRecordZoneAddsAnEntryOnlyOnAChange() throws {

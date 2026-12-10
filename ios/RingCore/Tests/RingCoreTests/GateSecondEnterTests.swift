@@ -43,7 +43,7 @@ final class GateSecondEnterTests: XCTestCase {
         gate.addObserver { seen.add("\($0)") }
         XCTAssertEqual(w.sim.run { await gate.enterPairing() }, .entered)
         let second = ResultBox<SessionGate.Entry>()
-        let task = Task(executorPreference: w.sim.executor) { second.set(await gate.enterPairing()) }
+        let task = w.sim.executor.start { second.set(await gate.enterPairing()) }
         w.sim.executor.runUntilIdle()
         XCTAssertNil(second.value)
         task.cancel()
