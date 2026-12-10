@@ -426,20 +426,23 @@ final class PairingRobustnessTests: XCTestCase {
 
     // MARK: KEYED_PROBE_REPLY unknown (WP-P B)
 
-    /// While `KEYED_PROBE_REPLY` is `.unknown` (J3 not run) the reset part does not start: P1-P5 run (phone and
-    /// server only), then the stop names J3, before R1's and R2's pages and with no ring command; Retry too.
-    func testAnUnknownKeyedProbeReplyRefusesTheResetPartBeforeR2() {
-        let w = PairingWorld(keyedProbeReply: .unknown)
-        XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeUnknownText))
-        XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeUnknownText))
-        XCTAssertTrue(w.owner.shown.contains(.p5), "P1-P5 ran")
-        XCTAssertFalse(w.owner.shown.contains(.r1))
-        XCTAssertFalse(w.owner.shown.contains(.r2), "no reset page")
-        XCTAssertFalse(w.owner.asked.contains("confirmReset"))
-        XCTAssertEqual(w.ring.writes.count, 0, "no frame")
-        XCTAssertEqual(w.ring.connectCalls, 0, "no connect")
-        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false)
-        XCTAssertNotNil(w.key, "the key is kept")
+    /// While `KEYED_PROBE_REPLY` is not `.refused` (`.unknown`: J3 not run; `.battery`: K5) the reset part does
+    /// not start: P1-P5 run (phone and server only), then the stop names J3, before R1's and R2's pages and with no
+    /// ring command; Retry too.
+    func testAKeyedProbeReplyOtherThanRefusedRefusesTheResetPartBeforeR2() {
+        for reply in [KeyedProbeReply.unknown, .battery] {
+            let w = PairingWorld(keyedProbeReply: reply)
+            XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeNotRefusedText), "\(reply)")
+            XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeNotRefusedText), "\(reply)")
+            XCTAssertTrue(w.owner.shown.contains(.p5), "\(reply): P1-P5 ran")
+            XCTAssertFalse(w.owner.shown.contains(.r1), "\(reply)")
+            XCTAssertFalse(w.owner.shown.contains(.r2), "\(reply): no reset page")
+            XCTAssertFalse(w.owner.asked.contains("confirmReset"), "\(reply)")
+            XCTAssertEqual(w.ring.writes.count, 0, "\(reply): no frame")
+            XCTAssertEqual(w.ring.connectCalls, 0, "\(reply): no connect")
+            XCTAssertEqual(w.wizard?.ownerResetConfirmed, false, "\(reply)")
+            XCTAssertNotNil(w.key, "\(reply): the key is kept")
+        }
     }
 
     /// A wizard already past R2 when the build's value is `.unknown` is not stranded: it resumes and pairs.

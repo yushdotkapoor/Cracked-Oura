@@ -173,7 +173,7 @@ public final class PairingFlow: @unchecked Sendable {
     static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; the Status tab shows how."
     static let alreadyPairedPendingText = "This phone already holds this ring's pairing, so there is nothing to set up again. Its registration with your server is still pending: the app tried it again just now, and retries it at every launch and after every sync. Check that your server can be reached, then tap Retry."
     /// The reset part refused while `KEYED_PROBE_REPLY` is `.unknown` (WP-O review).
-    static let keyedProbeUnknownText = "This build cannot pair yet: J3 sets this (the J tests, docs/ring-device-tests.md). Until then the app cannot tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept for later."
+    static let keyedProbeNotRefusedText = "This build cannot pair yet: J3 sets this (the J tests, docs/ring-device-tests.md). Until it shows that a ring holding a key refuses the reset check, the app cannot tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept for later."
     /// The restore refused: the server's copy was never confirmed as the key the ring holds (R11's 409).
     static let restoreUnverifiedText = "Your server's copy of this ring's key was never confirmed as the key the ring holds, so putting it on this phone could lock the phone out of the ring. Nothing was changed. Keep this ring's entry and the stop as they are; do not clear them."
     /// P1 for a ring this phone holds an entry of but not its key (the absent-key latch): the restore's ends.
@@ -456,10 +456,10 @@ public final class PairingFlow: @unchecked Sendable {
         guard w.part == Self.partReset else { throw stop(.p1, "The saved pairing state cannot be read. " + Self.notResetBeforeInstallText) }
         var phase = try resumePhase(serial, w)
         // Before R2's reset (and so before any ring command): a battery reply cannot tell a keyed ring from a reset
-        // one until J3 has set KEYED_PROBE_REPLY. A wizard past R2 resumes as before (WP-O review).
-        if phase == .r1 && keyedProbeReply == .unknown {
-            log.note("pairing", "reset part refused: KEYED_PROBE_REPLY is unknown")
-            throw stop(.r1, Self.keyedProbeUnknownText)
+        // one unless J3 has set KEYED_PROBE_REPLY to .refused (K5 for .battery). A wizard past R2 resumes as before.
+        if phase == .r1 && keyedProbeReply != .refused {
+            log.note("pairing", "reset part refused: KEYED_PROBE_REPLY is not .refused")
+            throw stop(.r1, Self.keyedProbeNotRefusedText)
         }
         log.note("pairing", "reset part from \(phase)")
         while true {

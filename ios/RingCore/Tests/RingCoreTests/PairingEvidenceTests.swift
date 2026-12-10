@@ -203,16 +203,14 @@ final class PairingEvidenceTests: XCTestCase {
 
     // MARK: R6: the probe
 
-    /// `BAT` while `KEYED_PROBE_REPLY` is not `.refused` (a1 G1-1): the wizard stops at R6 and sends nothing
+    /// `BAT` while `KEYED_PROBE_REPLY` is not `.refused` (a1 G1-1): a wizard past R2 stops at R6 and sends nothing
     /// after the probe. Both other values of the constant, in one test build (C3-G4 `keyedProbeReply`).
     func testBatteryWithoutEvidenceBStopsAtR6WithNothingSentAfterTheProbe() {
         for reply in [KeyedProbeReply.unknown, .battery] {
-            let w = PairingWorld(keyedProbeReply: .battery)
+            let w = PairingWorld()
             w.ring.resetProbe = .battery
-            if reply == .unknown {   // WP-P B: .unknown refuses a new reset part, so only a wizard past R2 reaches R6
-                w.keyedProbeReply = .unknown
-                w.crash(at: .r5)
-            }
+            w.keyedProbeReply = reply   // WP-P B: both refuse a new reset part, so only a wizard past R2 reaches R6
+            w.crash(at: .r5)
             XCTAssertEqual(w.run(), .stopped(at: .r6, reason: PairingFlow.ambiguousBatteryText))
             XCTAssertEqual(w.ring.writes.last, Frames.probe, "\(reply)")
             XCTAssertEqual(w.ring.writes.filter { $0 == Frames.probe }.count, 1, "one probe")

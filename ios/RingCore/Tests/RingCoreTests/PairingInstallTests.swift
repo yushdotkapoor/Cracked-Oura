@@ -144,9 +144,11 @@ final class PairingInstallTests: XCTestCase {
             ("other", .bytes([0x77, 0x02, 0x01, 0x02]), "77 02 01 02"),
         ]
         for (name, answer, bytes) in cases {
-            let w = PairingWorld(keyedProbeReply: .battery)
+            let w = PairingWorld()
             w.ring.installMode = { _ in .dropWithoutStoring }
             w.ring.probeAnswer = { n in n == 3 ? answer : nil }
+            w.keyedProbeReply = .battery   // WP-P B: a new reset part refuses .battery, so the flow past R2 has it
+            w.crash(at: .r5)
             guard case .stopped(.r9, let reason) = w.run() else {
                 XCTFail(name)
                 continue
