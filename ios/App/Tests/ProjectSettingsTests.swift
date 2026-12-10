@@ -6,11 +6,13 @@ import Foundation
 import XCTest
 
 final class ProjectSettingsTests: XCTestCase {
+    // ios/App/Tests/ProjectSettingsTests.swift -> ios/
+    private static let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent()
+
     /// The lines of a file in ios/, trimmed (or not), without blank lines and lines starting with `comment`.
     private func lines(of name: String, comment: String = "#", trimmed: Bool = true) throws -> [String] {
-        // ios/App/Tests/ProjectSettingsTests.swift -> ios/<name>
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent(name)
+        let url = Self.ios.appendingPathComponent(name)
         // Inside a test bundle on a phone the source tree is not there; the check belongs to the build host.
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw XCTSkip("\(name) is not readable here: \(url.path)")
@@ -92,6 +94,31 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(Array(lines[scheme...].prefix(6)),
                        ["OuraRing (J test):", "build:", "targets:", "OuraRingJTest: all", "run:", "config: Debug"])
         XCTAssertEqual(lines.filter { $0.contains("RING_J_TEST") }.count, 1, "only the J target sets the condition")
+    }
+
+    /// The J target compiles RingCore's sources and its page into one module, where a top-level name of RingCore,
+    /// internal or public, hides the SwiftUI or UIKit name it repeats: RingCore's `enum Text` broke every `Text("…")`
+    /// of the page on the first Mac build. So the page's code (without comments and strings) may use no RingCore
+    /// name but the one it means.
+    func testTheJTestPageUsesNoRingCoreNameByChance() throws {
+        let core = Self.ios.appendingPathComponent("RingCore/Sources/RingCore")
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: core.path) else {
+            throw XCTSkip("RingCore's sources are not readable here: \(core.path)")
+        }
+        // Every declaration at the start of a line, whatever #if it is in: the J build's top-level names and more.
+        let declaration = try Regex(#"(?m)^(?:[@\w()]+[ \t]+)*?(?:enum|struct|class|actor|protocol|typealias|func|let|var)[ \t]+(\w+)"#)
+        var declared: Set<String> = []
+        for file in files where file.hasSuffix(".swift") {
+            let text = try String(contentsOf: core.appendingPathComponent(file), encoding: .utf8)
+            for match in text.matches(of: declaration) { declared.insert(String(match.output[1].substring ?? "")) }
+        }
+        XCTAssertTrue(declared.isSuperset(of: ["JTest", "Command", "littleEndian", "KEYED_PROBE_REPLY"]), "the scan misses declarations")
+        let commentOrString = try Regex(#"//[^\n]*|"(?:\\.|[^"\\\n])*""#)
+        let word = try Regex(#"\w+"#)
+        let page = try String(contentsOf: Self.ios.appendingPathComponent("App/JTest/JTestApp.swift"), encoding: .utf8)
+            .replacing(commentOrString, with: " ")
+        let used = Set(page.matches(of: word).map { String(page[$0.range]) })
+        XCTAssertEqual(used.intersection(declared), ["JTest"], "rename the RingCore declaration, or list a name the page means here")
     }
 
     func testNothingTheDesignForbids() throws {
