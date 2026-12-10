@@ -265,10 +265,10 @@ else
     if [[ $dest_source == /dev/* ]] && [ "$dest_source" = "$(fs_source "$DATA_DIR")" ]; then SAME_FS=true; fi
 fi
 
-# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock), and under sudo gives
-# what it made back to the owner before it lets that lock go. A shared lock here (fd 6) keeps the check and the
-# copy below from catching a change halfway. A lock file this user cannot read is left to the check, which
-# names it. The lock file is never created here: without it, nothing locks.
+# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock), and never as root.
+# A shared lock here (fd 6) keeps the check and the copy below from catching a change halfway. A lock file
+# this user cannot read is left to the check, which names it. The lock file is never created here: without it,
+# nothing locks.
 lock_pki() {
     [ -f "$PKI_DIR/$PKI_LOCK_NAME" ] && [ -r "$PKI_DIR/$PKI_LOCK_NAME" ] || return 0
     exec 6<"$PKI_DIR/$PKI_LOCK_NAME" || die "cannot open $PKI_DIR/$PKI_LOCK_NAME."
@@ -288,8 +288,12 @@ elif [ -d "$PKI_DIR" ]; then
     [ -z "$odd" ] || refuse "$odd is not a regular file or directory; refusing to archive it."
     bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
         2>/dev/null) || bad=${bad:-$PKI_DIR}
-    [ -z "$bad" ] ||
-        refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up; run: sudo chown -R $(id -un): '$PKI_DIR'"
+    # Not chown -R: as root in a directory this user can write, a hard link there would hand this user any
+    # root-owned file.
+    [ -z "$bad" ] || refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
+        "If root owns it (an older oura-access.sh run with sudo), run:" \
+        "sudo find '$PKI_DIR' -xdev -user 0 \( -type d -o -links 1 \) -exec chown -h -- $(id -un): {} +" \
+        "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."
     exec 6<&-
 elif [ -e "$PKI_DIR" ]; then
     refuse "$PKI_DIR is not a directory."

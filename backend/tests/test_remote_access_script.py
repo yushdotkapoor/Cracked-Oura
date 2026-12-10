@@ -53,7 +53,6 @@ GREP = shutil.which("grep")
 CAT = shutil.which("cat")
 SYNC = shutil.which("sync")
 CHOWN = shutil.which("chown")
-STAT = shutil.which("stat")
 MKTEMP = shutil.which("mktemp")
 OPENSSL = "/usr/bin/openssl" if os.access("/usr/bin/openssl", os.X_OK) else shutil.which("openssl")
 NGINX = shutil.which("nginx") or ("/usr/sbin/nginx" if os.access("/usr/sbin/nginx", os.X_OK) else None)
@@ -444,7 +443,7 @@ def _cert_text(crt: Path) -> str:
 
 # --- The commands that existed before add-app: old and new side by side ---------------------------
 
-def test_usage_gains_only_the_add_app_line_and_two_paragraphs(both):
+def test_usage_gains_only_the_add_app_line_and_three_paragraphs(both):
     for args in ((), ("no-such-command",)):
         old = both.result("old", *args)
         new = both.result("new", *args)
@@ -452,13 +451,15 @@ def test_usage_gains_only_the_add_app_line_and_two_paragraphs(both):
         new_lines, old_lines = new[1].splitlines(), old[1].splitlines()
         added = [line for line in new_lines if line.startswith("  oura-access.sh add-app <name>")]
         assert len(added) == 1 and "new name each time" in added[0]
-        # The other addition: one paragraph on add-app names, one on the warning lines of revoke-device.
+        # The other additions: one paragraph on add-app names, one on the warning lines of revoke-device and
+        # one on root.
         start = new_lines.index(
             "add-app: the name also becomes the name of the app's ring token, and a token name can be used"
         )
         end = new_lines.index("Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).")
         text = " ".join(new_lines[start:end])
         assert new_lines[end - 1] == "" and "After revoke-device the name cannot be given to an app again" in text
+        assert "Only install runs with sudo: every command that writes in the PKI directory refuses" in text
         rest = new_lines[:start] + new_lines[end:]
         assert [line for line in rest if line not in added] == old_lines
         # The end is as it always was (the old script already showed its first two lines of code).
@@ -478,14 +479,13 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         "was revoked already, so nothing was changed.\" and 0;",
         "- any other name: \"error: no device named '<name>'\" and exit code 1;",
         "- when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.",
-        'Exactly two lines starting with "warning:" come first on standard error',
-        "- run as root (sudo), for a name on the device list: the ring commands never run as root;",
-        "- not run as root, when a ring command fails or cannot be started (no backend interpreter, a "
-        "backend without the `ring` commands), for a name on the device list or not.",
-        "In every other case there is no warning line: as root for a name not on the list (no token is "
-        "looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is "
-        "looked up), and when the ring commands revoke the token, find it revoked already or find none of "
-        "that name.",
+        'Exactly two lines starting with "warning:" come first on standard error, saying that a ring token was '
+        "not revoked (or could not be looked up) and which command revokes it, when a ring command fails or "
+        "cannot be started (no backend interpreter, a backend without the `ring` commands), for a name on the "
+        "device list or not.",
+        "In every other case there is no warning line: for a name that cannot be a device name (lowercase "
+        "letters, digits, '-'; nothing is looked up), and when the ring commands revoke the token, find it "
+        "revoked already or find none of that name.",
     ):
         assert sentence in paragraph, sentence
 
@@ -532,10 +532,11 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         1, "error: nothing was changed and 'watch' is NOT revoked", 0
     )
     (box.stubbin / "flock").unlink()
-    root = box.fake_root()
-    # As root: two warnings for a name on the list, none for one that is not.
-    assert outcome("iphone", PATH=root) == (0, "revoked", 2)
-    assert outcome("nobody", PATH=root) == (1, "no device", 0)
+    # As root: refused before anything is looked at, on the list or not.
+    refused = (f"error: revoke-device must not run as root (its files in {box.pki('new')} must stay yours); "
+               "run it without sudo")
+    for name in ("iphone", "nobody"):
+        assert outcome(name, PATH=box.fake_root()) == (1, refused, 0)
     # A ring command that fails or cannot be started: two warnings, on the list or not.
     assert outcome("ipad", **failing) == (0, "revoked", 2)
     assert outcome("nobody", **failing) == (1, "no device", 2)
@@ -546,7 +547,7 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     (box.tree("new") / "backend" / "venv" / "bin" / "python").unlink()
     assert outcome("watch") == (0, "revoked", 2)
     assert outcome("nobody") == (1, "no device", 2)
-    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["tv"]
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["iphone", "tv"]
 
 
 def test_init_is_unchanged(tmp_path, old_files):
@@ -1369,21 +1370,30 @@ def test_revoke_device_finishes_a_revocation_that_was_cut_short(box):
     assert failing.returncode == 1 and "no device named 'nobody'" in failing.stderr
 
 
-def test_revoke_device_as_root_skips_the_ring_command_and_says_so(box):
+def _pki_files(box: Sandbox) -> dict:
+    """Relative path -> (owner, mode, modification time, bytes) for everything in the PKI directory."""
+    base = box.pki("new")
+    return {str(path.relative_to(base)): (st.st_uid, st.st_mode, st.st_mtime_ns,
+                                          path.read_bytes() if path.is_file() else None)
+            for path in sorted(base.rglob("*")) for st in [path.lstat()]}
+
+
+@pytest.mark.parametrize("args", [("init", HOST, PORT), ("add-device", "ipad"), ("revoke-device", "mac"),
+                                  ("icon-profile",)], ids=lambda args: args[0])
+def test_the_commands_that_write_in_the_pki_directory_refuse_to_run_as_root(box, args):
+    """
+    WP-O review: whatever they made as root was root's, and a chown back as root in a directory the owner can
+    write would hand the owner any root-owned file hard-linked there. So nothing in pki/ is made as root at all:
+    each of these commands stops before it reads or writes anything (add-app: its own test).
+    """
     assert box.run("new", "add-device", "mac").returncode == 0
-    path = box.fake_root()
-    done = box.run("new", "revoke-device", "mac", PATH=path)
-    assert done.returncode == 0
-    assert done.stdout == f"Device 'mac' revoked. Apply it with: sudo {box.script('new')} install\n"
-    assert done.stderr == (
-        "warning: run as root, so a ring token of 'mac' (if it has one) was NOT revoked.\n"
-        f"warning: run this as your own user: (cd {box.tree('new')} && backend/venv/bin/python -m backend.src.cli "
-        "ring revoke-device mac)\n"
-    )
-    assert box.map_lines("new") == []
-    unknown = box.run("new", "revoke-device", "nobody", PATH=path)
-    assert unknown.returncode == 1 and unknown.stderr == "error: no device named 'nobody'\n"
-    assert box.cli_calls() == []
+    box.set_role("live")
+    before = _pki_files(box), box.tmp_entries()
+    done = box.run("new", *args, PATH=box.fake_root())
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == (f"error: {args[0]} must not run as root (its files in {box.pki('new')} must stay "
+                           "yours); run it without sudo\n")
+    assert (_pki_files(box), box.tmp_entries()) == before and box.cli_calls() == []
 
 
 def test_revoke_device_never_passes_an_odd_name_to_the_ring_command(box):
@@ -1740,17 +1750,16 @@ def test_add_app_and_revoke_hints_quote_their_paths(tmp_path, initialised):
     )
     assert echoed.stdout.splitlines() == ["-r", str(bundle_dir)] and echoed.stderr == ""
 
-    for extra in ({"PATH": odd.fake_root()}, {"FAKE_CLI_MODE": "fail"}):
-        assert odd.run(ODD, "add-device", "mac").returncode == 0
-        done = odd.run(ODD, "revoke-device", "mac", **extra)
-        assert done.returncode == 0
-        line = done.stderr.splitlines()[1]
-        hint = line[line.index("(cd "):]
-        assert hint.startswith("(cd ") and hint.endswith(")")
-        assert shlex.split(hint[1:-1]) == [
-            "cd", str(odd.tree(ODD)), "&&", "backend/venv/bin/python", "-m", "backend.src.cli", "ring", "revoke-device",
-            "mac",
-        ]
+    assert odd.run(ODD, "add-device", "mac").returncode == 0
+    done = odd.run(ODD, "revoke-device", "mac", FAKE_CLI_MODE="fail")
+    assert done.returncode == 0
+    line = done.stderr.splitlines()[1]
+    hint = line[line.index("(cd "):]
+    assert hint.startswith("(cd ") and hint.endswith(")")
+    assert shlex.split(hint[1:-1]) == [
+        "cd", str(odd.tree(ODD)), "&&", "backend/venv/bin/python", "-m", "backend.src.cli", "ring", "revoke-device",
+        "mac",
+    ]
     assert not (odd.root / "PWNED").exists() and not (odd.tree(ODD) / "PWNED").exists()
 
 
@@ -1823,11 +1832,10 @@ def _logging_chown(box: Sandbox) -> tuple:
     return log, box.stub_path("chown", f'echo "$*" >> "{log}"\nexec "{CHOWN}" "$@"\n')
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o444])
-def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as_root):
+def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode):
     """
-    `sudo oura-access.sh add-device` must leave devices.map as readable for its owner as it found
+    `oura-access.sh add-device` must leave devices.map as readable for its owner as it found
     it. The old script appended to the file (add-device) or wrote into it (init), which keeps owner,
     group and mode; the new one replaces the file, so it has to copy them. Old and new side by side,
     for every command that rewrites a state file.
@@ -1835,8 +1843,6 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     group = OTHER_GROUPS[0] if OTHER_GROUPS else os.getegid()
     for which in ("old", "new"):
         assert both.run(which, "add-device", "mac").returncode == 0
-    if as_root:
-        both.fake_root()
     log, path = _logging_chown(both)
     seen, codes = {}, {}
     for which in ("old", "new"):
@@ -1868,9 +1874,8 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     assert not _leftovers(both, "new")
 
     # Owner and group were copied from the file being replaced to the new file, once per rewrite,
-    # and every new file had a name of its own next to the original. (A run as root also ends with
-    # its give-back, test_under_sudo_everything_root_leaves_in_the_pki_directory_goes_back_to_the_owner.)
-    calls = [call for call in log.read_text().splitlines() if "--from=0" not in call]
+    # and every new file had a name of its own next to the original.
+    calls = log.read_text().splitlines()
     expected = ["devices.map", "devices.map", "access.env"]
     assert len(calls) == len(expected)
     new_names = []
@@ -1883,34 +1888,29 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     assert len(set(new_names)) == len(new_names)
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
-def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_path, old_files, as_root):
+def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_path, old_files):
     fresh = Sandbox(tmp_path)
     fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
     fresh.add_tree("old", *old_files)
-    if as_root:
-        fresh.fake_root()
     log, path = _logging_chown(fresh)
     for which in ("old", "new"):
         assert fresh.run(which, "init", HOST, PORT, PATH=path).returncode == 0
     for name in STATE_FILES:
         assert _owner_mode(fresh.pki("new") / name) == _owner_mode(fresh.pki("old") / name)
         assert _owner_mode(fresh.pki("new") / name) == (os.geteuid(), os.getegid(), "0o600")
-    # Nothing to copy an owner from, so no chown at all but a run as root's give-back.
-    assert not log.exists() or all("--from=0" in call for call in log.read_text().splitlines())
+    # Nothing to copy an owner from, so no chown at all.
+    assert not log.exists()
     assert _owner_mode(fresh.pki("new") / "state.lock") == (os.geteuid(), os.getegid(), "0o600")
     assert (fresh.pki("new") / "state.lock").read_bytes() == b""
     assert not (fresh.pki("old") / "state.lock").exists()
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
-def test_a_missing_device_list_is_made_again_as_init_makes_it(both, as_root):
+def test_a_missing_device_list_is_made_again_as_init_makes_it(both):
     # The old script appended to devices.map, which made a missing one. The new one rewrites the
     # list, so it makes a missing one first (under the lock), with init's owner and mode.
-    path = both.fake_root() if as_root else os.environ.get("PATH", "/usr/bin:/bin")
     for which in ("old", "new"):
         (both.pki(which) / "devices.map").unlink()
-    rc, out, err = _same(both, "add-device", "mac", PATH=path)
+    rc, out, err = _same(both, "add-device", "mac")
     assert rc == 0 and err == "" and "Device 'mac' added." in out
     for which in ("old", "new"):
         assert _owner_mode(both.pki(which) / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
@@ -1968,60 +1968,6 @@ def test_the_lock_file_is_made_when_an_older_pki_directory_has_none(box):
     assert _owner_mode(lock) == (os.geteuid(), os.getegid(), "0o600") and lock.read_bytes() == b""
     assert box.run("new", "revoke-device", "mac").returncode == 0
     assert lock.read_bytes() == b"" and box.map_lines("new") == []
-
-
-def test_the_lock_file_is_given_to_the_owner_of_the_pki_directory(box):
-    # Made during a run under sudo the lock file would be root's and the owner could not open it. No
-    # test can be root, so `stat` says here that the lock file is root's, and the script has to answer
-    # with a chown to the owner of the directory before it takes the lock.
-    log, path = _logging_chown(box)
-    lock = box.pki("new") / "state.lock"
-    box.stub_path("stat", f'case "$*" in "-c %u -- {lock}") echo 0 ;; *) exec "{STAT}" "$@" ;; esac\n')
-    assert box.run("new", "add-device", "mac", PATH=path).returncode == 0
-    calls = log.read_text().splitlines()
-    assert calls[0] == f"-- {os.geteuid()} {lock}"
-    assert calls[1].startswith(f"--reference={box.pki('new')}/devices.map -- ")
-    # When that chown fails nothing is changed.
-    original = (box.pki("new") / "devices.map").read_bytes()
-    path = box.stub_path("chown", "exit 1\n")
-    done = box.run("new", "add-device", "iphone", PATH=path)
-    assert done.returncode == 1 and (box.pki("new") / "devices.map").read_bytes() == original
-
-
-def test_under_sudo_everything_root_leaves_in_the_pki_directory_goes_back_to_the_owner(box):
-    """
-    Audit WP-O review: `sudo add-device` left root's 0600 key files, and the first `sudo revoke-device` a root's
-    devices/revoked, and from then on no backup of the data directory could copy pki/. No test can be root, so
-    the chown is logged: every run as root ends with one that gives root's entries to the owner of the
-    directory holding the PKI directory (here the sandbox, which is ours). As the owner nothing is given back.
-    A command that changes the PKI directory gives it back while it still holds the state lock, under which
-    backup-data.sh copies it (WP-O review nit 3); install's own EXIT trap gives it back as well (nit 1).
-    """
-    pki = box.pki("new")
-    give_back = f"-R -h --from=0 -- {os.geteuid()}:{os.getegid()} {pki}"
-    log = box.root / "chown.log"
-    # Each give-back is logged with whether another process could take the state lock at that moment.
-    path = box.stub_path("chown", f'case "$*" in *--from=0*)\n'
-                                  f'  if flock -n -s "{pki / "state.lock"}" true; then held=no; else held=yes; fi\n'
-                                  f'  echo "lock held: $held: $*" >> "{log}" ;;\n'
-                                  f'*) echo "$*" >> "{log}" ;;\nesac\nexec "{CHOWN}" "$@"\n')
-    assert box.run("new", "add-device", "iphone", PATH=path).returncode == 0
-    assert "--from=0" not in log.read_text()
-    root = box.fake_root()  # the same stub directory: now `id -u` says 0 as well
-    for args, changes_pki in ((("add-device", "mac"), True), (("revoke-device", "mac"), True),
-                              (("icon-profile",), True), (("list",), False), (("install",), False)):
-        log.unlink(missing_ok=True)
-        done = box.run("new", *args, PATH=root)
-        assert done.returncode == 0, (args, done.stderr)
-        backs = [line for line in log.read_text().splitlines() if "--from=0" in line]
-        assert backs[-1].endswith(f": {give_back}"), args  # the EXIT trap, every run as root
-        if changes_pki:
-            assert backs[0] == f"lock held: yes: {give_back}", (args, backs)
-    # A give-back that fails is a warning; the command's own exit code stands.
-    path = box.stub_path("chown", f'case "$*" in *--from=0*) exit 1 ;; esac\nexec "{CHOWN}" "$@"\n')
-    done = box.run("new", "add-device", "ipad", PATH=path)
-    assert done.returncode == 0 and f"warning: could not give {pki} back to its owner" in done.stderr
-    assert box.run("new", "revoke-device", "nobody", PATH=path).returncode == 1
 
 
 def _slow_sync(box: Sandbox, seconds: float = 1.0) -> str:
@@ -2134,6 +2080,18 @@ def test_add_app_runs_of_one_name_at_the_same_time_leave_the_winner_whole(box):
     bundle = json.loads((box.tmp / box.tmp_entries()[0] / "same.ouraring").read_text())
     assert base64.b64decode(bundle["p12_b64"]) == (devices / "same.p12").read_bytes()
     assert box.ring_calls() == [LIST, LIST, ["add-device", "same"]] and not _leftovers(box)
+
+
+def test_icon_profile_holds_the_lock_while_it_writes_the_profile(box):
+    # backup-data.sh copies pki/ under a shared lock, so it must never see the profile half written. The
+    # profile's UUIDs come from `tr`, run while the heredoc fills the already truncated file.
+    log = box.root / "tr.log"
+    lock = box.pki("new") / "state.lock"
+    path = box.stub_path("tr", f'if flock -n -s "{lock}" true; then echo free; else echo held; fi >> "{log}"\n'
+                               f'exec "{shutil.which("tr")}" "$@"\n')
+    done = box.run("new", "icon-profile", PATH=path)
+    assert done.returncode == 0, done.stderr
+    assert log.read_text().splitlines() == ["held", "held"]
 
 
 def test_a_state_change_waits_while_another_process_holds_the_lock(box):

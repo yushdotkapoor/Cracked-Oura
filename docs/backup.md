@@ -26,7 +26,7 @@ somewhere else, the remote-access files are not in the archive. The backup refus
 if `pki/` or anything in it is a symbolic link, anything but a regular file or directory, or not owned
 by or not readable for you. It checks and copies `pki/` under `oura-access.sh`'s lock
 (`pki/state.lock`), so it waits while that script is changing `pki/`, for up to 60 seconds, and then
-fails. Under `sudo`, `oura-access.sh` gives what it made back to you before it lets that lock go.
+fails. `oura-access.sh` refuses to change `pki/` as root; only its `install` runs with `sudo`.
 
 Nothing else from the data directory is archived. In particular these are **not** in it:
 
@@ -268,7 +268,7 @@ directory survived, `ls "$DATA.old-<date>/pki/devices/revoked"` shows every revo
 the time it was revoked at the end of its name):
 
 ```sh
-deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it revokes the ring token too
+deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it refuses to run as root
 ```
 
 Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
@@ -331,7 +331,8 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   never be shown. The registration bullet below then applies too.
 - **Made before `add-app` (step 6):** the server does not know the app's device token (uploads get 401
   and the app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know
-  its certificate either. Give the app a new bundle, as in steps 6, 7 and 9: `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
+  its certificate either. Give the app a new bundle, as in steps 6, 7 and 9:
+  `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
   deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
   import puts the new credentials in force and lifts the app's upload pause. **Never delete or
   reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
@@ -429,7 +430,7 @@ private half. They check that:
 - `DEST` on the data directory's filesystem, or in a btrfs subvolume of it, is warned about (in
   `--check`, the run and the status), and `DEST` on another filesystem is not;
 - `pki/` is checked and copied only while `oura-access.sh` does not hold its lock, and an unreadable
-  entry in it is refused with the `chown` that fixes it;
+  entry in it is refused with the `find … chown -h` that fixes it;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
 - each archive is encrypted to the pinned key only: not to another key with the same user id, and not to
@@ -488,6 +489,6 @@ Run these on the server after setup, from the checkout the service runs from (`~
 | `another backup … is running` | wait for it to finish |
 | `SQLite snapshot (VACUUM INTO) … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |
 | `…/pki … symbolic link` / `not a regular file or directory` | move that entry out of `pki/` (or make `pki/` a real directory again) |
-| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an earlier `sudo oura-access.sh`: run the `sudo chown -R "$USER": …/pki` the message prints |
+| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the `sudo find '…/pki' -xdev -user 0 \( -type d -o -links 1 \) -exec chown -h -- <you>: {} +` the message prints, not `chown -R` (as root, a hard link in `pki/` would hand you any root-owned file). If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
 | `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
 | warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |

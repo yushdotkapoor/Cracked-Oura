@@ -955,6 +955,8 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(scratch, keys, entry
     """
     Audit: root-owned files that oura-access.sh left in pki/ under sudo made every backup fail at the copy. An
     entry not owned by the user gets the same refusal; making one needs root, so only unreadable ones run here.
+    The fix it prints is not `chown -R`: as root in a directory the user can write, a hard link there would hand
+    the user any root-owned file. It skips every file with more than one link and says to stop if one is left.
     """
     scratch.good_conf()
     before = _tree(scratch.root)
@@ -965,10 +967,14 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(scratch, keys, entry
         results = [scratch.run(*args) for args in (("--check",), ())]
     finally:
         path.chmod(original)
-    fix = f"run: sudo chown -R {pwd.getpwuid(os.getuid()).pw_name}: '{scratch.data / 'pki'}'"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    line = (f"backup-data: refused: {path} is not owned by or not readable for {user}, so pki/ cannot be backed up."
+            " If root owns it (an older oura-access.sh run with sudo), run:"
+            f" sudo find '{scratch.data / 'pki'}' -xdev -user 0 \\( -type d -o -links 1 \\)"
+            f" -exec chown -h -- {user}: {{}} +"
+            " If anything root owns with more than one link is left after that, stop and look at it; do not chown it.")
     for result in results:
-        assert result.returncode == 2 and "refused" in result.stderr, (result.returncode, result.stderr)
-        assert f"{path} is not owned by or not readable" in result.stderr and fix in result.stderr, result.stderr
+        assert result.returncode == 2 and line in result.stderr.splitlines(), (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
 
 

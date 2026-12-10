@@ -28,14 +28,14 @@
 #   - any other name: "error: no device named '<name>'" and exit code 1;
 #   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
 # Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
-# was not revoked (or could not be looked up) and which command revokes it, in two cases:
-#   - run as root (sudo), for a name on the device list: the ring commands never run as root;
-#   - not run as root, when a ring command fails or cannot be started (no backend interpreter, a
-#     backend without the `ring` commands), for a name on the device list or not.
-# In every other case there is no warning line: as root for a name not on the list (no token is
-# looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
-# looked up), and when the ring commands revoke the token, find it revoked already or find none of
-# that name.
+# was not revoked (or could not be looked up) and which command revokes it, when a ring command fails
+# or cannot be started (no backend interpreter, a backend without the `ring` commands), for a name on
+# the device list or not. In every other case there is no warning line: for a name that cannot be a
+# device name (lowercase letters, digits, '-'; nothing is looked up), and when the ring commands revoke
+# the token, find it revoked already or find none of that name.
+#
+# Only install runs with sudo: every command that writes in the PKI directory refuses to run as root,
+# so none of its files become root's.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
@@ -135,13 +135,6 @@ state_lock() {
     if [ ! -e "$STATE_LOCK" ]; then
         : >> "$STATE_LOCK" || return 1
     fi
-    # The lock file belongs to the owner of the PKI directory: made during a run under sudo it
-    # would be root's, and the owner's next command could not open it.
-    local dir_owner
-    dir_owner=$(stat -c %u -- "$PKI_DIR") || return 1
-    if [ "$(stat -c %u -- "$STATE_LOCK")" != "$dir_owner" ]; then
-        chown -- "$dir_owner" "$STATE_LOCK" || return 1
-    fi
     exec 9< "$STATE_LOCK" || return 1
     if ! flock -w "$LOCK_WAIT" 9; then
         exec 9<&-
@@ -188,28 +181,18 @@ state_tmp_clear() {
     rm -f -- "$1".tmp.??????????
 }
 
-# Design v3: nothing in the data directory may become root's. Under sudo (add-device, revoke-device, init and
-# icon-profile can run so), every file and directory in PKI_DIR that is root's at the end goes to the owner of
-# the directory holding PKI_DIR, as put_in_place does for the state files; root's from an earlier run too.
-# A command that changes PKI_DIR gives it back before the state lock goes (backup-data.sh copies PKI_DIR under
-# that lock): those that hold the lock to the end do so in the EXIT trap, which runs before the lock is let go;
-# revoke-device, which lets it go earlier, also calls it first. The EXIT trap is the safety net for every run as
-# root, so this must not fail: a failure is a warning.
-give_pki_back() {
-    local owner
-    [ "$(id -u)" = 0 ] && [ -d "$PKI_DIR" ] || return 0
-    owner=$(stat -c %u:%g -- "$(dirname -- "$PKI_DIR")") || owner=""
-    case $owner in "" | 0:*) return 0 ;; esac
-    # -R with -h: a symbolic link is changed itself and never followed.
-    chown -R -h --from=0 -- "$owner" "$PKI_DIR" ||
-        echo "warning: could not give $PKI_DIR back to its owner; run: sudo chown -R $owner '$PKI_DIR'" >&2
+# Design v3: nothing in the data directory may become root's, so no command that writes in PKI_DIR runs as
+# root; only install, which writes only to nginx, does. Giving root's files back afterwards would mean a chown
+# as root in a directory the owner can write, and a hard link there would hand the owner any root-owned file.
+refuse_root() {
+    [ "$(id -u)" != 0 ] || die "$1 must not run as root (its files in $PKI_DIR must stay yours); run it without sudo"
 }
 
 put_in_place() {
     local tmp=$1 file=$2
     # mktemp made the new file with mode 0600 and the caller as owner, which is also what a state
     # file gets that did not exist before. One that replaces a file takes over its owner, group and
-    # mode: `sudo oura-access.sh add-device` must not turn the owner's device list into root's.
+    # mode: a group or mode the owner gave the device list stays as it was.
     if { [ ! -e "$file" ] || { chown --reference="$file" -- "$tmp" && chmod --reference="$file" -- "$tmp"; }; } 2>/dev/null \
             && sync -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file"; then
         return 0
@@ -291,6 +274,7 @@ random_password() {
 }
 
 cmd_init() {
+    refuse_root init
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
     valid_host "$host" || die "invalid hostname: $host"
@@ -451,6 +435,7 @@ device_fingerprint() {
 }
 
 cmd_add_device() {
+    refuse_root add-device
     local name=${1:-}
     valid_device_name "$name" || die "usage: oura-access.sh add-device <name>  (lowercase letters, digits, dashes)"
     load_settings
@@ -710,6 +695,7 @@ map_lines_of() {
 }
 
 cmd_revoke_device() {
+    refuse_root revoke-device
     local name=${1:-}
     [ -n "$name" ] || die "usage: oura-access.sh revoke-device <name>"
     load_settings
@@ -723,11 +709,9 @@ cmd_revoke_device() {
     if [ -z "$lines" ]; then
         state_unlock
         # No certificate by that name. A ring token may still be left from a revoke that was cut
-        # short, so it gets its chance (not as root, which never runs the ring commands). The list
-        # comes first: `ring revoke-device` succeeds on a token revoked before as well, so only the
-        # list tells whether this run revoked it. What the list command says on failure is kept
-        # for the warning, which must come first on standard error.
-        [ "$(id -u)" != 0 ] || die "no device named '$name'"
+        # short, so it gets its chance. The list comes first: `ring revoke-device` succeeds on a
+        # token revoked before as well, so only the list tells whether this run revoked it. What the
+        # list command says on failure is kept for the warning, which must come first on standard error.
         # The state goes on a line of its own, after anything the list command wrote to stderr.
         if ! state=$( { ring_token_state "$name" && printf '\n%s\n' "$TOKEN_STATE"; } 2>&1 ); then
             ring_failure_from "$state" "'ring list-devices' gave no list this script can read"
@@ -759,25 +743,19 @@ cmd_revoke_device() {
     for f in "$PKI_DIR/devices/$name".*; do
         [ -e "$f" ] && mv "$f" "$PKI_DIR/devices/revoked/$(basename "$f").$(date +%Y%m%d%H%M%S)"
     done
-    give_pki_back || true   # a devices/revoked made under sudo is root's
     state_unlock
 
     # The certificate is off the list before the token is looked at, and whatever happens to the
     # token below, this command ends as it always did: the same line on standard output, exit 0.
     # The token step can only add the two warning lines the help text describes.
-    if [ "$(id -u)" = 0 ]; then
-        echo "warning: run as root, so a ring token of '$name' (if it has one) was NOT revoked." >&2
-        echo "warning: run this as your own user: $(ring_revoke_hint "$name")" >&2
-    else
-        revoke_ring_token "$name" || token_rc=$?
-        case $token_rc in
-            0|3) ;;   # 3: the device never had a ring token, which is the usual case
-            *)
-                echo "warning: a ring token of '$name' (if it has one) was NOT revoked: $RING_FAILURE" >&2
-                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
-                ;;
-        esac
-    fi
+    revoke_ring_token "$name" || token_rc=$?
+    case $token_rc in
+        0|3) ;;   # 3: the device never had a ring token, which is the usual case
+        *)
+            echo "warning: a ring token of '$name' (if it has one) was NOT revoked: $RING_FAILURE" >&2
+            echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+            ;;
+    esac
     echo "Device '$name' revoked. Apply it with: sudo $SCRIPT_DIR/oura-access.sh install"
 }
 
@@ -799,8 +777,9 @@ cmd_list() {
 # nginx refuses it and iOS falls back to a letter. A Web Clip profile carries the icon itself,
 # which keeps "no response without a key" intact.
 cmd_icon_profile() {
+    refuse_root icon-profile
     load_settings
-    # Held to the end, so a run under sudo gives its new file back before a backup can copy it.
+    # Held to the end, so that a backup never copies the profile half written.
     state_lock || die "nothing was changed"
     local icon="$SCRIPT_DIR/../../frontend/public/apple-touch-icon.png"
     local out="$PKI_DIR/home-screen-icon.mobileconfig"
@@ -903,7 +882,7 @@ cmd_install() {
     # variable and reads it when it runs: a path pasted into the trap text would be run as shell
     # code, and this command runs as root.
     INSTALL_TMP=$tmp
-    trap 'rm -f -- "$INSTALL_TMP"; give_pki_back || true' EXIT
+    trap 'rm -f -- "$INSTALL_TMP"' EXIT
     render_site "$PORT" "$NGINX_CONF_DIR" > "$tmp"
     install -m 0644 -o root -g root "$tmp" "$NGINX_SITE"
     rm -f -- "$tmp"
@@ -926,7 +905,6 @@ cmd_render() {
     render_site "${1:?listen}" "${2:?conf dir}"
 }
 
-[ "$(id -u)" != 0 ] || trap 'give_pki_back || true' EXIT
 case "${1:-}" in
     init) shift; cmd_init "$@" ;;
     add-device) shift; cmd_add_device "$@" ;;
