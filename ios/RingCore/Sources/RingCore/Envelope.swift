@@ -60,7 +60,7 @@ public struct EnvelopeParser {
     private var records: [RingRecord] = []
     private var skipped: [RingRecord] = []
     private var skippedAt: [Int] = []
-    private var highestMs: UInt64?             // skipped records included, so one far-past record hides nothing
+    private var highestMs: UInt64?             // skipped ones included; a max, so only a far-past FIRST record can hide the next envelope
     private var damaged = false
 
     public init() {}
