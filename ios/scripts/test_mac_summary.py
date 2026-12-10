@@ -893,7 +893,10 @@ class MacCheckRunTests(unittest.TestCase):
             [name for name, row in steps.items() if row[0] != "0"],
             ["xcode-device", "sim-run", "xcode-sim-test"],
         )
-        self.assertIn("| xcode-sim-jtest | 0 | 0 | xcode-sim-jtest.log |", summary)
+        # Any seconds: `date +%s` gives 1 to a step that crosses a second boundary.
+        self.assertRegex(
+            summary, r"\| xcode-sim-jtest \| 0 \| \d+ \| xcode-sim-jtest\.log \|"
+        )
         self.assertIn(
             "-scheme OuraRing (J test) -configuration Debug -destination generic/platform=iOS "
             "Simulator CODE_SIGNING_ALLOWED=NO build\n",

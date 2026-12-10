@@ -1,7 +1,8 @@
 // Command encodings (design v3 G, G2, G3).
 //
-// The firmware-request and extended-request-layout vectors are test data ported from open_oura
-// (crates/oura-protocol/src/protocol.rs:421-443), under its licence:
+// The firmware-request and extended-request-layout vectors and the clock time 1782043215 (`4fd2376a`) are test
+// data ported from open_oura (crates/oura-protocol/src/protocol.rs:421-443, events.rs:1317-1323), under its
+// licence:
 //
 //   MIT License
 //

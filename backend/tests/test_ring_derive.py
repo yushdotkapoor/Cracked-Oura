@@ -1,5 +1,5 @@
 # Tests for backend/src/ring/derive.py: design v3, F2 and I1 WP3d, with amendments 1, 2, 3, 4, 10 and 11
-# (/tmp/ring-design; amendment 10, SHA-256 c3c5e1f6...18ee, replaces 5 to 9; amendment 11, 12b248ae...1506, replaces
+# (amendment 10, SHA-256 c3c5e1f6...18ee, replaces 5 to 9; amendment 11, 12b248ae...1506, replaces
 # rule 2 of amendment 10's F-5). The `interval` keyword is amendment 2, B-F3; the guard and its test lines are
 # amendment 10, F-5 and amendment 11, plus one decision of the Project Agent (rule 8, labels only from written
 # sessions); time_in_bed is amendment 4, N6, and the series amendment 10, F-1. Synthetic data only.

@@ -11,6 +11,31 @@ The commands WP2b adds to backend/src/cli.py and the two routes `cli import-retr
 
 For the retry copies the import itself is a stub (OuraParser.parse_zip) and the files live in a scratch data
 directory (sync.py reads CRACKED_OURA_DATA_DIR on every call). Serials, keys, readings and exports are invented.
+
+The key of design C's shared vector (4431967d...) is test data from open_oura, https://github.com/Th0rgal/open_oura
+at commit e57c43c, crates/oura-link/src/client.rs:943, used under its licence:
+
+    MIT License
+
+    Copyright (c) 2026 Thomas Marchand
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
 """
 import hashlib
 import http.server
@@ -680,6 +705,17 @@ def test_status_prints_what_get_status_returns_and_no_reading_value(env, capsys,
     for value in ("157", "163", "36.789", "35.4321", "36.79", "35.43"):
         assert value not in out, value
     assert "cor1_" not in out
+
+
+def test_status_shows_the_last_upload_count_only_above_zero(env, capsys, monkeypatch):
+    """WP-F review: a sync usually ends with an empty final batch, after which "0 records" would always show."""
+    registered()
+    device_id, _ = devices.create_device("phone", CERT)
+    ingest([rec(1000), rec(2000)], device=device_id, now=NOW - HOUR)
+    assert f"  last upload     {cli._when(NOW - HOUR)} by phone, 2 records\n" in status_run(capsys, monkeypatch)
+    ingest([], device=device_id, now=NOW, final=True)
+    out = status_run(capsys, monkeypatch)
+    assert f"  last upload     {cli._when(NOW)} by phone\n" in out and "0 records" not in out
 
 
 def test_status_with_no_role_is_an_error(env, capsys, monkeypatch):
