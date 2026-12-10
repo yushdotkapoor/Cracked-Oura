@@ -348,11 +348,13 @@ final class PairingRobustnessTests: XCTestCase {
 
     // MARK: The identifier after "forget the ring again" (ios-protocol-safety-4)
 
-    func testANoToBondQuestion1ClearsTheRecordedIdentifier() {
+    func testANoToBondQuestion1ClearsTheRecordedIdentifier() throws {
         let w = PairingWorld()
         w.owner.script["pairingPromptSeen"] = [.no]
         guard case .stopped(at: .r5, let reason) = w.run() else { return XCTFail() }
-        XCTAssertTrue(reason.contains("forget the ring again"), reason)
+        let forget = try XCTUnwrap(reason.range(of: "forget the ring again"), reason)
+        let retry = try XCTUnwrap(reason.range(of: "tap Retry"), reason)
+        XCTAssertLessThan(forget.lowerBound, retry.lowerBound, "forget before Retry (the review): \(reason)")
         XCTAssertNil(w.wizard?.peripheralId, "the next run scans for the ring")
         XCTAssertEqual(w.run(), .finished)   // R5 records it again
         XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)

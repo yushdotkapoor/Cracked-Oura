@@ -811,7 +811,7 @@ public final class PairingFlow: @unchecked Sendable {
             // The owner forgets the ring again, so its Bluetooth identifier may change: the next run scans for
             // it rather than connecting by the old one (ios-protocol-safety-4). R5 records it again.
             try updateWizard(serial, at: .r5) { $0.peripheralId = nil }
-            throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.resetNotPairedText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
+            throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. First forget the ring again in iOS Settings, Bluetooth. " + Self.resetNotPairedText)
         }
         try updateWizard(serial, at: .r5) { w in
             w.promptSeen = promptSeen
@@ -972,10 +972,11 @@ public final class PairingFlow: @unchecked Sendable {
             return .refusedAfterAnEarlierInstall
         case .frame(let frame):
             log.note("pairing", "R9 install refused")
-            // Only `25 01 xx` and `2f 02 2f xx`, xx not 00, are refusals the design names (A26 §1, A28 §4.1);
-            // another frame here (`2f 02 2f 00`, `2f 01 2f`) ends "refused" but may not mean the key stayed off.
+            // The install's refusals (v3:902, :964; A22 U:26): `25 01 xx` and `2f 02 2f xx`, xx not 00 (00 left out
+            // by analogy with A26 §1). Another frame here (`2f 02 2f 00`, `2f 01 2f`) ends "refused" but may not
+            // mean the key stayed off the ring.
             let explicit = (frame.tag == 0x25 && frame.payload.count == 1 && frame.payload[0] != 0x00)
-                || (frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[1] != 0x00)
+                || (frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[0] == 0x2f && frame.payload[1] != 0x00)
             let w = try updateWizard(serial, at: .r9) { w in
                 w.installState = .refused
                 w.installRefusedOnly = explicit && (!sentBefore || before.installRefusedOnly)

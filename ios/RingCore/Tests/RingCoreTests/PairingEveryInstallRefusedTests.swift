@@ -124,10 +124,11 @@ final class PairingEveryInstallRefusedTests: XCTestCase {
     }
 
     /// The review: only `25 01 xx` and `2f 02 2f xx`, xx not 00, are refusals the design names (A26 §1, A28
-    /// §4.1). A first install answered `2f 02 2f 00` or `2f 01 2f` ends "refused" too, but keeps the bit false:
+    /// §4.1). A first install answered `2f 02 2f 00`, `2f 01 2f` or `2f 03 2f 02 00` ends "refused" too, but keeps the bit false:
     /// §3.2's text and no Abandon.
     func testARefusalOfAShapeTheDesignDoesNotNameGivesNoAbandon() throws {
-        let replies: [(String, [UInt8])] = [("2f 02 2f 00", [0x2f, 0x02, 0x2f, 0x00]), ("2f 01 2f", [0x2f, 0x01, 0x2f])]
+        let replies: [(String, [UInt8])] = [("2f 02 2f 00", [0x2f, 0x02, 0x2f, 0x00]), ("2f 01 2f", [0x2f, 0x01, 0x2f]),
+                                            ("2f 03 2f 02 00", [0x2f, 0x03, 0x2f, 0x02, 0x00])]
         for (name, reply) in replies {
             let w = PairingWorld()
             w.ring.installMode = { _ in .frame(reply) }
