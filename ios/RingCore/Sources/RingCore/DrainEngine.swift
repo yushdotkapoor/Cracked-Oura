@@ -651,13 +651,10 @@ public final class DrainEngine: @unchecked Sendable {
                 if let end = persist(s, { $0.ffAtTop = true }) { return end }
                 s.freshAfterEmpty = true
                 return .fresh
-            } else if records.isEmpty, summary.result == 0x00 {
-                // Round 3 item 9: 00 with nothing, from a start that just delivered records, proves nothing. No
-                // `ff_at_top`, no rollback, and no anchor from the unconfirmed record; the next session reads again.
-                s.lastAccepted = nil
-                return .fresh
-            } else if !records.isEmpty {
+            } else if !records.isEmpty || summary.result == 0x00 {
                 // The marker's record was damaged in transit: back to the marker before it, read from this fetch.
+                // 00 with nothing (round 4 item 14) proves nothing either way: no `ff_at_top`, but back all the same,
+                // so a spurious marker never holds the cursor; the next session reads from the marker before.
                 // No anchor: that ACCEPT took it from the damaged record, and an earlier fetch's is none (item 8).
                 // `replaying` until a marker past the rollback is committed (item 10): if that commit fails, the
                 // next session reads the records the rolled-back ACCEPT sealed as a replay, with no evidence and
@@ -675,6 +672,7 @@ public final class DrainEngine: @unchecked Sendable {
                 s.lastAccepted = nil
                 s.acceptedAny = c.acceptedAny
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
+                if records.isEmpty { return .fresh }
             }
         }
         let marker = s.ring.marker

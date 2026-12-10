@@ -573,12 +573,14 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertEqual(w.neverUploaded.map(\.uid), [])
     }
 
-    /// Round 3 item 9 (replacing item 5's N2): the fetch made again answers with no record. ff is the design row
-    /// (learn `ff_at_top`). 00 is a refusal that proves nothing: no `ff_at_top`, no rollback, no anchor from the
-    /// unconfirmed record, and no more back-off.
+    /// Round 3 item 9 (replacing item 5's N2), as round 4 item 14 changed it: the fetch made again answers with no
+    /// record. ff is the design row (learn `ff_at_top`). 00 is a refusal that proves nothing: no `ff_at_top`, no
+    /// anchor from the unconfirmed record, no more back-off, and back to the marker before it as a replay, so the
+    /// next session reads those records again.
     func testAnEmptyAnswerToTheFetchMadeAgainLearnsTheTopOnlyOnFF() {
         for result: UInt8 in [0xff, 0x00] {
             let label = "result \(result)"
+            let refused = result == 0x00
             let w = DrainWorld()
             let ring = w.ring
             ring.logsClock = { _ in false }
@@ -588,10 +590,73 @@ final class DrainFarFutureTests: XCTestCase {
             XCTAssertEqual(w.session(), .ok, label)
             w.upload()
             XCTAssertEqual(ring.fetchStarts, [0, c, c - 100, c - 1000, 0], label)
-            XCTAssertEqual(w.ringState.ffAtTop, result == 0xff, label)
+            XCTAssertEqual(w.ringState.ffAtTop, !refused, label)
+            XCTAssertEqual(w.ringState.cursorMs, refused ? 0 : c, label)
+            XCTAssertEqual(w.ringState.marker == nil, refused, label)
+            XCTAssertEqual(w.ringState.replaying, refused, label)
+            XCTAssertEqual(w.log.count(containing: "not delivered again"), refused ? 1 : 0, label)
+            XCTAssertEqual(Self.anchors(w), refused ? [] : [c], label)
+            ring.fetchMode = { _, _ in .normal }
+            w.pass(Self.hour)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
             XCTAssertEqual(w.ringState.cursorMs, c, label)
-            XCTAssertEqual(w.log.count(containing: "not delivered again"), 0, label)
-            XCTAssertEqual(Self.anchors(w), result == 0xff ? [c] : [], label)
+            XCTAssertFalse(w.ringState.replaying, label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+        }
+    }
+
+    /// Round 4 item 14 (the review's P18c): on a ring that learned the top, the accepting fetch ends on a record
+    /// that is not on the ring, 1e10 ms ahead, and the fetch made again is answered 00 with nothing. Before, the
+    /// cursor stayed on that record: 15 records held until the 6-hour rebase, or, logging the clock, a rebase and
+    /// `own_clock_missed` for good. Now the drain goes back to the marker before it, and the next session reads
+    /// on from there.
+    func testARefusedFetchMadeAgainOnALearnedRingGoesBack() {
+        for logs in [false, true] {
+            let label = "logs \(logs)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.emptyIsFF = true
+            ring.logsClock = { _ in logs }
+            ring.add(6, step: Self.step)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.setRing { $0.ffAtTop = true }
+            let markerMs = w.ringState.cursorMs
+            w.pass(Self.hour)
+            ring.add(3, step: Self.step)
+            let extraMs = ring.store.last!.ringMs + 10_000_000_000
+            let extra = SimRing.Stored(ringMs: extraMs, tag: 0x60, uid: 0x7ff0_0001,
+                                       body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+            let k = ring.fetchStarts.count + 1
+            ring.fetchMode = { i, start in
+                switch i - k {
+                case 0: return Self.answer(ring.selected(from: start) + [extra])
+                case 4: return Self.answer([])   // the fetch made again, refused
+                default: return .normal
+                }
+            }
+            let anchorsBefore = Self.anchors(w)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            XCTAssertEqual(ring.fetchStarts[k + 3], ring.fetchStarts[k - 1], "\(label): the fetch made again")
+            XCTAssertEqual(w.log.count(containing: "the marker's record was not delivered again"), 1, label)
+            XCTAssertEqual(w.ringState.cursorMs, markerMs, label)
+            XCTAssertTrue(w.ringState.replaying, label)
+            XCTAssertEqual(Self.anchors(w), anchorsBefore, label)
+            for _ in 0 ..< 2 {
+                w.pass(Self.hour)
+                ring.add(3, step: Self.step)
+                XCTAssertEqual(w.session(), .ok, label)
+                w.upload()
+                XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, label)
+                XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            }
+            XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs, label)
+            XCTAssertFalse(Self.anchors(w).contains(extraMs), label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
         }
     }
 
