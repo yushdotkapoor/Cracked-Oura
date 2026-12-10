@@ -715,9 +715,9 @@ def test_a_run_waits_for_the_lock_on_dest(scratch, keys):
 
 def test_the_pki_check_and_copy_wait_while_oura_access_holds_its_lock(scratch, keys):
     """
-    Audit: oura-access.sh changes pki/ under an exclusive flock on pki/state.lock, and under sudo its new files are
-    root's until it gives them back, before it lets the lock go. The check of pki/ waits for the lock too, so it
-    neither refuses for a file that is about to be given back nor writes anything while it waits.
+    Audit: oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (never as root). The check of
+    pki/ and its copy take the same lock, shared, so neither sees a change halfway, and nothing is written while
+    they wait.
     """
     scratch.good_conf()
     data_before = _tree(scratch.data)
@@ -950,14 +950,28 @@ def test_refusal_writes_nothing_and_keeps_the_old_status(scratch, case):
     assert (scratch.data / "backup_status.json").read_bytes() == OLD_STATUS
 
 
-@pytest.mark.parametrize("entry, mode", [("pki/ca.key", 0o000), ("pki/devices", 0o600)])
-def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(scratch, keys, entry, mode):
+def _shell_quoted(text: str) -> str:
+    """`text` as bash's `printf %q` writes it: the quoting of the script's hints."""
+    return subprocess.run(["bash", "-c", 'printf %q "$1"', "_", text], capture_output=True, text=True,
+                          check=True).stdout
+
+
+@pytest.mark.parametrize("entry, mode, root_name", [("pki/ca.key", 0o000, "plain"), ("pki/devices", 0o600, "plain"),
+                                                    ("pki/ca.key", 0o000, "it's a dir")],
+                         ids=["file", "directory", "quote-in-path"])
+def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(tmp_path, keys, entry, mode, root_name):
     """
     Audit: root-owned files that oura-access.sh left in pki/ under sudo made every backup fail at the copy. An
     entry not owned by the user gets the same refusal; making one needs root, so only unreadable ones run here.
     The fix it prints is not `chown -R`: as root in a directory the user can write, a hard link there would hand
     the user any root-owned file. It skips every file with more than one link and says to stop if one is left.
+    WP-O item 18: find starts in pki/ itself, entered by its real path and checked with `pwd -P`, and runs chown
+    with -execdir, so no link on the way leads it out of pki/; the paths are quoted as the hints of
+    oura-access.sh are. It narrows the fix; it does not stop someone with the owner's uid from racing it.
     """
+    root = tmp_path / root_name
+    root.mkdir()
+    scratch = Scratch(root, keys)
     scratch.good_conf()
     before = _tree(scratch.root)
     path = scratch.data / entry
@@ -968,14 +982,33 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(scratch, keys, entry
     finally:
         path.chmod(original)
     user = pwd.getpwuid(os.getuid()).pw_name
+    pki = _shell_quoted(os.path.realpath(scratch.data / "pki"))
+    assert (pki == os.path.realpath(scratch.data / "pki")) == (root_name == "plain")
+    fix = (f'cd -- {pki} && [ "$(pwd -P)" = {pki} ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) '
+           f"-execdir chown -h -- {user}: {{}} +")
     line = (f"backup-data: refused: {path} is not owned by or not readable for {user}, so pki/ cannot be backed up."
-            " If root owns it (an older oura-access.sh run with sudo), run:"
-            f" sudo find '{scratch.data / 'pki'}' -xdev -user 0 \\( -type d -o -links 1 \\)"
-            f" -exec chown -h -- {user}: {{}} +"
+            f" If root owns it (an older oura-access.sh run with sudo), run: {fix}"
             " If anything root owns with more than one link is left after that, stop and look at it; do not chown it.")
     for result in results:
         assert result.returncode == 2 and line in result.stderr.splitlines(), (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
+
+    # Pasted into bash from anywhere, the line gets to sudo (which only shows its arguments here) in pki/ ...
+    shell = 'sudo() { printf "%s\\n" "$PWD" "$@"; }; ' + fix
+    ran = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, cwd="/")
+    shown = ran.stdout.splitlines()[:3]
+    assert ran.returncode == 0 and shown == [os.path.realpath(scratch.data / "pki"), "find", "."], ran
+    # ... and nowhere else: with a parent of pki/ swapped for a link to a copy, cd lands outside the printed
+    # path, `pwd -P` says so, and sudo never runs.
+    moved = scratch.root / "data-moved"
+    scratch.data.rename(moved)
+    scratch.data.symlink_to(moved)
+    try:
+        ran = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, cwd="/")
+    finally:
+        scratch.data.unlink()
+        moved.rename(scratch.data)
+    assert (ran.returncode, ran.stdout) == (1, ""), ran
 
 
 def test_refuses_a_destination_inside_the_repository(scratch, keys):

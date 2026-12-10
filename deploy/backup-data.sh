@@ -288,12 +288,20 @@ elif [ -d "$PKI_DIR" ]; then
     [ -z "$odd" ] || refuse "$odd is not a regular file or directory; refusing to archive it."
     bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
         2>/dev/null) || bad=${bad:-$PKI_DIR}
-    # Not chown -R: as root in a directory this user can write, a hard link there would hand this user any
-    # root-owned file.
-    [ -z "$bad" ] || refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
-        "If root owns it (an older oura-access.sh run with sudo), run:" \
-        "sudo find '$PKI_DIR' -xdev -user 0 \( -type d -o -links 1 \) -exec chown -h -- $(id -un): {} +" \
-        "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."
+    if [ -n "$bad" ]; then
+        # Not chown -R: as root in a directory this user can write, a hard link there would hand this user any
+        # root-owned file. find starts in pki/ itself, entered by its real path and checked with pwd -P (a parent
+        # swapped for a link stops it), and -execdir has chown change one name in its own directory, so no link on
+        # the way leads it out of pki/. Paths are quoted as oura-access.sh quotes its hints (printf %q).
+        pki_real=$(realpath -e -- "$PKI_DIR" 2>/dev/null) || pki_real=$PKI_DIR
+        # $(pwd -P) is text of the printed line, for the owner's shell to run, not this one.
+        # shellcheck disable=SC2016
+        printf -v fix 'cd -- %q && [ "$(pwd -P)" = %q ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) -execdir chown -h -- %q: {} +' \
+            "$pki_real" "$pki_real" "$(id -un)"
+        refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
+            "If root owns it (an older oura-access.sh run with sudo), run: $fix" \
+            "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."
+    fi
     exec 6<&-
 elif [ -e "$PKI_DIR" ]; then
     refuse "$PKI_DIR is not a directory."

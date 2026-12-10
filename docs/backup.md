@@ -432,7 +432,7 @@ private half. They check that:
 - `DEST` on the data directory's filesystem, or in a btrfs subvolume of it, is warned about (in
   `--check`, the run and the status), and `DEST` on another filesystem is not;
 - `pki/` is checked and copied only while `oura-access.sh` does not hold its lock, and an unreadable
-  entry in it is refused with the `find … chown -h` that fixes it;
+  entry in it is refused with the `find … -execdir chown -h` line that fixes it;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
 - each archive is encrypted to the pinned key only: not to another key with the same user id, and not to
@@ -491,6 +491,6 @@ Run these on the server after setup, from the checkout the service runs from (`~
 | `another backup … is running` | wait for it to finish |
 | `SQLite snapshot (VACUUM INTO) … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |
 | `…/pki … symbolic link` / `not a regular file or directory` | move that entry out of `pki/` (or make `pki/` a real directory again) |
-| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the `sudo find '…/pki' -xdev -user 0 \( -type d -o -links 1 \) -exec chown -h -- <you>: {} +` the message prints, not `chown -R` (as root, a hard link in `pki/` would hand you any root-owned file). If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
+| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the line the message prints, `cd -- <pki> && [ "$(pwd -P)" = <pki> ] && sudo find . -xdev -user 0 \( -type d -o -links 1 \) -execdir chown -h -- <you>: {} +`, with `<pki>` the real path of `pki/`. Not `chown -R`: as root, a hard link in `pki/` would hand you any root-owned file. The `pwd -P` check and `-execdir` keep `find` and `chown` from following a link out of `pki/`. If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
 | `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
 | warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |
