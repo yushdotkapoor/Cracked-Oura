@@ -44,7 +44,6 @@ settings:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Automatic
 
 targets:
@@ -70,6 +69,11 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)
         PRODUCT_NAME: OuraRing
+        # iPhone only, set on each target: XcodeGen's iOS preset gives every target "1,2", over the project's
+        # settings. An iPad-capable app gets Xcode's "All interface orientations must be supported unless the app
+        # requires full screen" (iPad multitasking); UIRequiresFullScreen is deprecated from iPadOS 26 (TN3192),
+        # and on an iPhone this changes nothing.
+        TARGETED_DEVICE_FAMILY: "1"
         # No "My Mac (Designed for iPhone)" or Vision Pro destination: they build with the iphoneos SDK, so
         # the guard above lets the live id through, and they would install the app on that device.
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -139,6 +143,7 @@ targets:
         # The live app's id plus `.jtest`; CRACKED_OURA_BUNDLE_ID and the team come from the project's configFiles.
         PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).jtest
         PRODUCT_NAME: OuraRingJTest
+        TARGETED_DEVICE_FAMILY: "1"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) RING_J_TEST"
         # As for the app: no "Designed for iPhone" destination on a Mac or a Vision Pro.
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -166,6 +171,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests
+        TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:

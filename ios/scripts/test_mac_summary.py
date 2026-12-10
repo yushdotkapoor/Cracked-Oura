@@ -127,6 +127,7 @@ Build settings for action build and target OuraRing:
     SWIFT_VERSION = 5.10
     EFFECTIVE_SWIFT_VERSION = 5
     SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG
+    TARGETED_DEVICE_FAMILY = 1
 Build settings for action build and target OuraRing:
     CONFIGURATION = Release
     SWIFT_VERSION = 5.10
@@ -305,7 +306,7 @@ class MacSummaryTests(unittest.TestCase):
     def test_settings_and_steps(self):
         self.assertIn(
             "- Debug: SWIFT_VERSION=5.10, EFFECTIVE_SWIFT_VERSION=5, "
-            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG",
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG, TARGETED_DEVICE_FAMILY=1",
             self.summary,
         )
         self.assertIn(
@@ -808,6 +809,9 @@ case "$*" in
         "    CONFIGURATION = $config" "    DEVELOPMENT_TEAM = ${STUB_TEAM:-}" \
         "    PRODUCT_BUNDLE_IDENTIFIER = ${STUB_BUNDLE:-org.crackedoura.ring}" ;;
 *"scripted fakes"*) mkdir -p "$STUB_APP" ;;
+*"J test"*"generic/platform=iOS -allowProvisioningUpdates"*)
+    echo "error: No profiles for '${STUB_BUNDLE:-}.jtest' were found (team ${STUB_TEAM:-})"
+    exit 65 ;;
 *"generic/platform=iOS -allowProvisioningUpdates"*)
     echo "error: No profiles for '${STUB_BUNDLE:-}' were found (team ${STUB_TEAM:-})"
     exit 65 ;;
@@ -891,7 +895,7 @@ class MacCheckRunTests(unittest.TestCase):
         self.assertNotIn("unbound", run.stderr)
         self.assertEqual(
             [name for name, row in steps.items() if row[0] != "0"],
-            ["xcode-device", "sim-run", "xcode-sim-test"],
+            ["xcode-device", "xcode-device-jtest", "sim-run", "xcode-sim-test"],
         )
         # Any seconds: `date +%s` gives 1 to a step that crosses a second boundary.
         self.assertRegex(
@@ -922,8 +926,9 @@ class MacCheckRunTests(unittest.TestCase):
                 steps[name][0:3:2], ["unable", "xcodebuild does not run (Xcode)"]
             )
         self.assertEqual(steps["xcode-device"][0], "unable")
+        self.assertEqual(steps["xcode-device-jtest"][0], "unable")
         self.assertEqual(steps["sim-run"][0], "skipped")  # xcode-sim-fakes says why
-        self.assertIn("7 of 12 steps failed (7 unable to run here).", summary)
+        self.assertIn("8 of 13 steps failed (8 unable to run here).", summary)
 
     def test_the_simulator_steps(self):
         run, steps, _, _ = self.run_check("--sim-run", "--sim-test")
@@ -975,8 +980,9 @@ class MacCheckRunTests(unittest.TestCase):
             )
             shown = run.stdout + run.stderr + summary
             self.assertEqual(run.returncode, 1, local)
-            self.assertEqual(steps["xcode-device"][0], "unable", local)
-            self.assertIn(why, steps["xcode-device"][2])
+            for name in ("xcode-device", "xcode-device-jtest"):
+                self.assertEqual(steps[name][0], "unable", local)
+                self.assertIn(why, steps[name][2])
             self.assertNotIn("-allowProvisioningUpdates", calls)
             self.assertNotIn(team, shown)
             self.assertNotIn("acmefake", shown)
@@ -995,9 +1001,21 @@ class MacCheckRunTests(unittest.TestCase):
             "--device", local=local, STUB_TEAM=team, STUB_BUNDLE=bundle
         )
         self.assertEqual(steps["xcode-device"][0], "65")
-        (device,) = [c for c in calls.splitlines() if "ProvisioningUpdates" in c]
-        self.assertTrue(device.endswith(" -allowProvisioningUpdates build"), device)
-        self.assertNotIn("DEVELOPMENT_TEAM", device)  # Xcode reads Local.xcconfig
+        self.assertEqual(steps["xcode-device-jtest"][0], "65")
+        device = [c for c in calls.splitlines() if "ProvisioningUpdates" in c]
+        self.assertEqual(
+            [c.split(" -configuration ")[0].split(" -scheme ")[1] for c in device],
+            ["OuraRing", "OuraRing (J test)"],
+        )
+        for call in device:
+            self.assertTrue(
+                call.endswith(
+                    " -configuration Debug -destination generic/platform=iOS"
+                    " -allowProvisioningUpdates build"
+                ),
+                call,
+            )
+            self.assertNotIn("DEVELOPMENT_TEAM", call)  # Xcode reads Local.xcconfig
         for shown in (run.stdout, run.stderr, summary):
             self.assertNotIn(team, shown)
             self.assertNotIn("AAAAAAAAAA", shown)
@@ -1006,6 +1024,7 @@ class MacCheckRunTests(unittest.TestCase):
             "- Signing: ios/Local.xcconfig: a team and a bundle id (neither shown)",
             "- Debug: PRODUCT_BUNDLE_IDENTIFIER=<redacted>, team=set",
             "error: No profiles for '<redacted>' were found",
+            "error: No profiles for '<redacted>.jtest' were found",
         ]:
             self.assertIn(line, summary)
 

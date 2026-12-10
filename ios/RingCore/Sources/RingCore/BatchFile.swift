@@ -169,9 +169,9 @@ public struct BatchHeader: Equatable, Sendable {
             clockSetJSON = object([("at_ms", int(c.atMs)), ("tz_byte", String(c.tzByte)), ("unix_s", int(c.unixS))])
         }
         let phoneJSON = object([
-            ("app", string(Text.freeText(phone.app))),
-            ("model", string(Text.freeText(phone.model))),
-            ("os", string(Text.freeText(phone.os))),
+            ("app", string(HeaderText.freeText(phone.app))),
+            ("model", string(HeaderText.freeText(phone.model))),
+            ("os", string(HeaderText.freeText(phone.os))),
             ("time_ms", int(phone.timeMs)),
             ("tz", string(ZoneName.sanitised(phone.tz))),
             ("utc_offset_s", offset(phone.utcOffsetS)),
@@ -181,14 +181,14 @@ public struct BatchHeader: Equatable, Sendable {
             ("bootloader", optional(ring.bootloader)),
             ("firmware", optional(ring.firmware)),
             ("hardware_id", optional(ring.hardwareId)),
-            ("serial", string(Text.identifier(ring.serial, lowercase: false))),
+            ("serial", string(HeaderText.identifier(ring.serial, lowercase: false))),
         ])
         let sessionJSON = object([
             ("captured_at_ms", int(session.capturedAtMs)),
             ("cursor_end_ms", int(session.cursorEndMs)),
             ("cursor_start_ms", int(session.cursorStartMs)),
             ("final", session.final ? "true" : "false"),
-            ("id", string(Text.identifier(session.id, lowercase: true))),
+            ("id", string(HeaderText.identifier(session.id, lowercase: true))),
             ("seq", String(min(max(session.seq, 0), Int(integerLimit - 1)))),
         ])
         let tzLogJSON = "[" + tzLog.suffix(maxTzLog).map { entry in
@@ -200,7 +200,7 @@ public struct BatchHeader: Equatable, Sendable {
         }.joined(separator: ",") + "]"
         let top = object([
             ("anchor", anchorJSON),
-            ("batch_id", string(Text.identifier(batchId, lowercase: true))),
+            ("batch_id", string(HeaderText.identifier(batchId, lowercase: true))),
             ("battery", batteryJSON),
             ("clock_set", clockSetJSON),
             ("phone", phoneJSON),
@@ -220,7 +220,7 @@ public struct BatchHeader: Equatable, Sendable {
     private func string(_ value: String) -> String { "\"" + value + "\"" }
 
     private func optional(_ value: String?) -> String {
-        value.map { string(Text.freeText($0)) } ?? "null"
+        value.map { string(HeaderText.freeText($0)) } ?? "null"
     }
 
     private func int(_ value: UInt64) -> String { String(min(value, integerLimit - 1)) }
@@ -229,7 +229,7 @@ public struct BatchHeader: Equatable, Sendable {
 }
 
 /// The string rules of the header.
-enum Text {
+enum HeaderText {
     /// Free text (amendment 1 A2-2): `"`, `\`, U+007F and every scalar below U+0020 become `?`; then the
     /// value is cut to 64 Unicode scalars (amendment 2 B-A3; not grapheme clusters).
     static func freeText(_ value: String) -> String {
@@ -259,7 +259,7 @@ public enum ZoneName {
     /// Every Unicode scalar outside `A-Z a-z 0-9 _ + - /` becomes `?`, then the name is cut to 64 scalars;
     /// an empty name becomes `?`. The result is ASCII and never holds a quote, a control character or a bracket.
     public static func sanitised(_ name: String) -> String {
-        let out = Text.map(name) { u in
+        let out = HeaderText.map(name) { u in
             switch u.value {
             case 0x41 ... 0x5a, 0x61 ... 0x7a, 0x30 ... 0x39, 0x5f, 0x2b, 0x2d, 0x2f: return u
             default: return "?"
