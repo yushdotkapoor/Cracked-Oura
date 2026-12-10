@@ -1,21 +1,70 @@
 """
 Shared pytest setup.
 
-Run from the repository root so `backend` is importable:
-    backend/venv/bin/python -m pytest backend/tests
+Run from the repository root so `backend` is importable, with the data directory, HOME and GNUPGHOME
+under /tmp, in parallel (pytest-xdist, one worker per CPU; pyproject.toml adds --dist worksteal):
+    D=$(mktemp -d /tmp/oura-tests.XXXXXX)
+    CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto
+or one test at a time in one process, for debugging (`-n 0`):
+    CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n 0
 
 The backend resolves its data directory and opens the database at import time,
 so the environment is configured here, before any test module imports `backend`.
+Every test process (the run, and each xdist worker) makes its own new data directory, HOME and GNUPGHOME
+inside the ones given (in the system temp directory for one not given), and refuses to run in the real home.
 """
+import fcntl
 import os
+import pwd
 import tempfile
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
 import pytest
 
-_DATA_DIR = tempfile.mkdtemp(prefix="cracked-oura-test-")
-os.environ["CRACKED_OURA_DATA_DIR"] = _DATA_DIR
+_REAL_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "main")
+_CLAIMS = []  # a descriptor of each directory this process claimed, locked until it exits
+
+
+def _outside_real_home(path: str) -> str:
+    """`path` resolved; RuntimeError if that is the real home or inside it (~/.local/share/CrackedOura is)."""
+    real = os.path.realpath(path)
+    if real == _REAL_HOME or real.startswith(_REAL_HOME + os.sep):
+        raise RuntimeError(f"Refusing to run the tests in {path}: it is in the real home {_REAL_HOME}. Set "
+                           "CRACKED_OURA_DATA_DIR, HOME and GNUPGHOME to directories under /tmp.")
+    return real
+
+
+def _claim(path: str) -> None:
+    """Locks the directory `path` for the life of this process; RuntimeError if another test process holds it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise RuntimeError(f"Refusing to run the tests in {path}: another test process uses it.") from None
+    _CLAIMS.append(fd)
+
+
+def _own_dir(variable: str) -> str:
+    """
+    A new directory of this process only, inside the one the environment variable `variable` names (the system
+    temp directory if none), claimed and set as `variable`. Under xdist the controller, which runs no test, makes
+    its own first, so each worker's is inside the controller's.
+    """
+    given = os.environ.get(variable)
+    if given:
+        os.makedirs(_outside_real_home(given), mode=0o700, exist_ok=True)
+    path = _outside_real_home(tempfile.mkdtemp(prefix=f"cracked-oura-test-{_WORKER}-", dir=given or None))
+    _claim(path)
+    os.environ[variable] = path
+    return path
+
+
+_DATA_DIR = _own_dir("CRACKED_OURA_DATA_DIR")
+_own_dir("HOME")
+_own_dir("GNUPGHOME")
 os.environ["CRACKED_OURA_API_TOKEN"] = "test-token"
 
 TEST_TOKEN = "test-token"

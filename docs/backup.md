@@ -262,8 +262,11 @@ they refuse to run otherwise.
 ### Automated (throwaway keys, no real data)
 
 ```sh
-backend/venv/bin/python -m pytest backend/tests/test_backup_data.py
+D=$(mktemp -d /tmp/oura-tests.XXXXXX)
+CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests/test_backup_data.py -n auto
 ```
+
+(`-n 0` instead of `-n auto` runs them one at a time in one process, for debugging.)
 
 The tests run the script on scratch data directories under `/tmp`. They use a made-up key pair in a
 temporary `GNUPGHOME`: the "server" keyring holds only the public half, the "owner" keyring holds the

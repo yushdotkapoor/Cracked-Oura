@@ -65,7 +65,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 - [x] Fork cloned and verified (full history, level with upstream); `upstream` remote added
 - [x] Backend venv (`backend/venv`, Python 3.12 via `uv`) and frontend deps (`npm ci --legacy-peer-deps`) installed
-- [x] Backend test harness (`backend/tests`, run with `backend/venv/bin/python -m pytest backend/tests` from repo root)
+- [x] Backend test harness (`backend/tests`, run in parallel from repo root with `CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests -n auto`, `D` a throwaway directory under `/tmp`; see the README)
 - [x] `CRACKED_OURA_DATA_DIR` override for tests, Docker and portable installs
 
 ## Phase 1: Make it work and make it safe ✅ code complete (commit 8233939 on `main`)

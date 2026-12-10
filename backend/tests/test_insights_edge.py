@@ -28,11 +28,12 @@ def empty_db(app):
     _clear()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def tiny_db(app):
     """
     30 days: a constant sleep score, steps and activity score rising together (rho = 1),
-    readiness cycling weekly; Sauna logged on 3 evenings, Caffeine on 2.
+    readiness cycling weekly; Sauna logged on 3 evenings, Caffeine on 2. Made for each test, as `empty_db`
+    empties these tables and under xdist an empty-database test may run between two of these.
     """
     from backend.src.database import SessionLocal
     from backend.src.models import Activity, Readiness, Sleep, Tag
