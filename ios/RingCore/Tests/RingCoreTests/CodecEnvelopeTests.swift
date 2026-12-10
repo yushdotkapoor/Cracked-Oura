@@ -286,6 +286,19 @@ final class CodecEnvelopeTests: XCTestCase {
         XCTAssertEqual(ok.records.last?.ringMs, (1 << 53) - 1)
     }
 
+    /// Round 3 item 12: a delta sum past 2^53 that continues a skipped chain is skipped with it, not damage.
+    /// Its base, stored near 2^53, would otherwise damage every fetch while it stays in the buffer.
+    func testASumPast2Pow53OnASkippedBaseIsSkipped() {
+        let start: UInt64 = 1_000_000_000
+        let base: UInt64 = (1 << 53) - 10
+        let parse = run([chunk(envelope(bundled(varint: leb128(start)))
+                               + envelope(bundled(varint: leb128(base)) + bundled(varint: leb128(10)) + bundled(varint: leb128(20)))
+                               + envelope(bundled(varint: leb128(start + 1_200_000))))])
+        XCTAssertFalse(parse.damaged)
+        XCTAssertEqual(parse.records.map(\.ringMs), [start, start + 1_200_000])
+        XCTAssertEqual(parse.skipped.map(\.ringMs), [base, 1 << 53, (1 << 53) + 20])
+    }
+
     func testDamagePartialLengthPrefixAtTheSummary() {
         assertDamaged([chunk(envelope(bundled(varint: leb128(1_000_000_000))) + [0x05])])
     }

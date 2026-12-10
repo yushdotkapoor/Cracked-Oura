@@ -124,12 +124,14 @@ public struct EnvelopeParser {
             var ringMs = value
             var skip = false
             if let previous = previousInEnvelope, value < Self.deltaLimit {
-                ringMs = previous + value   // both below 2^53, so this cannot overflow
-                guard ringMs < Self.ringMsLimit else {
+                ringMs = previous + value   // far below 2^64: below 2^53 plus 10^8 for each record before it
+                skip = previousSkipped   // a delta from a skipped record shares its corrupt base
+                // Past 2^53 is damage, unless it continues a skipped chain: a stored base near 2^53 would
+                // damage every fetch while it stays in the buffer (round 3 item 12).
+                guard ringMs < Self.ringMsLimit || skip else {
                     damaged = true
                     return
                 }
-                skip = previousSkipped   // a delta from a skipped record shares its corrupt base
             }
             // The first record of a fetch is checked against nothing: a fetch with no marker starts at 0 today.
             // WP-R requirement: a fetch with no marker that starts above 0 seeds `highestMs` with its start; never
