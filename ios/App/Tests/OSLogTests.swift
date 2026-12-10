@@ -1492,12 +1492,26 @@ final class OSLogTests: XCTestCase {
         func read(_ s: [Character], _ name: String) -> [String] {
             var messages: [String] = []
             for start in s.indices where s[start] == "." {
-                // `.note(` and `.note (`, which Swift reads as a call; and `.note` with `(` on the next line,
-                // which Swift does not compile, read as one too, so that no spelling is skipped.
+                // `.note(`, `.note (`, ``.`note`(`` and `.note /* c */ (`, which Swift reads as a call; and `.note`
+                // with `(` on the next line, which Swift does not compile, read as one too, so that no spelling
+                // is skipped.
                 let open = methods.compactMap { method -> Int? in
-                    guard s[(start + 1)...].starts(with: method) else { return nil }
-                    var open = start + 1 + method.count
-                    while open < s.count, s[open].isWhitespace { open += 1 }
+                    guard let name = [method, "`\(method)`"].first(where: { s[(start + 1)...].starts(with: $0) })
+                    else { return nil }
+                    var open = start + 1 + name.count
+                    while open < s.count {
+                        if s[open].isWhitespace {
+                            open += 1
+                        } else if s[open...].starts(with: "//") {
+                            open = s[open...].firstIndex(of: "\n") ?? s.count
+                        } else if s[open...].starts(with: "/*") {
+                            open += 2
+                            while open < s.count, !s[open...].starts(with: "*/") { open += 1 }
+                            open += 2
+                        } else {
+                            break
+                        }
+                    }
                     return open < s.count && s[open] == "(" ? open : nil
                 }.first
                 guard let open else { continue }
@@ -1514,19 +1528,23 @@ final class OSLogTests: XCTestCase {
             return messages
         }
         // The reader on the forms the calls take: a choice, literals joined by `+`, a literal inside an
-        // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped);
-        // and a message of another form, which is reported, not skipped.
+        // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped),
+        // the name in backticks and a comment before `(` (the review of 1c9617b: so too); and a message of
+        // another form, which is reported, not skipped.
         let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
             + #"log.note("ble", "new \(unsampled)")"# + "\n"
             + #"log?.note ("ble", "reviewer probe \(unsampled)")"# + "\n"
             + "log?.note\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + #"log?.`note`("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + #"log?.note /* c */ ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + "log?.note // c\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"
             + #"log?.note("ble", message)"#
         XCTAssertEqual(read(Array(sample), "sample"),
                        durations.map { "in \($0) ms" } + codes.flatMap { code in
                            ["before the store", "with the stored credentials"].map { "x \(code), \($0)" }
                        })
-        XCTAssertEqual(missing, (2 ... 4).map { "add samples for sample:\($0): unsampled" })
-        XCTAssertEqual(unsupported, [#"a log call of another form at sample:6: .note("ble", message)"#])
+        XCTAssertEqual(missing, [2, 3, 4, 6, 7, 8].map { "add samples for sample:\($0): unsampled" })
+        XCTAssertEqual(unsupported, [#"a log call of another form at sample:10: .note("ble", message)"#])
         calls = 0
         missing = []
         unsupported = []
