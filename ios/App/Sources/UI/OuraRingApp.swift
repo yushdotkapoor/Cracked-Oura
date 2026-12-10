@@ -14,15 +14,36 @@ struct OuraRingApp: App {
     private let screens: AppScreens?
 
     init() {
-        // AppServices.shared: the same one instance AppDelegate gets (one CredentialStore, one Uploader).
-        if let services = try? AppServices.shared({ try AppDelegate.liveParts() }) {
-            screens = AppScreens(services: services, pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
-                                 cleaner: BundleFileCleaner.appDefault())
-        } else {
-            screens = nil
+        switch AppPartsChoice.from(CommandLine.arguments) {
+        case .live:
+            // AppServices.shared: the same one instance AppDelegate gets (one CredentialStore, one Uploader).
+            if let services = try? AppServices.shared({ try AppDelegate.liveParts() }) {
+                screens = AppScreens(services: services, pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
+                                     cleaner: BundleFileCleaner.appDefault())
+            } else {
+                screens = nil
+            }
+        #if DEBUG
+        case .scripted:
+            screens = Self.scripted()
+        #endif
         }
         screens?.launch()
     }
+
+    #if DEBUG
+    /// `-scriptedFakes` ("OuraRing (scripted fakes)" scheme): the scripted ring and server, in a new temporary
+    /// directory. This init runs before AppDelegate's launch, so `shared` is made here from these parts and
+    /// AppDelegate gets the same instance; `screens(services:)` stops the app if it is not.
+    private static func scripted() -> AppScreens? {
+        let clock = SimClock(nowMs: SystemClock().nowMs())
+        let root = NSTemporaryDirectory() + "ouraring-scripted-" + UUID().uuidString.lowercased()
+        guard let fakes = try? ScriptedFakes(root: root, clock: clock, log: SystemLog(), run: { body in Task { await body() } })
+        else { return nil }
+        _ = clock.runInRealTime()
+        return fakes.screens(services: AppServices.shared { fakes.parts }, pkcs12: SecPKCS12Importer())
+    }
+    #endif
 
     var body: some Scene {
         WindowGroup {

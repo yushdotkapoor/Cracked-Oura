@@ -27,18 +27,27 @@ public final class AppScreens: @unchecked Sendable {
     private let importer: BundleImporter
     private let holding: BundleHolding?
 
-    public init(services: AppServices, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner) {
+    /// `server`: the wizard's and the status screen's server in place of the one the credentials name (the
+    /// debug build's scripted one, `ScriptedFakes`).
+    public init(services: AppServices, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
+                server scripted: ServerAPI? = nil) {
         let parts = services.parts
         self.services = services
         self.holding = holding
         prompt = OwnerPromptAdapter(clock: parts.clock)
         let prompt = prompt
         wizard = WizardModel(prompt: prompt, state: services.state, clock: parts.clock, log: parts.log,
-                             makeFlow: { serial in Self.flow(serial: serial, services: services, owner: prompt) },
+                             makeFlow: { serial in Self.flow(serial: serial, services: services, owner: prompt, server: scripted) },
                              recheckArming: { services.coordinator.recheckArming() })
         let server = CurrentServerAPI(credentials: services.credentials, connections: parts.connections)
+        let report: @Sendable () async -> ServerReport
+        if let scripted {
+            report = { (try? await scripted.status()).map { .status($0) } ?? .unreachable }
+        } else {
+            report = { await server.report() }
+        }
         status = StatusModel(state: services.state, files: parts.files, clock: parts.clock, log: parts.log,
-                             server: { await server.report() }, wake: { _ = services.wake() })
+                             server: report, wake: { _ = services.wake() })
         let hosts = HostQuestion()
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
                                   credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log)
@@ -66,7 +75,7 @@ public final class AppScreens: @unchecked Sendable {
     /// A flow for `serial` over the ring's one transport when its identifier is known (the ring's entry, or
     /// the wizard's record), else the scanning one; R16 drains through the background's engine when the ring
     /// has an entry, else through one of its own on the flow's transport.
-    static func flow(serial: String, services: AppServices, owner: OwnerPrompt) -> WizardFlow {
+    static func flow(serial: String, services: AppServices, owner: OwnerPrompt, server: ServerAPI? = nil) -> WizardFlow {
         let parts = services.parts
         let state = try? services.state.read()
         let known = state?.rings[serial]?.peripheralId ?? state?.wizard.flatMap { $0.serial == serial ? $0.peripheralId : nil }
@@ -85,7 +94,7 @@ public final class AppScreens: @unchecked Sendable {
             notifier: parts.notifier, log: parts.log, appInfo: parts.appInfo, gate: services.gate))
         let flow = PairingFlow(transport: transport, cipher: parts.cipher, digest: parts.digest, clock: parts.clock,
                                zone: parts.zone,
-                               server: CurrentServerAPI(credentials: services.credentials, connections: parts.connections),
+                               server: server ?? CurrentServerAPI(credentials: services.credentials, connections: parts.connections),
                                keys: parts.keychain, owner: owner, state: services.state, drain: drain,
                                notifier: parts.notifier, log: parts.log, gate: services.gate)
         // Kept for the next run only while its transport has reached no ring, or the one the state records:
@@ -149,6 +158,22 @@ final class RoutedTransport: RingTransport, @unchecked Sendable {
     func write(_ bytes: [UInt8]) async throws { try await scanning.write(bytes) }
     func notifications() -> AsyncStream<[UInt8]> { scanning.notifications() }
     var lastAttErrorWasInsufficientSecurity: Bool { scanning.lastAttErrorWasInsufficientSecurity }
+}
+
+/// Which parts the app runs on (review item 12): the live ones, unless a debug build was started with
+/// `-scriptedFakes` (ScriptedParts.swift). A release build has no other case, and ignores the argument.
+enum AppPartsChoice: Equatable {
+    case live
+    #if DEBUG
+    case scripted
+    #endif
+
+    static func from(_ arguments: [String]) -> AppPartsChoice {
+        #if DEBUG
+        if arguments.contains(ScriptedFakes.argument) { return .scripted }
+        #endif
+        return .live
+    }
 }
 
 /// A ring's transport over a base BLETransport: `LinkedTransport` (tests: one that records its calls).

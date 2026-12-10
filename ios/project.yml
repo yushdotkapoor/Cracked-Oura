@@ -102,3 +102,13 @@ schemes:
     test:
       targets:
         - OuraRingTests
+  # The app over scripted fakes (App/Sources/UI/Debug): no Keychain, Bluetooth, network or app directory.
+  # Debug configuration only; a release build compiles none of it and ignores the argument.
+  OuraRing (scripted fakes):
+    build:
+      targets:
+        OuraRing: all
+    run:
+      config: Debug
+      commandLineArguments:
+        "-scriptedFakes": true
