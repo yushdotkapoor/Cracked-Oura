@@ -428,6 +428,23 @@ final class BackgroundCoordinatorTests: XCTestCase {
         await coordinator.idle()
     }
 
+    /// WP-V review: a ring with no drain engine is skipped with a line of its own, so that J5's "every connected
+    /// has a session ended, skipped or latched after it" holds; its link is cancelled (rule 4).
+    func testARingWithNoEngineLogsItsSkip() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let coordinator = BackgroundCoordinator(state: w.store, gate: w.gate, links: w.links, clock: w.clock,
+                                                log: w.log, sessions: { _ in nil }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await waitUntil("the session to be skipped") { coordinator.debugCounters.sessionsSkipped == 1 }
+        await coordinator.idle()
+        let lines = w.log.lines
+        XCTAssertEqual(lines.filter { $0.contains("skipped: no drain engine for this ring") }.count, 1, "\(lines)")
+        XCTAssertEqual(lines.filter { $0.contains("link cancelled after a skipped session") }.count, 1, "\(lines)")
+    }
+
     /// V G-5's acceptance: a second didConnect during a session leaves that session's link up.
     func testASecondDidConnectDuringASessionLeavesItsLinkUp() async throws {
         let w = try W()

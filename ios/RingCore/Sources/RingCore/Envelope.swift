@@ -62,6 +62,8 @@ public struct EnvelopeParser {
     private var skippedAt: [Int] = []
     private var highestMs: UInt64?             // skipped ones included; a max, so only a far-past FIRST record can hide the next envelope
     private var damaged = false
+    /// Length prefixes read, empty envelopes included: for the drain's per-fetch log line only [M 5].
+    public private(set) var envelopes = 0
 
     public init() {}
 
@@ -78,6 +80,7 @@ public struct EnvelopeParser {
                 lengthBytes.append(chunkPayload[index])
                 index += 1
                 if lengthBytes.count == 2 {
+                    envelopes += 1
                     let length = Int(lengthBytes[0]) | Int(lengthBytes[1]) << 8
                     lengthBytes.removeAll()
                     envelope.removeAll(keepingCapacity: true)

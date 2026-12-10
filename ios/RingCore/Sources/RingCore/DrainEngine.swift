@@ -239,6 +239,9 @@ public final class DrainEngine: @unchecked Sendable {
         var released: [[UInt8]] = []
         var releasedCount = 0
         var releasedFetched = 0
+        /// For the log only: the records the current fetch's ACCEPT sealed, and the last confirmation's outcome.
+        var fetchNew = 0
+        var confirmation = "none"
 
         init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool) {
             self.serial = serial
@@ -526,12 +529,31 @@ public final class DrainEngine: @unchecked Sendable {
     private func fetchAndCollect(_ s: Session, _ link: RingLink) async -> Next {
         let start = s.confirming?.start
             ?? (s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs)
+        let back = s.confirming != nil ? "again" : s.ring.marker != nil ? String(s.fetchBackMs) : "none"
         if s.firstFetchStart == nil { s.firstFetchStart = start }
         var parser = EnvelopeParser()
         var chunkBytes = 0
         var damaged = false
         link.dropNotifications()
+        let sentAtMs = deps.clock.nowMs()
         if let end = await send(.fetch(startMs: start), s) { return end }
+        var summary: FetchSummary?
+        var parse = FetchParse(records: [], damaged: false)
+        var doneAtMs: UInt64?
+        s.fetchNew = 0
+        // One counts-only line per fetch sent, after its EVAL (audit drain-2: M 6 to 10 and M 24). No ring_ms, no
+        // record byte: below start and descents show a ring that delivers in storage order after a reboot [M 8].
+        defer {
+            let records = parse.records
+            let result = summary.map { Self.hexByte($0.result) } ?? "none"
+            let n = summary.map { String($0.count) } ?? "none"
+            let below = records.filter { $0.ringMs < start }.count
+            let descents = zip(records, records.dropFirst()).filter { $1.ringMs < $0.ringMs }.count
+            let far = parse.skipped.count
+            let doneMs = doneAtMs ?? deps.clock.nowMs()
+            let ms = doneMs >= sentAtMs ? doneMs - sentAtMs : 0   // the wall clock may step back
+            deps.log.note("drain", "fetch: back \(back), result \(result), n \(n), envelopes \(parser.envelopes), records \(records.count), new \(s.fetchNew), far ahead \(far), below start \(below), descents \(descents), \(chunkBytes) bytes, \(ms) ms")
+        }
         var quiet = link.arm(afterMs: Self.quietMs)
         var bound = link.arm(afterMs: Self.collectBoundMs)
         defer {
@@ -561,10 +583,13 @@ public final class DrainEngine: @unchecked Sendable {
                         if !damaged { parser.push(chunkPayload: frame.payload) }
                         link.disarm(bound)
                         bound = link.arm(afterMs: Self.collectBoundMs)
-                    } else if let summary = FetchSummary.parse(frame) {
-                        let parse = parser.finish()
-                        return evaluate(s, summary: summary, parse: parse, damaged: damaged || parse.damaged, start: start,
-                                        summaryAtMs: deps.clock.nowMs())
+                    } else if let answer = FetchSummary.parse(frame) {
+                        let at = deps.clock.nowMs()
+                        summary = answer
+                        doneAtMs = at
+                        parse = parser.finish()
+                        return evaluate(s, summary: answer, parse: parse, damaged: damaged || parse.damaged, start: start,
+                                        summaryAtMs: at)
                     } else if frame == Frame(tag: 0x2f, payload: [0x00, 0x41]) {
                         return .end(.error(reason: Self.fetchRefusedReason))
                     } else if let end = refusal(s, in: [frame]) {
@@ -647,9 +672,11 @@ public final class DrainEngine: @unchecked Sendable {
             s.confirming = nil
             if records.contains(where: { RecordKey($0) == c.key }) {
                 // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
+                s.confirmation = "delivered"
                 if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
                 deps.log.note("drain", "ff at the top: the marker's record was delivered again")
             } else if records.isEmpty, summary.result == 0xff {   // ff: the ff row below, as designed
+                s.confirmation = "ff empty"
                 if let end = persist(s, { $0.ffAtTop = true }) { return end }
                 s.freshAfterEmpty = true
                 return .fresh
@@ -662,6 +689,7 @@ public final class DrainEngine: @unchecked Sendable {
                 // next session reads the records the rolled-back ACCEPT sealed as a replay, with no evidence and
                 // no anchor from them.
                 let setReplaying = !s.ring.replaying
+                s.confirmation = "rolled back"
                 if let end = persist(s, { ring in
                     ring.marker = c.marker
                     ring.cursorMs = c.cursorMs
@@ -835,6 +863,7 @@ public final class DrainEngine: @unchecked Sendable {
         let restOwn = rest.contains { isOwnClock($0, s) }
         let restNewData = rest.contains { !isOwnClock($0, s) }
         var without = (lastNewDataMs: UInt64(0), lastEvidenceMs: UInt64(0), unreachableSuspected: false)
+        var clockLearned = false
         do {
             let state = try deps.state.update(sealing: batches) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
@@ -846,6 +875,7 @@ public final class DrainEngine: @unchecked Sendable {
                 ring.fetchBackMs = s.fetchBackMs
                 ring.damagedStreak = 0
                 if !own.isEmpty {
+                    clockLearned = !ring.clockRecordKnown
                     ring.clockRecordKnown = true
                     ring.unreachableSuspected = false
                 }
@@ -863,6 +893,8 @@ public final class DrainEngine: @unchecked Sendable {
         } catch {
             return .end(.error(reason: "state commit failed"))
         }
+        if clockLearned { deps.log.note("drain", "clock record known: the ring logs the clock command") }   // [M 10]
+        s.fetchNew = new.count
         s.replayingByRollback = false
         if !own.isEmpty { s.ownClockSeen = true }
         s.acceptedAny = true
@@ -946,6 +978,14 @@ public final class DrainEngine: @unchecked Sendable {
         }
         s.seq += 1
         deps.sink.sealed(batchId: id)
+        // gap-g4-3: a replay, the confirmation's outcome and a FINAL with no anchor each leave a line; why none is
+        // the first condition of the anchor rule above that failed.
+        let replay = s.replayed ? "yes" : "no"
+        let replaying = !ring.replaying ? "off" : clearReplaying ? "cleared" : "kept"
+        let why = !s.acceptedAny ? "nothing accepted" : s.replayed ? "a replay" : entered == .passLimit ? "the pass limit"
+            : entered == .yield ? "the wizard waits" : "the last fetch gives none"
+        let anchorNote = anchor != nil ? "sent" : "none (\(why))"
+        deps.log.note("drain", "final: replay \(replay), replaying \(replaying), confirmation \(s.confirmation), anchor \(anchorNote)")
         return .end(.ok)
     }
 

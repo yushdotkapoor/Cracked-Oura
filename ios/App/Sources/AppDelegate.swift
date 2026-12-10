@@ -52,14 +52,23 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    /// The background refresh task: schedules the next one first, then arms where due and uploads.
+    /// The background refresh task: schedules the next one first, then arms where due and uploads. Each run, its
+    /// expiry and its length are logged, so that M 19 (how often iOS runs it) can be read from the sync log.
     private func refresh(_ task: BGTask) {
+        let log = SystemLog()
+        let startedAt = Date()
+        log.note("background", "refresh task: started")
         scheduleRefresh()
         let upload = services?.wake()
-        task.expirationHandler = { upload?.cancel() }
+        task.expirationHandler = {
+            log.note("background", "refresh task: expired")
+            upload?.cancel()
+        }
         nonisolated(unsafe) let finished = task
         Task {
             await upload?.value
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            log.note("background", "refresh task: completed after \(ms) ms")
             finished.setTaskCompleted(success: true)
         }
     }
