@@ -95,13 +95,18 @@ public struct RingState: Codable, Equatable, Sendable {
     public var authFailStreak: Int
     public var registrationPending: Bool
     public var verificationPending: Bool
+    /// The ring's battery as its last `0c 00` reply gave it, and the phone time of that reply (v3:1338's
+    /// status line); nil until a session reads it. Absent from a state.json written before them.
+    public var batteryPercent: Int?
+    public var batteryAtMs: UInt64?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
                 clockRecordKnown: Bool, ownClockMissed: Bool, replaying: Bool, unreachableSuspected: Bool,
                 lastEvidenceMs: UInt64, lastNewDataMs: UInt64, lastDrainMs: UInt64, nextAttemptMs: UInt64,
                 retryStep: Int, damagedStreak: Int, authFailStreak: Int,
-                registrationPending: Bool, verificationPending: Bool) {
+                registrationPending: Bool, verificationPending: Bool,
+                batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -124,6 +129,8 @@ public struct RingState: Codable, Equatable, Sendable {
         self.authFailStreak = authFailStreak
         self.registrationPending = registrationPending
         self.verificationPending = verificationPending
+        self.batteryPercent = batteryPercent
+        self.batteryAtMs = batteryAtMs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -135,6 +142,7 @@ public struct RingState: Codable, Equatable, Sendable {
         case lastDrainMs = "last_drain_ms", nextAttemptMs = "next_attempt_ms", retryStep = "retry_step"
         case damagedStreak = "damaged_streak", authFailStreak = "auth_fail_streak"
         case registrationPending = "registration_pending", verificationPending = "verification_pending"
+        case batteryPercent = "battery_percent", batteryAtMs = "battery_at_ms"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -161,6 +169,8 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(authFailStreak, forKey: .authFailStreak)
         try c.encode(registrationPending, forKey: .registrationPending)
         try c.encode(verificationPending, forKey: .verificationPending)
+        try c.encode(batteryPercent, forKey: .batteryPercent)
+        try c.encode(batteryAtMs, forKey: .batteryAtMs)
     }
 }
 

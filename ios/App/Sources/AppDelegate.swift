@@ -25,6 +25,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTask, using: .main) { [weak self] task in
             MainActor.assumeIsolated { self?.refresh(task) }
         }
+        UNUserNotificationCenter.current().delegate = self   // before launch ends, as the system asks
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         do {
             let services = try AppServices.shared {
@@ -98,6 +99,16 @@ extension UIApplication: BackgroundTaskCalls {
     public func endTask(_ id: Int) {
         let task = UIBackgroundTaskIdentifier(rawValue: id)
         if task != .invalid { endBackgroundTask(task) }
+    }
+}
+
+/// The latch and pause notifications show while the app is in the foreground too (G3: every latch raises
+/// one); without this the system drops them then (ios-app-flow-7).
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    public nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                                   willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
     }
 }
 

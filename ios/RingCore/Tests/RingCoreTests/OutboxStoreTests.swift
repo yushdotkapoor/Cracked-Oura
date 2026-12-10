@@ -229,7 +229,60 @@ final class OutboxStoreTests: XCTestCase {
         XCTAssertEqual(try store.uploadable(nowMs: 500).map(\.batchId), ["a", "p", "b"])
     }
 
+    /// m-D8: a `next_try_ms` further ahead than the longest wait set here (6 hours) comes from a phone clock
+    /// corrected backwards, and counts as come.
+    func testANextTryBeyondTheLongestWaitIsUploadable() throws {
+        try withRing()
+        try seal("a")
+        let now: UInt64 = 1_800_000_000_000, hour: UInt64 = 3_600_000
+        try store.update { $0.outbox[0].nextTryMs = now + 30 * 24 * hour }
+        XCTAssertEqual(try store.uploadable(nowMs: now).map(\.batchId), ["a"], "30 days ahead")
+        try store.update { $0.outbox[0].nextTryMs = now + 6 * hour }
+        XCTAssertEqual(try store.uploadable(nowMs: now), [], "the back-off's 6 hours")
+        try store.update { $0.outbox[0].nextTryMs = now + 6 * hour + 1 }
+        XCTAssertEqual(try store.uploadable(nowMs: now).map(\.batchId), ["a"])
+    }
+
+    /// m-D8's bound holds no real wait: every wait an answer sets (the back-off ladder well past its last
+    /// step, 507 `disk_low`, a bug answer, the largest Retry-After) is at most 6 hours, and the batch is not
+    /// uploadable at once.
+    func testEveryWaitAnAnswerSetsIsWithinTheBound() throws {
+        try withRing()
+        try seal("a")
+        let now: UInt64 = 1_800_000_000_000
+        let answers: [(String, UploadAction)] = [
+            ("back-off", .backoff), ("507", uploadAction(status: 507, code: "disk_low", retryAfter: nil)),
+            ("bug", .showBug(code: "302")), ("Retry-After Int.max", uploadAction(status: 503, code: "busy", retryAfter: .max)),
+            ("Retry-After 7 h", uploadAction(status: 429, code: "rate", retryAfter: 7 * 3_600)),
+        ]
+        for (name, action) in answers {
+            for attempt in 1 ... 8 {
+                let state = try store.recordUploadResult(batchId: "a", action: action, newCount: nil, nowMs: now)
+                let ahead = state.outbox[0].nextTryMs - now
+                XCTAssertTrue(ahead > 0 && ahead <= 6 * 3_600_000, "\(name) \(attempt): \(ahead) ms")
+                XCTAssertEqual(try store.uploadable(nowMs: now), [], "\(name) \(attempt)")
+            }
+        }
+    }
+
     // MARK: recordUploadResult
+
+    /// ios-core-state-3: a 403 `ring_not_registered` (a server restored from before the registration) pauses
+    /// uploads as A3 says, and sets the ring's `registration_pending`, so that the R15 retry registers it
+    /// again. Another pause code leaves the flag alone.
+    func testRingNotRegisteredSetsRegistrationPending() throws {
+        try withRing()
+        try seal("a")
+        let state = try store.recordUploadResult(batchId: "a", action: uploadAction(status: 403, code: "ring_not_registered", retryAfter: nil),
+                                                 newCount: nil, nowMs: 5)
+        XCTAssertEqual(state.uploadPause, Pause(reason: "ring_not_registered", atMs: 5))
+        XCTAssertEqual(state.rings.values.map(\.registrationPending), [true])
+        XCTAssertEqual(state.outbox.map(\.batchId), ["a"], "the file is kept")
+        try store.update { s in for k in s.rings.keys { s.rings[k]!.registrationPending = false } }
+        try store.clearUploadPause()
+        let other = try store.recordUploadResult(batchId: "a", action: .pauseUploads(code: "ring_not_authorised"), newCount: nil, nowMs: 6)
+        XCTAssertEqual(other.rings.values.map(\.registrationPending), [false])
+    }
 
     func testDoneRemovesTheEntryThenTheFile() throws {
         try withRing()

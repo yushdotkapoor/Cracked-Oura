@@ -53,6 +53,50 @@ final class DrainScheduleTests: XCTestCase {
         XCTAssertFalse(Schedule.paired(other, serial: serial), "only another ring has an entry")
     }
 
+    /// m-D8: a `next_attempt_ms` further ahead than any delay the schedule sets (3 hours) comes from a phone
+    /// clock corrected backwards. It counts as due, so the sync does not wait for the size of the jump; the
+    /// longest real delay still waits. The background's timer and refresh task use the same bound.
+    func testANextAttemptBeyondTheLongestDelayIsDue() {
+        let now = 1_800_000_000_000 as UInt64
+        var s = state()
+        s.rings[serial]!.nextAttemptMs = now + 30 * 24 * hour
+        XCTAssertTrue(Schedule.due(s, serial: serial, nowMs: now), "30 days ahead")
+        XCTAssertEqual(Schedule.waitMs(s.rings[serial]!, nowMs: now), 0)
+        s.rings[serial]!.nextAttemptMs = now + 3 * hour + 1
+        XCTAssertTrue(Schedule.due(s, serial: serial, nowMs: now))
+        s.rings[serial]!.nextAttemptMs = now + 3 * hour
+        XCTAssertFalse(Schedule.due(s, serial: serial, nowMs: now), "an ok sync's 3 hours")
+        XCTAssertEqual(Schedule.waitMs(s.rings[serial]!, nowMs: now), 3 * hour)
+        s.rings[serial]!.nextAttemptMs = .max
+        XCTAssertTrue(Schedule.due(s, serial: serial, nowMs: now))
+        s.syncLatch = Pause(reason: "x", atMs: 1)
+        XCTAssertFalse(Schedule.due(s, serial: serial, nowMs: now), "the latch still holds")
+    }
+
+    /// m-D8's bound holds no real delay: every next attempt the schedule sets (an ok sync, each step of the
+    /// back-off up to well past its last, a failed connect) is at most 3 hours ahead and is not due at once.
+    func testEveryDelayTheScheduleSetsIsWithinTheBound() {
+        let now = 1_800_000_000_000 as UInt64
+        var s = state()
+        func check(_ what: String) {
+            let ahead = s.rings[serial]!.nextAttemptMs - now
+            XCTAssertTrue(ahead > 0 && ahead <= 3 * hour, "\(what): \(ahead) ms")
+            XCTAssertFalse(Schedule.due(s, serial: serial, nowMs: now), what)
+            XCTAssertEqual(Schedule.waitMs(s.rings[serial]!, nowMs: now), ahead, what)
+        }
+        Schedule.afterSession(&s.rings[serial]!, outcome: .ok, nowMs: now)
+        check("ok")
+        for step in 1 ... 10 {
+            Schedule.afterSession(&s.rings[serial]!, outcome: .error(reason: "x"), nowMs: now)
+            check("error \(step)")
+        }
+        s.rings[serial]!.retryStep = 0
+        for step in 1 ... 10 {
+            Schedule.afterConnectFailure(&s.rings[serial]!, nowMs: now)
+            check("failed connect \(step)")
+        }
+    }
+
     func testDueNeedsPairedNoLatchNoDrainPauseAndTheTime() {
         var s = state()
         s.rings[serial]!.nextAttemptMs = 10 * hour

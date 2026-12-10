@@ -58,16 +58,16 @@ struct OuraRingApp: App {
                 }
                 .onOpenURL { screens.server.receive($0) }
             } else {
-                Text("The app's storage could not be opened. Unlock the phone and open the app again.").padding()
+                Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
             }
         }
     }
 }
 
-/// Redraws a view when its model says it changed.
-private final class Redraw: ObservableObject {
+/// Redraws a view when its model says it changed. On the main actor, so the hook (any thread) can hold it.
+@MainActor private final class Redraw: ObservableObject {
     init(_ hook: (@escaping @Sendable () -> Void) -> Void) {
-        hook { [weak self] in DispatchQueue.main.async { self?.objectWillChange.send() } }
+        hook { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
     }
 }
 

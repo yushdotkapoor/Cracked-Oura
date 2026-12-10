@@ -200,19 +200,24 @@ guarded_test() (
             echo "mac-check: could not list the test binary's symbols (nm); the tests did not run"
             exit 1
         }
-        symbols="$symbols$s
+        [ -z "$s" ] || symbols="$symbols$s
 "
     done <<EOF
 $files
 EOF
+    # A test binary always has undefined symbols: none means nothing was checked.
     if [ -z "$symbols" ]; then
         echo "mac-check: no test binary under .build to check; the tests did not run"
         exit 1
     fi
-    found=$(printf '%s\n' "$symbols" | grep -E "$unsafe" | sort -u)
+    # grep: 1 is no match; above 1 is an error, after which nothing was checked.
+    found=$(printf '%s' "$symbols" | grep -E "$unsafe") || [ $? = 1 ] || {
+        echo "mac-check: could not check the test binary's symbols (grep); the tests did not run"
+        exit 1
+    }
     if [ -n "$found" ]; then
         echo "mac-check: the test binary links what can reach your Keychain or ask you for a permission:"
-        printf '%s\n' "$found"
+        printf '%s\n' "$found" | sort -u
         echo "mac-check: the tests did not run"
         exit 1
     fi

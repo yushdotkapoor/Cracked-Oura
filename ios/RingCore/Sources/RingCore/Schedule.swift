@@ -61,7 +61,16 @@ public enum Schedule {
         guard paired(state, serial: serial), state.syncLatch == nil, state.drainPause == nil,
               let ring = state.rings[serial]
         else { return false }
-        return nowMs >= ring.nextAttemptMs
+        return waitMs(ring, nowMs: nowMs) == 0
+    }
+
+    /// The time left until the ring's next attempt: 0 once `next_attempt_ms` has come, and also when it lies
+    /// further ahead than any delay set here (3 hours), which only a phone clock corrected backwards gives
+    /// (m-D8): that attempt is due now rather than after the size of the jump. The bound is `afterOkMs`, the
+    /// longest delay `afterSession` and `afterConnectFailure` set (testEveryDelayTheScheduleSetsIsWithinTheBound).
+    public static func waitMs(_ ring: RingState, nowMs: UInt64) -> UInt64 {
+        guard ring.nextAttemptMs > nowMs, ring.nextAttemptMs - nowMs <= afterOkMs else { return 0 }
+        return ring.nextAttemptMs - nowMs
     }
 
     /// Applied once at the end of every session (C3-G5): ok moves the next attempt 3 hours on and resets the

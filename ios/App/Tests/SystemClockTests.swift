@@ -29,7 +29,7 @@ final class SystemClockTests: XCTestCase {
         let start = clock.nowMs()
         let task = Task { await clock.sleep(ms: UInt64.max) }  // also: no overflow trap
         task.cancel()
-        _ = try await value(of: task)
+        _ = try await awaitedValue(of: task)
         XCTAssertLessThan(clock.nowMs() - start, 2000)
     }
 
@@ -45,7 +45,7 @@ final class SystemClockTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertFalse(done.isSet, "the sleep returned early")
         task.cancel()
-        _ = try await value(of: task)
+        _ = try await awaitedValue(of: task)
     }
 
     func testZoneNameAndOffsetAtTheGivenMoment() throws {

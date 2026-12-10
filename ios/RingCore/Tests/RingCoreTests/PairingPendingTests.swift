@@ -50,6 +50,24 @@ final class PairingPendingTests: XCTestCase {
         }
     }
 
+    /// A 403 `ring_not_registered` pauses uploads and sets `registration_pending`; the R15 retry's 200 clears
+    /// both, and the batches are uploadable again. An upload pause with another reason stays.
+    func testR15On200ClearsTheRingNotRegisteredPauseOnly() throws {
+        for (code, cleared) in [("ring_not_registered", true), ("ring_not_authorised", false)] {
+            let w = PairingWorld()
+            XCTAssertEqual(w.run(), .finished, code)
+            let batch = try XCTUnwrap(w.state.outbox.first?.batchId, code)
+            let paused = try w.store.recordUploadResult(batchId: batch, action: uploadAction(status: 403, code: code, retryAfter: nil),
+                                                        newCount: nil, nowMs: w.now)
+            XCTAssertEqual(paused.uploadPause?.reason, code)
+            try w.store.update { $0.rings[w.serial]?.registrationPending = true }   // so that the retry registers
+            retryPending(w)
+            XCTAssertFalse(w.state.rings[w.serial]!.registrationPending, code)
+            XCTAssertEqual(w.state.uploadPause == nil, cleared, code)
+            XCTAssertEqual(try w.store.uploadable(nowMs: w.now).isEmpty, !cleared, code)
+        }
+    }
+
     /// A failing retry leaves the flag set and touches no ring.
     func testAFailingRetryLeavesRegistrationPending() {
         let w = PairingWorld()
