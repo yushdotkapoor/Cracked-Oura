@@ -4,7 +4,9 @@
 // and the one open question and tells its listener; the wizard's page model (UI/WizardModel.swift) reads
 // them. `ask` returns the owner's answer to that question, or `.cancelled` once run's task is cancelled. An
 // answer is taken only for the question still open, by its id: a second tap, or a tap on a page that has
-// been replaced (the key page once the key-entry page is up), changes nothing.
+// been replaced (the key page once the key-entry page is up), changes nothing. P5's warning is shown with
+// an open question of its own (`question` nil) and `show` returns once the owner continues: the next page
+// would otherwise replace it before it could be read.
 
 import Foundation
 import RingCore
@@ -21,14 +23,18 @@ public final class OwnerPromptAdapter: OwnerPrompt, @unchecked Sendable {
     /// The question `run` asked and the owner has not answered yet.
     public struct Open: Sendable {
         public let id: Int
-        public let question: OwnerQuestion
+        /// nil: the page `show` keeps up until the owner continues (`waitsForOwner`).
+        public let question: OwnerQuestion?
     }
+
+    /// Pages `show` returns from only once the owner continues: P5's warning, read before part 2 (review item 7).
+    static let waitsForOwner: Set<PairingStep> = [.p5]
 
     private let clock: RingClock
     private let lock = NSLock()
     // All below is guarded by `lock`.
     private var shown: Shown?
-    private var open: (id: Int, question: OwnerQuestion, answer: CheckedContinuation<OwnerAnswer, Never>)?
+    private var open: (id: Int, question: OwnerQuestion?, answer: CheckedContinuation<OwnerAnswer, Never>)?
     private var lastId = 0
     private var changed: @Sendable () -> Void = {}
     private var asking: @Sendable (OwnerQuestion) -> Void = { _ in }
@@ -55,14 +61,17 @@ public final class OwnerPromptAdapter: OwnerPrompt, @unchecked Sendable {
             return changed
         }
         handler()
+        if Self.waitsForOwner.contains(step) { _ = await wait(for: nil) }
     }
 
-    public func ask(_ question: OwnerQuestion) async -> OwnerAnswer {
+    public func ask(_ question: OwnerQuestion) async -> OwnerAnswer { await wait(for: question) }
+
+    private func wait(for question: OwnerQuestion?) async -> OwnerAnswer {
         let (id, before): (Int, @Sendable (OwnerQuestion) -> Void) = lock.withLock {
             lastId += 1
             return (lastId, asking)
         }
-        before(question)
+        if let question { before(question) }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (answer: CheckedContinuation<OwnerAnswer, Never>) in
                 // A cancel before the question is open is seen here; one after it, by the handler below.

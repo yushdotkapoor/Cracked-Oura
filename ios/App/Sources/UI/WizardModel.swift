@@ -11,8 +11,11 @@
 //   (A23 §2, A28 §7.5); `run` then returns `.stopped(at: .syncWait, …)`. Whenever it returns that, the
 //   arming rule is re-checked once (A28 §7.11).
 // - One `PairingFlow`, and a new `run` only after the previous one returned (A23 §2): a start while a run is
-//   in flight does nothing. The flow is made for the wizard's ring and kept; a new one is made only for
-//   another serial or after a Start over (which empties the old one's memory anyway).
+//   in flight does nothing, a start waits for the launch's `retryPending` to return, and a `retryPending`
+//   while a run is in flight is skipped. The flow is made for the wizard's ring and kept; a new one is made
+//   for another serial, after a Start over (which empties the old one's memory anyway), and once its
+//   transport reached a ring the wizard did not record (R5 refused its serial), so that Retry scans again.
+// - A stop with no wizard of its ring (a mistyped serial stops at P1) also offers "Change the serial".
 // - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
 //   sync latch is set they show its reason and offer "Clear the stop" in place of Retry; "Start over" is
 //   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
@@ -83,6 +86,11 @@ public struct WizardPage: Equatable, Sendable {
         guard let latchReason, !text.contains(latchReason) else { return nil }
         return "Ring sync is stopped: \(latchReason)."
     }
+    /// Every line of text the view shows, in order (`strong`: in its headline font): the latch line,
+    /// RingCore's text, the question.
+    public var lines: [(text: String, strong: Bool)] {
+        [(latchLine ?? "", true), (text, false), (prompt, true)].filter { !$0.text.isEmpty }
+    }
     public var showsProgress: Bool { kind == .working || kind == .waiting }
     public var actions: [Action] { buttons.map(\.action) }
 
@@ -100,12 +108,17 @@ extension WizardModel {
 public struct WizardFlow: Sendable {
     public let flow: PairingFlow
     public let peripheralId: @Sendable () -> String?
+    /// False once the flow's transport has reached a ring the wizard did not record (R5 refused its serial):
+    /// the next run gets a new flow, which scans again. Called with the model's lock held, as `makeFlow`.
+    public let reusable: @Sendable () -> Bool
     /// The flow's transport, when AppScreens made it (tests).
     var transport: RingTransport?
 
-    public init(flow: PairingFlow, peripheralId: @escaping @Sendable () -> String?) {
+    public init(flow: PairingFlow, peripheralId: @escaping @Sendable () -> String?,
+                reusable: @escaping @Sendable () -> Bool = { true }) {
         self.flow = flow
         self.peripheralId = peripheralId
+        self.reusable = reusable
     }
 }
 
@@ -127,10 +140,13 @@ public final class WizardModel: @unchecked Sendable {
     private var running = false
     private var runSerial: String?
     private var leaving: Leave?
-    /// The last run's outcome and its page, until the next start or Done. `startedOver`: Start over was
-    /// tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
-    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, page: WizardPage,
-                         startedOver: Bool)?
+    /// The last run's outcome, until the next start or Done; its page is made from it and the state at each
+    /// read, so a stop cleared elsewhere (the status screen) is gone from it too. `startedOver`: Start over
+    /// was tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
+    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, startedOver: Bool)?
+    /// `retryPending` calls in flight, and the start waiting for them to return (A23 §2: one flow, one use).
+    private var retries = 0
+    private var retriesEnded: [CheckedContinuation<Void, Never>] = []
     /// Which outcome the page is about: moved on when a run claims, when it ends, and on Done. An owner's
     /// action keeps the epoch of the page it was tapped on; whatever it would change after a pause (an
     /// `await`, or its thread descheduled) it drops once the epoch has moved, as a stale answer is dropped
@@ -170,11 +186,13 @@ public final class WizardModel: @unchecked Sendable {
 
     private func pageAndEpoch(nowMs: UInt64) -> (page: WizardPage, epoch: Int) {
         let (running, result, epoch) = lock.withLock { (running, result, epoch) }
-        return (page(nowMs: nowMs, running: running, result: result?.page), epoch)
+        guard !running else { return (runPage(nowMs: nowMs), epoch) }
+        guard let result else { return (startPage(), epoch) }
+        return (Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: try? state.read(),
+                                 startedOver: result.startedOver), epoch)
     }
 
-    private func page(nowMs: UInt64, running: Bool, result: WizardPage?) -> WizardPage {
-        guard running else { return result ?? startPage() }
+    private func runPage(nowMs: UInt64) -> WizardPage {
         if let open = prompt.question {
             var page = Self.questionPage(open, text: prompt.lastShown?.message ?? "")
             page.step = prompt.lastShown?.step
@@ -197,7 +215,11 @@ public final class WizardModel: @unchecked Sendable {
         let yes = WizardPage.Button(action: .yes, title: "Yes"), no = WizardPage.Button(action: .no, title: "No")
         let check = [WizardPage.Button(action: .submit, title: "Check"), WizardPage.Button(action: .cancel, title: "Cancel")]
         var page = WizardPage(kind: .question, text: text, questionId: open.id)
-        switch open.question {
+        guard let question = open.question else {   // a page that waits for the owner (P5)
+            page.buttons = [WizardPage.Button(action: .yes, title: "Continue")]
+            return page
+        }
+        switch question {
         case .confirmReset, .confirmOuraAppCutOff, .confirmForgotten:
             page.prompt = "Done?"
             page.buttons = [WizardPage.Button(action: .yes, title: "Done"), WizardPage.Button(action: .no, title: "Not done")]
@@ -250,6 +272,10 @@ public final class WizardModel: @unchecked Sendable {
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
         if !startedOver, startOverAllowed(state?.wizard, serial: serial) {
             page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over"))
+        }
+        // No wizard of this ring: nothing of it to keep, so the serial may have been mistyped (review item 6).
+        if !latched, state?.wizard?.serial != serial {
+            page.buttons.append(WizardPage.Button(action: .done, title: "Change the serial"))
         }
         return page
     }
@@ -313,7 +339,7 @@ public final class WizardModel: @unchecked Sendable {
     func start(serial: String, epoch from: Int? = nil) async {
         guard ServerClient.isSerial(serial) else { return }
         var stale = false
-        let claimed: (flow: PairingFlow, leave: Leave)? = lock.withLock {
+        let leave: Leave? = lock.withLock {
             guard !running else { return nil }
             guard from == nil || from == epoch else {
                 stale = true
@@ -325,22 +351,27 @@ public final class WizardModel: @unchecked Sendable {
             runSerial = serial
             result = nil
             prompt.clear()
-            let made = flow?.serial == serial ? flow!.made : makeFlow(serial)
-            flow = (serial, made)
             let leave = Leave()
             leaving = leave
-            return (made.flow, leave)
+            return leave
         }
-        guard let claimed else {
+        guard let leave else {
             log.note("pairing", stale ? "wizard: start dropped, its page is gone" : "wizard: start ignored, a run is in flight")
             return
         }
         notify()
+        await retriesReturned()
+        let run: PairingFlow = lock.withLock {
+            if let kept = flow, kept.serial == serial, kept.made.reusable() { return kept.made.flow }
+            let made = makeFlow(serial)
+            flow = (serial, made)
+            return made.flow
+        }
         log.note("pairing", "wizard: run started")
         let outcome = await withTaskGroup(of: PairingOutcome?.self) { group -> PairingOutcome in
-            group.addTask { await claimed.flow.run(serial: serial) }
+            group.addTask { await run.run(serial: serial) }
             group.addTask {
-                await claimed.leave.wait()
+                await leave.wait()
                 return nil
             }
             var ended = PairingOutcome.stopped(at: .syncWait, reason: "")
@@ -357,9 +388,8 @@ public final class WizardModel: @unchecked Sendable {
         }
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown
-        let page = Self.outcomePage(outcome, serial: serial, lastShown: shown, state: try? state.read())
         lock.withLock {   // `running` kept every other writer out since the claim: this run's epoch is current
-            result = (serial, outcome, shown, page, false)
+            result = (serial, outcome, shown, false)
             epoch += 1
             leaving = nil
             running = false
@@ -389,19 +419,14 @@ public final class WizardModel: @unchecked Sendable {
         log.note("pairing", "wizard: start over")
         let now = try? state.read()
         guard now?.syncLatch == nil, now != nil else {
-            lock.withLock {
-                guard epoch == mine, let done = result else { return }
-                result?.startedOver = true
-                result?.page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: now,
-                                                startedOver: true)
-            }
+            lock.withLock { if epoch == mine { result?.startedOver = true } }
             notify()
             return
         }
         await start(serial: claim.serial, epoch: mine)
     }
 
-    /// "Clear the stop": `StateStore.clearLatch()`, then the same outcome's page without the latch, or the
+    /// "Clear the stop": `StateStore.clearLatch()`, after which the same outcome's page has no latch, or the
     /// run of a Start over tapped while the latch was set.
     private func clearStop(epoch mine: Int) async {
         guard let done = lock.withLock({ running || epoch != mine ? nil : result }) else { return }
@@ -413,21 +438,43 @@ public final class WizardModel: @unchecked Sendable {
         }
         log.note("pairing", "wizard: the stop was cleared")
         if done.startedOver { return await start(serial: done.serial, epoch: mine) }
-        let page = Self.outcomePage(done.outcome, serial: done.serial, lastShown: done.lastShown, state: try? state.read())
-        lock.withLock { if epoch == mine { result?.page = page } }
         notify()
     }
 
     /// `PairingFlow.retryPending(serial:)` for WP6d's `AppServices.setRetryPending`, on the app's one flow
-    /// (made for `serial` when there is none yet).
+    /// (made for `serial` when there is none yet). Skipped while a run is in flight (A23 §2: a new use of
+    /// the flow only after the previous one returned); the background retries after its next session.
     public func retryPending(serial: String) async {
-        let flow: PairingFlow = lock.withLock {
+        let flow: PairingFlow? = lock.withLock {
+            if running { return nil }
+            retries += 1
             if let made = flow { return made.made.flow }
             let made = makeFlow(serial)
             flow = (serial, made)
             return made.flow
         }
+        guard let flow else { return log.note("pairing", "wizard: pending retries skipped, a run is in flight") }
         await flow.retryPending(serial: serial)
+        let waiting: [CheckedContinuation<Void, Never>] = lock.withLock {
+            retries -= 1
+            guard retries == 0 else { return [] }
+            defer { retriesEnded = [] }
+            return retriesEnded
+        }
+        waiting.forEach { $0.resume() }
+    }
+
+    /// Returns once no `retryPending` is in flight. Bounded: RingCore bounds each at `retryPendingBoundMs`,
+    /// and none starts while `running` is set.
+    private func retriesReturned() async {
+        await withCheckedContinuation { (wake: CheckedContinuation<Void, Never>) in
+            let now: Bool = lock.withLock {
+                guard retries > 0 else { return true }
+                retriesEnded.append(wake)
+                return false
+            }
+            if now { wake.resume() }
+        }
     }
 
     /// Bond question 1 is about to be asked: R5 has connected and checked the serial. The ring's

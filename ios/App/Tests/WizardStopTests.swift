@@ -329,23 +329,31 @@ final class WizardStopTests: XCTestCase {
     }
 
     /// The same through `startOver()`'s own check: a page of RING0001's offered Start over, and the saved
-    /// wizard is RING0002's by the time it is tapped (the page is stale). The tap leaves RING0002's alone.
+    /// wizard is RING0002's by the time it is tapped. The page is read from the state at each draw (review
+    /// item 8), so a later draw no longer offers it; a change between the tap's page check and Start over's
+    /// claim (another thread, between the two reads) is caught by the claim. Both leave RING0002's alone.
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
         XCTAssertEqual(page.actions, [.retry, .startOver])
-        try w.setWizard { wz in
+        let other: (inout WizardState) -> Void = { wz in
             wz.serial = "RING0002"
             wz.installState = .refused
             wz.installAttempts = 1
         }
-        let saved = try XCTUnwrap(w.state.wizard)
-        XCTAssertEqual(w.model.page.actions, [.retry, .startOver], "the page is stale")
+        // Read 1: the tap's page check (still RING0001's, Start over offered). Read 2: Start over's claim.
+        let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
+        w.hooks.beforeRead(2) { try! direct.update { s in other(&s.wizard!) } }
         let runs = w.model.runsStarted
         let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
         XCTAssertTrue(w.drive(until: { done.isSet }))
-        XCTAssertEqual(w.state.wizard, saved, "the saved ring's wizard is untouched")
+        let saved = try XCTUnwrap(w.state.wizard)
+        XCTAssertEqual(saved.serial, "RING0002", "the change landed between the two reads")
+        XCTAssertEqual(saved.installState, .refused, "the saved ring's wizard is untouched")
+        XCTAssertEqual(saved.installAttempts, 1)
         XCTAssertEqual(w.model.runsStarted, runs, "no run")
+        XCTAssertFalse(w.log.lines.contains("[pairing] wizard: start over"))
+        XCTAssertEqual(w.model.page.actions, [.retry, .done], "a later draw offers no Start over")
     }
 
     // MARK: Stale actions
@@ -397,6 +405,47 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(w.model.runsStarted, runs, "the stale Start over started no run")
         XCTAssertTrue(w.log.lines.contains("[pairing] wizard: start dropped, its page is gone"))
         XCTAssertEqual(w.model.page, r5, "the stale Start over's page was dropped")
+    }
+
+    // MARK: Review item 3+
+
+    /// Review item 3+: on R9's, R10's, R12's and R13's pages the text the view shows (`lines`, which it
+    /// draws and nothing else) holds the stop's reason and the latch's reason.
+    func testTheVisibleTextHoldsTheReasonOnR9R10R12AndR13() throws {
+        let r9 = try WizardWorld()
+        try latched(r9, reason: "authentication refused (result 01)") { $0.installState = .refused }
+        let r10 = try WizardWorld()
+        r10.ring.authMode = { _ in .result(0x01) }
+        let r12 = try WizardWorld()
+        r12.ring.authMode = { n in n == 1 ? .normal : .result(0x01) }
+        let r13 = try WizardWorld()
+        r13.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
+        for (step, w) in [(PairingStep.r9, r9), (.r10, r10), (.r12, r12), (.r13, r13)] {
+            let page = w.run()
+            let visible = page.lines.map(\.text).joined(separator: "\n")
+            XCTAssertEqual(page.step, step, "\(page)")
+            let latch = try XCTUnwrap(w.state.syncLatch?.reason, "\(step)")
+            XCTAssertTrue(visible.contains(latch), "\(step): the latch's reason is not shown: \(visible)")
+            if page.kind == .stopped { XCTAssertTrue(visible.contains(page.text) && !page.text.isEmpty, "\(step)") }
+            XCTAssertFalse(visible.isEmpty)
+        }
+    }
+
+    // MARK: Review item 8
+
+    /// Item 8: the stop cleared on the status screen is gone from the wizard's page too, at its next draw:
+    /// no latch reason and no "Clear the stop", but Retry.
+    func testAStopClearedOnTheStatusScreenIsGoneFromTheWizard() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        XCTAssertEqual(w.run().actions, [.clearStop, .startOver])
+        let status = StatusModel(state: w.store, files: w.files, clock: w.clock, log: w.log, server: { .none }, wake: {})
+        status.perform(.clearLatch)
+        XCTAssertNil(w.state.syncLatch)
+        let page = w.model.page
+        XCTAssertNil(page.latchReason)
+        XCTAssertFalse(page.actions.contains(.clearStop), "\(page.actions)")
+        XCTAssertEqual(page.actions, [.retry, .startOver])
     }
 }
 

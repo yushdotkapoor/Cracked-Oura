@@ -82,7 +82,7 @@ final class WizardWaitingTests: XCTestCase {
         XCTAssertEqual(page.kind, .stopped)
         XCTAssertEqual(page.step, .syncWait)
         XCTAssertEqual(page.text, "You left while a sync was finishing. Nothing more was sent to the ring.")
-        XCTAssertEqual(page.actions, [.retry])
+        XCTAssertEqual(page.actions, [.retry, .done], "no wizard of this ring yet: the serial can be changed")
         XCTAssertEqual(w.rechecks, 1, "the re-check, once")
         XCTAssertFalse(w.gate.pairingWaits)
         XCTAssertFalse(w.gate.pairingActive)

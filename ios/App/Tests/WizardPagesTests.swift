@@ -29,7 +29,8 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertEqual(w.steps.filter { $0 != .syncWait }, Self.g1, "each page of G1 once, in order")
         XCTAssertEqual(w.steps.first, .syncWait)
         let questions = w.pages.filter { $0.kind == .question }.map { "\($0.step?.rawValue ?? "-"): \($0.prompt)" }
-        XCTAssertEqual(questions, ["p4: This is the ring's key.", "p4: Type the key you wrote down.", "r2: Done?", "r3: Done?",
+        // P5's warning waits for Continue (review item 7): its page has RingCore's text and no question of ours.
+        XCTAssertEqual(questions, ["p4: This is the ring's key.", "p4: Type the key you wrote down.", "p5: ", "r2: Done?", "r3: Done?",
                                    "r4: Done?", "r5: Did iOS show a Bluetooth pairing request, and did you tap Pair?",
                                    "r7: Did iOS show a pairing request again?",
                                    "r13: The ring reports bundling off. Send the command that turns it on (2f 02 03 01)?"])
@@ -86,6 +87,34 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertEqual(w.model.page.step, .p4)
     }
 
+    /// Every string in `subject`'s stored values (an object's own fields, not other objects').
+    private func held(_ subject: Any, depth: Int = 0) -> [String] {
+        if let text = subject as? String { return [text] }
+        let mirror = Mirror(reflecting: subject)
+        guard depth < 12, depth == 0 || mirror.displayStyle != .class else { return [] }
+        return mirror.children.flatMap { held($0.value, depth: depth + 1) }
+    }
+
+    /// Review item 11: once P4's entry is submitted, neither the model nor the adapter holds what was typed,
+    /// and no log line has it. (The view's field is a SecureField, cleared on the tap: OuraRingApp.swift.)
+    func testNothingKeepsTheTypedKeyAfterSubmit() throws {
+        let w = try WizardWorld()
+        let done = w.tap(.start, text: w.serial)
+        var groups: [String] = []
+        XCTAssertTrue(w.drive(until: {
+            if case .keyGroups(let shown) = w.model.page.entry { groups = shown }
+            return w.model.page.entry == .key
+        }))
+        let typed = groups.joined(separator: " ")
+        w.tap(.submit, text: typed)
+        XCTAssertEqual(w.model.page.step, .p5, "the key was accepted")
+        let kept = held(w.model!) + held(w.prompt)
+        XCTAssertFalse(kept.isEmpty, "the reflection reaches the fields")
+        XCTAssertFalse(kept.contains { $0.contains(typed) || $0.contains(groups.joined()) }, "\(kept)")
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertFalse(w.log.lines.contains { line in groups.contains { line.contains($0) } }, "a key group was logged")
+    }
+
     // MARK: One run at a time
 
     /// A23 §2: the app has one PairingFlow, and a new run starts only after the previous one returned.
@@ -125,4 +154,96 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertEqual(w.model.runsStarted, 2)
         XCTAssertEqual(w.flows.count, 1, "one flow for the app")
     }
+
+    // MARK: Review items 6, 7 and 10
+
+    /// Item 6: a serial typed wrong but well formed, before any wizard state exists, stops at P1; the page
+    /// offers a way back to the serial entry, where the right serial pairs.
+    func testATypoInTheSerialCanBeCorrected() throws {
+        let w = try WizardWorld()
+        let typo = w.tap(.start, text: "RING0009")
+        XCTAssertTrue(w.drive(until: { typo.isSet }))
+        XCTAssertNil(w.wizard)
+        let stop = w.model.page
+        XCTAssertEqual(stop.kind, .stopped)
+        XCTAssertEqual(stop.step, .p1)
+        XCTAssertTrue(stop.actions.contains(.done), "only Retry, which repeats the typo: \(stop.actions)")
+        w.tap(.done)
+        XCTAssertEqual(w.model.page.kind, .start)
+        XCTAssertEqual(w.model.page.entry, .serial)
+        XCTAssertEqual(w.run().kind, .finished)
+    }
+
+    /// Item 7: P5's warning ("… no way to reset a Ring 5 without a working connection is known") is on a
+    /// page the owner acts on, at the first draw after P4's submit, with no time passed, and stays until
+    /// the owner continues.
+    func testTheP5WarningStaysUntilTheOwnerContinues() throws {
+        let w = try WizardWorld()
+        let done = w.tap(.start, text: w.serial)
+        var groups: [String] = []
+        XCTAssertTrue(w.drive(until: {
+            if case .keyGroups(let shown) = w.model.page.entry { groups = shown }
+            return w.model.page.entry == .key
+        }))
+        let at = w.clock.nowMs()
+        w.tap(.submit, text: groups.joined(separator: " "))
+        let page = w.model.page
+        XCTAssertEqual(w.clock.nowMs(), at, "no time has passed")
+        XCTAssertEqual(page.step, .p5, "\(page)")
+        XCTAssertTrue(page.text.contains("no way to reset a Ring 5 without a working connection is known"), page.text)
+        XCTAssertFalse(page.actions.isEmpty, "a page the owner acts on")
+        w.clock.pass(3_600_000)
+        w.executor.runUntilIdle()
+        XCTAssertEqual(w.model.page, page, "it waits for the owner")
+        w.tap(.yes)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.model.page.kind, .finished)
+    }
+
+    /// A paired ring whose key the server has not confirmed yet: R11's retry calls the server.
+    private func pendingVerification(_ w: WizardWorld, serial: String) throws {
+        try w.keys.store(key: Array(0 ..< 16), serial: serial)
+        try w.store.update { s in
+            s.rings[serial] = RingState(
+                peripheralId: w.peripheralId, hardwareId: nil, firmware: nil, bootloader: nil, api: nil, cursorMs: 0,
+                marker: nil, fetchBackMs: 0, ffAtTop: false, clockRecordKnown: false, ownClockMissed: false,
+                replaying: false, unreachableSuspected: false, lastEvidenceMs: 0, lastNewDataMs: 0, lastDrainMs: 0,
+                nextAttemptMs: 0, retryStep: 0, damagedStreak: 0, authFailStreak: 0, registrationPending: false,
+                verificationPending: true)
+        }
+    }
+
+    /// Item 10, A23:28: one PairingFlow, and a new run only after the previous one returned, the launch's
+    /// `retryPending` included. A start for another serial while the retry is suspended mid-way waits for
+    /// it: its flow is made only after the retry has returned.
+    func testAStartWaitsForASuspendedRetryBeforeItMakesAFlow() throws {
+        let w = try WizardWorld()
+        try pendingVerification(w, serial: w.serial)
+        w.server.delayMs["markKeyVerified"] = 3_000
+        let retry = w.spawn { [model = w.model!, serial = w.serial] in await model.retryPending(serial: serial) }
+        XCTAssertFalse(retry.isSet, "suspended in PUT key/verified")
+        XCTAssertEqual(w.flows.count, 1)
+        let other = w.spawn { [model = w.model!] in await model.perform(.start, text: "RING0002") }
+        XCTAssertEqual(w.flows.count, 1, "no second flow while the retry is suspended")
+        XCTAssertTrue(w.drive(until: { other.isSet }))
+        XCTAssertTrue(retry.isSet)
+        XCTAssertEqual(w.flows.count, 2)
+        let retryEnd = try XCTUnwrap(w.log.lines.lastIndex(of: "[pairing] verification confirmed"))
+        XCTAssertGreaterThan(w.flowMadeAt[1], retryEnd, "the second flow was made after the retry returned")
+    }
+
+    /// The other half: a retry (here another ring's) while a run is in flight does not start beside it; the
+    /// background retries after its next session.
+    func testARetryWhileARunIsInFlightIsSkipped() throws {
+        let w = try WizardWorld()
+        let run = w.tap(.start, text: w.serial)
+        w.drive(until: { w.model.page.kind == .question })
+        try pendingVerification(w, serial: "RING0002")
+        let retry = w.spawn { [model = w.model!] in await model.retryPending(serial: "RING0002") }
+        XCTAssertTrue(retry.isSet, "returned at once")
+        XCTAssertFalse(w.log.lines.contains { $0.hasPrefix("[pairing] verification") }, "no server call beside the run")
+        XCTAssertTrue(w.log.lines.contains("[pairing] wizard: pending retries skipped, a run is in flight"))
+        XCTAssertTrue(w.drive(until: { run.isSet }))
+    }
 }
+

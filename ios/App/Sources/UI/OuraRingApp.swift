@@ -66,9 +66,10 @@ struct WizardView: View {
             let page = model.page
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let latch = page.latchLine { Text(latch).font(.headline) }
-                    if !page.text.isEmpty { Text(page.text) }
-                    if !page.prompt.isEmpty { Text(page.prompt).font(.headline) }
+                    // `lines` is all the text the page shows (WizardStopTests check it holds the reason).
+                    ForEach(Array(page.lines.enumerated()), id: \.offset) { _, line in
+                        Text(line.text).font(line.strong ? .headline : .body)
+                    }
                     entry(page)
                     if page.showsProgress { ProgressView() }
                     ForEach(page.buttons, id: \.action) { button in
@@ -100,7 +101,8 @@ struct WizardView: View {
                 .textFieldStyle(.roundedBorder)
                 .onAppear { if typed.isEmpty, let serial = page.serial { typed = serial } }
         case .key:
-            TextField("Key", text: $typed)
+            // Not echoed (review item 11); `typed` is cleared on the tap, before the answer is passed on.
+            SecureField("Key", text: $typed)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.body.monospaced())

@@ -18,21 +18,24 @@ final class UIAppScreensTests: XCTestCase {
         let clock = SteppedClock(UIAppScreensTests.start)
         let log = RecordingLog()
         let driver = FakeDriver()
-        let keychain = KeychainStore(backend: InMemoryKeychain())
+        let keychain: KeychainStore
         let services: AppServices
         let screens: AppScreens
 
-        init(holding: BundleHolding? = nil) throws {
+        /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed).
+        init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
+             pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30]))) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
+            keychain = KeychainStore(backend: backend ?? InMemoryKeychain())
+            let accounts: KeychainAccountListing = backend ?? InMemoryKeychain()
             services = AppServices(AppServices.Parts(
-                files: files, directory: files.root, keychain: keychain, accounts: InMemoryKeychain(),
-                identities: FakeIdentityKeychain(), connections: FakeConnections(nil), cipher: AESCipher(),
+                files: files, directory: files.root, keychain: keychain, accounts: accounts,
+                identities: FakeIdentityKeychain(), connections: FakeConnections(transport), cipher: AESCipher(),
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
                 central: BLECentral(driver: driver), runTime: { {} }))
-            screens = AppScreens(services: services, pkcs12: FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
-                                 holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []))
+            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []))
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }
@@ -86,7 +89,9 @@ final class UIAppScreensTests: XCTestCase {
         w.services.links.cancel(serial: serial)
     }
 
-    func testLaunchFinishesTheInterruptedImportWithTheHeldBundle() throws {
+    /// The launch finishes an interrupted import with the held bundle; with none interrupted the bundle stays.
+    /// A real interrupted import's completion deletes the bundle it holds (review item 13, M21).
+    func testLaunchFinishesTheInterruptedImportWithTheHeldBundle() async throws {
         let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
@@ -104,13 +109,17 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertTrue(w.screens.server.bundleWaiting)
         w.screens.launch()
         XCTAssertTrue(w.screens.server.bundleWaiting)
+        try await launchCompletesARealInterruptedImportAndDeletesItsHeldBundle()
     }
 
+    /// The launch runs the pending retries of every ring, not only the first (review item 13, M23).
     func testLaunchRunsThePendingRetries() async throws {
         let w = try World()
         try w.addRing(serial, peripheralId: BackgroundLinksTests.ringB)
+        try w.addRing("RINGC", peripheralId: BackgroundLinksTests.ringA)
+        try w.addRing("RINGD", peripheralId: "9a3c1e7f-2b4d-4c6e-8f10-a1b2c3d4e5f6")
         await w.screens.launch().value
-        XCTAssertEqual(w.retries, 1)
+        XCTAssertEqual(w.retries, 3)
     }
 
     /// The flow's transport: the ring's one LinkedTransport when its identifier is known, the scanning one
@@ -149,4 +158,57 @@ final class UIAppScreensTests: XCTestCase {
         let report = await api.report()
         XCTAssertEqual(report, ServerReport.none)
     }
+
+    // MARK: Review item 13: M21 and M22
+
+    /// M21: a real import interrupted after it recorded its decision keeps its bundle in the holding folder;
+    /// the launch completes it and deletes that held bundle (it is handed `holding.waiting`).
+    private func launchCompletesARealInterruptedImportAndDeletesItsHeldBundle() async throws {
+        let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
+        let backend = FailingKeychain(), transport = ScriptedTransport()
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 9))
+        let w = try World(holding: holding, backend: backend, transport: transport,
+                          pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity))
+        let received = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-received-" + UUID().uuidString.lowercased() + ".ouraring")
+        try Data(BundleParts().bytes).write(to: received)
+        defer { try? FileManager.default.removeItem(at: received) }
+        w.screens.server.receive(received)
+        XCTAssertTrue(w.screens.server.bundleWaiting)
+        let status = "{\"contract\": 1, \"role\": \"live\", \"server_time_ms\": 5, \"rings\": [], \"backup\": {\"last_ok_at_ms\": null}}"
+        transport.then(json(200, status))
+        transport.then(json(200, status))
+        // Every Keychain change after the decision fails, as a crash right after it would.
+        let decided = Flag()
+        backend.failWhen = { operation, service, account in
+            if decided.isSet { return true }
+            if operation == "update", service == "server-config", account == "pending" { decided.set() }
+            return false
+        }
+        let imported = Task { await w.screens.server.importBundle(passphrase: "correct horse") }
+        await waitUntil("the host question") { w.screens.server.hosts.host != nil }
+        XCTAssertTrue(w.screens.server.hosts.answer(true))
+        await imported.value
+        backend.failWhen = nil
+        XCTAssertTrue(decided.isSet)
+        XCTAssertEqual(w.screens.server.message, ServerModel.text(.importedNotFinished(host: "ring.example.test:27443")))
+        XCTAssertTrue(w.screens.server.bundleWaiting, "kept until the swap completes")
+
+        w.screens.launch()
+        XCTAssertFalse(w.screens.server.bundleWaiting, "the launch deleted the held bundle")
+        XCTAssertTrue(w.log.lines.contains("[upload] interrupted import completed; bundle removed"), "\(w.log.lines)")
+    }
+
+    /// M22: a fresh pairing's R16 engine, made by the production factory (`AppScreens.flow`, no ring entry
+    /// yet), uses the services' one SessionGate.
+    func testAFreshPairingsR16EngineSharesTheServicesGate() throws {
+        let w = try World()
+        XCTAssertNil(w.services.engine(serial: "RING0001"), "no ring entry: the factory makes the engine")
+        let made = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
+        let drain = try XCTUnwrap(Mirror(reflecting: made.flow).children.first { $0.label == "drain" }?.value as? DrainEngine)
+        XCTAssertTrue(drain.deps.gate === w.services.gate)
+        XCTAssertTrue(drain.deps.state === w.services.state)
+    }
 }
+

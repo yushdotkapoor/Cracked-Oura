@@ -268,4 +268,76 @@ final class UIRoutedTransportTests: XCTestCase {
         XCTAssertEqual(LogScrubber.scrub(RoutedTransport.mismatchNote), RoutedTransport.mismatchNote)
         XCTAssertEqual(LogScrubber.category("ble"), "ble")
     }
+
+    // MARK: Review item 13, M10: the disconnect goes to the connection's transport
+
+    /// A ring's linked transport that records the calls it gets.
+    final class SpyTransport: LinkedRing, @unchecked Sendable {
+        let base: BLETransport
+        private let lock = NSLock()
+        private var calls: [String] = []
+        var seen: [String] { lock.withLock { calls } }
+        init(base: BLETransport) { self.base = base }
+        func connect() async throws { lock.withLock { calls.append("connect") } }
+        func disconnect() async { lock.withLock { calls.append("disconnect") } }
+        func write(_ bytes: [UInt8]) async throws { lock.withLock { calls.append("write") } }
+        func notifications() -> AsyncStream<[UInt8]> { AsyncStream { $0.finish() } }
+        var lastAttErrorWasInsufficientSecurity: Bool { false }
+    }
+
+    /// Once the scan has found the ring, a connect goes through the ring's linked transport, and so does the
+    /// disconnect after it (its phase and link change there), not straight to the scanning transport.
+    func testTheDisconnectAfterALinkedConnectGoesToTheLinkedTransport() async throws {
+        let w = try World(answersStart: true)
+        let scanning = w.services.parts.central.transport(peripheralId: nil, log: w.log)
+        let spy = SpyTransport(base: scanning)
+        let routed = RoutedTransport(scanning: scanning, log: w.log) { _ in spy }
+        try await routed.connect()
+        await routed.disconnect()
+        XCTAssertNotNil(scanning.peripheralId, "the scan found the ring")
+        XCTAssertEqual(spy.seen, [], "the scan's connection was the scanning transport's")
+        try await routed.connect()
+        XCTAssertTrue(routed.current === spy)
+        await routed.disconnect()
+        XCTAssertEqual(spy.seen, ["connect", "disconnect"])
+    }
+
+    // MARK: Review item 5: a ring whose serial differs
+
+    /// R5's firmware and serial reads, answered by a ring whose serial is another one.
+    private func answerAnotherSerial(_ w: World, round: Int) async {
+        await waitUntil("R5's firmware read") { w.driver.writes.count >= round * 2 + 1 }
+        w.driver.emit(.wrote(nil))
+        w.driver.emit(.value([0x09, 0x12, 2, 0, 0, 3, 4, 3, 1, 0, 1, 1, 2, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]))
+        await waitUntil("R5's serial read") { w.driver.writes.count >= round * 2 + 2 }
+        w.driver.emit(.wrote(nil))
+        let other = [UInt8(0)] + Array("RINGOTHER".utf8)
+        w.driver.emit(.value([0x19, UInt8(other.count)] + other))
+    }
+
+    /// Item 5: the ring R5 reached says another serial, so R5 stops. Retry scans again: it does not connect
+    /// to the rejected peripheral, and the routed transport that reached it is not kept.
+    func testARetryAfterAnotherSerialScansAgain() async throws {
+        let seed = try WizardWorld()
+        seed.ring.connectFails = { _ in true }
+        XCTAssertEqual(seed.run().step, .r5)
+        let w = try World(answersStart: true)
+        try w.services.state.update { $0.wizard = seed.wizard }
+        let screens = AppScreens(services: w.services,
+                                 pkcs12: FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
+                                 holding: nil, cleaner: BundleFileCleaner(inboxDirectories: []))
+        let first = Task { await screens.wizard.perform(.start, text: seed.serial) }
+        await answerAnotherSerial(w, round: 0)
+        await first.value
+        XCTAssertEqual(screens.wizard.page.step, .r5)
+        XCTAssertTrue(screens.wizard.page.text.contains("serial differs"), screens.wizard.page.text)
+        XCTAssertNil(try w.services.state.read().wizard?.peripheralId, "the rejected ring is not recorded")
+        let retry = Task { await screens.wizard.perform(.retry) }
+        await answerAnotherSerial(w, round: 1)
+        await retry.value
+        XCTAssertEqual(w.driver.starts.count, 2)
+        XCTAssertNil(w.driver.starts[0].peripheralId, "the first connect scans")
+        XCTAssertNil(w.driver.starts[1].peripheralId, "Retry scans again, it does not connect to the rejected peripheral")
+    }
 }
+

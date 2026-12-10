@@ -88,7 +88,15 @@ public final class AppScreens: @unchecked Sendable {
                                server: CurrentServerAPI(credentials: services.credentials, connections: parts.connections),
                                keys: parts.keychain, owner: owner, state: services.state, drain: drain,
                                notifier: parts.notifier, log: parts.log, gate: services.gate)
-        var made = WizardFlow(flow: flow, peripheralId: { ble.peripheralId })
+        // Kept for the next run only while its transport has reached no ring, or the one the state records:
+        // a ring R5 refused (another serial) is never recorded, and a new flow scans again.
+        let store = services.state
+        var made = WizardFlow(flow: flow, peripheralId: { ble.peripheralId }, reusable: {
+            guard let reached = ble.peripheralId?.lowercased() else { return true }
+            let now = try? store.read()
+            let recorded = now?.rings[serial]?.peripheralId ?? now?.wizard.flatMap { $0.serial == serial ? $0.peripheralId : nil }
+            return recorded?.lowercased() == reached
+        })
         made.transport = transport
         return made
     }
@@ -101,17 +109,21 @@ public final class AppScreens: @unchecked Sendable {
 final class RoutedTransport: RingTransport, @unchecked Sendable {
     static let mismatchNote = "wizard: the ring's link has another transport; connecting directly"
 
-    private let serial: String
     let scanning: BLETransport
-    private let links: BLERingLinks
+    /// The ring's linked transport for an identifier.
+    private let link: @Sendable (String) -> LinkedRing
     private let log: Log
     private let lock = NSLock()
     private var side: RingTransport
 
-    init(serial: String, scanning: BLETransport, links: BLERingLinks, log: Log) {
-        self.serial = serial
+    convenience init(serial: String, scanning: BLETransport, links: BLERingLinks, log: Log) {
+        self.init(scanning: scanning, log: log) { id in links.transport(serial: serial, peripheralId: id) }
+    }
+
+    /// `link` is `BLERingLinks.transport(serial:peripheralId:)` (tests: a transport that records its calls).
+    init(scanning: BLETransport, log: Log, link: @escaping @Sendable (String) -> LinkedRing) {
         self.scanning = scanning
-        self.links = links
+        self.link = link
         self.log = log
         side = scanning
     }
@@ -127,7 +139,7 @@ final class RoutedTransport: RingTransport, @unchecked Sendable {
 
     private func route() -> RingTransport {
         guard let id = scanning.peripheralId else { return scanning }
-        let linked = links.transport(serial: serial, peripheralId: id)
+        let linked = link(id)
         if linked.base === scanning { return linked }
         log.note("ble", Self.mismatchNote)
         return scanning
@@ -138,6 +150,13 @@ final class RoutedTransport: RingTransport, @unchecked Sendable {
     func notifications() -> AsyncStream<[UInt8]> { scanning.notifications() }
     var lastAttErrorWasInsufficientSecurity: Bool { scanning.lastAttErrorWasInsufficientSecurity }
 }
+
+/// A ring's transport over a base BLETransport: `LinkedTransport` (tests: one that records its calls).
+protocol LinkedRing: RingTransport {
+    var base: BLETransport { get }
+}
+
+extension LinkedTransport: LinkedRing {}
 
 /// RingCore's `ServerAPI` with the credentials in force at each call. With none, a call fails as one
 /// with no answer (R11 and R15 retry later).

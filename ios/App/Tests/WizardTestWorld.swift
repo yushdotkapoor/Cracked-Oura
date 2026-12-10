@@ -389,6 +389,8 @@ final class UIServer: ServerAPI, @unchecked Sendable {
     var backupLastOkMs: UInt64?
     private var keyHex: [String: String] = [:]
     var unreachable: Set<String> = []
+    /// Calls that take this long on the clock before they answer, by name.
+    var delayMs: [String: UInt64] = [:]
 
     init(clock: SimClock) { self.clock = clock }
 
@@ -398,40 +400,82 @@ final class UIServer: ServerAPI, @unchecked Sendable {
         rings[serial]?.keyFingerprint = KeyHash.fingerprint(key: key, digest: digest)
     }
 
-    private func enter(_ name: String) throws {
+    private func enter(_ name: String) async throws {
+        if let ms = delayMs[name] { await clock.sleep(ms: ms) }
         if unreachable.contains(name) { throw ServerError(status: nil, code: nil, retryAfter: nil) }
     }
 
     func status() async throws -> ServerStatus {
-        try enter("status")
+        try await enter("status")
         return ServerStatus(role: role, serverTimeMs: clock.nowMs(), rings: rings.values.sorted { $0.serial < $1.serial },
                             backupLastOkMs: backupLastOkMs)
     }
 
     func ring(serial: String) async throws -> RingInfo? {
-        try enter("ring")
+        try await enter("ring")
         return rings[serial]
     }
 
     func escrowKey(serial: String, keyHex hex: String) async throws {
-        try enter("escrowKey")
+        try await enter("escrowKey")
         if let held = keyHex[serial], held != hex { throw ServerError(status: 409, code: "key_exists", retryAfter: nil) }
         holdKey(PairingFlow.parseKey(hex)!, serial: serial)
     }
 
     func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws {
-        try enter("markKeyVerified")
+        try await enter("markKeyVerified")
         rings[serial]?.keyVerified = true
     }
 
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                   tz: String, utcOffsetSeconds: Int) async throws -> RingInfo {
-        try enter("register")
+        try await enter("register")
         guard var ring = rings[serial] else { throw ServerError(status: 403, code: "ring_not_authorised", retryAfter: nil) }
         ring.state = "registered"
         rings[serial] = ring
         return ring
     }
+}
+
+/// The store's files, where a test runs `body` just before the `n`th next read of state.json: a change by
+/// another thread between two of the model's reads. `body` must not use the store reading (its lock is held).
+/// `failNextWrite()`: the next commit of state.json fails, as on a full disk.
+final class HookedFiles: FileStore, @unchecked Sendable {
+    let base: FileStore
+    private let lock = NSLock()
+    private var hook: (reads: Int, body: () -> Void)?
+    private var failing = false
+
+    func failNextWrite() { lock.withLock { failing = true } }
+
+    init(base: FileStore) { self.base = base }
+
+    func beforeRead(_ n: Int, _ body: @escaping () -> Void) { lock.withLock { hook = (n, body) } }
+
+    func read(_ path: String) throws -> [UInt8]? {
+        let run: (() -> Void)? = lock.withLock {
+            guard path.hasSuffix("/state.json"), let now = hook else { return nil }
+            hook = now.reads > 1 ? (now.reads - 1, now.body) : nil
+            return now.reads > 1 ? nil : now.body
+        }
+        run?()
+        return try base.read(path)
+    }
+
+    func writeDurably(_ path: String, _ data: [UInt8]) throws {
+        let fail: Bool = lock.withLock {
+            guard failing, path.hasSuffix("/state.json.tmp") else { return false }
+            failing = false
+            return true
+        }
+        if fail { throw CocoaError(.fileWriteOutOfSpace) }
+        try base.writeDurably(path, data)
+    }
+    func rename(_ from: String, _ to: String) throws { try base.rename(from, to) }
+    func remove(_ path: String) throws { try base.remove(path) }
+    func list(_ directory: String) throws -> [String] { try base.list(directory) }
+    func syncDirectory(_ directory: String) throws { try base.syncDirectory(directory) }
+    func size(_ path: String) throws -> Int { try base.size(path) }
 }
 
 // MARK: - The world
@@ -446,6 +490,8 @@ final class WizardWorld: @unchecked Sendable {
     let clock = SimClock(nowMs: WizardWorld.start)
     let root: String
     let files: DarwinFileStore
+    /// `store`'s files; `files` with a hook.
+    let hooks: HookedFiles
     let store: StateStore
     let gate = SessionGate()
     let keys = MemoryKeys()
@@ -461,13 +507,18 @@ final class WizardWorld: @unchecked Sendable {
     private var _engines: [DrainEngine] = []
     private var _rechecks = 0
     private var _pages: [WizardPage] = []
+    private var _flowMadeAt: [Int] = []
     /// What the transport reports as the ring's identifier (nil: not yet known).
     var reportsPeripheral = true
+    /// Runs each time the model reads the ring's identifier from the flow (R5, before it records it).
+    var onPeripheralRead: (() -> Void)?
 
     var flows: [PairingFlow] { lock.withLock { _flows } }
     /// The R16 engine of each flow, in order.
     var engines: [DrainEngine] { lock.withLock { _engines } }
     var rechecks: Int { lock.withLock { _rechecks } }
+    /// For each flow, how many lines `log` held when it was made.
+    var flowMadeAt: [Int] { lock.withLock { _flowMadeAt } }
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
 
@@ -476,7 +527,8 @@ final class WizardWorld: @unchecked Sendable {
         PairingFlow.processEnded()   // each world is a new process: no run of an earlier test holds the slot
         root = NSTemporaryDirectory() + "ouraring-wizard-" + UUID().uuidString.lowercased()
         files = try DarwinFileStore(root: root + "/Ring")
-        store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        hooks = HookedFiles(base: files)
+        store = StateStore(files: hooks, directory: files.root, notifier: SilentNotifier())
         ring = UIRing(clock: clock, serial: serial)
         server = UIServer(clock: clock)
         server.rings[serial] = RingInfo(serial: serial, state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0,
@@ -506,11 +558,16 @@ final class WizardWorld: @unchecked Sendable {
         let flow = PairingFlow(transport: ring, cipher: XorCipher(), digest: CryptoKitDigest(), clock: clock, zone: TestZone(),
                                server: server, keys: keys, owner: prompt, state: store, drain: engine,
                                notifier: SilentNotifier(), log: log, gate: gate)
+        let at = log.lines.count
         lock.withLock {
             _flows.append(flow)
             _engines.append(engine)
+            _flowMadeAt.append(at)
         }
-        return WizardFlow(flow: flow, peripheralId: { [unowned self] in reportsPeripheral ? peripheralId : nil })
+        return WizardFlow(flow: flow, peripheralId: { [unowned self] in
+            onPeripheralRead?()
+            return reportsPeripheral ? peripheralId : nil
+        })
     }
 
     private func note(_ page: WizardPage) {
