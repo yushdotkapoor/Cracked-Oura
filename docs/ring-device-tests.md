@@ -165,15 +165,21 @@ and its real sync. It does not block the reset.
        log show --archive ring-night.logarchive --predicate 'subsystem == "org.crackedoura.ring"' > ring-night.txt
 
    If `log collect` finds no device, send back its error line.
-3. In `ring-night.txt`, find these lines of the background coordinator. They show under category
-   `background`.
+3. In `ring-night.txt`, find these lines. Most show under category `background`; the drain writes
+   `session ended`, `latched` and most `skipped` lines under category `drain`.
 
    | Line | Meaning |
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
    | `connected: session started` | the ring was in range and a sync session began |
-   | `session ended: ok` | that session drained the ring (other endings: `skipped (…)`, `latched`, `error`, any of them with `; link cancelled`) |
+   | `session ended: ok` | that session drained the ring (other endings: `error (…)` and `latched (…)`) |
+   | `skipped: …` | the session was refused before it began (for example `skipped: a session of this ring is running`; `skipped: no drain engine for this ring` comes from the coordinator) |
+   | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
+   | `link cancelled after a skipped session` | a skipped session's link was dropped |
    | `connect failed` | a pending connect failed |
+   | `refresh task: started` | iOS ran the background refresh task (M 19: how often) |
+   | `refresh task: completed after N ms` | how long that wake lasted |
+   | `refresh task: expired` | iOS ended the wake first; a `completed after N ms` line still follows once the cancelled upload has returned |
 
 **Pass:** between going to bed and waking up, all three of these hold:
 - at least one `connected: session started` followed by `session ended: ok`, that is, at least one
@@ -182,12 +188,13 @@ and its real sync. It does not block the reset.
   `session ended: error` or a `connect failed` the retries come sooner, by design: 1, 5, 15 and 60
   minutes later, then every 3 hours (`ios/RingCore/Sources/RingCore/Schedule.swift`,
   `failureDelaysMs`);
-- every `connected: session started` has a `session ended: …` after it.
+- every `connected: session started` has a `session ended: …`, `skipped: …` or `latched: …` after it.
 
-**Send back:** the times of those lines and their counts. The lines hold no serial, key or
-bytes, but read them before you paste. Keep `ring-night.logarchive` and `ring-night.txt` on the
-Mac, never paste or upload them, and delete both once you have counted the lines: the archive
-holds 12 hours of the whole phone's log.
+**Send back:** the times of those lines and their counts, and the times of the `refresh task:`
+lines with their `N ms`, for M 19. The lines hold no serial, key or bytes, but read them before
+you paste. Keep `ring-night.logarchive` and `ring-night.txt` on the Mac, never paste or upload
+them, and delete both once you have counted the lines: the archive holds 12 hours of the whole
+phone's log.
 
 **Inconclusive (attempts, but no drain):** `connected: session started` or `connect failed` lines
 in the night, but no `session ended: ok`. Repeat the night, and send back both nights' lines.
@@ -270,16 +277,175 @@ The design's table M lists 23 measurements; amendment 1 adds M 24.
 | 3 | reset ring's reply to `0c 00`; result 02 | after | R6 |
 | 4 | encrypted link, pairing prompt, bond kept across the install | after | R5, R7, R12. J1 also records whether the keyed ring refused for security, but the keyed case says nothing about the reset one |
 | 5 | bundling after a reset; layout of the `2f 02 20 05` reply | after | R7 and R13 now log every byte of that reply. J4 gives the keyed ring's reply layout first (J build) |
-| 6 to 10 | fetch start, result ff, order after a reboot, flush duplicates, clock records | after | sync log |
+| 6 to 10 | fetch start, result ff, order after a reboot (and how a reboot inside one envelope is encoded), flush duplicates, clock records | after: R16, and soon after the first ring reboot | sync log and server raw store, below. M 8 decides which of the audit's F3, F4 and drain-4, and of WP-D's residual 4, apply |
 | 11 to 16 | skin temperature source, stamps, plausibility, RMSSD, 0x76, record types | after, first days and week | server raw store |
 | 17 | retention and overwrite | after, weeks | |
 | 18 | decode chunk effect on the dashboard | after, real volume | |
-| 19 | background refresh frequency, wake length | after | J5, first night after the switch-over, normal app |
+| 19 | background refresh frequency, wake length | after | J5, first night after the switch-over, normal app: the `refresh task:` lines |
 | 20 | ring battery with a parked link | after, only if J5 fails (no attempt at all) | needs `.parked` built first |
 | 21 | background URLSession and the client-certificate challenge | not measured (accepted limit) | |
 | 22 | `SecPKCS12Import` on the phone | **before** | J6 (normal app, no ring) |
 | 23 | BlueZ bond across the install | never: the server is not bonded (K 6) | |
-| 24 | records, bytes and time of one full fetch | after | sync log |
+| 24 | records, bytes and time of one full fetch | after, R16's first drain | sync log: the `fetch:` lines, below |
 
 Only M 1, M 2 and the keyed half of M 5 need the ring before the reset; the J build is for them.
 M 22 needs only the iPhone.
+
+## Reading M 6 to 10 and M 24: the sync log and the raw store
+
+### Collect the sync log within a day
+
+The phone keeps the app's lines only as long as its log storage allows, which on a busy phone can
+be about a day. So collect the log within a day of the reset (R16's first drain), and within a day
+of any session you want read. Use the Mac as in J5 step 2:
+
+    sudo log collect --device --last 24h --output ring-sync.logarchive
+    log show --archive ring-sync.logarchive --predicate 'subsystem == "org.crackedoura.ring"' > ring-sync.txt
+
+The lines hold no serial, key or record bytes, but read them before you paste. As in J5, keep both
+files on the Mac and delete them once the lines are sent.
+
+### The drain's lines (category `drain`)
+
+| Line | Meaning |
+|---|---|
+| `fetch: back B, result R, n N, envelopes E, records C, new K, far ahead F, below start S, descents D, X bytes, T ms` | one per fetch, written after the drain has decided what to do with it; the lines just before it (such as `rebase: marker lost`) are that decision |
+| `final: replay P, replaying Q, confirmation C, anchor A` | one per session that ends `ok` |
+| `clock record known: the ring logs the clock command` | the first time the ring's own 0x42 came back (M 10) |
+
+The fields of `fetch:`:
+- `back`: how far below the marker the fetch started, `0`, `100` or `1000` ms. `none` is a fetch
+  with no marker (from 0: R16's first drain, or a re-read). `again` is the fetch made again to
+  confirm the top (M 7).
+- `result`: the summary's result byte, `00` or `ff`; `none` when no summary came (the session then
+  ends with an error).
+- `n`: the count the summary states. `envelopes`: the envelopes the fetch held. `records`: the
+  records read. `new`: the records sealed for the server. `far ahead`: records set aside as more
+  than 180 days above the ones before them.
+- `below start`: records whose ring_ms is below the fetch's start. `descents`: places where a
+  record's ring_ms is below the one before it. The line holds no ring_ms itself.
+- `X bytes` and `T ms`: the fetch's chunk bytes, and the time from sending it to its summary.
+
+The fields of `final:`:
+- `replay yes`: the session re-read from 0 (after a rebase or a cursor reset) or went on with a
+  re-read. `replaying` is `cleared` when the re-read reached the top, `kept` when it goes on next
+  session, and `off` otherwise.
+- `confirmation`: the fetch made again (M 7). `none`; `delivered` (the marker's record came again,
+  so the ff was the top); `ff empty` (ff again, with nothing); or `rolled back` (the marker's record
+  did not come again).
+- `anchor sent`, or `anchor none (…)` with the reason: `nothing accepted`, `a replay`, `the pass
+  limit`, `the wizard waits`, or `the last fetch gives none`.
+
+How the lines answer the rows:
+- **M 6:** the first session with a marker starts its first fetch at `back 0`. When the start is
+  inclusive, that fetch finds the marker and no `back 100` fetch follows. A `back 100` or
+  `back 1000` fetch after it means the ring left the marker out. The step that worked is kept, so
+  later sessions start at it until a re-read from 0 sets it back to 0. Sessions that each end
+  `session ended: error (marker lost)` after `back 1000` are row 6's worst case, or F3 (see M 8).
+  The server's Q6 gives the same per accepting fetch, and its `first_back_off` the step kept from
+  earlier sessions.
+- **M 7:** a fetch from a marker answered `result ff, records 0` (again at `back 100` and `1000`)
+  after an earlier fetch of the same session accepted records. A `back again` fetch may follow;
+  `confirmation` on `final:` gives its outcome.
+- **M 8:** the next section.
+- **M 9:** `n` against `records` plus `far ahead` on every `fetch:` line, and the session's
+  `flush: N released, M also fetched`.
+- **M 10:** `clock record known` once, in the first session after R16, on a ring that logs the
+  clock command. The server's Q10a and Q10b give each session's own 0x42 and how often 0x42 and
+  0x85 appear.
+- **M 24:** R16's first drain is its `back none` fetches; each line gives its records, bytes and
+  ms. A full fetch holds about 4096 records. The server's Q24 gives the same, partly.
+
+### M 8 from the server's raw store
+
+Run the read-only queries of [ring-m-rows.sql](ring-m-rows.sql) once after R16, before the next
+background sync (the reset-day check below), and again soon after the ring's first reboot that
+kept its buffer (for example after its battery ran flat). On the server, in the terminal of
+[ring-live-setup.md](ring-live-setup.md) (`CRACKED_OURA_DATA_DIR` unset):
+
+```sh
+cd ~/Oura
+DATA=$HOME/.local/share/CrackedOura
+sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
+```
+
+Send back the file. The rule, read in this order:
+
+0. **A `fetch:` line of the sync log with `below start` above 0: storage order,** whatever the
+   steps below show (the sync log, below). F3 applies, as in step 1.
+1. **Q8a or Q8a2 has rows: storage order.** The ring returned records below a fetch's start. The
+   pre-reset audit's F3 (drain-1) applies: once the old boot holds more records at or above the new
+   marker than one fetch, every session ends "marker lost" and re-reads the whole buffer.
+2. **Otherwise, a Q8d row with `tail_gap` above 0: sorted by ring_ms.** The audit's F4 applies
+   (records lost silently after a reboot), and so does WP-D's residual 4 in its sorted form (a
+   stored far-future record parks the cursor for up to 6 hours).
+3. **Otherwise, if Q8e has rows: storage or filter order, not sorted.** A reboot inside one envelope
+   (below) hides Q8a, Q8a2 and Q8d's tail gap. Decide which after a later session, from Q8a and
+   Q8a2 or a `below start` above 0 (step 0); `below start` 0 so far decides nothing.
+4. **Otherwise: filter order.** The audit's drain-4 applies: when a reboot comes soon after
+   another, the new boot's first hours are lost silently.
+
+The rule means something only after a reboot that kept the buffer. Such a reboot shows as a jump
+up in Q8c's `offset_ms` (by about the uptime before the reboot), as `rebase: own clock record
+missing` or `rebase: nothing for 6 hours` in the sync log, or as a `fetch:` line with `below start`
+or `descents` above 0. With no reboot yet, every ring reads as filter order. On 24 scratch
+databases built from the drain's own batches (small and large buffers, the three orders, a ring
+that logs the clock command and one that does not), the rule named every case's order. A reboot
+inside one envelope on a storage-order ring is found by step 3 when the ring logs the clock
+command, and reads as filter order when it does not.
+
+The sync log decides one case on its own. A `fetch:` line with `below start` above 0 means storage
+order, whatever the server rule shows: a ring that filters by ring_ms never returns a record below
+the start, and Q8a sees only rows a fetch stored (records fetched again are duplicates, and a fetch
+with no new record seals no batch). `descents` above 0 on a line, with `below start` 0 on every
+line since the reboot, means filter order (sorted delivery never descends), or a storage-order ring
+whose kept records all lie below the new boot, which decides nothing for F3 until a later reboot.
+A filtering ring shows neither when the old boot holds more than one fetch above the new boot, or
+when no re-read from 0 is made. Apart from `below start` above 0, the server rule decides, and it
+wins whenever the two disagree.
+
+**The envelope half of M 8.** Q8e lists 0x42 records stored at two ring_ms. A 0x42 holds the
+seconds the phone sent, so it is stored once. Two copies mean a reboot fell inside one envelope and
+its first new record was read as a delta (envelope rule 4): those records were stored again under
+their true ring_ms, and that fetch shows no Q8a rows. So also read Q8a2 and the later sessions. Q8e
+is decisive only on a ring that logs the clock command (M 10).
+
+**The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
+below depends on it. Run the file after R16 and before the next background sync, about 3 hours
+later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.` and no
+`Rejected batches:` line. Until then some of R16's records have not reached the server. A
+`Rejected batches:` line means some never will: stop and ask. If `Batches waiting` does not reach
+0, stop and ask. A Q8f with no row is not a pass: stop and ask. On reset day the server holds only
+R16's sessions: neither the J build nor the rehearsal uploads to it, and R16's retries, yours or
+the phone's own, each add a row. The check passes only when every Q8f row passes all three of
+these, and the rows together pass the fourth:
+- `own_ms` is filled: that session's own 0x42 came back. An empty `own_ms` is not a pass. Either
+  the ring does not log the clock command, or it filters by ring_ms and kept records fill more than
+  one fetch, so its own 0x42 was never delivered.
+- `above_own` is 0. That 0x42 is the newest record, so records more than 10 minutes above it are
+  from an earlier boot.
+- `descents` is 0. A descent is ring_ms falling between two stored records of one batch: the old
+  and the new boot in one fetch.
+- The rows' `new` add up to at most 4,096, or about 1,700 times the hours from the reset to R16's
+  last attempt, when that is more. A freshly reset ring holds only what it wrote since the reset.
+  The design estimates about 40,000 records a day (A1; not measured yet), about 1,700 an hour, so
+  R16 run within two hours of the reset stores fewer than one full fetch of 4,096. A kept buffer
+  holds days of records. If you did not note the reset time, use the time you tapped **Done** at
+  R2, or ask.
+
+A retry's row can pass on its own while the first attempt's row fails: the first attempt stored the
+old boot's records, and the retry reads on from there. So read every row.
+
+If any of them fails, the reset may have kept records of the old boot, and F3 and F4 would apply
+from the first day: the next sync is due about 3 hours later, so ask before then. In the sync log
+the same shows as `descents` above 0 on any of R16's `fetch:` lines (a retry's included), or as
+their `new` adding up to more than that limit. A ring that filters by ring_ms behind more than one
+fetch of old records shows no descents.
+
+If no answer has come shortly before the next sync is due, hold syncing: Settings > Bluetooth, off
+(the switch in Control Center is not enough). Leave it off until the answer. While it is off, the
+app's connects fail before any command reaches the ring. They do not count as failures: nothing is
+latched, no back-off is stepped, and the ring's key and its pairing with the phone stay as they
+are. Turning Bluetooth back on is itself a moment the app connects: the sync starts as soon as the
+ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
+Device to hold syncing: that removes the phone's pairing with the ring.

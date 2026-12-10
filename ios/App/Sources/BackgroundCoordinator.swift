@@ -203,7 +203,9 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 
     private func runOnce(_ serial: String) async {
-        let outcome = await sessions(serial)?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
+        let session = sessions(serial)
+        if session == nil { log.note("background", "skipped: no drain engine for this ring") }
+        let outcome = await session?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
         let cancelled: Bool = lock.withLock {
             inFlight[serial, default: 1] -= 1
             if inFlight[serial] == 0 { inFlight[serial] = nil }
@@ -219,7 +221,9 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             links.cancel(serial: serial)
             return true
         }
-        log.note("background", "session ended: \(Self.describe(outcome))\(cancelled ? "; link cancelled" : "")")
+        // The drain logs how its session ended, or why it was skipped or latched (audit gap-g4-5); this adds
+        // only the cancel.
+        if cancelled { log.note("background", "link cancelled after a skipped session") }
         if case .skipped = outcome { return }
         await retryPending(serial)
     }
@@ -285,15 +289,6 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         lock.withLock {
             guard let state = try? state.read() else { return }
             arm(serial, state)
-        }
-    }
-
-    static func describe(_ outcome: SessionOutcome) -> String {
-        switch outcome {
-        case .ok: return "ok"
-        case .skipped(let reason): return "skipped (\(reason))"
-        case .latched: return "latched"
-        case .error: return "error"
         }
     }
 
