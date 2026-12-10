@@ -86,14 +86,14 @@ func result<T: Sendable>(of task: Task<T, Error>, _ what: String = "the task", w
 }
 
 /// The value of `task`, waited for at most `seconds`; throws `TimedOut` after that.
-func value<T: Sendable>(of task: Task<T, Error>, _ what: String = "the task", within seconds: TimeInterval = patience,
-                        file: StaticString = #filePath, line: UInt = #line) async throws -> T {
+func awaitedValue<T: Sendable>(of task: Task<T, Error>, _ what: String = "the task", within seconds: TimeInterval = patience,
+                               file: StaticString = #filePath, line: UInt = #line) async throws -> T {
     try await result(of: task, what, within: seconds, file: file, line: line).get()
 }
 
 /// The value of `task`, waited for at most `seconds`; throws `TimedOut` after that.
-func value<T: Sendable>(of task: Task<T, Never>, _ what: String = "the task", within seconds: TimeInterval = patience,
-                        file: StaticString = #filePath, line: UInt = #line) async throws -> T {
+func awaitedValue<T: Sendable>(of task: Task<T, Never>, _ what: String = "the task", within seconds: TimeInterval = patience,
+                               file: StaticString = #filePath, line: UInt = #line) async throws -> T {
     guard let value = await bounded(what, within: seconds, file: file, line: line, cancel: { task.cancel() },
                                     { await task.value }) else { throw TimedOut(what: what) }
     return value

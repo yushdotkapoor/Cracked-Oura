@@ -158,13 +158,13 @@ final class BackgroundLinksTests: XCTestCase {
         let connect = Task { try await transport.connect() }
         await waitUntil("the driver to start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: Self.ringA))
-        try await value(of: connect)
+        try await awaitedValue(of: connect)
         XCTAssertEqual(links.connected, ["RINGA"])
         let reader = Task { for await _ in transport.notifications() {} }
         driver.emit(.value([1]))
         driver.emit(.disconnected)
         XCTAssertEqual(links.connected, [], "gone at once")
-        _ = try await value(of: reader)
+        _ = try await awaitedValue(of: reader)
 
         links.arm(serial: "RINGA", peripheralId: Self.ringA)
         await waitUntil("the next attempt") { driver.starts.count == 2 }

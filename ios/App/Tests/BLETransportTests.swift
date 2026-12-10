@@ -19,7 +19,7 @@ final class BLETransportTests: XCTestCase {
         let task = Task { try await transport.connect() }
         await waitUntil("the driver to be started", file: file, line: line) { driver.starts.count == before + 1 }
         driver.emit(.ready(peripheralId: id))
-        try await value(of: task, "connect() to return after ready", file: file, line: line)
+        try await awaitedValue(of: task, "connect() to return after ready", file: file, line: line)
     }
 
     private func collect(_ stream: AsyncStream<[UInt8]>) -> Task<[[UInt8]], Never> {
@@ -78,7 +78,7 @@ final class BLETransportTests: XCTestCase {
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertFalse(done.isSet)
         driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task)
+        try await awaitedValue(of: task)
         XCTAssertTrue(done.isSet)
     }
 
@@ -91,7 +91,7 @@ final class BLETransportTests: XCTestCase {
         for bytes in sent { driver.emit(.value(bytes)) }
         let reader = collect(transport.notifications())
         driver.emit(.disconnected)
-        let received = try await value(of: reader)
+        let received = try await awaitedValue(of: reader)
         XCTAssertEqual(received.count, 5000)
         XCTAssertEqual(received, sent, "all of them, in order, byte for byte")
     }
@@ -103,11 +103,11 @@ final class BLETransportTests: XCTestCase {
         await waitUntil("start") { driver.starts.count == 1 }
         driver.emit(.value([1]))   // subscribed to one characteristic, another still pending
         driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task)
+        try await awaitedValue(of: task)
         driver.emit(.value([2]))
         let reader = collect(transport.notifications())
         await transport.disconnect()
-        let received = try await value(of: reader)
+        let received = try await awaitedValue(of: reader)
         XCTAssertEqual(received, [[1], [2]])
     }
 
@@ -131,7 +131,7 @@ final class BLETransportTests: XCTestCase {
         XCTAssertFalse(finished.isSet, "the stream is still open")
         driver.emit(.value([2]))
         await transport.disconnect()
-        let count = try await value(of: reader)
+        let count = try await awaitedValue(of: reader)
         XCTAssertEqual(count, 2)
         XCTAssertEqual(driver.cancels, 1, "a deliberate disconnect lets go of the link")
     }
@@ -140,24 +140,24 @@ final class BLETransportTests: XCTestCase {
         let driver = FakeDriver()
         let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
         // Before any connection: a stream that is already over.
-        let none = try await value(of: collect(transport.notifications()))
+        let none = try await awaitedValue(of: collect(transport.notifications()))
         XCTAssertEqual(none, [])
 
         try await connected(transport, driver)
         let first = collect(transport.notifications())
         driver.emit(.value([1]))
         driver.emit(.disconnected)
-        let firstItems = try await value(of: first)
+        let firstItems = try await awaitedValue(of: first)
         XCTAssertEqual(firstItems, [[1]])
         // After the link is lost the old stream stays finished.
-        let after = try await value(of: collect(transport.notifications()))
+        let after = try await awaitedValue(of: collect(transport.notifications()))
         XCTAssertEqual(after, [])
 
         try await connected(transport, driver)
         let second = collect(transport.notifications())
         driver.emit(.value([2]))
         await transport.disconnect()
-        let secondItems = try await value(of: second)
+        let secondItems = try await awaitedValue(of: second)
         XCTAssertEqual(secondItems, [[2]], "the new connection has its own stream, with nothing of the old one")
     }
 
@@ -180,10 +180,10 @@ final class BLETransportTests: XCTestCase {
         await waitUntil("write") { driver.writes.count == 1 }
         driver.emit(.wrote(.writeFailed(att: 0x0f)), attempt: old)
         driver.emit(.wrote(nil))
-        try await value(of: write)
+        try await awaitedValue(of: write)
         XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity, "the old connection's refusal is not this one's")
         await transport.disconnect()
-        let received = try await value(of: reader)
+        let received = try await awaitedValue(of: reader)
         XCTAssertEqual(received, [[1]])
     }
 
@@ -202,12 +202,12 @@ final class BLETransportTests: XCTestCase {
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertFalse(done.isSet, "with response: not done until the ring has answered")
         driver.emit(.wrote(nil))
-        try await value(of: task)
+        try await awaitedValue(of: task)
         // The next write goes out in turn.
         let next = Task { try await transport.write([0x0c, 0x00]) }
         await waitUntil("second write") { driver.writes.count == 2 }
         driver.emit(.wrote(nil))
-        try await value(of: next)
+        try await awaitedValue(of: next)
         XCTAssertEqual(driver.writes.map(\.bytes), [[0x2f, 0x01, 0x2b], [0x0c, 0x00]])
     }
 
@@ -235,7 +235,7 @@ final class BLETransportTests: XCTestCase {
         await assertThrows(BLEError.busy) { try await transport.write([2]) }
         XCTAssertEqual(driver.writes.count, 1)
         driver.emit(.wrote(nil))
-        try await value(of: first)
+        try await awaitedValue(of: first)
     }
 
     /// Writes on `transport` and plays the ring's answer.
@@ -337,7 +337,7 @@ final class BLETransportTests: XCTestCase {
         quiet.emit(.attError(code: 0x05))
         quiet.emit(.attError(code: 0x0f))
         quiet.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task)
+        try await awaitedValue(of: task)
         quiet.emit(.attError(code: 0x0f))
         quiet.emit(.attError(code: 0x05))
         XCTAssertFalse(fresh.lastAttErrorWasInsufficientSecurity)
@@ -568,7 +568,7 @@ final class BLETransportTests: XCTestCase {
         let write = Task { try await transport.write([0x0c, 0x00]) }
         await waitUntil("write") { driver.writes.count == before + 1 }
         driver.emit(.wrote(nil))
-        try await value(of: write)
+        try await awaitedValue(of: write)
     }
 
     // MARK: Stale events handed straight to the transport (the central drops most; these are the races)
@@ -590,7 +590,7 @@ final class BLETransportTests: XCTestCase {
         XCTAssertFalse(done.isSet, "the ready of the old attempt completed the new connect")
         await assertThrows(.notConnected) { try await transport.write([0x0c]) }
         driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task)
+        try await awaitedValue(of: task)
     }
 
     func testTheEndOfAnOldAttemptDoesNotEndANewerOne() async throws {
@@ -605,7 +605,7 @@ final class BLETransportTests: XCTestCase {
         transport.handle(attempt: old, event: .disconnected)
         transport.handle(attempt: old, event: .failed(.connectFailed))
         driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: task, "the new connect, which the old attempt's end must not fail")
+        try await awaitedValue(of: task, "the new connect, which the old attempt's end must not fail")
         // Once it is ready: the connection, its stream and the link stay.
         let reader = collect(transport.notifications())
         transport.handle(attempt: old, event: .disconnected)
@@ -614,7 +614,7 @@ final class BLETransportTests: XCTestCase {
         driver.emit(.value([1]))
         try await written(transport, driver)
         await transport.disconnect()
-        let received = try await value(of: reader)
+        let received = try await awaitedValue(of: reader)
         XCTAssertEqual(received, [[1]])
     }
 
@@ -629,7 +629,7 @@ final class BLETransportTests: XCTestCase {
         transport.handle(attempt: old, event: .value([0xee]))
         driver.emit(.value([1]))
         await transport.disconnect()
-        let received = try await value(of: reader)
+        let received = try await awaitedValue(of: reader)
         XCTAssertEqual(received, [[1]])
     }
 
@@ -651,7 +651,7 @@ final class BLETransportTests: XCTestCase {
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertFalse(done.isSet, "the old attempt's answer was taken for the new write's")
         driver.emit(.wrote(nil))
-        try await value(of: write, "the write, answered by its own attempt")
+        try await awaitedValue(of: write, "the write, answered by its own attempt")
     }
 
     /// Also what makes end() forget the attempt: without that, the ended attempt's late error would count.
@@ -761,7 +761,7 @@ final class BLETransportTests: XCTestCase {
             XCTAssertEqual(outcome.failure as? BLEError, error)
             XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
             // The stream of the failed attempt is over, and the transport can try again.
-            let items = try await value(of: collect(transport.notifications()))
+            let items = try await awaitedValue(of: collect(transport.notifications()))
             XCTAssertEqual(items, [])
             try await connected(transport, driver)
         }
@@ -822,14 +822,14 @@ final class BLETransportTests: XCTestCase {
         await waitUntil("start") { driver.starts.count == 1 }
         await assertThrows(BLEError.busy) { try await transport.connect() }
         driver.emit(.ready(peripheralId: Self.ringId))
-        try await value(of: connecting)
+        try await awaitedValue(of: connecting)
         await assertThrows(BLEError.busy) { try await transport.connect() }
         XCTAssertEqual(driver.starts.count, 1)
         // The refused calls did not disturb the connection.
         let write = Task { try await transport.write([1]) }
         await waitUntil("write") { driver.writes.count == 1 }
         driver.emit(.wrote(nil))
-        try await value(of: write)
+        try await awaitedValue(of: write)
     }
 
     func testCancellingTheTaskAbandonsTheConnect() async throws {

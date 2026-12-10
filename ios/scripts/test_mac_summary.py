@@ -468,16 +468,20 @@ class MacSummaryTests(unittest.TestCase):
             ast.parse(f.read(), feature_version=(3, 9))
 
 
-# As Apple's nm: it refuses what is not an object file.
+# As Apple's nm: it refuses what is not an object file, and reads thin and fat ones.
 STUB_NM = """#!/bin/sh
-case $(od -An -tx1 -N 4 "$2" | tr -d ' ') in cffaedfe) ;; *)
+case $(od -An -tx1 -N 4 "$2" | tr -d ' ') in cffaedfe | cafebabe | cafebabf) ;; *)
     echo "nm: error: $2: The file was not recognized as a valid object file" >&2
     exit 1 ;;
 esac
-if grep -q NMFAIL "$2"; then echo "nm: error: $2: truncated" >&2; exit 1; fi
-if grep -q DENIED "$2"; then echo "                 U _SecItemAdd"; fi
+case $(cat "$2") in
+*NMFAIL*) echo "nm: error: $2: truncated" >&2; exit 1 ;;
+*NOSYMBOLS*) exit 0 ;;
+*DENIED*) echo "                 U _SecItemAdd" ;;
+esac
 echo "                 U _objc_msgSend"
 """
+THIN, FAT, FAT64 = "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe", "\xca\xfe\xba\xbf"
 
 
 class GuardedTestTests(unittest.TestCase):
@@ -486,7 +490,7 @@ class GuardedTestTests(unittest.TestCase):
     With `bash` on PATH: /bin/bash 3.2 on a Mac; to try 3.2 elsewhere, put a bash
     3.2 first on PATH."""
 
-    def guard(self, binary, dsym=True):
+    def guard(self, binary, dsym=True, magic=THIN, grep=None):
         with open(os.path.join(HERE, "mac-check.sh"), encoding="utf-8") as f:
             script = re.search(
                 r"^unsafe=.*?^guarded_test\(\) \(\n.*?^\)$", f.read(), re.S | re.M
@@ -500,10 +504,12 @@ class GuardedTestTests(unittest.TestCase):
         files[os.path.join(macos, "notes.txt")] = "not an object file"
         if dsym:  # as Xcode 26 lays it out; its DWARF copy would be refused if read
             files[res + "/Relocations/aarch64/P.yml"] = "---\n"
-            files[res + "/DWARF/P"] = "\xcf\xfa\xed\xfe DENIED"
+            files[res + "/DWARF/P"] = THIN + " DENIED"
             files[os.path.join(macos, "P.dSYM/Contents/Info.plist")] = "<plist/>"
         if binary is not None:
-            files[os.path.join(macos, "P")] = "\xcf\xfa\xed\xfe " + binary
+            files[os.path.join(macos, "P")] = magic + " " + binary
+        if grep is not None:
+            files["bin/grep"] = grep
         for path, text in files.items():
             path = os.path.join(tmp.name, path)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -526,17 +532,23 @@ class GuardedTestTests(unittest.TestCase):
         return run.returncode, run.stdout + run.stderr
 
     def test_the_dsym_is_skipped_and_the_tests_run(self):
-        rc, out = self.guard("clean")
-        self.assertEqual((rc, out), (0, "SWIFT RAN: test --skip-build\n"))
+        for magic in [THIN, FAT, FAT64]:
+            rc, out = self.guard("clean", magic=magic)
+            self.assertEqual((rc, out), (0, "SWIFT RAN: test --skip-build\n"))
 
     def test_refusals(self):
-        for binary, dsym, said in [
-            ("DENIED", True, "links what can reach your Keychain"),
-            ("NMFAIL", True, "could not list the test binary's symbols (nm)"),
-            (None, True, "no test binary under .build"),
-            (None, False, "no test binary under .build"),
+        broken_grep = "#!/bin/sh\necho 'grep: out of memory' >&2\nexit 2\n"
+        for binary, dsym, magic, grep, said in [
+            ("DENIED", True, THIN, None, "links what can reach your Keychain"),
+            ("DENIED", True, FAT, None, "links what can reach your Keychain"),
+            ("DENIED", True, FAT64, None, "links what can reach your Keychain"),
+            ("NMFAIL", True, THIN, None, "could not list the test binary's symbols"),
+            ("NOSYMBOLS", True, THIN, None, "no test binary under .build"),
+            (None, True, THIN, None, "no test binary under .build"),
+            (None, False, THIN, None, "no test binary under .build"),
+            ("clean", True, THIN, broken_grep, "could not check the test binary's"),
         ]:
-            rc, out = self.guard(binary, dsym)
+            rc, out = self.guard(binary, dsym, magic, grep)
             self.assertEqual(rc, 1, out)
             self.assertIn(said, out)
             self.assertNotIn("SWIFT RAN", out)
