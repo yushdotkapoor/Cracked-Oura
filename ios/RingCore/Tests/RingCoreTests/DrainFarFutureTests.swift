@@ -542,6 +542,52 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertTrue(w.ringState.replaying)
     }
 
+    /// Round 4 item 15 (the review's R18): a rollback during a replay an earlier session left unfinished (it read
+    /// up to the top, then the link was lost before FINAL). The `replaying` is that replay's, so the ACCEPT after
+    /// the rollback, which commits a marker past it, does not end it: no evidence from it, and when the session
+    /// dies right after, the next session still reads as a replay.
+    func testARollbackDuringAReplayLeavesItsReplaying() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.emptyIsFF = true
+        ring.logsClock = { _ in false }
+        ring.add(6, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.replaying = true }
+        w.pass(Self.hour)
+        ring.add(3, step: Self.step)
+        let newDataBefore = w.ringState.lastNewDataMs
+        let extra = SimRing.Stored(ringMs: ring.store.last!.ringMs + 10_000_000_000, tag: 0x60, uid: 0x7ff0_0001,
+                                   body: [0xcc] + littleEndianBytes(0x7ff0_0001, count: 4))
+        let k = ring.fetchStarts.count + 1
+        ring.fetchMode = { i, start in
+            switch i - k {
+            case 0: return Self.answer(ring.selected(from: start) + [extra])
+            case 4: ring.add(1, step: Self.step); return .normal   // the fetch made again, with a record written since
+            case 5: return .silence
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .error(reason: "fetch timed out"))
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertEqual(w.ringState.cursorMs, ring.store.last!.ringMs, "the ACCEPT after the rollback committed")
+        XCTAssertTrue(w.ringState.replaying)
+        XCTAssertEqual(w.ringState.lastNewDataMs, newDataBefore, "a replay moves no evidence")
+        w.upload()
+        ring.fetchMode = { _, _ in .normal }
+        w.pass(Self.hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertFalse(w.ringState.replaying)
+        w.pass(Self.hour)
+        ring.add(2, step: Self.step)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(Self.anchors(w).last, ring.store.last!.ringMs)
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
     /// Round 3 item 5 (N3): the rollback takes the cursor back too. The fetch made again drops the old marker's
     /// record as well, so the drain backs off from the cursor: from the old marker, not from the record taken back.
     func testARollbackTakesTheCursorBack() {
