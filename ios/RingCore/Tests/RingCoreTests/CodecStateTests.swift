@@ -10,7 +10,8 @@ final class CodecStateTests: XCTestCase {
         "peripheral_id", "hardware_id", "firmware", "bootloader", "api", "cursor_ms", "marker", "fetch_back_ms",
         "ff_at_top", "clock_record_known", "own_clock_missed", "replaying", "unreachable_suspected",
         "last_evidence_ms", "last_new_data_ms", "last_drain_ms", "next_attempt_ms", "retry_step",
-        "damaged_streak", "auth_fail_streak", "registration_pending", "verification_pending",
+        "damaged_streak", "auth_fail_streak", "registration_pending", "verification_pending", "battery_percent",
+        "battery_at_ms",
     ]
     static let outboxKeys: Set<String> = [
         "batch_id", "serial", "file", "attempts", "next_try_ms", "fetched_at_ms", "own_clock_records", "tz_at_ms",
@@ -73,6 +74,8 @@ final class CodecStateTests: XCTestCase {
         ring.nextAttemptMs = 1798761600003
         ring.retryStep = 2
         ring.damagedStreak = 1
+        ring.batteryPercent = 64
+        ring.batteryAtMs = 1798761600004
         ring.authFailStreak = 3
         ring.verificationPending = true
         var wizard = bareWizard()
@@ -126,7 +129,7 @@ final class CodecStateTests: XCTestCase {
         }
         let ring = try XCTUnwrap((top["rings"] as? [String: Any])?["SYNTHETIC0001"] as? [String: Any])
         XCTAssertEqual(Set(ring.keys), Self.ringKeys)
-        for key in ["hardware_id", "firmware", "bootloader", "api", "marker"] {
+        for key in ["hardware_id", "firmware", "bootloader", "api", "marker", "battery_percent", "battery_at_ms"] {
             XCTAssertTrue(ring[key] is NSNull, "ring \(key) must be null")
         }
         let entry = try XCTUnwrap((top["outbox"] as? [Any])?.first as? [String: Any])
@@ -164,6 +167,8 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(marker["body_sha256"] as? String, String(repeating: "ab", count: 32))
         XCTAssertEqual(ring["cursor_ms"] as? Int, 1221517694)
         XCTAssertEqual(ring["auth_fail_streak"] as? Int, 3)
+        XCTAssertEqual(ring["battery_percent"] as? Int, 64)
+        XCTAssertEqual(ring["battery_at_ms"] as? Int, 1798761600004)
         let wizard = try XCTUnwrap(top["wizard"] as? [String: Any])
         XCTAssertEqual(Set(wizard.keys), Self.wizardKeys)
         XCTAssertEqual(wizard["install_state"] as? String, "acked")
@@ -206,5 +211,15 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(state.rejectionsInARow, 8)
         XCTAssertEqual(state.uploadPause, Pause(reason: "r", atMs: 9))
         XCTAssertNil(state.syncLatch)
+    }
+
+    /// A ring written before `battery_percent` and `battery_at_ms` existed decodes, with no battery.
+    func testARingWithoutTheBatteryKeysDecodes() throws {
+        var ring = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(Self.bareRing())) as? [String: Any])
+        XCTAssertNotNil(ring.removeValue(forKey: "battery_percent"))
+        XCTAssertNotNil(ring.removeValue(forKey: "battery_at_ms"))
+        let decoded = try JSONDecoder().decode(RingState.self, from: JSONSerialization.data(withJSONObject: ring))
+        XCTAssertEqual(decoded, Self.bareRing())
+        XCTAssertNil(decoded.batteryPercent)
     }
 }

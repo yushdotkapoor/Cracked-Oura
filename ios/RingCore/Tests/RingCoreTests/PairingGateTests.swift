@@ -213,7 +213,7 @@ final class PairingGateTests: XCTestCase {
 
     /// Ruling (c) on review-amend16 (G5-F): every exit of the session the wizard starts at R16 ends it in the
     /// gate (`endSession`), so a later `enterPairing()` returns and the owner's Retry finishes. Exits: ok, the
-    /// link lost, the connect failed, the authentication refused (latched) or silent, and the two skips after
+    /// link lost, the connect failed, the authentication refused (latched) or silent, and the two ends at
     /// START (a drain pause, no key).
     func testEveryExitOfTheWizardsSessionEndsItAndEnterPairingReturns() {
         let none: (PairingWorld) -> Void = { _ in }
@@ -237,7 +237,10 @@ final class PairingGateTests: XCTestCase {
                     base?(step)
                     if step == .r16 { w.keys.remove(serial: w.serial) }
                 }
-            }, { w in try! w.keys.store(key: Array(repeating: 0x5a, count: 16), serial: w.serial) }),
+            }, { w in   // the key back, and the latch its absence set cleared
+                try! w.keys.store(key: Array(repeating: 0x5a, count: 16), serial: w.serial)
+                try! w.store.update { $0.syncLatch = nil }
+            }),
         ]
         for (name, fault, repair) in cases {
             let w = PairingWorld()

@@ -7,6 +7,10 @@ public struct ServerError: Error, Equatable {
     public var code: String?
     public var retryAfter: Int?
 
+    /// The `code` of the error with no status that the app's server calls throw while no server credentials
+    /// are on the phone (as opposed to a server that does not answer).
+    public static let noServer = "no_server"
+
     public init(status: Int?, code: String?, retryAfter: Int?) {
         self.status = status
         self.code = code
@@ -22,13 +26,16 @@ public struct RingInfo: Equatable, Sendable {
     public var cutoverUtcMs: UInt64?
     public var resumeCursorMs: UInt64
     public var recordsTotal: UInt64
-    public var keyEscrowed: Bool
+    /// Nil while the server cannot read its ring-key file: whether it holds a key is then unknown (the
+    /// server's `UNKNOWN_KEY_BLOCK`, m-D6).
+    public var keyEscrowed: Bool?
     public var keyFingerprint: String?
-    public var keyVerified: Bool
+    /// Nil when unknown, as `keyEscrowed`.
+    public var keyVerified: Bool?
     public var confirmedCopies: Int
 
     public init(serial: String, state: String, cutoverUtcMs: UInt64?, resumeCursorMs: UInt64, recordsTotal: UInt64,
-                keyEscrowed: Bool, keyFingerprint: String?, keyVerified: Bool, confirmedCopies: Int) {
+                keyEscrowed: Bool?, keyFingerprint: String?, keyVerified: Bool?, confirmedCopies: Int) {
         self.serial = serial
         self.state = state
         self.cutoverUtcMs = cutoverUtcMs
