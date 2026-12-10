@@ -113,6 +113,8 @@ public enum StatusLines {
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
 
     static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
+    /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
+    static let noKeyRecoveryText = " Restore this ring's key with the wizard on the Ring tab (its key step, P2), then clear the stop. Cleared without the key, sync stops again at the next connect."
     static let notTheRingService = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app."
 
     /// The line for the answer that stopped the last upload pass, unless a pause line shows it already.
@@ -137,7 +139,10 @@ public enum StatusLines {
     public static func lines(state: AppState, rejected: Int, server: ServerReport?, extras: StatusExtras = StatusExtras(),
                              nowMs: UInt64, time: (UInt64) -> String) -> [StatusLine] {
         var lines: [StatusLine] = []
-        if let latch = state.syncLatch { lines.append(StatusLine(.warning, "Ring sync is stopped: \(latch.reason).", .clearLatch(latch))) }
+        if let latch = state.syncLatch {
+            let recovery = latch.reason == DrainEngine.noKeyReason ? noKeyRecoveryText : ""
+            lines.append(StatusLine(.warning, "Ring sync is stopped: \(latch.reason)." + recovery, .clearLatch(latch)))
+        }
         if let pause = state.drainPause {
             // The texts of StateStore's notifications; `outbox_full` clears itself, so it has no button.
             lines.append(pause.reason == StateStore.pauseDamaged

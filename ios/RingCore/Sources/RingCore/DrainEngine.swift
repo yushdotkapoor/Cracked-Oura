@@ -286,7 +286,7 @@ public final class DrainEngine: @unchecked Sendable {
         return .skipped(.other)
     }
 
-    static let noKeyReason = "this ring's key is not on this phone"
+    public static let noKeyReason = "this ring's key is not on this phone"
 
     /// START with the ring's key absent from the key store (a phone restored from a backup, which carries no
     /// this-device-only item): as a skip, one disconnect; and the latch, so that no connect is armed for a

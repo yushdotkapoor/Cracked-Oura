@@ -126,7 +126,9 @@ The wizard's gate (`SessionGate`, amendment 17 G-5), for the pairing flow
   calls `disconnect()` once. A ring key absent from the key store sets the
   latch instead ("this ring's key is not on this phone", `.latched`, one
   `disconnect()`): a deviation from a3:299-300 (audit critic-4). No rule reads the reason (amendment 18 G-5 (d)):
-  it is for the log and the tests.
+  it is for the log and the tests. The status screen matches the absent-key
+  latch's reason to add the recovery: the key back with the wizard (P2), then
+  the clear.
 - `gate.addObserver` is called with `true` when the gate is set and `false`
   when it is cleared, before `enterPairing` or `leavePairing` returns.
 
