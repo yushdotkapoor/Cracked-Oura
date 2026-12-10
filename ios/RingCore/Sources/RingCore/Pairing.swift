@@ -32,8 +32,8 @@
 // acknowledgement is inferred and R10 authenticates once, without R7 or R8's server checks; "Start over"
 // leads to R5; a "no" to bond question 1 goes on to R6 (R7 still precedes every install); and no page or
 // stop advises a reset or Forget This Device (§3.2's text replaces such advice), except R9's stop once every
-// install was refused outright (`everyInstallRefused`, audit wizard-1); every stop says not to use Forget This
-// Device (`warnedAgainstForget`, audit wizard-2). Only a result 01 or 03
+// install was refused outright (`everyInstallRefused`, audit wizard-1); every other stop says not to use
+// Forget This Device (`warnedAgainstForget`, audit wizard-2). Only a result 01 or 03
 // (after the block, or refusing the nonce request) clears the flag; it latches and sets "refused", and Start
 // over then leads to R2.
 //
@@ -147,21 +147,21 @@ public final class PairingFlow: @unchecked Sendable {
     /// was outstanding. It never advises a reset.
     static let keyedAfterOurInstallText = "The ring holds a key and this app sent one. Tap Retry to check that it is ours. " + noForgetText
     /// Also the resumed page after R10's authentication was refused, which sets "refused" too (gap-g5-1).
-    static let refusedCause = "The ring refused the key, at its install or at the authentication that checks it; it probably holds another one. No authentication is attempted until you start over."
+    static let refusedCause = "The ring refused the key, at its install or at the authentication that checks it; it may hold another key. No authentication is attempted until you start over."
     static let refusedText = refusedCause + " " + startOverToR2Text
     /// R9's refusal stop while `everyInstallRefused` (audit wizard-1, the PA's ruling): no install changed the
     /// ring, so the reset advice §3.2 forbids is given (`withoutResetAdvice` leaves this text).
-    static let everyInstallRefusedText = "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take."
+    static let everyInstallRefusedText = "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take. After Start over, Abandon this pairing comes back only if the ring refuses the key outright again."
     static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
     static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection. " + noForgetText
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
     static let notResetBeforeInstallText = "Nothing has been changed on the ring."
     /// R5-R8's stops: the owner reset the ring at R2, so "nothing has been changed" would mislead (v3:936,
     /// :990-991; audit wizard-3). With the flag true §3.2's rewrite replaces it, as it holds "set the ring up again".
-    static let resetNotPairedText = "This app has not changed the ring, but you reset it in the Oura app, so it stays open to any phone in range: finish the pairing now, or set the ring up again with the Oura app."
+    static let resetNotPairedText = "This app has not changed the ring, but you reset it in the Oura app, so it stays open to any phone in range: tap Retry to finish the pairing now, or set the ring up again with the Oura app."
     /// The start page after "Abandon this pairing" once the owner reset the ring at R2 (v3:990-991).
-    public static let abandonedAfterResetText = "The pairing was abandoned. The ring stays reset and open to any phone in range: set the ring up again with the Oura app, or start the pairing again here."
-    /// wizard-2: ends every stop once our key may be on the ring (`keyMayBeOnTheRing`), unless it says so already.
+    public static let abandonedAfterResetText = "The pairing was abandoned. If the ring's reset took, it is open to any phone in range: set the ring up again with the Oura app, or start the pairing again here."
+    /// wizard-2: ends every stop while our key may be on the ring (`keyMayBeOnTheRing`), unless it says so already.
     public static let noForgetText = "Do not use Forget This Device."
     /// Amendment 28 §3.2: what a page or stop says, while `install_sent_before` is true, where the text in force
     /// would advise a reset or Forget This Device, or say that nothing has been changed on the ring.
@@ -198,7 +198,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
     static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on. " + noForgetText
     /// R17's closing page, with the actions that cut this phone off from the keyed ring (audit runbook-2/3).
-    static let r17Text = "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if it loses it. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone); delete this app; or build it with another team or bundle id."
+    static let r17Text = "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if the phone loses its pairing with the ring. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone, and its Reset menu); delete this app; or build it with another team or bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."
     /// Said on the pages where the app must stay in front (ios-app-flow-4).
     static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 
@@ -322,9 +322,10 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// Our key may be on the ring: an install of this wizard was sent, acknowledged, or authenticated (audit
-    /// wizard-2). Losing the phone's bond then may lock the owner out (v3:938, A28 §9).
+    /// wizard-2), unless every install was refused outright (wizard-1's stop says the key is not there).
+    /// Losing the phone's bond then may lock the owner out (v3:938, A28 §9).
     public static func keyMayBeOnTheRing(_ w: WizardState) -> Bool {
-        anInstallWasSent(w) || w.installState == .acked || w.authOk
+        (anInstallWasSent(w) || w.installState == .acked || w.authOk) && !everyInstallRefused(w)
     }
 
     /// wizard-2: every stop of `serial`'s wizard while `keyMayBeOnTheRing` ends with `noForgetText`, unless it
@@ -969,11 +970,15 @@ public final class PairingFlow: @unchecked Sendable {
             log.note("pairing", "R9 install refused with code 01 after an earlier install: one probe decides")
             try updateWizard(serial, at: .r9) { $0.installState = .unknown }
             return .refusedAfterAnEarlierInstall
-        case .frame:
+        case .frame(let frame):
             log.note("pairing", "R9 install refused")
+            // Only `25 01 xx` and `2f 02 2f xx`, xx not 00, are refusals the design names (A26 §1, A28 §4.1);
+            // another frame here (`2f 02 2f 00`, `2f 01 2f`) ends "refused" but may not mean the key stayed off.
+            let explicit = (frame.tag == 0x25 && frame.payload.count == 1 && frame.payload[0] != 0x00)
+                || (frame.tag == 0x2f && frame.payload.count == 2 && frame.payload[1] != 0x00)
             let w = try updateWizard(serial, at: .r9) { w in
                 w.installState = .refused
-                w.installRefusedOnly = !sentBefore || before.installRefusedOnly
+                w.installRefusedOnly = explicit && (!sentBefore || before.installRefusedOnly)
             }
             throw stop(.r9, Self.refusedStopText(w))
         case .timeout, .lost:

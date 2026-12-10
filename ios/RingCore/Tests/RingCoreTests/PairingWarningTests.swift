@@ -61,16 +61,18 @@ final class PairingWarningTests: XCTestCase {
         XCTAssertFalse(reason.contains("Forget This Device"), reason)
     }
 
-    /// Runbook-2/3: R17's page names every action that loses the phone's bond or the app's key.
+    /// Runbook-2/3: R17's page names every action that loses the phone's bond or the app's key, then, apart
+    /// from that list, not to force-quit the app (a sync-health note, no lock-out).
     func testR17NamesWhatCutsThePhoneOffFromTheRing() throws {
         let w = PairingWorld()
         XCTAssertEqual(w.run(), .finished)
         let r17 = try XCTUnwrap(w.owner.message(.r17))
-        for phrase in ["Forget This Device", "Settings > General > Transfer or Reset iPhone", "Reset All Settings",
-                       "Reset Network Settings", "Erase All Content and Settings", "delete this app",
-                       "another team or bundle id"] {
+        for phrase in ["Forget This Device", "Settings > General > Transfer or Reset iPhone, and its Reset menu",
+                       "Reset All Settings", "Reset Network Settings", "Erase All Content and Settings", "delete this app",
+                       "another team or bundle id", "if the phone loses its pairing with the ring"] {
             XCTAssertTrue(r17.contains(phrase), "R17 lacks \(phrase): \(r17)")
         }
+        XCTAssertTrue(r17.hasSuffix("bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."), r17)
     }
 
     /// Security-1: the bundling probe's log line redacts an install or authentication frame as `hex` does (G2).

@@ -739,7 +739,8 @@ final class WizardStopTests: XCTestCase {
 
     /// wizard-2: once an install of this wizard was sent, or its authentication passed, every stop and latch
     /// page the owner sees says not to use Forget This Device: R9 unknown, R10 (also resumed and latched),
-    /// R12, R13 (latched, resumed), R16, and wizard-1's stop. Literal texts: the sweep also builds without PKG-4.
+    /// R12, R13 (latched, resumed), R16. Not wizard-1's stop: the key is not on the ring there (the review).
+    /// Literal texts: the sweep also builds without PKG-4.
     func testEveryStopOnceTheKeyMayBeOnTheRingForbidsForget() throws {
         var worlds: [(name: String, world: WizardWorld)] = []
         func add(_ name: String, _ setUp: (WizardWorld) throws -> Void, then: [WizardPage.Action] = []) throws {
@@ -770,7 +771,6 @@ final class WizardStopTests: XCTestCase {
             w.ring.connectFails = { _ in true }
         })
         try add("R16 did not finish", { $0.ring.connectFails = { $0 == 4 } })   // R5, R7, R12, then R16's session
-        try add("wizard-1: every install refused outright", { $0.ring.installMode = { _ in .status(0x02) } })
         for (name, w) in worlds {
             let wizard = try XCTUnwrap(w.wizard, name)
             XCTAssertTrue(wizard.installSentBefore || wizard.authOk, "\(name): an install was sent")
@@ -795,13 +795,13 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
         XCTAssertFalse(stop.text.contains("Nothing has been changed"), stop.text)
         XCTAssertTrue(stop.text.contains("you reset it in the Oura app"), stop.text)
-        XCTAssertTrue(stop.text.contains("finish the pairing now, or set the ring up again with the Oura app"), stop.text)
-        XCTAssertEqual(stop.actions, [.retry, .startOver, .abandon])
+        XCTAssertTrue(stop.text.contains("tap Retry to finish the pairing now, or set the ring up again with the Oura app"), stop.text)
+        XCTAssertEqual(stop.actions, [.retry, .startOver, .abandon], "the Retry the text names")
         let done = w.tap(.abandon)
         XCTAssertTrue(w.drive(until: { done.isSet }))
         let start = w.model.page
         XCTAssertEqual(start.kind, .start)
-        XCTAssertTrue(start.text.contains("The pairing was abandoned"), start.text)
+        XCTAssertTrue(start.text.contains("The pairing was abandoned. If the ring's reset took"), start.text)
         XCTAssertTrue(start.text.contains("set the ring up again with the Oura app"), start.text)
         XCTAssertEqual(start.lines.map(\.text), [start.text], "the view shows it")
         w.ring.connectFails = { _ in false }
@@ -828,7 +828,7 @@ final class WizardStopTests: XCTestCase {
         let page = w.run()
         XCTAssertEqual(page.kind, .stopped)
         XCTAssertEqual(page.step, .r9)
-        XCTAssertEqual(page.text, "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take. Do not use Forget This Device.")
+        XCTAssertEqual(page.text, "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take. After Start over, Abandon this pairing comes back only if the ring refuses the key outright again.")
         XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
         assertNoAdviceOfItsOwn(w.pages)
         let key = try XCTUnwrap(w.keys.key(serial: w.serial))

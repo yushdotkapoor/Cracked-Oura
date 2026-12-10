@@ -37,7 +37,7 @@ final class PairingEveryInstallRefusedTests: XCTestCase {
         }
     }
 
-    /// The only install refused outright: the new stop (with wizard-2's warning), the bit set, Abandon allowed
+    /// The only install refused outright: the new stop (no Forget warning), the bit set, Abandon allowed
     /// and offered by RingCore's own check. Abandon sends nothing, keeps the key and its escrow, and a later
     /// fresh pairing reuses that key and finishes.
     func testARefusedOnlyInstallStopsWithTheNewTextAndCanBeAbandoned() throws {
@@ -121,6 +121,46 @@ final class PairingEveryInstallRefusedTests: XCTestCase {
             XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
             XCTAssertThrowsError(try w.flow.abandon(serial: w.serial), name)
         }
+    }
+
+    /// The review: only `25 01 xx` and `2f 02 2f xx`, xx not 00, are refusals the design names (A26 §1, A28
+    /// §4.1). A first install answered `2f 02 2f 00` or `2f 01 2f` ends "refused" too, but keeps the bit false:
+    /// §3.2's text and no Abandon.
+    func testARefusalOfAShapeTheDesignDoesNotNameGivesNoAbandon() throws {
+        let replies: [(String, [UInt8])] = [("2f 02 2f 00", [0x2f, 0x02, 0x2f, 0x00]), ("2f 01 2f", [0x2f, 0x01, 0x2f])]
+        for (name, reply) in replies {
+            let w = PairingWorld()
+            w.ring.installMode = { _ in .frame(reply) }
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            let wizard = try XCTUnwrap(w.wizard, name)
+            XCTAssertEqual(wizard.installState, .refused, name)
+            XCTAssertEqual(wizard.installAttempts, 1, name)
+            XCTAssertFalse(wizard.installRefusedOnly, name)
+            XCTAssertFalse(PairingFlow.abandonAllowed(wizard), name)
+            XCTAssertThrowsError(try w.flow.abandon(serial: w.serial), name) { XCTAssertEqual($0 as? GuardError, .notAllowed, name) }
+            XCTAssertNotNil(w.wizard, name)
+        }
+    }
+
+    /// Refused outright, Start over, an install killed after its frame (it may be on the ring), Start over,
+    /// refused outright: the killed install's "sent" cleared the bit and nothing restores it, so §3.2's text
+    /// and no Abandon.
+    func testARefusalAfterAKilledInstallBetweenTwoStartOversGivesNoAbandon() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { n in n == 2 ? .ignore : .status(0x02) }
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingWorld.everyInstallRefusedStop))
+        XCTAssertEqual(w.wizard?.installRefusedOnly, true)
+        try w.flow.startOver()
+        w.crash(when: { w.ring.installs == 2 })
+        XCTAssertEqual(w.wizard?.installState, .sent)
+        XCTAssertEqual(w.wizard?.installRefusedOnly, false)
+        try w.flow.startOver()
+        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText))
+        XCTAssertEqual(w.ring.installs, 3)
+        let wizard = try XCTUnwrap(w.wizard)
+        XCTAssertEqual(wizard.installState, .refused)
+        XCTAssertFalse(wizard.installRefusedOnly)
+        XCTAssertThrowsError(try w.flow.abandon(serial: w.serial)) { XCTAssertEqual($0 as? GuardError, .notAllowed) }
     }
 
     /// `25 01 01` to an install sent after an earlier one is checked by a probe (amendment 22 item 2); when that

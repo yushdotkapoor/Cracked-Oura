@@ -254,7 +254,8 @@ public struct WizardState: Codable, Equatable, Sendable {
     /// authentication result other than 00; false when the key is absent.
     public var installSentBefore: Bool
     /// Every install of this wizard was refused outright at R9 (audit wizard-1, the PA's ruling): set false by
-    /// each "sent", restored only by R9's plain refusal, and false when the key is absent.
+    /// each "sent", restored only by R9's explicit refusal (`25 01 xx` or `2f 02 2f xx`, xx not 00), and false
+    /// when the key is absent.
     public var installRefusedOnly: Bool
     /// R3 (the Oura app cut off) and R4 (Forget This Device) confirmed since the last R2 (ios-app-flow-2): a
     /// resume asks the first one not confirmed. False when the key is absent (an earlier build's record asks

@@ -779,8 +779,9 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
 
     /// The cancel's stop once our key may be on the ring (wizard-2's warning ends it).
     static let interruptedWarned = PairingFlow.interruptedText + " " + PairingFlow.noForgetText
-    /// R9's stop once every install of the wizard was refused outright (audit wizard-1).
-    static let everyInstallRefusedStop = PairingFlow.everyInstallRefusedText + " " + PairingFlow.noForgetText
+    /// R9's stop once every install of the wizard was refused outright (audit wizard-1): the key is not on the
+    /// ring, so no Forget warning (the review).
+    static let everyInstallRefusedStop = PairingFlow.everyInstallRefusedText
 
     /// A28 §3 test 4: a text that is neither §3.2's text (either form) nor R12's failure text (v3:1000), and
     /// holds one of the phrases §3.2 forbids while `install_sent_before` is true. wizard-2's `noForgetText` and
