@@ -131,6 +131,9 @@ public struct EnvelopeParser {
                 }
                 skip = previousSkipped   // a delta from a skipped record shares its corrupt base
             }
+            // The first record of a fetch is checked against nothing: a fetch with no marker starts at 0 today.
+            // WP-R requirement: a fetch with no marker that starts above 0 seeds `highestMs` with its start; never
+            // with start 0, or a re-read from 0 skips the first record of every ring counting past 180 days.
             if let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
             let record = RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(envelope[(extStart + used) ..< extEnd]))
             if skip {
