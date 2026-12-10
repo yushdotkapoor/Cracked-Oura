@@ -31,7 +31,8 @@
 // amendment 28 changes it). While the flag is true a `.keyed` probe at R6 or R8 does not stop: the
 // acknowledgement is inferred and R10 authenticates once, without R7 or R8's server checks; "Start over"
 // leads to R5; a "no" to bond question 1 goes on to R6 (R7 still precedes every install); and no page or
-// stop advises a reset or Forget This Device (§3.2's text replaces such advice). Only a result 01 or 03
+// stop advises a reset or Forget This Device (§3.2's text replaces such advice); every stop says not to use
+// Forget This Device (`warnedAgainstForget`, audit wizard-2). Only a result 01 or 03
 // (after the block, or refusing the nonce request) clears the flag; it latches and sets "refused", and Start
 // over then leads to R2.
 //
@@ -143,13 +144,21 @@ public final class PairingFlow: @unchecked Sendable {
     static let keyedText = "The ring answered that it holds a key, so it is not reset. Nothing more was sent to the ring. " + startOverToR2Text
     /// Amendment 22 item 1: the page in a state where the probe said `KEYED` while an install of this wizard
     /// was outstanding. It never advises a reset.
-    static let keyedAfterOurInstallText = "The ring holds a key and this app sent one. Tap Retry to check that it is ours."
-    static let refusedCause = "The ring refused the key; it probably holds another one. No authentication is attempted."
+    static let keyedAfterOurInstallText = "The ring holds a key and this app sent one. Tap Retry to check that it is ours. " + noForgetText
+    /// Also the resumed page after R10's authentication was refused, which sets "refused" too (gap-g5-1).
+    static let refusedCause = "The ring refused the key, at its install or at the authentication that checks it; it probably holds another one. No authentication is attempted until you start over."
     static let refusedText = refusedCause + " " + startOverToR2Text
     static let ambiguousBatteryText = "The ring answered the reset check with its battery level. Until the answer of a ring that holds a key has been measured (test J3), that answer cannot tell a reset ring from one with a key, so the pairing stops here. Nothing more was sent to the ring."
-    static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection."
+    static let twoInstallsText = "Two installs were sent and the ring still reports that it is reset. Nothing more will be sent. Tap Start over to repeat the steps from the first connection. " + noForgetText
     static let saveFailedText = "The app could not save the pairing state. Nothing more was sent to the ring; try again."
     static let notResetBeforeInstallText = "Nothing has been changed on the ring."
+    /// R5-R8's stops: the owner reset the ring at R2, so "nothing has been changed" would mislead (v3:936,
+    /// :990-991; audit wizard-3). With the flag true §3.2's rewrite replaces it, as it holds "set the ring up again".
+    static let resetNotPairedText = "This app has not changed the ring, but you reset it in the Oura app, so it stays open to any phone in range: finish the pairing now, or set the ring up again with the Oura app."
+    /// The start page after "Abandon this pairing" once the owner reset the ring at R2 (v3:990-991).
+    public static let abandonedAfterResetText = "The pairing was abandoned. The ring stays reset and open to any phone in range: set the ring up again with the Oura app, or start the pairing again here."
+    /// wizard-2: ends every stop once our key may be on the ring (`keyMayBeOnTheRing`), unless it says so already.
+    public static let noForgetText = "Do not use Forget This Device."
     /// Amendment 28 §3.2: what a page or stop says, while `install_sent_before` is true, where the text in force
     /// would advise a reset or Forget This Device, or say that nothing has been changed on the ring.
     static let flagText = "This app has sent its key to the ring, so the ring may hold it now. Do not reset the ring in the Oura app and do not use Forget This Device. Tap Start over: the app connects again and checks once which key the ring holds."
@@ -169,7 +178,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// A connect that failed because Bluetooth is off or not allowed for this app (ios-app-flow-3).
     static let bluetoothOffText = "Bluetooth is off, or this app is not allowed to use it. In iOS Settings, turn Bluetooth on and allow it for this app, then tap Retry."
     /// R12's: the key is on the ring, so R12's warning stays (and §3.2's rewrite leaves it, as R12's failure text).
-    static let bluetoothOffAtR12Text = bluetoothOffText + " Do not use Forget This Device."
+    /// Every stop once an install was sent ends so too (`warnedAgainstForget`).
+    static let bluetoothOffAtR12Text = bluetoothOffText + " " + noForgetText
     /// P1 for a ring this phone already holds an entry of (ios-core-state-2).
     static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; the Status tab shows how."
     static let alreadyPairedPendingText = "This phone already holds this ring's pairing, so there is nothing to set up again. Its registration with your server is still pending: the app tried it again just now, and retries it at every launch and after every sync. Check that your server can be reached, then tap Retry."
@@ -182,7 +192,9 @@ public final class PairingFlow: @unchecked Sendable {
     public static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. On the Status tab, clear the stop: the ring syncs again at its next connect."
     static let noEscrowToRestoreText = "This phone holds this ring's pairing but not its key, and your server holds no copy of it, so the app cannot put it back. Nothing was changed. No new key can be used: the ring holds the old one."
     /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
-    static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on."
+    static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on. " + noForgetText
+    /// R17's closing page, with the actions that cut this phone off from the keyed ring (audit runbook-2/3).
+    static let r17Text = "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if it loses it. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone); delete this app; or build it with another team or bundle id."
     /// Said on the pages where the app must stay in front (ios-app-flow-4).
     static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 
@@ -280,7 +292,7 @@ public final class PairingFlow: @unchecked Sendable {
         if let open = try? state.read().wizard, open.serial != serial {
             return .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first.")
         }
-        guard await enterGate() == .entered else { return .stopped(at: .syncWait, reason: Self.leftText) }
+        guard await enterGate() == .entered else { return warnedAgainstForget(.stopped(at: .syncWait, reason: Self.leftText), serial) }
         lock.withLock {
             entered = true
             lastShown = nil
@@ -302,7 +314,24 @@ public final class PairingFlow: @unchecked Sendable {
         // set just before it, which stays persisted).
         if Task.isCancelled, outcome != .finished { outcome = interrupted.outcome }
         if outcome != .finished { log.note("pairing", "ended: \(Self.describe(outcome))") }
-        return outcome
+        return warnedAgainstForget(outcome, serial)
+    }
+
+    /// Our key may be on the ring: an install of this wizard was sent, acknowledged, or authenticated (audit
+    /// wizard-2). Losing the phone's bond then may lock the owner out (v3:938, A28 §9).
+    public static func keyMayBeOnTheRing(_ w: WizardState) -> Bool {
+        anInstallWasSent(w) || w.installState == .acked || w.authOk
+    }
+
+    /// wizard-2: every stop of `serial`'s wizard while `keyMayBeOnTheRing` ends with `noForgetText`, unless it
+    /// names Forget This Device already (§3.2's text, R12's failure text). A state that cannot be read counts
+    /// as yes, as in `withoutResetAdvice`. Read only, so also after a cancel (A28 §7.10).
+    private func warnedAgainstForget(_ outcome: PairingOutcome, _ serial: String) -> PairingOutcome {
+        guard case .stopped(let step, let reason) = outcome, !reason.contains("Forget This Device") else { return outcome }
+        if let s = try? state.read() {
+            guard let w = s.wizard, w.serial == serial, Self.keyMayBeOnTheRing(w) else { return outcome }
+        }
+        return .stopped(at: step, reason: reason + " " + Self.noForgetText)
     }
 
     /// "Start over" (a1 G1-2): back to R5, clearing the bond and probe flags and the install counters; back
@@ -360,11 +389,15 @@ public final class PairingFlow: @unchecked Sendable {
     /// the ring. Refused (`GuardError.notAllowed`) while a wizard runs in this process, and in the state update
     /// itself, so without a write, unless the open wizard is `serial`'s and allows it. The key stays in the
     /// Keychain and on the server (v3 G1: harmless, reused next time); the ring entries and the sync latch stay
-    /// as they are. Sends nothing to the ring.
-    public func abandon(serial: String) throws {
+    /// as they are. Sends nothing to the ring. Returns what the start page says next: `abandonedAfterResetText`
+    /// once the owner confirmed R2's reset (v3:990-991, audit wizard-3), else nil.
+    @discardableResult
+    public func abandon(serial: String) throws -> String? {
         guard !Self.slot.isTaken else { throw GuardError.notAllowed }
+        var reset = false
         try state.update { s in
             guard let w = s.wizard, w.serial == serial, Self.abandonAllowed(w) else { throw GuardError.notAllowed }
+            reset = w.ownerResetConfirmed
             s.wizard = nil
         }
         lock.withLock {
@@ -372,6 +405,7 @@ public final class PairingFlow: @unchecked Sendable {
             fetchRefused.remove(serial)
         }
         log.note("pairing", "abandoned")
+        return reset ? Self.abandonedAfterResetText : nil
     }
 
     /// No install of this wizard may have reached the ring: none outstanding, none acknowledged, and the flag
@@ -713,7 +747,7 @@ public final class PairingFlow: @unchecked Sendable {
         }
         try await show(.r5, "Connecting to the ring. If iOS asks to pair, tap Pair.")
         guard let first = try await onLink(.r5, serial, { link in try await self.r5r6(serial) }) else {
-            throw stopAfterLink(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.notResetBeforeInstallText)
+            throw stopAfterLink(.r5, "The phone could not connect to the ring. Put it next to the phone and try again. " + Self.resetNotPairedText)
         }
         if case .next(let phase) = first { return phase }   // R6 took the inferred-ack row and R10 passed
 
@@ -729,23 +763,23 @@ public final class PairingFlow: @unchecked Sendable {
                 log.note("pairing", "R7 reconnect attempt \(attempt) failed")
             }
         }
-        throw stopAfterLink(.r7, "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " Try again, or set the ring up again with the Oura app.")
+        throw stopAfterLink(.r7, "The phone could not reconnect to the ring twice in a row, so the pairing stops before the key is installed. " + Self.resetNotPairedText)
     }
 
     /// R5's reads, bond question 1, and R6's keyless probe. `.retry` means "go on to R7".
     private func r5r6(_ serial: String) async throws -> LinkEnd {
         guard case .frame(let fwFrame) = try await exchange(.firmware, serial, at: .r5, accept: { $0.tag == 0x09 }),
               let firmware = Replies.firmware(fwFrame)
-        else { throw stop(.r5, "The ring did not answer the firmware read. " + Self.notResetBeforeInstallText) }
+        else { throw stop(.r5, "The ring did not answer the firmware read. " + Self.resetNotPairedText) }
         guard case .frame(let serialFrame) = try await exchange(.serial, serial, at: .r5, accept: { $0.tag == 0x19 }),
               let ringSerial = Replies.productText(serialFrame)
-        else { throw stop(.r5, "The ring did not answer the serial read. " + Self.notResetBeforeInstallText) }
+        else { throw stop(.r5, "The ring did not answer the serial read. " + Self.resetNotPairedText) }
         guard ringSerial == serial else {
             throw stop(.r5, "This is not the ring this pairing is for (its serial differs). Nothing more was sent to it.")
         }
         guard case .frame(let hwFrame) = try await exchange(.hardwareId, serial, at: .r5, accept: { $0.tag == 0x19 }),
               let hardwareId = Replies.productText(hwFrame)
-        else { throw stop(.r5, "The ring did not answer the hardware read. " + Self.notResetBeforeInstallText) }
+        else { throw stop(.r5, "The ring did not answer the hardware read. " + Self.resetNotPairedText) }
         log.note("pairing", "R5 reads done; insufficient security seen: \(transport.lastAttErrorWasInsufficientSecurity)")
 
         // Amendment 28 §5: while the flag is true, a "no" goes on to R6 with `prompt_seen` false: after a Start
@@ -761,7 +795,7 @@ public final class PairingFlow: @unchecked Sendable {
             // The owner forgets the ring again, so its Bluetooth identifier may change: the next run scans for
             // it rather than connecting by the old one (ios-protocol-safety-4). R5 records it again.
             try updateWizard(serial, at: .r5) { $0.peripheralId = nil }
-            throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
+            throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.resetNotPairedText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
         }
         try updateWizard(serial, at: .r5) { w in
             w.promptSeen = promptSeen
@@ -774,7 +808,7 @@ public final class PairingFlow: @unchecked Sendable {
         try await show(.r6, "Checking that the ring is reset.")
         let reply = try await exchange(.battery, serial, at: .r6, accept: Self.probeReply)
         guard case .frame(let frame) = reply else {
-            throw stop(.r6, "The ring did not answer the reset check. " + Self.notResetBeforeInstallText)
+            throw stop(.r6, "The ring did not answer the reset check. " + Self.resetNotPairedText)
         }
         let probe = ProbeClass.classify(frame)
         log.note("pairing", "R6 probe: \(probe.rawValue)")
@@ -807,9 +841,9 @@ public final class PairingFlow: @unchecked Sendable {
         case .no:
             break
         case .yes:
-            throw stop(.r7, "iOS asked to pair again, so the phone and the ring did not keep their pairing. The pairing stops before the key is installed. " + Self.notResetBeforeInstallText)
+            throw stop(.r7, "iOS asked to pair again, so the phone and the ring did not keep their pairing. The pairing stops before the key is installed. " + Self.resetNotPairedText)
         default:
-            throw stop(.r7, "The question was not answered. " + Self.notResetBeforeInstallText)
+            throw stop(.r7, "The question was not answered. " + Self.resetNotPairedText)
         }
         try updateWizard(serial, at: .r7) { $0.bondProven = true }
         for command in [Command.featureStatus(feature: 0x05), .featureStatus(feature: 0x02), .capabilities(page: 0x00), .capabilities(page: 0x01)] {
@@ -818,7 +852,7 @@ public final class PairingFlow: @unchecked Sendable {
                 log.note("pairing", "R7 read-only probe: reply of \(reply.payload.count) bytes")
                 if command == .featureStatus(feature: 0x05) { log.note("pairing", "R7 bundling probe reply: \(Self.labelledBytes(reply))") }
             case .timeout: log.note("pairing", "R7 read-only probe: no reply")
-            case .lost: throw stop(.r7, "The link to the ring was lost. " + Self.notResetBeforeInstallText + " Try again.")
+            case .lost: throw stop(.r7, "The link to the ring was lost. " + Self.resetNotPairedText)
             }
         }
         return .next(try await installChain(serial, link))
@@ -865,7 +899,7 @@ public final class PairingFlow: @unchecked Sendable {
         guard w.installAttempts < Self.maxInstalls else { throw stop(.r8, Self.twoInstallsText) }
         let reply = try await exchange(.battery, serial, at: .r8, accept: Self.probeReply)
         guard case .frame(let frame) = reply else {
-            throw stop(.r8, "The ring did not answer the reset check. " + Self.notResetBeforeInstallText + " Try again.")
+            throw stop(.r8, "The ring did not answer the reset check. " + Self.resetNotPairedText)
         }
         let probe = ProbeClass.classify(frame)
         log.note("pairing", "R8 probe: \(probe.rawValue)")
@@ -1255,7 +1289,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// R17: the closing page, then the wizard is cleared.
     private func r17(_ serial: String) async throws -> PairingOutcome {
         leaveGate()
-        try await show(.r17, "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own.")
+        try await show(.r17, Self.r17Text)
         try commit(at: .r17) { s in
             if s.wizard?.serial == serial { s.wizard = nil }
         }
@@ -1414,7 +1448,7 @@ public final class PairingFlow: @unchecked Sendable {
         case .ran(.failure(let halt)): throw Halt(halt.outcome, linkClosed: true)
         case .connectFailed(let bluetoothOff):
             log.note("pairing", "\(step.rawValue) connect failed\(bluetoothOff ? ": Bluetooth unavailable" : "")")
-            if bluetoothOff { throw stopAfterLink(step, step == .r12 ? Self.bluetoothOffAtR12Text : Self.bluetoothOffText) }
+            if bluetoothOff { throw stopAfterLink(step, Self.bluetoothOffText) }   // R12's warning: `warnedAgainstForget`
             return nil
         case .connectTimedOut:
             log.note("pairing", "\(step.rawValue) connect failed")
@@ -1517,9 +1551,11 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// [M 5] Every byte of a frame, each after its own label (`byte2=21`): how R7 and R13 log the bundling
     /// probe's reply, so that the log of reset day records its layout. A feature status is no secret, and the
-    /// labels keep the app's log scrubber, which takes linked runs of hex groups for raw bytes, off it.
+    /// labels keep the app's log scrubber, which takes linked runs of hex groups for raw bytes, off it. A frame
+    /// `redacted` hides is logged as it says (G2; audit security-1).
     static func labelledBytes(_ frame: Frame) -> String {
-        frame.encoded().enumerated().map { "byte\($0.offset)=\(hexByte($0.element))" }.joined(separator: " ")
+        let bytes = frame.encoded()
+        return redacted(bytes) ?? bytes.enumerated().map { "byte\($0.offset)=\(hexByte($0.element))" }.joined(separator: " ")
     }
 
     /// Evidence A or B for a probe class (a1 G1-1); nil when the class is no evidence of a reset.
@@ -1783,8 +1819,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// the flag true: no reset advice when in doubt. With the flag false and the latch set, a1:390's text
     /// reads `latchedStartOverToR2Text` (the PA's ruling 3).
     private func withoutResetAdvice(_ text: String) -> String {
-        guard text != Self.reconnectFailureText, text != Self.bluetoothOffAtR12Text,
-              Self.resetAdvice.contains(where: text.contains) else { return text }
+        // `noForgetText` forbids Forget This Device: no advice.
+        let advice = text.replacingOccurrences(of: Self.noForgetText, with: "")
+        guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: advice.contains) else { return text }
         guard let s = try? state.read() else { return Self.keepingTheCause(text, advice: Self.flagText) }
         guard s.wizard?.installSentBefore == true else {
             guard s.syncLatch != nil, text.hasSuffix(Self.startOverToR2Text) else { return text }
@@ -1857,8 +1894,13 @@ public final class PairingFlow: @unchecked Sendable {
     /// install or an authentication block, echoed) is redacted, as G2 asks wherever a frame could be shown
     /// (ios-protocol-safety-6).
     static func hex(_ bytes: [UInt8]) -> String {
-        if bytes.first == 0x24 || bytes.starts(with: [0x2f, 0x11, 0x2d]) { return "\(hexByte(bytes[0])) … (\(bytes.count) bytes, not shown)" }
-        return bytes.map(hexByte).joined(separator: " ")
+        redacted(bytes) ?? bytes.map(hexByte).joined(separator: " ")
+    }
+
+    /// The tag and length of a frame starting `24` or `2f 11 2d`; nil for any other frame.
+    static func redacted(_ bytes: [UInt8]) -> String? {
+        guard bytes.first == 0x24 || bytes.starts(with: [0x2f, 0x11, 0x2d]) else { return nil }
+        return "\(hexByte(bytes[0])) … (\(bytes.count) bytes, not shown)"
     }
 
     static func describe(_ outcome: PairingOutcome) -> String {

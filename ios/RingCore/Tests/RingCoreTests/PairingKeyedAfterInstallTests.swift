@@ -47,8 +47,13 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
         XCTAssertEqual(w.ring.auths, 1)
         XCTAssertEqual(w.wizard?.installState, .refused)
         XCTAssertEqual(w.wizard?.installSentBefore, false)
-        XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.latchedStartOverToR2Text),
+        let resumed = w.run()
+        XCTAssertEqual(resumed, .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.latchedStartOverToR2Text),
                        "Retry: the refusal stands; the latch is still set (the PA's ruling 3)")
+        // gap-g5-1: an authentication was attempted and refused, and the page names it.
+        guard case .stopped(_, let reason) = resumed else { return XCTFail() }
+        XCTAssertTrue(reason.contains("at the authentication that checks it"), reason)
+        XCTAssertFalse(reason.contains("No authentication is attempted."), reason)
         XCTAssertEqual(w.ring.auths, 1, "no second block")
     }
 

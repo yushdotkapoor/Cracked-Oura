@@ -407,7 +407,7 @@ final class PairingRobustnessTests: XCTestCase {
             recordAtR5?(step)
             if step == .r16, !turnedOff { turnedOff = true; w.ring.bundlingOff = true }
         }
-        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: saveFails ? PairingFlow.saveFailedText : PairingFlow.fetchRefusedText))
+        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: saveFails ? PairingFlow.saveFailedText + " " + PairingFlow.noForgetText : PairingFlow.fetchRefusedText))
         w.log.onNote = nil
         XCTAssertEqual(w.owner.bundlingAsks, [false], "approved at R13")
         XCTAssertEqual(w.wizard?.bundlingApproved, saveFails, "the refusal stores no, unless that save failed")
@@ -514,7 +514,7 @@ final class PairingRobustnessTests: XCTestCase {
             task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
             XCTAssertTrue(w.advance(until: { ended.value != nil }), point)
             w.settle()
-            XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingFlow.interruptedText), point)
+            XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingWorld.interruptedWarned), point)
             let entry = try XCTUnwrap(w.state.rings[w.serial], point)
             XCTAssertEqual(entry.authFailStreak, 0, point)
             XCTAssertEqual(entry.retryStep, 0, point)
