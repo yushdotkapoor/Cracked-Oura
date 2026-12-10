@@ -1,6 +1,9 @@
 // The guard: an allowlist of exact frames (design v3 G3, with amendment 1 G3-1 for the authentication
 // row). CommandSender is the only caller of RingTransport.write and checks every frame here immediately
 // before the write. A frame that matches no row is a violation.
+//
+// The J test build (RING_J_TEST, design v3 J) has its own table: the nine frames of the J set, with no
+// condition and no other row.
 
 public enum GuardError: Error {
     case notAllowed
@@ -16,6 +19,22 @@ public enum Allowlist {
         guard allows(bytes, context: context, digest: digest) else { throw GuardError.notAllowed }
     }
 
+    #if RING_J_TEST
+    /// The J set: firmware, serial, hardware id, `0c 00`, the nonce request and the four read-only probes.
+    static let jTest: [[UInt8]] = [
+        [0x08, 0x03, 0x00, 0x00, 0x00],          // firmware
+        [0x18, 0x03, 0x08, 0x00, 0x10],          // serial
+        [0x18, 0x03, 0x18, 0x00, 0x10],          // hardware id
+        [0x0c, 0x00],                            // battery, the keyless probe
+        [0x2f, 0x01, 0x2b],                      // nonce
+        [0x2f, 0x02, 0x20, 0x05], [0x2f, 0x02, 0x20, 0x02],   // read feature status: bundling, daytime HR
+        [0x2f, 0x02, 0x01, 0x00], [0x2f, 0x02, 0x01, 0x01],   // read capabilities
+    ]
+
+    private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
+        jTest.contains(bytes)
+    }
+    #else
     /// Frames allowed exactly as written, with no condition.
     static let unconditional: [[UInt8]] = [
         [0x08, 0x03, 0x00, 0x00, 0x00],          // firmware
@@ -62,4 +81,5 @@ public enum Allowlist {
             return false
         }
     }
+    #endif
 }

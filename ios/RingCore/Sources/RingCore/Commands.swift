@@ -1,11 +1,18 @@
 // The closed set of commands the app can send (design v3 G "Replies used below", G2 "Fetch", G3).
 // CommandSender (WP5b) checks every encoded command against the Allowlist immediately before the write.
+//
+// The J test build (RING_J_TEST, design v3 J) has only the J set: the reads, the nonce request, `0c 00` and the
+// read-only probes. Every command that changes the ring, authenticates or fetches does not exist there.
 
 public enum Command: Equatable, Sendable {
-    case firmware, serial, hardwareId, battery, nonce, flush, daytimeHeartRateAuto
+    case firmware, serial, hardwareId, battery, nonce
+    case featureStatus(feature: UInt8), capabilities(page: UInt8)
+    #if !RING_J_TEST
+    case flush, daytimeHeartRateAuto
     case authenticate(block: [UInt8]), installKey([UInt8])
     case setClock(unixSeconds: UInt64, tzByte: UInt8), fetch(startMs: UInt64)
-    case featureStatus(feature: UInt8), capabilities(page: UInt8), setBundlingOn
+    case setBundlingOn
+    #endif
 
     /// The frame bytes. Encoding never traps: a block or key of the wrong length gives a frame that no row
     /// of the Allowlist accepts, so the guard refuses it before it can reach the ring.
@@ -16,6 +23,9 @@ public enum Command: Equatable, Sendable {
         case .hardwareId: return [0x18, 0x03, 0x18, 0x00, 0x10]
         case .battery: return [0x0c, 0x00]   // also the keyless probe
         case .nonce: return [0x2f, 0x01, 0x2b]
+        case .featureStatus(let feature): return [0x2f, 0x02, 0x20, feature]
+        case .capabilities(let page): return [0x2f, 0x02, 0x01, page]
+        #if !RING_J_TEST
         case .flush: return [0x28, 0x01, 0x00]
         case .daytimeHeartRateAuto: return [0x2f, 0x03, 0x22, 0x02, 0x01]
         case .authenticate(let block): return Self.frame(0x2f, [0x2d] + block)
@@ -26,9 +36,8 @@ public enum Command: Equatable, Sendable {
         case .fetch(let startMs):
             // `2f 0c 41 00 <start_ms u64 LE> 00 10`: buffer 0, at most 4096 events (G2).
             return Self.frame(0x2f, [0x41, 0x00] + littleEndian(startMs) + [0x00, 0x10])
-        case .featureStatus(let feature): return [0x2f, 0x02, 0x20, feature]
-        case .capabilities(let page): return [0x2f, 0x02, 0x01, page]
         case .setBundlingOn: return [0x2f, 0x02, 0x03, 0x01]
+        #endif
         }
     }
 

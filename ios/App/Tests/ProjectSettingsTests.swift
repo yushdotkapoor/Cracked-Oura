@@ -57,6 +57,43 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.hasPrefix("SWIFT_VERSION") }, ["SWIFT_VERSION: \"5.0\""])
     }
 
+    /// The J test build (WP-J): the live bundle id plus `.jtest`, the app's iPhone guard and "Designed for
+    /// iPhone" settings, its own compile condition, RingCore's sources compiled in rather than the package, and
+    /// of the app only the transport, the clock and the digest. No background mode.
+    func testTheJTestTarget() throws {
+        let lines = try projectLines()
+        guard let start = lines.firstIndex(of: "OuraRingJTest:"), let end = lines[start...].firstIndex(of: "OuraRingTests:") else {
+            return XCTFail("project.yml has no OuraRingJTest target before OuraRingTests")
+        }
+        let target = Array(lines[start ..< end])
+        XCTAssertEqual(target.filter { $0.hasPrefix("- path:") || $0.hasPrefix("- package:") || $0.hasPrefix("- target:") }, [
+            "- path: RingCore/Sources/RingCore",
+            "- path: App/Sources/BLETransport.swift",
+            "- path: App/Sources/SystemClock.swift",
+            "- path: App/Sources/CryptoKitDigest.swift",
+            "- path: App/JTest/JTestApp.swift",
+        ])
+        for expected in [
+            "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).jtest",
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS: \"$(inherited) RING_J_TEST\"",
+            "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO",
+            "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO",
+            "path: App/JTest/Info.plist",
+        ] {
+            XCTAssertTrue(target.contains(expected), "the J target lacks: \(expected)")
+        }
+        let at = try XCTUnwrap(target.firstIndex(of: Self.iPhoneGuard[0]), "the J target has no iPhone guard")
+        XCTAssertEqual(Array(target[at...].prefix(Self.iPhoneGuard.count)), Self.iPhoneGuard)
+        // CRACKED_OURA_BUNDLE_ID and the team reach it as they reach the app: the project's one configFiles.
+        XCTAssertEqual(lines.filter { $0.hasPrefix("configFiles") }, ["configFiles:"])
+        XCTAssertLessThan(try XCTUnwrap(lines.firstIndex(of: "configFiles:")), try XCTUnwrap(lines.firstIndex(of: "targets:")))
+        XCTAssertFalse(target.contains { $0.contains("UIBackgroundModes") || $0.contains("BGTaskScheduler") })
+        guard let scheme = lines.firstIndex(of: "OuraRing (J test):") else { return XCTFail("no J test scheme") }
+        XCTAssertEqual(Array(lines[scheme...].prefix(6)),
+                       ["OuraRing (J test):", "build:", "targets:", "OuraRingJTest: all", "run:", "config: Debug"])
+        XCTAssertEqual(lines.filter { $0.contains("RING_J_TEST") }.count, 1, "only the J target sets the condition")
+    }
+
     func testNothingTheDesignForbids() throws {
         let lines = try projectLines()
         // The team lives in the untracked Local.xcconfig; there are no entitlements; only two background modes.
@@ -81,41 +118,46 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(sets("CRACKED_OURA_BUNDLE_ID"), [])
         XCTAssertEqual(sets("DEVELOPMENT_TEAM"), [])
         XCTAssertEqual(sets("PRODUCT_BUNDLE_IDENTIFIER"), ["PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)",
+                                                           "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).jtest",
                                                            "PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID).tests"])
         // "Designed for iPhone" on a Mac or a Vision Pro builds with the iphoneos SDK: the guard would let the
-        // live id through, onto that device.
-        XCTAssertEqual(sets("SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD"), ["SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO"])
-        XCTAssertEqual(sets("SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD"), ["SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO"])
+        // live id through, onto that device. The app and the J build each say so.
+        XCTAssertEqual(sets("SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD"), Array(repeating: "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO", count: 2))
+        XCTAssertEqual(sets("SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD"), Array(repeating: "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO", count: 2))
 
         XCTAssertEqual(try lines(of: "Signing.xcconfig", comment: "//"),
                        ["CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring", "#include? \"Local.xcconfig\""])
         XCTAssertTrue(try lines(of: ".gitignore").contains("Local.xcconfig"))
     }
 
+    /// The iPhone guard, as it is, on the app and (a copy) on the J build.
+    private static let iPhoneGuard = [
+        "- name: Refuse the placeholder bundle id on an iPhone",
+        "basedOnDependencyAnalysis: false",
+        "showEnvVars: false",
+        "script: |",
+        "if [ \"$PLATFORM_NAME\" = iphoneos ] && { [ -z \"$CRACKED_OURA_BUNDLE_ID\" ] || "
+            + "[ \"$CRACKED_OURA_BUNDLE_ID\" = org.crackedoura.ring ]; }; then",
+        "echo \"error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)\"",
+        "exit 1",
+        "fi",
+        "settings:",
+    ]
+
     /// The iPhone guard, as it is: it refuses Signing.xcconfig's placeholder, and neither it nor anything else in
     /// project.yml prints the bundle id or the team, or has Xcode write the build's environment into the log.
+    /// Two copies: the app's and the J build's (testTheJTestTarget checks which target holds the second).
     func testTheIPhoneGuard() throws {
         let project = try projectLines()
-        let guardLines = [
-            "- name: Refuse the placeholder bundle id on an iPhone",
-            "basedOnDependencyAnalysis: false",
-            "showEnvVars: false",
-            "script: |",
-            "if [ \"$PLATFORM_NAME\" = iphoneos ] && { [ -z \"$CRACKED_OURA_BUNDLE_ID\" ] || "
-                + "[ \"$CRACKED_OURA_BUNDLE_ID\" = org.crackedoura.ring ]; }; then",
-            "echo \"error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)\"",
-            "exit 1",
-            "fi",
-            "settings:",
-        ]
-        let at = try XCTUnwrap(project.firstIndex(of: guardLines[0]))
-        XCTAssertEqual(Array(project[at...].prefix(guardLines.count)), guardLines)
+        let guardLines = Self.iPhoneGuard
+        let starts = project.indices.filter { project[$0] == guardLines[0] }
+        XCTAssertEqual(starts.count, 2)
+        for at in starts { XCTAssertEqual(Array(project[at...].prefix(guardLines.count)), guardLines) }
         let printed = project.filter { line in
             ["$CRACKED_OURA_BUNDLE_ID", "${CRACKED_OURA_BUNDLE_ID", "$DEVELOPMENT_TEAM", "${DEVELOPMENT_TEAM",
              "$(DEVELOPMENT_TEAM)"].contains { line.contains($0) }
         }
-        XCTAssertFalse(printed.isEmpty)
-        XCTAssertTrue(printed.allSatisfy { $0 == guardLines[4] }, "\(printed)") // a copy of the guard may come
+        XCTAssertEqual(printed, [guardLines[4], guardLines[4]])
     }
 
     /// Unless told not to, Xcode writes a script phase's whole environment, team and bundle id included, into

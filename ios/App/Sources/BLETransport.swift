@@ -18,7 +18,10 @@
 //                         "disconnected" callback of an old connection is not taken for the new one's.
 
 import Foundation
+// The J test build compiles RingCore's sources into its own module (ios/project.yml).
+#if !RING_J_TEST
 import RingCore
+#endif
 
 #if canImport(CoreBluetooth)
 @preconcurrency import CoreBluetooth
@@ -138,7 +141,11 @@ public final class BLECentral: @unchecked Sendable {
         driver.setHandler { [weak self] attempt, event in self?.route(attempt: attempt, event: event) }
     }
 
-    #if canImport(CoreBluetooth) && os(iOS)
+    #if canImport(CoreBluetooth) && os(iOS) && RING_J_TEST
+    /// The J test build's central: no state restoration, which iOS allows only with the `bluetooth-central`
+    /// background mode that build does not have.
+    public static let shared = BLECentral(driver: CoreBluetoothDriver(restoreIdentifier: nil))
+    #elseif canImport(CoreBluetooth) && os(iOS)
     /// The central over CoreBluetooth: the only central manager of the app.
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif

@@ -285,6 +285,7 @@ fi
 xb() { xcodebuild -project "$project" -derivedDataPath "$dd" "$@"; }
 sim="generic/platform=iOS Simulator"
 fakes="OuraRing (scripted fakes)"
+jtest="OuraRing (J test)"
 
 # Both configurations' settings; failing when either call fails.
 settings() {
@@ -317,6 +318,8 @@ xcode_step xcode-sim-release xb -scheme OuraRing -configuration Release -destina
 xcode_step xcode-sim-fakes xb -scheme "$fakes" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build &&
     fakes_ok=1
 xcode_step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build-for-testing
+# The probe-only J test build (docs/ring-device-tests.md): RingCore compiled in with RING_J_TEST.
+xcode_step xcode-sim-jtest xb -scheme "$jtest" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build
 
 # --- d: a signed build for a real iPhone, as Xcode's Run makes it: team and bundle id from ios/Local.xcconfig.
 # Refused without both: with the placeholder it would install a second app (docs/mac-first-build.md).
