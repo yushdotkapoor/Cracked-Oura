@@ -126,6 +126,8 @@ public final class ServerModel: @unchecked Sendable {
             return "The passphrase is wrong. Type it again."
         case .unusableIdentity:
             return "The bundle's client certificate cannot be used. Make a new bundle on the server."
+        case .identityNotFromCA:
+            return "Not imported: the bundle's client certificate was not issued by its server's CA, or has expired. The file may have been altered. Make a new bundle on the server. Nothing changed."
         case .hostNotConfirmed:
             return "Not imported: the server was not confirmed. Nothing changed."
         case .serverRefused(let error):

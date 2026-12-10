@@ -580,7 +580,8 @@ final class BundleImportTests: XCTestCase {
         + "\"backup\": {\"last_ok_at_ms\": null}}"
 
     private func makeImporter(confirm: Bool = true, pkcs12Failure: PKCS12Error? = nil, noTransport: Bool = false,
-                              inbox: [URL] = [], sharing shared: Store? = nil, identity: FakeIdentity? = nil) -> Importer {
+                              inbox: [URL] = [], sharing shared: Store? = nil, identity: FakeIdentity? = nil,
+                              issuingCA: [UInt8]? = nil) -> Importer {
         let transport = ScriptedTransport()
         let confirmer = FakeConfirmer(confirm)
         let connections = FakeConnections(noTransport ? nil : transport)
@@ -588,7 +589,8 @@ final class BundleImportTests: XCTestCase {
         let pause = PauseClearer()
         let log = RecordingLog()
         let importer = BundleImporter(
-            pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity ?? self.identity, failure: pkcs12Failure),
+            pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity ?? self.identity, failure: pkcs12Failure,
+                               issuingCA: issuingCA),
             confirmer: confirmer, connections: connections, credentials: store.store, uploads: pause,
             cleaner: BundleFileCleaner(inboxDirectories: inbox), log: log)
         return Importer(importer: importer, transport: transport, confirmer: confirmer, connections: connections,
@@ -616,7 +618,7 @@ final class BundleImportTests: XCTestCase {
         try Data("x".utf8).write(to: outside)
         try FileManager.default.createSymbolicLink(at: inbox.appendingPathComponent("link.ouraring"), withDestinationURL: outside)
 
-        let i = makeImporter(inbox: [inbox, pickerInbox])
+        let i = makeImporter(inbox: [inbox, pickerInbox], issuingCA: BundleParts().caDER)   // the bundle's own CA is asked
         i.transport.then(json(200, statusBody))
         i.transport.then(json(200, statusBody))
         let outcome = await i.importer.importBundle(at: url, passphrase: "correct horse")
@@ -683,6 +685,13 @@ final class BundleImportTests: XCTestCase {
         i = makeImporter(pkcs12Failure: .noIdentity)
         let outcome2 = await i.importer.importBundle(at: url, passphrase: "correct horse")
         XCTAssertEqual(outcome2, .unusableIdentity)
+        assertNothingHappened(i, bundleAt: url)
+
+        // ios-app-security-3: a p12 from another CA is refused before the host question.
+        i = makeImporter(issuingCA: Array("another CA".utf8))
+        let notFromCA = await i.importer.importBundle(at: url, passphrase: "correct horse")
+        XCTAssertEqual(notFromCA, .identityNotFromCA)
+        XCTAssertEqual(i.confirmer.hosts, [])
         assertNothingHappened(i, bundleAt: url)
 
         i = makeImporter(confirm: false)

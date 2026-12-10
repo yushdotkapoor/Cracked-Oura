@@ -79,7 +79,7 @@ targets:
       # Written by XcodeGen at generate time.
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Oura Ring
+        CFBundleDisplayName: Ring Sync
         UILaunchScreen: {}
         # Xcode's SwiftUI template value: SwiftUI needs UISceneConfigurations, even empty (swift-build's InfoPlistProcessorTaskAction).
         UIApplicationSceneManifest:
@@ -94,14 +94,14 @@ targets:
           - org.crackedoura.ring.refresh
         LSSupportsOpeningDocumentsInPlace: false
         CFBundleDocumentTypes:
-          - CFBundleTypeName: Oura Ring pairing bundle
+          - CFBundleTypeName: Ring Sync pairing bundle
             CFBundleTypeRole: Viewer
             LSHandlerRank: Owner
             LSItemContentTypes:
               - org.crackedoura.ring-bundle
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: org.crackedoura.ring-bundle
-            UTTypeDescription: Oura Ring pairing bundle
+            UTTypeDescription: Ring Sync pairing bundle
             UTTypeConformsTo:
               - public.data
             UTTypeTagSpecification:

@@ -21,7 +21,7 @@ final class CodecStateTests: XCTestCase {
         "peripheral_id", "hardware_id", "firmware", "bootloader", "api", "prompt_seen", "probe_class",
         "bond_proven", "reset_evidence", "install_state", "install_attempts", "install_ack_inferred",
         "auth_ok", "verified_reported", "reconnect_ok", "bundling_approved", "auth_no_result",
-        "install_sent_before",
+        "install_sent_before", "oura_app_cut_off_confirmed", "forgotten_confirmed",
     ]
     static let appKeys: Set<String> = [
         "v", "rings", "outbox", "tz_log", "last_tz", "rejections_in_a_row", "sync_latch", "upload_pause",
@@ -100,6 +100,8 @@ final class CodecStateTests: XCTestCase {
         wizard.verifiedReported = true
         wizard.reconnectOk = true
         wizard.bundlingApproved = true
+        wizard.ouraAppCutOffConfirmed = true
+        wizard.forgottenConfirmed = true
         var state = allNil()
         state.rings["SYNTHETIC0001"] = ring
         state.outbox[0].tzAtMs = [1798700000000, 1798750000000]
@@ -211,6 +213,20 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(state.rejectionsInARow, 8)
         XCTAssertEqual(state.uploadPause, Pause(reason: "r", atMs: 9))
         XCTAssertNil(state.syncLatch)
+    }
+
+    /// A wizard written before `oura_app_cut_off_confirmed` and `forgotten_confirmed` existed decodes, with
+    /// both false: R3 and R4 are asked again (ios-app-flow-2).
+    func testAWizardWithoutTheR3AndR4KeysDecodes() throws {
+        var wizard = Self.bareWizard()
+        wizard.ownerResetConfirmed = true
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(wizard)) as? [String: Any])
+        XCTAssertNotNil(object.removeValue(forKey: "oura_app_cut_off_confirmed"))
+        XCTAssertNotNil(object.removeValue(forKey: "forgotten_confirmed"))
+        let decoded = try JSONDecoder().decode(WizardState.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(decoded, wizard)
+        XCTAssertFalse(decoded.ouraAppCutOffConfirmed)
+        XCTAssertFalse(decoded.forgottenConfirmed)
     }
 
     /// A ring written before `battery_percent` and `battery_at_ms` existed decodes, with no battery.

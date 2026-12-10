@@ -1439,7 +1439,7 @@ final class OSLogTests: XCTestCase {
             },
             "Self.hexByte(result)": bytes, "Self.hexByte(frame.payload[1])": bytes,
             // The pairing wizard (WP5c): its steps, phases, probe classes, replies and server answers.
-            "step.rawValue": steps, "phase": ["r1", "r5", "unknownInstall", "r10", "r11", "r12", "r13", "r16", "r17"],
+            "step.rawValue": steps, "phase": ["r1", "r3", "r5", "unknownInstall", "r10", "r11", "r12", "r13", "r16", "r17"],
             "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
             "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
             "Self.hexByte(p[1])": bytes,
@@ -1448,6 +1448,7 @@ final class OSLogTests: XCTestCase {
             #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
                 + counts.map { "a 25 reply of \($0) bytes, no other status" },
             "transport.lastAttErrorWasInsufficientSecurity": ["true", "false"],
+            #"bluetoothOff ? ": Bluetooth unavailable" : """#: ["", ": Bluetooth unavailable"],
             "Self.describeServer(error)": ["no response"] + (statuses + ["no status"]).flatMap { status in
                 (codes.dropLast() + [""]).map { "\(status) \($0)" }
             },

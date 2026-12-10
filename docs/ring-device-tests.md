@@ -3,14 +3,14 @@
 These tests run on the iPhone while the ring still belongs to the Oura app. They measure how the
 ring really answers before the switch-over day, when the ring is reset and our app installs its own
 key (design v3, section J). **They block the reset:** the reset-day wizard can tell a reset ring from
-a keyed one only once test J3 has set `KEYED_PROBE_REPLY` (step R6). Without that, R6 stops after
-the ring has already been reset and forgotten.
+a keyed one only once test J3 has set `KEYED_PROBE_REPLY` to `.refused` (step R6). Until then the
+wizard stops before its reset page (R2), with nothing sent to the ring.
 
 | Test | What | Build | Ring needed |
 |---|---|---|---|
 | J1 to J4 | firmware, serial, hardware id; nonce; `0c 00`; the four read-only probes | **Ring J test** (this page) | yes, still keyed by Oura |
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
-| J6 | pairing bundle import and the server's status over mobile data | the normal app, **Oura Ring** | no |
+| J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
 
 ## What the J build can and cannot send
@@ -32,11 +32,11 @@ above. It has no key, no saved state, no server and no background mode. It conne
 tap **Run**, and it disconnects when the run is over.
 
 It has its own bundle id: the live app's, from `ios/Local.xcconfig`, plus `.jtest`. Installing or
-deleting it never touches the **Oura Ring** app or its data.
+deleting it never touches the **Ring Sync** app or its data.
 
 ## Before you start
 
-- **Do not** reset the ring, tap **Start** on the Oura Ring app's Ring tab, or "Forget This
+- **Do not** reset the ring, tap **Start** on the Ring Sync app's Ring tab, or "Forget This
   Device" in iOS Settings. Nothing in these tests needs any of that.
 - Let the Oura app sync one last time. The ring keeps recording while the Oura app is cut off,
   and the Oura app picks it up afterwards.
@@ -122,7 +122,7 @@ A run that ends early (`the write failed`, `the link was lost`) is neither: run 
 1. Settings > Privacy & Security > Bluetooth > **Oura**: on. Open the Oura app and let it sync.
 2. Report whether it synced as before. That shows the tests left the ring as it was.
 3. Once the Project Agent has confirmed the report, delete **Ring J test** (touch and hold its
-   icon > Remove App > Delete App). This deletes nothing of the Oura Ring app. Do not keep it
+   icon > Remove App > Delete App). This deletes nothing of the Ring Sync app. Do not keep it
    around for the reset day.
 
 ### What to send back
@@ -155,7 +155,7 @@ J5 therefore runs **after the switch-over, with the normal app**, which has its 
 and its real sync. It does not block the reset.
 
 1. On the first night after the wizard has finished, leave the iPhone next to the ring. Lock it
-   and do not open the Oura Ring app until the morning. Do not force-quit it either: iOS does not
+   and do not open the Ring Sync app until the morning. Do not force-quit it either: iOS does not
    wake an app that was swiped away.
 2. In the morning, connect the iPhone to the Mac and collect the night's log:
 
@@ -209,7 +209,7 @@ device list, and its `install` step needs `sudo`.
 2. Install the normal app (scheme **OuraRing**) on the iPhone, as in
    [mac-first-build.md](mac-first-build.md) section 4.
 3. On the iPhone, turn **Wi-Fi off** so that the test goes over mobile data.
-4. AirDrop the bundle to the iPhone and open it with **Oura Ring**. On the Server tab, type the
+4. AirDrop the bundle to the iPhone and open it with **Ring Sync**. On the Server tab, type the
    password, tap **Import** and confirm the host when asked. The import then calls
    `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless
    that call answers 200.

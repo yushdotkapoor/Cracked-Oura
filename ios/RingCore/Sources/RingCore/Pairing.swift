@@ -7,7 +7,9 @@
 // `run` resumes from that state as G1's interruption table says:
 //
 //   P1-P5   the first step whose flag is not set
-//   R1-R4   R1 while `owner_reset_confirmed` is not set, else R5
+//   R1-R4   R1 while `owner_reset_confirmed` is not set (refused while `KEYED_PROBE_REPLY` is not `.refused`:
+//           a stop before R1, no ring command); else, while no install of this wizard was sent, the first of
+//           R3 and R4 the owner has not confirmed since R2 (ios-app-flow-2); else R5
 //   R5-R8   R5, with `bond_proven`, `probe_class` and `reset_evidence` cleared (a `KEYED` probe is kept: the
 //           wizard then stops without touching the ring until "Start over"; unless an install of this wizard
 //           was sent before, amendment 25: then R6's probe runs again)
@@ -16,7 +18,14 @@
 //   R11     R11; once R12 passed, `retryPending` also retries it
 //   R12     R12
 //   R13-R15 R13 (nothing persisted tells R13, R14 and R15 apart; all three are safe to repeat)
-//   R16     R16 when this flow saw R16 fail since it was made (the owner's "Retry"), else R13
+//   R16     R16 when this flow saw R16 fail since it was made (the owner's "Retry"), else R13; R13 with the
+//           bundling page offered when this flow saw R16's fetch refused (`2f 02 00 41`, v3:1142)
+//
+// "Abandon this pairing" (`abandon`) closes the wizard only while no install of it may have reached the ring
+// (`abandonAllowed`; v3 G1's "Owner abandons" column for P1 to R8). P1 refuses a ring this phone already
+// holds an entry of, and retries its pending registration instead (ios-core-state-2); if the phone lacks that
+// ring's key, P1 only puts the server's escrowed key back from the owner's copy (`restoreKey`): nothing is
+// sent to the ring and no wizard is opened.
 //
 // Our key may be on the ring once an install of this wizard was sent (`install_sent_before`, amendment 25 as
 // amendment 28 changes it). While the flag is true a `.keyed` probe at R6 or R8 does not stop: the
@@ -157,6 +166,25 @@ public final class PairingFlow: @unchecked Sendable {
     static let leftText = "You left while a sync was finishing. Nothing more was sent to the ring."
     /// A28 §7.10: the stop after the run's task was cancelled once the gate was entered.
     static let interruptedText = "The pairing was interrupted. Tap Retry to go on."
+    /// A connect that failed because Bluetooth is off or not allowed for this app (ios-app-flow-3).
+    static let bluetoothOffText = "Bluetooth is off, or this app is not allowed to use it. In iOS Settings, turn Bluetooth on and allow it for this app, then tap Retry."
+    /// R12's: the key is on the ring, so R12's warning stays (and §3.2's rewrite leaves it, as R12's failure text).
+    static let bluetoothOffAtR12Text = bluetoothOffText + " Do not use Forget This Device."
+    /// P1 for a ring this phone already holds an entry of (ios-core-state-2).
+    static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; the Status tab shows how."
+    static let alreadyPairedPendingText = "This phone already holds this ring's pairing, so there is nothing to set up again. Its registration with your server is still pending: the app tried it again just now, and retries it at every launch and after every sync. Check that your server can be reached, then tap Retry."
+    /// The reset part refused while `KEYED_PROBE_REPLY` is not `.refused` (WP-O review; K5 for `.battery`).
+    static let keyedProbeNotRefusedText = "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, docs/ring-device-tests.md) for the app to tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept."
+    /// The restore refused: R11's report failed (any failure), so the server's copy was never confirmed as the
+    /// key the ring holds, and with the key gone `retryPending` cannot confirm it.
+    public static let restoreUnverifiedText = "This ring's key is not put back: your server's copy was never confirmed as the key the ring holds (the phone's report of it did not get through), and with the key gone from this phone that cannot be finished here. Retry and Clear the stop will not bring the key back. Nothing was changed. Keep this ring's entry and your written copy of the key for the recovery planned after the switch-over."
+    /// P1 for a ring this phone holds an entry of but not its key (the absent-key latch): the restore's ends.
+    public static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. On the Status tab, clear the stop: the ring syncs again at its next connect."
+    static let noEscrowToRestoreText = "This phone holds this ring's pairing but not its key, and your server holds no copy of it, so the app cannot put it back. Nothing was changed. No new key can be used: the ring holds the old one."
+    /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
+    static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on."
+    /// Said on the pages where the app must stay in front (ios-app-flow-4).
+    static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 
     private let transport: RingTransport
     private let cipher: BlockCipher
@@ -192,6 +220,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// Serials whose R16 session did not end ok in a run of this flow: the next `run` is the owner's "Retry"
     /// and runs only R16.
     private var r16Retry: Set<String> = []
+    /// Serials whose R16 fetch was refused in a run of this flow: the next `run` resumes at R13 and offers the
+    /// bundling page whatever the probe says (v3:1142, design-app-2).
+    private var fetchRefused: Set<String> = []
     /// True from the first connection this run opens to the hand-over before R16 (amendment 17 rule 6).
     private var holding = false
     /// True when a connection scope ended (with its `disconnect()`) after the last page: the exit then makes
@@ -313,8 +344,39 @@ public final class PairingFlow: @unchecked Sendable {
             w.authOk = false
             s.wizard = w
         }
-        lock.withLock { r16Retry.removeAll() }
+        lock.withLock {
+            r16Retry.removeAll()
+            fetchRefused.removeAll()
+        }
         log.note("pairing", "start over")
+    }
+
+    /// "Abandon this pairing" (ios-core-state-2, ios-app-flow-1): closes the open wizard of `serial`, so the
+    /// start page shows again, and a ring entry the wizard kept from syncing syncs again. Only while
+    /// `abandonAllowed`: v3 G1's "Owner abandons" column for P1 to R8, where this app has changed nothing on
+    /// the ring. Refused (`GuardError.notAllowed`) while a wizard runs in this process, and in the state update
+    /// itself, so without a write, unless the open wizard is `serial`'s and allows it. The key stays in the
+    /// Keychain and on the server (v3 G1: harmless, reused next time); the ring entries and the sync latch stay
+    /// as they are. Sends nothing to the ring.
+    public func abandon(serial: String) throws {
+        guard !Self.slot.isTaken else { throw GuardError.notAllowed }
+        try state.update { s in
+            guard let w = s.wizard, w.serial == serial, Self.abandonAllowed(w) else { throw GuardError.notAllowed }
+            s.wizard = nil
+        }
+        lock.withLock {
+            r16Retry.remove(serial)
+            fetchRefused.remove(serial)
+        }
+        log.note("pairing", "abandoned")
+    }
+
+    /// No install of this wizard may have reached the ring: none outstanding, none acknowledged, and the flag
+    /// (`install_sent_before`, A25 §2 as A28 §4 changes it: only a result 01 or 03, a ring keyed by another
+    /// host, clears it) false. A wizard that ever sent an install keeps it until that result, and a Start over
+    /// to R2 then sets the counters to 0 (a1:395).
+    public static func abandonAllowed(_ w: WizardState) -> Bool {
+        !w.installSentBefore && w.installState == .none && w.installAttempts == 0 && !w.authOk && !w.reconnectOk
     }
 
     /// The retries of R11 (`PUT key/verified`) and R15 (`PUT rings/{serial}`) for `serial`, at launch and after
@@ -355,7 +417,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// Where the reset part of the wizard continues.
     enum Phase: Equatable, Sendable {
-        case r1, r5, unknownInstall, r10, r11, r12, r13, r16, r17
+        case r1, r3, r5, unknownInstall, r10, r11, r12, r13, r16, r17
     }
 
     /// One reply to a command, or why none came.
@@ -395,10 +457,17 @@ public final class PairingFlow: @unchecked Sendable {
         }
         guard w.part == Self.partReset else { throw stop(.p1, "The saved pairing state cannot be read. " + Self.notResetBeforeInstallText) }
         var phase = try resumePhase(serial, w)
+        // Before R2's reset (and so before any ring command): a battery reply cannot tell a keyed ring from a reset
+        // one unless J3 has set KEYED_PROBE_REPLY to .refused (K5 for .battery). A wizard past R2 resumes as before.
+        if phase == .r1 && keyedProbeReply != .refused {
+            log.note("pairing", "reset part refused: KEYED_PROBE_REPLY is not .refused")
+            throw stop(.r1, Self.keyedProbeNotRefusedText)
+        }
         log.note("pairing", "reset part from \(phase)")
         while true {
             switch phase {
             case .r1: phase = try await r1to4(serial)
+            case .r3: phase = try await r3to4(serial)
             case .r5: phase = try await r5to10(serial)
             case .unknownInstall: phase = try await unknownInstall(serial)
             case .r10: phase = try await r10Again(serial)
@@ -427,6 +496,9 @@ public final class PairingFlow: @unchecked Sendable {
         case .none:
             // With an install of this wizard sent before, R6's probe takes the inferred-ack row (amendment 25).
             if w.probeClass == ProbeClass.keyed.rawValue && !Self.anInstallWasSent(w) { throw stop(.r6, Self.keyedText) }
+            // R3 and R4's pages advise setting the ring up again, so never while the flag is true (A28 §3.2).
+            // Deviation from v3's "R2-R4 resume at R5": the first unconfirmed of R3 and R4 (ios-app-flow-2).
+            if !Self.anInstallWasSent(w) && !w.forgottenConfirmed { return .r3 }
             return .r5
         }
     }
@@ -435,6 +507,11 @@ public final class PairingFlow: @unchecked Sendable {
 
     private func p1(_ serial: String) async throws -> WizardState {
         try await show(.p1, "Checking your server.")
+        if try current(at: .p1).rings[serial] != nil {
+            // A key of another length is no key: the drain latches on it too (WP-P reviewer).
+            if try storedKey(serial, at: .p1)?.count != 16 { throw try await restoreKey(serial) }
+            throw try await alreadyPaired(serial)
+        }
         try await serverChecks(serial, at: .p1, backup: true, fingerprint: nil)
         let fresh = WizardState(serial: serial, part: Self.partPrepare, keySha256: nil, escrowConfirmed: false,
                                 offlineCopyConfirmed: false, ownerResetConfirmed: false, peripheralId: nil,
@@ -447,15 +524,49 @@ public final class PairingFlow: @unchecked Sendable {
                 guard open.serial == serial else { throw self.stop(.p1, "A pairing for another ring is open. Finish it first.") }
                 return
             }
+            guard s.rings[serial] == nil else { throw self.stop(.p1, Self.alreadyPairedText) }
             s.wizard = fresh
         }
         guard let w = s.wizard else { throw stop(.p1, Self.saveFailedText) }
         return w
     }
 
-    /// P2: the key by the rule of v3 C "Which key the app uses", stored in the Keychain.
-    private func p2(_ serial: String) async throws -> WizardState {
-        try await show(.p2, "Choosing the ring's key.")
+    /// P1 for a ring this phone already holds an entry of (ios-core-state-2): a new wizard would stop its syncs
+    /// (`Schedule.paired`) and keep its pending R11 and R15 from being retried, so none is opened. Those
+    /// retries run now instead (no ring traffic); the stop says whether registration is still pending.
+    private func alreadyPaired(_ serial: String) async throws -> Halt {
+        try checkNotCancelled()
+        await retryPending(serial: serial)
+        let pending = try current(at: .p1).rings[serial]?.registrationPending == true
+        log.note("pairing", "P1: this ring already has an entry; no wizard opened")
+        return stop(.p1, pending ? Self.alreadyPairedPendingText : Self.alreadyPairedText)
+    }
+
+    /// P1 for a ring this phone holds an entry of but not its key (WP-A1's absent-key latch; a phone restored
+    /// from a backup): P2's escrowed-key rule alone. Only the key the server holds is taken (the owner's copy,
+    /// checked against its fingerprint; the ring's entry records no key hash); none is made, nothing is sent to
+    /// the ring, and no wizard is opened, so the entry, the latch, the pending retries and the escrow stay as
+    /// they are. The owner then clears the stop on the Status tab.
+    private func restoreKey(_ serial: String) async throws -> Halt {
+        try await show(.p2, "Putting the ring's key back on this phone.")
+        // R11's report failed (any failure): the key was never confirmed for this ring, and retryPending would
+        // post a restored key's hash as verified.
+        if try current(at: .p2).rings[serial]?.verificationPending == true { return stop(.p2, Self.restoreUnverifiedText) }
+        let (info, escrowed) = try await ringInfo(serial)
+        guard escrowed else { return stop(.p2, Self.noEscrowToRestoreText) }
+        let key = try await escrowedKey(info, stored: nil)
+        try checkNotCancelled()
+        do {
+            try keys.store(key: key, serial: serial)
+        } catch {
+            throw stop(.p2, "The key could not be stored on this phone.")
+        }
+        log.note("pairing", "P2: the ring's key restored from the owner's copy; no wizard opened")
+        return stop(.p2, Self.keyRestoredText)
+    }
+
+    /// The server's record of the ring, and whether it holds the ring's key (P2).
+    private func ringInfo(_ serial: String) async throws -> (info: RingInfo, escrowed: Bool) {
         let info: RingInfo?
         do {
             info = try await server.ring(serial: serial)
@@ -464,28 +575,43 @@ public final class PairingFlow: @unchecked Sendable {
         }
         guard let info else { throw stop(.p2, Self.unknownRingText) }
         guard let escrowed = info.keyEscrowed else { throw stop(.p2, Self.keyFileUnreadableText) }
-        let stored: [UInt8]?
+        return (info, escrowed)
+    }
+
+    /// The Keychain's key of the ring, nil when none; a stop when the store cannot be read.
+    private func storedKey(_ serial: String, at step: PairingStep) throws -> [UInt8]? {
         do {
-            stored = try keys.key(serial: serial)
+            return try keys.key(serial: serial)
+        } catch let error as KeyStoreError where error.wrongKeyLength {
+            return nil   // a stored item of another length is no key (ruling E)
         } catch {
-            throw stop(.p2, "The key store on this phone cannot be read now. Unlock the phone and try again.")
+            throw stop(step, "The key store on this phone cannot be read now. Unlock the phone and try again.")
         }
+    }
+
+    /// The key the server holds: the Keychain's if its fingerprint is the server's, else the owner's copy,
+    /// checked against that fingerprint. The app never mints one here.
+    private func escrowedKey(_ info: RingInfo, stored: [UInt8]?) async throws -> [UInt8] {
+        guard let fingerprint = info.keyFingerprint else { throw stop(.p2, "Your server holds a key for this ring but reports no fingerprint.") }
+        if let stored, KeyHash.fingerprint(key: stored, digest: digest) == fingerprint { return stored }
+        let answer = await owner.ask(.enterExistingKey(fingerprint: fingerprint))
+        guard case .text(let text) = answer else { throw stop(.p2, "No key was entered.") }
+        guard let entered = Self.parseKey(text) else { throw stop(.p2, "That is not a key: it must be 32 hex characters.") }
+        guard KeyHash.fingerprint(key: entered, digest: digest) == fingerprint else {
+            throw stop(.p2, "That key is not the one your server holds (its fingerprint differs).")
+        }
+        return entered
+    }
+
+    /// P2: the key by the rule of v3 C "Which key the app uses", stored in the Keychain.
+    private func p2(_ serial: String) async throws -> WizardState {
+        try await show(.p2, "Choosing the ring's key.")
+        let (info, escrowed) = try await ringInfo(serial)
+        let stored = try storedKey(serial, at: .p2)
         if let stored, stored.count != 16 { throw stop(.p2, "The key stored on this phone for this ring is not 16 bytes.") }
         let key: [UInt8]
         if escrowed {
-            // The app never mints. The Keychain's key if its fingerprint is the server's, else the owner's copy.
-            guard let fingerprint = info.keyFingerprint else { throw stop(.p2, "Your server holds a key for this ring but reports no fingerprint.") }
-            if let stored, KeyHash.fingerprint(key: stored, digest: digest) == fingerprint {
-                key = stored
-            } else {
-                let answer = await owner.ask(.enterExistingKey(fingerprint: fingerprint))
-                guard case .text(let text) = answer else { throw stop(.p2, "No key was entered.") }
-                guard let entered = Self.parseKey(text) else { throw stop(.p2, "That is not a key: it must be 32 hex characters.") }
-                guard KeyHash.fingerprint(key: entered, digest: digest) == fingerprint else {
-                    throw stop(.p2, "That key is not the one your server holds (its fingerprint differs).")
-                }
-                key = entered
-            }
+            key = try await escrowedKey(info, stored: stored)   // the app never mints
         } else if let stored {
             key = stored   // escrowed at P3
         } else {
@@ -536,7 +662,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// P5: the "Ready" page; part 2 is next.
     private func p5(_ serial: String) async throws -> WizardState {
-        try await show(.p5, "Ready for reset day. You need: to be at home, the ring's charger, about an hour, and the Oura app on this phone. After the key is installed the phone must reconnect to the ring. If it cannot, no way to reset a Ring 5 without a working connection is known.")
+        try await show(.p5, "Ready for reset day. You need: to be at home, the ring's charger, about an hour, and the Oura app on this phone. After the key is installed the phone must reconnect to the ring. If it cannot, no way to reset a Ring 5 without a working connection is known. From the reset until the ring is set up, keep this app open and the phone unlocked.")
         return try updateWizard(serial, at: .p5) { $0.part = Self.partReset }
     }
 
@@ -549,13 +675,26 @@ public final class PairingFlow: @unchecked Sendable {
 
         try await show(.r2, "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. From then on the ring accepts any phone in range: finish now, or set the ring up again with the Oura app.")
         guard case .yes = await owner.ask(.confirmReset) else { throw stop(.r2, "The ring was not reset. Nothing has been changed.") }
-        try updateWizard(serial, at: .r2) { $0.ownerResetConfirmed = true }
+        try updateWizard(serial, at: .r2) { w in
+            w.ownerResetConfirmed = true
+            w.ouraAppCutOffConfirmed = false   // R3 and R4 count only after this R2
+            w.forgottenConfirmed = false
+        }
+        return try await r3to4(serial)
+    }
 
-        try await show(.r3, "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, so that it cannot set the ring up again with its own key. Finish now, or set the ring up again with the Oura app.")
-        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.r3, "The Oura app still has Bluetooth access. Finish now, or set the ring up again with the Oura app.") }
+    /// R3 and R4, from the first the owner has not confirmed since R2: a "Not done" is asked again on the next
+    /// run (ios-app-flow-2).
+    private func r3to4(_ serial: String) async throws -> Phase {
+        if !(try wizard(serial, at: .r3).ouraAppCutOffConfirmed) {
+            try await show(.r3, "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, so that it cannot set the ring up again with its own key. Finish now, or set the ring up again with the Oura app.")
+            guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.r3, "The Oura app still has Bluetooth access. Finish now, or set the ring up again with the Oura app.") }
+            try updateWizard(serial, at: .r3) { $0.ouraAppCutOffConfirmed = true }
+        }
 
         try await show(.r4, "In iOS Settings, Bluetooth: tap the ring and choose Forget This Device. Finish now, or set the ring up again with the Oura app.")
         guard case .yes = await owner.ask(.confirmForgotten) else { throw stop(.r4, "The ring was not forgotten in iOS. Finish now, or set the ring up again with the Oura app.") }
+        try updateWizard(serial, at: .r4) { $0.forgottenConfirmed = true }
         return .r5
     }
 
@@ -616,6 +755,9 @@ public final class PairingFlow: @unchecked Sendable {
             promptSeen = false
             log.note("pairing", "R5 no pairing request; an install was sent before, so the wizard goes on")
         } else {
+            // The owner forgets the ring again, so its Bluetooth identifier may change: the next run scans for
+            // it rather than connecting by the old one (ios-protocol-safety-4). R5 records it again.
+            try updateWizard(serial, at: .r5) { $0.peripheralId = nil }
             throw stop(.r5, "Without the pairing request the phone cannot show that it is paired with the ring, so the pairing stops before the key is installed. " + Self.notResetBeforeInstallText + " In iOS Settings, Bluetooth, forget the ring again, then try again.")
         }
         try updateWizard(serial, at: .r5) { w in
@@ -757,7 +899,8 @@ public final class PairingFlow: @unchecked Sendable {
             w.installAttempts += 1
             w.installSentBefore = true
         }
-        let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, accept: { frame in
+        // Strict: a truncated `25 05 00` is no acknowledgement (ios-protocol-safety-5); unread, the probe decides.
+        let reply = try await exchange(.installKey(key), serial, at: .r9, timeoutMs: Self.installTimeoutMs, lenient: false, accept: { frame in
             frame.tag == 0x25 || (frame.tag == 0x2f && frame.payload.first == 0x2f)
         })
         let unread: String?
@@ -919,7 +1062,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// R12, the reconnect test, then R13 to R15 on the same link.
     private func r12to15(_ serial: String) async throws -> Phase {
-        try await show(.r12, "Reconnecting to the ring. This takes about a minute.")
+        try await show(.r12, "Reconnecting to the ring. This takes about a minute. " + Self.keepOpenText)
         guard try wizard(serial, at: .r12).peripheralId != nil else {
             throw stop(.r12, "This app did not record which Bluetooth device the ring is.")
         }
@@ -986,12 +1129,16 @@ public final class PairingFlow: @unchecked Sendable {
         case .timeout: log.note("pairing", "R13 daytime heart rate: no reply")
         case .lost: throw stop(.r13, lostText)
         }
+        // v3:1142: offered when the probe shows bundling off, or R16's extended fetch was refused.
+        let refused = lock.withLock { fetchRefused.remove(serial) != nil }
         switch try await exchange(.featureStatus(feature: 0x05), serial, at: .r13, accept: Self.replyTagged(0x21)) {
         case .frame(let frame):
             log.note("pairing", "R13 bundling probe reply: \(Self.labelledBytes(frame))")
             try latchOnRefusal(frame, serial, at: .r13)
-            if Self.bundlingShowsOff(frame) { try await offerBundling(serial, lostText: lostText) }
-        case .timeout: log.note("pairing", "R13 bundling probe: no reply")
+            if Self.bundlingShowsOff(frame) || refused { try await offerBundling(serial, lostText: lostText, fetchRefused: refused) }
+        case .timeout:
+            log.note("pairing", "R13 bundling probe: no reply")
+            if refused { try await offerBundling(serial, lostText: lostText, fetchRefused: true) }
         case .lost: throw stop(.r13, lostText)
         }
 
@@ -1023,11 +1170,15 @@ public final class PairingFlow: @unchecked Sendable {
         return .r16   // the link ends here: disconnect and the end of its reader, before R16 (a14 G-6)
     }
 
-    /// The owner approves `2f 02 03 01` on a page that names it (G3), once; the approval is persisted.
-    private func offerBundling(_ serial: String, lostText: String) async throws {
-        if !(try wizard(serial, at: .r13).bundlingApproved) {
-            guard case .yes = await owner.ask(.approveBundling) else {
+    /// The owner approves `2f 02 03 01` on a page that names it (G3); the answer is persisted, and only a
+    /// persisted yes skips the page, never after R16's refused fetch in this process (`fetchRefused`, which
+    /// also words the page). R16's refusal persists no, so a relaunch asks too; if that save failed the yes
+    /// stays, and only a relaunch then skips the page: a residual, as the yes was given in this wizard.
+    private func offerBundling(_ serial: String, lostText: String, fetchRefused: Bool) async throws {
+        if try fetchRefused || !wizard(serial, at: .r13).bundlingApproved {
+            guard case .yes = await owner.ask(.approveBundling(fetchRefused: fetchRefused)) else {
                 log.note("pairing", "R13 bundling left off by the owner")
+                try updateWizard(serial, at: .r13) { $0.bundlingApproved = false }   // a yes left by a failed save goes
                 return
             }
             try updateWizard(serial, at: .r13) { $0.bundlingApproved = true }
@@ -1071,7 +1222,7 @@ public final class PairingFlow: @unchecked Sendable {
     private func r16(_ serial: String) async throws -> Phase {
         await handOver()   // the R12-R15 link has ended: from here on the wizard holds no connection
         if let latch = try current(at: .r16).syncLatch { throw Halt(.latched(reason: latch.reason)) }
-        try await show(.r16, "Reading the ring for the first time.")
+        try await show(.r16, "Reading the ring for the first time. " + Self.keepOpenText)
         try checkNotCancelled()   // a cancel while the page was up starts no session (A28 §7.10)
         let outcome = await drain.runSession(serial: serial, fromPairing: true)
         leaveGate()
@@ -1083,6 +1234,15 @@ public final class PairingFlow: @unchecked Sendable {
         case .latched(let reason):
             lock.withLock { _ = r16Retry.insert(serial) }
             throw Halt(.latched(reason: reason))
+        case .error(DrainEngine.fetchRefusedReason):
+            // The Retry resumes at R13, which offers the bundling page (v3:1142; design-app-2).
+            lock.withLock {
+                _ = r16Retry.remove(serial)
+                _ = fetchRefused.insert(serial)
+            }
+            // Persisted: the next R13 asks before 2f 02 03 01, after a relaunch too (the set above only words it).
+            try updateWizard(serial, at: .r16) { $0.bundlingApproved = false }
+            throw stop(.r16, Self.fetchRefusedText)
         case .skipped, .error:
             lock.withLock { _ = r16Retry.insert(serial) }
             throw stop(.r16, "The first reading of the ring did not finish. The key is installed; put the ring next to the phone and tap Retry. The phone will also read the ring by itself.")
@@ -1249,7 +1409,11 @@ public final class PairingFlow: @unchecked Sendable {
         switch opened {
         case .ran(.success(let value)): return value
         case .ran(.failure(let halt)): throw Halt(halt.outcome, linkClosed: true)
-        case .connectFailed, .connectTimedOut:
+        case .connectFailed(let bluetoothOff):
+            log.note("pairing", "\(step.rawValue) connect failed\(bluetoothOff ? ": Bluetooth unavailable" : "")")
+            if bluetoothOff { throw stopAfterLink(step, step == .r12 ? Self.bluetoothOffAtR12Text : Self.bluetoothOffText) }
+            return nil
+        case .connectTimedOut:
             log.note("pairing", "\(step.rawValue) connect failed")
             return nil
         }
@@ -1258,11 +1422,11 @@ public final class PairingFlow: @unchecked Sendable {
     /// Sends `command` in the wizard's context and waits for a reply `accept` takes. A guard refusal latches
     /// (G3: the sender throws, the latch is set).
     private func exchange(_ command: Command, _ serial: String, at step: PairingStep, timeoutMs: UInt64 = PairingFlow.replyTimeoutMs,
-                          accept: @escaping @Sendable (Frame) -> Bool) async throws -> Reply {
+                          lenient: Bool = true, accept: @escaping @Sendable (Frame) -> Bool) async throws -> Reply {
         let context = try context(serial, at: step)
         try checkNotCancelled()
         do {
-            return .frame(try await sender.request(command, context: context, timeoutMs: timeoutMs, accept: accept))
+            return .frame(try await sender.request(command, context: context, timeoutMs: timeoutMs, lenient: lenient, accept: accept))
         } catch is GuardError {
             throw latch(serial, at: step, reason: "guard refused a frame")
         } catch LinkError.timeout {
@@ -1616,7 +1780,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// the flag true: no reset advice when in doubt. With the flag false and the latch set, a1:390's text
     /// reads `latchedStartOverToR2Text` (the PA's ruling 3).
     private func withoutResetAdvice(_ text: String) -> String {
-        guard text != Self.reconnectFailureText, Self.resetAdvice.contains(where: text.contains) else { return text }
+        guard text != Self.reconnectFailureText, text != Self.bluetoothOffAtR12Text,
+              Self.resetAdvice.contains(where: text.contains) else { return text }
         guard let s = try? state.read() else { return Self.keepingTheCause(text, advice: Self.flagText) }
         guard s.wizard?.installSentBefore == true else {
             guard s.syncLatch != nil, text.hasSuffix(Self.startOverToR2Text) else { return text }
@@ -1685,8 +1850,13 @@ public final class PairingFlow: @unchecked Sendable {
 
     static func hexByte(_ b: UInt8) -> String { DrainEngine.hexByte(b) }
 
-    /// Bytes as spaced hex pairs, for a page that shows a reply.
-    static func hex(_ bytes: [UInt8]) -> String { bytes.map(hexByte).joined(separator: " ") }
+    /// Bytes as spaced hex pairs, for a page that shows a reply. A frame starting `24` or `2f 11 2d` (an
+    /// install or an authentication block, echoed) is redacted, as G2 asks wherever a frame could be shown
+    /// (ios-protocol-safety-6).
+    static func hex(_ bytes: [UInt8]) -> String {
+        if bytes.first == 0x24 || bytes.starts(with: [0x2f, 0x11, 0x2d]) { return "\(hexByte(bytes[0])) … (\(bytes.count) bytes, not shown)" }
+        return bytes.map(hexByte).joined(separator: " ")
+    }
 
     static func describe(_ outcome: PairingOutcome) -> String {
         switch outcome {

@@ -143,19 +143,24 @@ final class PairingInstallTests: XCTestCase {
             ("battery", .battery, "0d 06 50"),
             ("other", .bytes([0x77, 0x02, 0x01, 0x02]), "77 02 01 02"),
         ]
-        for (name, answer, bytes) in cases {
-            let w = PairingWorld()
-            w.ring.installMode = { _ in .dropWithoutStoring }
-            w.ring.probeAnswer = { n in n == 3 ? answer : nil }
-            guard case .stopped(.r9, let reason) = w.run() else {
-                XCTFail(name)
-                continue
+        for reply in [KeyedProbeReply.unknown, .battery] {
+            for (kind, answer, bytes) in cases {
+                let name = "\(reply) \(kind)"
+                let w = PairingWorld()
+                w.ring.installMode = { _ in .dropWithoutStoring }
+                w.ring.probeAnswer = { n in n == 3 ? answer : nil }
+                w.keyedProbeReply = reply   // WP-P B: a new reset part refuses both, so only the flow past R2 has it
+                w.crash(at: .r5)
+                guard case .stopped(.r9, let reason) = w.run() else {
+                    XCTFail(name)
+                    continue
+                }
+                XCTAssertTrue(reason.contains(bytes), "\(name): \(reason)")
+                XCTAssertEqual(w.ring.installs, 1, name)
+                XCTAssertEqual(w.ring.auths, 0, name)
+                XCTAssertEqual(w.ring.probes, 3, name)
+                XCTAssertEqual(w.writes().last, Frames.probe, "\(name): nothing after the probe")
             }
-            XCTAssertTrue(reason.contains(bytes), "\(name): \(reason)")
-            XCTAssertEqual(w.ring.installs, 1, name)
-            XCTAssertEqual(w.ring.auths, 0, name)
-            XCTAssertEqual(w.ring.probes, 3, name)
-            XCTAssertEqual(w.writes().last, Frames.probe, "\(name): nothing after the probe")
         }
     }
 

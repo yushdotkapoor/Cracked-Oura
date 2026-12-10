@@ -114,7 +114,7 @@ final class UIStatusTests: XCTestCase {
     /// offers to clear it, and offers no "Sync now". Another latch's reason gets no such advice.
     func testAnAbsentRingKeyShowsAsTheLatch() {
         let s = state { $0.syncLatch = Pause(reason: "this ring's key is not on this phone", atMs: Self.now) }
-        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone. Restore this ring's key with the wizard on the Ring tab (its key step, P2), then clear the stop. Cleared without the key, sync stops again at the next connect.", .clearLatch(s.syncLatch!)))
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone. To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect.", .clearLatch(s.syncLatch!)))
         XCTAssertFalse(lines(s).contains { $0.action == .syncNow })
         let other = state { $0.syncLatch = Pause(reason: "the ring refused this phone's key", atMs: Self.now) }
         XCTAssertEqual(added(other), StatusLine(.warning, "Ring sync is stopped: the ring refused this phone's key.", .clearLatch(other.syncLatch!)))

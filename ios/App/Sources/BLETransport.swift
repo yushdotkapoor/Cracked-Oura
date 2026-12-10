@@ -105,6 +105,18 @@ public protocol BLEDriver: AnyObject, Sendable {
     func write(attempt: UInt64, bytes: [UInt8])
     /// Stops scanning and drops the connection or the pending connect. Safe at any time.
     func cancel()
+    /// Makes the central manager if there is none yet, which is what makes iOS ask for the Bluetooth
+    /// permission; starts nothing. Safe at any time (ios-app-flow-3: the wizard asks at P5, before the reset).
+    func prepare()
+}
+
+extension BLEDriver {
+    public func prepare() {}
+}
+
+/// The wizard tells "Bluetooth off or not allowed" from a ring out of range by this (ios-app-flow-3).
+extension BLEError: BluetoothStateError {
+    public var bluetoothUnavailable: Bool { self == .bluetoothUnavailable }
 }
 
 /// The owner of the driver. There is one per process for CoreBluetooth (`shared`), so one central manager
@@ -149,6 +161,12 @@ public final class BLECentral: @unchecked Sendable {
     /// The central over CoreBluetooth: the only central manager of the app.
     public static let shared = BLECentral(driver: CoreBluetoothDriver())
     #endif
+
+    /// The driver's `prepare()`: iOS asks for the Bluetooth permission now, not at the first connect (the
+    /// wizard's P5, ios-app-flow-3).
+    public func prepare() {
+        lock.withLock { driver.prepare() }
+    }
 
     /// Runs `body` under the lock. A transport that holds the link gives it back in its deinit, which
     /// takes this lock; so no transport may die while it is held. Reading a weak reference makes a strong
@@ -599,16 +617,24 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
             self.attempt = attempt
             self.wantedId = peripheralId
             self.active = true
-            if self.central == nil {
-                var options: [String: Any] = [:]
-                if let identifier = self.restoreIdentifier {
-                    options[CBCentralManagerOptionRestoreIdentifierKey] = identifier
-                }
-                // Creating the manager is what makes iOS ask for the Bluetooth permission.
-                self.central = CBCentralManager(delegate: self, queue: self.queue, options: options)
-            }
+            self.makeCentral()
             self.proceed()
         }
+    }
+
+    public func prepare() {
+        queue.async { self.makeCentral() }
+    }
+
+    /// On `queue`.
+    private func makeCentral() {
+        guard central == nil else { return }
+        var options: [String: Any] = [:]
+        if let identifier = restoreIdentifier {
+            options[CBCentralManagerOptionRestoreIdentifierKey] = identifier
+        }
+        // Creating the manager is what makes iOS ask for the Bluetooth permission.
+        central = CBCentralManager(delegate: self, queue: queue, options: options)
     }
 
     public func write(attempt: UInt64, bytes: [UInt8]) {
