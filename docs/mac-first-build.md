@@ -61,7 +61,8 @@ should surface every problem at once.
     or from developer.apple.com > Membership details. `CRACKED_OURA_BUNDLE_ID` is the live
     app's bundle id, the one you were given. The repository's neutral id,
     `org.crackedoura.ring`, is for the simulator only: a build for an iPhone refuses it, as
-    it would install a second app. The app's test bundle gets the same id plus `.tests`.
+    it would install a second app. The app's test bundle gets the same id plus `.tests`, and
+    the J test build ([ring-device-tests.md](ring-device-tests.md)) plus `.jtest`.
     (Before that refusal, Xcode's Run may already have registered `org.crackedoura.ring` as
     an App ID in your team. That is harmless: nothing is installed.)
   - **Settle both before the first install on the phone, then never change them** (see
@@ -116,6 +117,7 @@ directory.
 | xcode-sim-release | Builds the `OuraRing` scheme in Release for the iOS Simulator: the app as it ships, without the fakes |
 | xcode-sim-fakes | Builds the `OuraRing (scripted fakes)` scheme in Debug for the iOS Simulator |
 | xcode-sim-tests | `build-for-testing`: compiles the app's test bundle for the simulator |
+| xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
 | sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
 | xcode-sim-test (`--sim-test`) | `xcodebuild test` on an iPhone simulator: the app's whole test bundle inside the app, including `SimulatorSecurityTests` (the real Keychain, PKCS#12 import and pinned server trust). A few minutes. |
@@ -229,7 +231,8 @@ buttons, or a crash.
 
 > **Do not pair the real ring yet.** In the live build, do not tap **Start** on the Ring tab
 > and do not import a pairing bundle. Leave the ring with the Oura app as it is. The device
-> tests have their own plan, and that is where the first real pairing happens.
+> tests have their own plan, [ring-device-tests.md](ring-device-tests.md), and that is where the
+> first real pairing happens.
 
 Read "Keep the app, its team and its bundle id" at the top first: the first install fixes
 the team and the bundle id for good.

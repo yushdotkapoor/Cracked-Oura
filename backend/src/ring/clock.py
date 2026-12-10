@@ -30,10 +30,19 @@ Readings of the text where it leaves room, and the choice made here:
   result has lo > hi.
 - `Change.inserts` is sorted and holds each range once; `Change.appends` is in segment order.
 - `bind_batch` refuses rows that are not in strictly rising `seq` order or that repeat a record id.
+- A date outside [DATE_MIN_MS, DATE_MAX_MS] is left undated (final audit server-decode-2): an absurd anchor
+  `ring_ms` (or phone anchor) can convert a record to before year 1, which no date type holds. Such a date
+  cannot be a real reading, and E1 has nothing to say about it.
 
 Known limits of these rules are listed in C3-E1, amendment 14 E-1 and amendment 15 ("Known limits"): a boot
 with no anchor; an unbound record uploaded late across a reboot; a ring clock wrong by less than the tolerance
 or set behind by 40 minutes or more; sorted delivery of two boots; a short boot; a stalled counter.
+
+A further known limit (final audit server-decode-1, ruled to stay as E1 states it): a counter running fast between
+two split R anchors is extrapolated, not left undated; at 1.5x wall time the worst record is about 1.2 h off. The
+references leave such records undated, but two anchors cannot tell a fast counter from a jump, and E1 dates every
+jump of 2 h or more correctly. If the device tests (M 10) ever show a fast or erratic counter, revisit this with a
+design amendment.
 """
 from __future__ import annotations
 
@@ -46,7 +55,7 @@ __all__ = [
     "Anchor", "Segment", "Table", "BatchRow", "Dated", "Change",
     "build_segments", "convert", "bind_batch", "date_record", "ring_ms_range", "diff",
     "MIN_ANCHOR_UNIX_MS", "TOLERANCE_MS", "TOLERANCE_DIVISOR", "ABSORB_EARLY_MS", "ABSORB_LATE_MS",
-    "SEEN_SLACK_MS", "RUN_MAX_STEP_MS", "RUN_SLACK_MS",
+    "SEEN_SLACK_MS", "RUN_MAX_STEP_MS", "RUN_SLACK_MS", "DATE_MIN_MS", "DATE_MAX_MS", "in_date_range",
 ]
 
 MIN_ANCHOR_UNIX_MS = 1_735_689_600_000   # 2025-01-01T00:00:00Z: an earlier anchor means the clock was never set
@@ -57,6 +66,8 @@ ABSORB_LATE_MS = 7_200_000               # ... or at most this late is absorbed 
 SEEN_SLACK_MS = 600_000                  # rule 1: a record is dated at most this long after it was received
 RUN_MAX_STEP_MS = 3_600_000              # continuity: at most one hour of counter between two rows
 RUN_SLACK_MS = 60_000                    # continuity: rows in between stay within this of the two ends
+DATE_MIN_MS = 0                          # 1970-01-01: a date or 0x76 bound outside these two is undated ...
+DATE_MAX_MS = 32_503_680_000_000         # ... 3000-01-01; both far from the ends of Python's datetime
 
 
 @dataclass(frozen=True)
@@ -317,9 +328,22 @@ def _candidate(segments: tuple[Segment, ...], i: int, ring_ms: int, seen_ms: int
     return t
 
 
+def in_date_range(unix_ms: int) -> bool:
+    return DATE_MIN_MS <= unix_ms <= DATE_MAX_MS
+
+
 def date_record(table: Table, ring_ms: int, seen_ms: int, run: Optional[frozenset[int]]) -> Optional[Dated]:
     """
     The UTC time of a record (C3-E1), or None when it is undated. `run` is its entry in `bind_batch`'s result.
+    A date outside `in_date_range` is undated.
+    """
+    dated = _date_record(table, ring_ms, seen_ms, run)
+    return dated if dated is None or in_date_range(dated.unix_ms) else None
+
+
+def _date_record(table: Table, ring_ms: int, seen_ms: int, run: Optional[frozenset[int]]) -> Optional[Dated]:
+    """
+    C3-E1 itself.
 
     Bound: the latest candidate among the segments of its run's anchors (ids not in the table are ignored). When
     the run has no segment in the table, or none of them is a candidate, the record is dated as unbound.

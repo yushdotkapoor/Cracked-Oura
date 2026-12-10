@@ -11,6 +11,8 @@ touching the data:
   `create_all` would have made it; every other column is added nullable and without a default
   (SQLite can't add a NOT NULL column without a default),
 - creates missing indexes (the models' indexes plus EXTRA_INDEXES),
+- rebuilds `ring_decode_state` when an early WP1a branch build left four of its columns nullable
+  (`_repair_ring_decode_state`; on any other database it only reads the table's columns),
 - runs numbered data steps (STEPS) the database hasn't had yet and records the version in
   `schema_meta`.
 
@@ -139,6 +141,48 @@ def _add_missing_columns(engine: Engine, result: dict) -> None:
             result["errors"].append(f"{name}: {e.__class__.__name__}")
 
 
+# Final audit critic-live-db-intermediate-schema-1: builds of an early WP1a branch (before 9e96423) added these
+# columns nullable and without a default. A NULL there keeps a ring's decode pending for ever.
+REPAIRED_TABLE = "ring_decode_state"
+REPAIRED_COLUMNS = ("collided_by_chunk", "undated_windows", "far_windows", "redecode_requests")
+
+
+def _repair_ring_decode_state(engine: Engine, result: dict) -> None:
+    """
+    When ring_decode_state declares one of REPAIRED_COLUMNS nullable, rebuilds it as the models declare it (the
+    same CREATE TABLE as a new database), copying every row: a NULL in those columns takes the column's default,
+    every other value is copied as it is. One transaction: a crash leaves the old table untouched, and the next
+    start repairs it then. A table with a column the models lack is left alone and reported.
+
+    A table that declares all four NOT NULL, as every database made by main does, is only read (PRAGMA
+    table_info) and nothing is written.
+    """
+    table = Base.metadata.tables.get(REPAIRED_TABLE)
+    if table is None:  # a test's own models
+        return
+    with engine.connect() as conn:
+        notnull = {row[1]: row[3] for row in conn.execute(text(f"PRAGMA table_info({REPAIRED_TABLE})"))}
+    if all(notnull.get(name, 1) for name in REPAIRED_COLUMNS):
+        return
+    columns = [c.name for c in table.columns]
+    if set(notnull) != set(columns):
+        logger.error("%s has nullable columns from an early build and columns other than this version's; it is "
+                     "not repaired, and its rings may stay pending.", REPAIRED_TABLE)
+        result["errors"].append(f"{REPAIRED_TABLE}: not repaired")
+        return
+    old = f"{REPAIRED_TABLE}_nullable"
+    values = ", ".join(f"COALESCE({c}, {_literal_default(table.c[c])})" if c in REPAIRED_COLUMNS else c
+                       for c in columns)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")  # pysqlite opens no transaction before DDL; this makes it one
+        conn.exec_driver_sql(f"ALTER TABLE {REPAIRED_TABLE} RENAME TO {old}")
+        table.create(bind=conn)
+        conn.exec_driver_sql(f"INSERT INTO {REPAIRED_TABLE} ({', '.join(columns)}) SELECT {values} FROM {old}")
+        conn.exec_driver_sql(f"DROP TABLE {old}")
+    logger.warning("Rebuilt %s: columns an early build had made nullable are NOT NULL again.", REPAIRED_TABLE)
+    result["repaired_tables"].append(REPAIRED_TABLE)
+
+
 def _wanted_indexes(engine: Engine) -> List[Tuple[str, str, Tuple[str, ...], Callable[[Connection], None]]]:
     """(name, table, columns, create) for the models' indexes and EXTRA_INDEXES."""
     wanted = []
@@ -178,12 +222,13 @@ def run_migrations(engine: Optional[Engine] = None) -> dict:
     """
     Brings the database schema up to date. Safe to run on every start, on an empty file and on
     a populated database. Returns what changed:
-    {"version", "previous_version", "created_tables", "added_columns", "created_indexes", "steps", "errors"}.
+    {"version", "previous_version", "created_tables", "added_columns", "created_indexes", "repaired_tables",
+    "steps", "errors"}.
     """
     engine = engine or _engine()
     result = {
         "version": None, "previous_version": None, "created_tables": [], "added_columns": [],
-        "created_indexes": [], "steps": [], "errors": [],
+        "created_indexes": [], "repaired_tables": [], "steps": [], "errors": [],
     }
 
     with engine.connect() as conn:
@@ -194,6 +239,11 @@ def run_migrations(engine: Optional[Engine] = None) -> dict:
     result["created_tables"] = sorted(t.name for t in Base.metadata.sorted_tables if t.name not in before)
 
     _add_missing_columns(engine, result)
+    try:
+        _repair_ring_decode_state(engine, result)
+    except Exception as e:  # noqa: BLE001 - rolled back; keep starting up, logged
+        logger.error("Could not repair %s: %s", REPAIRED_TABLE, e.__class__.__name__)
+        result["errors"].append(f"{REPAIRED_TABLE}: {e.__class__.__name__}")
     _create_missing_indexes(engine, result)
 
     previous = get_schema_version(engine)
@@ -217,7 +267,8 @@ def run_migrations(engine: Optional[Engine] = None) -> dict:
         _set_meta(engine, "migrated_at", datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
     result["version"] = version
 
-    changes = result["created_tables"] or result["added_columns"] or result["created_indexes"] or result["steps"]
+    changes = (result["created_tables"] or result["added_columns"] or result["created_indexes"]
+               or result["repaired_tables"] or result["steps"])
     if changes or version != previous:
         logger.info(
             "Schema v%s (was %s): %d table(s), %d column(s), %d index(es) added.",

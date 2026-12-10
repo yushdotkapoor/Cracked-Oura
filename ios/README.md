@@ -62,6 +62,12 @@ looking for curl headers, the fix is:
 
 Build products go to `ios/RingCore/.build/`, which must stay untracked.
 
+The J test build's configuration (`RING_J_TEST`; `docs/ring-device-tests.md`)
+leaves out the wizard, the sync and every command outside the J set. Its tests
+are `Tests/RingCoreJTests`, in their own build directory:
+
+    RING_J_TEST=1 swift test --scratch-path .build-jtest
+
 `CodecWireCrossCheckTests` feeds Swift-encoded batches to the server's own
 parser (`backend/src/ring/wire.py`) through
 `ios/RingCore/Tests/CrossCheck/wire_crosscheck.py`. It needs the backend's

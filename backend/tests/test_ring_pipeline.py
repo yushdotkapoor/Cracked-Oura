@@ -1946,6 +1946,62 @@ def test_a_record_that_decodes_again_loses_its_error_row(env, monkeypatch):
     ring.check()
 
 
+def test_an_incremental_run_dates_only_the_error_rows_it_changed(env, monkeypatch):
+    """Final audit gap-g2-1: step 6's sweep of error rows dated every one of them on every run. An incremental run
+    now dates only records whose result it changed; a full run still dates them all."""
+    ring = Ring(WEEKS_CUT)
+    bad = wrec(ms(2026, 2, 3, 3, 15) - WEEKS_CUT, layouts.TAG_SLEEP_TEMPERATURE, b"\x01\x02\x03")
+    ring.upload(ordered(weeks_records(WEEKS_CUT + 10 * MIN, ms(2026, 2, 4)) + [bad]), received_ms=ms(2026, 2, 4, 0, 5))
+    ring.run()
+    bad_id = rows("SELECT id FROM ring_record WHERE body = ?", (bad.body,))[0][0]
+    swept = []
+    real = pipeline._Run.dated_inside
+    monkeypatch.setattr(pipeline._Run, "dated_inside", lambda self, rec: swept.append(rec.id) or real(self, rec))
+    ring.upload(ordered(weeks_records(ms(2026, 2, 4) + 10 * MIN, ms(2026, 2, 5))), received_ms=ms(2026, 2, 5, 0, 5))
+    assert not ring.run().full and swept == []
+    with tx() as c:
+        store.request_redecode(c, ring.id, WEEKS_CUT)
+    assert ring.run().full and swept == [bad_id]
+    assert rows("SELECT record_id FROM ring_decode_error") == [(bad_id,)]
+    ring.check()
+
+
+def test_an_incremental_run_drops_the_error_row_of_a_record_it_re_dates_before_the_cutover(env):
+    """WP-S1 review minor 1: the incremental sweep is the only step that removes this row, since no chunk loads a
+    record dated before the cutover. An inserted anchor moves a corrupt record from cutover+1 min to cutover-3.8 min."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    bad = wrec(116 * MIN + 12_000, layouts.TAG_TEMPERATURE, b"\x01")     # ring 1 h 56.2 min
+    ring.upload([anchor(0, cut - 2 * HOUR), bad, anchor(4 * HOUR, cut + 2 * HOUR + 10 * MIN)],
+                received_ms=cut + 2 * HOUR + 11 * MIN)
+    ring.run()                                                         # 25/24 of the counter: cut + 1.04 min
+    bad_id = rows("SELECT id FROM ring_record WHERE body = ?", (bad.body,))[0][0]
+    assert rows("SELECT record_id FROM ring_decode_error") == [(bad_id,)]
+    assert state(ring.id)["outside_interval_records"] == 1          # the anchor at ring 0
+    ring.check()
+    ring.upload([anchor(2 * HOUR, cut)], received_ms=cut + 2 * HOUR + 12 * MIN)
+    report = ring.run()                                                # 1:1 up to the new anchor: cut - 3.8 min
+    assert not report.full and state(ring.id)["outside_interval_records"] == 2
+    assert rows("SELECT record_id FROM ring_decode_error") == []
+    ring.check()
+
+
+@pytest.mark.parametrize("start, chunks", [
+    (ms(2026, 2, 9, 4, 40), 3),                     # exactly 20 minutes: a session, and rule (b) reaches chunk 1
+    (ms(2026, 2, 9, 4, 40, 0, 100_000), 2),         # 19 min 59.9 s: no session, and rule (b) does not count it
+])
+def test_rule_b_counts_a_window_of_exactly_twenty_minutes(env, start, chunks):
+    """Final audit gap-g2-5: amendment 17 F-2 rule (b)'s lower bound, at 20 minutes and 0.1 s under it."""
+    ring = Ring(WEEKS_CUT)
+    record = ms(2026, 2, 7, 23, 59)
+    records = anchors_every(WEEKS_CUT, WEEKS_CUT + 10 * MIN, ms(2026, 2, 7, 23, 50))
+    records.append(bedtime(WEEKS_CUT, record, start, ms(2026, 2, 9, 5)))
+    ring.upload(ordered(records), received_ms=record + 6 * MIN)
+    assert ring.run().chunks_written == chunks
+    ring.check()
+    assert len(ring.sessions()) == (1 if chunks == 3 else 0)
+
+
 @pytest.mark.parametrize("change", ["later_cutover", "end"])
 def test_an_error_row_goes_when_its_record_leaves_the_interval(env, change):
     """Review r3 minor 4: the error rows are those of corrupt records dated inside the interval, as a decode from
@@ -2087,6 +2143,140 @@ def test_the_decode_loop_decodes_skips_a_tick_under_the_lock_and_stops_when_canc
     assert calls and {ring_id for ring_id, _ in calls} == {ring.id}
     assert threading.main_thread() not in {thread for _, thread in calls}     # never on the event loop
     ring.check()
+
+
+def test_a_role_written_while_the_loop_runs_is_decoded_within_two_ticks(env, monkeypatch):
+    """Final audit M2: a server started without a marker decodes nothing; `init-role` written while it runs takes
+    effect by the second tick after it, with no restart."""
+    import functools
+
+    from backend.src.api import main as api_main
+    ring = weeks_ring(3)
+    env.set_role(None)
+    monkeypatch.setattr(pipeline, "decode_loop", functools.partial(pipeline.decode_loop, interval_s=0.02,
+                                                                   now_ms=lambda: ring.now + 1000))
+    ticks = []
+    read_role = pipeline.role.read_role
+    monkeypatch.setattr(pipeline.role, "read_role", lambda: ticks.append(1) or read_role())
+
+    async def until(condition):
+        for _ in range(1000):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    async def main():
+        async with api_main.lifespan(api_main.app):
+            await until(lambda: len(ticks) >= 3)
+            assert (state(ring.id)["pending"], state(ring.id)["last_batch_pk"]) == (1, 0)
+            env.set_role("live")
+            written = len(ticks)
+            await until(lambda: len(ticks) >= written + 2)    # the second tick starts after the first one's run
+            assert state(ring.id)["pending"] == 0
+
+    asyncio.run(main())
+    assert len(ring.temperature()) == 3 * 24 - 1
+
+
+def test_a_bad_marker_is_logged_once_per_change_not_on_every_tick(env, monkeypatch, caplog):
+    """WP-S1 review nit 2: the loop reads the marker on every tick (2,880 a day). A marker that stays malformed warns
+    once in 10 ticks; a different problem warns once more, and the recovery is logged once."""
+    import logging
+
+    from conftest import plant_special_file
+    ticks = []
+    read_role = pipeline.role.read_role
+    monkeypatch.setattr(pipeline.role, "read_role", lambda: ticks.append(1) or read_role())
+
+    async def ten_ticks():
+        ticks.clear()
+        loop = asyncio.create_task(pipeline.decode_loop(interval_s=0.001))
+        while len(ticks) < 10:
+            await asyncio.sleep(0.001)
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    def logged():
+        return [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "RingRole"]
+
+    env.set_role("LIVE")
+    with caplog.at_level(logging.INFO, logger="RingRole"):
+        asyncio.run(ten_ticks())
+        assert logged() == [("WARNING", "The instance role marker is malformed; treated as no marker.")]
+        env.set_role(None)
+        plant_special_file(os.path.join(env.data_dir, pipeline.role.MARKER_NAME), "dangling")
+        asyncio.run(ten_ticks())
+        env.set_role(None)
+        env.set_role("live")
+        asyncio.run(ten_ticks())
+        asyncio.run(ten_ticks())
+    assert logged() == [
+        ("WARNING", "The instance role marker is malformed; treated as no marker."),
+        ("WARNING", "The instance role marker could not be read (OSError); treated as no marker."),
+        ("INFO", "The instance role marker is now live."),
+    ]
+
+
+def test_an_anchor_at_an_absurd_ring_ms_leaves_its_window_undated(env):
+    """Final audit server-decode-2: an R anchor at ring_ms 10^15 dates a 0x76 next to it, but the window's bounds
+    convert to before year 1. The window is undated (counted), no run raises, and later data and a re-decode are
+    decoded as usual."""
+    cut = ms(2026, 9, 1, 12)
+    origin = cut - 10 * DAY
+    ring = Ring(cut)
+    ring.upload(ordered(anchors_every(origin, cut, cut + 2 * HOUR) + [sleep_temp(origin, cut + 30 * MIN)]),
+                received_ms=cut + 2 * HOUR + MIN)
+    ring.run()
+    big, t = 10 ** 15, cut + 3 * HOUR
+    ring.upload([anchor(big, t), wrec(big + 1000, layouts.TAG_BEDTIME,
+                                      layouts.encode_bedtime(1_000_000, 1_000_000 + 7 * 36_000))], received_ms=t + MIN)
+    ring.run()
+    s = state(ring.id)
+    assert (s["last_error"], s["fail_count"], s["pending"], s["undated_windows"]) == (None, 0, 0, 1)
+    ring.upload(ordered(anchors_every(origin, cut + 4 * HOUR, cut + 6 * HOUR) + [sleep_temp(origin, cut + 5 * HOUR)]),
+                received_ms=cut + 6 * HOUR + MIN)
+    ring.run()
+    assert len(ring.temperature()) == 2
+    with tx() as c:
+        store.request_redecode(c, ring.id, cut)
+    ring.run()
+    assert (state(ring.id)["last_error"], len(ring.temperature())) == (None, 2)
+    ring.check()
+
+
+@pytest.mark.parametrize("far", ["ring_ms", "unix_ms"])
+def test_a_far_future_phone_anchor_leaves_records_undated(env, far):
+    """Final audit critic-far-future-record-cursor-2, server half: a FINAL phone anchor taken from a corrupt record
+    (ring_ms 2^53 - 1) dates the true records of a later replay to before year 1; one with a far-future unix_ms dates
+    nothing. Those records stay undated, no run raises, and a true anchor afterwards decodes as usual."""
+    top = 2 ** 53 - 1
+    cut = ms(2026, 9, 1, 12)
+    origin = cut - 10 * DAY
+    ring = Ring(cut)
+    t1 = cut + 2 * HOUR
+    w = t1 - 40 * MIN - origin
+    c = top if far == "ring_ms" else w
+    ring.upload([sleep_temp(origin, origin + c, (36.4,))], received_ms=t1)
+    ring.upload([], received_ms=t1 + 1000, phone_anchor=(c, t1) if far == "ring_ms" else (c, top))
+    ring.run(t1 + MIN)
+    t2 = cut + 8 * HOUR + 30 * MIN
+    ring.upload([sleep_temp(origin, origin + w, (36.4,))]
+                + [sleep_temp(origin, t1 + k * 30 * MIN, (36.0 + k / 100,)) for k in range(13)], received_ms=t2)
+    ring.run(t2 + MIN)
+    s = state(ring.id)
+    assert (s["last_error"], s["fail_count"], s["pending"]) == (None, 0, 0)
+    assert (s["undated_records"], len(ring.temperature())) == (14, 1 if far == "ring_ms" else 0)
+    t3 = cut + 10 * HOUR
+    ring.upload([sleep_temp(origin, t3 - 10 * MIN, (36.9,))], received_ms=t3)
+    ring.upload([], received_ms=t3 + 1000, phone_anchor=(t3 - 10 * MIN - origin, t3 - 10 * MIN))
+    ring.run(t3 + MIN)
+    s = state(ring.id)
+    # ring_ms: the replay's oldest record stays undated, as a10's rule 3 leaves it to the poisoned segment alone
+    assert (s["last_error"], s["undated_records"], len(ring.temperature())) == (
+        (None, 1, 14) if far == "ring_ms" else (None, 0, 15))
+    ring.check(t3 + MIN)
 
 
 @pytest.mark.parametrize("zones", [("Etc/GMT+12", -43200, "Pacific/Kiritimati", 50400),

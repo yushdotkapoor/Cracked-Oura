@@ -20,13 +20,14 @@ final class SimulatorSecurityTests: XCTestCase {
     private static let service = "simulator-security-tests"
     private static let label = "simulator-security-tests.identity"
 
-    // What an earlier run that crashed left behind would fail the adds below.
+    // What an earlier run that crashed left behind would fail the adds below. Best effort: without the
+    // Keychain entitlement (-34018) the round trip says so itself, and the trust test needs no Keychain.
     override func setUpWithError() throws {
         try super.setUpWithError()
-        for account in try SecItemAccountListing().accounts(service: Self.service) {
-            try SecItemBackend().delete(service: Self.service, account: account)
+        for account in (try? SecItemAccountListing().accounts(service: Self.service)) ?? [] {
+            try? SecItemBackend().delete(service: Self.service, account: account)
         }
-        try SecIdentityKeychain().delete(label: Self.label)
+        try? SecIdentityKeychain().delete(label: Self.label)
     }
 
     func testTheKeychainRoundTrip() throws {

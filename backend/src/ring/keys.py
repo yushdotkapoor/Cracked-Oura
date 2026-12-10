@@ -24,21 +24,20 @@ another. Reads need no lock, because a write replaces the file in one step.
 
 A file with an unexpected shape fails closed: every function raises KeyFileError, and no write
 replaces it (the owner repairs or removes it by hand). This module does not use the database and
-does not check the instance role; the callers do (service for the HTTP endpoints, the CLI).
+does not check the instance role; service does for the HTTP endpoints. The CLI's key commands do not
+check it either (final audit gap-g1-3).
 
 The data directory is the one holding the database this process opened (`database.BASE_DIR`), like
 the role marker and ring_devices.json.
 """
 from __future__ import annotations
 
-import errno
 import hashlib
 import hmac
 import json
 import logging
 import os
 import re
-import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -224,37 +223,8 @@ def _stat_key(path: Path, st: os.stat_result) -> tuple:
     return (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _read_bytes(path: Path) -> bytes:
-    """
-    The bytes of ring_keys.json, opened without following a symbolic link (a link raises OSError) and
-    without waiting on a FIFO; anything but a regular file raises OSError. A file whose mode allows more
-    than 0600 (group or other bits, execute, set-id) is narrowed to 0600 through the open descriptor
-    before it is read, and that is logged with the old mode only.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(errno.EISDIR, "a directory")
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file")
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & ~0o600:
-            try:
-                os.fchmod(fd, 0o600)
-                logger.warning("%s had mode %o, open to more than its owner; it is now 0600.", path, mode)
-            except OSError as e:
-                logger.warning("%s has mode %o, open to more than its owner, and could not be made 0600 (%s).",
-                               path, mode, e.__class__.__name__)
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-    finally:
-        os.close(fd)
+# ring_keys.json is read like ring_devices.json: no symbolic link, no FIFO, narrowed to 0600 (devices.read_private).
+_read_bytes = devices.read_private
 
 
 def _parse_bytes(raw: bytes, path: Path) -> Dict[str, Any]:

@@ -487,6 +487,27 @@ ios/App/Sources/UI/OuraRingApp.swift:12:5: error: cannot find 'RingCore' in scop
         for word in ["Ring", "Example.Co.Ring;", "Co"]:  # "Co": too short alone
             self.assertNotIn(word, got)
         self.assertNotIn("dev", words("CRACKED_OURA_BUNDLE_ID = dev.ExampleCo.ring\n"))
+        # A step name's words stay readable (the J build's step and bundle id suffix).
+        got = mac_summary.local_words(
+            self.local_repo("CRACKED_OURA_BUNDLE_ID = com.ExampleCo.jtest\n"),
+            ["xcode-sim-jtest"],
+        )
+        self.assertIn("ExampleCo", got)
+        self.assertNotIn("jtest", got)
+        # Ordinary words of project.yml's comments and sentences ("your home network",
+        # "The team and ...") are no project words: such a company label stays redacted.
+        local = "CRACKED_OURA_BUNDLE_ID = com.Home.Ring\nX = com.Team.Ring\n"
+        got = words(local)
+        for word in ["com.Home.Ring", "Home", "com.Team.Ring", "Team"]:
+            self.assertIn(word, got)
+        self.assertNotIn("Ring", got)
+        redact = mac_summary.Redactor(REPO, HOME, sorted(got, key=len, reverse=True))
+        self.assertEqual(
+            redact(
+                "error: No profiles for 'com.Home.Ring' (Home, OuraRing) were found"
+            ),
+            "error: No profiles for '<redacted>' (<redacted>, OuraRing) were found",
+        )
         # A value the project shows anyway, and the placeholder, stay.
         got = words(
             "CODE_SIGN_STYLE = Automatic\n"
@@ -865,14 +886,20 @@ class MacCheckRunTests(unittest.TestCase):
         return run, steps, summary, read(env["STUB_LOG"])
 
     def test_a_bare_run_under_set_u_passes(self):
-        run, steps, summary, _ = self.run_check(STUB_SIM="1")
+        run, steps, summary, calls = self.run_check(STUB_SIM="1")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("unbound", run.stderr)
         self.assertEqual(
             [name for name, row in steps.items() if row[0] != "0"],
             ["xcode-device", "sim-run", "xcode-sim-test"],
         )
-        self.assertIn("0 of 9 steps failed.", summary)
+        self.assertIn("| xcode-sim-jtest | 0 | 0 | xcode-sim-jtest.log |", summary)
+        self.assertIn(
+            "-scheme OuraRing (J test) -configuration Debug -destination generic/platform=iOS "
+            "Simulator CODE_SIGNING_ALLOWED=NO build\n",
+            calls,
+        )
+        self.assertIn("0 of 10 steps failed.", summary)
         self.assertIn("; 0 failed steps)", run.stdout)
 
     def test_a_step_asked_for_that_cannot_run_fails_the_run(self):
@@ -885,6 +912,7 @@ class MacCheckRunTests(unittest.TestCase):
             "xcode-sim-release",
             "xcode-sim-fakes",
             "xcode-sim-tests",
+            "xcode-sim-jtest",
             "xcode-sim-test",
         ]:
             self.assertEqual(
@@ -892,7 +920,7 @@ class MacCheckRunTests(unittest.TestCase):
             )
         self.assertEqual(steps["xcode-device"][0], "unable")
         self.assertEqual(steps["sim-run"][0], "skipped")  # xcode-sim-fakes says why
-        self.assertIn("6 of 11 steps failed (6 unable to run here).", summary)
+        self.assertIn("7 of 12 steps failed (7 unable to run here).", summary)
 
     def test_the_simulator_steps(self):
         run, steps, _, _ = self.run_check("--sim-run", "--sim-test")

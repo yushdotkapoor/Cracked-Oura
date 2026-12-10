@@ -84,6 +84,47 @@ final class CodecAllowlistTests: XCTestCase {
         }
     }
 
+    /// The live table, pinned against the J test build (RING_J_TEST has its own table, RingCoreJTests): of
+    /// everything the live encoder produces (every command; every value of a one-byte parameter, edge values
+    /// of the others), exactly these frames pass, in each context. The switch has no default, so a new
+    /// command does not compile here until it is listed.
+    func testTheLiveTableIsUnchanged() {
+        var acked = Self.readyWizard()
+        acked.installState = .acked
+        let block = [UInt8](repeating: 0x5a, count: 16)
+        let bytes = (0 ... 255).map { UInt8($0) }
+        func values(like command: Command) -> [Command] {
+            switch command {
+            case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn:
+                return [command]
+            case .featureStatus: return bytes.map { .featureStatus(feature: $0) }
+            case .capabilities: return bytes.map { .capabilities(page: $0) }
+            case .authenticate:
+                return [.authenticate(block: block), .authenticate(block: Array(block.dropLast())), .authenticate(block: block + [0])]
+            case .installKey: return [.installKey(Self.key), .installKey(Array(Self.key.dropLast())), .installKey(block)]
+            case .setClock: return [.setClock(unixSeconds: 1798761600, tzByte: 0), .setClock(unixSeconds: .max, tzByte: 0xff)]
+            case .fetch: return [.fetch(startMs: 0), .fetch(startMs: .max)]
+            }
+        }
+        let one: [Command] = [.firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
+                              .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
+                              .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0)]
+        let every = one.flatMap(values(like:))
+        let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
+                      "2f022002", "2f020100", "2f020101", "120980ec366b0000000000", "1209ffffffffffffffffff",
+                      "2f0c410000000000000000000010", "2f0c4100ffffffffffffffff0010"]
+        let authenticate = "2f112d" + hexString(block)
+        let install = "2410" + hexString(Self.key)
+        let expected: [(SendContext, Set<String>)] = [
+            (Self.sync, Set(always + [authenticate])),
+            (Self.pairing(), Set(always + [install, "2f020301"])),
+            (Self.pairing(acked), Set(always + [authenticate, install, "2f020301"])),
+        ]
+        for (context, frames) in expected {
+            XCTAssertEqual(Set(every.map { $0.encoded() }.filter { allowed($0, context) }.map(hexString)), frames)
+        }
+    }
+
     func testEveryCommandEncodingIsAcceptedWhereItIsUsed() {
         var acked = Self.readyWizard()
         acked.installState = .acked
