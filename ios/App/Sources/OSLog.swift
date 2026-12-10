@@ -100,7 +100,8 @@
 // more is searched too, as eight full words hold 16 bytes as a key written so does. The rest it judges
 // a piece at a time: the scheme and host parted at `:` `/` `.` `[` `]` `@`, the path at `/` (a key that
 // is a piece of its own, a host label of 32 hex digits, the user part). The query and fragment are
-// judged as any text only (`?key=<key>`).
+// judged as any text only (`?key=<key>`), and so is a URL that starts inside what an earlier URL's own
+// judging replaced.
 //
 // Known to pass: linked groups that hold less than 16 bytes, are not a frame and have no 16 hex digits in
 // a row (`24 10`, fifteen one-digit numbers); groups separated by letters, or by four or more characters
@@ -247,7 +248,9 @@ public enum LogScrubber {
                 next += 1
             }
             ranges += found
-            index = max(index + 1, url.path)
+            // On past what it found: a URL that starts inside a key already found is judged as any text, so
+            // that the rest of a long chain of groups (`a://b a://b ...`) is not scanned again for each URL.
+            index = found.reduce(max(index + 1, url.path)) { max($0, $1.upperBound) }
         }
         ranges += whole[next...]
         // Ranges that overlap are replaced as one.

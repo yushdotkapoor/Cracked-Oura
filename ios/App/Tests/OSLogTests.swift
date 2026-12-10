@@ -1457,7 +1457,10 @@ final class OSLogTests: XCTestCase {
                      #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#,
                      #"gh\/"#, "gh%2f", "abcdefghijklmnopqrstuvw-", "abcdefGhijklmnopqrStuw ",
                      // Round 5: a `J` glued inside a run is no frame start, and must not undo the memo.
-                     "TXJGLLLLLLLLLLLLLLLLL-"]
+                     "TXJGLLLLLLLLLLLLLLLLL-",
+                     // Each URL here starts inside one chain of groups that runs to the end of the line; judging
+                     // every URL anew scanned the rest of the chain again (40 KB of `a://b ` took 616 ms -O).
+                     "a://b ", "ab://c?", "a:// "]
         for unit in units {
             // The small size first: a quadratic scrub fails there within a second or so instead of holding
             // the run for minutes on the large one.
