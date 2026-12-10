@@ -219,6 +219,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case replyWith([[UInt8]])
         /// `live` frames, one every `everyMs`, and never 0x29.
         case trickle(live: Int, everyMs: UInt64)
+        /// These frames, then 0x29, in the same moment.
+        case releasing([[UInt8]])
     }
     enum FetchMode: Equatable {
         case normal
@@ -519,6 +521,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
             switch flushMode {
             case .reply(let live):
                 deliver([[UInt8]](repeating: [0x46, 0x02, 0x01, 0x02], count: live) + [[0x29, 0x01, 0x00]])
+            case .releasing(let frames):
+                deliver(frames + [[0x29, 0x01, 0x00]])
             case .silence:
                 break
             case .chatter:

@@ -60,6 +60,7 @@ final class DrainModelTests: XCTestCase {
         ring.add(rng.chance(20) ? 0 : rng.int(1 ... 200))
 
         var sealedTimes: [UInt32: Int] = [:]
+        var sealedCopies = Set<[UInt64]>()   // (uid, ring_ms) of every record sealed
         var rebooted = false
         var sessionNumber = 0
 
@@ -75,6 +76,7 @@ final class DrainModelTests: XCTestCase {
 
             // One fault for this session, or none.
             var fault = "none"
+            var transitCopy = false
             let fetchesSoFar = ring.fetchStarts.count
             switch rng.int(0 ... 19) {
             case 0: fault = "drop after a write"; ring.dropAfterWrite = ring.writeCalls + rng.int(1 ... 12)
@@ -101,6 +103,25 @@ final class DrainModelTests: XCTestCase {
             case 10: fault = "connect"; ring.connectMode = [.fail, .hang, .late(ms: 40_000)][rng.int(0 ... 2)]
             case 11 where rng.chance(20): fault = "wrong key"; ring.authMode = .result(0x01)
             case 12 where rng.chance(30): fault = "gate"; w.enterPairing()
+            case 13:
+                // WP-D: the first or last record of one fetch far ahead in transit: under 180 days (accepted,
+                // then not found again), over them (skipped, then read again), or at 2^53 - 1.
+                let shift: UInt64 = [10_000_000_000, 200 * 86_400_000, 0][rng.int(0 ... 2)]
+                let first = rng.chance(30)
+                let n = fetchesSoFar + rng.int(1 ... 4)
+                fault = "fetch \(n - fetchesSoFar): \(first ? "first" : "last") record +\(shift)"
+                transitCopy = true
+                ring.fetchMode = { k, start in
+                    var recs = ring.selected(from: start)
+                    guard k == n, !recs.isEmpty else { return .normal }
+                    let i = first ? 0 : recs.count - 1
+                    let r = recs[i]
+                    let top: UInt64 = (1 << 53) - 1
+                    recs[i] = SimRing.Stored(ringMs: shift == 0 ? top : min(r.ringMs + shift, top), tag: r.tag, uid: r.uid, body: r.body)
+                    let c = recs.count
+                    let summary: [UInt8] = [0x2f, 0x0a, 0x42, UInt8(c & 0xff), UInt8(c >> 8 & 0xff), 100, 0, 0, 0, 0, 0x00, 0x00]
+                    return .notifications(SimRing.chunks(recs, size: ring.chunkBytes) + [summary])
+                }
             default: break
             }
 
@@ -136,12 +157,16 @@ final class DrainModelTests: XCTestCase {
             XCTAssertLessThanOrEqual(w.rebases(in: lines), 1, context)
             let replayed = replayingBefore || lines.contains { $0.contains("drain: rebase:") || $0.contains("cursor reset") }
             let batches = w.batches(since: sealedBefore)
-            var inSession = Set<UInt32>()
+            // Fault 13 only, by identity: a copy damaged in transit differs from its record in ring_ms only.
+            var inSession = Set<[UInt64]>()
             for record in batches.flatMap(\.records) {
                 let uid = SimRing.uid(ofBody: record.body)
-                XCTAssertTrue(inSession.insert(uid).inserted, "a record sealed twice in one session: \(context)")
-                if sealedTimes[uid] != nil && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
+                let copy = [UInt64(uid), record.ringMs]
+                XCTAssertTrue(inSession.insert(transitCopy ? copy : [UInt64(uid)]).inserted, "a record sealed twice in one session: \(context)")
+                let again = transitCopy ? sealedCopies.contains(copy) : sealedTimes[uid] != nil
+                if again && !replayed { XCTFail("record \(uid) sealed again outside a replay: \(context)") }
                 sealedTimes[uid, default: 0] += 1
+                sealedCopies.insert(copy)
             }
             if case .skipped(let reason) = outcome {
                 // The gate's refusal makes no call (amendment 17 G-5 rule 1); a START row's skip one disconnect.

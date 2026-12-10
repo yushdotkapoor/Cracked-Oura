@@ -21,10 +21,19 @@ public struct RingRecord: Equatable, Sendable {
 public struct FetchParse: Sendable {
     public var records: [RingRecord]
     public var damaged: Bool
+    /// Records left out of `records`, in delivery order: each was more than 180 days above every ring_ms the
+    /// fetch delivered before it, or is a delta from such a record. Such
+    /// a jump no longer damages the fetch (critic-far-future-record-cursor-1): one stored on the ring would
+    /// otherwise damage every fetch from that cursor for good.
+    public var skipped: [RingRecord]
+    /// For each record of `skipped`, how many of `records` were delivered before it.
+    public var skippedAt: [Int]
 
-    public init(records: [RingRecord], damaged: Bool) {
+    public init(records: [RingRecord], damaged: Bool, skipped: [RingRecord] = [], skippedAt: [Int] = []) {
         self.records = records
         self.damaged = damaged
+        self.skipped = skipped
+        self.skippedAt = skippedAt
     }
 }
 
@@ -39,7 +48,8 @@ public struct EnvelopeParser {
     static let deltaLimit: UInt64 = 100_000_000
     /// No `ringMs`, and no sum, may reach 2^53 (G2 rule 6).
     static let ringMsLimit: UInt64 = 1 << 53
-    /// A record more than 180 days above the one delivered before it in the same fetch is damage (G2 rule 6).
+    /// A record more than 180 days above every ring_ms delivered before it in the same fetch is skipped (G2
+    /// rule 6, changed by WP-D from damage to a skip).
     static let maxForwardJumpMs: UInt64 = 15_552_000_000
     static let chunkSubTag: UInt8 = 0x43
     static let minTag: UInt8 = 0x41
@@ -48,6 +58,9 @@ public struct EnvelopeParser {
     private var expected: Int?                 // the length of the envelope being filled
     private var envelope: [UInt8] = []
     private var records: [RingRecord] = []
+    private var skipped: [RingRecord] = []
+    private var skippedAt: [Int] = []
+    private var highestMs: UInt64?             // skipped ones included; a max, so only a far-past FIRST record can hide the next envelope
     private var damaged = false
 
     public init() {}
@@ -87,7 +100,7 @@ public struct EnvelopeParser {
     /// Ends the fetch. A partial length prefix or a partial envelope left in the joiner makes it damaged.
     public mutating func finish() -> FetchParse {
         if !lengthBytes.isEmpty || expected != nil { damaged = true }
-        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false)
+        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false, skipped: skipped, skippedAt: skippedAt)
     }
 
     /// Records follow each other as `ctl | tag | ext_len | ext bytes`; the ext bytes are a LEB128 varint of
@@ -95,6 +108,7 @@ public struct EnvelopeParser {
     private mutating func parseEnvelope() {
         var index = 0
         var previousInEnvelope: UInt64?
+        var previousSkipped = false
         while envelope.count - index >= 3 {
             let ctl = envelope[index]
             let tag = envelope[index + 1]
@@ -108,20 +122,31 @@ public struct EnvelopeParser {
                 return
             }
             var ringMs = value
+            var skip = false
             if let previous = previousInEnvelope, value < Self.deltaLimit {
-                ringMs = previous + value   // both below 2^53, so this cannot overflow
-                guard ringMs < Self.ringMsLimit else {
+                ringMs = previous + value   // far below 2^64: below 2^53 plus 10^8 for each record before it
+                skip = previousSkipped   // a delta from a skipped record shares its corrupt base
+                // Past 2^53 is damage, unless it continues a skipped chain: a stored base near 2^53 would
+                // damage every fetch while it stays in the buffer (round 3 item 12).
+                guard ringMs < Self.ringMsLimit || skip else {
                     damaged = true
                     return
                 }
             }
-            if let last = records.last, ringMs > last.ringMs, ringMs - last.ringMs > Self.maxForwardJumpMs {
-                damaged = true
-                return
+            // The first record of a fetch is checked against nothing: a fetch with no marker starts at 0 today.
+            // WP-R requirement: a fetch with no marker that starts above 0 seeds `highestMs` with its start; never
+            // with start 0, or a re-read from 0 skips the first record of every ring counting past 180 days.
+            if let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
+            let record = RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(envelope[(extStart + used) ..< extEnd]))
+            if skip {
+                skipped.append(record)
+                skippedAt.append(records.count)
+            } else {
+                records.append(record)
             }
-            records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl,
-                                      body: Array(envelope[(extStart + used) ..< extEnd])))
+            highestMs = max(highestMs ?? 0, ringMs)
             previousInEnvelope = ringMs
+            previousSkipped = skip
             index = extEnd
         }
     }
