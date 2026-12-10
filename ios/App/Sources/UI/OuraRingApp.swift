@@ -33,8 +33,8 @@ struct OuraRingApp: App {
 
     #if DEBUG
     /// `-scriptedFakes` ("OuraRing (scripted fakes)" scheme): the scripted ring and server, in a new temporary
-    /// directory. This init runs before AppDelegate's launch, so `shared` is made here from these parts and
-    /// AppDelegate gets the same instance; `screens(services:)` stops the app if it is not.
+    /// directory. `shared` is made here from these parts and AppDelegate gets the same instance; if its launch
+    /// ran first, its parts closure stops the app before any live part is made, and so does `screens(services:)`.
     private static func scripted() -> AppScreens? {
         let clock = SimClock(nowMs: SystemClock().nowMs())
         let root = NSTemporaryDirectory() + "ouraring-scripted-" + UUID().uuidString.lowercased()

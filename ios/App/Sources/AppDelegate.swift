@@ -27,7 +27,10 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         do {
-            let services = try AppServices.shared { try Self.liveParts() }
+            let services = try AppServices.shared {
+                guard AppPartsChoice.from(CommandLine.arguments) == .live else { preconditionFailure("-scriptedFakes: OuraRingApp makes AppServices") }
+                return try Self.liveParts()
+            }
             self.services = services
             services.launch()
         } catch {

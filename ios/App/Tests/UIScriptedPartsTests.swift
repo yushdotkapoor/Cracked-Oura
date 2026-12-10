@@ -92,4 +92,41 @@ final class UIScriptedPartsTests: XCTestCase {
         running.cancel()
         await running.value
     }
+
+    /// Item 12c: under the argument the live parts (Keychain, Bluetooth, the app's directory) are never made,
+    /// whichever of OuraRingApp.init and AppDelegate's launch runs first. Both are UIKit-only and no seam
+    /// reaches them on Linux, so this reads their sources; `from` and the first-caller-wins `shared` have
+    /// runtime tests (above, and BackgroundLinksTests.testTheProcessHasOneSetOfServices).
+    func testUnderTheArgumentTheLivePartsAreNeverMade() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources")
+        guard let names = FileManager.default.enumerator(atPath: sources.path) else {
+            throw XCTSkip("the app's sources are not readable here: \(sources.path)")
+        }
+        var calls: [String: Int] = [:]
+        var text: [String: String] = [:]   // whitespace collapsed
+        for case let name as String in names where name.hasSuffix(".swift") {
+            let source = try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+            text[name] = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let count = source.components(separatedBy: "liveParts()").count - 1
+            if count > 0 { calls[name] = count }
+        }
+        XCTAssertEqual(calls, ["AppDelegate.swift": 2, "UI/OuraRingApp.swift": 1], "liveParts(): its definition and two calls")
+
+        // AppDelegate: the parts closure's first statement stops the app under the argument.
+        let delegate = text["AppDelegate.swift"] ?? ""
+        let closure = delegate.range(of: "AppServices.shared { ").map { String(delegate[$0.upperBound...]) } ?? ""
+        XCTAssertTrue(closure.hasPrefix("guard AppPartsChoice.from(CommandLine.arguments) == .live else { preconditionFailure("),
+                      String(closure.prefix(120)))
+        XCTAssertTrue(closure.contains("} return try Self.liveParts() }"), String(closure.prefix(200)))
+
+        // OuraRingApp: its call is in the `.live` case.
+        let app = text["UI/OuraRingApp.swift"] ?? ""
+        let live = app.range(of: "case .live:"), call = app.range(of: "AppDelegate.liveParts()"),
+            scripted = app.range(of: "case .scripted:")
+        XCTAssertTrue(live != nil && call != nil && scripted != nil)
+        if let live, let call, let scripted {
+            XCTAssertTrue(live.upperBound < call.lowerBound && call.upperBound < scripted.lowerBound)
+        }
+    }
 }
