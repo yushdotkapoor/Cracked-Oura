@@ -66,19 +66,22 @@ WITH reread AS (
   SELECT b.* FROM ring_upload_batch b
   WHERE b.final = 0 AND b.session_seq >= (SELECT MIN(z.session_seq) FROM ring_upload_batch z
                                           WHERE z.session_id = b.session_id AND z.final = 0 AND z.cursor_start_ms = 0)),
-parts AS (
+parts AS MATERIALIZED (
   SELECT b.id, b.session_id, b.record_count, b.new_count,
          SUM(b.record_count) OVER (PARTITION BY b.session_id ORDER BY b.session_seq) - b.record_count AS base,
          (SELECT MIN(r.seq) FROM ring_record r WHERE r.batch_pk = b.id) AS min_seq,
          (SELECT MAX(r.seq) FROM ring_record r WHERE r.batch_pk = b.id) AS max_seq
-  FROM reread b)
-SELECT substr(p.session_id, -4) AS sess, MIN(p.id) AS first_batch, SUM(p.record_count) AS recs, SUM(p.new_count) AS new,
-       SUM(p.record_count) - SUM(p.new_count) AS dups, MIN(p.base + p.min_seq) AS first_new_i,
-       SUM(p.record_count) - 1 - MAX(p.base + p.max_seq) AS tail_gap,
-       (SELECT COUNT(*) FROM ring_record r JOIN parts q ON q.id = r.batch_pk
-          WHERE q.session_id = p.session_id AND r.ring_ms < (SELECT MAX(x.max_ring_ms) FROM ring_upload_batch x
-                                                             WHERE x.id < MIN(p.id))) AS new_below_prev
-FROM parts p GROUP BY p.session_id HAVING SUM(p.new_count) < SUM(p.record_count) ORDER BY MIN(p.id);
+  FROM reread b),
+sess AS MATERIALIZED (
+  SELECT p.session_id, MIN(p.id) AS first_batch, SUM(p.record_count) AS recs, SUM(p.new_count) AS new,
+         MIN(p.base + p.min_seq) AS first_new_i, MAX(p.base + p.max_seq) AS last_new_i,
+         (SELECT MAX(x.max_ring_ms) FROM ring_upload_batch x WHERE x.id < MIN(p.id)) AS prev_max
+  FROM parts p GROUP BY p.session_id HAVING SUM(p.new_count) < SUM(p.record_count))
+SELECT substr(s.session_id, -4) AS sess, s.first_batch, s.recs, s.new, s.recs - s.new AS dups, s.first_new_i,
+       s.recs - 1 - s.last_new_i AS tail_gap,
+       (SELECT COUNT(*) FROM parts q JOIN ring_record r ON r.batch_pk = q.id
+          WHERE q.session_id = s.session_id AND r.ring_ms < s.prev_max) AS new_below_prev
+FROM sess s ORDER BY s.first_batch;
 
 -- M 8, sorted delivery per batch: duplicates and new rows in one batch, the new rows not one run at the end.
 .print '== Q8b gap pattern in batches with duplicates and new rows (M 8)'
@@ -96,15 +99,18 @@ ORDER BY b.id;
 -- Sources: phone anchors (FINAL batches) and own clock records (0x42 whose body[0..3] is the session's
 -- clock_set.unix_s, little-endian).
 .print '== Q8c unix_ms - ring_ms over time: anchors and own 0x42 records (reboots)'
+WITH x42 AS MATERIALIZED (SELECT id, batch_pk, ring_ms, hex(substr(body, 1, 4)) AS secs FROM ring_record WHERE tag = 0x42),
+c AS MATERIALIZED (
+  SELECT unix_s, substr(printf('%08X', unix_s), 7, 2) || substr(printf('%08X', unix_s), 5, 2) ||
+                 substr(printf('%08X', unix_s), 3, 2) || substr(printf('%08X', unix_s), 1, 2) AS secs
+  FROM (SELECT DISTINCT json_extract(header, '$.clock_set.unix_s') AS unix_s FROM ring_upload_batch
+        WHERE json_extract(header, '$.clock_set') IS NOT NULL))
 SELECT 'anchor' AS src, a.batch_pk AS batch, a.ring_ms, a.unix_ms, a.unix_ms - a.ring_ms AS offset_ms
 FROM ring_phone_anchor a
 UNION ALL
 SELECT '0x42', r.batch_pk, r.ring_ms, c.unix_s * 1000, c.unix_s * 1000 - r.ring_ms
-FROM ring_record r JOIN (SELECT DISTINCT json_extract(header, '$.clock_set.unix_s') AS unix_s FROM ring_upload_batch
-                         WHERE json_extract(header, '$.clock_set') IS NOT NULL) c
-  ON r.tag = 0x42 AND hex(substr(r.body, 1, 4)) = substr(printf('%08X', c.unix_s), 7, 2) ||
-     substr(printf('%08X', c.unix_s), 5, 2) || substr(printf('%08X', c.unix_s), 3, 2) || substr(printf('%08X', c.unix_s), 1, 2)
-ORDER BY 4;
+FROM x42 r JOIN c ON c.secs = r.secs
+ORDER BY 4, 2, 3;
 
 -- M 8, envelope half: a 0x42 body stored at two ring_ms. A 0x42 carries the seconds the phone sent, so its body
 -- is unique; two copies mean a reboot inside one envelope was read with rule 4 (a small absolute value taken as a
@@ -114,12 +120,15 @@ ORDER BY 4;
 SELECT COUNT(*) AS copies, group_concat(r.batch_pk || '@' || r.ring_ms, ' ') AS batch_at_ring_ms
 FROM ring_record r WHERE r.tag = 0x42 GROUP BY r.body HAVING COUNT(*) > 1 ORDER BY MIN(r.id);
 
--- The reset-day check (after R16): did the factory reset keep records of the old boot? Per session: ring_ms
--- descents between consecutive stored rows of one batch (a ring delivering old and new boot in storage order),
--- and rows more than 10 minutes above the session's own 0x42 (written at the session's start, so the newest
--- record: anything far above it is from an earlier boot, in any delivery order; needs M 10). Both 0 after R16:
--- nothing of the old boot came back.
-.print '== Q8f records of an earlier boot per session (after R16, and after a reboot)'
+-- The reset-day check, after R16: did the factory reset keep records of the old boot? Read R16's session (the last
+-- row before the next sync). new: the rows it stored; a freshly reset ring holds only the records written since
+-- the reset.
+-- descents: ring_ms falling between consecutive stored rows of one batch (old and new boot delivered in storage
+-- order in one fetch). above_own: rows more than 10 minutes above the session's own 0x42, which is written at the
+-- session's start and so is the newest record; NULL when own_ms is: the own 0x42 never came (a ring that does not
+-- log the clock command, or one that filters by ring_ms behind a kept buffer larger than one fetch), and then the
+-- check cannot pass. Only for R16: after a later reboot the old boot's rows are duplicates and are not stored.
+.print '== Q8f records of an earlier boot per session (the reset-day check, after R16)'
 WITH own AS (
   SELECT b.session_id, MIN(r.ring_ms) AS own_ms
   FROM ring_upload_batch b JOIN ring_record r ON r.tag = 0x42 AND r.batch_pk = b.id
@@ -134,29 +143,36 @@ SELECT substr(b.session_id, -4) AS sess, MIN(b.id) AS first_batch, SUM(b.new_cou
           JOIN ring_record p ON p.batch_pk = r.batch_pk AND p.seq = r.seq - 1
           WHERE x.session_id = b.session_id AND x.final = 0 AND r.ring_ms < p.ring_ms) AS descents,
        o.own_ms,
-       (SELECT COUNT(*) FROM ring_upload_batch x JOIN ring_record r ON r.batch_pk = x.id
-          WHERE x.session_id = b.session_id AND x.final = 0 AND r.ring_ms > o.own_ms + 600000) AS above_own
+       CASE WHEN o.own_ms IS NULL THEN NULL ELSE
+         (SELECT COUNT(*) FROM ring_upload_batch x JOIN ring_record r ON r.batch_pk = x.id
+            WHERE x.session_id = b.session_id AND x.final = 0 AND r.ring_ms > o.own_ms + 600000) END AS above_own
 FROM ring_upload_batch b LEFT JOIN own o ON o.session_id = b.session_id
 WHERE b.final = 0 GROUP BY b.session_id ORDER BY MIN(b.id);
 
 -- M 10: does every 12 09 come back as a 0x42? Per session: its clock_set, and the 0x42 with those seconds
 -- (searched in every batch: a 0x42 can arrive in a later session). body[8] is printed when the body has it.
 -- After a reboot on a filtering ring own_0x42 = 0 does not mean "the ring does not log the clock".
+-- The 0x42 rows are read once (ring_record has no index on tag), not once per session.
 .print '== Q10a own clock record per session (M 10)'
-SELECT substr(s.session_id, -4) AS sess, s.unix_s, s.at_ms,
-       (SELECT COUNT(*) FROM ring_record r WHERE r.tag = 0x42 AND hex(substr(r.body, 1, 4)) =
-          substr(printf('%08X', s.unix_s), 7, 2) || substr(printf('%08X', s.unix_s), 5, 2) ||
-          substr(printf('%08X', s.unix_s), 3, 2) || substr(printf('%08X', s.unix_s), 1, 2)) AS own_0x42,
-       (SELECT group_concat(r.batch_pk || '@' || r.ring_ms || ' len ' || length(r.body) ||
-                            CASE WHEN length(r.body) >= 9 THEN ' b8 ' || hex(substr(r.body, 9, 1)) ELSE '' END, '; ')
-          FROM ring_record r WHERE r.tag = 0x42 AND hex(substr(r.body, 1, 4)) =
-          substr(printf('%08X', s.unix_s), 7, 2) || substr(printf('%08X', s.unix_s), 5, 2) ||
-          substr(printf('%08X', s.unix_s), 3, 2) || substr(printf('%08X', s.unix_s), 1, 2)) AS where_
-FROM (SELECT session_id, MIN(id) AS first_id, json_extract(header, '$.clock_set.unix_s') AS unix_s,
-             json_extract(header, '$.clock_set.at_ms') AS at_ms
-      FROM ring_upload_batch WHERE json_extract(header, '$.clock_set') IS NOT NULL
-      GROUP BY session_id) s
-ORDER BY s.first_id;
+WITH x42 AS MATERIALIZED (
+  SELECT id, batch_pk, ring_ms, length(body) AS len, hex(substr(body, 1, 4)) AS secs,
+         CASE WHEN length(body) >= 9 THEN ' b8 ' || hex(substr(body, 9, 1)) ELSE '' END AS b8
+  FROM ring_record WHERE tag = 0x42),
+s AS (
+  SELECT session_id, MIN(id) AS first_id, json_extract(header, '$.clock_set.unix_s') AS unix_s,
+         json_extract(header, '$.clock_set.at_ms') AS at_ms
+  FROM ring_upload_batch WHERE json_extract(header, '$.clock_set') IS NOT NULL
+  GROUP BY session_id),
+k AS (
+  SELECT s.*, substr(printf('%08X', s.unix_s), 7, 2) || substr(printf('%08X', s.unix_s), 5, 2) ||
+              substr(printf('%08X', s.unix_s), 3, 2) || substr(printf('%08X', s.unix_s), 1, 2) AS secs
+  FROM s)
+SELECT substr(k.session_id, -4) AS sess, k.unix_s, k.at_ms,
+       (SELECT COUNT(*) FROM x42 WHERE x42.secs = k.secs) AS own_0x42,
+       (SELECT group_concat(v, '; ') FROM (SELECT x42.batch_pk || '@' || x42.ring_ms || ' len ' || x42.len || x42.b8 AS v
+                                          FROM x42 WHERE x42.secs = k.secs ORDER BY x42.id)) AS where_
+FROM k
+ORDER BY k.first_id;
 
 .print '== Q10b 0x42 and 0x85 per day of server receipt (M 10 density)'
 SELECT date(b.received_at_ms / 1000, 'unixepoch') AS day, printf('%02x', r.tag) AS tag, COUNT(*) AS n

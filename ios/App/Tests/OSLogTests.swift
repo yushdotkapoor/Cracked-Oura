@@ -1606,7 +1606,8 @@ final class OSLogTests: XCTestCase {
         // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
         // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
         XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
-                           "link cancelled after a skipped session", "gate set: 0 pending connects cancelled",
+                           "link cancelled after a skipped session", "skipped: no drain engine for this ring",
+                           "gate set: 0 pending connects cancelled",
                            "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02",
                            "fetch: back 100, result ff, n 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
                            "fetch: back none, result 00, n 65535, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
