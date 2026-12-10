@@ -487,6 +487,20 @@ ios/App/Sources/UI/OuraRingApp.swift:12:5: error: cannot find 'RingCore' in scop
         for word in ["Ring", "Example.Co.Ring;", "Co"]:  # "Co": too short alone
             self.assertNotIn(word, got)
         self.assertNotIn("dev", words("CRACKED_OURA_BUNDLE_ID = dev.ExampleCo.ring\n"))
+        # Ordinary words of project.yml's comments and sentences ("your home network",
+        # "The team and ...") are no project words: such a company label stays redacted.
+        local = "CRACKED_OURA_BUNDLE_ID = com.Home.Ring\nX = com.Team.Ring\n"
+        got = words(local)
+        for word in ["com.Home.Ring", "Home", "com.Team.Ring", "Team"]:
+            self.assertIn(word, got)
+        self.assertNotIn("Ring", got)
+        redact = mac_summary.Redactor(REPO, HOME, sorted(got, key=len, reverse=True))
+        self.assertEqual(
+            redact(
+                "error: No profiles for 'com.Home.Ring' (Home, OuraRing) were found"
+            ),
+            "error: No profiles for '<redacted>' (<redacted>, OuraRing) were found",
+        )
         # A value the project shows anyway, and the placeholder, stay.
         got = words(
             "CODE_SIGN_STYLE = Automatic\n"
