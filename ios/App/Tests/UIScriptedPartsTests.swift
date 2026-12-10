@@ -125,6 +125,32 @@ final class UIScriptedPartsTests: XCTestCase {
         XCTAssertEqual(events.all, [])
     }
 
+    /// Item 17's fix does not wedge the driver: after a cancelled first attempt, a second connects, gets its
+    /// events (ready, then the bond proof) and its writes reach the ring.
+    func testASecondConnectAfterACancelledOneWorks() throws {
+        guard SimExecutor.isAvailable else { throw XCTSkip("the simulation needs TaskExecutor (iOS 18, macOS 15)") }
+        let executor = SimExecutor(), clock = SimClock(nowMs: WizardWorld.start)
+        let ring = UIRing(clock: clock, serial: ScriptedFakes.serial)
+        let driver = ScriptedRingDriver(ring: ring, run: { body in executor.start { await body() } })
+        let events = CallList()
+        driver.setHandler { attempt, event in events.add("\(attempt) \(event)") }
+        driver.start(attempt: 1, peripheralId: nil)
+        executor.runUntilIdle()
+        driver.cancel()
+        driver.start(attempt: 2, peripheralId: nil)
+        executor.runUntilIdle()
+        let deadline = clock.nowMs() + 10 * ring.connectMs
+        while clock.advance(upTo: deadline) { executor.runUntilIdle() }
+        XCTAssertTrue(ring.connected, "the second connect connected the ring")
+        XCTAssertEqual(events.all.first.map { $0.hasPrefix("2 ready") }, true, "\(events.all)")
+        XCTAssertTrue(events.all.allSatisfy { $0.hasPrefix("2 ") }, "\(events.all)")
+        driver.write(attempt: 2, bytes: [0x2f, 0x01, 0x2b])
+        executor.runUntilIdle()
+        XCTAssertEqual(ring.writes.last, [0x2f, 0x01, 0x2b])
+        XCTAssertTrue(events.all.contains("2 wrote(nil)"), "\(events.all)")
+        driver.cancel()
+        executor.runUntilIdle()
+    }
     #endif
 
     /// Item 12c: under the argument the live parts (Keychain, Bluetooth, the app's directory) are never made,

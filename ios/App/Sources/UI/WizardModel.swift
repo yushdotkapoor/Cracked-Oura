@@ -320,8 +320,9 @@ public final class WizardModel: @unchecked Sendable {
 
     /// A button of a page `page` returned, as drawn (review item 15): it acts for that page only. An answer
     /// to a question no longer open does nothing (the adapter drops it by its id); any other button does
-    /// nothing once its page's epoch has moved on, and a Clear clears only the latch it was drawn with.
-    /// `text` is what the page's entry holds.
+    /// nothing once its page's epoch has moved on, or once the page the state makes now no longer offers it
+    /// (checked in the action's own claim: a latch set since takes Retry away without moving the epoch); a
+    /// Clear clears only the latch it was drawn with. `text` is what the page's entry holds.
     public func perform(_ button: WizardPage.Button, text: String = "") async {
         guard let mine = button.epoch else { return }
         switch button.action {
@@ -331,17 +332,17 @@ public final class WizardModel: @unchecked Sendable {
             let answer: OwnerAnswer = action == .yes ? .yes : action == .no ? .no : action == .submit ? .text(text) : .cancelled
             prompt.answer(questionId, answer)
         case .start:
-            await start(serial: text.trimmingCharacters(in: .whitespaces), epoch: mine)
+            await start(serial: text.trimmingCharacters(in: .whitespaces), epoch: mine, tapped: .start)
         case .retry:
             guard let serial = lock.withLock({ epoch == mine ? result?.serial : nil }) else { return }
-            await start(serial: serial, epoch: mine)
+            await start(serial: serial, epoch: mine, tapped: .retry)
         case .startOver:
             await startOver(epoch: mine)
         case .clearStop:
             await clearStop(epoch: mine, shown: button.latch)
         case .done:
             lock.withLock {
-                guard epoch == mine, !running else { return }
+                guard epoch == mine, offered(.done) else { return }
                 result = nil
                 epoch += 1
             }
@@ -361,14 +362,24 @@ public final class WizardModel: @unchecked Sendable {
 
     // MARK: Runs
 
+    /// Whether the page the model and the current state make offers `action`. With the lock held: like
+    /// `makeFlow`, it reads the state (the store never calls the model).
+    private func offered(_ action: WizardPage.Action) -> Bool {
+        guard !running else { return false }
+        guard let result else { return action == .start }
+        return Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: try? state.read(),
+                                startedOver: result.startedOver).actions.contains(action)
+    }
+
     /// One `run` for `serial`, unless one is in flight or, for an owner's action, its page's `epoch` has
-    /// moved on. Returns once it has returned and its page is up.
-    func start(serial: String, epoch from: Int? = nil) async {
+    /// moved on or the page no longer offers the `tapped` button. Returns once it has returned and its
+    /// page is up.
+    func start(serial: String, epoch from: Int? = nil, tapped: WizardPage.Action? = nil) async {
         guard ServerClient.isSerial(serial) else { return }
         var stale = false
         let leave: Leave? = lock.withLock {
             guard !running else { return nil }
-            guard from == nil || from == epoch else {
+            guard from == nil || from == epoch, tapped.map(offered) ?? true else {
                 stale = true
                 return nil
             }
@@ -429,7 +440,7 @@ public final class WizardModel: @unchecked Sendable {
     /// run waits for "Clear the stop" (run connects only once the latch is cleared).
     private func startOver(epoch mine: Int) async {
         let claim: (serial: String, flow: PairingFlow)? = lock.withLock {
-            guard !running, epoch == mine, let serial = result?.serial, let made = flow, made.serial == serial
+            guard !running, epoch == mine, offered(.startOver), let serial = result?.serial, let made = flow, made.serial == serial
             else { return nil }
             return (serial, made.made.flow)
         }

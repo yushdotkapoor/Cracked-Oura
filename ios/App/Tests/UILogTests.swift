@@ -60,8 +60,8 @@ final class UILogTests: XCTestCase {
         XCTAssertTrue(c.drive(until: { first.isSet }))
         _ = c.spawn { [model = c.model!, serial = c.serial] in await model.start(serial: serial, epoch: -1) }
         let direct = StateStore(files: c.files, directory: c.files.root, notifier: SilentNotifier())
-        let startOver = c.model.page.button(.startOver)   // as drawn; read 1 after it is Start over's own update
-        c.hooks.beforeRead(1) { try! direct.update { $0.wizard?.authOk = true } }
+        let startOver = c.model.page.button(.startOver)   // as drawn; then read 1: the claim's page check,
+        c.hooks.beforeRead(2) { try! direct.update { $0.wizard?.authOk = true } }   // read 2: Start over's own update
         XCTAssertTrue(c.perform(startOver).isSet)
         try c.setWizard { $0.authOk = false }
         XCTAssertEqual(c.run(.startOver).kind, .finished)

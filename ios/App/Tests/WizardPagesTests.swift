@@ -175,6 +175,22 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertEqual(w.run().kind, .finished)
     }
 
+    /// Item 15: "Change the serial" drawn on the P1 stop, tapped after a background latch took it off the page
+    /// (a latched page offers only "Clear the stop"), does nothing: the latch page stays.
+    func testAChangeTheSerialALatchTookOffThePageDoesNothing() throws {
+        let w = try WizardWorld()
+        let typo = w.tap(.start, text: "RING0009")
+        XCTAssertTrue(w.drive(until: { typo.isSet }))
+        let change = w.model.page.button(.done)
+        XCTAssertNotNil(change)
+        try w.store.update { $0.syncLatch = Pause(reason: "Later independent drain stop", atMs: w.clock.nowMs()) }
+        let latched = w.model.page
+        XCTAssertFalse(latched.actions.contains(.done), "\(latched.actions)")
+        let done = w.perform(change)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.model.page, latched)
+    }
+
     /// Item 7: P5's warning ("… no way to reset a Ring 5 without a working connection is known") is on a
     /// page the owner acts on, at the first draw after P4's submit, with no time passed, and stays until
     /// the owner continues.

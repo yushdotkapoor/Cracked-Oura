@@ -329,8 +329,8 @@ final class WizardStopTests: XCTestCase {
 
     /// The same through `startOver()`'s own check: a page of RING0001's offered Start over, and the saved
     /// wizard is RING0002's by the time it is tapped. The page is read from the state at each draw (review
-    /// item 8), so a later draw no longer offers it; the button drawn before the change is caught by
-    /// `PairingFlow.startOver(serial:)`'s own update (review item 16). Both leave RING0002's alone.
+    /// item 8), so a later draw no longer offers it; the button drawn before the change is caught by Start
+    /// over's claim, which checks the page the state now makes (review item 15). Both leave RING0002's alone.
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
@@ -340,7 +340,8 @@ final class WizardStopTests: XCTestCase {
             wz.installState = .refused
             wz.installAttempts = 1
         }
-        // The button as drawn (RING0001's page); read 1 after it is Start over's own update.
+        // The button as drawn (RING0001's page); read 1 after it is the claim's page check (each later read:
+        // testAStartOverChecksTheSerialInsideItsOwnUpdate).
         let startOver = page.button(.startOver)
         let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
         w.hooks.beforeRead(1) { try! direct.update { s in other(&s.wizard!) } }
@@ -412,6 +413,45 @@ final class WizardStopTests: XCTestCase {
         XCTAssertTrue(w.drive(until: { done.isSet }))
         XCTAssertEqual(w.state.syncLatch, later, "the latch set since survives")
         XCTAssertEqual(w.model.page, page2, "and the page still shows it")
+    }
+
+    /// Review item 15, the reviewer's third schedule: after a valid Clear the page offers Retry; a background
+    /// drain then sets another latch, which takes Retry off the page without moving the epoch. The Retry
+    /// drawn before it starts no run, and the page (with the new latch) stays.
+    func testARetryALatchTookOffThePageStartsNoRun() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        XCTAssertEqual(w.run().actions, [.clearStop, .startOver])
+        let cleared = w.tap(.clearStop)
+        XCTAssertTrue(w.drive(until: { cleared.isSet }))
+        let page1 = w.model.page
+        XCTAssertNil(w.state.syncLatch)
+        let retry = page1.button(.retry)
+        XCTAssertNotNil(retry, "\(page1.actions)")
+        try w.store.update { $0.syncLatch = Pause(reason: "Later independent drain stop", atMs: w.clock.nowMs()) }
+        let page2 = w.model.page
+        XCTAssertFalse(page2.actions.contains(.retry), "\(page2.actions)")
+        let runs = w.model.runsStarted
+        let done = w.perform(retry)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.model.runsStarted, runs, "no run")
+        XCTAssertEqual(w.model.page, page2)
+    }
+
+    /// No false drop: a Retry drawn on a page, tapped after redraws and a change that leaves Retry on the page
+    /// (an upload pause, which the wizard's page does not show), still starts its run.
+    func testARetryStillOfferedAfterARedrawStillRuns() throws {
+        let w = try WizardWorld()
+        let owner: (WizardPage) -> (WizardPage.Action, String)? = { $0.step == .r2 ? (.no, "") : nil }
+        let page1 = w.run(owner: owner)
+        let retry = page1.button(.retry)
+        XCTAssertNotNil(retry)
+        try w.store.update { $0.uploadPause = Pause(reason: "rejected", atMs: w.clock.nowMs()) }
+        for _ in 0 ..< 3 { XCTAssertEqual(w.model.page.actions, page1.actions) }
+        let runs = w.model.runsStarted
+        let done = w.perform(retry)
+        XCTAssertTrue(w.drive(until: { done.isSet }, owner: owner))
+        XCTAssertEqual(w.model.runsStarted, runs + 1, "the Retry ran")
     }
 
     /// Review item 15, the other buttons: each carries its page's epoch, not the one current when it is
