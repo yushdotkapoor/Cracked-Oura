@@ -263,9 +263,9 @@ final class UIRoutedTransportTests: XCTestCase {
         try await routed.connect()
         XCTAssertTrue(routed.current === scanning)
         await routed.disconnect()
-        let line = "[ble] " + RoutedTransport.mismatchNote
-        XCTAssertEqual(log.lines.filter { $0 == line }.count, 1)
-        XCTAssertEqual(LogScrubber.scrub(RoutedTransport.mismatchNote), RoutedTransport.mismatchNote)
+        let note = "wizard: the ring's link has another transport; connecting directly"
+        XCTAssertEqual(log.lines.filter { $0 == "[ble] " + note }.count, 1)
+        XCTAssertEqual(LogScrubber.scrub(note), note)
         XCTAssertEqual(LogScrubber.category("ble"), "ble")
     }
 

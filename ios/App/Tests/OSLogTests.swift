@@ -1362,6 +1362,12 @@ final class OSLogTests: XCTestCase {
             // The background coordinator (WP6d), as it describes a session's end.
             "BackgroundCoordinator.swift: Self.describe(outcome)": outcomes.map(BackgroundCoordinator.describe),
             #"cancelled ? "; link cancelled" : """#: ["", "; link cancelled"],
+            // The app's screens (WP6c): a status action that could not be saved, a run's end on the wizard, and
+            // the kinds of notification RingCore sends, as the scripted fakes' notifier logs them.
+            "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
+                                                .resumeSync, .retryRejected].map(\.name),
+            "WizardModel.swift: Self.describe(outcome)": ["finished", "latched"] + steps.map { "stopped at \($0)" },
+            "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause"],
         ]
         var missing: [String] = []
         func fill(_ template: [Piece], at place: String) -> [String] {
