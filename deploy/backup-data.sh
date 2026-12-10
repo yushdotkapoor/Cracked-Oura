@@ -12,16 +12,18 @@
 #   2. refuses, before writing anything at all, unless that public key is in this account's GnuPG
 #      keyring and can encrypt. Only the public half belongs on this server, so the server cannot
 #      decrypt its own backups;
-#   3. snapshots oura_database.db with SQLite's online backup API (`sqlite3 .backup`, never a raw
-#      copy of the live file) into a private 0700 directory inside the data directory, and copies
-#      ring_keys.json, ring_devices.json, auth.json, instance_role, oura_config.json and
-#      oura_dashboard.json next to it (those present);
+#   3. snapshots oura_database.db with `VACUUM INTO` (one read transaction, never a raw copy of the
+#      live file) into a private 0700 directory inside the data directory, and copies
+#      ring_keys.json, ring_devices.json, auth.json, instance_role, oura_config.json,
+#      oura_dashboard.json and the pki/ directory of deploy/remote-access/oura-access.sh next to it
+#      (those present);
 #   4. streams `tar` of exactly those files into `gpg --encrypt` for the one recipient, so the only
 #      file written outside the data directory is ciphertext, and moves the finished archive to
 #      DEST/cracked-oura-<UTC time>.tar.gpg (DEST is created 0700 and must lie outside the data
-#      directory and outside this repository);
-#   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>"}
-#      atomically;
+#      directory and outside this repository; a DEST on the data directory's filesystem is warned
+#      about, as decision K 10 asks for another disk or machine);
+#   5. on success writes <data_dir>/backup_status.json = {"last_ok_at_ms": <ms>, "archive": "<name>",
+#      "dest_same_filesystem": true|false} atomically;
 #   6. then keeps KEEP archives in DEST: the new one and the newest KEEP - 1 named before it, deleting
 #      older ones (amendment 16 B). Only regular files named exactly
 #      cracked-oura-<8 digits>T<6 digits>Z.tar.gpg are counted or deleted. Archives named later than
@@ -43,6 +45,11 @@ DB_NAME=oura_database.db
 # The files copied next to the database snapshot (v3:1411; the last two from amendment 16 B).
 # Nothing else is archived.
 LISTED_FILES=(ring_keys.json ring_devices.json auth.json instance_role oura_config.json oura_dashboard.json)
+# oura-access.sh's CA (with its private key), devices.map, access.env and device certificates (audit m-D7).
+PKI_NAME=pki
+PKI_LOCK_NAME=state.lock
+# How long the pki/ copy waits for a running oura-access.sh to give its lock back.
+PKI_LOCK_WAIT_S=60
 ARCHIVE_RE='^cracked-oura-[0-9]{8}T[0-9]{6}Z\.tar\.gpg$'
 DEFAULT_KEEP=30
 CONF_NAME=backup.conf
@@ -93,6 +100,8 @@ for tool in sqlite3 gpg tar realpath stat flock mktemp; do
     command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed; the backup needs it."
 done
 [ -n "${HOME-}" ] || refuse "HOME is not set."
+# ~ expands to HOME through command substitution, which would drop a newline at its end.
+case $HOME in *$'\n'*) refuse "HOME contains a newline; refusing it." ;; esac
 
 # ~ and ~/... become $HOME, like Python's expanduser for the current user.
 expand_home() {
@@ -176,16 +185,21 @@ FPR=${FPR^^}
 [[ $FPR =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] ||
     refuse "RECIPIENT in $CONF must be the full fingerprint of the backup public key (40 hex characters, as gpg --fingerprint prints it), not a key id, name or e-mail address. $setup_hint"
 
-[[ ${KEEP:-$DEFAULT_KEEP} =~ ^[0-9]{1,6}$ ]] && ((10#${KEEP:-$DEFAULT_KEEP} >= 1)) ||
+# Leading zeros do not count toward the six digits (KEEP=0999999 is 999999).
+[[ ${KEEP:-$DEFAULT_KEEP} =~ ^0*([0-9]{1,6})$ ]] && ((10#${BASH_REMATCH[1]} >= 1)) ||
     refuse "KEEP in $CONF must be a whole number from 1 to 999999 (it is '$KEEP')."
-KEEP=$((10#${KEEP:-$DEFAULT_KEEP}))
+KEEP=$((10#${BASH_REMATCH[1]}))
 
 dest_raw=$(expand_home "${DEST:-~/backups/cracked-oura}")
 case $dest_raw in
     /*) ;;
     *) refuse "DEST in $CONF must be an absolute path or start with ~/ (it is '$DEST')." ;;
 esac
-DEST_DIR=$(realpath -m -- "$dest_raw") || refuse "cannot resolve DEST $dest_raw."
+# The sentinel x keeps a newline at the end of the resolved path (a link to such a name), as for DATA_DIR.
+DEST_DIR=$(realpath -m -- "$dest_raw" && printf x) || refuse "cannot resolve DEST $dest_raw."
+DEST_DIR=${DEST_DIR%x}
+DEST_DIR=${DEST_DIR%$'\n'}
+case $DEST_DIR in *$'\n'*) refuse "DEST's real path contains a newline; refusing it." ;; esac
 [ "$DEST_DIR" != / ] || refuse "DEST cannot be /."
 if is_within "$DEST_DIR" "$DATA_DIR"; then
     refuse "DEST ($DEST_DIR) is inside the data directory; choose a directory outside it."
@@ -230,6 +244,72 @@ else
     fi
 fi
 
+# K 10 wants the archives on another disk or machine. One device number means one filesystem. Btrfs gives every
+# subvolume a device number of its own, so the /dev device each path is mounted from is compared as well: findmnt
+# names it also for a subvolume that is not mounted on its own (df prints "-" there), with its "[/subvolume]"
+# suffix cut off. Not detected: another partition or LVM volume on the same physical disk. A DEST that does not
+# exist yet is judged by its nearest existing parent.
+fs_source() {
+    local source
+    source=$(findmnt -n -o SOURCE -T "$1" 2>/dev/null) ||
+        source=$(df --output=source -- "$1" 2>/dev/null | tail -n 1) || return 1
+    printf '%s\n' "${source%%[[]*}"
+}
+dest_probe=$DEST_DIR
+while [ ! -d "$dest_probe" ]; do dest_probe=$(dirname -- "$dest_probe"); done
+SAME_FS=false
+if [ "$(stat -c %d -- "$dest_probe")" = "$(stat -c %d -- "$DATA_DIR")" ]; then
+    SAME_FS=true
+else
+    dest_source=$(fs_source "$dest_probe") || dest_source=""
+    if [[ $dest_source == /dev/* ]] && [ "$dest_source" = "$(fs_source "$DATA_DIR")" ]; then SAME_FS=true; fi
+fi
+
+# oura-access.sh changes pki/ under an exclusive flock on pki/state.lock (its state_lock), and never as root.
+# A shared lock here (fd 6) keeps the check and the copy below from catching a change halfway. A lock file
+# this user cannot read is left to the check, which names it. The lock file is never created here: without it,
+# nothing locks.
+lock_pki() {
+    [ -f "$PKI_DIR/$PKI_LOCK_NAME" ] && [ -r "$PKI_DIR/$PKI_LOCK_NAME" ] || return 0
+    exec 6<"$PKI_DIR/$PKI_LOCK_NAME" || die "cannot open $PKI_DIR/$PKI_LOCK_NAME."
+    flock -s -w "$PKI_LOCK_WAIT_S" 6 ||
+        die "oura-access.sh has held $PKI_DIR/$PKI_LOCK_NAME for $PKI_LOCK_WAIT_S seconds; no archive was written."
+}
+
+# pki/ is checked before anything is written, so that --check shows what would stop the run: a real directory of
+# regular files and directories, every one owned by and readable for this user. A file that an older
+# `sudo oura-access.sh` left as root's would otherwise stop every backup at the copy.
+PKI_DIR=$DATA_DIR/$PKI_NAME
+if [ -L "$PKI_DIR" ]; then
+    refuse "$PKI_DIR is a symbolic link; refusing to follow it."
+elif [ -d "$PKI_DIR" ]; then
+    lock_pki
+    odd=$(find "$PKI_DIR" -mindepth 1 ! -type f ! -type d -print -quit 2>/dev/null) || odd=""
+    # Names printed with %q, as the fix line is: one with a newline would otherwise put a line of its own (say,
+    # `sudo id #...`) into a message the owner may paste whole.
+    [ -z "$odd" ] || refuse "$(printf %q "$odd") is not a regular file or directory; refusing to archive it."
+    bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
+        2>/dev/null) || bad=${bad:-$PKI_DIR}
+    if [ -n "$bad" ]; then
+        # Not chown -R: as root in a directory this user can write, a hard link there would hand this user any
+        # root-owned file. find starts in pki/ itself, entered by its real path and checked with pwd -P (a parent
+        # swapped for a link stops it), and -execdir has chown change one name in its own directory, so no link on
+        # the way leads it out of pki/. Paths are quoted as oura-access.sh quotes its hints (printf %q).
+        pki_real=$(realpath -e -- "$PKI_DIR" 2>/dev/null) || pki_real=$PKI_DIR
+        # $(pwd -P) is text of the printed line, for the owner's shell to run, not this one.
+        # shellcheck disable=SC2016
+        printf -v fix 'cd -- %q && [ "$(pwd -P)" = %q ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) -execdir chown -h -- %q: {} +' \
+            "$pki_real" "$pki_real" "$(id -un)"
+        # The command on a line of its own, so the owner can copy exactly that line.
+        refuse "$(printf %q "$bad") is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
+            "If root owns it (an older oura-access.sh run with sudo), run this line:"$'\n'"$fix"$'\n'"If anything" \
+            "root owns with more than one link is left after that, stop and look at it; do not chown it."
+    fi
+    exec 6<&-
+elif [ -e "$PKI_DIR" ]; then
+    refuse "$PKI_DIR is not a directory."
+fi
+
 # --- 2. The public key ---------------------------------------------------------------------------
 
 keyring="${GNUPGHOME:-$HOME/.gnupg}"
@@ -257,6 +337,10 @@ case $key_caps in
     *) refuse "the key $FPR has no usable encryption key (capabilities '$key_caps'); it cannot receive backups." ;;
 esac
 key_uid=$(printf '%s\n' "$key_listing" | awk -F: '$1 == "uid" { print $10; exit }')
+
+if [ "$SAME_FS" = true ]; then
+    warn "DEST ($DEST_DIR) is on the same filesystem as the data directory, so one failing disk loses both. Copy the archives to another disk or machine (docs/backup.md, step 6), or set DEST to one."
+fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
     if gpg --no-options --batch --no-tty --no-groups --with-colons --list-secret-keys -- "$FPR" >/dev/null 2>&1; then
@@ -330,10 +414,13 @@ done
 WORK=$(mktemp -d -- "$DATA_DIR/${TMP_PREFIX}XXXXXX") || die "cannot create a private directory in $DATA_DIR."
 chmod 0700 -- "$WORK"
 
-# The online backup API copies a consistent snapshot while the server keeps running: committed
-# transactions only, including those still in a WAL file. -init /dev/null skips ~/.sqliterc.
-(cd -- "$WORK" && sqlite3 -init /dev/null -batch -bail "$DB" ".timeout $SQLITE_TIMEOUT_MS" ".backup $DB_NAME") ||
-    die "the SQLite online backup of $DB failed; no archive was written."
+# VACUUM INTO writes a consistent snapshot in one read transaction while the server keeps running: committed
+# transactions only, including those still in a WAL file. `.backup` copied 100 pages a step and started over
+# whenever another connection committed, so under steady ring writes it never ended (audit
+# server-data-safety-1). Writers wait for the read (rollback journal; well under a second per 100 MB here) or
+# not at all (WAL). -init /dev/null skips ~/.sqliterc.
+(cd -- "$WORK" && sqlite3 -init /dev/null -batch -bail "$DB" ".timeout $SQLITE_TIMEOUT_MS" "VACUUM INTO '$DB_NAME'") ||
+    die "the SQLite snapshot (VACUUM INTO) of $DB failed; no archive was written."
 # The verdict is "ok" or a list of problems; sqlite3 exits non-zero for some kinds of damage, zero for
 # others. Anything but "ok", from either path, stops the run.
 check=$(sqlite3 -init /dev/null -batch -bail "$WORK/$DB_NAME" "PRAGMA quick_check;" 2>&1) || true
@@ -351,6 +438,15 @@ for name in "${LISTED_FILES[@]}"; do
         die "$src is not a regular file."
     fi
 done
+# Restored without pki/, `oura-access.sh init` would make a new CA, which locks out every device and the ring
+# app's pinned bundle. Its CA private key is safe here: the archive is encrypted to the owner's key.
+# Under oura-access.sh's lock (lock_pki, above).
+if [ -d "$PKI_DIR" ]; then
+    lock_pki
+    cp -R -p -- "$PKI_DIR" "$WORK/$PKI_NAME" || die "cannot copy $PKI_DIR."
+    exec 6<&-
+    members+=("$PKI_NAME")
+fi
 
 # --- 4. Encrypt and store -------------------------------------------------------------------------
 
@@ -393,7 +489,8 @@ WORK=""
 now_ms=$(date +%s%3N)
 [[ $now_ms =~ ^[0-9]{13}$ ]] || die "cannot read the clock in milliseconds."
 STATUS_TMP=$(mktemp -- "$DATA_DIR/.$STATUS_NAME.XXXXXX") || die "cannot write the status file."
-printf '{"last_ok_at_ms": %s, "archive": "%s"}\n' "$now_ms" "$ARCHIVE_NAME" >"$STATUS_TMP"
+printf '{"last_ok_at_ms": %s, "archive": "%s", "dest_same_filesystem": %s}\n' "$now_ms" "$ARCHIVE_NAME" "$SAME_FS" \
+    >"$STATUS_TMP"
 chmod 0600 -- "$STATUS_TMP"
 sync -- "$STATUS_TMP" || die "cannot flush the status file to disk."
 mv -f -- "$STATUS_TMP" "$DATA_DIR/$STATUS_NAME" || die "cannot move the status file into place."

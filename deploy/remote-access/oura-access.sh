@@ -28,14 +28,14 @@
 #   - any other name: "error: no device named '<name>'" and exit code 1;
 #   - when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.
 # Exactly two lines starting with "warning:" come first on standard error, saying that a ring token
-# was not revoked (or could not be looked up) and which command revokes it, in two cases:
-#   - run as root (sudo), for a name on the device list: the ring commands never run as root;
-#   - not run as root, when a ring command fails or cannot be started (no backend interpreter, a
-#     backend without the `ring` commands), for a name on the device list or not.
-# In every other case there is no warning line: as root for a name not on the list (no token is
-# looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is
-# looked up), and when the ring commands revoke the token, find it revoked already or find none of
-# that name.
+# was not revoked (or could not be looked up) and which command revokes it, when a ring command fails
+# or cannot be started (no backend interpreter, a backend without the `ring` commands), for a name on
+# the device list or not. In every other case there is no warning line: for a name that cannot be a
+# device name (lowercase letters, digits, '-'; nothing is looked up), and when the ring commands revoke
+# the token, find it revoked already or find none of that name.
+#
+# Only install runs with sudo: every command that writes in the PKI directory refuses to run as root,
+# so none of its files become root's.
 #
 # Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).
 set -euo pipefail
@@ -48,7 +48,12 @@ OPENSSL=${OPENSSL:-/usr/bin/openssl}
 [ -x "$OPENSSL" ] || OPENSSL=$(command -v openssl)
 
 NGINX_CONF_DIR=${CRACKED_OURA_NGINX_DIR:-/etc/nginx/cracked-oura}
-NGINX_SITE=/etc/nginx/sites-available/cracked-oura
+NGINX_ETC=${CRACKED_OURA_NGINX_ETC:-/etc/nginx}   # for tests, as CRACKED_OURA_NGINX_DIR
+# Absolute, as PKI_DIR below: install reads pki/ from inside it.
+[[ $NGINX_CONF_DIR == /* ]] || NGINX_CONF_DIR=$PWD/$NGINX_CONF_DIR
+[[ $NGINX_ETC == /* ]] || NGINX_ETC=$PWD/$NGINX_ETC
+NGINX_SITE=$NGINX_ETC/sites-available/cracked-oura
+NGINX_LINK=$NGINX_ETC/sites-enabled/cracked-oura
 CA_NAME="Private Home CA"
 SERVER_DAYS=800   # Apple accepts at most 825 days for server certificates
 DEVICE_DAYS=730
@@ -74,6 +79,13 @@ SETTINGS="$PKI_DIR/access.env"
 DEVICES_MAP="$PKI_DIR/devices.map"
 STATE_LOCK="$PKI_DIR/state.lock"
 LOCK_WAIT=30   # seconds
+READ_MAX=1048576   # bytes: the most read from access.env or a file install takes; each is a few KiB at most
+
+# Writes the file $1 to stdout: opened once, never through a symbolic link, without waiting for a
+# FIFO's writer, and at most 17 blocks of 64 KiB, so a link to /dev/zero or a FIFO put into pki/
+# can neither fill a disk nor hang a command (install runs as root). The caller refuses more than
+# READ_MAX bytes.
+read_capped() { dd if="$1" iflag=nofollow,nonblock bs=64k count=17 status=none; }
 
 # A device name: also the only names a line of devices.map or a ring token can have.
 valid_device_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
@@ -135,13 +147,6 @@ state_lock() {
     if [ ! -e "$STATE_LOCK" ]; then
         : >> "$STATE_LOCK" || return 1
     fi
-    # The lock file belongs to the owner of the PKI directory: made during a run under sudo it
-    # would be root's, and the owner's next command could not open it.
-    local dir_owner
-    dir_owner=$(stat -c %u -- "$PKI_DIR") || return 1
-    if [ "$(stat -c %u -- "$STATE_LOCK")" != "$dir_owner" ]; then
-        chown -- "$dir_owner" "$STATE_LOCK" || return 1
-    fi
     exec 9< "$STATE_LOCK" || return 1
     if ! flock -w "$LOCK_WAIT" 9; then
         exec 9<&-
@@ -188,11 +193,18 @@ state_tmp_clear() {
     rm -f -- "$1".tmp.??????????
 }
 
+# Design v3: nothing in the data directory may become root's, so no command that writes in PKI_DIR runs as
+# root; only install, which writes only to nginx, does. Giving root's files back afterwards would mean a chown
+# as root in a directory the owner can write, and a hard link there would hand the owner any root-owned file.
+refuse_root() {
+    [ "$(id -u)" != 0 ] || die "$1 must not run as root (its files in $PKI_DIR must stay yours); run it without sudo"
+}
+
 put_in_place() {
     local tmp=$1 file=$2
     # mktemp made the new file with mode 0600 and the caller as owner, which is also what a state
     # file gets that did not exist before. One that replaces a file takes over its owner, group and
-    # mode: `sudo oura-access.sh add-device` must not turn the owner's device list into root's.
+    # mode: a group or mode the owner gave the device list stays as it was.
     if { [ ! -e "$file" ] || { chown --reference="$file" -- "$tmp" && chmod --reference="$file" -- "$tmp"; }; } 2>/dev/null \
             && sync -- "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file"; then
         return 0
@@ -242,8 +254,8 @@ map_create_locked() {
     [ -f "$DEVICES_MAP" ] || : >> "$DEVICES_MAP"
 }
 
-# Writes access.env. All three values are checked before they get here: the file is sourced later,
-# also by root during install, so nothing but a hostname and two numbers may ever be in it.
+# Writes access.env. All three values are checked before they get here: read_settings, also run by
+# root during install, refuses anything but a hostname and two numbers.
 write_settings() { with_state_lock write_settings_locked "$@"; }
 write_settings_locked() {
     local host=$1 port=$2 backend_port=$3 tmp want
@@ -256,10 +268,56 @@ write_settings_locked() {
     put_in_place "$tmp" "$SETTINGS"
 }
 
+# $1: the name to read access.env by (install's is relative to pki/); messages name $SETTINGS.
 load_settings() {
-    [ -f "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
-    # shellcheck disable=SC1090
-    . "$SETTINGS"
+    local file=${1:-$SETTINGS}
+    # Not -f, which follows a link: read_settings refuses a link, and reads a FIFO as empty.
+    [ -e "$file" ] || [ -L "$file" ] || die "run 'oura-access.sh init <hostname>' first"
+    read_settings "$file"
+}
+
+# access.env is read, never sourced: install reads it as root, and pki/ can be written by the owner's uid, which
+# also runs the backend. Only the three keys write_settings writes count, each once, with a value of a form the
+# script as it was could write (its init took hostnames of letters, digits, '.' and '-', and ports with leading
+# zeros). So no value can hold shell code, or a space, ';', '{' or quote for nginx. add-app checks the address
+# more strictly (valid_host, valid_port).
+read_settings() {
+    local file=${1:-$SETTINGS} text line key value n=0 seen=" " LC_ALL=C
+    # Read once (read_capped). The "." keeps the newlines at the end, which $(...) would cut; bash drops a NUL (with
+    # a warning, sent to /dev/null here), as `read` did, and the checks below see what is left.
+    { text=$(read_capped "$file" && echo .); } 2>/dev/null \
+        || die "$SETTINGS could not be read, or is a symbolic link; refusing to use it"
+    text=${text%.}
+    [ "${#text}" -le "$READ_MAX" ] || die "$SETTINGS is over 1 MiB; refusing to use it"
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || die "$SETTINGS line $n is not KEY=VALUE; refusing to use it"
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        # Not NGINX_CONF_DIR, NGINX_SITE, TEMPLATE, OPENSSL, PKI_DIR or any other variable of this script.
+        case $key in
+            HOST | PORT | BACKEND_PORT) ;;
+            *) die "$SETTINGS line $n sets $key, which is not HOST, PORT or BACKEND_PORT; refusing to use it" ;;
+        esac
+        [[ $seen != *" $key "* ]] || die "$SETTINGS has $key twice; refusing to use it"
+        seen+="$key "
+        if [ "$key" = HOST ]; then
+            [[ $value =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+                || die "$SETTINGS line $n: HOST is not a hostname (letters, digits, '.' and '-'); refusing to use it"
+            [ "${#value}" -le 253 ] || die "$SETTINGS line $n: HOST is longer than 253 characters; refusing to use it"
+        else
+            [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
+                || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
+        fi
+        # Ports as decimal from here on: ufw hands "012470" to iptables, which reads it as octal (5432).
+        case $key in
+            HOST) HOST=$value ;;
+            PORT) PORT=$((10#$value)) ;;
+            BACKEND_PORT) BACKEND_PORT=$((10#$value)) ;;
+        esac
+    done < <(printf '%s' "$text")
+    for key in HOST PORT BACKEND_PORT; do
+        [[ $seen == *" $key "* ]] || die "$SETTINGS has no $key line; refusing to use it"
+    done
 }
 
 new_uuid() { tr 'a-f' 'A-F' < /proc/sys/kernel/random/uuid; }
@@ -274,6 +332,7 @@ random_password() {
 }
 
 cmd_init() {
+    refuse_root init
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
     valid_host "$host" || die "invalid hostname: $host"
@@ -285,8 +344,7 @@ cmd_init() {
     state_lock || die "nothing was changed"
 
     if [ -f "$SETTINGS" ]; then
-        # shellcheck disable=SC1090
-        . "$SETTINGS"
+        read_settings
         [ "$HOST" = "$host" ] || die "this CA is limited to $HOST; use a new CRACKED_OURA_PKI_DIR for $host"
         port=${port:-$PORT}
     fi
@@ -296,6 +354,7 @@ cmd_init() {
     local backend_port=${BACKEND_PORT:-27419}
     [[ $backend_port =~ ^[0-9]+$ ]] && [ "$backend_port" -ge 1 ] && [ "$backend_port" -le 65535 ] \
         || die "invalid BACKEND_PORT: $backend_port"
+    backend_port=$((10#$backend_port))   # decimal, as read_settings reads it
 
     if [ ! -f "$PKI_DIR/ca.key" ]; then
         echo "Creating the private CA (limited to $host)..."
@@ -434,6 +493,7 @@ device_fingerprint() {
 }
 
 cmd_add_device() {
+    refuse_root add-device
     local name=${1:-}
     valid_device_name "$name" || die "usage: oura-access.sh add-device <name>  (lowercase letters, digits, dashes)"
     load_settings
@@ -676,10 +736,11 @@ cmd_add_app() {
     trap - EXIT INT TERM HUP PIPE
     exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
-    echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"
+    echo "  $bundle   the pairing bundle: copy it to a Mac (scp), AirDrop it from there to the iPhone and open it with the app (docs/ring-live-setup.md)"
     echo "  $dir/$name.password       the password the app asks for when it imports the bundle"
     echo "Then run: sudo $SCRIPT_DIR/oura-access.sh install"
     printf 'Delete the bundle after the transfer: rm -r %q\n' "$ADD_APP_BUNDLE_DIR"
+    echo "Delete the Mac's copy as well: it holds the app's device token in clear."
     echo "Do not save the bundle in a folder that syncs to iCloud or another cloud."
 }
 
@@ -692,6 +753,7 @@ map_lines_of() {
 }
 
 cmd_revoke_device() {
+    refuse_root revoke-device
     local name=${1:-}
     [ -n "$name" ] || die "usage: oura-access.sh revoke-device <name>"
     load_settings
@@ -705,11 +767,9 @@ cmd_revoke_device() {
     if [ -z "$lines" ]; then
         state_unlock
         # No certificate by that name. A ring token may still be left from a revoke that was cut
-        # short, so it gets its chance (not as root, which never runs the ring commands). The list
-        # comes first: `ring revoke-device` succeeds on a token revoked before as well, so only the
-        # list tells whether this run revoked it. What the list command says on failure is kept
-        # for the warning, which must come first on standard error.
-        [ "$(id -u)" != 0 ] || die "no device named '$name'"
+        # short, so it gets its chance. The list comes first: `ring revoke-device` succeeds on a
+        # token revoked before as well, so only the list tells whether this run revoked it. What the
+        # list command says on failure is kept for the warning, which must come first on standard error.
         # The state goes on a line of its own, after anything the list command wrote to stderr.
         if ! state=$( { ring_token_state "$name" && printf '\n%s\n' "$TOKEN_STATE"; } 2>&1 ); then
             ring_failure_from "$state" "'ring list-devices' gave no list this script can read"
@@ -746,19 +806,14 @@ cmd_revoke_device() {
     # The certificate is off the list before the token is looked at, and whatever happens to the
     # token below, this command ends as it always did: the same line on standard output, exit 0.
     # The token step can only add the two warning lines the help text describes.
-    if [ "$(id -u)" = 0 ]; then
-        echo "warning: run as root, so a ring token of '$name' (if it has one) was NOT revoked." >&2
-        echo "warning: run this as your own user: $(ring_revoke_hint "$name")" >&2
-    else
-        revoke_ring_token "$name" || token_rc=$?
-        case $token_rc in
-            0|3) ;;   # 3: the device never had a ring token, which is the usual case
-            *)
-                echo "warning: a ring token of '$name' (if it has one) was NOT revoked: $RING_FAILURE" >&2
-                echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
-                ;;
-        esac
-    fi
+    revoke_ring_token "$name" || token_rc=$?
+    case $token_rc in
+        0|3) ;;   # 3: the device never had a ring token, which is the usual case
+        *)
+            echo "warning: a ring token of '$name' (if it has one) was NOT revoked: $RING_FAILURE" >&2
+            echo "warning: if it has one, revoke it as your own user: $(ring_revoke_hint "$name")" >&2
+            ;;
+    esac
     echo "Device '$name' revoked. Apply it with: sudo $SCRIPT_DIR/oura-access.sh install"
 }
 
@@ -780,7 +835,10 @@ cmd_list() {
 # nginx refuses it and iOS falls back to a letter. A Web Clip profile carries the icon itself,
 # which keeps "no response without a key" intact.
 cmd_icon_profile() {
+    refuse_root icon-profile
     load_settings
+    # Held to the end, so that a backup never copies the profile half written.
+    state_lock || die "nothing was changed"
     local icon="$SCRIPT_DIR/../../frontend/public/apple-touch-icon.png"
     local out="$PKI_DIR/home-screen-icon.mobileconfig"
     [ -f "$icon" ] || die "icon not found: $icon"
@@ -864,32 +922,103 @@ render_site() {
 }
 
 INSTALL_TMP=""
+LIVE=()          # what install changes in nginx; $INSTALL_TMP/live/<index> holds each one as it was
+LIVE_SAVED=""    # "saved" from the first change, "reload" while nginx reloads, "" once it has: any exit puts LIVE back
+NEW_CONF_DIR=""  # set when NGINX_CONF_DIR did not exist before
+
+# Puts each path of LIVE back as it was, or removes it if it was not there. Returns 1 if a step failed.
+put_back_live() {
+    local i rc=0
+    for i in "${!LIVE[@]}"; do
+        rm -f -- "${LIVE[i]}" || rc=1
+        if [ -e "$INSTALL_TMP/live/$i" ] || [ -L "$INSTALL_TMP/live/$i" ]; then
+            cp -a -- "$INSTALL_TMP/live/$i" "${LIVE[i]}" || rc=1
+        fi
+    done
+    if [ -n "$NEW_CONF_DIR" ] && [ -d "$NGINX_CONF_DIR" ]; then rmdir -- "$NGINX_CONF_DIR" || rc=1; fi
+    return "$rc"
+}
+
+# Not by exit status: after a signal (Ctrl-C, a dropped SSH session) the EXIT trap can see the 0 of the command
+# before. LIVE_SAVED is set only from the first change until the reload succeeds, so any exit then is a failure.
+install_exit() {
+    trap '' INT TERM HUP   # a second signal does not stop the put-back
+    if [ -n "$LIVE_SAVED" ]; then
+        if ! put_back_live; then
+            echo "error: the nginx files could not all be put back; fix them (sudo nginx -t) before nginx restarts" >&2
+        elif [ "$LIVE_SAVED" = reload ]; then
+            echo "The nginx files are back as they were before this install, but nginx may already have loaded the" \
+                "new ones: run 'sudo nginx -t && sudo systemctl reload nginx' to load these." >&2
+        else
+            echo "The nginx files are back as they were before this install; nginx was not reloaded." >&2
+        fi
+    fi
+    rm -rf -- "$INSTALL_TMP"
+}
 
 cmd_install() {
     [ "$(id -u)" = 0 ] || die "run with sudo: sudo $0 install"
-    load_settings
-    [ -s "$DEVICES_MAP" ] || echo "warning: no devices yet; nobody will be able to connect" >&2
+    # Entered once by its real path, and every file below is read by its name in it: the working directory holds
+    # its inode, so pki/ or a parent swapped for a link later changes nothing root reads. init runs only as the
+    # owner, so a pki/ that root owns is not one it made.
+    cd -P -- "$PKI_DIR" 2>/dev/null || die "run 'oura-access.sh init <hostname>' first"
+    [ "$(stat -c %u .)" != 0 ] || die "$PKI_DIR is owned by root; refusing to install from it"
+    load_settings access.env
+    [ -s devices.map ] || echo "warning: no devices yet; nobody will be able to connect" >&2
+
+    # Removed on every way out, also when a later step fails under set -e. The trap names a function, which reads
+    # the variable when it runs: a path pasted into the trap text would be run as shell code, and this runs as root.
+    INSTALL_TMP=$(mktemp -d)
+    trap install_exit EXIT
+    # Each file root takes from pki/ is read once (read_capped), into root's own directory, and only that copy is
+    # checked and installed: a change to pki/ after this is not installed.
+    local name
+    for name in ca.crt server.crt server.key devices.map; do
+        [ ! -L "$name" ] && [ -f "$name" ] \
+            || die "$PKI_DIR/$name is a symbolic link or not a regular file; refusing to install it"
+        read_capped "$name" > "$INSTALL_TMP/$name" 2>/dev/null \
+            || die "$PKI_DIR/$name could not be read, or is a symbolic link; refusing to install it"
+        [ "$(stat -c %s -- "$INSTALL_TMP/$name")" -le "$READ_MAX" ] \
+            || die "$PKI_DIR/$name is over 1 MiB; refusing to install it"
+    done
+    # nginx includes devices.map in its configuration, read as root: a line other than the ones add-device and
+    # add-app write (or a comment, or a blank line) could be any directive.
+    local bad rc=0
+    bad=$(LC_ALL=C grep -a -m 1 -nvxE '[0-9a-f]{40} 1; # [a-z0-9][a-z0-9-]{0,31}|[[:blank:]]*(#[^[:cntrl:]]*)?' \
+        -- "$INSTALL_TMP/devices.map") || rc=$?
+    case $rc in
+        1) ;;
+        0) die "$DEVICES_MAP line ${bad%%:*} is not '<fingerprint> 1; # <name>', a comment or blank; refusing to install it" ;;
+        *) die "could not check $DEVICES_MAP" ;;
+    esac
+
+    # nginx can test only the live files, so they change before it can. What was there is kept, and install_exit
+    # puts it back on a failure before the reload: a configuration nginx refuses stops every site at its next start.
+    LIVE=("$NGINX_CONF_DIR/ca.crt" "$NGINX_CONF_DIR/server.crt" "$NGINX_CONF_DIR/devices.map"
+          "$NGINX_CONF_DIR/server.key" "$NGINX_SITE" "$NGINX_LINK")
+    mkdir -- "$INSTALL_TMP/live"
+    [ -d "$NGINX_CONF_DIR" ] || NEW_CONF_DIR=1
+    local i
+    for i in "${!LIVE[@]}"; do
+        if [ -e "${LIVE[i]}" ] || [ -L "${LIVE[i]}" ]; then cp -a -- "${LIVE[i]}" "$INSTALL_TMP/live/$i"; fi
+    done
+    LIVE_SAVED=saved
 
     echo "Installing certificates into $NGINX_CONF_DIR..."
     install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
-    install -m 0644 -o root -g root "$PKI_DIR/ca.crt" "$PKI_DIR/server.crt" "$DEVICES_MAP" "$NGINX_CONF_DIR/"
-    install -m 0600 -o root -g root "$PKI_DIR/server.key" "$NGINX_CONF_DIR/"
+    install -m 0644 -o root -g root "$INSTALL_TMP/ca.crt" "$INSTALL_TMP/server.crt" "$INSTALL_TMP/devices.map" \
+        "$NGINX_CONF_DIR/"
+    install -m 0600 -o root -g root "$INSTALL_TMP/server.key" "$NGINX_CONF_DIR/"
 
     echo "Writing $NGINX_SITE (port $PORT)..."
-    local tmp
-    tmp=$(mktemp)
-    # Removed on every way out, also when a later step fails under set -e. The trap names the
-    # variable and reads it when it runs: a path pasted into the trap text would be run as shell
-    # code, and this command runs as root.
-    INSTALL_TMP=$tmp
-    trap 'rm -f -- "$INSTALL_TMP"' EXIT
-    render_site "$PORT" "$NGINX_CONF_DIR" > "$tmp"
-    install -m 0644 -o root -g root "$tmp" "$NGINX_SITE"
-    rm -f -- "$tmp"
-    ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/cracked-oura
+    render_site "$PORT" "$NGINX_CONF_DIR" > "$INSTALL_TMP/site"
+    install -m 0644 -o root -g root "$INSTALL_TMP/site" "$NGINX_SITE"
+    ln -sf "$NGINX_SITE" "$NGINX_LINK"
 
-    nginx -t
+    nginx -t || die "nginx -t refused the new configuration"
+    LIVE_SAVED=reload
     systemctl reload nginx
+    LIVE_SAVED=""
 
     if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
         echo "Allowing TCP $PORT through ufw..."

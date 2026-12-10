@@ -77,12 +77,17 @@ class IngestResult:
 class IntervalError(ValueError):
     """
     `set_cutover` or `end_ownership` refused; nothing was changed. `reason` is a fixed identifier and
-    the message a fixed text: neither holds a reading.
+    the message a fixed text: neither holds a reading. For "before_export_rows", `newest_export` is the
+    value the check compared against: the newest export reading's local time, naive, as stored; and
+    `suggested_start` a start that check takes (`_start_after_export`), or None.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, newest_export: Optional[datetime] = None,
+                 suggested_start: Optional[datetime] = None) -> None:
         super().__init__(INTERVAL_REFUSALS[reason])
         self.reason = reason
+        self.newest_export = newest_export
+        self.suggested_start = suggested_start
 
 
 INTERVAL_REFUSALS: Dict[str, str] = {
@@ -230,6 +235,33 @@ def _newest_export_reading(conn: sqlite3.Connection) -> Optional[datetime]:
         if value is not None and (newest is None or value > newest):
             newest = value
     return newest
+
+
+def _before_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinfo]], utc_ms: int) -> Optional[datetime]:
+    """set_cutover's export check: the newest export reading when the ring's local time at `utc_ms` is before it."""
+    newest = _newest_export_reading(conn)
+    return newest if newest is not None and _to_local(changes, utc_ms) < newest else None
+
+
+def _start_after_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinfo]], newest: datetime,
+                        now_ms: int) -> Optional[datetime]:
+    """
+    A start `_before_export` lets through, as an aware time in the ring's zone there, or None: `newest` up to the
+    whole second, read in each zone of the ring's log with the offset from before a change (fold 0: in a DST gap
+    the instant after the gap, in a repeated hour its first occurrence, whose local time is already past the
+    reading's), and the earliest of those the check takes that is not after `now_ms` (set_cutover's in_future
+    rule). Not always the earliest start the check takes: with a zone change between them, a time no zone's
+    reading of `newest` gives can pass too.
+    """
+    local = newest.replace(microsecond=0)
+    if local < newest:
+        local += timedelta(seconds=1)
+    zones = [zone for _, zone in changes] or [timezone.utc]
+    for utc_ms in sorted({(local.replace(tzinfo=zone) - _EPOCH) // _ONE_MS for zone in zones}):
+        if utc_ms <= now_ms and _before_export(conn, changes, utc_ms) is None:
+            ring_local = _to_local(changes, utc_ms)
+            return ring_local.replace(tzinfo=timezone(ring_local - _utc(utc_ms).replace(tzinfo=None)))
+    return None
 
 
 # --- Authorising and registering -------------------------------------------------------------------
@@ -453,11 +485,12 @@ def set_cutover(conn: sqlite3.Connection, serial: str, new_utc_ms: int, now_ms: 
         other_start, other_end = intervals.ring_interval(conn, other_id)
         if (other_end is None or new_utc_ms < other_end) and (end is None or other_start < end):
             raise IntervalError("overlap")
-    new_local = _to_local(_zone_changes(conn, ring_id), new_utc_ms)
-    if not allow_overlap:
-        newest = _newest_export_reading(conn)
-        if newest is not None and new_local < newest:
-            raise IntervalError("before_export_rows")
+    changes = _zone_changes(conn, ring_id)
+    new_local = _to_local(changes, new_utc_ms)
+    newest = None if allow_overlap else _before_export(conn, changes, new_utc_ms)
+    if newest is not None:
+        raise IntervalError("before_export_rows", newest_export=newest,
+                            suggested_start=_start_after_export(conn, changes, newest, now_ms))
 
     conn.execute("UPDATE ring_device SET cutover_utc_ms = ?, cutover_at = ?, cutover_clamped_from_ms = NULL "
                  "WHERE id = ?", (new_utc_ms, sql_datetime(new_local), ring_id))

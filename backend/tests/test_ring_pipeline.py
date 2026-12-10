@@ -1727,6 +1727,42 @@ def test_a_record_dated_outside_the_interval_changes_no_row(env):
     ring.check()
 
 
+def test_after_a_restore_from_before_registration_set_cutover_brings_the_held_records_back(env):
+    """
+    docs/backup.md, "Made before the app registered the ring". The restored ring is authorised and has no start. The
+    app registers it again at R' with no verified time in the archive, so its start is R'. It then uploads what it
+    held, all dated before R': stored, counted outside the interval, nothing decoded. set_cutover back to the old
+    start decodes them and deletes no stored record. A start before the authorisation is refused (case A0).
+    """
+    authorised = WEEKS_CUT - DAY
+    again = WEEKS_CUT + 3 * DAY                                  # R': the app registers the ring again
+    with tx() as c:
+        ring_id = store.authorise_ring(c, SERIAL, authorised)   # what the restored archive holds
+    assert rows("SELECT cutover_utc_ms FROM ring_device WHERE id = ?", (ring_id,)) == [(None,)]
+    ring = Ring(again, created_ms=authorised)                    # register_ring at R', no verified time
+    assert ring.id == ring_id
+    assert rows("SELECT cutover_utc_ms FROM ring_device WHERE id = ?", (ring.id,)) == [(again,)]
+    held = weeks_records(WEEKS_CUT + 10 * MIN, again - HOUR)     # recorded since the old start, before R'
+    ring.upload(held, received_ms=again + 5 * MIN)
+    ring.run()
+    stored = rows("SELECT * FROM ring_record WHERE ring_id = ? ORDER BY id", (ring.id,))
+    assert len(stored) == len(held)
+    assert ring.temperature() == [] and state(ring.id)["outside_interval_records"] == len(held)
+
+    with tx() as c, pytest.raises(store.IntervalError) as refused:
+        store.set_cutover(c, SERIAL, authorised - MIN, ring.now)
+    assert refused.value.reason == "before_created"
+    with tx() as c:
+        store.set_cutover(c, SERIAL, WEEKS_CUT, ring.now)
+    ring.run()
+    temps = [r for r in held if r.tag == layouts.TAG_SLEEP_TEMPERATURE]
+    assert len(ring.temperature()) == len(temps)
+    assert ring.temperature()[0][0] == "2026-02-02 01:00:30.000000"
+    assert state(ring.id)["outside_interval_records"] == 0
+    assert rows("SELECT * FROM ring_record WHERE ring_id = ? ORDER BY id", (ring.id,)) == stored
+    ring.check()
+
+
 TRUTH_SERIES = sorted(n for n in SERIES if n != "stall" and "tz" not in SERIES[n] and "tz_changes" not in SERIES[n]
                       and n != "dst_fallback")
 

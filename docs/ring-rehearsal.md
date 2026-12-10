@@ -92,12 +92,12 @@ data directory's server lock before it starts, so only one server can run per di
 `prepare` sets `CRACKED_OURA_DATA_DIR` itself from `--data-dir`, before it imports any backend module, because
 `backend/src/database.py` fixes the database path when it is first imported. It refuses unless the marker says
 `scratch`. It takes the server lock with `role.take_server_lock()`, so it cannot run while a server uses the
-directory (it refuses, exit 2; exit 1 is a FAIL of the re-import check). Then it imports the synthetic export and authorises `SYNTHETIC0001` in-process with
-`store.authorise_ring` (and registers it; see the first point below). Importing `database.py` creates an empty
-`oura_database.db` when there is none, before the lock is taken. It is created in `--data-dir`, whatever
-`CRACKED_OURA_DATA_DIR` said before, and never in the default directory (tested with a fake HOME). The one exception
-is a race again: if the directory vanished after the checks and could not be created again, `paths.py` would fall
-back to `~/.cracked_oura`.
+directory: it then refuses with exit code 2 (exit code 1 means the re-import check failed). Then it imports the
+synthetic export and authorises `SYNTHETIC0001` in-process with `store.authorise_ring` (and registers it; see the
+first point below). Importing `database.py` creates an empty `oura_database.db` when there is none, before the
+lock is taken. It is created in `--data-dir`, whatever `CRACKED_OURA_DATA_DIR` said before, and never in the
+default directory (tested with a fake HOME). The one exception is a race again: if the directory vanished after
+the checks and could not be created again, `paths.py` would fall back to `~/.cracked_oura`.
 
 `run` never imports the database module and writes nothing to the database. **`run` proves the server uses
 `--data-dir` or a copy of it**, before it sends anything but the role request:
@@ -171,7 +171,9 @@ not check those.
 
 The checks above read the data the pages read. To see the pages themselves:
 
-1. Build the web UI once: `cd frontend && npm run build`. The server serves `frontend/dist` at `/`.
+1. Build the web UI once: `cd frontend && npm run build:web`. The server serves `frontend/dist` at `/`. (Not
+   `npm run build`: that is the desktop app's build, which deletes `frontend/dist` first and then needs
+   PyInstaller.)
 2. Set a password for the scratch instance (it prompts):
    `CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli set-password`.
 3. Open `http://127.0.0.1:27537/` on the same machine and log in.
@@ -243,11 +245,20 @@ server_pid() { ss -ltnp | grep '127.0.0.1:27537 ' | grep -o 'pid=[0-9]*' | cut -
 kill -9 $(server_pid)
 ```
 
-**Between batches.** Start a server on `/tmp/ring-scratch-b` (step 3 with that directory). Start `run` against it
-(step 4 with `--data-dir /tmp/ring-scratch-b`: `run` refuses a server on another directory), and kill the server
-while the batches are going up, within a second or two. `run` then reports FAIL for the batches after the kill and
-for the checks after them. Start the server again and run `run` again. Every batch answers 200 (those stored before
-the kill as `duplicate`), and every check passes.
+**Between batches.** The batches all go up in less than a second, too fast to kill by hand. In another terminal,
+start this loop first. It waits until the server has stored the first batch, and then kills the server:
+
+```text
+server_pid() { ss -ltnp | grep '127.0.0.1:27537 ' | grep -o 'pid=[0-9]*' | cut -d= -f2; }
+until python3 -c 'import sqlite3, sys
+c = sqlite3.connect("file:/tmp/ring-scratch-b/oura_database.db?mode=ro", uri=True, timeout=1)
+sys.exit(0 if c.execute("SELECT COUNT(*) FROM ring_upload_batch").fetchone()[0] else 1)' 2>/dev/null; do sleep 0.01; done; kill -9 $(server_pid)
+```
+
+Then start a server on `/tmp/ring-scratch-b` (step 3 with that directory) and `run` against it (step 4 with
+`--data-dir /tmp/ring-scratch-b`: `run` refuses a server on another directory). `run` then reports FAIL for the
+batches after the kill and for the checks after them. Start the server again and run `run` again. Every batch
+answers 200 (those stored before the kill as `duplicate`), and every check passes.
 
 **During a decode.** In another terminal, start this loop first. It waits until a decode run has committed
 readings but has not finished, and then kills the server:

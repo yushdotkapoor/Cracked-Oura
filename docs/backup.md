@@ -9,13 +9,24 @@ WP-B and decision K 10.)
 
 | File | What it is |
 |---|---|
-| `oura_database.db` | the database, copied with SQLite's online backup API (a consistent snapshot taken while the server runs, never a raw copy of the live file) |
+| `oura_database.db` | the database, copied with SQLite's `VACUUM INTO` (a consistent snapshot taken in one read while the server runs, never a raw copy of the live file) |
 | `ring_keys.json` | the ring key(s), when present |
 | `ring_devices.json` | the phone device tokens, when present |
 | `auth.json` | the dashboard password hash and sessions |
 | `instance_role` | the `live`/`scratch` marker, when present |
 | `oura_config.json` | your settings (sync schedule and the rest) |
 | `oura_dashboard.json` | your custom dashboards |
+| `pki/` | the remote-access files of `deploy/remote-access/oura-access.sh`, when present: its private CA **with the CA's private key**, `devices.map`, `access.env`, the server certificate and every device's key, certificate and password. The archive is encrypted to your key, so the CA key is as safe as the ring key next to it |
+
+The backup reads `pki/` from `<data dir>/pki` only. `oura-access.sh` keeps it in
+`~/.local/share/CrackedOura/pki` unless `CRACKED_OURA_PKI_DIR` is set, and it does so even when
+`CRACKED_OURA_DATA_DIR` is set: it never reads that variable. With the default data directory the two
+are the same, so `pki/` is in the archive. With another data directory, or a `CRACKED_OURA_PKI_DIR`
+somewhere else, the remote-access files are not in the archive. The backup refuses (and writes nothing)
+if `pki/` or anything in it is a symbolic link, anything but a regular file or directory, or not owned
+by or not readable for you. It checks and copies `pki/` under `oura-access.sh`'s lock
+(`pki/state.lock`), so it waits while that script is changing `pki/`, for up to 60 seconds, and then
+fails. `oura-access.sh` refuses to change `pki/` as root; only its `install` runs with `sudo`.
 
 Nothing else from the data directory is archived. In particular these are **not** in it:
 
@@ -41,9 +52,17 @@ and if the name is still taken it fails.
 
 **Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
 `backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
-number from 1; the key is not in this account's keyring, is revoked or expired, or cannot encrypt;
-`DEST` lies inside the data directory or inside the repository, or cannot be read, written or created;
-the data directory's path contains a newline.
+number from 1 to 999999; the key is not in this account's keyring, is revoked or expired, or cannot
+encrypt; `DEST` lies inside the data directory or inside the repository, or cannot be read, written or
+created; the path of the data directory or of `DEST`, or `HOME`, contains a newline.
+
+**Same disk.** The design (decision K 10) asks for a destination on another disk or machine: a disk
+that fails takes the data directory and every archive on it along. When `DEST` is on the same
+filesystem as the data directory (the default `~/backups/cracked-oura` usually is), both `--check` and
+every run print a warning, and the status file says `"dest_same_filesystem": true`. The backup itself
+still runs. Either set `DEST` to another disk, or copy the archives off this machine (step 6). A btrfs
+subvolume of the data directory's filesystem counts as the same filesystem. Not detected: another
+partition or LVM volume on the same physical disk. That gets no warning, but it fails with the disk too.
 
 **Failures.** If any later step fails (exit code 1), the script removes its plaintext copies and the
 partial archive, and leaves `backup_status.json` untouched.
@@ -51,11 +70,12 @@ partial archive, and leaves `backup_status.json` untouched.
 **Status.** After each successful run the script writes `<data dir>/backup_status.json` atomically:
 
 ```json
-{"last_ok_at_ms": 1796766092211, "archive": "cracked-oura-20261208T214132Z.tar.gpg"}
+{"last_ok_at_ms": 1796766092211, "archive": "cracked-oura-20261208T214132Z.tar.gpg", "dest_same_filesystem": true}
 ```
 
-The server's status (WP1) and `cli ring status` (WP2b) read this file and warn when the last success is
-older than 48 hours or missing.
+The server's status (WP1) and `cli ring status` (WP2b) read `last_ok_at_ms` from this file and warn
+when the last success is older than 48 hours or missing. `dest_same_filesystem` is described under
+"Same disk" above; neither of them shows it yet.
 
 ## One-time setup
 
@@ -120,9 +140,12 @@ encrypted to that one key and no other. The key must be in this account's keyrin
 ```sh
 DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
 ( umask 077; printf 'RECIPIENT=%s\nDEST=%s\n' FPR "$HOME/backups/cracked-oura" > "$DATA/backup.conf" )
-cd ~/Oura-live                       # the checkout the service runs from (deploy/update-live.sh)
+cd ~/Oura                            # the checkout the service runs from (~/Oura on this machine)
 deploy/backup-data.sh --check
 ```
+
+Replace `$HOME/backups/cracked-oura` with a directory on another disk if this machine has one (see
+"Same disk" above).
 
 `backup.conf` holds up to three settings, one per line:
 
@@ -138,7 +161,7 @@ writable by others.
 `--check` validates all of this and prints the recipient, the destination and `KEEP` without writing
 anything. It checks that `DEST` can be read and written (or, if it does not exist yet, created), and
 says when an existing `DEST` that others can read will be tightened to mode 0700 by the first run. It
-also warns if the private key is in this keyring.
+also warns if the private key is in this keyring, and if `DEST` is on the data directory's filesystem.
 
 ### 5. First backup, then the timer (server)
 
@@ -162,7 +185,7 @@ until you log in again. `loginctl show-user "$USER" -p Linger` prints `Linger=ye
 
 The timer runs at 04:30 local time, plus up to 10 minutes of random delay. If the machine was off at
 that time, it runs as soon as possible afterwards. The service runs the script from the checkout the
-units were installed from, so `deploy/update-live.sh` keeps it current. Logs:
+units were installed from (`~/Oura`), so updating that checkout keeps it current. Logs:
 `journalctl --user -u cracked-oura-backup`.
 
 ### 6. Get the archives off this machine
@@ -212,18 +235,143 @@ Decrypt on the Mac and unpack over ssh, with `SERVER_DATA` set to the path the s
 
 ```sh
 SERVER_DATA=<the path printed by echo "$DATA" on the server>
-gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'"
+set -o pipefail
+gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'" && echo "both succeeded"
 ```
 
-Then, on the server:
+`set -o pipefail` (zsh, the Mac's shell, and bash both have it) makes the line fail when `gpg` fails as
+well as when `tar` does. **Pass:** it ends with `both succeeded`. If it doesn't, don't start the
+service: stop and send what `gpg` or `tar` printed.
+
+Then, on the server, from the checkout (`cd ~/Oura`):
 
 ```sh
-chmod 600 "$DATA"/*
+chmod -R u=rwX,go= "$DATA"          # directories 0700, files 0600, as the script and oura-access.sh make them
+ls -A "$DATA" "$DATA/pki"           # pki/ is there when the archive has it (see below)
+sqlite3 "$DATA/oura_database.db" "pragma integrity_check"     # must print: ok
+```
+
+If `integrity_check` prints anything but `ok`, don't start the service: try the next older archive.
+
+**Revoke again what you revoked after the archive was made.** The archive brings back `pki/devices.map`,
+`ring_devices.json` and `auth.json` as they were on its date. A phone or browser certificate you
+revoked after that date is on the list again, its ring token is active again, and `install` (below)
+would put that old list into nginx. Do this before you start the service and before any `install`:
+
+```sh
+deploy/remote-access/oura-access.sh list                       # the certificates nginx will accept
+backend/venv/bin/python -m backend.src.cli ring list-devices   # the ring device tokens: active or revoked
+```
+
+For each name on these lists that you revoked after the archive's date (your own notes; if the old data
+directory survived, `ls "$DATA.old-<date>/pki/devices/revoked"` shows every revoked certificate, with
+the time it was revoked at the end of its name):
+
+```sh
+deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it refuses to run as root
+```
+
+Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
+Then sign out every session the archive brought back. If you changed the dashboard password after the
+archive's date, the old one is back: set it again with `backend/venv/bin/python -m backend.src.cli
+set-password`, which signs out every session as well. Otherwise:
+
+```sh
+backend/venv/bin/python -m backend.src.cli revoke-sessions
 systemctl --user start cracked-oura
 ```
 
-Write `backup.conf` again (step 4). Sign in to Oura again in the dashboard. Settings and dashboards
-come back from the archive with everything else.
+Write `backup.conf` again (step 4) and run a backup (step 5): `backup_status.json` is not in the archive,
+so until then the server reports no successful backup, and the ring app's pairing wizard stops at its
+first step. Sign in to Oura again in the dashboard. Settings and dashboards come back from the archive
+with everything else.
+
+**Remote access (`pki/`).** The archive brings back the CA that `oura-access.sh` made, with its private
+key, the device list and every device's certificate. **Do not run `oura-access.sh init` before `pki/` is
+back:** with no CA there, `init` makes a new one, and nginx then accepts none of your devices, nor the
+ring app, which pins the CA from its pairing bundle. With `pki/` restored, and the revocations above
+done:
+
+- if nginx on this machine survived (only the data disk was lost), there is nothing more to do: nginx
+  keeps its own copy of the newer list. The next `install` (after an `add-device`, for example) puts
+  the list from `pki/` in, which is why the revocations above come first;
+- if the machine was set up again, install nginx and run `sudo deploy/remote-access/oura-access.sh
+  install`: it copies the CA, the server certificate and `devices.map` from `pki/` into nginx.
+
+Archives made before `pki/` was added to the backup don't have it. Then, if `$DATA.old-<date>/pki`
+survived, copy it back before anything else: `cp -a "$DATA.old-<date>/pki" "$DATA/"`. If it is gone too,
+there is no way around a new CA: `oura-access.sh init`, a new key for every device (`add-device`), and a
+new pairing bundle for the ring app (`add-app` under a new name), imported on the app's Server tab.
+
+**Ring data newer than the archive is lost.** The phone deletes each batch as soon as the server has
+answered 200 for it. So the batches the server stored after the archive was made are in neither the
+archive nor the phone, and the restored server never sees them. Only the ring may still hold those
+records, and the app cannot fetch them again: it keeps its own place in the ring's history and only
+moves forward. A way for the app to resume from what the server has (re-adopting the ring, planned as
+WP-R) does not exist yet. Count the records between the archive's time and the loss as gone, and
+restore the newest archive you have.
+
+With an archive from before the app registered the ring (such as the one from
+[ring-live-setup.md](ring-live-setup.md) step 10), that is every ring reading the server had, not only
+those after the archive: the server stores nothing for a ring before its registration. That is why step
+11 there takes a backup right after the first sync. If the phone changed time zone during the lost
+stretch, later readings may show in the old zone's local time until the phone's next zone change.
+
+An archive older than part of the ring setup needs more. `cli` below is `backend/venv/bin/python -m
+backend.src.cli`, run from the checkout. The step numbers are those of
+[ring-live-setup.md](ring-live-setup.md).
+
+- **Made before `ring init-role` (step 4):** every ring request gets 503 `role_not_set`, and `cli ring
+  authorise` refuses: it says the data directory has no instance role and to run `ring init-role live`
+  first. Run `cli ring init-role live` (never `scratch`) before anything below.
+- **Made before `cli ring authorise` (step 5):** uploads get 403 `ring_not_authorised` and the app pauses
+  them. Run `cli ring authorise <SERIAL>` again at once, then tap **Try again** on the app's line
+  "Uploads to your server are paused". Authorising sets the ring's authorisation time to now, and no
+  command can put the ring's start before it: what the phone held from before it is stored but can
+  never be shown. The registration bullet below then applies too.
+- **Made before `add-app` (step 6):** the server does not know the app's device token (uploads get 401
+  and the app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know
+  its certificate either. Give the app a new bundle, as in steps 6, 7 and 9:
+  `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
+  deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
+  import puts the new credentials in force and lifts the app's upload pause. **Never delete or
+  reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
+  nothing can take the ring over again yet ([mac-first-build.md](mac-first-build.md)).
+- **Made before the wizard stored the ring's key on the server:** the server has no copy of the key.
+  Decoding does not need it, but the server is one of the key's three copies. Run `cli ring set-key
+  <SERIAL>`: if it says `A key is already stored`, the archive has the key and nothing changed;
+  otherwise type the key from your written copy.
+- **Made before the app registered the ring** (such as the step 10 archive): uploads get 403
+  `ring_not_registered`. The app shows "Registration pending", keeps reading the ring and keeps the data
+  on the phone. After its next session with the ring, or at its next launch, it registers the ring
+  again, which lifts the pause. The server then gives the ring a new start, the moment of this
+  registration, because the archive does not say when the ring took its key. Everything the phone
+  uploads from before that moment is stored but not shown: `cli ring status` says `… records are dated
+  outside this ring's interval and are not decoded`, and the ring card on the dashboard says they are
+  not shown. To show them:
+  1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`.
+  2. Import again any Oura export you had imported after the archive's date. Do it first: the next
+     command checks the new start against the Oura readings that are there when it runs.
+  3. Run `cli ring set-cutover <SERIAL> '<start>' --force` and type the serial when asked. `<start>` is
+     the `start` line you wrote down in step 11 with its UTC offset, for example
+     `'2027-01-15T07:00:00-05:00'`. Without that note, use the time you started the reset-day wizard,
+     with its offset. The command deletes nothing. It moves the start and asks for a re-decode, after
+     which the readings show. The date where the baselines switch from Oura's readings to the ring's
+     moves with the start.
+  4. If it refuses with `The start would be before the newest reading imported from Oura.`, the message
+     goes on with that reading's time and a start after it, with the ring's UTC offset, for example
+     `A start after it, in the ring's time zone, is 2027-01-15T07:40:13-05:00`. Run step 3 again with
+     that time: `'2027-01-15T07:40:13-05:00'`. Don't add `--allow-overlap`.
+
+  `cli ring status` then keeps saying `The key is not yet proven on the ring.`: the app reports that
+  proof only once, during the wizard. That line changes nothing else. If `start` already shows the
+  start you wrote down (an archive taken during the wizard can give that), there is nothing to do.
+- **Made before you ended an earlier ring's ownership:** the registration gets 409
+  `another_ring_active` and uploads stay paused. Run `cli ring end-ownership <old serial> --at <time>`
+  again, with the end it had.
+
+Take a backup right after any change to the ring setup ([ring-live-setup.md](ring-live-setup.md)
+does).
 
 ## Old archives
 
@@ -264,6 +412,7 @@ they refuse to run otherwise.
 ```sh
 D=$(mktemp -d /tmp/oura-tests.XXXXXX)
 CRACKED_OURA_DATA_DIR=$D/data HOME=$D/home GNUPGHOME=$D/gpg backend/venv/bin/python -m pytest backend/tests/test_backup_data.py -n auto
+rm -rf "$D"
 ```
 
 (`-n 0` instead of `-n auto` runs them one at a time in one process, for debugging.)
@@ -273,12 +422,17 @@ temporary `GNUPGHOME`: the "server" keyring holds only the public half, the "own
 private half. They check that:
 
 - each archive decrypts with the owner key only;
-- it holds exactly the seven files listed above, with `import_retry/`, the Oura sign-in and logs left
-  out;
+- it holds exactly the seven files and the `pki/` directory listed above, with `import_retry/`, the
+  Oura sign-in and logs left out, and `pki/` comes back with the same contents and file modes;
 - the database passes `integrity_check` and its rows equal the source;
 - the snapshot includes transactions committed to a WAL that a raw file copy would lose, and leaves out
   uncommitted ones;
-- the snapshot waits for a write lock instead of failing;
+- the snapshot waits for a write lock instead of failing, and finishes while another connection
+  commits every 100 ms;
+- `DEST` on the data directory's filesystem, or in a btrfs subvolume of it, is warned about (in
+  `--check`, the run and the status), and `DEST` on another filesystem is not;
+- `pki/` is checked and copied only while `oura-access.sh` does not hold its lock, and an unreadable
+  entry in it is refused with the `find … -execdir chown -h` line that fixes it;
 - file modes are 0700 for the destination and 0600 for archives and the status file;
 - the status file has its exact format;
 - each archive is encrypted to the pinned key only: not to another key with the same user id, and not to
@@ -294,7 +448,7 @@ private half. They check that:
 
 ### By hand, with your key (the design's acceptance checks)
 
-Run these on the server after setup, from the live checkout, with
+Run these on the server after setup, from the checkout the service runs from (`~/Oura`), with
 `DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}`.
 
 1. **A run started by the timer.** The day after enabling the timer:
@@ -335,4 +489,8 @@ Run these on the server after setup, from the live checkout, with
 | `writable by other users` | `chmod 600 backup.conf` or `chmod 700 DEST` |
 | `is not writable` / `is not readable` / `cannot create DEST` | `chmod 700 DEST`, fix the permissions of its parent, or choose another `DEST` |
 | `another backup … is running` | wait for it to finish |
-| `SQLite online backup … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |
+| `SQLite snapshot (VACUUM INTO) … failed` | the database was locked for over 5 minutes or is damaged; check the journal of `cracked-oura` |
+| `…/pki … symbolic link` / `not a regular file or directory` | move that entry out of `pki/` (or make `pki/` a real directory again) |
+| `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the line the message prints, `cd -- <pki> && [ "$(pwd -P)" = <pki> ] && sudo find . -xdev -user 0 \( -type d -o -links 1 \) -execdir chown -h -- <you>: {} +`, with `<pki>` the real path of `pki/`. Not `chown -R`: as root, a hard link in `pki/` would hand you any root-owned file. The `pwd -P` check and `-execdir` keep `find` and `chown` from following a link out of `pki/`. If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
+| `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
+| warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |

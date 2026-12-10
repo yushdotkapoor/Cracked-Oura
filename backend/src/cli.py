@@ -638,6 +638,16 @@ def _database_error(e: sqlite3.Error, changed: bool = True) -> int:
 
 def _interval_refusal(e: Exception, after: str = "Nothing was changed.") -> int:
     hint = _INTERVAL_HINTS.get(getattr(e, "reason", ""), "")
+    newest = getattr(e, "newest_export", None)
+    if newest is not None:
+        # The check compares local times without a zone (Oura's export has none), so the time is printed so.
+        start = getattr(e, "suggested_start", None)
+        after_it = ("No start after it can be suggested now. Choose a time after it that has passed, with the "
+                    "ring's UTC offset at that time." if start is None
+                    else f"A start after it, in the ring's time zone, is {start.isoformat()}: run the command again "
+                    "with that time.")
+        hint = (f"The newest is at {newest.replace(microsecond=0).isoformat()} local time (Oura's export has no UTC "
+                f"offset). {after_it} Or, to move it there anyway, add --allow-overlap.")
     return _error(" ".join(part for part in (str(e), hint, after) if part))
 
 

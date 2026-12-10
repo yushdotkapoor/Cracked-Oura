@@ -55,7 +55,6 @@ GREP = shutil.which("grep")
 CAT = shutil.which("cat")
 SYNC = shutil.which("sync")
 CHOWN = shutil.which("chown")
-STAT = shutil.which("stat")
 MKTEMP = shutil.which("mktemp")
 OPENSSL = "/usr/bin/openssl" if os.access("/usr/bin/openssl", os.X_OK) else shutil.which("openssl")
 NGINX = shutil.which("nginx") or ("/usr/sbin/nginx" if os.access("/usr/sbin/nginx", os.X_OK) else None)
@@ -225,9 +224,11 @@ class Sandbox:
         self.tmp = root / "tmp"
         self.data = root / "data"
         self.nginx_dir = root / "nginx-conf"
+        self.nginx_etc = root / "nginx-etc"         # sites-available/ and sites-enabled/: never /etc/nginx
         self.stubbin = root / "stubbin"
         self.cli_log = root / "cli.log"
-        for d in (self.home, self.tmp, self.data, self.stubbin):
+        for d in (self.home, self.tmp, self.data, self.stubbin, self.nginx_etc / "sites-available",
+                  self.nginx_etc / "sites-enabled"):
             d.mkdir(parents=True)
         self.data.chmod(0o700)
         (root / "fake_cli.py").write_text(FAKE_CLI)
@@ -266,6 +267,7 @@ class Sandbox:
             "CRACKED_OURA_PKI_DIR": str(self.pki(which)),
             "CRACKED_OURA_DATA_DIR": str(self.data),
             "CRACKED_OURA_NGINX_DIR": str(self.nginx_dir),
+            "CRACKED_OURA_NGINX_ETC": str(self.nginx_etc),
             "FAKE_CLI_SANDBOX": str(self.root),
             "FAKE_CLI_LOG": str(self.cli_log),
             "FAKE_CLI_REPO": str(REPO),
@@ -333,18 +335,27 @@ class Sandbox:
         """The ring commands the script ran, in order: ["list-devices"], ["add-device", "<name>"], ..."""
         return [c["argv"][3:5] for c in self.cli_calls()]
 
-    def fake_root(self) -> str:
-        """A PATH on which `id -u` says 0 and the commands `install` uses only record their call."""
+    def fake_root(self, copying: bool = False) -> str:
+        """
+        A PATH on which `id -u` says 0 and the commands `install` uses record their call, and the call that makes
+        the log STUB_FAIL_ON lines long fails. With `copying`, install and ln then do their work, in the sandbox
+        (install without -o and -g, which only root may give); otherwise they only record.
+        """
         log = self.root / "root-commands.log"
         (self.stubbin / "id").write_text(
             '#!/bin/sh\nif [ "$1" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi\n'
         )
+        work = {
+            "install": ('for a; do shift; if [ -n "$skip" ]; then skip=; elif [ "$a" = -o ] || [ "$a" = -g ]; then '
+                        f'skip=1; else set -- "$@" "$a"; fi; done\nexec "{shutil.which("install")}" "$@"\n'),
+            "ln": f'exec "{shutil.which("ln")}" "$@"\n',
+        }
         for name in ("install", "ln", "nginx", "systemctl", "ufw"):
             (self.stubbin / name).write_text(
                 f'#!/bin/sh\necho "{name} $*" >> "{log}"\n'
                 'if [ -n "$STUB_FAIL_ON" ] && [ "$(wc -l < "' + str(log) + '")" -ge "$STUB_FAIL_ON" ]; then\n'
                 '    exit 1\nfi\n'
-                'exit 0\n'
+                + (work[name] if copying and name in work else 'exit 0\n')
             )
         for stub in self.stubbin.iterdir():
             stub.chmod(0o755)
@@ -446,7 +457,7 @@ def _cert_text(crt: Path) -> str:
 
 # --- The commands that existed before add-app: old and new side by side ---------------------------
 
-def test_usage_gains_only_the_add_app_line_and_two_paragraphs(both):
+def test_usage_gains_only_the_add_app_line_and_three_paragraphs(both):
     for args in ((), ("no-such-command",)):
         old = both.result("old", *args)
         new = both.result("new", *args)
@@ -454,13 +465,15 @@ def test_usage_gains_only_the_add_app_line_and_two_paragraphs(both):
         new_lines, old_lines = new[1].splitlines(), old[1].splitlines()
         added = [line for line in new_lines if line.startswith("  oura-access.sh add-app <name>")]
         assert len(added) == 1 and "new name each time" in added[0]
-        # The other addition: one paragraph on add-app names, one on the warning lines of revoke-device.
+        # The other additions: one paragraph on add-app names, one on the warning lines of revoke-device and
+        # one on root.
         start = new_lines.index(
             "add-app: the name also becomes the name of the app's ring token, and a token name can be used"
         )
         end = new_lines.index("Files live in ~/.local/share/CrackedOura/pki (override with CRACKED_OURA_PKI_DIR).")
         text = " ".join(new_lines[start:end])
         assert new_lines[end - 1] == "" and "After revoke-device the name cannot be given to an app again" in text
+        assert "Only install runs with sudo: every command that writes in the PKI directory refuses" in text
         rest = new_lines[:start] + new_lines[end:]
         assert [line for line in rest if line not in added] == old_lines
         # The end is as it always was (the old script already showed its first two lines of code).
@@ -480,14 +493,13 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         "was revoked already, so nothing was changed.\" and 0;",
         "- any other name: \"error: no device named '<name>'\" and exit code 1;",
         "- when devices.map cannot be rewritten or locked: an error saying so, exit code 1, nothing revoked.",
-        'Exactly two lines starting with "warning:" come first on standard error',
-        "- run as root (sudo), for a name on the device list: the ring commands never run as root;",
-        "- not run as root, when a ring command fails or cannot be started (no backend interpreter, a "
-        "backend without the `ring` commands), for a name on the device list or not.",
-        "In every other case there is no warning line: as root for a name not on the list (no token is "
-        "looked up), for a name that cannot be a device name (lowercase letters, digits, '-'; nothing is "
-        "looked up), and when the ring commands revoke the token, find it revoked already or find none of "
-        "that name.",
+        'Exactly two lines starting with "warning:" come first on standard error, saying that a ring token was '
+        "not revoked (or could not be looked up) and which command revokes it, when a ring command fails or "
+        "cannot be started (no backend interpreter, a backend without the `ring` commands), for a name on the "
+        "device list or not.",
+        "In every other case there is no warning line: for a name that cannot be a device name (lowercase "
+        "letters, digits, '-'; nothing is looked up), and when the ring commands revoke the token, find it "
+        "revoked already or find none of that name.",
     ):
         assert sentence in paragraph, sentence
 
@@ -534,10 +546,11 @@ def test_the_help_text_says_when_revoke_device_warns(box):
         1, "error: nothing was changed and 'watch' is NOT revoked", 0
     )
     (box.stubbin / "flock").unlink()
-    root = box.fake_root()
-    # As root: two warnings for a name on the list, none for one that is not.
-    assert outcome("iphone", PATH=root) == (0, "revoked", 2)
-    assert outcome("nobody", PATH=root) == (1, "no device", 0)
+    # As root: refused before anything is looked at, on the list or not.
+    refused = (f"error: revoke-device must not run as root (its files in {box.pki('new')} must stay yours); "
+               "run it without sudo")
+    for name in ("iphone", "nobody"):
+        assert outcome(name, PATH=box.fake_root()) == (1, refused, 0)
     # A ring command that fails or cannot be started: two warnings, on the list or not.
     assert outcome("ipad", **failing) == (0, "revoked", 2)
     assert outcome("nobody", **failing) == (1, "no device", 2)
@@ -548,7 +561,7 @@ def test_the_help_text_says_when_revoke_device_warns(box):
     (box.tree("new") / "backend" / "venv" / "bin" / "python").unlink()
     assert outcome("watch") == (0, "revoked", 2)
     assert outcome("nobody") == (1, "no device", 2)
-    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["tv"]
+    assert [line.split("# ")[1] for line in box.map_lines("new")] == ["iphone", "tv"]
 
 
 def test_init_is_unchanged(tmp_path, old_files):
@@ -1371,21 +1384,33 @@ def test_revoke_device_finishes_a_revocation_that_was_cut_short(box):
     assert failing.returncode == 1 and "no device named 'nobody'" in failing.stderr
 
 
-def test_revoke_device_as_root_skips_the_ring_command_and_says_so(box):
+def _pki_files(box: Sandbox) -> dict:
+    """Relative path -> (owner, mode, modification time, bytes) for the PKI directory and everything in it."""
+    base = box.pki("new")
+    return {str(path.relative_to(base)): (st.st_uid, st.st_mode, st.st_mtime_ns,
+                                          path.read_bytes() if path.is_file() else None)
+            for path in [base, *sorted(base.rglob("*"))] for st in [path.lstat()]}
+
+
+@pytest.mark.parametrize("args", [("init", HOST, PORT), ("add-device", "ipad"), ("revoke-device", "mac"),
+                                  ("icon-profile",)], ids=lambda args: args[0])
+def test_the_commands_that_write_in_the_pki_directory_refuse_to_run_as_root(box, args):
+    """
+    WP-O review: whatever they made as root was root's, and a chown back as root in a directory the owner can
+    write would hand the owner any root-owned file hard-linked there. So nothing in pki/ is made as root at all:
+    each of these commands stops before it reads or writes anything (add-app: its own test).
+    WP-O item 20: from a pki/ without state.lock, so a lock taken before the refusal would show (a new file, and a
+    new modification time of pki/ itself).
+    """
     assert box.run("new", "add-device", "mac").returncode == 0
-    path = box.fake_root()
-    done = box.run("new", "revoke-device", "mac", PATH=path)
-    assert done.returncode == 0
-    assert done.stdout == f"Device 'mac' revoked. Apply it with: sudo {box.script('new')} install\n"
-    assert done.stderr == (
-        "warning: run as root, so a ring token of 'mac' (if it has one) was NOT revoked.\n"
-        f"warning: run this as your own user: (cd {box.tree('new')} && backend/venv/bin/python -m backend.src.cli "
-        "ring revoke-device mac)\n"
-    )
-    assert box.map_lines("new") == []
-    unknown = box.run("new", "revoke-device", "nobody", PATH=path)
-    assert unknown.returncode == 1 and unknown.stderr == "error: no device named 'nobody'\n"
-    assert box.cli_calls() == []
+    box.set_role("live")
+    (box.pki("new") / "state.lock").unlink()
+    before = _pki_files(box), box.tmp_entries()
+    done = box.run("new", *args, PATH=box.fake_root())
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == (f"error: {args[0]} must not run as root (its files in {box.pki('new')} must stay "
+                           "yours); run it without sudo\n")
+    assert (_pki_files(box), box.tmp_entries()) == before and box.cli_calls() == []
 
 
 def test_revoke_device_never_passes_an_odd_name_to_the_ring_command(box):
@@ -1696,10 +1721,11 @@ def test_init_never_takes_an_address_the_ring_command_refuses(tmp_path, locale):
     assert sum(script) == 13
 
 
-@pytest.mark.parametrize("host,port", [("a..b", PORT), ("a" * 64 + ".example", PORT), (HOST, "0" + PORT)])
+@pytest.mark.parametrize("host,port", [("a..b", PORT), ("a" * 64 + ".example", PORT)])
 def test_add_app_refuses_an_address_an_older_init_wrote(box, host, port):
     # The init of the script as it was took these; the ring command refuses them. add-app says so
-    # before it makes anything, instead of after the certificate.
+    # before it makes anything, instead of after the certificate. (A port with leading zeros is read as
+    # decimal since WP-O item 20: test_a_port_with_leading_zeros_is_read_as_decimal.)
     box.set_role("live")
     (box.pki("new") / "access.env").write_text(f"HOST={host}\nPORT={port}\nBACKEND_PORT=27419\n")
     before = _state(box)
@@ -1710,11 +1736,6 @@ def test_add_app_refuses_an_address_an_older_init_wrote(box, host, port):
         "run 'oura-access.sh init <hostname> [port]' again with a valid one\n"
     )
     assert _state(box) == before and box.cli_calls() == [] and not box.has_tokens()
-    if host == HOST:
-        # init with the port given again fixes it; the port in access.env alone is refused.
-        assert box.run("new", "init", HOST).stderr == f"error: invalid port: 0{PORT}\n"
-        assert box.run("new", "init", HOST, PORT).returncode == 0
-        assert box.run("new", "add-app", "test1").returncode == 0
 
 
 # --- Paths with shell characters ------------------------------------------------------------------
@@ -1742,17 +1763,16 @@ def test_add_app_and_revoke_hints_quote_their_paths(tmp_path, initialised):
     )
     assert echoed.stdout.splitlines() == ["-r", str(bundle_dir)] and echoed.stderr == ""
 
-    for extra in ({"PATH": odd.fake_root()}, {"FAKE_CLI_MODE": "fail"}):
-        assert odd.run(ODD, "add-device", "mac").returncode == 0
-        done = odd.run(ODD, "revoke-device", "mac", **extra)
-        assert done.returncode == 0
-        line = done.stderr.splitlines()[1]
-        hint = line[line.index("(cd "):]
-        assert hint.startswith("(cd ") and hint.endswith(")")
-        assert shlex.split(hint[1:-1]) == [
-            "cd", str(odd.tree(ODD)), "&&", "backend/venv/bin/python", "-m", "backend.src.cli", "ring", "revoke-device",
-            "mac",
-        ]
+    assert odd.run(ODD, "add-device", "mac").returncode == 0
+    done = odd.run(ODD, "revoke-device", "mac", FAKE_CLI_MODE="fail")
+    assert done.returncode == 0
+    line = done.stderr.splitlines()[1]
+    hint = line[line.index("(cd "):]
+    assert hint.startswith("(cd ") and hint.endswith(")")
+    assert shlex.split(hint[1:-1]) == [
+        "cd", str(odd.tree(ODD)), "&&", "backend/venv/bin/python", "-m", "backend.src.cli", "ring", "revoke-device",
+        "mac",
+    ]
     assert not (odd.root / "PWNED").exists() and not (odd.tree(ODD) / "PWNED").exists()
 
 
@@ -1810,6 +1830,415 @@ def test_install_does_not_run_text_from_the_temporary_directory_name(box):
         assert not (box.root / "PWNED").exists() and not (box.tree("new") / "PWNED").exists()
 
 
+_REST = f"PORT={PORT}\nBACKEND_PORT=27419\n"
+_NOT_A_HOST = "line 1: HOST is not a hostname (letters, digits, '.' and '-')"
+_NOT_A_LINE = "line 4 is not KEY=VALUE"
+
+
+def _not_a_setting(key: str) -> str:
+    return f"line 4 sets {key}, which is not HOST, PORT or BACKEND_PORT"
+
+
+@pytest.mark.parametrize("settings, message", [
+    (f"HOST=$(touch PWNED)\n{_REST}", _NOT_A_HOST),
+    (f"HOST=`touch PWNED`\n{_REST}", _NOT_A_HOST),
+    (f"HOST={HOST};access_log PWNED\n{_REST}", _NOT_A_HOST),
+    (f'HOST="{HOST}"\n{_REST}', _NOT_A_HOST),
+    (f"HOST={HOST}\n{_REST}}} server {{ access_log PWNED; }}\n", _NOT_A_LINE),
+    (f"HOST={HOST}\n{_REST}EVIL=1\n", _not_a_setting("EVIL")),
+    *[(f"HOST={HOST}\n{_REST}{key}=/tmp/PWNED\n", _not_a_setting(key))
+      for key in ("NGINX_CONF_DIR", "NGINX_SITE", "TEMPLATE", "OPENSSL", "PKI_DIR")],
+    (f"HOST={HOST}\nPORT={PORT}x\nBACKEND_PORT=27419\n", "line 2: PORT is not a port number from 1 to 65535"),
+    (f"HOST={HOST}\nPORT=70000\nBACKEND_PORT=27419\n", "line 2: PORT is not a port number from 1 to 65535"),
+    (f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT=\n", "line 3: BACKEND_PORT is not a port number from 1 to 65535"),
+    (f"HOST={HOST}\nPORT={PORT}\n", "has no BACKEND_PORT line"),
+    (f"HOST={HOST}\nHOST=other.example.test\n{_REST}", "has HOST twice"),
+], ids=["command-substitution", "backticks", "semicolon-directive", "quotes", "newline-directive", "unknown-key",
+        "nginx-conf-dir", "nginx-site", "template", "openssl", "pki-dir", "port-not-a-number", "port-too-big",
+        "empty-backend-port", "missing-key", "key-twice"])
+def test_install_refuses_an_access_env_it_would_not_have_written(box, settings, message):
+    """
+    WP-O item 16: access.env was sourced, by `sudo … install` too, and pki/ can be written by the uid that runs
+    the backend. It is read as data now: only HOST, PORT and BACKEND_PORT, once each, with values that can hold
+    neither shell code nor nginx syntax; any other key (a path or tool of the script's) is refused by name. Every
+    command reads it so (render here, and `sudo list` as well); the original file installs as before.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env = box.pki("new") / "access.env"
+    good = env.read_text()
+    env.write_text(settings)
+    root = box.fake_root()
+    for done in (box.run("new", "install", PATH=root), box.run("new", "list", PATH=root),
+                 box.run("new", "render", "1", "/x")):
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr == f"error: {env} {message}; refusing to use it\n"
+    # Nothing was installed, nothing was left in TMPDIR, and nothing in the file ran.
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+    assert not (box.root / "PWNED").exists() and not (box.tree("new") / "PWNED").exists()
+    env.write_text(good)
+    assert box.run("new", "install", PATH=root).returncode == 0
+
+
+_FP = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("line", ["include /etc/passwd;", "}", f"{_FP} 1; access_log PWNED; # mac",
+                                  "} server { listen 1; access_log PWNED; }", f"{_FP.upper()} 1; # mac",
+                                  "# a note\twith a tab"],
+                         ids=["include", "stray-brace", "semicolon", "server-block", "uppercase", "control-character"])
+def test_install_refuses_a_device_list_with_a_line_it_would_not_have_written(box, line):
+    """
+    WP-O item 16: nginx includes devices.map inside its `map` block, read as root, so a line in it could be any
+    directive. install takes only the lines add-device and add-app write, comments and blank lines, names the
+    first other line, and installs the copy it checked.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    devices = box.pki("new") / "devices.map"
+    good = devices.read_text()
+    devices.write_text(good + line + "\n")
+    root = box.fake_root()
+    done = box.run("new", "install", PATH=root)
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == (f"error: {devices} line 2 is not '<fingerprint> 1; # <name>', a comment or blank; "
+                           "refusing to install it\n")
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+def test_install_takes_the_lines_add_device_writes_with_comments_and_blank_lines(box):
+    for name in ("mac", "iphone-2"):
+        assert box.run("new", "add-device", name).returncode == 0
+    devices = box.pki("new") / "devices.map"
+    devices.write_text("# devices\n\n" + devices.read_text() + "   \n\t# revoked: ipad\n")
+    done = box.run("new", "install", PATH=box.fake_root())
+    assert done.returncode == 0, done.stderr
+    # Every file root takes from pki/ is installed from the copy it read once into its own directory.
+    log = (box.root / "root-commands.log").read_text().splitlines()
+    copies = log[1].split()[-4:-1] + log[2].split()[-2:-1]
+    for copy, name in zip(copies, ("ca.crt", "server.crt", "devices.map", "server.key")):
+        assert re.fullmatch(re.escape(f"{box.tmp}/tmp.") + r"\w+/" + re.escape(name), copy), copy
+
+
+@pytest.mark.parametrize("name", ["ca.crt", "server.crt", "server.key", "devices.map"])
+def test_install_refuses_a_pki_file_that_is_a_symbolic_link(box, name):
+    # WP-O item 16: root reads these four files at install; a link could point them anywhere.
+    assert box.run("new", "add-device", "mac").returncode == 0
+    path = box.pki("new") / name
+    real = box.root / f"real-{name}"
+    path.rename(real)
+    path.symlink_to(real)
+    root = box.fake_root()
+    done = box.run("new", "install", PATH=root)
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == f"error: {path} is a symbolic link or not a regular file; refusing to install it\n"
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+    path.unlink()
+    real.rename(path)
+    assert box.run("new", "install", PATH=root).returncode == 0
+
+
+READ_MAX = 1 << 20   # the script's READ_MAX
+
+
+def _bounded(box: Sandbox, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    """box.run, failing instead of hanging: after 20 seconds the script and everything it started are killed."""
+    proc = subprocess.Popen([BASH, str(box.script("new")), *args], env=box.env("new", **extra), cwd=str(box.root),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail(f"oura-access.sh {' '.join(args)} hung")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _make(path: Path, kind: str, good: bytes) -> None:
+    path.unlink()
+    if kind == "link-to-dev-zero":
+        path.symlink_to("/dev/zero")
+    elif kind == "link-to-a-good-copy":
+        (path.parent / "good-copy").write_bytes(good)
+        path.symlink_to(path.parent / "good-copy")
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:  # over READ_MAX, though it would be read
+        path.write_bytes(good + b"#" * (READ_MAX + 1 - len(good)) + b"\n")
+
+
+@pytest.mark.parametrize("name", ["ca.crt", "server.crt", "server.key", "devices.map"])
+@pytest.mark.parametrize("kind", ["link-to-dev-zero", "fifo", "over-1-MiB"])
+def test_install_reads_no_pki_file_without_bound(box, name, kind):
+    """
+    WP-O item 19: a pki/ file swapped for a link to /dev/zero or a FIFO must not make root's install write without
+    end or wait for ever. Each one is checked, then read once, capped and not through a link (read_capped); more
+    than READ_MAX bytes is refused.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    path = box.pki("new") / name
+    _make(path, kind, path.read_bytes())
+    done = _bounded(box, "install", PATH=box.fake_root())
+    why = "is over 1 MiB" if kind == "over-1-MiB" else "is a symbolic link or not a regular file"
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr.splitlines()[-1] == f"error: {path} {why}; refusing to install it"
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+@pytest.mark.parametrize("kind", ["link-to-dev-zero", "link-to-a-good-copy", "fifo", "over-1-MiB"])
+def test_no_command_reads_access_env_without_bound(box, kind):
+    """
+    WP-O item 19: every command reads access.env once, capped, not through a link and without waiting for a FIFO's
+    writer (read_capped): a link is refused, even to a good copy; a FIFO with no writer reads as empty.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env = box.pki("new") / "access.env"
+    _make(env, kind, env.read_bytes())
+    why = {"fifo": "has no HOST line",
+           "over-1-MiB": "is over 1 MiB"}.get(kind, "could not be read, or is a symbolic link")
+    root = box.fake_root()
+    for args, extra in ((("install",), {"PATH": root}), (("list",), {"PATH": root}), (("render", "1", "/x"), {})):
+        done = _bounded(box, *args, **extra)
+        assert (done.returncode, done.stdout, done.stderr) == (1, "", f"error: {env} {why}; refusing to use it\n")
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+def test_access_env_is_checked_in_the_c_locale(box):
+    """
+    WP-O item 19: in en_US.UTF-8, bash's [A-Za-z] matches ä, so without read_settings' LC_ALL=C a HOST no hostname
+    has would pass.
+    """
+    probe = subprocess.run([BASH, "-c", "[[ ä =~ ^[A-Za-z]$ ]]"], env={"LC_ALL": "en_US.UTF-8"}, capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("this test needs a locale in which bash's [A-Za-z] matches ä, and en_US.UTF-8 is not one here")
+    env = box.pki("new") / "access.env"
+    assert box.run("new", "add-device", "mac").returncode == 0
+    env.write_text(f"HOST=exämple.com\n{_REST}", encoding="utf-8")
+    for args, extra in ((("install",), {"PATH": box.fake_root()}), (("list",), {}), (("render", "1", "/x"), {})):
+        done = box.run("new", *args, LC_ALL="en_US.UTF-8", **extra)
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr == f"error: {env} {_NOT_A_HOST}; refusing to use it\n"
+
+
+def test_access_env_takes_a_host_of_at_most_253_characters(box):
+    env = box.pki("new") / "access.env"
+    for host in (".".join([LABEL63] * 3 + ["b" * 61]), ".".join([LABEL63] * 3 + ["b" * 62])):
+        env.write_text(f"HOST={host}\n{_REST}")
+        done = box.run("new", "list")
+        if len(host) == 253:
+            assert done.returncode == 0 and done.stdout.startswith(f"Address: https://{host}:{PORT} "), done.stderr
+        else:
+            assert (done.returncode, done.stdout) == (1, "")
+            assert done.stderr == f"error: {env} line 1: HOST is longer than 253 characters; refusing to use it\n"
+
+
+@pytest.mark.parametrize("port, backend, decimal, backend_decimal", [("012470", "027419", "12470", "27419"),
+                                                                     ("08", "09", "8", "9")])
+def test_a_port_with_leading_zeros_is_read_as_decimal(box, tmp_path, port, backend, decimal, backend_decimal):
+    """
+    WP-O item 20: read_settings took PORT=012470 as written, and ufw hands that to iptables, which reads it as
+    octal: 5432 was opened. Read as decimal once (08 and 09 too, which are no octal number), nginx, ufw, add-app,
+    every printed line and the access.env init writes back get the decimal port; so does a first init's
+    BACKEND_PORT from the environment.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    box.set_role("live")
+    env = box.pki("new") / "access.env"
+    env.write_text(f"HOST={HOST}\nPORT={port}\nBACKEND_PORT={backend}\n")
+    log = box.root / "root-commands.log"
+    box.fake_root(copying=True)
+    root = box.stub_path("ufw", f'echo "ufw $*" >> "{log}"\nif [ "$1" = status ]; then echo "Status: active"; fi\n')
+    done = box.run("new", "install", PATH=root)
+    assert done.returncode == 0, done.stderr
+    assert f"ufw allow {decimal}/tcp comment Cracked Oura (client certificate required)" in log.read_text().splitlines()
+    site = (box.nginx_etc / "sites-available" / "cracked-oura").read_text()
+    assert site.count(f"listen {decimal} ssl") == 2 and f"proxy_pass http://127.0.0.1:{backend_decimal};" in site
+    assert f"Writing {box.nginx_etc}/sites-available/cracked-oura (port {decimal})...\n" in done.stdout
+    assert f"Allowing TCP {decimal} through ufw...\n" in done.stdout
+    assert f"open https://{HOST}:{decimal} on a device" in done.stdout
+    listed = box.run("new", "list")
+    assert listed.stdout.startswith(f"Address: https://{HOST}:{decimal}  (backend 127.0.0.1:{backend_decimal})\n")
+    assert box.run("new", "add-app", "test1").returncode == 0
+    urls = [c["argv"][c["argv"].index("--url") + 1] for c in box.cli_calls() if "--url" in c["argv"]]
+    assert urls == [f"https://{HOST}:{decimal}"]
+    assert box.run("new", "init", HOST).returncode == 0
+    assert env.read_text() == f"HOST={HOST}\nPORT={decimal}\nBACKEND_PORT={backend_decimal}\n"
+    box.stub_path("openssl-that-makes-nothing", "exit 0\n")
+    fresh = tmp_path / "fresh-pki"
+    first = box.run("new", "init", HOST, PORT, BACKEND_PORT=backend, CRACKED_OURA_PKI_DIR=str(fresh),
+                    OPENSSL=str(box.stubbin / "openssl-that-makes-nothing"))
+    assert first.returncode == 0, first.stderr
+    assert (fresh / "access.env").read_text() == f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT={backend_decimal}\n"
+
+
+def test_install_refuses_a_pki_directory_root_owns(box):
+    # WP-O item 20: init runs only as the owner, so a pki/ that root owns (here /, also through a link) is not one
+    # it made; root reads nothing from it.
+    assert os.stat("/").st_uid == 0
+    (box.root / "to-root").symlink_to("/")
+    root = box.fake_root()
+    for pki in ("/", str(box.root / "to-root")):
+        done = box.run("new", "install", PATH=root, CRACKED_OURA_PKI_DIR=pki)
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr == f"error: {pki} is owned by root; refusing to install from it\n"
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+def test_install_reads_every_pki_file_in_the_directory_it_entered(box):
+    """
+    WP-O item 20: nofollow guards only a file's own name. install enters pki/ once and reads every file by its name
+    there, so pki/ swapped for a link to another directory after that (here right after the owner check) changes
+    nothing it reads: not the four files it installs, and not access.env.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    pki, other, mark = box.pki("new"), box.root / "other", box.root / "swapped"
+    names = ("ca.crt", "server.crt", "server.key", "devices.map")
+    good = {name: (pki / name).read_bytes() for name in names}
+    shutil.copytree(pki, other)
+    for name in names:
+        (other / name).write_text(f"# not the {name} install entered pki/ for\n")
+    (other / "access.env").write_text(f"HOST={HOST}\nPORT=1\nBACKEND_PORT=27419\n")
+    box.fake_root(copying=True)
+    root = box.stub_path("stat", f'if [ "$2" = %u ] && [ ! -e "{mark}" ]; then : > "{mark}"; '
+                                 f'mv "{pki}" "{pki}.entered" && ln -s "{other}" "{pki}"; fi\n'
+                                 f'exec "{shutil.which("stat")}" "$@"\n')
+    done = box.run("new", "install", PATH=root)
+    assert done.returncode == 0, done.stderr
+    assert mark.exists() and pki.resolve() == other
+    assert {name: (box.nginx_dir / name).read_bytes() for name in names} == good
+    assert f"listen {PORT} ssl;" in (box.nginx_etc / "sites-available" / "cracked-oura").read_text()
+
+
+def test_install_checks_the_device_list_it_copied_not_the_one_in_pki(box):
+    """
+    WP-O item 20: the line check reads root's copy. Here devices.map has a bad line when it is copied and the good
+    list again right after (a dd that rewrites it): install refuses. A check of the file in pki/ would pass, and
+    the copy with the bad line would be installed.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    devices, good = box.pki("new") / "devices.map", box.root / "good-devices.map"
+    good.write_bytes(devices.read_bytes())
+    devices.write_text(good.read_text() + "} server { listen 1; access_log PWNED; }\n")
+    box.fake_root()
+    root = box.stub_path("dd", f'"{shutil.which("dd")}" "$@"; rc=$?\n'
+                               f'if [ "$1" = if=devices.map ]; then cp "{good}" "{devices}"; fi\nexit $rc\n')
+    done = box.run("new", "install", PATH=root)
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == (f"error: {devices} line 2 is not '<fingerprint> 1; # <name>', a comment or blank; "
+                           "refusing to install it\n")
+    assert devices.read_bytes() == good.read_bytes()                        # the dd did rewrite it
+    assert not (box.root / "root-commands.log").exists() and box.tmp_entries() == []
+
+
+def _nginx_files(box: Sandbox) -> dict:
+    """Path -> (mode, bytes or link target, modification time) for what install writes in nginx, and its directory."""
+    paths = [box.nginx_dir, *sorted(box.nginx_dir.glob("*")), box.nginx_etc / "sites-available" / "cracked-oura",
+             box.nginx_etc / "sites-enabled" / "cracked-oura"]
+    return {str(path): (stat.S_IMODE(st.st_mode),
+                        os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None,
+                        st.st_mtime_ns if stat.S_ISREG(st.st_mode) else None)
+            for path in paths if os.path.lexists(path) for st in [path.lstat()]}
+
+
+_PUT_BACK = "The nginx files are back as they were before this install; nginx was not reloaded.\n"
+_PUT_BACK_IN_RELOAD = ("The nginx files are back as they were before this install, but nginx may already have loaded "
+                       "the new ones: run 'sudo nginx -t && sudo systemctl reload nginx' to load these.\n")
+# The call that fails (STUB_FAIL_ON): the first write, the link, nginx -t, the reload.
+_FAILURES = {"1": ("install", _PUT_BACK), "5": ("ln", _PUT_BACK),
+             "6": ("nginx", "error: nginx -t refused the new configuration\n" + _PUT_BACK),
+             "7": ("systemctl", _PUT_BACK_IN_RELOAD)}
+_CALLS = ["install"] * 4 + ["ln", "nginx", "systemctl"]
+
+
+@pytest.mark.parametrize("fail_on", list(_FAILURES), ids=[call for call, _ in _FAILURES.values()])
+def test_install_puts_the_nginx_files_back_when_it_fails(box, fail_on):
+    """
+    WP-O item 20: install writes the live files before `nginx -t` can test them. On any failure from the first
+    write until nginx has reloaded, they are put back exactly: a configuration nginx refuses would stop every site at
+    its next start.
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    root = box.fake_root(copying=True)
+    assert box.run("new", "install", PATH=root).returncode == 0
+    before = _nginx_files(box)
+    assert len(before) == 7                                   # the directory, four files, the site and its link
+    assert box.run("new", "add-device", "ipad").returncode == 0      # so the second install changes devices.map
+    log = box.root / "root-commands.log"
+    log.unlink()
+    done = box.run("new", "install", PATH=root, STUB_FAIL_ON=fail_on)
+    assert (done.returncode, done.stderr) == (1, _FAILURES[fail_on][1])
+    assert [line.split()[0] for line in log.read_text().splitlines()] == _CALLS[:int(fail_on)]
+    assert _nginx_files(box) == before and box.tmp_entries() == []
+
+
+@pytest.mark.parametrize("fail_on", list(_FAILURES), ids=[call for call, _ in _FAILURES.values()])
+def test_a_first_install_that_fails_leaves_nothing_in_nginx(box, fail_on):
+    assert box.run("new", "add-device", "mac").returncode == 0
+    done = box.run("new", "install", PATH=box.fake_root(copying=True), STUB_FAIL_ON=fail_on)
+    assert (done.returncode, done.stderr) == (1, _FAILURES[fail_on][1])
+    assert len((box.root / "root-commands.log").read_text().splitlines()) == int(fail_on)
+    assert _nginx_files(box) == {} and box.tmp_entries() == []
+
+
+def _second_install_stopped(box: Sandbox, sig: int, during: str, **extra: str) -> tuple:
+    """
+    After a good install and a new device, a second install with `during` (nginx or systemctl) waiting, and `sig`
+    sent to its process group once that call has begun. Returns (the files before, exit status, stderr).
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    root = box.fake_root(copying=True)
+    assert box.run("new", "install", PATH=root).returncode == 0
+    before = _nginx_files(box)
+    assert box.run("new", "add-device", "ipad").returncode == 0      # so the second install changes devices.map
+    log = box.root / "root-commands.log"
+    log.unlink()
+    box.stub_path(during, f'echo "{during} $*" >> "{log}"\nexec sleep 30\n')
+    proc = subprocess.Popen([BASH, str(box.script("new")), "install"], env=box.env("new", PATH=root, **extra),
+                            cwd=str(box.root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True, preexec_fn=_default_signals)
+    try:
+        deadline = time.monotonic() + 30
+        while not (log.exists() and any(line.startswith(during) for line in log.read_text().splitlines())):
+            assert proc.poll() is None and time.monotonic() < deadline, proc.communicate()
+            time.sleep(0.05)
+        os.killpg(proc.pid, sig)
+        _, err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail("install did not end after the signal")
+    return before, proc.returncode, err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=["INT", "TERM", "HUP"])
+@pytest.mark.parametrize("during", ["nginx", "systemctl"])
+def test_install_puts_the_nginx_files_back_when_a_signal_stops_it(box, sig, during):
+    """
+    WP-O item 21: a signal to the process group while nginx -t or the reload ran (Ctrl-C, a dropped SSH session)
+    gave the EXIT trap the 0 of `ln`, so the new, untested files stayed live and nothing was said. Now any exit
+    between the first change and a finished reload puts them back, says so, and the status is not 0. In the
+    reload, nginx may have loaded the new files already, and the message says that.
+    """
+    before, status, err = _second_install_stopped(box, sig, during)
+    assert status != 0
+    assert err.splitlines()[-1] + "\n" == (_PUT_BACK if during == "nginx" else _PUT_BACK_IN_RELOAD), err
+    assert _nginx_files(box) == before and box.tmp_entries() == []
+
+
+@pytest.mark.parametrize("second", ["INT", "TERM", "HUP"])
+def test_a_second_signal_does_not_stop_the_put_back(box, second):
+    # WP-O item 21: Ctrl-C pressed again, or the session dropped, while the files are put back. Here the first copy
+    # back sends the signal to the whole process group once it has copied; it survives only as the script does,
+    # by the ignore it inherits.
+    mark = box.root / "second-signal-sent"
+    box.stub_path("cp", f'"{shutil.which("cp")}" "$@" || exit\n'
+                        f'case "$3" in */live/*) if [ ! -e "{mark}" ]; then : > "{mark}"; kill -{second} 0; fi ;; '
+                        'esac\n')
+    before, status, err = _second_install_stopped(box, signal.SIGINT, "nginx")
+    assert mark.exists() and status != 0
+    assert err.splitlines()[-1] + "\n" == _PUT_BACK, err
+    assert _nginx_files(box) == before and box.tmp_entries() == []
+
+
 # --- State files keep their owner, group and mode -------------------------------------------------
 
 # A group this user is in besides the primary one: a state file given to it shows whether a rewrite
@@ -1825,11 +2254,10 @@ def _logging_chown(box: Sandbox) -> tuple:
     return log, box.stub_path("chown", f'echo "$*" >> "{log}"\nexec "{CHOWN}" "$@"\n')
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o444])
-def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as_root):
+def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode):
     """
-    `sudo oura-access.sh add-device` must leave devices.map as readable for its owner as it found
+    `oura-access.sh add-device` must leave devices.map as readable for its owner as it found
     it. The old script appended to the file (add-device) or wrote into it (init), which keeps owner,
     group and mode; the new one replaces the file, so it has to copy them. Old and new side by side,
     for every command that rewrites a state file.
@@ -1837,8 +2265,6 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     group = OTHER_GROUPS[0] if OTHER_GROUPS else os.getegid()
     for which in ("old", "new"):
         assert both.run(which, "add-device", "mac").returncode == 0
-    if as_root:
-        both.fake_root()
     log, path = _logging_chown(both)
     seen, codes = {}, {}
     for which in ("old", "new"):
@@ -1884,13 +2310,10 @@ def test_every_rewrite_of_a_state_file_keeps_owner_group_and_mode(both, mode, as
     assert len(set(new_names)) == len(new_names)
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
-def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_path, old_files, as_root):
+def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_path, old_files):
     fresh = Sandbox(tmp_path)
     fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
     fresh.add_tree("old", *old_files)
-    if as_root:
-        fresh.fake_root()
     log, path = _logging_chown(fresh)
     for which in ("old", "new"):
         assert fresh.run(which, "init", HOST, PORT, PATH=path).returncode == 0
@@ -1904,14 +2327,12 @@ def test_a_state_file_that_did_not_exist_gets_what_the_old_script_gave_it(tmp_pa
     assert not (fresh.pki("old") / "state.lock").exists()
 
 
-@pytest.mark.parametrize("as_root", [True, False], ids=["fake-root", "owner"])
-def test_a_missing_device_list_is_made_again_as_init_makes_it(both, as_root):
+def test_a_missing_device_list_is_made_again_as_init_makes_it(both):
     # The old script appended to devices.map, which made a missing one. The new one rewrites the
     # list, so it makes a missing one first (under the lock), with init's owner and mode.
-    path = both.fake_root() if as_root else os.environ.get("PATH", "/usr/bin:/bin")
     for which in ("old", "new"):
         (both.pki(which) / "devices.map").unlink()
-    rc, out, err = _same(both, "add-device", "mac", PATH=path)
+    rc, out, err = _same(both, "add-device", "mac")
     assert rc == 0 and err == "" and "Device 'mac' added." in out
     for which in ("old", "new"):
         assert _owner_mode(both.pki(which) / "devices.map") == (os.geteuid(), os.getegid(), "0o600")
@@ -1969,24 +2390,6 @@ def test_the_lock_file_is_made_when_an_older_pki_directory_has_none(box):
     assert _owner_mode(lock) == (os.geteuid(), os.getegid(), "0o600") and lock.read_bytes() == b""
     assert box.run("new", "revoke-device", "mac").returncode == 0
     assert lock.read_bytes() == b"" and box.map_lines("new") == []
-
-
-def test_the_lock_file_is_given_to_the_owner_of_the_pki_directory(box):
-    # Made during a run under sudo the lock file would be root's and the owner could not open it. No
-    # test can be root, so `stat` says here that the lock file is root's, and the script has to answer
-    # with a chown to the owner of the directory before it takes the lock.
-    log, path = _logging_chown(box)
-    lock = box.pki("new") / "state.lock"
-    box.stub_path("stat", f'case "$*" in "-c %u -- {lock}") echo 0 ;; *) exec "{STAT}" "$@" ;; esac\n')
-    assert box.run("new", "add-device", "mac", PATH=path).returncode == 0
-    calls = log.read_text().splitlines()
-    assert calls[0] == f"-- {os.geteuid()} {lock}"
-    assert calls[1].startswith(f"--reference={box.pki('new')}/devices.map -- ")
-    # When that chown fails nothing is changed.
-    original = (box.pki("new") / "devices.map").read_bytes()
-    path = box.stub_path("chown", "exit 1\n")
-    done = box.run("new", "add-device", "iphone", PATH=path)
-    assert done.returncode == 1 and (box.pki("new") / "devices.map").read_bytes() == original
 
 
 def _slow_sync(box: Sandbox, seconds: float = 1.0) -> str:
@@ -2099,6 +2502,18 @@ def test_add_app_runs_of_one_name_at_the_same_time_leave_the_winner_whole(box):
     bundle = json.loads((box.tmp / box.tmp_entries()[0] / "same.ouraring").read_text())
     assert base64.b64decode(bundle["p12_b64"]) == (devices / "same.p12").read_bytes()
     assert box.ring_calls() == [LIST, LIST, ["add-device", "same"]] and not _leftovers(box)
+
+
+def test_icon_profile_holds_the_lock_while_it_writes_the_profile(box):
+    # backup-data.sh copies pki/ under a shared lock, so it must never see the profile half written. The
+    # profile's UUIDs come from `tr`, run while the heredoc fills the already truncated file.
+    log = box.root / "tr.log"
+    lock = box.pki("new") / "state.lock"
+    path = box.stub_path("tr", f'if flock -n -s "{lock}" true; then echo free; else echo held; fi >> "{log}"\n'
+                               f'exec "{shutil.which("tr")}" "$@"\n')
+    done = box.run("new", "icon-profile", PATH=path)
+    assert done.returncode == 0, done.stderr
+    assert log.read_text().splitlines() == ["held", "held"]
 
 
 def test_a_state_change_waits_while_another_process_holds_the_lock(box):

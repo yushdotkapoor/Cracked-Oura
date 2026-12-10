@@ -49,7 +49,7 @@ import sys
 import threading
 import time
 import types
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -300,6 +300,26 @@ def test_set_cutover_later_requests_from_the_old_start_and_never_raises_a_reques
     assert decode_state(ring_id) == (1, 5, 2, "{}")  # the standing lower request stays; the request is counted
 
 
+def test_the_start_line_noted_with_its_offset_gives_the_old_start_back_after_a_restore(env, capsys, monkeypatch):
+    """
+    docs/ring-live-setup.md step 11 and docs/backup.md: the owner notes the `start` line of `ring status` with the
+    zone's UTC offset. After a restore from an archive taken before registration, the app registers the ring again
+    and its start is that moment; `set-cutover <serial> <noted start> --force` with the typed serial puts it back.
+    """
+    register(SERIAL, tz=NEW_YORK, now=CUTOVER)
+    (noted,) = [line.split()[1] for line in status_run(capsys, monkeypatch).splitlines()
+                if line.strip().startswith("start ")]
+    assert noted == "2027-01-06T07:00:00"
+    with tx() as conn:  # the restored archive: authorised, never registered
+        conn.execute("DELETE FROM ring_timezone")
+        conn.execute("UPDATE ring_device SET cutover_utc_ms = NULL, cutover_at = NULL, registered_at_ms = NULL")
+    register(SERIAL, tz=NEW_YORK, now=NOW - DAY)
+    assert one("SELECT cutover_utc_ms FROM ring_device") == (NOW - DAY,)
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, noted + "-05:00", "--force", lines=[SERIAL])
+    assert r.code == 0 and r.prompts == 1, r.err
+    assert one("SELECT cutover_utc_ms FROM ring_device") == (CUTOVER,)
+
+
 def test_set_cutover_refuses_without_force(env, capsys, monkeypatch):
     registered()
     before = snapshot()
@@ -378,6 +398,75 @@ def test_set_cutover_with_allow_overlap_says_what_it_does_to_the_nights(env, cap
     assert "statistics" in r.before_prompt[0]
     assert one("SELECT cutover_utc_ms FROM ring_device")[0] == NEW_START_MS
     assert decode_state(ring_id)[:3] == (1, NEW_START_MS, 1)
+
+
+_REFUSED_BEFORE_EXPORT = (f"Error: {store.INTERVAL_REFUSALS['before_export_rows']} The newest is at {{newest}} local "
+                          "time (Oura's export has no UTC offset). {after_it} Or, to move it there anyway, add "
+                          "--allow-overlap. Nothing was changed.\n")
+
+
+def _export_reading_and_its_neighbours(ring_id: int, newest_in: str, newest: datetime) -> None:
+    other = "temperature" if newest_in == "heart_rate" else "heart_rate"
+    add_reading(other, newest - timedelta(hours=1))
+    add_reading(newest_in, newest)
+    add_reading(other, newest + timedelta(days=1), ring_id=ring_id)    # the ring's own reading does not count
+
+
+@pytest.mark.parametrize("newest_in, newest, suggested, short, berlin_from", [
+    ("heart_rate", datetime(2027, 1, 5, 10, 15, 30, 500000), "2027-01-05T10:15:31-05:00", "2027-01-05T10:15:30-05:00",
+     None),
+    ("temperature", datetime(2027, 1, 5, 10, 15, 30, 500000), "2027-01-05T10:15:31-05:00", "2027-01-05T10:15:30-05:00",
+     None),
+    # New York skips from 02:00 to 03:00 that night. A second after the reading, with the offset after the change,
+    # is 01:00 in New York: refused. The suggestion is the first instant after the gap.
+    ("heart_rate", datetime(2027, 3, 14, 1, 59, 59, 400000), "2027-03-14T03:00:00-04:00", "2027-03-14T02:00:00-04:00",
+     None),
+    # 01:00 to 02:00 comes twice that night. 01:30:01 the first time (-04:00) is already after the reading by its
+    # local time, so that is the suggestion, not the same time an hour later (-05:00).
+    ("heart_rate", datetime(2027, 11, 7, 1, 30, 0, 500000), "2027-11-07T01:30:01-04:00", "2027-11-07T01:30:00-04:00",
+     None),
+    # A ring that later moved to Berlin: the reading's time read in Berlin is 09:15:31Z, which the ring's log puts
+    # at 04:15:31 in New York, before the reading. Only the check drops it.
+    ("heart_rate", datetime(2027, 1, 5, 10, 15, 30, 500000), "2027-01-05T10:15:31-05:00", "2027-01-05T10:15:30-05:00",
+     ms(2027, 1, 12)),
+], ids=["heart_rate", "temperature", "dst-gap", "dst-fold", "two-zones"])
+def test_set_cutover_refusal_names_the_newest_export_reading_and_a_start_after_it(
+        env, capsys, monkeypatch, newest_in, newest, suggested, short, berlin_from):
+    """
+    WP-O items 17, 19 and 20: backup.md says to start just after the newest Oura reading, so the refusal names it
+    (the value the check compares against, the newest of both tables, to the second, local time without an offset:
+    the export has none) and a start after it in the ring's zone, which the same check takes. Typed back, that start
+    is accepted; the reading's own time, or a second later in a DST gap, is not.
+    """
+    ring_id = registered()
+    if berlin_from is not None:
+        with tx() as conn:
+            conn.execute("INSERT INTO ring_timezone (ring_id, at_ms, tz_name, utc_offset_s, device_id, batch_pk) "
+                         "VALUES (?, ?, 'Europe/Berlin', 3600, 'test-phone', NULL)", (ring_id, berlin_from))
+    env.clock.now = ms(2027, 12, 1)                                       # after every suggested start
+    _export_reading_and_its_neighbours(ring_id, newest_in, newest)
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, NEW_START, "--force", lines=[SERIAL])
+    assert (r.code, r.prompts) == (1, 0)
+    assert r.err == _REFUSED_BEFORE_EXPORT.format(
+        newest=newest.replace(microsecond=0).isoformat(),
+        after_it=f"A start after it, in the ring's time zone, is {suggested}: run the command again with that time.")
+    assert run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, short, "--force", lines=[SERIAL]).code == 1
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, suggested, "--force", lines=[SERIAL])
+    assert r.code == 0, r.err
+    expected = int(datetime.fromisoformat(suggested).timestamp() * 1000)
+    assert one("SELECT cutover_utc_ms FROM ring_device WHERE serial = ?", (SERIAL,))[0] == expected
+
+
+def test_set_cutover_refusal_suggests_no_start_in_the_future(env, capsys, monkeypatch):
+    # WP-O item 20: a start after a reading newer than now would be refused again (in_future), so none is suggested.
+    ring_id = registered()
+    env.clock.now = ms(2027, 12, 1)
+    _export_reading_and_its_neighbours(ring_id, "heart_rate", datetime(2027, 12, 5, 10, 15, 30, 500000))
+    r = run(capsys, monkeypatch, "ring", "set-cutover", SERIAL, NEW_START, "--force", lines=[SERIAL])
+    assert (r.code, r.prompts) == (1, 0)
+    assert r.err == _REFUSED_BEFORE_EXPORT.format(
+        newest="2027-12-05T10:15:30", after_it="No start after it can be suggested now. Choose a time after it that "
+        "has passed, with the ring's UTC offset at that time.")
 
 
 @pytest.mark.parametrize("answer", ["RING0002", "", None])  # a wrong serial, an empty line, end of input
