@@ -216,3 +216,5 @@ deploy/update-live.sh <commit>   # deploy (or roll back to) a specific commit
 | `CRACKED_OURA_DEBUG` | unset | Set to `1` to enable `/docs` (still requires login) |
 
 See [ROADMAP.md](ROADMAP.md) for what's planned next.
+
+The ring protocol knowledge comes from open_oura (MIT licence); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
