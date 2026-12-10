@@ -296,14 +296,33 @@ final class CodecEnvelopeTests: XCTestCase {
         assertDamaged([chunk([0x05, 0x00])])   // a length with no envelope bytes at all
     }
 
-    func testDamageJumpOfMoreThan180Days() {
+    /// WP-D (critic-far-future-record-cursor-1): a jump of more than 180 days skips that record; it no longer
+    /// damages the fetch.
+    func testAJumpOfMoreThan180DaysIsSkipped() {
         let start: UInt64 = 1_000_000_000
+        let jump = start + 15_552_000_001
         // Across envelopes, against the record delivered just before.
-        assertDamaged([chunk(envelope(bundled(varint: leb128(start)))
-                             + envelope(bundled(varint: leb128(start + 15_552_000_001))))])
+        let across = run([chunk(envelope(bundled(varint: leb128(start))) + envelope(bundled(varint: leb128(jump))))])
+        XCTAssertFalse(across.damaged)
+        XCTAssertEqual(across.records.map(\.ringMs), [start])
+        XCTAssertEqual(across.skipped, 1)
         // Inside one envelope, through a delta chain is impossible (deltas are below 10^8), but an absolute
         // value inside the envelope can jump.
-        assertDamaged([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(start + 15_552_000_001))))])
+        let inside = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump))))])
+        XCTAssertEqual(inside.records.map(\.ringMs), [start])
+        XCTAssertEqual(inside.skipped, 1)
+        // The record after a skipped one is checked against it, the record delivered just before: a delta from
+        // it is kept, and so is a step back.
+        let after = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump))
+                                        + bundled(varint: leb128(5)) + bundled(varint: leb128(start + 7))))])
+        XCTAssertEqual(after.records.map(\.ringMs), [start, jump + 5, start + 7])
+        XCTAssertEqual(after.skipped, 1)
+        // The first record of a fetch has nothing before it: never skipped.
+        XCTAssertEqual(run([chunk(envelope(bundled(varint: leb128((1 << 53) - 1))))]).skipped, 0)
+        // Damage still discards everything, skips included.
+        let damaged = run([chunk(envelope(bundled(varint: leb128(start)) + bundled(varint: leb128(jump)))), [0x42]])
+        XCTAssertTrue(damaged.damaged)
+        XCTAssertEqual(damaged.records, [])
     }
 
     func testDamageChunkPayloadWithoutThe43SubTag() {

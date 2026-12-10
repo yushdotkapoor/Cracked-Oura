@@ -212,6 +212,16 @@ public final class DrainEngine: @unchecked Sendable {
         /// The last accepted record's ring_ms and the phone time at its fetch's summary: the anchor.
         var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
         var firstFetchStart: UInt64?
+        /// The start of the fetch repeated because it skipped records: one repeat per start (WP-D).
+        var skipRepeatStart: UInt64?
+        /// The held marker when an ACCEPT of this session set it from a record no earlier fetch delivered.
+        var unconfirmed: RecordKey?
+        /// Such a marker answered ff at every back-off: `ff_at_top` is learned if the re-read delivers it.
+        var pendingTop: RecordKey?
+        /// Flush-released frames (tag, then the payload after the reference's u32 time) no fetch delivered yet.
+        var released: [[UInt8]] = []
+        var releasedCount = 0
+        var releasedFetched = 0
 
         init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool) {
             self.serial = serial
@@ -274,6 +284,9 @@ public final class DrainEngine: @unchecked Sendable {
             case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
+                if s.releasedCount > 0 {   // [M 9]: two numbers, no record bytes
+                    deps.log.note("drain", "flush: \(s.releasedCount) released, \(s.releasedFetched) also fetched")
+                }
                 return outcome
             }
         }
@@ -443,11 +456,7 @@ public final class DrainEngine: @unchecked Sendable {
         if let end = await send(.flush, s) { return end }
         var quiet = link.arm(afterMs: Self.quietMs)
         let bound = link.arm(afterMs: Self.flushBoundMs)
-        var counted = 0
-        defer {
-            link.disarm(bound)
-            if counted > 0 { deps.log.note("drain", "flush: \(counted) records counted, not stored") }
-        }
+        defer { link.disarm(bound) }
         while true {
             switch await link.next() {
             case .notification(let bytes):
@@ -460,7 +469,12 @@ public final class DrainEngine: @unchecked Sendable {
                         link.disarm(quiet)
                         return yieldToWizard(s) ?? .fetch
                     }
-                    if frame.tag >= 0x41 { counted += 1 } else { s.ignored += 1 }   // [M 9]
+                    if frame.tag >= 0x41 {   // counted, not stored; kept to compare with what the fetch delivers [M 9]
+                        s.releasedCount += 1
+                        s.released.append([frame.tag] + frame.payload.dropFirst(4))
+                    } else {
+                        s.ignored += 1
+                    }
                 }
                 if frames.isEmpty { s.ignored += 1 }
             case .timeout(let id) where id == quiet || id == bound: return .end(.error(reason: "flush timed out"))
@@ -550,8 +564,27 @@ public final class DrainEngine: @unchecked Sendable {
         }
         // v3 G1 "Summary" [M 9]: `n` is logged against the parsed count; a mismatch has no effect. Two
         // numbers, no record bytes.
-        if Int(summary.count) != parse.records.count {
-            deps.log.note("drain", "fetch summary n = \(summary.count), \(parse.records.count) records parsed")
+        if Int(summary.count) != parse.records.count + parse.skipped {
+            deps.log.note("drain", "fetch summary n = \(summary.count), \(parse.records.count + parse.skipped) records parsed")
+        }
+        if !s.released.isEmpty {
+            let fetched = Set(parse.records.map { [$0.tag] + $0.body })
+            let before = s.released.count
+            s.released.removeAll { fetched.contains($0) }
+            s.releasedFetched += before - s.released.count
+        }
+        // WP-D (critic-far-future-record-cursor-1): a record more than 180 days above the one before it is no
+        // longer damage, which a record stored on the ring repeats at every fetch from that cursor, re-pairing
+        // included. The fetch is repeated once, so that damage in transit is still read again (G2 rule 7's
+        // intent); what the repeat skips too is left out for good and the rest is accepted.
+        if parse.skipped > 0 {
+            if s.skipRepeatStart != start {
+                if let yield = yieldToWizard(s) { return yield }
+                s.skipRepeatStart = start
+                deps.log.note("drain", "fetch: \(parse.skipped) more than 180 days above the record before; fetching again")
+                return .fetch
+            }
+            deps.log.note("drain", "fetch: \(parse.skipped) skipped, more than 180 days above the record before")
         }
         if let end = refreshRing(s) { return end }
         // `damaged_streak` is zeroed only by a non-empty ACCEPT (C3-G2, Project Agent ruling m4): a clean fetch
@@ -577,11 +610,18 @@ public final class DrainEngine: @unchecked Sendable {
                 return .fetch
             }
             if result == 0xff, s.hadOkFetch || s.ring.ffAtTop {
-                // [M 7]: the ring answers ff at the top of its buffer.
-                if let end = persist(s, { $0.ffAtTop = true }) { return end }
-                s.fetchBackMs = s.ring.fetchBackMs
-                s.freshAfterEmpty = true
-                return .fresh
+                if s.ring.ffAtTop || s.unconfirmed == nil {
+                    // [M 7]: the ring answers ff at the top of its buffer.
+                    if let end = persist(s, { $0.ffAtTop = true }) { return end }
+                    s.fetchBackMs = s.ring.fetchBackMs
+                    s.freshAfterEmpty = true
+                    return .fresh
+                }
+                // WP-D (critic-far-future-record-cursor-3): this session took the marker from a record that one
+                // fetch delivered and none since. A corrupt last record, under 180 days ahead, also gets ff here,
+                // and learning from it kept `ff_at_top` and later `own_clock_missed` set for good. The rebase
+                // below re-reads; `ff_at_top` is learned only if that delivers the marker record again.
+                s.pendingTop = s.unconfirmed
             }
             if !s.rebaseUsed {
                 if let yield = yieldToWizard(s) { return yield }
@@ -641,15 +681,26 @@ public final class DrainEngine: @unchecked Sendable {
                         summary: FetchSummary,
                         start: UInt64, summaryAtMs: UInt64) -> Next {
         let now = deps.clock.nowMs()
+        // The re-read after an unconfirmed marker's ff delivered that marker again: ff was the top [M 7].
+        let topConfirmed = s.pendingTop.map { p in fetched.contains { RecordKey($0) == p } } ?? false
+        defer {
+            if topConfirmed && s.ring.ffAtTop && s.pendingTop != nil {
+                s.pendingTop = nil
+                deps.log.note("drain", "ff at the top: the re-read delivered the marker again")
+            }
+        }
         guard let last = fetched.last, !new.isEmpty else {
-            // New is empty: when the fetch held records, the marker moves to its last record (a14 G-2).
+            // New is empty: when the fetch held records, the marker moves to its last record (a14 G-2). That
+            // record is the marker found or one accepted earlier in this session: delivered twice.
             if let last = fetched.last {
                 let marker = Marker(tag: last.tag, ringMs: last.ringMs, bodySha256: KeyHash.sha256Hex(key: last.body, digest: deps.digest))
                 if let end = persist(s, { ring in
                     ring.marker = marker
                     ring.cursorMs = last.ringMs
                     ring.fetchBackMs = s.fetchBackMs
+                    if topConfirmed { ring.ffAtTop = true }
                 }) { return end }
+                s.unconfirmed = nil
             }
             s.hadOkFetch = true
             // Deviation (conservative; reported): `fresh_after_empty` only when the fetch reached the top, i.e.
@@ -687,6 +738,7 @@ public final class DrainEngine: @unchecked Sendable {
                 ring.cursorMs = last.ringMs
                 ring.fetchBackMs = s.fetchBackMs
                 ring.damagedStreak = 0
+                if topConfirmed { ring.ffAtTop = true }
                 if !own.isEmpty {
                     ring.clockRecordKnown = true
                     ring.unreachableSuspected = false
@@ -709,8 +761,11 @@ public final class DrainEngine: @unchecked Sendable {
         s.acceptedAny = true
         s.hadOkFetch = true
         s.freshAfterEmpty = false
+        s.unconfirmed = s.accepted.contains(RecordKey(last)) ? nil : RecordKey(last)
         for record in new { s.accepted.insert(RecordKey(record)) }
-        s.lastAccepted = (new.last!.ringMs, summaryAtMs)
+        // The anchor never comes from the first record of a fetch, lone or not: no record before it checks its
+        // ring_ms (critic-far-future-record-cursor-2). A record that jumped is skipped and never in `new`.
+        if new.count > 1 || new.last != fetched.first { s.lastAccepted = (new.last!.ringMs, summaryAtMs) }
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
         if s.passes >= Self.maxPasses { return .final(.passLimit) }

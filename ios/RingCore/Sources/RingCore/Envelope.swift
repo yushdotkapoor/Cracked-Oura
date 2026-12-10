@@ -21,10 +21,15 @@ public struct RingRecord: Equatable, Sendable {
 public struct FetchParse: Sendable {
     public var records: [RingRecord]
     public var damaged: Bool
+    /// Records left out of `records` because each was more than 180 days above the record delivered just
+    /// before it. Such a jump no longer damages the fetch (critic-far-future-record-cursor-1): one stored on
+    /// the ring would otherwise damage every fetch from that cursor for good.
+    public var skipped: Int
 
-    public init(records: [RingRecord], damaged: Bool) {
+    public init(records: [RingRecord], damaged: Bool, skipped: Int = 0) {
         self.records = records
         self.damaged = damaged
+        self.skipped = skipped
     }
 }
 
@@ -39,7 +44,8 @@ public struct EnvelopeParser {
     static let deltaLimit: UInt64 = 100_000_000
     /// No `ringMs`, and no sum, may reach 2^53 (G2 rule 6).
     static let ringMsLimit: UInt64 = 1 << 53
-    /// A record more than 180 days above the one delivered before it in the same fetch is damage (G2 rule 6).
+    /// A record more than 180 days above the one delivered before it in the same fetch is skipped (G2 rule 6,
+    /// changed by WP-D from damage to a skip).
     static let maxForwardJumpMs: UInt64 = 15_552_000_000
     static let chunkSubTag: UInt8 = 0x43
     static let minTag: UInt8 = 0x41
@@ -48,6 +54,8 @@ public struct EnvelopeParser {
     private var expected: Int?                 // the length of the envelope being filled
     private var envelope: [UInt8] = []
     private var records: [RingRecord] = []
+    private var lastDeliveredMs: UInt64?       // skipped records included: rule 6 compares with the delivery
+    private var skipped = 0
     private var damaged = false
 
     public init() {}
@@ -87,7 +95,7 @@ public struct EnvelopeParser {
     /// Ends the fetch. A partial length prefix or a partial envelope left in the joiner makes it damaged.
     public mutating func finish() -> FetchParse {
         if !lengthBytes.isEmpty || expected != nil { damaged = true }
-        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false)
+        return damaged ? FetchParse(records: [], damaged: true) : FetchParse(records: records, damaged: false, skipped: skipped)
     }
 
     /// Records follow each other as `ctl | tag | ext_len | ext bytes`; the ext bytes are a LEB128 varint of
@@ -115,12 +123,13 @@ public struct EnvelopeParser {
                     return
                 }
             }
-            if let last = records.last, ringMs > last.ringMs, ringMs - last.ringMs > Self.maxForwardJumpMs {
-                damaged = true
-                return
+            if let last = lastDeliveredMs, ringMs > last, ringMs - last > Self.maxForwardJumpMs {
+                skipped += 1
+            } else {
+                records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl,
+                                          body: Array(envelope[(extStart + used) ..< extEnd])))
             }
-            records.append(RingRecord(ringMs: ringMs, tag: tag, ctl: ctl,
-                                      body: Array(envelope[(extStart + used) ..< extEnd])))
+            lastDeliveredMs = ringMs
             previousInEnvelope = ringMs
             index = extEnd
         }
