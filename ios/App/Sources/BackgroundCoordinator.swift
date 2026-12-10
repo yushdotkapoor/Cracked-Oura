@@ -219,7 +219,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             links.cancel(serial: serial)
             return true
         }
-        log.note("background", "session ended: \(Self.describe(outcome))\(cancelled ? "; link cancelled" : "")")
+        // The drain logs "session ended" with its reason (audit gap-g4-5); this adds only the cancel.
+        if cancelled { log.note("background", "link cancelled after a skipped session") }
         if case .skipped = outcome { return }
         await retryPending(serial)
     }
@@ -285,15 +286,6 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         lock.withLock {
             guard let state = try? state.read() else { return }
             arm(serial, state)
-        }
-    }
-
-    static func describe(_ outcome: SessionOutcome) -> String {
-        switch outcome {
-        case .ok: return "ok"
-        case .skipped(let reason): return "skipped (\(reason))"
-        case .latched: return "latched"
-        case .error: return "error"
         }
     }
 

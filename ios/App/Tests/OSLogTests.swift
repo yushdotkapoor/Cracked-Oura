@@ -1439,8 +1439,6 @@ final class OSLogTests: XCTestCase {
         }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
         let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + ["syncWait"]
-        let outcomes: [SessionOutcome] = [.ok, .latched(reason: "any"), .error(reason: "any"), .skipped(.gateHeld),
-                                          .skipped(.pairingWaits), .skipped(.alreadyRunning), .skipped(.other)]
         // Samples by `<file>: <expression>`, or by the expression in any file.
         var values: [String: [String]] = [
             // BLETransport: an ATT error code is one byte.
@@ -1494,9 +1492,8 @@ final class OSLogTests: XCTestCase {
             "DrainEngine.swift: s.confirmation": ["none", "delivered", "ff empty", "rolled back"],
             "DrainEngine.swift: anchorNote": ["sent"] + ["nothing accepted", "a replay", "the pass limit", "the wizard waits",
                                                          "the last fetch gives none"].map { "none (\($0))" },
-            // The background coordinator (WP6d), as it describes a session's end.
-            "BackgroundCoordinator.swift: Self.describe(outcome)": outcomes.map(BackgroundCoordinator.describe),
-            #"cancelled ? "; link cancelled" : """#: ["", "; link cancelled"],
+            // The background refresh task's length (gap-g4-4).
+            "AppDelegate.swift: ms": durations,
             // The app's screens (WP6c): a status action that could not be saved, a run's end on the wizard, and
             // the kinds of notification RingCore sends, as the scripted fakes' notifier logs them.
             "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
@@ -1609,12 +1606,13 @@ final class OSLogTests: XCTestCase {
         // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
         // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
         XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
-                           "session ended: latched; link cancelled", "gate set: 0 pending connects cancelled",
+                           "link cancelled after a skipped session", "gate set: 0 pending connects cancelled",
                            "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02",
                            "fetch: back 100, result ff, n 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
                            "fetch: back none, result 00, n 65535, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
                            "final: replay yes, replaying kept, confirmation ff empty, anchor none (a replay)",
-                           "clock record known: the ring logs the clock command"])
+                           "clock record known: the ring logs the clock command", "refresh task: expired",
+                           "refresh task: completed after 146435 ms"])
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
         let changed = messages.filter { LogScrubber.scrub($0) != $0 }
         XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
