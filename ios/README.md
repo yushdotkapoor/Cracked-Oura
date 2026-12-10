@@ -19,7 +19,10 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
 > rebuilt yet: lose it and the app can never sync that ring again (a way back, WP-R, is
 > planned). Until then **never** delete the app, change its team or bundle id (both are
 > fixed from the first install on the phone), count on a backup restore or a new iPhone,
-> tap Forget This Device for the ring in iOS Settings, or run `cli ring end-ownership`.
+> tap Forget This Device for the ring in iOS Settings, reset or erase the iPhone (Settings >
+> General > Transfer or Reset iPhone: Reset All Settings, Reset Network Settings, Erase All
+> Content and Settings; each drops the Bluetooth pairings as Forget This Device does, so never
+> try them on this phone), or run `cli ring end-ownership`.
 > Install every new build over the app instead, with the same team and bundle id: an update
 > keeps its data and Keychain. If Xcode offers to delete the app to install, refuse. The details:
 > [docs/mac-first-build.md](../docs/mac-first-build.md#keep-the-app-its-team-and-its-bundle-id).
