@@ -10,34 +10,52 @@ The tool only works against a scratch instance:
 - `prepare` and `run` refuse a data directory whose `instance_role` marker does not say `scratch`.
 - They also refuse the default data directory (`~/.local/share/CrackedOura` on Linux,
   `~/Library/Application Support/CrackedOura` on macOS), and its fallback `~/.cracked_oura`, **even when its marker
-  says scratch**. Paths are compared after `~` and symlinks are resolved.
+  says scratch**, and any directory inside them. Paths are compared after `~` and symlinks are resolved.
+- They refuse a data directory that holds a symbolic link anywhere in it (the database, its journals, the marker, the
+  export's zip, a subdirectory, any file) or a file with a second hard link. Through either, a file the backend
+  writes could belong to another directory, the live one included. This is checked before any backend module is
+  imported. `--data-dir` itself must be the directory, not a symbolic link to it. The marker and the lock are opened
+  with `O_NOFOLLOW`. `prepare` writes the export's zip to a new file in the directory (created with `O_EXCL` and
+  `O_NOFOLLOW`), and removes it after the import.
+- `prepare` repeats every check after it takes the server lock and again before each write (the import and the
+  ring's registration). It holds the lock until it exits.
 - `run` first asks the server at `--url` for its role (`GET /api/ring/v1/status`). It continues only when the answer
   is `scratch`. A server that answers anything else gets that one request, and never a device token.
+- `run` never follows a redirect. Any 3xx answer stops the tool, so a token goes only to `--url`. `--url` must be
+  `http://HOST:PORT` and nothing else: no credentials, path or query.
+- The tool never prints a response body or a request header. From an error it prints only the HTTP status and the
+  server's short error code. As a second safeguard, every line it prints passes through a filter that masks the
+  launch token, both device tokens and anything that looks like a token (`cor1_…`, `Bearer …`) as `***`.
 - There is **no option to post to the live instance**.
 
 ## Commands
 
-Run everything from the repository root. Pick an uncommon port and a scratch directory; this page uses 27537 and
-`/tmp/ring-scratch`. Put `CRACKED_OURA_DATA_DIR` on every `cli` and server command line: without it, the backend
-opens the default (live) data directory. The rehearsal tool takes `--data-dir` instead.
+Run everything from the repository root. `$PY` is the backend virtualenv's python. `backend/venv` exists only in
+the checkout where it was created, so in another checkout or worktree set `PY` to that venv's absolute path. Pick an
+uncommon port and a scratch directory; this page uses 27537 and `/tmp/ring-scratch`. Put `CRACKED_OURA_DATA_DIR` on
+every `cli` and server command line: without it, the backend opens the default (live) data directory. The rehearsal
+tool takes `--data-dir` instead.
 
 ```text
+# 0. The python of the backend's virtualenv (an absolute path when the venv is in another checkout)
+PY=backend/venv/bin/python
+
 # 1. A scratch data directory and two device tokens (each token is printed once; keep both)
-CRACKED_OURA_DATA_DIR=/tmp/ring-scratch backend/venv/bin/python -m backend.src.cli ring init-role scratch
-CRACKED_OURA_DATA_DIR=/tmp/ring-scratch backend/venv/bin/python -m backend.src.cli ring add-device rehearsal
-CRACKED_OURA_DATA_DIR=/tmp/ring-scratch backend/venv/bin/python -m backend.src.cli ring add-device rehearsal-second
+CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli ring init-role scratch
+CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli ring add-device rehearsal
+CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli ring add-device rehearsal-second
 
 # 2. Prepare, with no server running on that directory
-backend/venv/bin/python -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
+$PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
 
 # 3. Start the scratch server in the background of this shell (stop it with `kill %1`), with a launch token that
 #    `run` uses to read the dashboard's endpoints
-REHEARSAL_TOKEN=$(backend/venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')
+REHEARSAL_TOKEN=$($PY -c 'import secrets; print(secrets.token_urlsafe(32))')
 CRACKED_OURA_DATA_DIR=/tmp/ring-scratch CRACKED_OURA_PORT=27537 CRACKED_OURA_API_TOKEN=$REHEARSAL_TOKEN \
-    backend/venv/bin/python -m backend.src.api.main &
+    $PY -m backend.src.api.main &
 
 # 4. Run the rehearsal
-CRACKED_OURA_API_TOKEN=$REHEARSAL_TOKEN backend/venv/bin/python -m backend.src.devtools.ring_rehearsal run \
+CRACKED_OURA_API_TOKEN=$REHEARSAL_TOKEN $PY -m backend.src.devtools.ring_rehearsal run \
     --data-dir /tmp/ring-scratch --url http://127.0.0.1:27537 \
     --token cor1_… --second-token cor1_… --nights 5
 ```
@@ -52,7 +70,21 @@ data directory's server lock before it starts, so only one server can run per di
 directory. Then it imports the synthetic export and authorises `SYNTHETIC0001` in-process with
 `store.authorise_ring` (and registers it; see the first point below).
 
-`run` never imports the database module and writes nothing to the database. It registers the ring
+`run` never imports the database module and writes nothing to the database. **`run` proves the server uses
+`--data-dir` or a copy of it**, before it sends anything but the role request:
+
+1. both `--token` and `--second-token` are devices in that directory's `ring_devices.json`, read-only, checked
+   with the backend's own token parsing and hash comparison (`backend/src/ring/devices.py`);
+2. the server accepts both tokens (`GET /api/ring/v1/rings/SYNTHETIC0001`, `GET /api/ring/v1/status`), so its
+   device file holds them too;
+3. the server's view of the ring equals that directory's database, read-only: C, the start, the record count and
+   the time of the last upload.
+
+C and the start alone are the same for every `prepare` on the same UTC day, but tokens are random, so a directory
+prepared on its own is refused at step 2 and gets no batch. A byte copy passes, which is harmless: it is still
+scratch, and a live instance answers role "live" and is refused before any of this. With a copy, the check "the
+uploads are in D" then fails, because the batches went to the copy. A copy that has diverged (other uploads) is
+refused at step 3. It registers the ring
 (`PUT /api/ring/v1/rings/SYNTHETIC0001`) and uploads every batch (`POST /api/ring/v1/batches`) over HTTP. Then it
 prints `PASS` or `FAIL` for each check and a `RESULT:` line, and exits 0 only when every check passed. Exit 2 means
 it refused.
@@ -87,14 +119,17 @@ it refused.
 | Line | What it proves |
 |---|---|
 | the server reports role "scratch" | the server at `--url` uses a data directory marked scratch (A5). Nothing else is sent before this |
+| (printed, not a check) the server serves the ring of D | the binding above: `run` refuses, and sends nothing more, unless both tokens are D's devices, the server accepts them, and its ring view equals D's database |
 | registration over HTTP answers 200 and is an update | endpoint 3 works with a device token, and a registration never moves an existing start or its registration time |
 | every batch answers 200 | the generator's ORB1 bodies pass the real parser, the size and rate limits and the store, phone and second device alike |
 | re-posting a batch gives "duplicate" | a retried upload (same batch id, same bytes) is answered 200 `duplicate` and stores nothing (`new = 0`) |
 | a second token posting the same records gives new = 0 | a second device re-uploading every record from cursor 0, in batches of its own, adds no record: the raw store keys records by their identity, not by device or batch |
 | status shows pending | an upload marks the ring for decoding (`decode.pending` in `GET /api/ring/v1/status`) |
 | status then shows last_ok, decode.pending false | the server's decode loop picked the ring up and finished a run that covered every upload (`decode.last_ok_at_ms` after the last upload's `server_time_ms`, `last_error` null). It ticks every 30 s; `run` waits up to 180 s |
+| the uploads are in D | after the uploads, the server's ring view (record count, last upload time) still equals `--data-dir`'s database, read-only: the batches went into that directory and the checks are about it. Against a server on a copy of D this fails, because the batches went to the copy |
 | Today opens on the newest ring day | `GET /api/day/latest`, the request the Today page makes with no day in its URL (`frontend/src/pages/TodayPage.tsx`, `dayQ`), answers the local date of the last synthetic night's end |
 | Today shows the ring tiles of F3 | the same response's `metrics`: HRV, lowest heart rate, total sleep, efficiency and latency are filled. Deep sleep, REM, breathing rate, steps and Oura's temperature deviation are empty, and so are the three Oura scores. The temperature tile's stand-in, `body.skin_temp_deviation`, is empty for the first 7 ring nights and filled from the 8th (`frontend/src/components/today/data.ts`, `backend/src/raw_metrics.py`) |
+| the ring's temperature readings give a skin temperature for every ring night | the decoder read the ring's temperature records (0x46, 0x75): `GET /api/metrics/series?ids=body.skin_temp` for the rehearsed nights, the daily series the Compare page reads (`frontend/src/components/compare/TagCompare.tsx`), has a value on every night. The Today temperature tile cannot show this before the 8th night, so without this check a run of fewer nights would pass with no temperature decoded at all |
 | Sleep shows the ring night with its two charts | `GET /api/nights/latest`, the Sleep page's request (`frontend/src/pages/SleepPage.tsx`, `nightQ`): the main session is the ring's (`ring-SYNTHETIC0001-…`), on the newest ring day, and its `heart_rate` and `hrv` series, the two lines of the night chart (`NightPanels.tsx`), are not empty |
 | Sleep shows "Stages are not available for this night." | the main session's deep, REM and light durations are all null. That is the condition under which `StageBreakdown.tsx` shows that text instead of percentages |
 
@@ -108,7 +143,7 @@ The checks above read the data the pages read. To see the pages themselves:
 
 1. Build the web UI once: `cd frontend && npm run build`. The server serves `frontend/dist` at `/`.
 2. Set a password for the scratch instance (it prompts):
-   `CRACKED_OURA_DATA_DIR=/tmp/ring-scratch backend/venv/bin/python -m backend.src.cli set-password`.
+   `CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli set-password`.
 3. Open `http://127.0.0.1:27537/` on the same machine and log in.
 4. **Today**: it opens on the newest ring day, the date `run` printed. The tiles for HRV, lowest heart rate,
    total sleep, efficiency and latency have values. Deep sleep, REM, breathing rate, steps and temperature are
@@ -124,14 +159,27 @@ imports an export that runs up to the ring's newest day. So this import overlaps
 overlap is what exercises the import guard (WP4). `prepare` prints the ring rows' count and digest before the
 import and a `PASS`/`FAIL` line after it.
 
+Two digests, computed by `digest` in the tool:
+
+- **A, all rows** (`all_rows`): every table but `schema_meta` and `sqlite_sequence`, the export's included, for crash equality; never compared across a re-import.
+- **B, ring rows** (`ring_rows`): the ring's seven own tables (`RING_TABLES`; not the export's `ring_configuration`) and its rows of heart_rate, temperature, ring_battery and sleep_session, for re-import preservation.
+
+The re-import check requires B to be unchanged. A changes in a correct re-import, which adds the export's rows on the
+ring's days. `schema_meta` and `sqlite_sequence` (`SKIPPED_TABLES`) are bookkeeping, not data.
+
+Both digests leave out only the three columns in `DIGEST_EXCLUDED`, each of which holds the server's wall-clock
+time: a batch's receive time, and the decode run's start and finish times. Every other column counts: row ids and
+ring ids (ownership), retry state and counters, and completion (pending, last batch).
+
 ```text
 # after `run` passed: stop the server (kill %1), then
-backend/venv/bin/python -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
+$PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
 #   prepare: ring rows before the import: N, sha256 X.
+#   prepare: all rows before the import (every table but schema_meta, sqlite_sequence): M, sha256 Y.
 #   PASS  the re-import left every ring row unchanged (N rows, sha256 X)
 
 # start the server again (step 3), wait at least 60 s (two decode ticks), stop it, and prepare once more:
-backend/venv/bin/python -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
+$PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
 #   prepare: ring rows before the import: N, sha256 X.      <- the same N and X: the restart changed nothing
 ```
 
@@ -144,14 +192,15 @@ zero, and the dashboard mixes the two sources on those days. That is expected: d
 The server is killed between batches, and during a decode. After a restart, the ring tables and the reading rows
 must match an uninterrupted run. `backend/tests/test_ring_rehearsal.py` does this with real server processes on
 copies of one prepared directory, killed with SIGKILL: between batches (after half of them), and during a decode
-(after the decode's chunk is committed and before the run's last transaction). It compares every ring row with the
-uninterrupted run, leaving out only the columns that hold the server's clock or run counters.
+(after the decode's chunk is committed and before the run's last transaction). It compares all rows (every table
+but `schema_meta` and `sqlite_sequence`) with the uninterrupted run, leaving out only the three wall-clock columns
+of `DIGEST_EXCLUDED`.
 
 By hand, prepare once and copy the directory twice **before any server has run on it**, so that all three share
 the ring's start, the export and the tokens:
 
 ```text
-backend/venv/bin/python -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
+$PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
 cp -a /tmp/ring-scratch /tmp/ring-scratch-b
 cp -a /tmp/ring-scratch /tmp/ring-scratch-d
 ```
@@ -164,10 +213,11 @@ server_pid() { ss -ltnp | grep '127.0.0.1:27537 ' | grep -o 'pid=[0-9]*' | cut -
 kill -9 $(server_pid)
 ```
 
-**Between batches.** Start a server on `/tmp/ring-scratch-b` (step 3 with that directory). Start `run` against it,
-and kill the server while the batches are going up, within a second or two. `run` then reports FAIL for the
-batches after the kill and for the checks after them. Start the server again and run `run` again. Every batch
-answers 200 (those stored before the kill as `duplicate`), and every check passes.
+**Between batches.** Start a server on `/tmp/ring-scratch-b` (step 3 with that directory). Start `run` against it
+(step 4 with `--data-dir /tmp/ring-scratch-b`: `run` refuses a server on another directory), and kill the server
+while the batches are going up, within a second or two. `run` then reports FAIL for the batches after the kill and
+for the checks after them. Start the server again and run `run` again. Every batch answers 200 (those stored before
+the kill as `duplicate`), and every check passes.
 
 **During a decode.** In another terminal, start this loop first. It waits until a decode run has committed
 readings but has not finished, and then kills the server:
@@ -181,19 +231,20 @@ done = c.execute("SELECT last_batch_pk >= (SELECT MAX(id) FROM ring_upload_batch
 sys.exit(0 if rows and done and not done[0] else 1)' 2>/dev/null; do sleep 0.01; done; kill -9 $(server_pid)
 ```
 
-Then start a server on `/tmp/ring-scratch-d` and `run` against it. The decode runs at the decode loop's next tick
-after the uploads, within 30 s, and the loop kills the server during it. `run` then reports FAIL from the last_ok
-check on. Start the server again: its first tick decodes again from the ring's start. Wait until the status shows
-`decode.pending` false:
+Then start a server on `/tmp/ring-scratch-d` and `run` against it with `--data-dir /tmp/ring-scratch-d`. The
+decode runs at the decode loop's next tick after the uploads, within 30 s, and the loop kills the server during it.
+`run` then reports FAIL from the last_ok check on. Start the server again: its first tick decodes again from the
+ring's start. Wait until the status shows `decode.pending` false:
 
 ```text
 curl -s --noproxy '*' -H "Authorization: Bearer $REHEARSAL_TOKEN" http://127.0.0.1:27537/api/ring/v1/status \
     | python3 -c 'import json, sys; print(json.load(sys.stdin)["rings"][0]["decode"]["pending"])'
 ```
 
-**Compare.** Stop the servers and run `prepare` on each of the three directories. The
-`ring rows before the import: N, sha256 X` lines must be equal. (Each `prepare` then also does the re-import
-check.)
+**Compare.** Stop the servers and run `prepare` on each of the three directories. Its `ring rows before the
+import` and `all rows before the import` lines must be equal for all three. (Each `prepare` then also does the
+re-import check. Compare before you do the re-import check on any one of them: the re-import changes its export
+rows.)
 
 ## Not covered here
 

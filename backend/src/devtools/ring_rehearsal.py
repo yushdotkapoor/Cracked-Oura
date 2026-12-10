@@ -11,12 +11,15 @@ data directory (the one a live instance uses); it sets CRACKED_OURA_DATA_DIR bef
 (the database path is fixed at import), takes the server lock, imports the synthetic export and authorises
 SYNTHETIC0001 in-process with `store.authorise_ring`. Run again on a ring with readings, it is the re-import check.
 
-`run` refuses unless D passes the same two checks and the server at --url reports role "scratch" through the API.
-It then registers the ring and uploads the generator's batches over HTTP only, and prints PASS or FAIL for each
-check of step b. It never imports the database module and writes nothing to the database itself. There is no
-option to post to a live instance: the role is asked with the launch token (CRACKED_OURA_API_TOKEN, which the
-Today and Sleep checks need anyway; a live instance's device tokens are bound to a client certificate), and a
-server that does not answer role "scratch" gets nothing but that one GET, never a device token.
+`run` refuses unless D passes the same checks and the server at --url reports role "scratch" through the API. It
+proves that the server uses D or a copy of it before it sends anything else: both tokens are devices in D's device
+file (read-only), the server accepts them, and its view of the ring (C, start, records, last upload) equals D's
+database (read-only). After the uploads the two must still be equal, which a copy fails. It then registers the
+ring and uploads the generator's batches over HTTP only, and prints PASS or FAIL for each check of step b. It never
+imports the database module and writes nothing to the database itself. There is no option to post to a live
+instance: the role is asked with the launch token (CRACKED_OURA_API_TOKEN, which the Today and Sleep checks need
+anyway; a live instance's device tokens are bound to a client certificate), and a server that does not answer role
+"scratch" gets nothing but that one GET, never a device token.
 
 A deviation from J-1, decided by the project lead: the ring's start (cutover). Registration over HTTP sets it from
 the server's clock, now, and the decoder dates no record more than 10 minutes after its upload (clock.py rule 1),
@@ -35,15 +38,22 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # an open that never goes through a symbolic link
 
 SERIAL = "SYNTHETIC0001"
 ZONE = "Europe/Lisbon"
@@ -65,6 +75,7 @@ FILLED_TILES = ("night.average_hrv", "night.lowest_heart_rate", "night.total_sle
 EMPTY_TILES = ("night.deep_sleep", "night.rem_sleep", "night.average_breath", "activity.steps",
                "readiness.temperature_deviation")
 TEMP_FALLBACK_TILE = "body.skin_temp_deviation"
+SKIN_TEMP = "body.skin_temp"    # a night's skin temperature from the ring's raw readings (raw_metrics.py), any night
 TEMP_FALLBACK_FIRST_NIGHT = 8   # raw_metrics.TEMP_BASELINE_MIN earlier nights of the ring's era, plus this one
 NO_STAGES_TEXT = "Stages are not available for this night."   # frontend StageBreakdown.tsx
 
@@ -95,7 +106,7 @@ def live_dirs() -> List[Path]:
 def _marker(directory: Path) -> Optional[str]:
     """The role word of the marker, read as ring/role.read_role does, without importing the backend."""
     try:
-        with open(directory / MARKER_NAME, "rb") as f:
+        with os.fdopen(os.open(directory / MARKER_NAME, os.O_RDONLY | NOFOLLOW), "rb") as f:
             raw = f.read(65)
     except OSError:
         return None
@@ -104,11 +115,19 @@ def _marker(directory: Path) -> Optional[str]:
 
 
 def scratch_dir(text: str) -> Path:
-    """The resolved data directory, or Refused when it is a default (live) directory or not marked scratch."""
+    """
+    The resolved data directory, or Refused when it is (or is inside) a default (live) directory, holds a link, or
+    is not marked scratch.
+    """
     directory = Path(text).expanduser().resolve()
-    if directory in live_dirs():
-        raise Refused(f"{directory} is the default data directory, the one a live instance uses. The rehearsal "
-                      "never runs there, whatever its marker says.")
+    for live in live_dirs():
+        if directory == live or live in directory.parents:
+            inside = "" if directory == live else "inside "
+            raise Refused(f"{directory} is {inside}the default data directory, the one a live instance uses. The "
+                          "rehearsal never runs there, whatever its marker says.")
+    if Path(text).expanduser().is_symlink():
+        raise Refused(f"{text} is a symbolic link; give the data directory itself ({directory}).")
+    _no_links(directory)  # before the marker is read: a linked marker is refused, never followed
     marker = _marker(directory)
     if marker != "scratch":
         said = f'says "{marker}"' if marker else "is missing or not valid"
@@ -117,40 +136,89 @@ def scratch_dir(text: str) -> Path:
     return directory
 
 
+def _no_links(directory: Path) -> None:
+    """
+    Refused when anything in the directory is a symbolic link, or a file with a second hard link. Either could make
+    a file the tool or the backend writes there (the database and its journals, the marker, the lock, the ring's key
+    and device files, the import's files) a file of another directory, a live one included. With neither, every
+    path in the resolved directory stays in it.
+    """
+    for root, dirs, files in os.walk(directory):
+        for name in dirs + files:
+            path = Path(root, name)
+            try:
+                st = path.lstat()
+            except FileNotFoundError:  # removed meanwhile (a server's temporary file)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise Refused(f"{path} is a symbolic link. The rehearsal needs a data directory with no links in it, "
+                              "so that it writes only there; use a new scratch directory.")
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                raise Refused(f"{path} has {st.st_nlink} hard links, so it may be a file of another directory too; "
+                              "use a new scratch directory.")
+
+
 # --- Ring rows (the re-import check and the crash tests) ----------------------------------------------
 
-# Every row the ring owns, without the columns that hold this server's clock or its run bookkeeping
-# (received_at_ms, run times, lock stops, request counts) and with row ids replaced by what they point to, so that
-# two data directories that received the same batches can be compared.
-RING_ROW_QUERIES = {
-    "ring_device": "SELECT serial, hardware_id, firmware_version, bootloader_version, api_version, created_at_ms, "
-                   "registered_at_ms, cutover_utc_ms, cutover_at, cutover_clamped_from_ms, end_utc_ms, end_at, "
-                   "battery_percent, battery_at_ms FROM ring_device ORDER BY serial",
-    "ring_upload_batch": "SELECT batch_id, device_id, session_id, session_seq, final, captured_at_ms, record_count, "
-                         "new_count, max_ring_ms, body_sha256, cursor_start_ms, cursor_end_ms, header "
-                         "FROM ring_upload_batch ORDER BY batch_id",
-    "ring_record": "SELECT r.tag, r.ring_ms, r.body, r.ctl, r.flags, b.batch_id, r.seq FROM ring_record r "
-                   "JOIN ring_upload_batch b ON b.id = r.batch_pk ORDER BY r.tag, r.ring_ms, r.body",
-    "ring_phone_anchor": "SELECT a.ring_ms, a.unix_ms, b.batch_id FROM ring_phone_anchor a "
-                         "JOIN ring_upload_batch b ON b.id = a.batch_pk ORDER BY a.ring_ms, a.unix_ms",
-    "ring_timezone": "SELECT t.at_ms, t.tz_name, t.utc_offset_s, t.device_id, b.batch_id FROM ring_timezone t "
-                     "LEFT JOIN ring_upload_batch b ON b.id = t.batch_pk ORDER BY t.ring_id, t.at_ms",
-    "ring_decode_state": "SELECT s.ring_id, s.decoder_version, s.pending, b.batch_id, s.redecode_from_ms, "
-                         "s.failed_chunks, s.last_error, s.undated_records, s.outside_interval_records, "
-                         "s.approx_dated_records, s.ambiguous_records, s.collided_rows, s.collided_by_chunk, "
-                         "s.zone_data_version, s.undated_windows, s.far_windows FROM ring_decode_state s "
-                         "LEFT JOIN ring_upload_batch b ON b.id = s.last_batch_pk ORDER BY s.ring_id",
-    "ring_decode_error": "SELECT r.tag, r.ring_ms, r.body, e.decoder_version, e.error FROM ring_decode_error e "
-                         "JOIN ring_record r ON r.id = e.record_id ORDER BY r.tag, r.ring_ms, r.body",
-    "heart_rate": "SELECT * FROM heart_rate WHERE ring_id IS NOT NULL ORDER BY timestamp",
-    "temperature": "SELECT * FROM temperature WHERE ring_id IS NOT NULL ORDER BY timestamp",
-    "ring_battery": "SELECT * FROM ring_battery WHERE ring_id IS NOT NULL ORDER BY timestamp",
-    "sleep_session": "SELECT * FROM sleep_session WHERE id LIKE 'ring-%' ORDER BY id",
+# The rows the ring owns: every row of its own tables (None), and its rows of the shared reading tables (the
+# condition). The decoder writes no other table. A test checks this list against the schema.
+RING_TABLES = {
+    "ring_device": None,
+    "ring_upload_batch": None,
+    "ring_record": None,
+    "ring_phone_anchor": None,
+    "ring_timezone": None,
+    "ring_decode_state": None,
+    "ring_decode_error": None,
+    "heart_rate": "ring_id IS NOT NULL",
+    "temperature": "ring_id IS NOT NULL",
+    "ring_battery": "ring_id IS NOT NULL",
+    "sleep_session": "id LIKE 'ring-%'",
+}
+# The only tables all_rows leaves out, each for its reason. Every other table counts, the export's included.
+SKIPPED_TABLES = {
+    "schema_meta": "the migrations' bookkeeping (the schema version), not data",
+    "sqlite_sequence": "SQLite's own AUTOINCREMENT counters, not data",
+}
+# The only columns left out of the digest: each is the server's wall-clock time, which differs between two
+# directories that received the same batches (the crash tests) without any difference of data. Every other column
+# counts: row and ring ids (ownership, raw), retry state and counters, completion (pending, last batch). The
+# export's tables have no such column.
+DIGEST_EXCLUDED = {
+    ("ring_upload_batch", "received_at_ms"): "wall-clock time: when the server received the batch",
+    ("ring_decode_state", "last_run_at_ms"): "wall-clock time: when the last decode run began",
+    ("ring_decode_state", "last_ok_at_ms"): "wall-clock time: when the last decode run finished",
 }
 
 
+# Ids compare raw: clean and resumed runs insert in the same order at fixed kill points; else use natural keys here.
+def table_rows(conn: sqlite3.Connection, table: str, condition: Optional[str] = None) -> List[tuple]:
+    """The table's rows (those meeting the condition), with every column but DIGEST_EXCLUDED, sorted."""
+    cursor = conn.execute(f"SELECT * FROM {table}" + (f" WHERE {condition}" if condition else ""))
+    keep = [i for i, column in enumerate(cursor.description) if (table, column[0]) not in DIGEST_EXCLUDED]
+    return sorted((tuple(row[i] for i in keep) for row in cursor), key=repr)
+
+
 def ring_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {table: conn.execute(sql).fetchall() for table, sql in RING_ROW_QUERIES.items()}
+    """Every row the ring owns (the re-import check: an import must leave all of them unchanged)."""
+    return {table: table_rows(conn, table, condition) for table, condition in RING_TABLES.items()}
+
+
+def all_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
+    """
+    Every row of the database but SKIPPED_TABLES (the crash tests): the ring's rows, and all the rest (the export's
+    tables, and the export's rows of the shared tables).
+    """
+    rows = ring_rows(conn)
+    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall():
+        if table in SKIPPED_TABLES or (table in RING_TABLES and RING_TABLES[table] is None):
+            continue
+        ring_part = RING_TABLES.get(table)
+        if ring_part:
+            rows[f"{table}, not the ring's"] = table_rows(conn, table, f"NOT ({ring_part})")
+        else:
+            rows[table] = table_rows(conn, table)
+    return rows
 
 
 def digest(rows: Dict[str, List[tuple]]) -> Tuple[int, str]:
@@ -171,14 +239,11 @@ def prepare(data_dir: str) -> int:
     from backend.src import database
     from backend.src.ring import role
 
-    if Path(database.BASE_DIR).resolve() != directory:  # the database module was loaded before, elsewhere
-        raise Refused(f"this process opened the database in {database.BASE_DIR}, not in {directory}.")
-    if role.read_role() != "scratch":
-        raise Refused(f'the role marker of {directory} does not say "scratch".')
-    role.take_server_lock()  # SystemExit with a message while a server (or another tool) uses the directory
+    _still_scratch(directory)
+    role.take_server_lock()  # SystemExit while a server (or another tool) uses D; held until this process ends
+    _still_scratch(directory)  # what was checked before the lock may have changed until it was taken
     print(f"prepare: data directory {directory}, role scratch; the server lock is taken.")
 
-    from backend.src.devtools import synthetic_export
     from backend.src.ring import db, store
 
     database.init_db()
@@ -187,7 +252,7 @@ def prepare(data_dir: str) -> int:
                            "LEFT JOIN ring_timezone t ON t.ring_id = r.id AND t.at_ms = r.cutover_utc_ms "
                            "AND t.batch_pk IS NULL WHERE r.serial = ?", (SERIAL,)).fetchone()
         newest = conn.execute("SELECT MAX(timestamp) FROM heart_rate WHERE ring_id IS NOT NULL").fetchone()[0]
-        before = ring_rows(conn)
+        before, everything = ring_rows(conn), all_rows(conn)
     if row is not None:
         created, registered, cutover, zone = row
         # Only a ring `prepare` registered is used again: created, registered and started at one UTC midnight C,
@@ -208,10 +273,15 @@ def prepare(data_dir: str) -> int:
         export_end = max(first_day, date.fromisoformat(str(newest)[:10]))
         count, sha = digest(before)
         print(f"prepare: ring rows before the import: {count}, sha256 {sha}.")
+        count, sha = digest(everything)
+        print(f"prepare: all rows before the import (every table but {', '.join(SKIPPED_TABLES)}): {count}, "
+              f"sha256 {sha}.")
     days = (export_end - export_first).days + 1
-    synthetic_export.seed_data_dir(str(directory), days=days, end=export_end, seed=SEED)
+    _still_scratch(directory)
+    import_export(directory, days, export_end)
     print(f"prepare: imported the synthetic export, {export_first} to {export_end} ({days} days).")
 
+    _still_scratch(directory)
     with closing(db.connect()) as conn:
         if row is None:
             conn.execute("BEGIN IMMEDIATE")
@@ -239,17 +309,57 @@ def prepare(data_dir: str) -> int:
     return 0 if ok else 1
 
 
+def import_export(directory: Path, days: int, end: date) -> None:
+    """
+    synthetic_export.seed_data_dir's import, but its zip goes to a new file in D created with O_EXCL|O_NOFOLLOW
+    (tempfile.mkstemp) and written through that descriptor, so it never writes through a link; removed afterwards.
+    """
+    from backend.src.devtools import synthetic_export
+    from backend.src.sync import ingest_export
+
+    fd, zip_path = tempfile.mkstemp(prefix=".rehearsal-export-", suffix=".zip", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, text in synthetic_export.generate(days=days, end=end, seed=SEED).items():
+                z.writestr(f"oura_export/{name}", text)
+        ingest_export(zip_path, keep_on_failure=False)  # a synthetic export is never kept for a retry
+    finally:
+        os.unlink(zip_path)
+
+
+def _still_scratch(directory: Path) -> None:
+    """
+    Before the lock, after it and before each write: D passes every check of `scratch_dir` again, the database
+    this process opened is D's, and the backend reads D's marker as "scratch".
+    """
+    from backend.src import database
+    from backend.src.ring import role
+
+    if scratch_dir(str(directory)) != directory:
+        raise Refused(f"{directory} now resolves to another directory.")
+    if Path(database.BASE_DIR).resolve() != directory:  # the database module was loaded before, elsewhere
+        raise Refused(f"this process opened the database in {database.BASE_DIR}, not in {directory}.")
+    if role.read_role() != "scratch":
+        raise Refused(f'the role marker of {directory} no longer says "scratch".')
+
+
 # --- run ---------------------------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a 3xx comes back as an HTTPError: no request ever follows a Location
+
 
 class Http:
     """
-    JSON over HTTP with urllib, never through a proxy. Each call returns (status, parsed body or None); status 0
-    when the server cannot be reached (a killed server is a FAIL of the checks, not a traceback).
+    JSON over HTTP with urllib, never through a proxy and never following a redirect. Each call returns (status,
+    parsed body or None); status 0 when the server cannot be reached (a killed server is a FAIL of the checks, not
+    a traceback). A redirect is Refused: the tokens go to --url and nowhere else.
     """
 
     def __init__(self, base_url: str) -> None:
         self.base = base_url.rstrip("/")
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
     def call(self, method: str, path: str, token: str, body: Optional[bytes] = None,
              content_type: Optional[str] = None) -> Tuple[int, Any]:
@@ -264,6 +374,9 @@ class Http:
             status, raw = e.code, e.read()
         except OSError:  # URLError, a refused or reset connection, a timeout
             return 0, None
+        if 300 <= status < 400:
+            raise Refused(f"the server at {self.base} answered {method} {path} with a redirect (HTTP {status}); the "
+                          "rehearsal never follows one, and sent nothing more.")
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -298,14 +411,65 @@ def server_role(http: Http, token: str) -> str:
         raise Refused(f"the server at {http.base} did not report its role (HTTP {status}{_why(body)}); "
                       "nothing was sent.")
     if body.get("role") != "scratch":
-        raise Refused(f'the server at {http.base} reports role "{body.get("role")}", not "scratch"; nothing was sent.')
+        raise Refused(f'the server at {http.base} reports role "{_shown(body.get("role"))}", not "scratch"; '
+                      "nothing was sent.")
     return body["role"]
 
 
 def _why(body: Any) -> str:
-    """", <error code or detail>" of an error body; "" without one."""
-    why = (body.get("code") or body.get("detail")) if isinstance(body, dict) else None
-    return f", {why}" if isinstance(why, str) else ""
+    """", <the server's error code>" of an error body; "" without one. Never its detail or anything else."""
+    code = body.get("code") if isinstance(body, dict) else None
+    return f", {_shown(code)}" if code is not None else ""
+
+
+_WORD = re.compile(r"[\w.:+-]{1,40}")
+
+
+def _shown(value: Any) -> str:
+    """A value from a response as printed: a number or a short word; anything else (free text) as "?"."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return str(value)
+    return value if isinstance(value, str) and _WORD.fullmatch(value) else "?"
+
+
+def _base_url(text: str) -> str:
+    """--url as http(s)://host[:port]: with credentials, a path or a query it is Refused (and never printed)."""
+    parts = urllib.parse.urlsplit(text)
+    try:
+        port_ok = parts.port is None or parts.port > 0
+    except ValueError:
+        port_ok = False
+    if (parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc or not port_ok
+            or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise Refused("--url must be http://HOST:PORT and nothing more (no credentials, path or query), "
+                      "e.g. http://127.0.0.1:27537.")
+    return text
+
+
+# Defence in depth: every message the tool prints goes through _Masked (see the end of this file), which hides
+# the launch token, the device tokens and anything that looks like one.
+_SECRETS: List[str] = []
+_TOKEN_LIKE = re.compile(r"cor1_[\w-]+|(?i:bearer)\s+\S+")
+
+
+def mask(text: str) -> str:
+    for secret in _SECRETS:
+        text = text.replace(secret, "***")  # ASCII: any stdout encoding can print it
+    return _TOKEN_LIKE.sub(lambda m: "cor1_***" if m.group(0).startswith("cor1_") else "Bearer ***", text)
+
+
+class _Masked:
+    """A text stream that masks credentials in everything written to it."""
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+
+    def write(self, text: str) -> int:
+        self.stream.write(mask(text))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
 
 
 def _ring_of(body: Any) -> Optional[dict]:
@@ -323,8 +487,60 @@ class Report:
         return bool(ok)
 
 
+def local_view(directory: Path) -> Optional[dict]:
+    """
+    SYNTHETIC0001 as D's own database holds it, opened read-only (`run` writes nothing there): what the server's
+    ring view must report. None when there is no such ring (or no database).
+    """
+    uri = (directory / "oura_database.db").as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+            ring = conn.execute("SELECT id, registered_at_ms, cutover_utc_ms FROM ring_device WHERE serial = ?",
+                                (SERIAL,)).fetchone()
+            if ring is None:
+                return None
+            records = conn.execute("SELECT COALESCE(SUM(new_count), 0) FROM ring_upload_batch WHERE ring_id = ?",
+                                   (ring[0],)).fetchone()[0]
+            last = conn.execute("SELECT received_at_ms FROM ring_upload_batch WHERE ring_id = ? ORDER BY id DESC "
+                                "LIMIT 1", (ring[0],)).fetchone()
+    except sqlite3.Error:
+        return None
+    return {"registered_at_ms": ring[1], "cutover_utc_ms": ring[2], "records_total": records,
+            "last_upload_ms": last[0] if last else None}
+
+
+def server_view(ring: Any) -> dict:
+    """The same four values from the server's GET /rings/SYNTHETIC0001 (store.ring_status_json)."""
+    ring = ring if isinstance(ring, dict) else {}
+    last = ring.get("last_upload")
+    return {"registered_at_ms": ring.get("registered_at_ms"), "cutover_utc_ms": ring.get("cutover_utc_ms"),
+            "records_total": ring.get("records_total"),
+            "last_upload_ms": last.get("at_ms") if isinstance(last, dict) else None}
+
+
+def _described(view: dict) -> str:
+    return ", ".join(f"{k} {_shown(v)}" for k, v in view.items())
+
+
+def device_file_has(directory: Path, token: str) -> bool:
+    """
+    Whether D's device file (ring_devices.json, opened read-only, never through a link) holds this token, as an
+    unrevoked ring device: checked by the backend's own parsing and hash comparison (ring/devices.py).
+    """
+    from backend.src.ring import devices  # imports no database module
+
+    path = directory / devices.FILE_NAME
+    device_id = devices._parse_token(token)
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | NOFOLLOW), "rb") as f:
+            data = devices._parse_bytes(f.read(), path)
+    except (OSError, devices.DeviceFileError):
+        return False
+    return device_id is not None and devices._entry_accepts(data["devices"].get(device_id), token, None)
+
+
 def run(args: argparse.Namespace) -> int:
-    scratch_dir(args.data_dir)
+    directory = scratch_dir(args.data_dir)
     api_token = os.environ.get(API_TOKEN_ENV, "")
     if not api_token:
         raise Refused(f"set {API_TOKEN_ENV} to the launch token the server was started with: the Today and Sleep "
@@ -333,15 +549,39 @@ def run(args: argparse.Namespace) -> int:
         raise Refused("--second-token must be the token of another device.")
     if args.nights < 1:
         raise Refused("--nights must be at least 1.")
-    http = Http(args.url)
+    url = _base_url(args.url)
+    # Bound to D, before anything but the role request is sent: (a) both tokens are devices of D's device file,
+    # (b) the server accepts them, so its device file holds them too, and (c) it reports D's ring exactly. A byte
+    # copy of D passes; a directory prepared on its own (other tokens) does not.
+    local = local_view(directory)
+    if local is None or local["cutover_utc_ms"] is None:
+        raise Refused(f"the database of {directory} has no ring {SERIAL} with a start; run `prepare` first. "
+                      "Nothing was sent.")
+    for option, token in (("--token", args.token), ("--second-token", args.second_token)):
+        if not device_file_has(directory, token):
+            raise Refused(f"{option} is not a device of {directory} (its ring_devices.json); use the tokens "
+                          "`cli ring add-device` printed for that directory. Nothing was sent.")
+    http = Http(url)
     server_role(http, api_token)
     report = Report()
     report.check(True, f'the server at {http.base} reports role "scratch"')
 
     status, ring = http.call("GET", f"{RING_API}/rings/{SERIAL}", args.token)
+    if status in (401, 403):
+        raise Refused(f"the server at {http.base} does not accept --token (HTTP {status}{_why(ring)}), a device "
+                      f"of {directory}: it uses another data directory. Nothing more was sent.")
     if status != 200 or not isinstance(ring, dict) or ring.get("cutover_utc_ms") is None:
         raise Refused(f"ring {SERIAL} could not be read with --token, or has no start (HTTP {status}{_why(ring)}); "
-                      "run `prepare` first, and check the token.")
+                      "run `prepare` first. Nothing more was sent.")
+    status, _ = http.ring_status(args.second_token)
+    if status != 200:
+        raise Refused(f"the server at {http.base} does not accept --second-token (HTTP {status}), a device of "
+                      f"{directory}: it uses another data directory. Nothing more was sent.")
+    if server_view(ring) != local:
+        raise Refused(f"the server at {http.base} does not serve the ring of {directory}: it reports "
+                      f"{_described(server_view(ring))}; {directory} holds {_described(local)}. Nothing more "
+                      "was sent.")
+    print(f"run: the server at {http.base} serves the ring of {directory} ({_described(local)}).")
     cutover, clock_c = ring["cutover_utc_ms"], ring.get("registered_at_ms")
     synthetic, plan = series(cutover, args.nights)
     if max(p.received_at_ms for p in plan) >= time.time() * 1000:
@@ -379,8 +619,8 @@ def run(args: argparse.Namespace) -> int:
     report.check(status == 200 and isinstance(body, dict) and body.get("status") == "duplicate"
                  and body.get("new") == 0,
                  f're-posting a batch gives "duplicate" (HTTP {status}, '
-                 f'{body.get("status") if isinstance(body, dict) else body}, new = '
-                 f'{body.get("new") if isinstance(body, dict) else "?"})')
+                 f'{_shown(body.get("status")) if isinstance(body, dict) else "?"}, new = '
+                 f'{_shown(body.get("new")) if isinstance(body, dict) else "?"})')
 
     received = sum(b.get("received", 0) for s, b in second if isinstance(b, dict))
     new = sum(b.get("new", 0) for s, b in second if isinstance(b, dict))
@@ -392,7 +632,13 @@ def run(args: argparse.Namespace) -> int:
     done, waited = wait_for_decode(http, args.token, last_upload_ms)
     report.check(done is not None and done["last_error"] is None,
                  f"status then shows last_ok, decode.pending false (after {waited:.0f} s"
-                 + (f", last_error {done['last_error']})" if done and done["last_error"] else ")"))
+                 + (", last_error is set: see GET /api/ring/v1/status)" if done and done["last_error"] else ")"))
+
+    status, ring = http.call("GET", f"{RING_API}/rings/{SERIAL}", args.token)
+    after = local_view(directory)
+    report.check(status == 200 and after is not None and server_view(ring) == after,
+                 f"the uploads are in {directory}: the server's ring view matches its database "
+                 f"({_described(after) if after else 'no ring'})")
 
     _check_pages(http, api_token, synthetic, args.nights, report)
     passed = sum(report.results)
@@ -433,8 +679,9 @@ def _check_pages(http: Http, token: str, synthetic, nights: int, report: Report)
     status, day = http.call("GET", "/api/day/latest", token)
     day = day if status == 200 and isinstance(day, dict) else {}
     report.check(day.get("day") == newest, "Today opens on the newest ring day "
-                 f"(GET /api/day/latest: {day.get('day') or status}; ring: {newest})")
+                 f"(GET /api/day/latest: {_shown(day.get('day') or status)}; ring: {newest})")
     _check_tiles(day, nights, report)
+    _check_temperature(http, token, synthetic, report)
 
     status, night = http.call("GET", "/api/nights/latest", token)
     night = night if status == 200 and isinstance(night, dict) else {}
@@ -442,12 +689,29 @@ def _check_pages(http: Http, token: str, synthetic, nights: int, report: Report)
     hr, hrv = len(main.get("heart_rate", [])), len(main.get("hrv", []))
     report.check(night.get("day") == newest and str(main.get("id", "")).startswith(f"ring-{SERIAL}-")
                  and hr > 0 and hrv > 0,
-                 f"Sleep shows the ring night of {night.get('day') or status} with its two charts "
+                 f"Sleep shows the ring night of {_shown(night.get('day') or status)} with its two charts "
                  f"(GET /api/nights/latest: {hr} heart-rate and {hrv} HRV points)")
     summary = main.get("summary", {})
     stages = {k: summary.get(k, "missing") for k in ("deep_s", "rem_s", "light_s")}
     report.check(bool(main) and all(v is None for v in stages.values()),
-                 f'Sleep shows "{NO_STAGES_TEXT}" (deep, REM and light are {list(stages.values())})')
+                 f'Sleep shows "{NO_STAGES_TEXT}" (deep, REM and light are '
+                 f'{", ".join(_shown(v) for v in stages.values())})')
+
+
+def _check_temperature(http: Http, token: str, synthetic, report: Report) -> None:
+    """
+    The ring's temperature readings (0x46, 0x75) were decoded for every rehearsed night: each night has a skin
+    temperature in the daily series the Compare page reads (GET /api/metrics/series, TagCompare.tsx). The Today
+    tile needs 7 earlier nights; this needs none.
+    """
+    days = [n.day.isoformat() for n in synthetic.truth.nights]
+    status, body = http.call("GET", f"/api/metrics/series?ids={SKIN_TEMP}&start={days[0]}&end={days[-1]}", token)
+    series = body.get("series") if status == 200 and isinstance(body, dict) else None
+    points = series.get(SKIN_TEMP) if isinstance(series, dict) else None
+    values = {p.get("t"): p.get("v") for p in points if isinstance(p, dict)} if isinstance(points, list) else {}
+    found = [d for d in days if isinstance(values.get(d), (int, float))]
+    report.check(len(found) == len(days), f"the ring's temperature readings give a skin temperature for every ring "
+                 f"night (GET /api/metrics/series?ids={SKIN_TEMP}: {len(found)} of {len(days)} nights)")
 
 
 def _check_tiles(day: dict, nights: int, report: Report) -> None:
@@ -455,13 +719,13 @@ def _check_tiles(day: dict, nights: int, report: Report) -> None:
     metrics = day.get("metrics", {})
     filled = [t for t in FILLED_TILES if metrics.get(t) is None]
     empty = [t for t in EMPTY_TILES if metrics.get(t) is not None]
-    scores = [k for k, v in day.get("scores", {}).items() if v.get("score") is not None]
+    scores = [_shown(k) for k, v in day.get("scores", {}).items() if v.get("score") is not None]
     # The temperature tile falls back to the raw deviation, which needs TEMP_BASELINE_MIN earlier ring nights.
     want_temp = nights >= TEMP_FALLBACK_FIRST_NIGHT
     has_temp = metrics.get(TEMP_FALLBACK_TILE) is not None
     ok = bool(day) and not filled and not empty and not scores and has_temp == want_temp
     report.check(ok, "Today shows the ring tiles of F3 (filled: "
-                 + ", ".join(f"{t}={metrics.get(t)}" for t in FILLED_TILES)
+                 + ", ".join(f"{t}={_shown(metrics.get(t))}" for t in FILLED_TILES)
                  + f"; empty: {', '.join(EMPTY_TILES)}; Oura scores empty; {TEMP_FALLBACK_TILE} "
                  + f"{'present' if has_temp else 'empty'}, expected {'present' if want_temp else 'empty'} "
                  + f"for {nights} nights)"
@@ -484,10 +748,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--second-token", required=True, help="the token of a second device, for the new = 0 check")
     r.add_argument("--nights", type=int, default=5)
     args = parser.parse_args(argv)
+    _SECRETS[:] = [s for s in (os.environ.get(API_TOKEN_ENV), getattr(args, "token", None),
+                               getattr(args, "second_token", None)) if s]
     if args.command == "prepare":
         return prepare(args.data_dir)
     return run(args)
 
 
 if __name__ == "__main__":
+    sys.stdout, sys.stderr = _Masked(sys.stdout), _Masked(sys.stderr)  # every message, tracebacks included
     sys.exit(main())
