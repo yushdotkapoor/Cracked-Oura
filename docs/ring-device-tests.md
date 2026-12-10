@@ -368,6 +368,8 @@ sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/ring-m-rows.sq
 ```
 
 Send back the file. The rule, read in this order:
+0. **A `fetch:` line of the sync log with `below start` above 0: storage order,** whatever the
+   steps below show (the sync log, below). F3 applies, as in step 1.
 1. **Q8a or Q8a2 has rows: storage order.** The ring returned records below a fetch's start. The
    pre-reset audit's F3 (drain-1) applies: once the old boot holds more records at or above the new
    marker than one fetch, every session ends "marker lost" and re-reads the whole buffer.
@@ -377,9 +379,8 @@ Send back the file. The rule, read in this order:
 3. **Otherwise, if Q8e has rows: storage or filter order, not sorted.** A reboot inside one envelope
    (below) hides Q8a, Q8a2 and Q8d's tail gap. Decide which from the sync log's `below start`, or
    from Q8a and Q8a2 after a later session.
-4. **Otherwise: filter order,** unless a `fetch:` line of the sync log shows `below start` above 0
-   (below). The audit's drain-4 applies: when a reboot comes soon after another, the new boot's
-   first hours are lost silently.
+4. **Otherwise: filter order.** The audit's drain-4 applies: when a reboot comes soon after
+   another, the new boot's first hours are lost silently.
 
 The rule means something only after a reboot that kept the buffer. Such a reboot shows as a jump
 up in Q8c's `offset_ms` (by about the uptime before the reboot), as `rebase: own clock record
@@ -408,9 +409,11 @@ is decisive only on a ring that logs the clock command (M 10).
 
 **The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
 below depends on it. Run the file after R16 and before the next background sync, about 3 hours
-later. On reset day the server holds only R16's sessions: neither the J build nor the rehearsal
-uploads to it, and a retried R16 adds a row. The check passes only when every Q8f row passes all
-three of these, and the rows together pass the fourth:
+later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.`; until then
+some of R16's records have not reached the server. A Q8f with no row is not a pass: stop and ask. On reset
+day the server holds only R16's sessions: neither the J build nor the rehearsal uploads to it, and
+R16's retries, yours or the phone's own, each add a row. The check passes only when every Q8f row
+passes all three of these, and the rows together pass the fourth:
 - `own_ms` is filled: that session's own 0x42 came back. An empty `own_ms` is not a pass. Either
   the ring does not log the clock command, or it filters by ring_ms and kept records fill more than
   one fetch, so its own 0x42 was never delivered.
@@ -418,10 +421,12 @@ three of these, and the rows together pass the fourth:
   from an earlier boot.
 - `descents` is 0. A descent is ring_ms falling between two stored records of one batch: the old
   and the new boot in one fetch.
-- The rows' `new` add up to at most 4,096. A freshly reset ring holds only what it wrote since the
-  reset. The design estimates about 40,000 records a day (A1; not measured yet), about 1,700 an
-  hour, so R16 run within two hours of the reset stores fewer than one full fetch of 4,096. If more
-  time passed, allow about 1,700 for each hour since the reset. A kept buffer holds days of records.
+- The rows' `new` add up to at most 4,096, or about 1,700 times the hours from the reset to R16's
+  last attempt, when that is more. A freshly reset ring holds only what it wrote since the reset.
+  The design estimates about 40,000 records a day (A1; not measured yet), about 1,700 an hour, so
+  R16 run within two hours of the reset stores fewer than one full fetch of 4,096. A kept buffer
+  holds days of records. If you did not note the reset time, use the time you tapped **Done** at
+  R2, or ask.
 
 A retry's row can pass on its own while the first attempt's row fails: the first attempt stored the
 old boot's records, and the retry reads on from there. So read every row.
@@ -429,13 +434,13 @@ old boot's records, and the retry reads on from there. So read every row.
 If any of them fails, the reset may have kept records of the old boot, and F3 and F4 would apply
 from the first day: the next sync is due about 3 hours later, so ask before then. In the sync log
 the same shows as `descents` above 0 on any of R16's `fetch:` lines (a retry's included), or as
-their `new` adding up to more than 4,096. A ring that filters by ring_ms behind more than one fetch
-of old records shows no descents.
+their `new` adding up to more than that limit. A ring that filters by ring_ms behind more than one
+fetch of old records shows no descents.
 
 If no answer has come shortly before the next sync is due, hold syncing: Settings > Bluetooth, off
-(the switch in Control Center is not enough). Leave it off until the answer. While it is off, each
-of the app's connects fails before any command reaches the ring and only moves its next try later
-(1, 5, 15 and 60 minutes, then every 3 hours); nothing is latched, and the ring's key and its
-pairing with the phone stay as they are.
-Once Bluetooth is on again, the app connects at its next try, or at once with **Sync now**. Never
-tap Forget This Device to hold syncing: that removes the phone's pairing with the ring.
+(the switch in Control Center is not enough). Leave it off until the answer. While it is off, the
+app's connects fail before any command reaches the ring. They do not count as failures: nothing is
+latched, no back-off is stepped, and the ring's key and its pairing with the phone stay as they
+are. Turning Bluetooth back on is itself a moment the app connects: the sync starts as soon as the
+ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
+Device to hold syncing: that removes the phone's pairing with the ring.
