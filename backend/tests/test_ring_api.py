@@ -6,8 +6,10 @@ Requests go through AuthMiddleware and the real routes with a TestClient; the se
 data directory is the test session's. Uploads for the end-to-end tests come from the synthetic generator.
 All keys, serials and readings here are invented.
 
-The key of design C's shared vector (4431967d...) is test data from open_oura, https://github.com/Th0rgal/open_oura
-at commit e57c43c, crates/oura-link/src/client.rs:943, used under its licence:
+The key of design C's shared vector (4431967d...) and the golden vector's two record bodies (cf0bb80bdd0c and
+3ab8054f1002, from a real Ring 5 bundle) are test data from open_oura, https://github.com/Th0rgal/open_oura at
+commit e57c43c, crates/oura-link/src/client.rs:943 and crates/oura-protocol/src/events.rs:1256-1257, used under
+its licence:
 
     MIT License
 
