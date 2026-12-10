@@ -782,7 +782,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// Starts `body` on the simulation from inside a running task (a page, a transport call): it is queued and
     /// runs when the current job yields.
     func detach(_ body: @escaping @Sendable () async -> Void) {
-        Task(executorPreference: sim.executor) { await body() }
+        sim.executor.start { await body() }
     }
 
     /// What holds after every run of the wizard.

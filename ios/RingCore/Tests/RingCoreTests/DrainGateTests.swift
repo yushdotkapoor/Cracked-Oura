@@ -301,7 +301,7 @@ final class DrainGateTests: XCTestCase {
         w.sim.runUntil(ms: w.now + 5_000)
         XCTAssertTrue(gate.sessionRunning(serial: w.serial))
         let done = ResultBox<SessionGate.Entry>()
-        let task = Task(executorPreference: w.sim.executor) { done.set(await gate.enterPairing()) }
+        let task = w.sim.executor.start { done.set(await gate.enterPairing()) }
         w.sim.runUntil(ms: w.now)
         XCTAssertTrue(gate.pairingWaits)
         XCTAssertNil(done.value)
@@ -343,7 +343,7 @@ final class DrainGateTests: XCTestCase {
             }
             XCTAssertEqual(gate.sessionRunning(serial: w.serial), sessionRuns, label)
             let done = ResultBox<SessionGate.Entry>()
-            let task = Task(executorPreference: w.sim.executor) {
+            let task = w.sim.executor.start {
                 withUnsafeCurrentTask { $0?.cancel() }
                 done.set(await gate.enterPairing())
             }
@@ -380,7 +380,7 @@ final class DrainGateTests: XCTestCase {
                 w.sim.runUntil(ms: w.now + 5_000)
             }
             let done = ResultBox<SessionGate.Entry>(), cancelled = ResultBox<Bool>()
-            handle.set(Task(executorPreference: w.sim.executor) {
+            handle.set(w.sim.executor.start {
                 done.set(await gate.enterPairing())
                 cancelled.set(Task.isCancelled)
             })
@@ -1062,7 +1062,7 @@ final class DrainGateTests: XCTestCase {
         w.ring.fetchMode = { _, _ in .slow(ms: 1000) }
         let engine = w.engine, serial = w.serial
         let out = ResultBox<SessionOutcome>()
-        let task = Task(executorPreference: w.sim.executor) { out.set(await engine.runSession(serial: serial)) }
+        let task = w.sim.executor.start { out.set(await engine.runSession(serial: serial)) }
         w.sim.runUntil(ms: w.now + 5_000)
         XCTAssertTrue(w.gate.sessionRunning(serial: serial))
         task.cancel()
@@ -1259,7 +1259,7 @@ private final class GateRun: @unchecked Sendable {
         wizard = .waiting
         let gate = w.gate
         if w.gate.sessionRunning(serial: serials[0]) || w.gate.sessionRunning(serial: serials[1]) { waited += 1 }
-        waitingTask = Task(executorPreference: w.sim.executor) { [unowned self] in
+        waitingTask = w.sim.executor.start { [unowned self] in
             let entry = await gate.enterPairing()
             guard wizard == .waiting else { return }
             if entry == .withdrawn {
