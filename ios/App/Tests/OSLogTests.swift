@@ -1181,6 +1181,69 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(failures, 0, example)
     }
 
+    /// A key in standard base64 with no capital that a `/` parts into pieces of a URL: the review of 4f78752
+    /// found 5 in its million uniformly random keys (and the same 5 padded) given back whole in
+    /// `/keys/<key>/install`, which bc0ec79 replaced; and its keys of small letters only.
+    func testAKeyWithNoCapitalAcrossASlashOfAURLIsRedacted() {
+        for (line, expected) in [
+            ("get https://ring.example.org/keys/afhtygatrxy/xoqg++05hw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/afhtygatrxy/xoqg++05hw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/7oujkruty5kjzu6nd45/qg/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/7oujkruty5kjzu6nd45/qg==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/hn7ptf0fg9a8+8/v9oae0w/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/hn7ptf0fg9a8+8/v9oae0w==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/66u036ybcwaa+gvkmyl2/w/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/66u036ybcwaa+gvkmyl2/w==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/rpm4mps/8ldm9sdy/2wpaw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/rpm4mps/8ldm9sdy/2wpaw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://h/keys/phvmstuye/jawjgfundtuw/up/install status=200", "get https:<redacted> status=200"),
+            ("get https://ring.example.org/keys/phvmstuye/jawjgfundtuw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/phvmstuye/jawjgfundtuw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://phvmstuye/jawjgfundtuw/up status=200", "get https:<redacted> status=200"),
+            // What this costs: a path of words whose 22 characters in a row end in `g` or `w` (as at bc0ec79).
+            ("upload url=https://oura.example.com/api/v2/ring/upload/logs status=200",
+             "upload url=https://oura.example.<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: such keys (22 characters of small letters, digits, `+` and `/`, one `/` at least, the last `g`
+        // or `w`, so 16 bytes) as a piece, padded, the host, glued to a word, after an address.
+        var random = SplitMix(state: 0x10e5_ca5e_51a5_4f00)
+        let alphabet = Array("abcdefghijklmnopqrstuvwxyz0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 200 {
+            var characters = (0 ..< 21).map { _ in alphabet[Int(random.next() % UInt64(alphabet.count))] }
+            characters[Int(random.next() % 19) + 1] = "/"
+            characters.append(random.next() % 2 == 0 ? "g" : "w")
+            let key = String(characters)
+            XCTAssertEqual(Data(base64Encoded: key + "==")?.count, 16, key)
+            for template in ["https://ring.example.org/keys/{k}/install", "https://ring.example.org/keys/{k}==/install",
+                             "https://{k}/up", "https://h/a{k}b/c", "https://10.20.30.40:8080/up/{k}"] {
+                let line = "get " + template.replacingOccurrences(of: "{k}", with: key) + " status=200"
+                let out = LogScrubber.scrub(line)
+                // 11 characters hold 8 bytes at the best alignment.
+                if (0 ... 11).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                    failures += 1
+                    if example.isEmpty { example = "\(line) -> \(out)" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
     func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
         let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }
