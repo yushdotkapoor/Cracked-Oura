@@ -21,7 +21,10 @@ struct OuraRingApp: App {
             if let services = try? AppServices.shared({ try AppDelegate.liveParts() }) {
                 screens = AppScreens(services: services, pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
                                      cleaner: BundleFileCleaner.appDefault(),
-                                     askPermissions: { AppDelegate.askNotificationPermission() })
+                                     askPermissions: { AppDelegate.askNotificationPermission() },
+                                     keepScreenOn: { on in
+                                         DispatchQueue.main.async { MainActor.assumeIsolated { UIApplication.shared.isIdleTimerDisabled = on } }
+                                     })
             } else {
                 screens = nil
             }
@@ -111,13 +114,8 @@ struct WizardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        // The phone does not lock while the wizard's tab is up: a lock suspends the app, and with it R12's
-        // 30 s hold or R16 (ios-app-flow-4).
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            model.leave()   // leaving the waiting page cancels the run (A23:27); on any other page this does nothing
-        }
+        // Leaving the waiting page cancels the run (A23:27); on any other page this does nothing.
+        .onDisappear { model.leave() }
     }
 
     @ViewBuilder

@@ -81,7 +81,9 @@ public protocol KeyStore: Sendable {
 
 public enum OwnerQuestion: Sendable {
     case confirmReset, pairingPromptSeen, pairingPromptSeenAgain
-    case showKey(groups: [String]), enterKey, enterExistingKey(fingerprint: String), approveBundling
+    case showKey(groups: [String]), enterKey, enterExistingKey(fingerprint: String)
+    /// `fetchRefused`: asked because R16's extended fetch was refused (`2f 02 00 41`), not for the probe's "off".
+    case approveBundling(fetchRefused: Bool)
     case confirmOuraAppCutOff, confirmForgotten
 }
 

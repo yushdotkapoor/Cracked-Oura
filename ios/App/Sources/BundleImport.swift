@@ -445,13 +445,19 @@ public struct SecPKCS12Importer: PKCS12Importing {
     /// `SecTrustEvaluateWithError` with the basic X.509 policy and the bundle's CA as the only anchor.
     /// An expired client certificate fails here too.
     public func isIssued(_ identity: ClientIdentity, byCA caDER: [UInt8]) -> Bool {
-        guard let leaf = SecCertificateCreateWithData(nil, Data(identity.certificateDER) as CFData),
+        Self.chains(identity.certificateDER, toCA: caDER, at: nil)
+    }
+
+    /// `isIssued`'s evaluation, at `date` (the simulator tests' fixed date) or, nil, now.
+    static func chains(_ leafDER: [UInt8], toCA caDER: [UInt8], at date: Date?) -> Bool {
+        guard let leaf = SecCertificateCreateWithData(nil, Data(leafDER) as CFData),
               let ca = SecCertificateCreateWithData(nil, Data(caDER) as CFData) else { return false }
         var made: SecTrust?
         guard SecTrustCreateWithCertificates(leaf, SecPolicyCreateBasicX509(), &made) == errSecSuccess,
               let trust = made,
               SecTrustSetAnchorCertificates(trust, [ca] as CFArray) == errSecSuccess,
               SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else { return false }
+        if let date, SecTrustSetVerifyDate(trust, date as CFDate) != errSecSuccess { return false }
         var error: CFError?
         return SecTrustEvaluateWithError(trust, &error)
     }

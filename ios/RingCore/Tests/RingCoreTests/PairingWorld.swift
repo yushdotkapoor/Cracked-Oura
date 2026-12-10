@@ -553,6 +553,9 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
     /// The groups of the last `showKey`.
     var lastGroups: [String] { lock.withLock { groups } }
     var asked: [String] { lock.withLock { _asked } }
+    private var _bundlingAsks: [Bool] = []
+    /// The `fetchRefused` of each `approveBundling`.
+    var bundlingAsks: [Bool] { lock.withLock { _bundlingAsks } }
     func message(_ step: PairingStep) -> String? { lock.withLock { _messages[step] } }
 
     func show(step: PairingStep, message: String) async {
@@ -577,6 +580,7 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
         lock.withLock { _asked.append(name) }
         trace.add("ask \(name)")
         if case .showKey(let shown) = question { lock.withLock { groups = shown } }
+        if case .approveBundling(let refused) = question { lock.withLock { _bundlingAsks.append(refused) } }
         if let thinkMs, let clock { await clock.sleep(ms: thinkMs()) }
         if var answers = script[name], !answers.isEmpty {
             let first = answers.removeFirst()
@@ -747,7 +751,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// A28 §3 test 4: a text that is neither §3.2's text (either form) nor R12's failure text (v3:1000), and
     /// holds one of the phrases §3.2 forbids while `install_sent_before` is true.
     static func advisesAReset(_ text: String) -> Bool {
-        if [PairingFlow.flagText, PairingFlow.flagLatchedText, PairingFlow.reconnectFailureText].contains(where: text.contains) { return false }
+        if [PairingFlow.flagText, PairingFlow.flagLatchedText, PairingFlow.reconnectFailureText,
+            PairingFlow.bluetoothOffAtR12Text].contains(where: text.contains) { return false }
         return ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app", "Forget This Device",
                 "forget the ring", "Nothing has been changed"].contains(where: text.contains)
     }

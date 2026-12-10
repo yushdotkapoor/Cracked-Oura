@@ -162,6 +162,47 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(recorded.peripheralId(), BackgroundLinksTests.ringA, "the wizard's record")
     }
 
+    /// WP-P review, fix 1: R5's "no" clears the wizard's identifier. The next flow scans, and when the scan
+    /// finds the same ring its transport becomes the ring's (before: `ringHasTransport` on every Retry, as the
+    /// earlier flow's idle link kept the old transport). A link with a pending connect is never let go.
+    func testAfterTheIdentifierIsClearedTheScanFindsTheSameRingAgain() async throws {
+        let w = try World()
+        let ring = BackgroundLinksTests.ringA
+        func record(_ id: String?) throws {
+            try w.services.state.update { state in
+                state.wizard = WizardState(serial: "RING0001", part: "reset", keySha256: nil, escrowConfirmed: true,
+                                           offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: id,
+                                           hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                           probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                           installAttempts: 0, installAckInferred: false, authOk: false,
+                                           verifiedReported: false, reconnectOk: false, bundlingApproved: false)
+            }
+        }
+        try record(ring)
+        var first: WizardFlow? = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
+        XCTAssertEqual(first?.peripheralId(), ring, "over the ring's link")
+        try record(nil)   // R5's "no" (ios-protocol-safety-4)
+        first = nil
+        let fresh = AppScreens.flow(serial: "RING0001", services: w.services, owner: w.screens.prompt)
+        let transport = try XCTUnwrap(fresh.transport)
+        let connect = Task { try await transport.connect() }
+        await waitUntil("the scan starts") { w.driver.starts.count == 1 }
+        XCTAssertNil(w.driver.starts.first?.peripheralId, "a scan")
+        w.driver.emit(.ready(peripheralId: ring))
+        try await connect.value
+        XCTAssertEqual(fresh.peripheralId(), ring)
+        XCTAssertTrue(w.services.links.transport(serial: "RING0001", peripheralId: ring).base === (transport as? RoutedTransport)?.scanning,
+                      "one transport for the ring")
+        await transport.disconnect()
+
+        // A pending connect keeps its link: a flow made meanwhile does not drop it.
+        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB)
+        XCTAssertEqual(w.services.links.pending, ["RING0002"])
+        _ = AppScreens.flow(serial: "RING0002", services: w.services, owner: w.screens.prompt)
+        XCTAssertEqual(w.services.links.pending, ["RING0002"])
+        w.services.links.cancel(serial: "RING0002")
+    }
+
     /// With no credentials, a server call fails as one with no answer; the status screen says so.
     func testNoCredentialsIsNoAnswerAndNoServer() async throws {
         let w = try World()

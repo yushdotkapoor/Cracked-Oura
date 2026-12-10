@@ -33,9 +33,11 @@ public final class AppScreens: @unchecked Sendable {
 
     /// `server`: the wizard's and the status screen's server in place of the one the credentials name (the
     /// debug build's scripted one, `ScriptedFakes`). `askPermissions` asks iOS for what the app needs besides
-    /// Bluetooth (the notifications), at the wizard's P5 (m-D10).
+    /// Bluetooth (the notifications), at the wizard's P5 (m-D10). `keepScreenOn` turns auto-lock off and on as
+    /// the wizard says (`WizardModel.keepsScreenOn`).
     public init(services: AppServices, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
-                server scripted: ServerAPI? = nil, askPermissions: @escaping @Sendable () -> Void = {}) {
+                server scripted: ServerAPI? = nil, askPermissions: @escaping @Sendable () -> Void = {},
+                keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }) {
         let parts = services.parts
         self.services = services
         self.holding = holding
@@ -48,7 +50,7 @@ public final class AppScreens: @unchecked Sendable {
                                  parts.central.prepare()   // iOS asks for Bluetooth here, before the reset (ios-app-flow-3)
                                  askPermissions()
                              },
-                             duringRun: parts.runTime)
+                             duringRun: parts.runTime, screenOn: keepScreenOn)
         let expiry = CertificateExpiry(), credentials = services.credentials
         let server = CurrentServerAPI(credentials: credentials, connections: parts.connections, expiry: expiry)
         let report: @Sendable () async -> ServerReport
@@ -106,6 +108,9 @@ public final class AppScreens: @unchecked Sendable {
             let linked = services.links.transport(serial: serial, peripheralId: known)
             (transport, ble) = (linked, linked.base)
         } else {
+            // A cleared identifier (R5's "no", Abandon): the idle link of the old one would keep the scan from
+            // adopting the same ring again (WP-P review).
+            services.links.dropIdle(serial: serial)
             let scanning = parts.central.transport(peripheralId: nil, log: parts.log)
             (transport, ble) = (RoutedTransport(serial: serial, scanning: scanning, links: services.links, log: parts.log), scanning)
         }

@@ -121,7 +121,9 @@ final class WizardWorld: @unchecked Sendable {
     private var _pages: [WizardPage] = []
     private var _flowMadeAt: [Int] = []
     private var _readyPages = 0
-    private var _runTimes: [String] = []
+    /// The background tasks `duringRun` began, by number: true while live (not ended, not expired).
+    private var _runTimes: [Bool] = []
+    private var _screenOn: [Bool] = []
     /// What the transport reports as the ring's identifier (nil: not yet known).
     var reportsPeripheral = true
     /// Runs each time the model reads the ring's identifier from the flow (R5, before it records it).
@@ -133,9 +135,15 @@ final class WizardWorld: @unchecked Sendable {
     var rechecks: Int { lock.withLock { _rechecks } }
     /// For each flow, how many lines `log` held when it was made.
     var flowMadeAt: [Int] { lock.withLock { _flowMadeAt } }
-    /// P5's `readyPage` calls, and the `duringRun` begins and ends, in order.
+    /// P5's `readyPage` calls.
     var readyPages: Int { lock.withLock { _readyPages } }
-    var runTimes: [String] { lock.withLock { _runTimes } }
+    /// The background tasks begun, and those live now.
+    var runTimesBegun: Int { lock.withLock { _runTimes.count } }
+    var liveRunTimes: Int { lock.withLock { _runTimes.filter { $0 }.count } }
+    /// Every task begun so far runs out of time, as iOS ends one in the background.
+    func expireRunTimes() { lock.withLock { _runTimes = _runTimes.map { _ in false } } }
+    /// What `screenOn` was told, in order, with repeats left out.
+    var screenOn: [Bool] { lock.withLock { _screenOn } }
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
 
@@ -159,9 +167,13 @@ final class WizardWorld: @unchecked Sendable {
                             recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } },
                             readyPage: { [unowned self] in lock.withLock { _readyPages += 1 } },
                             duringRun: { [unowned self] in
-                                lock.withLock { _runTimes.append("begin") }
-                                return { [unowned self] in lock.withLock { _runTimes.append("end") } }
-                            })
+                                let id = lock.withLock {
+                                    _runTimes.append(true)
+                                    return _runTimes.count - 1
+                                }
+                                return { [unowned self] in lock.withLock { _runTimes[id] = false } }
+                            },
+                            screenOn: { [unowned self] on in lock.withLock { if _screenOn.last != on { _screenOn.append(on) } } })
         model.onChange { [unowned self] in note(model.page) }
     }
 

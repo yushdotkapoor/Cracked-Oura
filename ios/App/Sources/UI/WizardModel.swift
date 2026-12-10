@@ -20,8 +20,11 @@
 //   the wizard may have reached the ring); it closes the wizard and the start page shows again
 //   (ios-core-state-2, ios-app-flow-1).
 // - P5's page asks iOS for the Bluetooth and notification permissions (`readyPage`), before the reset rather
-//   than at R5 (ios-app-flow-3, m-D10). Each run is wrapped in `duringRun` (a background task in the app), so
-//   a lock or a switch away does not suspend R12's 30 s hold or R16 at once (ios-app-flow-4).
+//   than at R5 (ios-app-flow-3, m-D10).
+// - ios-app-flow-4: each run is wrapped in `duringRun` (a background task in the app), and each page of the
+//   ring's steps (R5-R16) begins one of its own, as the run's may have expired while the owner was in the
+//   Oura app or Settings (R2-R4): a switch away does not suspend R12's 30 s hold or R16 at once. Auto-lock is
+//   off (`screenOn`) only while a run is in flight at one of those steps, whichever tab is up.
 // - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
 //   sync latch is set they show its reason and offer "Clear the stop" in place of Retry; "Start over" is
 //   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
@@ -151,6 +154,9 @@ public final class WizardModel: @unchecked Sendable {
     private let makeFlow: @Sendable (String) -> WizardFlow
     private let recheckArming: @Sendable () -> Void
     private let duringRun: @Sendable () async -> @Sendable () async -> Void
+    private let screenOn: @Sendable (Bool) -> Void
+    /// Each `screenOn` call is made, and its value read, under this lock, so that the last one made is the latest.
+    private let screenLock = NSLock()
 
     /// Lock order: this one, then the adapter's (which calls out only with its own lock released).
     private let lock = NSLock()
@@ -172,16 +178,20 @@ public final class WizardModel: @unchecked Sendable {
     /// stale answer is dropped by its question's id.
     private var epoch = 0
     private var changed: @Sendable () -> Void = {}
+    /// The end of the background task the current ring step's page began.
+    private var stepEnd: (@Sendable () async -> Void)?
     /// Runs this model started (tests).
     private(set) var runsStarted = 0
 
     /// `makeFlow` makes the flow for a serial; it is called with this model's lock held and must not call
     /// the model. `recheckArming` is WP6d's `coordinator.recheckArming()`. `readyPage` runs when P5's page is
-    /// shown; `duringRun` begins what a run is wrapped in and returns its end.
+    /// shown; `duringRun` begins a background task (around a run, and at each ring step's page) and returns its
+    /// end. `screenOn` is told, after each change, whether auto-lock must be off (`keepsScreenOn`).
     public init(prompt: OwnerPromptAdapter, state: StateStore, clock: RingClock, log: Log,
                 makeFlow: @escaping @Sendable (String) -> WizardFlow, recheckArming: @escaping @Sendable () -> Void,
                 readyPage: @escaping @Sendable () -> Void = {},
-                duringRun: @escaping @Sendable () async -> @Sendable () async -> Void = { {} }) {
+                duringRun: @escaping @Sendable () async -> @Sendable () async -> Void = { {} },
+                screenOn: @escaping @Sendable (Bool) -> Void = { _ in }) {
         self.prompt = prompt
         self.state = state
         self.clock = clock
@@ -189,20 +199,50 @@ public final class WizardModel: @unchecked Sendable {
         self.makeFlow = makeFlow
         self.recheckArming = recheckArming
         self.duringRun = duringRun
+        self.screenOn = screenOn
         prompt.onChange { [weak self] in self?.notify() }
         prompt.beforeAsking { [weak self] question in
             if case .pairingPromptSeen = question { self?.recordPeripheral() }
         }
-        prompt.beforeShowing { step in
+        prompt.beforeShowing { [weak self] step in
             if step == .p5 { readyPage() }
+            await self?.stepTime(step)
         }
+    }
+
+    /// The ring's steps: a background task of their own at each page, and auto-lock off while one is up.
+    static let ringSteps: Set<PairingStep> = [.r5, .r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15, .r16]
+
+    /// Auto-lock is off only while a run is in flight at one of the ring's steps (R5-R16). On P1-P5 (the key's
+    /// pages included), the start, stop and finished pages, and once the run has ended, it is on.
+    static func keepsScreenOn(running: Bool, step: PairingStep?) -> Bool {
+        running && step.map(ringSteps.contains) == true
+    }
+
+    /// Whether auto-lock must be off now.
+    public var keepsScreenOn: Bool {
+        let running = lock.withLock { self.running }
+        return Self.keepsScreenOn(running: running, step: prompt.lastShown?.step)
+    }
+
+    /// Begins a background task for a ring step's page, then ends the one the previous page began.
+    private func stepTime(_ step: PairingStep) async {
+        let begun = Self.ringSteps.contains(step) ? await duringRun() : nil
+        let previous: (@Sendable () async -> Void)? = lock.withLock {
+            defer { stepEnd = begun }
+            return stepEnd
+        }
+        await previous?()
     }
 
     /// `handler` runs after every change of `page` but the waiting page's delay (the view redraws on a
     /// timer while `page.kind` may become `.waiting`).
     public func onChange(_ handler: @escaping @Sendable () -> Void) { lock.withLock { changed = handler } }
 
-    private func notify() { lock.withLock { changed }() }
+    private func notify() {
+        lock.withLock { changed }()
+        screenLock.withLock { screenOn(keepsScreenOn) }
+    }
 
     // MARK: The page
 
@@ -281,7 +321,10 @@ public final class WizardModel: @unchecked Sendable {
             page.prompt = "Your server holds a key for this ring (fingerprint \(fingerprint)). Type that key from your written copy."
             page.entry = .key
             page.buttons = check
-        case .approveBundling:
+        case .approveBundling(fetchRefused: true):
+            page.prompt = "The ring refused to send its full history (2f 02 00 41). Turning bundling on should fix that. Send the command that turns it on (2f 02 03 01)?"
+            page.buttons = [WizardPage.Button(action: .yes, title: "Turn it on"), WizardPage.Button(action: .no, title: "Leave it off")]
+        case .approveBundling(fetchRefused: false):
             page.prompt = "The ring reports bundling off. Send the command that turns it on (2f 02 03 01)?"
             page.buttons = [WizardPage.Button(action: .yes, title: "Turn it on"), WizardPage.Button(action: .no, title: "Leave it off")]
         }
@@ -445,6 +488,11 @@ public final class WizardModel: @unchecked Sendable {
             }
             return ended
         }
+        let lastStep: (@Sendable () async -> Void)? = lock.withLock {
+            defer { stepEnd = nil }
+            return stepEnd
+        }
+        await lastStep?()
         await endRun()
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown

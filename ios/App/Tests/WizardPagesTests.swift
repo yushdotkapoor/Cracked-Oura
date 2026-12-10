@@ -139,17 +139,81 @@ final class WizardPagesTests: XCTestCase {
     }
 
     /// ios-app-flow-3, m-D10, ios-app-flow-4: P5's page calls `readyPage` (the app asks iOS for Bluetooth and
-    /// notifications there), once; each run is wrapped in `duringRun` (a background task in the app).
+    /// notifications there), once; each run is wrapped in `duringRun` (a background task in the app), and
+    /// every task begun is ended by the run's end.
     func testP5CallsReadyPageAndEachRunIsWrapped() throws {
         let w = try WizardWorld()
         let run = w.tap(.start, text: w.serial)
         XCTAssertTrue(w.drive(until: { w.pages.contains { $0.step == .p5 } }))
         XCTAssertEqual(w.readyPages, 1)
-        XCTAssertEqual(w.runTimes, ["begin"], "the run is in flight")
+        XCTAssertEqual(w.runTimesBegun, 1, "the run's own, before the ring's steps")
+        XCTAssertEqual(w.liveRunTimes, 1, "the run is in flight")
         XCTAssertTrue(w.drive(until: { run.isSet }))
         XCTAssertEqual(w.model.page.kind, .finished)
         XCTAssertEqual(w.readyPages, 1)
-        XCTAssertEqual(w.runTimes, ["begin", "end"])
+        XCTAssertGreaterThan(w.runTimesBegun, 1, "the ring's steps began their own")
+        XCTAssertEqual(w.liveRunTimes, 0, "all ended")
+    }
+
+    /// ios-app-flow-4 (WP-P review): the run's task expires while the owner is in the Oura app or Settings
+    /// (R2-R4); R12 and R16 still run under a live task, the one their page began.
+    func testR12AndR16RunUnderABackgroundTaskOfTheirOwn() throws {
+        let w = try WizardWorld()
+        let run = w.tap(.start, text: w.serial)
+        XCTAssertTrue(w.drive(until: { w.model.page.step == .r2 }))
+        XCTAssertEqual(w.liveRunTimes, 1)
+        w.expireRunTimes()
+        var live: [PairingStep: Int] = [:]   // the fewest live tasks seen on each page
+        XCTAssertTrue(w.drive(until: {
+            if let step = w.model.page.step, [.r3, .r4, .r12, .r16].contains(step) {
+                live[step] = min(live[step] ?? .max, w.liveRunTimes)
+            }
+            return run.isSet
+        }))
+        XCTAssertEqual(w.model.page.kind, .finished)
+        XCTAssertEqual(live[.r3], 0, "no task of its own before the ring's steps: \(live)")
+        XCTAssertEqual(live[.r12], 1, "\(live)")
+        XCTAssertEqual(live[.r16], 1, "\(live)")
+        XCTAssertEqual(w.liveRunTimes, 0)
+    }
+
+    /// WP-P review (replaces the tab rule): auto-lock is off only while a run is in flight at R5-R16; P1-P5 (the
+    /// key's pages included), the start, stop and finished pages keep it on.
+    func testAutoLockIsOffOnlyAtTheRingsStepsOfARun() throws {
+        for step in [PairingStep.p1, .p2, .p3, .p4, .p5, .r1, .r2, .r3, .r4, .r17, .syncWait] {
+            XCTAssertFalse(WizardModel.keepsScreenOn(running: true, step: step), "\(step)")
+        }
+        for step in [PairingStep.r5, .r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15, .r16] {
+            XCTAssertTrue(WizardModel.keepsScreenOn(running: true, step: step), "\(step)")
+            XCTAssertFalse(WizardModel.keepsScreenOn(running: false, step: step), "\(step): the run has ended")
+        }
+        XCTAssertFalse(WizardModel.keepsScreenOn(running: true, step: nil))
+
+        let w = try WizardWorld()
+        var onAt: Set<PairingStep> = [], offAt: Set<PairingStep> = []
+        let run = w.tap(.start, text: w.serial)
+        XCTAssertTrue(w.drive(until: {
+            if let step = w.model.page.step {
+                if w.model.keepsScreenOn { onAt.insert(step) } else { offAt.insert(step) }
+            }
+            return run.isSet
+        }))
+        // The pages the run waits on (P1-P3 pass at once in the simulation; the table above covers them).
+        XCTAssertTrue(offAt.isSuperset(of: [.p4, .p5, .r2, .r3, .r4, .r17]), "\(offAt)")
+        XCTAssertTrue(onAt.isSuperset(of: [.r5, .r12, .r16]), "\(onAt)")
+        XCTAssertTrue(onAt.isSubset(of: WizardModel.ringSteps), "\(onAt)")
+        XCTAssertEqual(w.screenOn, [false, true, false], "told off, on at R5, off at the end")
+        XCTAssertFalse(w.model.keepsScreenOn, "the finished page")
+    }
+
+    /// WP-P review, fix 5: the bundling page gives its real reason: the probe's "off", or R16's refused fetch.
+    func testTheBundlingPageSaysWhyItIsAsked() {
+        let off = WizardModel.questionPage(.init(id: 1, question: .approveBundling(fetchRefused: false)), text: "")
+        XCTAssertEqual(off.prompt, "The ring reports bundling off. Send the command that turns it on (2f 02 03 01)?")
+        let refused = WizardModel.questionPage(.init(id: 2, question: .approveBundling(fetchRefused: true)), text: "")
+        XCTAssertTrue(refused.prompt.hasPrefix("The ring refused to send its full history (2f 02 00 41)."), refused.prompt)
+        XCTAssertFalse(refused.prompt.contains("reports bundling off"))
+        XCTAssertEqual(refused.actions, off.actions)
     }
 
     /// v3:1614 and the brief: the wizard does not retry a stop by itself (WP6d's connect waits for a

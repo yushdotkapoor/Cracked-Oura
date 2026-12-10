@@ -147,6 +147,54 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertEqual(w.state.rings[w.serial]?.registrationPending, false)
     }
 
+    // MARK: A ring entry without its key on this phone (WP-A1's absent-key latch; reviewer finding 1)
+
+    /// The phone lost the ring's key (restored from a backup): P1 puts the server's escrowed key back from the
+    /// owner's copy, sends nothing to the ring, opens no wizard, and leaves the entry and the latch as they are.
+    func testAMissingKeyIsRestoredFromTheServersCopyWithNothingSentToTheRing() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        w.keys.remove(serial: w.serial)
+        try w.store.update { $0.syncLatch = Pause(reason: DrainEngine.noKeyReason, atMs: 1) }
+        let before = w.state, writes = w.ring.writes.count, connects = w.ring.connectCalls, pages = w.owner.shown.count
+        w.owner.existingKey = lowercaseHex(key)
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.keyRestoredText))
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
+        XCTAssertEqual(w.ring.writes.count, writes, "no frame written")
+        XCTAssertEqual(w.ring.connectCalls, connects, "no connect")
+        XCTAssertNil(w.wizard, "no wizard left open")
+        XCTAssertTrue(Schedule.paired(w.state, serial: w.serial))
+        XCTAssertEqual(w.state.rings, before.rings, "the entry as it was")
+        XCTAssertEqual(w.state.syncLatch, before.syncLatch, "the owner clears the stop")
+        XCTAssertEqual(w.shown(from: pages), [.p1, .p2])
+        // The key is back: the next Start is the paired ring's stop.
+        XCTAssertEqual(w.run(), .stopped(at: .p1, reason: PairingFlow.alreadyPairedText))
+    }
+
+    /// A key that is not the server's is refused and nothing is stored; without an escrowed key the restore
+    /// stops, asks for nothing and makes no key.
+    func testTheRestoreTakesOnlyTheServersKey() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        w.keys.remove(serial: w.serial)
+        let writes = w.ring.writes.count
+        w.owner.existingKey = lowercaseHex(key.map { $0 ^ 0xff })
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: "That key is not the one your server holds (its fingerprint differs)."))
+        XCTAssertNil(try w.keys.key(serial: w.serial))
+        XCTAssertNil(w.wizard)
+
+        w.server.rings[w.serial]?.keyEscrowed = false
+        w.server.rings[w.serial]?.keyFingerprint = nil
+        let asked = w.owner.asked.count
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.noEscrowToRestoreText))
+        XCTAssertNil(try w.keys.key(serial: w.serial), "no key made")
+        XCTAssertEqual(w.owner.asked.count, asked, "nothing asked")
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.ring.writes.count, writes, "no frame written")
+    }
+
     // MARK: R3 and R4 after "Not done" (ios-app-flow-2)
 
     func testRetryAfterNotDoneAtR3ShowsR3AndR4() {
@@ -192,6 +240,25 @@ final class PairingRobustnessTests: XCTestCase {
         let from = w.owner.shown.count
         XCTAssertEqual(w.run(), .finished)
         XCTAssertEqual(Array(w.shown(from: from).prefix(5)), [.r1, .r2, .r3, .r4, .r5])
+    }
+
+    /// M3: a record an earlier build wrote (no R3/R4 confirmations) with the flag true, Started over, resumes
+    /// at R5: R3's and R4's pages advise setting the ring up again, never while our key may be on the ring.
+    func testAnEarlierBuildsRecordWithTheFlagTrueResumesAtR5() throws {
+        let w = PairingWorld()
+        w.ring.installMode = { n in n == 1 ? .status(0x02) : .ack }
+        guard case .stopped(at: .r9, _) = w.run() else { return XCTFail() }
+        w.setWizard {
+            $0.ouraAppCutOffConfirmed = false
+            $0.forgottenConfirmed = false
+        }
+        XCTAssertEqual(w.wizard?.installSentBefore, true)
+        try w.flow.startOver(serial: w.serial)
+        let from = w.owner.shown.count
+        XCTAssertEqual(w.run(), .finished)
+        let steps = w.shown(from: from)
+        XCTAssertEqual(steps.first, .r5, "\(steps)")
+        XCTAssertFalse(steps.contains(.r3) || steps.contains(.r4), "\(steps)")
     }
 
     // MARK: R5's first write held by the pairing prompt (ios-protocol-safety-3)
@@ -277,7 +344,38 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.filter { $0 == Frames.bundlingOn }.count, 1)
     }
 
+    /// A persisted approval does not skip the page after a refused fetch: Retry asks, with the refusal as the
+    /// reason, before any `2f 02 03 01`; a "no" sends nothing.
+    func testAnApprovalPersistedBeforeARefusedFetchIsAskedAgain() {
+        let w = PairingWorld()
+        w.ring.bundlingReply = [0x2f, 0x03, 0x21, 0x05, 0x00]   // not read as off: no page at the first R13
+        w.ring.refuseFetchWhileBundlingOff = true
+        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: PairingFlow.fetchRefusedText))
+        w.setWizard { $0.bundlingApproved = true }   // approved at an earlier R13
+        w.owner.script["approveBundling"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: PairingFlow.fetchRefusedText))
+        XCTAssertEqual(w.owner.bundlingAsks, [true])
+        XCTAssertFalse(w.ring.writes.contains(Frames.bundlingOn), "the owner said no")
+        let mark = w.trace.lines.count
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(w.owner.bundlingAsks, [true, true])
+        let lines = Array(w.trace.lines.dropFirst(mark))
+        let asked = lines.firstIndex(of: "ask approveBundling"), sent = lines.firstIndex { $0.hasSuffix("write 2f 02 03") }
+        XCTAssertNotNil(asked)
+        XCTAssertNotNil(sent)
+        XCTAssertLessThan(asked ?? .max, sent ?? -1, "asked before 2f 02 03 01")
+    }
+
     // MARK: A cancel during R16's session (gap-g3-1, A28 §7.10)
+
+    /// Not a cancel: a real link loss in R16's session is the ring's outcome and is saved (M4: the guard is the
+    /// cancel's alone).
+    func testALinkLossInR16IsStillSaved() {
+        let w = PairingWorld()
+        w.ring.dropOnFetch = { $0 == 1 }
+        guard case .stopped(at: .r16, _) = w.run() else { return XCTFail() }
+        XCTAssertEqual(w.state.rings[w.serial]?.retryStep, 1)
+    }
 
     /// The wizard's run is cancelled while R16's session connects, or right after it wrote its
     /// authentication block: nothing of that session is saved in the ring's entry.
@@ -350,6 +448,17 @@ final class PairingRobustnessTests: XCTestCase {
         w.ring.connectFailure = BluetoothOffForTests()
         XCTAssertEqual(w.run(), .stopped(at: .r5, reason: PairingFlow.bluetoothOffText))
         XCTAssertFalse(PairingFlow.bluetoothOffText.contains("next to the phone"))
+        XCTAssertEqual(w.run(), .finished)
+    }
+
+    /// At R12 the key is on the ring: the Bluetooth-off stop keeps R12's warning, and §3.2's rewrite leaves it.
+    func testBluetoothOffAtR12KeepsR12sWarning() {
+        let w = PairingWorld()
+        w.ring.connectFails = { $0 >= 3 }   // R12 is the third connection
+        w.ring.connectFailure = BluetoothOffForTests()
+        XCTAssertEqual(w.run(), .stopped(at: .r12, reason: PairingFlow.bluetoothOffAtR12Text))
+        XCTAssertTrue(PairingFlow.bluetoothOffAtR12Text.hasSuffix("Do not use Forget This Device."))
+        w.ring.connectFails = { _ in false }
         XCTAssertEqual(w.run(), .finished)
     }
 
