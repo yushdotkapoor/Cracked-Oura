@@ -11,11 +11,17 @@ struct FakePKCS12: PKCS12Importing {
     let passphrase: String
     let identity: FakeIdentity
     var failure: PKCS12Error?
+    /// The CA that issued the identity; nil: whichever CA the bundle holds.
+    var issuingCA: [UInt8]?
 
     func importIdentity(p12: [UInt8], passphrase: String) throws -> ClientIdentity {
         if let failure { throw failure }
         guard passphrase == self.passphrase else { throw PKCS12Error.wrongPassphrase }
         return identity
+    }
+
+    func isIssued(_ identity: ClientIdentity, byCA caDER: [UInt8]) -> Bool {
+        identity === self.identity && (issuingCA ?? caDER) == caDER
     }
 }
 

@@ -1,8 +1,8 @@
 // The real Security calls that the other tests fake, run on an iPhone simulator (ios/scripts/mac-check.sh
 // --sim-test): the Keychain round trip, the import of a PKCS#12 identity as deploy/remote-access/oura-access.sh
-// writes it, the identity in the Keychain, and server trust pinned to the bundle's CA. The simulator's
-// Keychain is its own, never the Mac's. On macOS and Linux this file compiles to nothing, as the code it
-// tests does (`#if canImport(Security) && os(iOS)`).
+// writes it, the identity in the Keychain, the client certificate's chain to the bundle's CA (`isIssued`), and
+// server trust pinned to that CA. The simulator's Keychain is its own, never the Mac's. On macOS and Linux this
+// file compiles to nothing, as the code it tests does (`#if canImport(Security) && os(iOS)`).
 //
 // The fixtures are test-only certificates made once with oura-access.sh's recipe: a CA (RSA 3072, name
 // constraint ring.example.test), a server certificate (RSA 2048, SAN ring.example.test, serverAuth, 800
@@ -77,6 +77,27 @@ final class SimulatorSecurityTests: XCTestCase {
         try keychain.delete(label: Self.label)
         XCTAssertNil(try keychain.identity(label: Self.label))
         try keychain.delete(label: Self.label)
+    }
+
+    /// ios-app-security-3 on real Security (WP-P review, finding 3): the device certificate as oura-access.sh
+    /// issues it (CN device-<name>, no SAN) chains to its CA, whose name constraint permits only the server's
+    /// DNS name. If this fails, every genuine bundle is refused at import (`identityNotFromCA`).
+    func testTheDeviceCertificateIsIssuedByTheBundlesCA() throws {
+        let p12 = try Fixture.bytes(Fixture.deviceP12)
+        let identity = try SecPKCS12Importer().importIdentity(p12: p12, passphrase: Fixture.passphrase)
+        XCTAssertTrue(SecPKCS12Importer.chains(identity.certificateDER, toCA: try Fixture.bytes(Fixture.ca),
+                                               at: Fixture.verifyDate))
+    }
+
+    /// A device certificate of another CA, and one that has expired, are refused.
+    func testAnotherCAOrAnExpiredDeviceCertificateIsRefused() throws {
+        let device = try Fixture.bytes(Fixture.device)
+        XCTAssertFalse(SecPKCS12Importer.chains(device, toCA: try Fixture.bytes(Fixture.otherCA), at: Fixture.verifyDate))
+        // 2029-01-01: the device certificate ended on 2028-12-09; the CA runs to 2036.
+        XCTAssertFalse(SecPKCS12Importer.chains(device, toCA: try Fixture.bytes(Fixture.ca),
+                                                at: Date(timeIntervalSince1970: 1_861_920_000)))
+        XCTAssertFalse(SecPKCS12Importer.chains(Array("not a certificate".utf8), toCA: try Fixture.bytes(Fixture.ca),
+                                                at: Fixture.verifyDate))
     }
 
     func testServerTrustIsPinnedToTheBundlesCA() throws {

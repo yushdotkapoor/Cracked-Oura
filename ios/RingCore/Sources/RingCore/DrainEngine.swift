@@ -133,6 +133,8 @@ public final class DrainEngine: @unchecked Sendable {
             guard state.rings[serial] != nil else { return await skip("no ring entry") }
             guard let k = try deps.keys.key(serial: serial), k.count == 16 else { return await noKey() }
             key = k
+        } catch let error as KeyStoreError where error.wrongKeyLength {
+            return await noKey()   // a stored item of another length is no key (WP-P ruling E)
         } catch {
             return await skip("state or key unreadable")
         }
@@ -166,6 +168,12 @@ public final class DrainEngine: @unchecked Sendable {
             outcome = .error(reason: "state commit failed")
         }
 
+        // A28 §7.10: R16's session ended by a cancel of the wizard's run is no outcome of the ring's: nothing
+        // of it is saved (gap-g3-1).
+        if fromPairing && Task.isCancelled {
+            deps.log.note("drain", "session cancelled: \(Self.describe(outcome)), not saved")
+            return outcome
+        }
         // END: the disconnect happened in withConnection; now Schedule.afterSession, once.
         let now = deps.clock.nowMs()
         do {
@@ -289,6 +297,8 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     public static let noKeyReason = "this ring's key is not on this phone"
+    /// COLLECT's `2f 02 00 41` (v3:1064); the wizard's R16 then offers the bundling page (v3:1142).
+    public static let fetchRefusedReason = "extended fetch refused"
 
     /// START with the ring's key absent from the key store (a phone restored from a backup, which carries no
     /// this-device-only item): as a skip, one disconnect; and the latch, so that no connect is armed for a
@@ -380,6 +390,8 @@ public final class DrainEngine: @unchecked Sendable {
     /// AUTH_RESULT without a result: the weight is added to `auth_fail_streak`; at 6 or more the latch is set
     /// in the same commit (amendment 14 G-2).
     private func authFailed(_ s: Session, weight: Int) -> Next {
+        // A wait the wizard's cancel ended is no result of the ring's (A28 §7.10, gap-g3-1).
+        if s.fromPairing && Task.isCancelled { return .end(.error(reason: "cancelled")) }
         let now = deps.clock.nowMs()
         var latched = false
         let reason = "authentication failed repeatedly"
@@ -516,7 +528,7 @@ public final class DrainEngine: @unchecked Sendable {
                         return evaluate(s, summary: summary, parse: parse, damaged: damaged || parse.damaged, start: start,
                                         summaryAtMs: deps.clock.nowMs())
                     } else if frame == Frame(tag: 0x2f, payload: [0x00, 0x41]) {
-                        return .end(.error(reason: "extended fetch refused"))
+                        return .end(.error(reason: Self.fetchRefusedReason))
                     } else if let end = refusal(s, in: [frame]) {
                         return end
                     } else if frame.tag == 0x2f, frame.payload == [0x2f, 0x00] {

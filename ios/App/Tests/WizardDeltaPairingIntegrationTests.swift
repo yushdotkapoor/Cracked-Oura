@@ -40,7 +40,7 @@ final class DeltaPairingIntegrationTests: XCTestCase {
         let flow = PairingFlow(transport: transport, cipher: AESCipher(), digest: CryptoKitDigest(), clock: SystemClock(),
                               zone: TestZone(), server: DeltaUnusedServer(), keys: w.keys, owner: DeltaSilentOwner(),
                               state: w.store, drain: w.session(serial) as! DrainEngine, notifier: SilentNotifier(),
-                              log: log, gate: w.gate)
+                              log: log, gate: w.gate, keyedProbeReply: .refused)
         coordinator.start()
         await waitUntil("background connection starts") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))

@@ -759,6 +759,8 @@ final class BLETransportTests: XCTestCase {
             driver.emit(.failed(error))
             let outcome = await result(of: task)
             XCTAssertEqual(outcome.failure as? BLEError, error)
+            // RingCore's wizard shows its Bluetooth-off text for this one only (ios-app-flow-3).
+            XCTAssertEqual((outcome.failure as? BluetoothStateError)?.bluetoothUnavailable, error == .bluetoothUnavailable)
             XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
             // The stream of the failed attempt is over, and the transport can try again.
             let items = try await awaitedValue(of: collect(transport.notifications()))
@@ -910,6 +912,7 @@ final class FakeDriver: BLEDriver, @unchecked Sendable {
     private var _starts: [(attempt: UInt64, peripheralId: String?)] = []
     private var _writes: [(attempt: UInt64, bytes: [UInt8])] = []
     private var _cancels = 0
+    private var _prepares = 0
 
     init(answersStart: Bool = false) {
         self.answersStart = answersStart
@@ -918,6 +921,7 @@ final class FakeDriver: BLEDriver, @unchecked Sendable {
     var starts: [(attempt: UInt64, peripheralId: String?)] { lock.withLock { _starts } }
     var writes: [(attempt: UInt64, bytes: [UInt8])] { lock.withLock { _writes } }
     var cancels: Int { lock.withLock { _cancels } }
+    var prepares: Int { lock.withLock { _prepares } }
     var lastAttempt: UInt64 { lock.withLock { _starts.last?.attempt ?? 0 } }
 
     func setHandler(_ handler: @escaping @Sendable (UInt64, BLEEvent) -> Void) {
@@ -938,6 +942,7 @@ final class FakeDriver: BLEDriver, @unchecked Sendable {
 
     func write(attempt: UInt64, bytes: [UInt8]) { lock.withLock { _writes.append((attempt, bytes)) } }
     func cancel() { lock.withLock { _cancels += 1 } }
+    func prepare() { lock.withLock { _prepares += 1 } }
 
     /// Delivers an event as the real driver would, for the given attempt (default: the latest started).
     func emit(_ event: BLEEvent, attempt: UInt64? = nil) {

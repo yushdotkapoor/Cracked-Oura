@@ -106,7 +106,7 @@ final class WizardWorld: @unchecked Sendable {
     let hooks: HookedFiles
     let store: StateStore
     let gate = SessionGate()
-    let keys = MemoryKeys()
+    let keys: KeyStore
     let log = RecordingLog()
     /// The model's own log (not the flows'): `log`, after `ModelLog.hold`.
     let modelLog: ModelLog
@@ -120,6 +120,10 @@ final class WizardWorld: @unchecked Sendable {
     private var _rechecks = 0
     private var _pages: [WizardPage] = []
     private var _flowMadeAt: [Int] = []
+    private var _readyPages = 0
+    /// The background tasks `duringRun` began, by number: true while live (not ended, not expired).
+    private var _runTimes: [Bool] = []
+    private var _screenOn: [Bool] = []
     /// What the transport reports as the ring's identifier (nil: not yet known).
     var reportsPeripheral = true
     /// Runs each time the model reads the ring's identifier from the flow (R5, before it records it).
@@ -131,10 +135,21 @@ final class WizardWorld: @unchecked Sendable {
     var rechecks: Int { lock.withLock { _rechecks } }
     /// For each flow, how many lines `log` held when it was made.
     var flowMadeAt: [Int] { lock.withLock { _flowMadeAt } }
+    /// P5's `readyPage` calls.
+    var readyPages: Int { lock.withLock { _readyPages } }
+    /// The background tasks begun, and those live now.
+    var runTimesBegun: Int { lock.withLock { _runTimes.count } }
+    var liveRunTimes: Int { lock.withLock { _runTimes.filter { $0 }.count } }
+    /// Every task begun so far runs out of time, as iOS ends one in the background.
+    func expireRunTimes() { lock.withLock { _runTimes = _runTimes.map { _ in false } } }
+    /// What `screenOn` was told, in order, with repeats left out.
+    var screenOn: [Bool] { lock.withLock { _screenOn } }
     /// Every page the model offered, in order: each change, and each page the loop saw.
     var pages: [WizardPage] { lock.withLock { _pages } }
 
-    init() throws {
+    /// `keys`: the scripted fakes' by default; a test of the shipped store passes a KeychainStore.
+    init(keys: KeyStore = MemoryKeys()) throws {
+        self.keys = keys
         guard SimExecutor.isAvailable else { throw XCTSkip("the wizard's simulation needs TaskExecutor (iOS 18, macOS 15)") }
         PairingFlow.processEnded()   // each world is a new process: no run of an earlier test holds the slot
         root = NSTemporaryDirectory() + "ouraring-wizard-" + UUID().uuidString.lowercased()
@@ -151,7 +166,16 @@ final class WizardWorld: @unchecked Sendable {
         modelLog = ModelLog(base: log)
         model = WizardModel(prompt: prompt, state: store, clock: clock, log: modelLog,
                             makeFlow: { [unowned self] _ in makeFlow() },
-                            recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } })
+                            recheckArming: { [unowned self] in lock.withLock { _rechecks += 1 } },
+                            readyPage: { [unowned self] in lock.withLock { _readyPages += 1 } },
+                            duringRun: { [unowned self] in
+                                let id = lock.withLock {
+                                    _runTimes.append(true)
+                                    return _runTimes.count - 1
+                                }
+                                return { [unowned self] in lock.withLock { _runTimes[id] = false } }
+                            },
+                            screenOn: { [unowned self] on in lock.withLock { if _screenOn.last != on { _screenOn.append(on) } } })
         model.onChange { [unowned self] in note(model.page) }
     }
 
@@ -169,7 +193,8 @@ final class WizardWorld: @unchecked Sendable {
         let engine = makeEngine()
         let flow = PairingFlow(transport: ring, cipher: XorCipher(), digest: CryptoKitDigest(), clock: clock, zone: TestZone(),
                                server: server, keys: keys, owner: prompt, state: store, drain: engine,
-                               notifier: SilentNotifier(), log: log, gate: gate)
+                               notifier: SilentNotifier(), log: log, gate: gate,
+                               keyedProbeReply: .refused)   // the shipped .unknown stops before R2 (WP-P B)
         let at = log.lines.count
         lock.withLock {
             _flows.append(flow)

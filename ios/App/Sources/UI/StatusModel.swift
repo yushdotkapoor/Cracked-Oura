@@ -114,7 +114,7 @@ public enum StatusLines {
 
     static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
-    static let noKeyRecoveryText = " Restore this ring's key with the wizard on the Ring tab (its key step, P2), then clear the stop. Cleared without the key, sync stops again at the next connect."
+    static let noKeyRecoveryText = " To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."
     static let notTheRingService = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app."
 
     /// The line for the answer that stopped the last upload pass, unless a pause line shows it already.
