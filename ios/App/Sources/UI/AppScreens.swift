@@ -122,7 +122,8 @@ public final class AppScreens: @unchecked Sendable {
                                zone: parts.zone,
                                server: server ?? CurrentServerAPI(credentials: services.credentials, connections: parts.connections),
                                keys: parts.keychain, owner: owner, state: services.state, drain: drain,
-                               notifier: parts.notifier, log: parts.log, gate: services.gate)
+                               notifier: parts.notifier, log: parts.log, gate: services.gate,
+                               keyedProbeReply: parts.keyedProbeReply)
         // Kept for the next run only while its transport has reached no ring, or the one the state records:
         // a ring R5 refused (another serial) is never recorded, and a new flow scans again.
         let store = services.state

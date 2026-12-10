@@ -353,6 +353,11 @@ public final class WizardModel: @unchecked Sendable {
         // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
         let latched = page.latchReason != nil
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
+        // P1's key restore (a P2 stop with no wizard of this ring) sends nothing to the ring, so it keeps Retry
+        // while the latch is set: a mistyped key can be typed again (WP-P C).
+        if latched, case .stopped(.p2, _) = outcome, state?.wizard?.serial != serial {
+            page.buttons.insert(WizardPage.Button(action: .retry, title: "Retry"), at: 0)
+        }
         if !startedOver, startOverAllowed(state?.wizard, serial: serial) {
             page.buttons.append(WizardPage.Button(action: .startOver, title: "Start over"))
         }

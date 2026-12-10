@@ -3,8 +3,8 @@
 These tests run on the iPhone while the ring still belongs to the Oura app. They measure how the
 ring really answers before the switch-over day, when the ring is reset and our app installs its own
 key (design v3, section J). **They block the reset:** the reset-day wizard can tell a reset ring from
-a keyed one only once test J3 has set `KEYED_PROBE_REPLY` (step R6). Without that, R6 stops after
-the ring has already been reset and forgotten.
+a keyed one only once test J3 has set `KEYED_PROBE_REPLY` (step R6). Until then the wizard stops
+before its reset page (R2), with nothing sent to the ring.
 
 | Test | What | Build | Ring needed |
 |---|---|---|---|

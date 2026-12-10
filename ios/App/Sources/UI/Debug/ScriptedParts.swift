@@ -148,12 +148,14 @@ struct ScriptedFakes {
         server.backupLastOkMs = clock.nowMs()
         holding = BundleHolding(directory: URL(fileURLWithPath: root + "/PairingBundle", isDirectory: true),
                                 backup: NoBackupExclusion())
-        parts = AppServices.Parts(
+        var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(backend: keychain), accounts: keychain,
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),
             clock: clock, zone: SystemTimeZone(), ids: SystemIDSource(), notifier: LoggedNotifier(log: log), log: log,
             appInfo: (app: "scripted", os: "scripted", model: "scripted"),
             central: BLECentral(driver: ScriptedRingDriver(ring: ring, run: run)), runTime: { {} })
+        parts.keyedProbeReply = .refused   // the scripted ring's reply to a keyed probe (as J3 would measure it)
+        self.parts = parts
     }
 
     /// The screens over `services`, which must have been made from these parts: the app has one AppServices,

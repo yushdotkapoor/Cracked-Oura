@@ -676,6 +676,8 @@ public final class AppServices: @unchecked Sendable {
         public var central: BLECentral
         /// Begins a background task and returns, once it has begun, its end (`RunTime.begin`).
         public var runTime: @Sendable () async -> @Sendable () async -> Void
+        /// The wizard's `KEYED_PROBE_REPLY`: the shipped value, but the scripted ring's (`-scriptedFakes`).
+        public var keyedProbeReply = KEYED_PROBE_REPLY
 
         public init(files: FileStore, directory: String, keychain: KeychainStore, accounts: KeychainAccountListing,
                     identities: IdentityKeychain, connections: ConnectionFactory, cipher: BlockCipher,

@@ -472,7 +472,7 @@ final class PairingGateTests: XCTestCase {
         let transportB = Tagged(ringB, tag: "wizardB")
         let flowB = PairingFlow(transport: transportB, cipher: XorCipher(), digest: TestSHA256(), clock: w.sim.clock,
                                 zone: w.zone, server: w.server, keys: w.keys, owner: ownerB, state: w.store, drain: engineB,
-                                notifier: w.notifier, log: w.log, gate: w.gate, keyedProbeReply: .unknown)
+                                notifier: w.notifier, log: w.log, gate: w.gate, keyedProbeReply: w.keyedProbeReply)
         w.gate.addObserver { active in w.trace.add("gate \(active)") }
         let (bgSame, bgSameT) = w.backgroundEngine(w.ring, tag: "bg-A")
         let gateAt = Box<[PairingStep: Bool]>([:])

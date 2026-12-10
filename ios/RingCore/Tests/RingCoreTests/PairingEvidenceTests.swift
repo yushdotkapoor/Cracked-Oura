@@ -207,8 +207,12 @@ final class PairingEvidenceTests: XCTestCase {
     /// after the probe. Both other values of the constant, in one test build (C3-G4 `keyedProbeReply`).
     func testBatteryWithoutEvidenceBStopsAtR6WithNothingSentAfterTheProbe() {
         for reply in [KeyedProbeReply.unknown, .battery] {
-            let w = PairingWorld(keyedProbeReply: reply)
+            let w = PairingWorld(keyedProbeReply: .battery)
             w.ring.resetProbe = .battery
+            if reply == .unknown {   // WP-P B: .unknown refuses a new reset part, so only a wizard past R2 reaches R6
+                w.keyedProbeReply = .unknown
+                w.crash(at: .r5)
+            }
             XCTAssertEqual(w.run(), .stopped(at: .r6, reason: PairingFlow.ambiguousBatteryText))
             XCTAssertEqual(w.ring.writes.last, Frames.probe, "\(reply)")
             XCTAssertEqual(w.ring.writes.filter { $0 == Frames.probe }.count, 1, "one probe")

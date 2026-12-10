@@ -649,5 +649,25 @@ final class WizardStopTests: XCTestCase {
         XCTAssertFalse(page.actions.contains(.clearStop), "\(page.actions)")
         XCTAssertEqual(page.actions, [.retry, .startOver])
     }
+
+    /// P1's key restore sends nothing to the ring, so its stop keeps Retry while the absent-key latch is set:
+    /// a mistyped key, Retry, then the right key restores it (WP-P C).
+    func testAMistypedRestoreKeyCanBeRetriedWhileTheLatchIsSet() throws {
+        let w = try WizardWorld()
+        XCTAssertEqual(w.run().kind, .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        try w.keys.store(key: [], serial: w.serial)   // no usable key on this phone (WP-P E)
+        try w.store.update { $0.syncLatch = Pause(reason: DrainEngine.noKeyReason, atMs: 1) }
+        w.tap(.done)
+        let writes = w.ring.writes.count
+        let mistyped = w.run(owner: { $0.entry == .key ? (.submit, hexString(key.map { $0 ^ 0xff })) : nil })
+        XCTAssertEqual(mistyped.step, .p2)
+        XCTAssertEqual(mistyped.actions, [.retry, .clearStop])
+        let restored = w.run(.retry, owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
+        XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
+        XCTAssertNotNil(w.state.syncLatch, "cleared by the owner")
+        XCTAssertEqual(w.ring.writes.count, writes, "nothing sent to the ring")
+    }
 }
 #endif

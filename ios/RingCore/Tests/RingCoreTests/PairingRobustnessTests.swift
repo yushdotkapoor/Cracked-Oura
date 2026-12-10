@@ -195,6 +195,39 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.count, writes, "no frame written")
     }
 
+    /// While R11's verification is pending the server's key was never confirmed for this ring: no restore, no
+    /// Keychain write and no `markKeyVerified`; the entry and the latch stay (WP-P D).
+    func testNoRestoreWhileTheVerificationIsPending() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        w.keys.remove(serial: w.serial)
+        try w.store.update {
+            $0.rings[w.serial]?.verificationPending = true
+            $0.syncLatch = Pause(reason: DrainEngine.noKeyReason, atMs: 1)
+        }
+        let before = w.state, calls = w.server.calls.count
+        w.owner.existingKey = lowercaseHex(key)
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.restoreUnverifiedText))
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.restoreUnverifiedText), "Retry too")
+        XCTAssertNil(try w.keys.key(serial: w.serial), "no Keychain write")
+        XCTAssertFalse(w.server.calls.dropFirst(calls).contains("markKeyVerified"))
+        XCTAssertEqual(w.state.rings, before.rings, "the entry as it was")
+        XCTAssertEqual(w.state.syncLatch, before.syncLatch, "the latch as it was")
+        XCTAssertNil(w.wizard)
+    }
+
+    /// A stored key that is not 16 bytes counts as missing: the fingerprint-checked restore replaces it (WP-P E).
+    func testAKeyOfTheWrongLengthIsRestored() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        try w.keys.store(key: Array(key.prefix(15)), serial: w.serial)
+        w.owner.existingKey = lowercaseHex(key)
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.keyRestoredText))
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key)
+    }
+
     // MARK: R3 and R4 after "Not done" (ios-app-flow-2)
 
     func testRetryAfterNotDoneAtR3ShowsR3AndR4() {
@@ -344,26 +377,78 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.filter { $0 == Frames.bundlingOn }.count, 1)
     }
 
-    /// A persisted approval does not skip the page after a refused fetch: Retry asks, with the refusal as the
-    /// reason, before any `2f 02 03 01`; a "no" sends nothing.
-    func testAnApprovalPersistedBeforeARefusedFetchIsAskedAgain() {
+    /// The owner approved `2f 02 03 01` at R13, but the ring turned bundling off again before R16 and refused
+    /// its fetch (`2f 02 00 41`): the refusal stores no (WP-P A).
+    private func refusedAfterAnApproval() -> PairingWorld {
         let w = PairingWorld()
-        w.ring.bundlingReply = [0x2f, 0x03, 0x21, 0x05, 0x00]   // not read as off: no page at the first R13
         w.ring.refuseFetchWhileBundlingOff = true
+        let recordAtR5 = w.owner.onShow
+        var turnedOff = false
+        w.owner.onShow = { [unowned w] step in
+            recordAtR5?(step)
+            if step == .r16, !turnedOff { turnedOff = true; w.ring.bundlingOff = true }
+        }
         XCTAssertEqual(w.run(), .stopped(at: .r16, reason: PairingFlow.fetchRefusedText))
-        w.setWizard { $0.bundlingApproved = true }   // approved at an earlier R13
-        w.owner.script["approveBundling"] = [.no]
-        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: PairingFlow.fetchRefusedText))
-        XCTAssertEqual(w.owner.bundlingAsks, [true])
-        XCTAssertFalse(w.ring.writes.contains(Frames.bundlingOn), "the owner said no")
+        XCTAssertEqual(w.owner.bundlingAsks, [false], "approved at R13")
+        XCTAssertEqual(w.wizard?.bundlingApproved, false, "the refusal stores no")
+        return w
+    }
+
+    /// "Leave it off" on the page a refused fetch brings sticks: after an R14 stop, Retry asks again, and no
+    /// `2f 02 03 01` goes out without a new yes.
+    func testLeaveItOffAfterARefusedFetchSticksAcrossAnR14Stop() {
+        let w = refusedAfterAnApproval()
+        let from = w.ring.writes.count
+        w.owner.script["approveBundling"] = [.no, .no]
+        w.ring.onWrite = { [unowned ring = w.ring] bytes in if bytes.first == 0x12, bytes.count == 11 { ring.dropLink() } }
+        guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
+        XCTAssertEqual(w.owner.bundlingAsks, [false, true], "the refusal is the reason")
+        guard case .stopped(.r14, _) = w.run() else { return XCTFail("R14's clock write lost") }
+        XCTAssertEqual(w.owner.bundlingAsks, [false, true, false], "asked again")
+        XCTAssertFalse(w.ring.writes.dropFirst(from).contains(Frames.bundlingOn), "no new yes, no 2f 02 03 01")
+        XCTAssertEqual(w.wizard?.bundlingApproved, false)
+    }
+
+    /// After a refused fetch and a relaunch (the in-memory reason is gone) the stored no still holds: Retry asks
+    /// before any `2f 02 03 01`.
+    func testARefusedFetchIsAskedAgainAfterARelaunch() {
+        let w = refusedAfterAnApproval()
+        w.relaunch()
         let mark = w.trace.lines.count
         XCTAssertEqual(w.run(), .finished)
-        XCTAssertEqual(w.owner.bundlingAsks, [true, true])
+        XCTAssertEqual(w.owner.bundlingAsks, [false, false])
         let lines = Array(w.trace.lines.dropFirst(mark))
         let asked = lines.firstIndex(of: "ask approveBundling"), sent = lines.firstIndex { $0.hasSuffix("write 2f 02 03") }
         XCTAssertNotNil(asked)
         XCTAssertNotNil(sent)
         XCTAssertLessThan(asked ?? .max, sent ?? -1, "asked before 2f 02 03 01")
+    }
+
+    // MARK: KEYED_PROBE_REPLY unknown (WP-P B)
+
+    /// While `KEYED_PROBE_REPLY` is `.unknown` (J3 not run) the reset part does not start: P1-P5 run (phone and
+    /// server only), then the stop names J3, before R1's and R2's pages and with no ring command; Retry too.
+    func testAnUnknownKeyedProbeReplyRefusesTheResetPartBeforeR2() {
+        let w = PairingWorld(keyedProbeReply: .unknown)
+        XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeUnknownText))
+        XCTAssertEqual(w.run(), .stopped(at: .r1, reason: PairingFlow.keyedProbeUnknownText))
+        XCTAssertTrue(w.owner.shown.contains(.p5), "P1-P5 ran")
+        XCTAssertFalse(w.owner.shown.contains(.r1))
+        XCTAssertFalse(w.owner.shown.contains(.r2), "no reset page")
+        XCTAssertFalse(w.owner.asked.contains("confirmReset"))
+        XCTAssertEqual(w.ring.writes.count, 0, "no frame")
+        XCTAssertEqual(w.ring.connectCalls, 0, "no connect")
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, false)
+        XCTAssertNotNil(w.key, "the key is kept")
+    }
+
+    /// A wizard already past R2 when the build's value is `.unknown` is not stranded: it resumes and pairs.
+    func testAWizardPastR2ResumesWhileTheKeyedProbeReplyIsUnknown() {
+        let w = PairingWorld()
+        w.keyedProbeReply = .unknown
+        w.crash(at: .r5)   // R2 confirmed under .refused; the relaunched flow has .unknown
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
+        XCTAssertEqual(w.run(), .finished)
     }
 
     // MARK: A cancel during R16's session (gap-g3-1, A28 §7.10)
