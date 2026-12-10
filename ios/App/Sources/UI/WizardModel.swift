@@ -18,14 +18,15 @@
 // - A stop with no wizard of its ring (a mistyped serial stops at P1) also offers "Change the serial".
 // - A stop or latch page offers "Abandon this pairing" only while `PairingFlow.abandonAllowed` (no install of
 //   the wizard may have reached the ring); it closes the wizard and the start page shows again
-//   (ios-core-state-2, ios-app-flow-1).
+//   (ios-core-state-2, ios-app-flow-1), with RingCore's `abandonedAfterResetText` once the ring was reset.
 // - P5's page asks iOS for the Bluetooth and notification permissions (`readyPage`), before the reset rather
 //   than at R5 (ios-app-flow-3, m-D10).
 // - ios-app-flow-4: each run is wrapped in `duringRun` (a background task in the app), and each page of the
 //   ring's steps (R5-R16) begins one of its own, as the run's may have expired while the owner was in the
 //   Oura app or Settings (R2-R4): a switch away does not suspend R12's 30 s hold or R16 at once. Auto-lock is
 //   off (`screenOn`) only while a run is in flight at one of those steps, whichever tab is up.
-// - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4). While the
+// - Stop and latch pages show RingCore's text as given and no advice of their own (A28 §3.4); a latch page
+//   without RingCore's text shows `PairingFlow.noForgetText` while our key may be on the ring. While the
 //   sync latch is set they show its reason and offer "Clear the stop" in place of Retry (P1's key restore
 //   keeps Retry too where it can change the outcome: it sends nothing to the ring); "Start over" is
 //   offered only where `PairingFlow.startOver()` allows it, so never on R12's or R13's latch, and on a
@@ -170,6 +171,8 @@ public final class WizardModel: @unchecked Sendable {
     /// read, so a stop cleared elsewhere (the status screen) is gone from it too. `startedOver`: Start over
     /// was tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
     private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, startedOver: Bool)?
+    /// What `PairingFlow.abandon` said, on the start page until the next run (audit wizard-3).
+    private var notice: String?
     /// `retryPending` calls in flight, and the start waiting for them to return (A23 §2: one flow, one use).
     private var retries = 0
     private var retriesEnded: [CheckedContinuation<Void, Never>] = []
@@ -252,7 +255,7 @@ public final class WizardModel: @unchecked Sendable {
     /// The page, its buttons stamped with what it was built from: the epoch, its question and the latch.
     func page(nowMs: UInt64) -> WizardPage {
         // `self.`: Swift 6.3 resolves a name in a `let`'s own initializer to that `let`, not the property.
-        let (running, result, epoch) = lock.withLock { (self.running, self.result, self.epoch) }
+        let (running, result, epoch, notice) = lock.withLock { (self.running, self.result, self.epoch, self.notice) }
         var page: WizardPage
         var latch: Pause?
         if running {
@@ -264,6 +267,7 @@ public final class WizardModel: @unchecked Sendable {
                                     startedOver: result.startedOver)
         } else {
             page = startPage()
+            page.text = notice ?? ""
         }
         for index in page.buttons.indices {
             page.buttons[index].epoch = epoch
@@ -349,6 +353,10 @@ public final class WizardModel: @unchecked Sendable {
             let own = lastShown.map { $0.message.contains(reason) } == true
             page = WizardPage(kind: .latched, step: lastShown?.step, text: own ? lastShown?.message ?? "" : "")
             page.latchReason = state.map { $0.syncLatch?.reason } ?? reason
+            // wizard-2: RingCore's stop texts say it; a latch without RingCore's page says it here.
+            if !page.text.contains("Forget This Device"), let w = state?.wizard, w.serial == serial, PairingFlow.keyMayBeOnTheRing(w) {
+                page.text = page.text.isEmpty ? PairingFlow.noForgetText : page.text + " " + PairingFlow.noForgetText
+            }
         }
         // While the latch is set nothing connects, so no Retry; Start over is allowed and keeps the latch, and
         // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
@@ -459,6 +467,7 @@ public final class WizardModel: @unchecked Sendable {
             runsStarted += 1
             runSerial = serial
             result = nil
+            notice = nil
             prompt.clear()
             let leave = Leave()
             leaving = leave
@@ -551,8 +560,9 @@ public final class WizardModel: @unchecked Sendable {
             return (serial, made.made.flow)
         }
         guard let claim else { return }
+        let said: String?
         do {
-            try claim.flow.abandon(serial: claim.serial)
+            said = try claim.flow.abandon(serial: claim.serial)
         } catch {
             log.note("pairing", "wizard: abandon refused")
             return notify()
@@ -560,6 +570,7 @@ public final class WizardModel: @unchecked Sendable {
         lock.withLock {
             flow = nil
             result = nil
+            notice = said
             epoch += 1
         }
         log.note("pairing", "wizard: abandoned")

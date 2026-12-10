@@ -344,7 +344,7 @@ final class PairingGateTests: XCTestCase {
         XCTAssertEqual(w.owner.pages.last?.step, .syncWait)
         task.cancel()
         w.sim.executor.runUntilIdle()
-        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: "You left while a sync was finishing. Nothing more was sent to the ring."))
+        XCTAssertEqual(ended.value, .stopped(at: .syncWait, reason: "You left while a sync was finishing. Nothing more was sent to the ring. Do not use Forget This Device."))
         XCTAssertEqual(w.log.count(containing: "left the gate"), left, "no leavePairing()")
         XCTAssertFalse(w.gate.pairingActive)
         XCTAssertFalse(w.gate.pairingWaits)
@@ -618,7 +618,7 @@ final class PairingGateTests: XCTestCase {
         let ended = ResultBox<PairingOutcome>()
         task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
-        XCTAssertEqual(ended.value, .stopped(at: .r10, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(ended.value, .stopped(at: .r10, reason: PairingWorld.interruptedWarned))
         XCTAssertNil(w.state.syncLatch, "no latch after the cancel")
         XCTAssertEqual(w.notifier.kinds, [], "no notification")
         XCTAssertEqual(w.wizard?.authNoResult, 2, "the +1 persisted before the block stays")
@@ -644,7 +644,7 @@ final class PairingGateTests: XCTestCase {
         task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
         XCTAssertTrue(w.advance(until: { ended.value != nil }))
         w.settle()
-        XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingFlow.interruptedText))
+        XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingWorld.interruptedWarned))
         XCTAssertEqual(w.engineTransport.calls, 0, "no R16 session")
         XCTAssertFalse(w.trace.lines.contains { $0.hasPrefix("r16: ") })
         XCTAssertEqual(w.trace.lines.filter { $0.hasPrefix("gate ") }, ["gate true", "gate false"])

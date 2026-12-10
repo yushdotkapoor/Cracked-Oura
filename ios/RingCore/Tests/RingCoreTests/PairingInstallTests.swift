@@ -224,25 +224,27 @@ final class PairingInstallTests: XCTestCase {
     // MARK: A refused install
 
     /// A 0x25 frame with a status other than 00, or `2f 02 2f xx`, is a refusal: `install_state` "refused", no
-    /// authentication, then or after a relaunch.
+    /// authentication, then or after a relaunch. The only install, refused outright (`25 01 xx`, `2f 02 2f xx`):
+    /// wizard-1's stop; a refusal of another shape keeps §3.2's text (the review).
     func testARefusedInstallStopsWithNoAuthenticationAlsoAfterARelaunch() {
-        let cases: [(String, WizRing.InstallMode)] = [
-            ("25 01 01", .status(0x01)),
-            ("25 01 02", .status(0x02)),
-            ("25 02 01 00", .frame([0x25, 0x02, 0x01, 0x00])),
-            ("2f 02 2f 03", .frame([0x2f, 0x02, 0x2f, 0x03])),
+        let outright = PairingWorld.everyInstallRefusedStop, other = PairingFlow.refusedCause + " " + PairingFlow.flagText
+        let cases: [(String, WizRing.InstallMode, String)] = [
+            ("25 01 01", .status(0x01), outright),
+            ("25 01 02", .status(0x02), outright),
+            ("25 02 01 00", .frame([0x25, 0x02, 0x01, 0x00]), other),
+            ("2f 02 2f 03", .frame([0x2f, 0x02, 0x2f, 0x03]), outright),
         ]
-        for (name, mode) in cases {
+        for (name, mode, text) in cases {
             let w = PairingWorld()
             w.ring.installMode = { _ in mode }
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.wizard?.installState, .refused, name)
             XCTAssertEqual(w.wizard?.installAttempts, 1, name)
             XCTAssertEqual(w.ring.writes.auths, 0, name)
             XCTAssertFalse(w.ring.writes.contains(Frames.nonce), "\(name): no nonce request")
             let calls = w.ring.totalCalls
             w.relaunch()
-            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: PairingFlow.refusedCause + " " + PairingFlow.flagText), name)
+            XCTAssertEqual(w.run(), .stopped(at: .r9, reason: text), name)
             XCTAssertEqual(w.ring.totalCalls, calls, "\(name): the ring is not touched again")
             XCTAssertNil(w.state.syncLatch, name)
         }

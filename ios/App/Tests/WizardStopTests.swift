@@ -66,12 +66,15 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(steps.first, .p1, "a new wizard: \(steps)")
     }
 
-    /// A28 §3.2 and §3.4: with the flag true (an install of this wizard was sent and refused) the stop shows
+    /// A28 §3.2 and §3.4: with the flag true (an install of this wizard was acknowledged, then R10's result 02
+    /// set "refused" and kept the flag: not every install was refused outright, audit wizard-1) the stop shows
     /// §3.2's text from RingCore; Start over then leads to R5, and no R2, R3 or R4 page appears.
     func testWithTheFlagTrueTheStopAndTheNextRunShowOnlyRingCoresPages() throws {
         let w = try WizardWorld()
-        w.ring.installMode = { n in n == 1 ? .status(0x02) : .ack }
-        let page = w.run()
+        w.ring.authMode = { n in n == 1 ? .result(0x02) : .normal }
+        XCTAssertEqual(w.run().kind, .latched)
+        w.tap(.clearStop)
+        let page = w.run(.retry)
         XCTAssertEqual(page.kind, .stopped)
         XCTAssertEqual(page.step, .r9)
         XCTAssertEqual(page.text, PairingFlow.refusedCause + " " + PairingFlow.flagText)
@@ -85,10 +88,11 @@ final class WizardStopTests: XCTestCase {
         XCTAssertFalse(steps.contains { [.r1, .r2, .r3, .r4].contains($0) }, "\(steps)")
         XCTAssertEqual(w.flows.count, 2, "a new flow after Start over")
         assertNoAdviceOfItsOwn(w.pages)
-        // From the refused install on (the flag true), RingCore's pages give no reset or Forget advice.
-        for page in w.pages.dropFirst(before - 1) where [.stopped, .latched, .working].contains(page.kind) {
-            XCTAssertFalse(Self.advice.contains(where: page.text.contains) && !page.text.contains(PairingFlow.flagText),
-                           "\(page.text)")
+        // From the refused install on (the flag true), RingCore's pages give no reset or Forget advice; R17's
+        // list and the wizard-2 warning forbid Forget This Device.
+        for page in w.pages.dropFirst(before - 1) where [.stopped, .latched, .working].contains(page.kind) && page.step != .r17 {
+            let text = page.text.replacingOccurrences(of: "Do not use Forget This Device.", with: "")
+            XCTAssertFalse(Self.advice.contains(where: text.contains) && !text.contains(PairingFlow.flagText), "\(page.text)")
         }
     }
 
@@ -115,14 +119,15 @@ final class WizardStopTests: XCTestCase {
     }
 
     /// A latch without a page of RingCore's (a refusal after authentication at R13): the latch page holds the
-    /// reason, and RingCore's last progress page is not repeated as if it were about the latch.
+    /// reason, and RingCore's last progress page is not repeated as if it were about the latch; the key is on
+    /// the ring, so the page says not to use Forget This Device (wizard-2).
     func testALatchWithoutRingCoresPageShowsTheReason() throws {
         let w = try WizardWorld()
         w.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
         let page = w.run()
         XCTAssertEqual(page.kind, .latched)
         XCTAssertEqual(page.latchReason, "the ring refused a command (2f 02 2f 01)")
-        XCTAssertEqual(page.text, "")
+        XCTAssertEqual(page.text, "Do not use Forget This Device.")
         XCTAssertEqual(page.actions, [.clearStop])
     }
 
@@ -130,11 +135,11 @@ final class WizardStopTests: XCTestCase {
     /// page's text; on every page with the latch one of the two holds the reason, and `latchLine` does not
     /// repeat a reason RingCore's text already gives. Once the stop is cleared there is no latch line.
     func testEveryLatchPageShowsTheReasonInWhatTheViewBinds() throws {
-        // R13: no page of RingCore's about the latch, so the page's text is empty.
+        // R13: no page of RingCore's about the latch, so the page's text is only the Forget warning.
         let v = try WizardWorld()
         v.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil }
         let r13 = v.run()
-        XCTAssertEqual(r13.text, "")
+        XCTAssertEqual(r13.text, "Do not use Forget This Device.")
         XCTAssertEqual(r13.latchLine, "Ring sync is stopped: the ring refused a command (2f 02 2f 01).")
         v.tap(.clearStop)
         XCTAssertNil(v.model.page.latchLine)
@@ -200,6 +205,12 @@ final class WizardStopTests: XCTestCase {
 
     /// The state a cancelled latch leaves: the latch set, the wizard where it latched.
     private func latched(_ w: WizardWorld, reason: String, _ change: (inout WizardState) -> Void) throws {
+        try seed(w, latch: reason, change)
+    }
+
+    /// A wizard past R9 (install acked, the flag true, `install_refused_only` false), changed by `change`, with
+    /// the latch set to `latch` when given.
+    private func seed(_ w: WizardWorld, latch: String?, _ change: (inout WizardState) -> Void) throws {
         try w.store.update { s in
             var wizard = WizardState(serial: w.serial, part: "reset", keySha256: nil, escrowConfirmed: true,
                                      offlineCopyConfirmed: true, ownerResetConfirmed: true, peripheralId: w.peripheralId,
@@ -210,7 +221,7 @@ final class WizardStopTests: XCTestCase {
                                      installSentBefore: true)
             change(&wizard)
             s.wizard = wizard
-            s.syncLatch = Pause(reason: reason, atMs: WizardWorld.start)
+            s.syncLatch = latch.map { Pause(reason: $0, atMs: WizardWorld.start) }
         }
     }
 
@@ -251,6 +262,9 @@ final class WizardStopTests: XCTestCase {
             XCTAssertEqual(page.text, PairingFlow.refusedCause + " "
                 + (flag ? PairingFlow.flagLatchedText : PairingFlow.latchedStartOverToR2Text))
             XCTAssertTrue(page.text.contains("Clear the stop on this page"))
+            // gap-g5-1: R10's authentication was attempted and refused; the page names it.
+            XCTAssertTrue(page.text.contains("at the authentication that checks it"), page.text)
+            XCTAssertFalse(page.text.contains("No authentication is attempted."), page.text)
             XCTAssertEqual(page.latchReason, reason, "the latch is on the page")
             XCTAssertEqual(page.actions, [.clearStop, .startOver])
             w.tap(.clearStop)
@@ -719,6 +733,116 @@ final class WizardStopTests: XCTestCase {
         let restored = w.run(owner: { $0.entry == .key ? (.submit, hexString(key)) : nil })
         XCTAssertEqual(restored.text, PairingFlow.keyRestoredText)
         XCTAssertEqual(try w.keys.key(serial: w.serial), key)
+    }
+
+    // MARK: PKG-4 (audit wizard-1, wizard-2, wizard-3)
+
+    /// wizard-2: once an install of this wizard was sent, or its authentication passed, every stop and latch
+    /// page the owner sees says not to use Forget This Device: R9 unknown, R10 (also resumed and latched),
+    /// R12, R13 (latched, resumed), R16. Not wizard-1's stop: the key is not on the ring there (the review).
+    /// Literal texts: the sweep also builds without PKG-4.
+    func testEveryStopOnceTheKeyMayBeOnTheRingForbidsForget() throws {
+        var worlds: [(name: String, world: WizardWorld)] = []
+        func add(_ name: String, _ setUp: (WizardWorld) throws -> Void, then: [WizardPage.Action] = []) throws {
+            let w = try WizardWorld()
+            try setUp(w)
+            w.run()
+            for action in then { w.run(action) }
+            worlds.append((name, w))
+        }
+        try add("R9 unknown, no connection", { w in
+            try seed(w, latch: nil) { $0.installState = .unknown }
+            w.ring.connectFails = { _ in true }
+        })
+        try add("R10 no result, then resumed with no connection", { $0.ring.authMode = { $0 == 1 ? .silence : .normal } })
+        let r10 = try XCTUnwrap(worlds.last?.world)
+        r10.ring.connectFails = { _ in true }
+        XCTAssertEqual(r10.run(.retry).step, .r10)
+        try add("R10 two without a result (latch)", { $0.ring.authMode = { _ in .silence } }, then: [.retry])
+        try add("R10 result 02 (latch, the flag kept)", { $0.ring.authMode = { _ in .result(0x02) } })
+        try add("R12 no connection", { $0.ring.connectFails = { $0 == 3 } })
+        try add("R13 refused command (latch)", { $0.ring.refuseAfterAuth = { $0 == [0x2f, 0x03, 0x22, 0x02, 0x01] ? 0x01 : nil } })
+        try add("R13 resumed, no connection", { w in
+            try seed(w, latch: nil) { wizard in
+                wizard.authOk = true
+                wizard.verifiedReported = true
+                wizard.reconnectOk = true
+            }
+            w.ring.connectFails = { _ in true }
+        })
+        try add("R16 did not finish", { $0.ring.connectFails = { $0 == 4 } })   // R5, R7, R12, then R16's session
+        for (name, w) in worlds {
+            let wizard = try XCTUnwrap(w.wizard, name)
+            XCTAssertTrue(wizard.installSentBefore || wizard.authOk, "\(name): an install was sent")
+            let stops = w.pages.filter { [.stopped, .latched].contains($0.kind) }
+            XCTAssertFalse(stops.isEmpty, name)
+            for page in stops {
+                let visible = page.lines.map(\.text).joined(separator: " ")
+                XCTAssertTrue(visible.lowercased().contains("do not use forget this device"), "\(name) at \(String(describing: page.step)): \(visible)")
+            }
+        }
+    }
+
+    /// wizard-3: after the owner reset the ring at R2, R5 to R8's stops no longer say "Nothing has been changed
+    /// on the ring": they say the ring is reset, and offer finishing now or the Oura app. Abandon there does not
+    /// close silently: the start page says what to do with the reset ring, until the next run. Before the
+    /// reset an Abandon says nothing.
+    func testAfterTheOwnersResetStopsSayTheRingIsResetAndAbandonSaysWhatToDo() throws {
+        let w = try WizardWorld()
+        w.ring.connectFails = { _ in true }
+        let stop = w.run()
+        XCTAssertEqual(stop.step, .r5)
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
+        XCTAssertFalse(stop.text.contains("Nothing has been changed"), stop.text)
+        XCTAssertTrue(stop.text.contains("you reset it in the Oura app"), stop.text)
+        XCTAssertTrue(stop.text.contains("tap Retry to finish the pairing now, or set the ring up again with the Oura app"), stop.text)
+        XCTAssertEqual(stop.actions, [.retry, .startOver, .abandon], "the Retry the text names")
+        let done = w.tap(.abandon)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        let start = w.model.page
+        XCTAssertEqual(start.kind, .start)
+        XCTAssertTrue(start.text.contains("The pairing was abandoned. If the ring's reset took"), start.text)
+        XCTAssertTrue(start.text.contains("set the ring up again with the Oura app"), start.text)
+        XCTAssertEqual(start.lines.map(\.text), [start.text], "the view shows it")
+        w.ring.connectFails = { _ in false }
+        XCTAssertEqual(w.run().kind, .finished)
+        w.tap(.done)
+        XCTAssertEqual(w.model.page.kind, .start)
+        XCTAssertEqual(w.model.page.text, "", "the next run cleared it")
+
+        let before = try WizardWorld()
+        let r2 = before.run(owner: { $0.step == .r2 ? (.no, "") : nil })
+        XCTAssertEqual(r2.step, .r2)
+        let abandoned = before.tap(.abandon)
+        XCTAssertTrue(before.drive(until: { abandoned.isSet }))
+        XCTAssertEqual(before.model.page.kind, .start)
+        XCTAssertEqual(before.model.page.text, "", "the ring was not reset: nothing to say")
+    }
+
+    /// wizard-1 (the PA's ruling): the only install refused outright. The stop names Start over and the Oura
+    /// app and offers Abandon; Abandon sends nothing and leaves nothing that blocks a fresh pairing, which
+    /// starts at P1 and finishes with the same key.
+    func testEveryInstallRefusedOffersAbandonWithTheNewText() throws {
+        let w = try WizardWorld()
+        w.ring.installMode = { n in n == 1 ? .status(0x02) : .ack }
+        let page = w.run()
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .r9)
+        XCTAssertEqual(page.text, "The ring refused this app's key, so the key is not on the ring. Tap Start over to send it again, or tap Abandon this pairing and set the ring up again with the Oura app: a reset ring accepts that, and so does one whose reset did not take. After Start over, Abandon this pairing comes back only if the ring refuses the key outright again.")
+        XCTAssertEqual(page.actions, [.retry, .startOver, .abandon])
+        assertNoAdviceOfItsOwn(w.pages)
+        let key = try XCTUnwrap(w.keys.key(serial: w.serial))
+        let calls = w.ring.totalCalls
+        let done = w.tap(.abandon)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.ring.totalCalls, calls, "abandoning sends nothing to the ring")
+        XCTAssertTrue(w.model.page.text.contains("set the ring up again with the Oura app"), w.model.page.text)
+        let before = w.pages.count
+        XCTAssertEqual(w.run().kind, .finished)
+        let steps = Array(w.pages.dropFirst(before)).compactMap { [.working, .question].contains($0.kind) ? $0.step : nil }
+        XCTAssertEqual(steps.first, .p1, "a new wizard: \(steps)")
+        XCTAssertEqual(try w.keys.key(serial: w.serial), key, "the kept key is used again")
     }
 }
 #endif

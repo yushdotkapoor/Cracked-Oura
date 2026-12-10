@@ -41,9 +41,10 @@ final class PairingRobustnessTests: XCTestCase {
     /// Abandoning is refused once an install of this wizard may have reached the ring: with the flag set,
     /// with an install outstanding, and once acknowledged; and while a run is in flight. Nothing is written.
     func testAbandonIsRefusedOnceAnInstallWasSent() {
-        // Refused by the ring (`25 01 01`): "refused", the flag true.
+        // Refused by the ring (`25 01 02`) after an unanswered install: "refused", the flag true. (Every install
+        // refused outright allows Abandon: PairingEveryInstallRefusedTests.)
         let refused = PairingWorld()
-        refused.ring.installMode = { _ in .status(0x01) }
+        refused.ring.installMode = { $0 == 1 ? .ignore : .status(0x02) }
         guard case .stopped(at: .r9, _) = refused.run() else { return XCTFail() }
         XCTAssertEqual(refused.wizard?.installSentBefore, true)
         assertAbandonRefused(refused)
@@ -347,11 +348,13 @@ final class PairingRobustnessTests: XCTestCase {
 
     // MARK: The identifier after "forget the ring again" (ios-protocol-safety-4)
 
-    func testANoToBondQuestion1ClearsTheRecordedIdentifier() {
+    func testANoToBondQuestion1ClearsTheRecordedIdentifier() throws {
         let w = PairingWorld()
         w.owner.script["pairingPromptSeen"] = [.no]
         guard case .stopped(at: .r5, let reason) = w.run() else { return XCTFail() }
-        XCTAssertTrue(reason.contains("forget the ring again"), reason)
+        let forget = try XCTUnwrap(reason.range(of: "forget the ring again"), reason)
+        let retry = try XCTUnwrap(reason.range(of: "tap Retry"), reason)
+        XCTAssertLessThan(forget.lowerBound, retry.lowerBound, "forget before Retry (the review): \(reason)")
         XCTAssertNil(w.wizard?.peripheralId, "the next run scans for the ring")
         XCTAssertEqual(w.run(), .finished)   // R5 records it again
         XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
@@ -407,7 +410,7 @@ final class PairingRobustnessTests: XCTestCase {
             recordAtR5?(step)
             if step == .r16, !turnedOff { turnedOff = true; w.ring.bundlingOff = true }
         }
-        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: saveFails ? PairingFlow.saveFailedText : PairingFlow.fetchRefusedText))
+        XCTAssertEqual(w.run(), .stopped(at: .r16, reason: saveFails ? PairingFlow.saveFailedText + " " + PairingFlow.noForgetText : PairingFlow.fetchRefusedText))
         w.log.onNote = nil
         XCTAssertEqual(w.owner.bundlingAsks, [false], "approved at R13")
         XCTAssertEqual(w.wizard?.bundlingApproved, saveFails, "the refusal stores no, unless that save failed")
@@ -514,7 +517,7 @@ final class PairingRobustnessTests: XCTestCase {
             task.value = w.sim.executor.start { ended.set(await flow.run(serial: serial)) }
             XCTAssertTrue(w.advance(until: { ended.value != nil }), point)
             w.settle()
-            XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingFlow.interruptedText), point)
+            XCTAssertEqual(ended.value, .stopped(at: .r16, reason: PairingWorld.interruptedWarned), point)
             let entry = try XCTUnwrap(w.state.rings[w.serial], point)
             XCTAssertEqual(entry.authFailStreak, 0, point)
             XCTAssertEqual(entry.retryStep, 0, point)

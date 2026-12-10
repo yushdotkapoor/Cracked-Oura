@@ -777,11 +777,19 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         return outcome
     }
 
+    /// The cancel's stop once our key may be on the ring (wizard-2's warning ends it).
+    static let interruptedWarned = PairingFlow.interruptedText + " " + PairingFlow.noForgetText
+    /// R9's stop once every install of the wizard was refused outright (audit wizard-1): the key is not on the
+    /// ring, so no Forget warning (the review).
+    static let everyInstallRefusedStop = PairingFlow.everyInstallRefusedText
+
     /// A28 §3 test 4: a text that is neither §3.2's text (either form) nor R12's failure text (v3:1000), and
-    /// holds one of the phrases §3.2 forbids while `install_sent_before` is true.
+    /// holds one of the phrases §3.2 forbids while `install_sent_before` is true. wizard-2's `noForgetText` and
+    /// R17's list forbid Forget This Device too, so they are no advice; wizard-1's stop is the PA's exception.
     static func advisesAReset(_ text: String) -> Bool {
         if [PairingFlow.flagText, PairingFlow.flagLatchedText, PairingFlow.reconnectFailureText,
-            PairingFlow.bluetoothOffAtR12Text].contains(where: text.contains) { return false }
+            PairingFlow.r17Text, PairingFlow.everyInstallRefusedText].contains(where: text.contains) { return false }
+        let text = text.replacingOccurrences(of: PairingFlow.noForgetText, with: "")
         return ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app", "Forget This Device",
                 "forget the ring", "Nothing has been changed"].contains(where: text.contains)
     }
