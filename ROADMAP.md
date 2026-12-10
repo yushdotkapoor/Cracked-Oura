@@ -170,7 +170,7 @@ Phase 3A results worth keeping in mind:
 - [ ] **Advisor page:** streaming chat with tool steps, mini charts from tool results, Markdown, model picker
 - [ ] Remove chart.js once every widget uses the new kit
 - [ ] **More data:** import the files the user's real export contains that we don't support yet (the import report lists them), e.g. cycle tracking (upstream #19)
-- [ ] Run the live service from a separate checkout so development never touches what the phone sees
+- [ ] Run the live service as a sandboxed system unit, so that development cannot change what it runs (a separate live checkout was tried and dropped)
 
 **Later:**
 - [ ] **Backup and export:** encrypted backup/restore of the data dir; CSV/JSON export of any metric

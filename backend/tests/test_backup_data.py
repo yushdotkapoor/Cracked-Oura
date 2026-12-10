@@ -1575,9 +1575,19 @@ def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_
     for name in (DB_NAME, *LISTED_FILES, "pki/"):
         assert f"| `{name}` |" in table, name
     assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
-    assert "Oura-live" not in text  # the service runs from the main checkout; that plan was dropped
     assert "`KEEP` is optional and defaults to 30" in text
     assert "An empty `KEEP=` also means 30" in text
+
+
+def test_no_doc_or_deploy_file_names_the_dropped_live_checkout():
+    """
+    The service runs from the main checkout. The plan of a separate live checkout (WP0: ~/Oura-live, installed by
+    deploy/update-live.sh, which moved the unit and restarted with no backup) was dropped (audit gap-g1-1).
+    """
+    paths = [REPO / "README.md", *(REPO / "docs").rglob("*"), *(REPO / "deploy").rglob("*")]
+    for path in (p for p in paths if p.is_file()):
+        text = path.read_text(errors="replace")
+        assert "update-live" not in text and "Oura-live" not in text, path
 
 
 def test_docs_say_which_files_in_dest_the_script_ever_deletes():
