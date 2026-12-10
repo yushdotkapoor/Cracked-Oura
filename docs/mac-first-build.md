@@ -35,6 +35,9 @@ should surface every problem at once.
 >   on this phone** to see whether the pairing survives: if it does not, there is no way back;
 > - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again.
 >
+> Also don't force-quit the app (swipe it away in the app switcher): that does not lock you out, but
+> iOS stops waking it for the ring, so it stops syncing until you open it again.
+>
 > **What to do instead:** install every new build *over* the app, from Xcode (Run) with the
 > same team and bundle id. An update keeps the app's data and Keychain; so does the yearly
 > renewal in section 1. If something seems to call for one of the steps above, stop and ask.

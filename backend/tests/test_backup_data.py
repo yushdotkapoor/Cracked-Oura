@@ -1590,6 +1590,23 @@ def test_no_doc_or_deploy_file_names_the_dropped_live_checkout():
         assert "update-live" not in text and "Oura-live" not in text, path
 
 
+def test_the_restore_test_keeps_its_guards_and_shows_the_key_last():
+    """
+    Audit critic-key-1..3, ops-3: without pipefail, `test -s` and "both succeeded", a gpg that cannot decrypt (or
+    bsdtar on the Mac) still ends in "ok"; show-key prints the key in clear, so it comes after everything the owner
+    may send, and before `rm -rf`. zsh takes `#` as a command where the owner pastes, so no Mac line has one.
+    """
+    mac = _section(DOCS.read_text(), "## Test a restore (Mac)")
+    for line in ("set -o pipefail\n", 'tar -x -f - -C "$R" && echo "both succeeded"\n',
+                 'test -s "$R/oura_database.db" && sqlite3 "$R/oura_database.db" "pragma integrity_check"\n'):
+        assert line in mac, line
+    assert mac.index("**Pass:**") < mac.index("ring show-key <serial>\n") < mac.index('rm -rf "$R"\n')
+    code = "".join(mac.split("```")[1::2])
+    assert "#" not in code
+    server = _section(DOCS.read_text(), "## Restore onto the server")
+    assert 'mv "$DATA" "$DATA.failed-$(date +%Y%m%d-%H%M%S)" && mkdir -m 700 "$DATA"' in server
+
+
 def test_docs_say_which_files_in_dest_the_script_ever_deletes():
     old = _section(DOCS.read_text(), "## Old archives")
     # The partial file of a killed run is deleted by the next run, so it is not in the "left alone" list.

@@ -200,8 +200,13 @@ as the app sends no server name for one and the certificates name DNS names only
 - It prints `error: run 'oura-access.sh init <hostname>' first`: set it up as that README section says
   (`deploy/remote-access/oura-access.sh init <hostname> [port]`, and the router's port forward), with a
   DNS name as `<hostname>`.
-- It prints `error: … HOST <address> is an IP address, …`: an earlier `init` was given an address, and
-  the app can never reach it. Stop here and ask.
+- It prints `error: … HOST <address> is an IP address, which the app can never reach …`: an earlier
+  `init` was given an address, and every command of the script now refuses to use it. Stop here and
+  ask. The way out the message names, `init` with a DNS name and a new `CRACKED_OURA_PKI_DIR`, starts
+  remote access over: a new CA, so every device's certificate is issued again (`add-device`) and
+  imported again; that variable set on every later run of the script; step 7's `install` again; and
+  the router's port forward checked against the port `list` then prints. A `pki/` outside the data
+  directory is not in the backup ([backup.md](backup.md)).
 
 Then, **not** with `sudo`:
 
@@ -357,8 +362,9 @@ back. Tap P5's **Continue** only on reset day, once every item of the STOP box h
 
 ### Part 2: R1 to R17 (the reset)
 
-From P5's **Continue** until R17, keep the app in front and the phone unlocked: the app turns auto-lock
-off on the pages where it talks to the ring. Put the ring on its charger next to the phone.
+From P5's **Continue** until R17, keep the app in front and the phone unlocked, except where R2 to R4
+send you to the Oura app or to Settings: the app turns auto-lock off on the pages where it talks to the
+ring. Put the ring on its charger next to the phone.
 
 | step | the page shows | you do |
 |---|---|---|
@@ -366,7 +372,7 @@ off on the pages where it talks to the ring. Put the ring on its charger next to
 | R2 | "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. …" and "Done?" | In the Oura app, sync the ring and wait until the sync has finished. Then reset the ring in the Oura app (its factory reset). Then tap **Done**. From here the ring takes the key of any phone in range: finish today |
 | R3 | "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, …" and "Done?" | Settings > Privacy & Security > Bluetooth > **Oura**: off (or delete the Oura app). **Done** |
 | R4 | "In iOS Settings, Bluetooth: tap the ring and choose Forget This Device. …" and "Done?" | Settings > Bluetooth, tap ⓘ next to the ring, **Forget This Device**. **Done**. Forget the ring only where the wizard asks you to, before the key is installed; never after |
-| R5 | "Connecting to the ring. If iOS asks to pair, tap Pair." then "Did iOS show a Bluetooth pairing request, and did you tap Pair?" | iOS shows a Bluetooth pairing request for the ring: tap **Pair**. Then answer **Yes** |
+| R5 | "Connecting to the ring. If iOS asks to pair, tap Pair." then "Did iOS show a Bluetooth pairing request, and did you tap Pair?" | iOS shows a Bluetooth pairing request for the ring: tap **Pair**. Then answer **Yes**. If no pairing request appeared, answer **No**: the wizard stops before the install and says what to do. (After a **Start over** from R9 or later the phone is still paired, so iOS asks nothing: answer **No**, and the wizard goes on) |
 | R6 | "Checking that the ring is reset." | nothing |
 | R7 | "Checking that the phone and the ring stay paired." then "Did iOS show a pairing request again?" | **No** (if iOS did ask again, answer **Yes**: the wizard then stops before the key is installed) |
 | R8 | "Last checks before the key is installed. …" | nothing |
@@ -397,24 +403,29 @@ where it happens:
   `deploy/backup-data.sh` on the server); "No server is set up on this phone. …" (step 9). "This build
   does not pair: KEYED_PROBE_REPLY must be .refused …" means the app on the phone is not the build of
   STOP box item 3: stop there, and do not reset the ring.
-- **After R2's Done, before the install (R3 to R8):** the ring is reset and holds no key. Follow the
-  page; a ring next to the phone and **Retry** fixes most. "The ring answered that it holds a key, so it
-  is not reset." means the Oura app's reset did not happen: tap **Start over**, which leads back to R2,
-  and reset the ring again in the Oura app. "This is not the ring this pairing is for (its serial
-  differs)." means another Oura ring answered: take it out of range and tap **Retry**. If you cannot
-  finish today, tap **Abandon this pairing** (nothing of ours is on the ring; the start page then says
-  "The pairing was abandoned. …"), then set the ring up again with the Oura app (turn its Bluetooth
-  access back on first).
-- **From R9 on:** our key may be on the ring, and from then on only this phone, with our key, can
-  reach it. **Do not reset the ring in the Oura app and do not use Forget This Device.** The one
-  exception is the stop "The ring refused this app's key, so the key is not on the ring. …": the ring
-  refused every install outright, so none of our key is on it. Do what that page says: **Start over**,
-  or **Abandon this pairing** and then set the ring up again with the Oura app. On every other stop,
-  put the ring on its charger next to the phone and tap **Retry**, or **Start over** where the page
-  offers it. A page that says
-  "Ring sync is stopped: …" with **Clear the stop** means the app stopped talking to the ring on
-  purpose (for example, the ring refused our key twice): stop and ask before you tap anything. If
-  **Retry** keeps failing, stop and ask; don't improvise.
+- **After R2's Done, in a pairing that has never reached R9 (R3 to R8):** the ring is reset and holds
+  no key of ours. Follow the page; a ring next to the phone and **Retry** fixes most. "The ring answered
+  that it holds a key, so it is not reset." means the Oura app's reset did not happen; as the page
+  says, tap **Start over** (it leads back to R2), turn the Oura app's Bluetooth access back on, reset
+  the ring in the Oura app again, then repeat the steps. "This is not the ring this pairing is for (its
+  serial differs)." means another Oura ring answered: take it out of range and tap **Retry**. If you
+  cannot finish today, tap **Abandon this pairing**; the start page then says "The pairing was
+  abandoned. If the ring's reset took, …". Then turn the Oura app's Bluetooth access back on (Settings >
+  Privacy & Security > Bluetooth > **Oura**) and set the ring up again with the Oura app.
+- **From the first time the wizard reaches R9:** from then on, and also at R5 to R8 after a **Start
+  over** from R9 or later, our key may be on the ring, and then only this phone, with our key, can reach
+  it. Any page that says "This app has sent its key to the ring" is this case. **Do not reset the ring
+  in the Oura app and do not use Forget This Device.** Put the ring on its charger next to the phone and
+  tap **Retry**, or **Start over** where the page offers it. These stops offer no **Abandon this
+  pairing**, except one: "The ring refused this app's key, so the key is not on the ring." There the
+  ring refused every install outright, so none of our key is on it, and the page gives two choices:
+  tap **Start over** to send the key again, or tap **Abandon this pairing** and set the ring up again
+  with the Oura app. Abandon there means: turn the Oura app's Bluetooth access back on (Settings >
+  Privacy & Security > Bluetooth > **Oura**) and set the ring up in the Oura app; the start page says
+  "The pairing was abandoned. If the ring's reset took, …". A page that says "Ring sync is stopped: …"
+  with **Clear the stop** means the app stopped talking to the ring on purpose (for example, the ring
+  refused our key twice): stop and ask before you tap anything. If **Retry** keeps failing, stop and
+  ask; don't improvise.
 - **R16:** "The first reading of the ring did not finish. …": tap **Retry**; the phone also reads the
   ring by itself later. "The ring refused to send its history (2f 02 00 41); …": tap **Retry**, and
   answer **Turn it on** when the bundling question comes.
@@ -454,10 +465,12 @@ the ring's key and its registration.
 
 Then test a restore of this archive on the Mac, with the key lines: "Test a restore" in
 [backup.md](backup.md). Write down the fingerprint on the `key` line that `ring status` printed above
-(`key             fingerprint <16 hex characters>; …`). **Pass:** `both succeeded`, `ok`, and the Python
-line prints `<SERIAL> <that fingerprint>` (and `show-key`, if you run it, the same fingerprint). If
-`ring_keys.json` is missing, the serial is not printed, or the fingerprint differs, the archives do not
-hold the ring's key: stop and ask.
+(`key             fingerprint <16 hex characters>; …`). **Pass:** that `key` line ends with `proven on
+the ring`; the restore prints `both succeeded` and `ok`; and the Python line prints `<SERIAL> <that
+fingerprint>` (and `show-key`, if you run it, the same fingerprint and the key of your written copy).
+If `ring_keys.json` is missing, the serial is not printed, or the fingerprint differs, the archives do
+not hold the ring's key: stop and ask, and send only the lines of the restore block, never `show-key`'s
+output: it is the key in clear.
 
 **From now on, until the app can take the ring over again (WP-R), never** (the details are in
 [mac-first-build.md](mac-first-build.md), "Keep the app, its team and its bundle id"):

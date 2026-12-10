@@ -84,8 +84,10 @@ the `cracked-oura` service runs as.
 
 ### 1. Create the key (Mac)
 
+Skip the first line if `gpg` is installed already:
+
 ```sh
-brew install gnupg                     # if gpg is not installed yet
+brew install gnupg
 gpg --quick-generate-key "Cracked Oura backup" default default never
 gpg --fingerprint "Cracked Oura backup"
 ```
@@ -100,13 +102,20 @@ If the Mac is lost together with the key, no backup can ever be opened again. Ex
 once, store the file in your password manager or on an offline USB stick, then delete it from disk:
 
 ```sh
-( umask 077; gpg --armor --export-secret-keys FPR > cracked-oura-backup-SECRET.asc )   # file mode 0600
-# store it somewhere safe, then:
+( umask 077; gpg --armor --export-secret-keys FPR > cracked-oura-backup-SECRET.asc )
+```
+
+Store the file somewhere safe, then delete it:
+
+```sh
 rm cracked-oura-backup-SECRET.asc
 ```
 
-The file is protected by the passphrase; `umask 077` also keeps other accounts on the Mac from reading
-it while it is on disk.
+The file is protected by the passphrase; `umask 077` also gives it mode 0600, so other accounts on the
+Mac cannot read it while it is on disk.
+
+The code blocks for the Mac on this page hold no `# …` comments on purpose: zsh, the Mac's shell, does
+not take `#` as a comment where you type or paste commands, so a comment there breaks the line.
 
 Store `~/.gnupg/openpgp-revocs.d/FPR.rev` (the revocation certificate) the same way.
 
@@ -206,28 +215,25 @@ In Terminal, from the root of the repository's clone on the Mac, with the newest
 `cracked-oura-<time>.tar.gpg`:
 
 ```sh
-set -o pipefail                                  # the next line fails when gpg fails, not only when tar does
-R=$(mktemp -d)                                   # private (0700) temporary directory
+set -o pipefail
+R=$(mktemp -d)
 gpg --decrypt ~/CrackedOuraBackups/cracked-oura-<time>.tar.gpg | tar -x -f - -C "$R" && echo "both succeeded"
 ls -l "$R"
-test -s "$R/oura_database.db" && sqlite3 "$R/oura_database.db" "pragma integrity_check"      # must print: ok
+test -s "$R/oura_database.db" && sqlite3 "$R/oura_database.db" "pragma integrity_check"
 python3 -c 'import hashlib, json, sys
 for serial, ring in json.load(open(sys.argv[1]))["rings"].items():
     print(serial, hashlib.sha256(bytes.fromhex(ring["key_hex"])).hexdigest()[:16])' "$R/ring_keys.json"
-CRACKED_OURA_DATA_DIR="$R" backend/venv/bin/python -m backend.src.cli ring show-key <serial>  # see below
 ```
 
-Then, whatever it printed, delete the restored files, which are plaintext health data:
-
-```sh
-rm -rf "$R"
-```
+`set -o pipefail` (zsh and bash both have it) makes the `gpg … | tar …` line fail when `gpg` fails, not
+only when `tar` does. `mktemp -d` makes a private (0700) temporary directory.
 
 **Pass:** `both succeeded`, then `ls -l` lists `oura_database.db`, then `ok`. If `both succeeded` or `ok`
 is missing, the restore failed, whatever the other lines printed: this archive does not count as
-restored. Send what `gpg`, `tar` or `sqlite3` printed. (Without `pipefail` and the `test -s`, a `gpg`
-that cannot decrypt, for example an archive made for another key, still ends in `ok`: `sqlite3` creates an
-empty database and finds nothing wrong with it.)
+restored. Send what `gpg`, `tar` or `sqlite3` printed: only the lines of the block above, never the
+output of `show-key` below. (Without `pipefail` and the `test -s`, a `gpg` that cannot decrypt, for
+example an archive made for another key, still ends in `ok`: `sqlite3` creates an empty database and
+finds nothing wrong with it.)
 
 **The key lines.** The Python line prints each ring serial with the fingerprint of its key, not the key
 itself. The fingerprint must equal the one on the `key` line of `backend/venv/bin/python -m
@@ -235,19 +241,33 @@ backend.src.cli ring status` on the server (`key             fingerprint <16 hex
 
 - Until the reset-day wizard's step P3 has saved the ring's key on the server, `ring status` says `key
   none stored on this server` (or lists no ring), the archive has no `ring_keys.json`, and the Python
-  line ends with `FileNotFoundError`. That is expected then, and only then.
+  line ends with `FileNotFoundError`. That is expected then, and only then; so is `show-key`'s `No key
+  is stored for ring <serial>.` below.
 - Once `ring status` shows a `key fingerprint …` line, test an archive made after it. A missing
   `ring_keys.json`, a serial missing from the Python line's output, or another fingerprint is then a
   failed test: the archives do not hold the ring's key. Stop and ask.
   [ring-live-setup.md](ring-live-setup.md) step 11 runs this test with the key lines after the
   switch-over.
 
-The last line is the design's own check, `cli ring show-key`. It needs the backend's venv on the Mac (the
-optional setup in [mac-first-build.md](mac-first-build.md) section 1); without it, the line only prints
-that `backend/venv/bin/python` does not exist, and the Python line is the check. Put the ring's serial in
-place of `<serial>`, and type it again when asked. It prints the key in clear with its fingerprint, which
-must equal the `key` line's. It must run before `rm -rf`: once `$R` is gone, it creates an empty data
-directory there and answers `No key is stored`.
+**Last, the design's own check, `cli ring show-key`.** It prints the ring's key **in clear**: never
+paste, send or photograph its output; only compare it with your written copy. It needs the backend's
+venv on the Mac (the optional setup in [mac-first-build.md](mac-first-build.md) section 1); without it,
+it only prints that `backend/venv/bin/python` does not exist, and the Python line above is the check.
+Put the ring's serial in place of `<serial>`, and type it again when asked:
+
+```sh
+CRACKED_OURA_DATA_DIR="$R" backend/venv/bin/python -m backend.src.cli ring show-key <serial>
+```
+
+The fingerprint it prints must equal the `key` line's, and the key must equal your written copy. Run it
+before `rm -rf`: once `$R` is gone, it creates an empty data directory there and answers `No key is
+stored`.
+
+Then, whatever the lines above printed, delete the restored files, which are plaintext health data:
+
+```sh
+rm -rf "$R"
+```
 
 ## Restore onto the server (after losing its disk)
 
@@ -271,9 +291,11 @@ gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVE
 well as when `tar` does. **Pass:** it ends with `both succeeded`. If it doesn't, don't start the
 service: stop and send what `gpg` or `tar` printed.
 
-Then, on the server, from the checkout (`cd ~/Oura`):
+Then, on the server, from the checkout (`cd ~/Oura`). The first line sets `DATA` again, for a new
+ssh session:
 
 ```sh
+DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
 chmod -R u=rwX,go= "$DATA"          # directories 0700, files 0600, as the script and oura-access.sh make them
 ls -A "$DATA" "$DATA/pki"           # pki/ is there when the archive has it (see below)
 test -s "$DATA/oura_database.db" && sqlite3 "$DATA/oura_database.db" "pragma integrity_check"     # must print: ok

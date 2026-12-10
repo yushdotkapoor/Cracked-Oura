@@ -230,8 +230,8 @@ copies of one prepared directory, killed with SIGKILL: between batches (after ha
 but `schema_meta` and `sqlite_sequence`) with the uninterrupted run, leaving out only the three wall-clock columns
 of `DIGEST_EXCLUDED`.
 
-By hand, prepare once and copy the directory twice **before any server has run on it**, so that all three share
-the ring's start, the export and the tokens:
+By hand, prepare once and copy the directory three times **before any server has run on it**, so that all four
+share the ring's start, the export and the tokens:
 
 ```text
 $PY -m backend.src.devtools.ring_rehearsal prepare --data-dir /tmp/ring-scratch
@@ -265,8 +265,8 @@ equal, so it cannot tell them apart before the uploads: only its check "the uplo
 mix-up.
 
 The loop kills the server while `run` uploads, and `run` reports FAIL for most checks from there on. **Read its
-line `every batch answers 200 (k of 23)`**, PASS or FAIL: k batches were answered before the kill. The first 15
-batches are the phone's, the last 8 the second device's.
+line `every batch answers 200 (k of 23)`**, PASS or FAIL: k batches were answered before the kill. At
+`--nights 5`, the default, there are 23 batches: the first 15 are the phone's, the last 8 the second device's.
 
 - **k is 15 or more:** the kill came too late. Every phone batch was stored before it, so the next `run` sends
   no new phone batch: whether its "status shows pending" passes then depends on timing, and with k = 23 so
@@ -308,8 +308,8 @@ curl -s --noproxy '*' -H "Authorization: Bearer $REHEARSAL_TOKEN" http://127.0.0
 ```
 
 **Compare.** Stop the servers and run `prepare` on each of the three directories (not on
-`/tmp/ring-scratch-clean`). Its `ring rows before the
-import` and `all rows before the import` lines must be equal for all three. (Each `prepare` then also does the
+`/tmp/ring-scratch-clean`). Its `ring rows before the import` and `all rows before the import` lines must be
+equal for all three. (Each `prepare` then also does the
 re-import check. Compare before you do the re-import check on any one of them: the re-import changes its export
 rows.)
 

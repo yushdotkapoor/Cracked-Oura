@@ -22,7 +22,8 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
 > tap Forget This Device for the ring in iOS Settings, reset or erase the iPhone (Settings >
 > General > Transfer or Reset iPhone: Reset All Settings, Reset Network Settings, Erase All
 > Content and Settings; each drops the Bluetooth pairings as Forget This Device does, so never
-> try them on this phone), or run `cli ring end-ownership`.
+> try them on this phone), or run `cli ring end-ownership`. Don't force-quit the app either: that
+> does not lock you out, but it stops syncing until you open the app again.
 > Install every new build over the app instead, with the same team and bundle id: an update
 > keeps its data and Keychain. If Xcode offers to delete the app to install, refuse. The details:
 > [docs/mac-first-build.md](../docs/mac-first-build.md#keep-the-app-its-team-and-its-bundle-id).

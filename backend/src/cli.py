@@ -1112,8 +1112,9 @@ def _default_service_url() -> tuple:
     (127.0.0.1, 8000).
     """
     unit, in_unit = _unit_file(), {}
-    # shortcut: one unquoted assignment per line and no drop-ins, as the README's unit has; read
-    # `systemctl --user show cracked-oura -p Environment` instead if the unit ever needs more.
+    # shortcut: one unquoted assignment per line, no whitespace around the name, no empty `Environment=`
+    # reset and no drop-ins, as the README's unit has; read `systemctl --user show cracked-oura -p
+    # Environment` instead if the unit ever needs more.
     try:
         for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("Environment="):
