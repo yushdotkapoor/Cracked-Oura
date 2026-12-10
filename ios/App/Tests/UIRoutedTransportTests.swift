@@ -326,13 +326,15 @@ final class UIRoutedTransportTests: XCTestCase {
         let screens = AppScreens(services: w.services,
                                  pkcs12: FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
                                  holding: nil, cleaner: BundleFileCleaner(inboxDirectories: []))
-        let first = Task { await screens.wizard.perform(.start, text: seed.serial) }
+        let start = try XCTUnwrap(screens.wizard.page.button(.start))
+        let first = Task { await screens.wizard.perform(start, text: seed.serial) }
         await answerAnotherSerial(w, round: 0)
         await first.value
         XCTAssertEqual(screens.wizard.page.step, .r5)
         XCTAssertTrue(screens.wizard.page.text.contains("serial differs"), screens.wizard.page.text)
         XCTAssertNil(try w.services.state.read().wizard?.peripheralId, "the rejected ring is not recorded")
-        let retry = Task { await screens.wizard.perform(.retry) }
+        let again = try XCTUnwrap(screens.wizard.page.button(.retry))
+        let retry = Task { await screens.wizard.perform(again) }
         await answerAnotherSerial(w, round: 1)
         await retry.value
         XCTAssertEqual(w.driver.starts.count, 2)

@@ -37,8 +37,9 @@ final class UIScriptedPartsTests: XCTestCase {
 
         var groups: [String] = []
         let done = ResultFlag()
+        let start = try XCTUnwrap(model.page.button(.start))
         executor.start {
-            await model.perform(.start, text: ScriptedFakes.serial)
+            await model.perform(start, text: ScriptedFakes.serial)
             done.set()
         }
         for _ in 0 ..< 2_000_000 {
@@ -49,7 +50,8 @@ final class UIScriptedPartsTests: XCTestCase {
             if page.kind == .question {
                 if case .keyGroups(let shown) = page.entry { groups = shown }
                 let (action, text) = try XCTUnwrap(WizardWorld.defaultAnswer(page, groups: groups))
-                executor.start { await model.perform(action, questionId: page.questionId, text: text) }
+                let button = try XCTUnwrap(page.button(action))
+                executor.start { await model.perform(button, text: text) }
                 continue
             }
             guard clock.advance() else { break }

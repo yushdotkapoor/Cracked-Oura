@@ -208,11 +208,19 @@ final class WizardWorld: @unchecked Sendable {
         return done
     }
 
-    /// The owner taps a button of the page now up.
+    /// The owner taps a button of the page now up (none: nothing happens).
     @discardableResult
-    func tap(_ action: WizardPage.Action, text: String = "") -> ResultFlag {
-        let page = model.page
-        return spawn { [model] in await model!.perform(action, questionId: page.questionId, text: text) }
+    func tap(_ action: WizardPage.Action, text: String = "") -> ResultFlag { perform(model.page.button(action), text: text) }
+
+    /// The owner taps `button` as the view drew it, on a page that may no longer be up (none: nothing happens).
+    @discardableResult
+    func perform(_ button: WizardPage.Button?, text: String = "") -> ResultFlag {
+        guard let button else {
+            let nothing = ResultFlag()
+            nothing.set()
+            return nothing
+        }
+        return spawn { [model] in await model!.perform(button, text: text) }
     }
 
     /// Runs the simulation until `condition` holds, answering each question with `owner` (default: the

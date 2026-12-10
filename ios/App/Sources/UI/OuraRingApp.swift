@@ -97,7 +97,7 @@ struct WizardView: View {
                         Button(button.title) {
                             let text = typed
                             typed = ""
-                            Task { await model.perform(button.action, questionId: page.questionId, text: text) }
+                            Task { await model.perform(button, text: text) }   // the button as drawn: it acts for this page only
                         }
                         .buttonStyle(.borderedProminent)
                     }

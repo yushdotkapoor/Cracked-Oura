@@ -76,7 +76,7 @@ final class WizardPagesTests: XCTestCase {
         if case .keyGroups = entry.entry { XCTFail("the key-entry page shows the key") }
         // The key page's button, tapped late (a second tap), answers nothing and changes nothing.
         w.tap(.yes)
-        _ = w.spawn { [model = w.model!] in await model.perform(.yes, questionId: shown.questionId) }
+        w.perform(shown.button(.yes))
         XCTAssertFalse(w.prompt.answer(try XCTUnwrap(shown.questionId), .yes))
         XCTAssertEqual(w.model.page, entry)
         XCTAssertFalse(w.pages.drop { $0 != entry }.contains { if case .keyGroups = $0.entry { return true }; return false })
@@ -223,7 +223,7 @@ final class WizardPagesTests: XCTestCase {
         let retry = w.spawn { [model = w.model!, serial = w.serial] in await model.retryPending(serial: serial) }
         XCTAssertFalse(retry.isSet, "suspended in PUT key/verified")
         XCTAssertEqual(w.flows.count, 1)
-        let other = w.spawn { [model = w.model!] in await model.perform(.start, text: "RING0002") }
+        let other = w.perform(w.model.page.button(.start), text: "RING0002")
         XCTAssertEqual(w.flows.count, 1, "no second flow while the retry is suspended")
         XCTAssertTrue(w.drive(until: { other.isSet }))
         XCTAssertTrue(retry.isSet)

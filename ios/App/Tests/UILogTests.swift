@@ -59,8 +59,9 @@ final class UILogTests: XCTestCase {
         XCTAssertTrue(c.drive(until: { first.isSet }))
         _ = c.spawn { [model = c.model!, serial = c.serial] in await model.start(serial: serial, epoch: -1) }
         let direct = StateStore(files: c.files, directory: c.files.root, notifier: SilentNotifier())
-        c.hooks.beforeRead(2) { try! direct.update { $0.wizard?.authOk = true } }
-        XCTAssertTrue(c.spawn { [model = c.model!] in await model.perform(.startOver) }.isSet)
+        let startOver = c.model.page.button(.startOver)   // as drawn; read 1 after it is Start over's own update
+        c.hooks.beforeRead(1) { try! direct.update { $0.wizard?.authOk = true } }
+        XCTAssertTrue(c.perform(startOver).isSet)
         try c.setWizard { $0.authOk = false }
         XCTAssertEqual(c.run(.startOver).kind, .finished)
         // The latch: clearing it fails once (the wizard's page, then the status screen's), then succeeds.
@@ -71,7 +72,7 @@ final class UILogTests: XCTestCase {
         d.tap(.clearStop)
         let status = StatusModel(state: d.store, files: d.files, clock: d.clock, log: d.log, server: { .none }, wake: {})
         d.hooks.failNextWrite()
-        status.perform(.clearLatch)
+        status.perform(try XCTUnwrap(status.clearAction))
         d.tap(.clearStop)
         XCTAssertNil(d.state.syncLatch)
         // The owner leaves the waiting page.

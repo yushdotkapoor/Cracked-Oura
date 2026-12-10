@@ -71,8 +71,9 @@ final class UIStatusTests: XCTestCase {
 
     func testTheSyncLatchShowsItsReasonAndClearTheStop() {
         let s = state { $0.syncLatch = Pause(reason: "authentication failed twice without a result", atMs: Self.now) }
-        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: authentication failed twice without a result.", .clearLatch))
-        XCTAssertEqual(StatusAction.clearLatch.title, "Clear the stop")
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: authentication failed twice without a result.",
+                                            .clearLatch(s.syncLatch!)))
+        XCTAssertEqual(StatusAction.clearLatch(s.syncLatch!).title, "Clear the stop")
     }
 
     func testTheDrainPauseOffersResumeOnlyWhenDamaged() {
@@ -195,7 +196,8 @@ final class UIStatusTests: XCTestCase {
             s.rejectionsInARow = 3
             s.drainPause = Pause(reason: "damaged", atMs: Self.now)
         }
-        m.perform(.clearLatch)
+        let clear = try XCTUnwrap(m.clearAction)
+        m.perform(clear)
         XCTAssertNil(try store.read().syncLatch)
         XCTAssertEqual(try store.read().rings[serial]!.authFailStreak, 0)
         m.perform(.tryAgainUploads)
@@ -207,7 +209,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(syncs.value, 3)
 
         // A stale tap: the line is gone, nothing happens.
-        m.perform(.clearLatch)
+        m.perform(clear)
         XCTAssertEqual(syncs.value, 3)
 
         // "Resume" is not offered for outbox_full, so its tap does nothing.
@@ -224,6 +226,48 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(m.lines.contains(StatusLine(.warning, "Rejected batches: 1.", .retryRejected)))
         m.perform(.retryRejected)
         XCTAssertEqual(syncs.value, 4)
+    }
+
+    /// Review item 15, the status screen's version of the reviewer's schedule: its Clear is drawn for latch A;
+    /// before each read its tap makes, A is cleared elsewhere and a background drain sets latch B. The tap
+    /// clears only the latch its line showed, so B survives (and its line stays) whichever read that lands before.
+    func testAClearDrawnForOneLatchLeavesALatchSetSinceAlone() throws {
+        let shown = Pause(reason: "authentication failed twice without a result", atMs: Self.now)
+        let later = Pause(reason: "Later independent drain stop", atMs: Self.now + 1)
+        var n = 1
+        while true {
+            let root = NSTemporaryDirectory() + "uistatus-" + UUID().uuidString
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let darwin = try DarwinFileStore(root: root + "/Ring")
+            let files = HookedFiles(base: darwin)
+            let store = StateStore(files: files, directory: darwin.root, notifier: SilentNotifier())
+            let syncs = Syncs()
+            let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
+                                server: { .unreachable }, wake: { syncs.add() }, time: { "t\($0)" })
+            try store.update { s in
+                s.rings[serial] = ring { $0.authFailStreak = 2 }
+                s.syncLatch = shown
+            }
+            let clear = try XCTUnwrap(m.lines.first { $0.text == "Ring sync is stopped: \(shown.reason)." }?.action)
+            let direct = StateStore(files: darwin, directory: darwin.root, notifier: SilentNotifier())
+            let replaced = ResultFlag()
+            files.beforeRead(n) {
+                try! direct.clearLatch()
+                try! direct.update { s in
+                    s.syncLatch = later
+                    s.rings[self.serial]!.authFailStreak = 3
+                }
+                replaced.set()
+            }
+            m.perform(clear)
+            guard replaced.isSet else { break }   // past the last read the tap makes
+            XCTAssertEqual(try store.read().syncLatch, later, "read \(n): the latch set since survives")
+            XCTAssertEqual(try store.read().rings[serial]!.authFailStreak, 3, "read \(n)")
+            XCTAssertEqual(syncs.value, 0, "read \(n): nothing cleared, nothing woken")
+            XCTAssertTrue(m.lines.contains { $0.text == "Ring sync is stopped: \(later.reason)." }, "read \(n)")
+            n += 1
+        }
+        XCTAssertGreaterThan(n, 1, "the tap reads the state")
     }
 
     func testRefreshShowsTheServersAnswer() async throws {
@@ -260,3 +304,10 @@ final class UIStatusTests: XCTestCase {
     }
 }
 
+
+extension StatusModel {
+    /// The "Clear the stop" button as the screen draws it now: it carries the latch its line shows.
+    var clearAction: StatusAction? {
+        lines.compactMap(\.action).first { if case .clearLatch = $0 { return true } else { return false } }
+    }
+}

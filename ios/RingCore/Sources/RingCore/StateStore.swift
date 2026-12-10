@@ -304,9 +304,11 @@ public final class StateStore: @unchecked Sendable {
     }
 
     /// The owner clears the sync latch on the page that states its reason; this also zeroes every ring's
-    /// `auth_fail_streak`.
-    public func clearLatch() throws {
+    /// `auth_fail_streak`. With `shown`, the latch that page showed: another one, or none, is left as it is,
+    /// checked in the same update, and `GuardError.notAllowed` is thrown without a write.
+    public func clearLatch(shown: Pause? = nil) throws {
         try change { state in
+            if let shown, state.syncLatch != shown { throw GuardError.notAllowed }
             state.syncLatch = nil
             for serial in state.rings.keys { state.rings[serial]!.authFailStreak = 0 }
         }
@@ -330,11 +332,11 @@ public final class StateStore: @unchecked Sendable {
 
     // MARK: Internals (called with the lock held)
 
-    private func change(_ body: (inout AppState) -> Void) throws {
+    private func change(_ body: (inout AppState) throws -> Void) throws {
         try lock.withLock {
             var state = try load()
             let before = state
-            body(&state)
+            try body(&state)
             if state != before { try commit(state, before: before) }
         }
     }

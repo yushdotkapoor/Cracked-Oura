@@ -320,9 +320,7 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.kind, .stopped)
         XCTAssertEqual(page.step, .p1)
         XCTAssertFalse(page.actions.contains(.startOver), "Start over would reset RING0002's wizard: \(page.actions)")
-        // A Start over tapped anyway (a stale page) changes nothing of the saved ring.
-        let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
-        XCTAssertTrue(w.drive(until: { done.isSet }))
+        // A Start over from an earlier page: testAStaleStartOverLeavesAnotherRingsWizardAlone.
         XCTAssertEqual(w.state.wizard, saved, "the saved ring's wizard is untouched")
         XCTAssertEqual(w.state.wizard?.installState, .refused)
         XCTAssertEqual(w.state.wizard?.installAttempts, 1)
@@ -330,9 +328,8 @@ final class WizardStopTests: XCTestCase {
 
     /// The same through `startOver()`'s own check: a page of RING0001's offered Start over, and the saved
     /// wizard is RING0002's by the time it is tapped. The page is read from the state at each draw (review
-    /// item 8), so a later draw no longer offers it; a change after the tap's page check (another thread,
-    /// between the two reads) is caught by `PairingFlow.startOver(serial:)`'s own update (review item 16). Both
-    /// leave RING0002's alone.
+    /// item 8), so a later draw no longer offers it; the button drawn before the change is caught by
+    /// `PairingFlow.startOver(serial:)`'s own update (review item 16). Both leave RING0002's alone.
     func testAStaleStartOverLeavesAnotherRingsWizardAlone() throws {
         let w = try WizardWorld()
         let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
@@ -342,11 +339,12 @@ final class WizardStopTests: XCTestCase {
             wz.installState = .refused
             wz.installAttempts = 1
         }
-        // Read 1: the tap's page check (still RING0001's, Start over offered). Read 2: Start over's own update.
+        // The button as drawn (RING0001's page); read 1 after it is Start over's own update.
+        let startOver = page.button(.startOver)
         let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
-        w.hooks.beforeRead(2) { try! direct.update { s in other(&s.wizard!) } }
+        w.hooks.beforeRead(1) { try! direct.update { s in other(&s.wizard!) } }
         let runs = w.model.runsStarted
-        let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
+        let done = w.perform(startOver)
         XCTAssertTrue(w.drive(until: { done.isSet }))
         let saved = try XCTUnwrap(w.state.wizard)
         XCTAssertEqual(saved.serial, "RING0002", "the change landed between the two reads")
@@ -364,7 +362,9 @@ final class WizardStopTests: XCTestCase {
         var refusedInTheUpdate = false
         for n in 1 ... 10 {
             let w = try WizardWorld()
-            XCTAssertEqual(w.run(owner: { $0.step == .r2 ? (.no, "") : nil }).actions, [.retry, .startOver])
+            let page = w.run(owner: { $0.step == .r2 ? (.no, "") : nil })
+            XCTAssertEqual(page.actions, [.retry, .startOver])
+            let startOver = page.button(.startOver)   // as drawn, before the change
             let direct = StateStore(files: w.files, directory: w.files.root, notifier: SilentNotifier())
             let swapped = ResultFlag()
             w.hooks.beforeRead(n) {
@@ -376,7 +376,7 @@ final class WizardStopTests: XCTestCase {
                 swapped.set()
             }
             let runs = w.model.runsStarted
-            let done = w.spawn { [model = w.model!] in await model.perform(.startOver) }
+            let done = w.perform(startOver)
             XCTAssertTrue(w.drive(until: { done.isSet }), "read \(n)")
             guard swapped.isSet else { break }   // past the last read the Start over makes
             let saved = try XCTUnwrap(w.state.wizard)
@@ -393,6 +393,64 @@ final class WizardStopTests: XCTestCase {
 
     // MARK: Stale actions
 
+    /// Review item 15, the reviewer's schedule: the page's Clear is drawn for latch A; the status screen clears
+    /// A, and a background drain sets latch B (DrainEngine.swift:772), which the page now shows. The Clear
+    /// drawn for A, tapped late, must leave B (which the owner never saw on that page) and its page alone.
+    func testAClearDrawnForOneLatchLeavesALatchSetSinceAlone() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let page1 = w.run()
+        XCTAssertEqual(page1.actions, [.clearStop, .startOver])
+        let clear = page1.button(.clearStop)
+        try w.store.clearLatch()
+        let later = Pause(reason: "Later independent drain stop", atMs: w.clock.nowMs())
+        try w.store.update { $0.syncLatch = later }
+        let page2 = w.model.page
+        XCTAssertTrue(page2.lines.map(\.text).joined(separator: "\n").contains(later.reason))
+        let done = w.perform(clear)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.state.syncLatch, later, "the latch set since survives")
+        XCTAssertEqual(w.model.page, page2, "and the page still shows it")
+    }
+
+    /// Review item 15, the other buttons: each carries its page's epoch, not the one current when it is
+    /// performed. Page 1's Retry, tapped after another run has put up page 2, starts no run.
+    func testARetryDrawnOnAnEarlierPageStartsNoRun() throws {
+        let w = try WizardWorld()
+        let owner: (WizardPage) -> (WizardPage.Action, String)? = { $0.step == .r2 ? (.no, "") : nil }
+        let page1 = w.run(owner: owner)
+        let retry = page1.button(.retry)
+        XCTAssertNotNil(retry)
+        let page2 = w.run(.retry, owner: owner)
+        XCTAssertEqual(page2.actions, page1.actions)
+        let runs = w.model.runsStarted
+        let done = w.perform(retry)
+        XCTAssertTrue(w.drive(until: { done.isSet }, owner: owner))
+        XCTAssertEqual(w.model.runsStarted, runs, "no run")
+        XCTAssertEqual(w.model.page, page2, "page 2 is unchanged")
+    }
+
+    /// Review item 15, across a run: page 1's Clear is kept while the latch is cleared on the status screen and
+    /// a Start over's run latches again (page 2). Page 1's Clear, tapped late, clears nothing and page 2 stays.
+    func testAClearFromAnEarlierPageLeavesTheNextRunsLatchAlone() throws {
+        let w = try WizardWorld()
+        w.ring.authMode = { _ in .result(0x01) }
+        let page1 = w.run()
+        let first = try XCTUnwrap(w.state.syncLatch)
+        let clear = page1.button(.clearStop)
+        try w.store.clearLatch()
+        w.clock.pass(60_000)
+        w.ring.key = nil   // reset again in the Oura app
+        let page2 = w.run(.startOver)
+        let second = try XCTUnwrap(w.state.syncLatch, "the run latched again")
+        XCTAssertNotEqual(second, first)
+        XCTAssertTrue(page2.actions.contains(.clearStop))
+        let done = w.perform(clear)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        XCTAssertEqual(w.state.syncLatch, second, "nothing cleared")
+        XCTAssertEqual(w.model.page, page2, "page 2 is unchanged")
+    }
+
     /// The reviewer's repro: "Clear the stop" clears the latch, and its thread pauses before it puts up the
     /// page without the latch. Meanwhile the owner taps Start over on the latch page, and that run stops at
     /// R5. The paused Clear then belongs to an outcome no longer shown: it must not put the old R10 page
@@ -404,7 +462,8 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(latched.step, .r10)
         XCTAssertEqual(latched.actions, [.clearStop, .startOver])
         w.modelLog.hold("[pairing] wizard: the stop was cleared")
-        let cleared = offSimulation { [model = w.model!] in await model.perform(.clearStop) }
+        let clear = try XCTUnwrap(latched.button(.clearStop))
+        let cleared = offSimulation { [model = w.model!] in await model.perform(clear) }
         XCTAssertTrue(w.modelLog.waitHeld(), "the Clear never cleared the latch")
         XCTAssertNil(w.state.syncLatch)
         w.ring.connectFails = { _ in true }
@@ -422,9 +481,11 @@ final class WizardStopTests: XCTestCase {
     func testAStaleStartOverDoesNotStartARunOverALaterRunsPage() throws {
         let w = try WizardWorld()
         w.ring.authMode = { _ in .result(0x01) }
-        XCTAssertEqual(w.run().actions, [.clearStop, .startOver])
+        let latched = w.run()
+        XCTAssertEqual(latched.actions, [.clearStop, .startOver])
         w.modelLog.hold("[pairing] wizard: start over")
-        let startedOver = offSimulation { [model = w.model!] in await model.perform(.startOver) }
+        let startOver = try XCTUnwrap(latched.button(.startOver))
+        let startedOver = offSimulation { [model = w.model!] in await model.perform(startOver) }
         XCTAssertTrue(w.modelLog.waitHeld(), "Start over never reached PairingFlow.startOver()")
         w.tap(.clearStop)
         XCTAssertNil(w.state.syncLatch)
@@ -475,7 +536,7 @@ final class WizardStopTests: XCTestCase {
         w.ring.authMode = { _ in .result(0x01) }
         XCTAssertEqual(w.run().actions, [.clearStop, .startOver])
         let status = StatusModel(state: w.store, files: w.files, clock: w.clock, log: w.log, server: { .none }, wake: {})
-        status.perform(.clearLatch)
+        status.perform(try XCTUnwrap(status.clearAction))
         XCTAssertNil(w.state.syncLatch)
         let page = w.model.page
         XCTAssertNil(page.latchReason)

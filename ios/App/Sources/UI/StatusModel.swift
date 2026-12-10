@@ -32,7 +32,9 @@ public struct StatusLine: Equatable, Sendable {
 }
 
 public enum StatusAction: Equatable, Sendable {
-    case clearLatch, tryAgainUploads, resumeSync, retryRejected
+    /// The latch the line showed: the tap clears that one only (review item 15).
+    case clearLatch(Pause)
+    case tryAgainUploads, resumeSync, retryRejected
 
     public var title: String {
         switch self {
@@ -40,6 +42,16 @@ public enum StatusAction: Equatable, Sendable {
         case .tryAgainUploads: return "Try again"
         case .resumeSync: return "Resume"
         case .retryRejected: return "Retry rejected"
+        }
+    }
+
+    /// Its name in the log, without the latch it carries.
+    var name: String {
+        switch self {
+        case .clearLatch: return "clearLatch"
+        case .tryAgainUploads: return "tryAgainUploads"
+        case .resumeSync: return "resumeSync"
+        case .retryRejected: return "retryRejected"
         }
     }
 }
@@ -66,7 +78,7 @@ public enum StatusLines {
     public static func lines(state: AppState, rejected: Int, server: ServerReport?, nowMs: UInt64,
                              time: (UInt64) -> String) -> [StatusLine] {
         var lines: [StatusLine] = []
-        if let latch = state.syncLatch { lines.append(StatusLine(.warning, "Ring sync is stopped: \(latch.reason).", .clearLatch)) }
+        if let latch = state.syncLatch { lines.append(StatusLine(.warning, "Ring sync is stopped: \(latch.reason).", .clearLatch(latch))) }
         if let pause = state.drainPause {
             // The texts of StateStore's notifications; `outbox_full` clears itself, so it has no button.
             lines.append(pause.reason == StateStore.pauseDamaged
@@ -169,13 +181,15 @@ public final class StatusModel: @unchecked Sendable {
         guard lines.contains(where: { $0.action == action }) else { return }
         do {
             switch action {
-            case .clearLatch: try state.clearLatch()
+            case .clearLatch(let shown): try state.clearLatch(shown: shown)
             case .tryAgainUploads: try state.clearUploadPause()
             case .resumeSync: try state.clearDrainPause()
             case .retryRejected: try state.retryRejected()
             }
+        } catch GuardError.notAllowed {
+            return   // a latch set since the line was drawn is not the one it showed: it stays (review item 15)
         } catch {
-            log.note("pairing", "status: the owner's \(action) could not be saved")
+            log.note("pairing", "status: the owner's \(action.name) could not be saved")
             return
         }
         wake()

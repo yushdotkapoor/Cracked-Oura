@@ -60,9 +60,20 @@ public struct WizardPage: Equatable, Sendable {
         case keyGroups([String])
     }
 
+    /// A button, and the page it was built for (review item 15): the model's epoch, the question the page
+    /// asks and the sync latch it showed. `perform` acts on these alone, so a tap acts on the page it was
+    /// drawn on however late it arrives; a button no page of the model's stamped does nothing.
     public struct Button: Equatable, Sendable {
         public let action: Action
         public let title: String
+        fileprivate(set) var epoch: Int?
+        fileprivate(set) var questionId: Int?
+        fileprivate(set) var latch: Pause?
+
+        init(action: Action, title: String) {
+            self.action = action
+            self.title = title
+        }
     }
 
     public var kind: Kind
@@ -93,6 +104,7 @@ public struct WizardPage: Equatable, Sendable {
     }
     public var showsProgress: Bool { kind == .working || kind == .waiting }
     public var actions: [Action] { buttons.map(\.action) }
+    public func button(_ action: Action) -> Button? { buttons.first { $0.action == action } }
 
     static let starting = WizardPage(kind: .working)
 }
@@ -148,9 +160,9 @@ public final class WizardModel: @unchecked Sendable {
     private var retries = 0
     private var retriesEnded: [CheckedContinuation<Void, Never>] = []
     /// Which outcome the page is about: moved on when a run claims, when it ends, and on Done. An owner's
-    /// action keeps the epoch of the page it was tapped on; whatever it would change after a pause (an
-    /// `await`, or its thread descheduled) it drops once the epoch has moved, as a stale answer is dropped
-    /// by its question's id.
+    /// action carries the epoch of the page it was drawn on (its button's); whatever it would change, at
+    /// once or after a pause (an `await`, or its thread descheduled), it drops once the epoch has moved, as a
+    /// stale answer is dropped by its question's id.
     private var epoch = 0
     private var changed: @Sendable () -> Void = {}
     /// Runs this model started (tests).
@@ -182,14 +194,27 @@ public final class WizardModel: @unchecked Sendable {
 
     public var page: WizardPage { page(nowMs: clock.nowMs()) }
 
-    func page(nowMs: UInt64) -> WizardPage { pageAndEpoch(nowMs: nowMs).page }
-
-    private func pageAndEpoch(nowMs: UInt64) -> (page: WizardPage, epoch: Int) {
+    /// The page, its buttons stamped with what it was built from: the epoch, its question and the latch.
+    func page(nowMs: UInt64) -> WizardPage {
         let (running, result, epoch) = lock.withLock { (running, result, epoch) }
-        guard !running else { return (runPage(nowMs: nowMs), epoch) }
-        guard let result else { return (startPage(), epoch) }
-        return (Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: try? state.read(),
-                                 startedOver: result.startedOver), epoch)
+        var page: WizardPage
+        var latch: Pause?
+        if running {
+            page = runPage(nowMs: nowMs)
+        } else if let result {
+            let now = try? state.read()
+            latch = now?.syncLatch
+            page = Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: now,
+                                    startedOver: result.startedOver)
+        } else {
+            page = startPage()
+        }
+        for index in page.buttons.indices {
+            page.buttons[index].epoch = epoch
+            page.buttons[index].questionId = page.questionId
+            page.buttons[index].latch = latch
+        }
+        return page
     }
 
     private func runPage(nowMs: UInt64) -> WizardPage {
@@ -293,14 +318,16 @@ public final class WizardModel: @unchecked Sendable {
 
     // MARK: The owner's taps
 
-    /// A button of `page`. A tap on a button the page no longer has, or an answer to a question that is no
-    /// longer open (`questionId`), does nothing. `text` is what the page's entry holds.
-    public func perform(_ action: WizardPage.Action, questionId: Int? = nil, text: String = "") async {
-        let (now, mine) = pageAndEpoch(nowMs: clock.nowMs())
-        guard now.actions.contains(action), now.questionId == questionId else { return }
-        switch action {
+    /// A button of a page `page` returned, as drawn (review item 15): it acts for that page only. An answer
+    /// to a question no longer open does nothing (the adapter drops it by its id); any other button does
+    /// nothing once its page's epoch has moved on, and a Clear clears only the latch it was drawn with.
+    /// `text` is what the page's entry holds.
+    public func perform(_ button: WizardPage.Button, text: String = "") async {
+        guard let mine = button.epoch else { return }
+        switch button.action {
         case .yes, .no, .submit, .cancel:
-            guard let questionId else { return }
+            guard let questionId = button.questionId else { return }
+            let action = button.action
             let answer: OwnerAnswer = action == .yes ? .yes : action == .no ? .no : action == .submit ? .text(text) : .cancelled
             prompt.answer(questionId, answer)
         case .start:
@@ -311,7 +338,7 @@ public final class WizardModel: @unchecked Sendable {
         case .startOver:
             await startOver(epoch: mine)
         case .clearStop:
-            await clearStop(epoch: mine)
+            await clearStop(epoch: mine, shown: button.latch)
         case .done:
             lock.withLock {
                 guard epoch == mine, !running else { return }
@@ -426,12 +453,15 @@ public final class WizardModel: @unchecked Sendable {
         await start(serial: claim.serial, epoch: mine)
     }
 
-    /// "Clear the stop": `StateStore.clearLatch()`, after which the same outcome's page has no latch, or the
-    /// run of a Start over tapped while the latch was set.
-    private func clearStop(epoch mine: Int) async {
-        guard let done = lock.withLock({ running || epoch != mine ? nil : result }) else { return }
+    /// "Clear the stop": `StateStore.clearLatch(shown:)` for the latch the page showed, after which the same
+    /// outcome's page has no latch, or the run of a Start over tapped while the latch was set. A latch set
+    /// since (a background drain's) is not the one the owner cleared: it stays, and the page shows it.
+    private func clearStop(epoch mine: Int, shown: Pause?) async {
+        guard let shown, let done = lock.withLock({ running || epoch != mine ? nil : result }) else { return }
         do {
-            try state.clearLatch()
+            try state.clearLatch(shown: shown)
+        } catch GuardError.notAllowed {
+            return notify()
         } catch {
             log.note("pairing", "wizard: the stop could not be cleared")
             return
