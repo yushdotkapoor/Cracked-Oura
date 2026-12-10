@@ -923,7 +923,7 @@ render_site() {
 
 INSTALL_TMP=""
 LIVE=()          # what install changes in nginx; $INSTALL_TMP/live/<index> holds each one as it was
-LIVE_SAVED=""    # set from the first change until nginx has reloaded: a failure then puts LIVE back
+LIVE_SAVED=""    # "saved" from the first change, "reload" while nginx reloads, "" once it has: any exit puts LIVE back
 NEW_CONF_DIR=""  # set when NGINX_CONF_DIR did not exist before
 
 # Puts each path of LIVE back as it was, or removes it if it was not there. Returns 1 if a step failed.
@@ -939,13 +939,18 @@ put_back_live() {
     return "$rc"
 }
 
+# Not by exit status: after a signal (Ctrl-C, a dropped SSH session) the EXIT trap can see the 0 of the command
+# before. LIVE_SAVED is set only from the first change until the reload succeeds, so any exit then is a failure.
 install_exit() {
-    local rc=$?
-    if [ "$rc" != 0 ] && [ -n "$LIVE_SAVED" ]; then
-        if put_back_live; then
-            echo "The nginx files are back as they were before this install; nginx was not reloaded." >&2
-        else
+    trap '' INT TERM HUP   # a second signal does not stop the put-back
+    if [ -n "$LIVE_SAVED" ]; then
+        if ! put_back_live; then
             echo "error: the nginx files could not all be put back; fix them (sudo nginx -t) before nginx restarts" >&2
+        elif [ "$LIVE_SAVED" = reload ]; then
+            echo "The nginx files are back as they were before this install, but nginx may already have loaded the" \
+                "new ones: run 'sudo nginx -t && sudo systemctl reload nginx' to load these." >&2
+        else
+            echo "The nginx files are back as they were before this install; nginx was not reloaded." >&2
         fi
     fi
     rm -rf -- "$INSTALL_TMP"
@@ -997,7 +1002,7 @@ cmd_install() {
     for i in "${!LIVE[@]}"; do
         if [ -e "${LIVE[i]}" ] || [ -L "${LIVE[i]}" ]; then cp -a -- "${LIVE[i]}" "$INSTALL_TMP/live/$i"; fi
     done
-    LIVE_SAVED=1
+    LIVE_SAVED=saved
 
     echo "Installing certificates into $NGINX_CONF_DIR..."
     install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
@@ -1011,6 +1016,7 @@ cmd_install() {
     ln -sf "$NGINX_SITE" "$NGINX_LINK"
 
     nginx -t || die "nginx -t refused the new configuration"
+    LIVE_SAVED=reload
     systemctl reload nginx
     LIVE_SAVED=""
 

@@ -2140,10 +2140,12 @@ def _nginx_files(box: Sandbox) -> dict:
 
 
 _PUT_BACK = "The nginx files are back as they were before this install; nginx was not reloaded.\n"
+_PUT_BACK_IN_RELOAD = ("The nginx files are back as they were before this install, but nginx may already have loaded "
+                       "the new ones: run 'sudo nginx -t && sudo systemctl reload nginx' to load these.\n")
 # The call that fails (STUB_FAIL_ON): the first write, the link, nginx -t, the reload.
 _FAILURES = {"1": ("install", _PUT_BACK), "5": ("ln", _PUT_BACK),
              "6": ("nginx", "error: nginx -t refused the new configuration\n" + _PUT_BACK),
-             "7": ("systemctl", _PUT_BACK)}
+             "7": ("systemctl", _PUT_BACK_IN_RELOAD)}
 _CALLS = ["install"] * 4 + ["ln", "nginx", "systemctl"]
 
 
@@ -2175,6 +2177,66 @@ def test_a_first_install_that_fails_leaves_nothing_in_nginx(box, fail_on):
     assert (done.returncode, done.stderr) == (1, _FAILURES[fail_on][1])
     assert len((box.root / "root-commands.log").read_text().splitlines()) == int(fail_on)
     assert _nginx_files(box) == {} and box.tmp_entries() == []
+
+
+def _second_install_stopped(box: Sandbox, sig: int, during: str, **extra: str) -> tuple:
+    """
+    After a good install and a new device, a second install with `during` (nginx or systemctl) waiting, and `sig`
+    sent to its process group once that call has begun. Returns (the files before, exit status, stderr).
+    """
+    assert box.run("new", "add-device", "mac").returncode == 0
+    root = box.fake_root(copying=True)
+    assert box.run("new", "install", PATH=root).returncode == 0
+    before = _nginx_files(box)
+    assert box.run("new", "add-device", "ipad").returncode == 0      # so the second install changes devices.map
+    log = box.root / "root-commands.log"
+    log.unlink()
+    box.stub_path(during, f'echo "{during} $*" >> "{log}"\nexec sleep 30\n')
+    proc = subprocess.Popen([BASH, str(box.script("new")), "install"], env=box.env("new", PATH=root, **extra),
+                            cwd=str(box.root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True, preexec_fn=_default_signals)
+    try:
+        deadline = time.monotonic() + 30
+        while not (log.exists() and any(line.startswith(during) for line in log.read_text().splitlines())):
+            assert proc.poll() is None and time.monotonic() < deadline, proc.communicate()
+            time.sleep(0.05)
+        os.killpg(proc.pid, sig)
+        _, err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail("install did not end after the signal")
+    return before, proc.returncode, err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=["INT", "TERM", "HUP"])
+@pytest.mark.parametrize("during", ["nginx", "systemctl"])
+def test_install_puts_the_nginx_files_back_when_a_signal_stops_it(box, sig, during):
+    """
+    WP-O item 21: a signal to the process group while nginx -t or the reload ran (Ctrl-C, a dropped SSH session)
+    gave the EXIT trap the 0 of `ln`, so the new, untested files stayed live and nothing was said. Now any exit
+    between the first change and a finished reload puts them back, says so, and the status is not 0. In the
+    reload, nginx may have loaded the new files already, and the message says that.
+    """
+    before, status, err = _second_install_stopped(box, sig, during)
+    assert status != 0
+    assert err.splitlines()[-1] + "\n" == (_PUT_BACK if during == "nginx" else _PUT_BACK_IN_RELOAD), err
+    assert _nginx_files(box) == before and box.tmp_entries() == []
+
+
+@pytest.mark.parametrize("second", ["INT", "TERM", "HUP"])
+def test_a_second_signal_does_not_stop_the_put_back(box, second):
+    # WP-O item 21: Ctrl-C pressed again, or the session dropped, while the files are put back. Here the first copy
+    # back sends the signal to the whole process group once it has copied; it survives only as the script does,
+    # by the ignore it inherits.
+    mark = box.root / "second-signal-sent"
+    box.stub_path("cp", f'"{shutil.which("cp")}" "$@" || exit\n'
+                        f'case "$3" in */live/*) if [ ! -e "{mark}" ]; then : > "{mark}"; kill -{second} 0; fi ;; '
+                        'esac\n')
+    before, status, err = _second_install_stopped(box, signal.SIGINT, "nginx")
+    assert mark.exists() and status != 0
+    assert err.splitlines()[-1] + "\n" == _PUT_BACK, err
+    assert _nginx_files(box) == before and box.tmp_entries() == []
 
 
 # --- State files keep their owner, group and mode -------------------------------------------------
