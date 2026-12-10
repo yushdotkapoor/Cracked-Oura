@@ -8,6 +8,7 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class WizardStopTests: XCTestCase {
     /// A28 §3 test 4's phrases: advice no page may give while the flag is true.
     static let advice = ["reset the ring in the Oura app", "set the ring up again", "set up again with the Oura app",
@@ -544,4 +545,4 @@ final class WizardStopTests: XCTestCase {
         XCTAssertEqual(page.actions, [.retry, .startOver])
     }
 }
-
+#endif

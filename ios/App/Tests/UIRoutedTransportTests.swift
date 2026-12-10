@@ -302,6 +302,7 @@ final class UIRoutedTransportTests: XCTestCase {
         XCTAssertEqual(spy.seen, ["connect", "disconnect"])
     }
 
+    #if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
     // MARK: Review item 5: a ring whose serial differs
 
     /// R5's firmware and serial reads, answered by a ring whose serial is another one.
@@ -341,5 +342,5 @@ final class UIRoutedTransportTests: XCTestCase {
         XCTAssertNil(w.driver.starts[0].peripheralId, "the first connect scans")
         XCTAssertNil(w.driver.starts[1].peripheralId, "Retry scans again, it does not connect to the rejected peripheral")
     }
+    #endif
 }
-

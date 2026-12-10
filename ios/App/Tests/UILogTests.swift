@@ -6,6 +6,7 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class UILogTests: XCTestCase {
     static let steps = ["p1", "p2", "p3", "p4", "p5"] + (1 ... 17).map { "r\($0)" } + ["syncWait"]
 
@@ -116,3 +117,4 @@ final class UILogTests: XCTestCase {
         }
     }
 }
+#endif

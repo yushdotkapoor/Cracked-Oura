@@ -8,6 +8,7 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class WizardEngineTests: XCTestCase {
     struct Record: Hashable {
         let ringMs: UInt64
@@ -131,3 +132,4 @@ final class WizardEngineTests: XCTestCase {
         XCTAssertEqual(two.records.filter { $0.tag == 0x60 }.count, 5 + 18, "every data record is in a batch")
     }
 }
+#endif

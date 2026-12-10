@@ -13,8 +13,14 @@ final class UIScriptedPartsTests: XCTestCase {
         XCTAssertEqual(AppPartsChoice.from([]), .live)
         XCTAssertEqual(AppPartsChoice.from(["/path/OuraRing"]), .live)
         XCTAssertEqual(AppPartsChoice.from(["/path/OuraRing", "-scriptedFakesX", "scriptedFakes"]), .live)
+        #if DEBUG
         XCTAssertEqual(AppPartsChoice.from(["/path/OuraRing", "-scriptedFakes"]), .scripted)
+        #else
+        XCTAssertEqual(AppPartsChoice.from(["/path/OuraRing", "-scriptedFakes"]), .live, "a release build ignores it")
+        #endif
     }
+
+    #if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 
     /// The scheme's run: Start with RING0001 on the wizard's screen, the owner's default answers, and the app's
     /// own services and screens over the scripted parts.
@@ -118,6 +124,8 @@ final class UIScriptedPartsTests: XCTestCase {
         XCTAssertTrue(returned.isSet, "the driver's job is still waiting")
         XCTAssertEqual(events.all, [])
     }
+
+    #endif
 
     /// Item 12c: under the argument the live parts (Keychain, Bluetooth, the app's directory) are never made,
     /// whichever of OuraRingApp.init and AppDelegate's launch runs first. Both are UIKit-only and no seam

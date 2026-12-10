@@ -7,6 +7,7 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class WizardPagesTests: XCTestCase {
     static let g1: [PairingStep] = [.p1, .p2, .p3, .p4, .p5, .r1, .r2, .r3, .r4, .r5, .r6, .r7, .r8, .r9, .r10, .r11,
                                     .r12, .r13, .r14, .r15, .r16, .r17]
@@ -246,4 +247,4 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertTrue(w.drive(until: { run.isSet }))
     }
 }
-
+#endif

@@ -5,6 +5,8 @@
 // Every task runs on the SimExecutor and the SimClock, so a run is deterministic and takes no real time.
 // The SimExecutor is a TaskExecutor, which iOS has from 18 (macOS 15); the tests build for iOS 17
 // (ios/project.yml), so it is gated for that, and on an older OS `WizardWorld()` skips its test.
+// The world runs on the DEBUG-only fakes, so it and the tests that use it build in debug builds only
+// (review item 18); `swift build -c release --build-tests -Xswiftc -enable-testing` runs the others.
 
 import Foundation
 import XCTest
@@ -87,6 +89,7 @@ final class HookedFiles: FileStore, @unchecked Sendable {
     func size(_ path: String) throws -> Int { try base.size(path) }
 }
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 // MARK: - The world
 
 /// The app around the wizard's screens: the model, the adapter, the real flow (one per serial, made by the
@@ -276,6 +279,7 @@ final class WizardWorld: @unchecked Sendable {
         }
     }
 }
+#endif
 
 /// The model's log. `hold(line)` stops the next action of the model that notes `line`, on that action's
 /// own thread, until `release()`: a test runs the simulation meanwhile, as if that thread had paused there.

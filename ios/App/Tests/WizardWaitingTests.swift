@@ -8,6 +8,7 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+#if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class WizardWaitingTests: XCTestCase {
     /// Starts a run while a session of another ring runs, and drives it until RingCore shows the waiting page.
     private func waiting(_ w: WizardWorld) -> ResultFlag {
@@ -133,3 +134,4 @@ final class WizardWaitingTests: XCTestCase {
         XCTAssertEqual(w.rechecks, 0)
     }
 }
+#endif
