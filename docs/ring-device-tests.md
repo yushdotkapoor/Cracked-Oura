@@ -356,10 +356,10 @@ How the lines answer the rows:
 
 ### M 8 from the server's raw store
 
-Run the read-only queries of [ring-m-rows.sql](ring-m-rows.sql) once after R16, and again soon
-after the ring's first reboot that kept its buffer (for example after its battery ran flat). On
-the server, in the terminal of [ring-live-setup.md](ring-live-setup.md) (`CRACKED_OURA_DATA_DIR`
-unset):
+Run the read-only queries of [ring-m-rows.sql](ring-m-rows.sql) once after R16, before the next
+background sync (the reset-day check below), and again soon after the ring's first reboot that
+kept its buffer (for example after its battery ran flat). On the server, in the terminal of
+[ring-live-setup.md](ring-live-setup.md) (`CRACKED_OURA_DATA_DIR` unset):
 
 ```sh
 cd ~/Oura
@@ -377,8 +377,9 @@ Send back the file. The rule, read in this order:
 3. **Otherwise, if Q8e has rows: storage or filter order, not sorted.** A reboot inside one envelope
    (below) hides Q8a, Q8a2 and Q8d's tail gap. Decide which from the sync log's `below start`, or
    from Q8a and Q8a2 after a later session.
-4. **Otherwise: filter order.** The audit's drain-4 applies: when a reboot comes soon after
-   another, the new boot's first hours are lost silently.
+4. **Otherwise: filter order,** unless a `fetch:` line of the sync log shows `below start` above 0
+   (below). The audit's drain-4 applies: when a reboot comes soon after another, the new boot's
+   first hours are lost silently.
 
 The rule means something only after a reboot that kept the buffer. Such a reboot shows as a jump
 up in Q8c's `offset_ms` (by about the uptime before the reboot), as `rebase: own clock record
@@ -389,12 +390,15 @@ that logs the clock command and one that does not), the rule named every case's 
 inside one envelope on a storage-order ring is found by step 3 when the ring logs the clock
 command, and reads as filter order when it does not.
 
-The sync log decides only two cases after the reboot. A `fetch:` line with `below start` above 0
-means storage order: a ring that filters by ring_ms never returns a record below the start.
-`descents` above 0 on a line, with `below start` 0 on every line since the reboot, means filter
-order: sorted delivery never descends. Anything else decides nothing. A filtering ring shows
-neither when the old boot holds more than one fetch above the new boot, or when no re-read from 0
-is made. Then the server rule decides, and whenever the two disagree, the server rule wins.
+The sync log decides one case on its own. A `fetch:` line with `below start` above 0 means storage
+order, whatever the server rule shows: a ring that filters by ring_ms never returns a record below
+the start, and Q8a sees only rows a fetch stored (records fetched again are duplicates, and a fetch
+with no new record seals no batch). `descents` above 0 on a line, with `below start` 0 on every
+line since the reboot, means filter order (sorted delivery never descends), or a storage-order ring
+whose kept records all lie below the new boot, which decides nothing for F3 until a later reboot.
+A filtering ring shows neither when the old boot holds more than one fetch above the new boot, or
+when no re-read from 0 is made. Apart from `below start` above 0, the server rule decides, and it
+wins whenever the two disagree.
 
 **The envelope half of M 8.** Q8e lists 0x42 records stored at two ring_ms. A 0x42 holds the
 seconds the phone sent, so it is stored once. Two copies mean a reboot fell inside one envelope and
@@ -402,23 +406,36 @@ its first new record was read as a delta (envelope rule 4): those records were s
 their true ring_ms, and that fetch shows no Q8a rows. So also read Q8a2 and the later sessions. Q8e
 is decisive only on a ring that logs the clock command (M 10).
 
-**The reset-day check, after R16.** Read Q8f's row for R16's session: its last row when the file
-runs before the next sync, and its first row on a server that held no ring uploads before R16. It
-passes only when all four hold:
-- `own_ms` is filled: R16's own 0x42 came back. An empty `own_ms` is not a pass. Either the ring
-  does not log the clock command, or it filters by ring_ms and kept records fill more than one
-  fetch, so its own 0x42 was never delivered.
+**The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
+below depends on it. Run the file after R16 and before the next background sync, about 3 hours
+later. On reset day the server holds only R16's sessions: neither the J build nor the rehearsal
+uploads to it, and a retried R16 adds a row. The check passes only when every Q8f row passes all
+three of these, and the rows together pass the fourth:
+- `own_ms` is filled: that session's own 0x42 came back. An empty `own_ms` is not a pass. Either
+  the ring does not log the clock command, or it filters by ring_ms and kept records fill more than
+  one fetch, so its own 0x42 was never delivered.
 - `above_own` is 0. That 0x42 is the newest record, so records more than 10 minutes above it are
   from an earlier boot.
 - `descents` is 0. A descent is ring_ms falling between two stored records of one batch: the old
   and the new boot in one fetch.
-- `new` is at most 4,096. A freshly reset ring holds only what it wrote since the reset. The design
-  estimates about 40,000 records a day (A1; not measured yet), about 1,700 an hour, so R16 run
-  within two hours of the reset stores fewer than one full fetch of 4,096. If more time passed,
-  allow about 1,700 for each hour since the reset. A kept buffer holds days of records.
+- The rows' `new` add up to at most 4,096. A freshly reset ring holds only what it wrote since the
+  reset. The design estimates about 40,000 records a day (A1; not measured yet), about 1,700 an
+  hour, so R16 run within two hours of the reset stores fewer than one full fetch of 4,096. If more
+  time passed, allow about 1,700 for each hour since the reset. A kept buffer holds days of records.
+
+A retry's row can pass on its own while the first attempt's row fails: the first attempt stored the
+old boot's records, and the retry reads on from there. So read every row.
 
 If any of them fails, the reset may have kept records of the old boot, and F3 and F4 would apply
 from the first day: the next sync is due about 3 hours later, so ask before then. In the sync log
-the same shows as `descents` above 0 on any of R16's `fetch:` lines, or as their `new` adding up
-to more than 4,096. A ring that filters by ring_ms behind more than one fetch of old records shows
-no descents.
+the same shows as `descents` above 0 on any of R16's `fetch:` lines (a retry's included), or as
+their `new` adding up to more than 4,096. A ring that filters by ring_ms behind more than one fetch
+of old records shows no descents.
+
+If no answer has come shortly before the next sync is due, hold syncing: Settings > Bluetooth, off
+(the switch in Control Center is not enough). Leave it off until the answer. While it is off, each
+of the app's connects fails before any command reaches the ring and only moves its next try later
+(1, 5, 15 and 60 minutes, then every 3 hours); nothing is latched, and the ring's key and its
+pairing with the phone stay as they are.
+Once Bluetooth is on again, the app connects at its next try, or at once with **Sync now**. Never
+tap Forget This Device to hold syncing: that removes the phone's pairing with the ring.

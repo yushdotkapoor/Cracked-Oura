@@ -120,9 +120,10 @@ ORDER BY 4, 2, 3;
 SELECT COUNT(*) AS copies, group_concat(r.batch_pk || '@' || r.ring_ms, ' ') AS batch_at_ring_ms
 FROM ring_record r WHERE r.tag = 0x42 GROUP BY r.body HAVING COUNT(*) > 1 ORDER BY MIN(r.id);
 
--- The reset-day check, after R16: did the factory reset keep records of the old boot? Read R16's session (the last
--- row before the next sync). new: the rows it stored; a freshly reset ring holds only the records written since
--- the reset.
+-- The reset-day check, after R16: did the factory reset keep records of the old boot? Run it before the next
+-- background sync: the server then holds only R16's sessions, and a retried R16 adds a row. Every row must pass,
+-- and their new must add up to at most one fetch. new: the rows a session stored; a freshly reset ring holds only
+-- the records written since the reset.
 -- descents: ring_ms falling between consecutive stored rows of one batch (old and new boot delivered in storage
 -- order in one fetch). above_own: rows more than 10 minutes above the session's own 0x42, which is written at the
 -- session's start and so is the newest record; NULL when own_ms is: the own 0x42 never came (a ring that does not
