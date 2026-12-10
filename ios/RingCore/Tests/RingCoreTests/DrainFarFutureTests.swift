@@ -799,6 +799,25 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertEqual(parse.skipped.map(\.tag), [0xd1, 0x8c, 0x46, 0x60, 0x45, 0x61])
     }
 
+    /// The other reading of the same tail: the reference keeps deciseconds as u32, so 0xd1 may lie 2^32 ds above
+    /// its value, which puts 0x8c below it. Then 0xd1 alone is a jump; 0x8c is no jump from the highest so far
+    /// (0xd1, skipped) and is kept with its four deltas, about 12.6 years ahead of 0x7e. Accepted as residual 4: one
+    /// far-future record turns the jump check off for what follows it.
+    func testTheReferenceRing5TailWithAWrapBefore0x8cKeepsItsChain() {
+        let ds: [(UInt8, UInt64)] = [(0x7e, 6_906_620), (0xd1, 2_390_248_269 + (1 << 32)), (0x8c, 3_970_646_416),
+                                     (0x46, 3_970_646_462), (0x60, 3_970_646_516), (0x45, 3_970_646_537), (0x61, 3_970_646_538)]
+        let records = ds.enumerated().map { i, r in
+            SimRing.Stored(ringMs: r.1 * 100, tag: r.0, uid: UInt32(i + 1), body: [UInt8(i + 1), 0, 0, 0])
+        }
+        var parser = EnvelopeParser()
+        for chunk in SimRing.chunks(records, size: 240) { parser.push(chunkPayload: Array(chunk[2...])) }
+        let parse = parser.finish()
+        XCTAssertFalse(parse.damaged)
+        XCTAssertEqual(parse.records.map(\.tag), [0x7e, 0x8c, 0x46, 0x60, 0x45, 0x61])
+        XCTAssertEqual(parse.records.last?.ringMs, 397_064_653_800)
+        XCTAssertEqual(parse.skipped.map(\.tag), [0xd1])
+    }
+
     /// The review's P6: a far-future delta chain stored at the tail comes back in every fetch. No record of it is
     /// sealed, and neither the cursor nor an anchor moves to it.
     func testAStoredFarFutureChainAtTheTailIsNeverSealed() {
