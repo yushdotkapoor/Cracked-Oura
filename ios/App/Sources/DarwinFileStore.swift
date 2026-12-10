@@ -62,12 +62,14 @@ public struct DarwinFileStore: FileStore {
         try protect(self.root, isDirectory: true)
     }
 
+    #if os(iOS)  // on macOS this is the owner's real ~/Library/Application Support/Ring
     /// The store at `Application Support/Ring/` of this app.
     public static func applicationSupport() throws -> DarwinFileStore {
         let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
         return try DarwinFileStore(root: base.appendingPathComponent("Ring", isDirectory: true).path)
     }
+    #endif
 
     // MARK: FileStore
 

@@ -52,8 +52,8 @@ earlier one failed. The script itself works from any directory.
 | step | what it does |
 |---|---|
 | preflight | Records the versions of Xcode, Swift, XcodeGen and macOS. Checks that the tree is clean and whether HEAD is `origin/main` (after a fetch). Only warns. |
-| ringcore-build, ringcore-test | `swift build --build-tests` and `swift test` in `ios/RingCore` |
-| app-build, app-test | The same in `ios/App`. On macOS this compiles the Bluetooth, Keychain and TLS code for the first time. |
+| ringcore-build, ringcore-test | `swift build --build-tests` in `ios/RingCore`, then a check of the test binary (below), then `swift test --skip-build` |
+| app-build, app-test | The same in `ios/App`. On macOS this compiles the TLS code for the first time; the live Keychain, Bluetooth and folder code is iOS-only and first compiles in the xcode-sim steps. |
 | xcodegen | `xcodegen generate` in `ios/` |
 | xcode-settings | The build settings Xcode derives: Swift version, `DEBUG`, deployment target |
 | xcode-sim-release | Builds the `OuraRing` scheme in Release for the iOS Simulator: the app as it ships, without the fakes |
@@ -61,6 +61,20 @@ earlier one failed. The script itself works from any directory.
 | xcode-sim-tests | `build-for-testing`: compiles the app's test bundle for the simulator |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`) |
 | sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
+
+**What the run never touches.** The SwiftPM tests run as you, on your real home folder, so the
+app's live parts are iOS-only: the Keychain store, the PKCS#12 import, Bluetooth, and the app's
+Application Support and Documents folders. On the Mac the tests use in-memory stores, fakes and
+folders under the temporary directory. Before each test run the script lists what the test
+binary links (`nm -u`); if that includes the Keychain (`SecItem…`, `SecPKCS12Import`,
+`SecKeychain…`), Bluetooth, notifications or background tasks, the tests do not run and the step
+fails. So the tests never touch your login Keychain, Bluetooth, notifications, background
+tasks, `UserDefaults` or the network, and write only under the temporary directory (SwiftPM
+itself keeps its usual caches in `~/Library`). The cross-checks run the backend's Python on
+files in the temporary directory; the CLI one gets a scratch `HOME` and `CRACKED_OURA_DATA_DIR`.
+Only `--device` uses your Keychain: Xcode signs with your certificate and may fetch a profile
+from Apple. The simulator builds are unsigned. Besides that, the network is used only by the
+preflight's `git fetch`.
 
 Everything goes to `ios/mac-results/<sha>/`, which is gitignored: one log per step,
 `summary.md` and the screenshot. Send back **only the summary**, in one of two ways:

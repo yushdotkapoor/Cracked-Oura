@@ -172,10 +172,40 @@ else
     info python "skipped: no RINGCORE_PYTHON and no backend/venv (docs/mac-first-build.md)"
 fi
 
-step ringcore-build in_dir "$ios/RingCore" swift build --build-tests
-step ringcore-test in_dir "$ios/RingCore" swift test
-step app-build in_dir "$ios/App" swift build --build-tests
-step app-test in_dir "$ios/App" swift test
+# The tests run as you, on your real home. They run only from a test binary just built that links
+# nothing able to reach your Keychain or ask you for Bluetooth, notifications or background time
+# (the app's live parts are iOS-only: KeychainStore.swift, BundleImport.swift, BLETransport.swift).
+# shellcheck disable=SC2016 # a regex: its $ are literal
+unsafe='_SecItem(Add|CopyMatching|Update|Delete)$|_SecPKCS12Import$|_SecKeychain|_OBJC_CLASS_\$_(CBCentralManager|CBPeripheralManager|UNUserNotificationCenter|BGTaskScheduler)$'
+guarded_test() (
+    cd "$1" || exit 1
+    symbols=$(find .build -path '*.xctest/Contents/MacOS/*' -type f -exec nm -u {} +) || {
+        echo "mac-check: could not list the test binary's symbols (nm); the tests did not run"
+        exit 1
+    }
+    if [ -z "$symbols" ]; then
+        echo "mac-check: no test binary under .build to check; the tests did not run"
+        exit 1
+    fi
+    found=$(printf '%s\n' "$symbols" | grep -E "$unsafe" | sort -u)
+    if [ -n "$found" ]; then
+        echo "mac-check: the test binary links what can reach your Keychain or ask you for a permission:"
+        printf '%s\n' "$found"
+        echo "mac-check: the tests did not run"
+        exit 1
+    fi
+    swift test --skip-build
+)
+if step ringcore-build in_dir "$ios/RingCore" swift build --build-tests; then
+    step ringcore-test guarded_test "$ios/RingCore"
+else
+    skip ringcore-test "its build failed"
+fi
+if step app-build in_dir "$ios/App" swift build --build-tests; then
+    step app-test guarded_test "$ios/App"
+else
+    skip app-test "its build failed"
+fi
 
 # --- c: the Xcode project, and builds for the iOS Simulator without signing.
 

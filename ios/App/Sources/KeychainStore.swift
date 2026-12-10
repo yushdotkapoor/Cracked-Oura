@@ -4,7 +4,7 @@
 // (the default Keychain group).
 //
 // The Security framework is behind `KeychainBackend`, so the store's rules are tested with an in-memory
-// backend; `SecItemBackend` is the thin real one and exists only where Security does.
+// backend; `SecItemBackend` is the thin real one and exists only on iOS.
 
 import RingCore
 
@@ -102,7 +102,7 @@ public struct KeychainStore: KeyStore {
         self.random = random
     }
 
-    #if canImport(Security)
+    #if canImport(Security) && os(iOS)
     /// The store over the real Keychain.
     public init() { self.init(backend: SecItemBackend()) }
     #endif
@@ -154,7 +154,8 @@ public struct KeychainStore: KeyStore {
     }
 }
 
-#if canImport(Security)
+// iOS only: on macOS only `swift test` builds this, as the owner, where it would reach their real Keychain.
+#if canImport(Security) && os(iOS)
 /// The real Keychain. Thin: each method is one Security call.
 public struct SecItemBackend: KeychainBackend {
     public init() {}

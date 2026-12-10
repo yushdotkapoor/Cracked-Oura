@@ -417,7 +417,8 @@ public protocol IdentityKeychain: Sendable {
     func allLabels() throws -> [String]
 }
 
-#if canImport(Security)
+// iOS only: on macOS, SecPKCS12Import and SecItem reach the owner's login Keychain under `swift test`.
+#if canImport(Security) && os(iOS)
 /// `SecPKCS12Import` [M 22]: 3DES/SHA1 PKCS#12 as oura-access.sh writes it.
 public struct SecPKCS12Importer: PKCS12Importing {
     public init() {}
@@ -556,7 +557,7 @@ public protocol KeychainAccountListing: Sendable {
     func accounts(service: String) throws -> [String]
 }
 
-#if canImport(Security)
+#if canImport(Security) && os(iOS)  // as SecIdentityKeychain: never the owner's Keychain on macOS
 /// `SecItemCopyMatching` with `kSecMatchLimitAll`, attributes only (never the data).
 public struct SecItemAccountListing: KeychainAccountListing {
     public init() {}
@@ -949,6 +950,7 @@ public struct BundleFileCleaner: Sendable {
 
     public init(inboxDirectories: [URL]) { self.inboxDirectories = inboxDirectories }
 
+    #if os(iOS)  // the owner's real Documents folder on macOS
     /// `Documents/Inbox` (where "Open in" and AirDrop place a copy) and every `*-Inbox` folder of the
     /// temporary directory (where a document picker places one).
     public static func appDefault() -> BundleFileCleaner {
@@ -961,6 +963,7 @@ public struct BundleFileCleaner: Sendable {
         directories += names.filter { $0.hasSuffix("-Inbox") }.map { temporary.appendingPathComponent($0, isDirectory: true) }
         return BundleFileCleaner(inboxDirectories: directories)
     }
+    #endif
 
     /// Removes the bundle at `url` and every bundle in the inbox folders whose SHA-256 (by `digest`) is
     /// `sha256`. True when no copy of it remains; false when one could not be removed, or a bundle could
@@ -1053,7 +1056,7 @@ public struct BundleHolding: Sendable {
         self.backup = backup
     }
 
-    #if canImport(Darwin)
+    #if os(iOS)  // the owner's real Application Support on macOS
     public static func appDefault() -> BundleHolding? {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return nil }
