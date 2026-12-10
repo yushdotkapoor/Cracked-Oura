@@ -14,6 +14,7 @@ by `clock` with every anchor, built here from clock, layouts and derive only (no
 
 Every value here is invented: no reading comes from a real ring or person.
 """
+import argparse
 import asyncio
 import contextlib
 import json
@@ -28,6 +29,7 @@ import pytest
 
 from conftest import _clear_ring_state, _empty_data_tables
 
+from backend.src import cli
 from backend.src.devtools import synthetic_ring as sr
 from backend.src.ingestion.timezones import TimezoneMap
 from backend.src.ring import clock, db, derive, intervals, layouts, pipeline, store, wire
@@ -1341,6 +1343,30 @@ def test_a_request_written_after_the_last_chunk_survives_the_run(env, monkeypatc
     assert ring.temperature()[0][0] == "2026-02-10 06:00:30.000000"
     assert rows("SELECT COUNT(*) FROM heart_rate WHERE ring_id = ? AND timestamp < ?",
                 (ring.id, "2026-02-10 06:00:00"))[0][0] == 0
+    ring.check()
+
+
+@pytest.mark.parametrize("how", ["cli", "stored"])
+def test_a_request_from_year_one_neither_wedges_decoding_nor_reaches_before_the_ring(env, capsys, how):
+    """Heavy audit server-2: `ring redecode --from 0001-01-01` stored a request before year 1; every run then raised
+    OverflowError before step 6 could clear it, and the CLI raised after its commit. The CLI now asks from no
+    earlier than the ring's authorisation, and a run reads an older request (one an earlier CLI stored) as that."""
+    ring = Ring(WEEKS_CUT)                                              # authorised a day before the cutover
+    ring.upload(weeks_records(WEEKS_CUT + 10 * MIN, WEEKS_CUT + 6 * HOUR), received_ms=WEEKS_CUT + 6 * HOUR + MIN)
+    ring.run()
+    if how == "cli":
+        assert cli._cmd_ring_redecode(argparse.Namespace(serial=None, from_date="0001-01-01")) == 0
+        assert state(ring.id)["redecode_from_ms"] == WEEKS_CUT - DAY
+    else:
+        with tx() as c:
+            store.request_redecode(c, ring.id, -62_135_647_200_000)   # what the CLI stored for 0001-01-01
+    ring.upload(weeks_records(WEEKS_CUT + 6 * HOUR + 10 * MIN, WEEKS_CUT + 12 * HOUR),
+                received_ms=WEEKS_CUT + 12 * HOUR + MIN)
+    report = ring.run()
+    assert report.full and report.dirty_from_ms == WEEKS_CUT - DAY and not report.chunks_failed
+    s = state(ring.id)
+    assert (s["last_error"], s["fail_count"], s["redecode_from_ms"], s["pending"]) == (None, 0, None, 0)
+    assert len(ring.temperature()) == 10
     ring.check()
 
 

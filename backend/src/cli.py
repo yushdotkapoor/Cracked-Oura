@@ -826,26 +826,29 @@ def _cmd_ring_redecode(args: argparse.Namespace) -> int:
         with _ring_transaction(commit=True) as conn:
             serials = [args.serial] if args.serial is not None else store.serials(conn)
             for serial in serials:
-                ring = conn.execute("SELECT id, cutover_utc_ms FROM ring_device WHERE serial = ?", (serial,)).fetchone()
+                ring = conn.execute("SELECT id, cutover_utc_ms, created_at_ms FROM ring_device WHERE serial = ?",
+                                    (serial,)).fetchone()
                 if ring is None:
                     raise _Refused(f"Ring {serial} is not authorised on this server. Nothing was changed.")
-                ring_id, cutover_ms = ring
+                ring_id, cutover_ms, created_ms = ring
                 if conn.execute("SELECT 1 FROM ring_decode_state WHERE ring_id = ?", (ring_id,)).fetchone() is None:
                     skipped.append(serial)  # no batch stored yet: nothing to decode
                     continue
-                # From the given date, else from the ring's start (every batch is stored after registration).
-                x = from_ms if from_ms is not None else cutover_ms
+                # From the given date, else from the ring's start (every batch is stored after registration). Never
+                # from before its authorisation: no start of it is older (D2), so no row is (heavy audit server-2).
+                x = cutover_ms if from_ms is None else max(from_ms, created_ms)
                 store.request_redecode(conn, ring_id, x)  # amendment 14 F-6: lowers the request, counts it
                 store._clear_failed_chunks(conn, ring_id)
-                done.append((serial, x))
+                done.append((serial, x, from_ms is not None and from_ms < created_ms))
     except _Refused as e:
         return _error(str(e))
     except sqlite3.Error as e:
         return _database_error(e)
     if not done and not skipped:
         print("No ring is authorised on this server; nothing to decode.")
-    for serial, x in done:
-        print(f"Ring {serial}: a re-decode from {_when(x)} is requested and its failed chunks are cleared. A "
+    for serial, x, clamped in done:
+        since = " (when it was authorised: none of its readings is older)" if clamped else ""
+        print(f"Ring {serial}: a re-decode from {_when(x)}{since} is requested and its failed chunks are cleared. A "
               "running server starts it within a minute; a stopped one when it starts.")
     for serial in skipped:
         print(f"Ring {serial} has no stored upload yet: there is nothing to decode.")

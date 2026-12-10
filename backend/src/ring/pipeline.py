@@ -22,7 +22,8 @@ The steps of one run, as built here:
    time-zone entries (an entry of a later batch is read by the next run, which sees that batch as new).
 2. T_old = the segment table of the anchors of batches `<= last_batch_pk`, T_new = of all anchors up to B;
    `clock.diff` classes the change as same, local or full.
-3. "Everything" (dirty_from = the earlier of the cutover and Q) when the decoder version differs, Q is set, the
+3. "Everything" (dirty_from = the earlier of the cutover and Q, never before the ring's `created_at_ms`) when the
+   decoder version differs, Q is set, the
    change is full, a new batch brought a time-zone entry earlier than every entry stored before or dated at or
    before the cutover, or the zone data version changed. Otherwise the examined set (records of new batches;
    insert ranges; the batches an append can reach; every 0x76 record on a local change) is dated under both
@@ -370,14 +371,14 @@ class _Run:
         c = self.conn
         c.execute("BEGIN")
         try:
-            ring = c.execute("SELECT serial, cutover_utc_ms FROM ring_device WHERE id = ?", (self.ring_id,)).fetchone()
+            ring = c.execute("SELECT serial, created_at_ms FROM ring_device WHERE id = ?", (self.ring_id,)).fetchone()
             self.interval = intervals.ring_interval(c, self.ring_id)
             cur = c.execute("SELECT * FROM ring_decode_state WHERE ring_id = ?", (self.ring_id,))
             row = cur.fetchone()
             if ring is None or self.interval is None or row is None:
                 return False
             self.state = dict(zip([d[0] for d in cur.description], row))
-            self.serial = ring[0]
+            self.serial, self.created = ring
             self.B = c.execute("SELECT COALESCE(MAX(id), 0) FROM ring_upload_batch WHERE ring_id = ?",
                                (self.ring_id,)).fetchone()[0]
             self.received = dict(c.execute("SELECT id, received_at_ms FROM ring_upload_batch WHERE ring_id = ? "
@@ -548,7 +549,9 @@ class _Run:
         self.counters = {name: self.state[name] for name in _COUNTERS}
         self.redated: Optional[set] = None      # every record may have changed; else the ids whose result changed
         if self.full:
-            self.dirty_from = cutover if self.Q is None else min(cutover, self.Q)
+            # No start precedes the authorisation (D2), so no row does; an older Q (an earlier CLI stored one before
+            # year 1) would overflow the dates of step 5 and wedge every run (heavy audit server-2).
+            self.dirty_from = cutover if self.Q is None else max(min(cutover, self.Q), self.created)
             self._recount()
             return
         self.redated = set()
