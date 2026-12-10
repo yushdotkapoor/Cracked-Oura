@@ -120,7 +120,7 @@ final class BackgroundRaceTests: XCTestCase {
         let wizard = Task { try await transport.connect() }
         await waitUntil("the wizard's new attempt") { driver.starts.count == 2 }
         driver.emit(.ready(peripheralId: id))
-        try await value(of: wizard)
+        try await awaitedValue(of: wizard)
         XCTAssertEqual(transport.current, .taken)
         let before = driver.cancels
         log.resume.signal()
@@ -201,8 +201,8 @@ final class BackgroundRaceTests: XCTestCase {
         }
         XCTAssertEqual(driver.starts.count, 1, "the wizard has not connected before the old one ended")
         log.resume.signal()
-        let result = try await value(of: wizard, "the wizard's connection")
-        try await value(of: responder)
+        let result = try await awaitedValue(of: wizard, "the wizard's connection")
+        try await awaitedValue(of: responder)
         if case .ran(true) = result {} else {
             XCTFail("wizard got \(result); driver starts=\(driver.starts.count); R13 shows this as a tap-Retry error")
         }
@@ -225,7 +225,7 @@ final class BackgroundRaceTests: XCTestCase {
         XCTAssertEqual(transport.waitingForPendingConnects, 1, "and the wizard still waits")
         clock.set(start + 30_000)
         do {
-            try await value(of: wizard)
+            try await awaitedValue(of: wizard)
             XCTFail("the wizard connected while the old link held the central")
         } catch BLEError.busy {}
         XCTAssertEqual(transport.waitingForPendingConnects, 0)
@@ -244,7 +244,7 @@ final class BackgroundRaceTests: XCTestCase {
         }
         wizard.cancel()
         do {
-            try await value(of: wizard)
+            try await awaitedValue(of: wizard)
             XCTFail("connected")
         } catch is CancellationError {}
         XCTAssertEqual(transport.waitingForPendingConnects, 0)
@@ -265,7 +265,7 @@ final class BackgroundRaceTests: XCTestCase {
         await waitUntil("the pending connect to start") { driver.starts.count == 1 }
         let owner = Task { try await transport.connect() }
         do {
-            try await value(of: owner, "the owner's connect")
+            try await awaitedValue(of: owner, "the owner's connect")
             XCTFail("connected")
         } catch BLEError.busy {}
         XCTAssertEqual(transport.waitingForPendingConnects, 0)

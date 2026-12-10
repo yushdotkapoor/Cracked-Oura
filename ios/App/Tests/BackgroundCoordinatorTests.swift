@@ -524,9 +524,10 @@ final class BackgroundCoordinatorTests: XCTestCase {
         coordinator.start()
 
         let mainBusy = DispatchSemaphore(value: 0), freeMain = DispatchSemaphore(value: 0)
+        let holdMain = { _ = freeMain.wait(timeout: .now() + 5) }   // synchronous: Apple's wait is noasync
         Task { @MainActor in
             mainBusy.signal()
-            _ = freeMain.wait(timeout: .now() + 5)
+            holdMain()
         }
         XCTAssertEqual(mainBusy.wait(timeout: .now() + 5), .success)
         w.links.seen("RINGA")
