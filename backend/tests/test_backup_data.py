@@ -988,7 +988,8 @@ def test_a_pki_entry_it_cannot_read_is_refused_with_the_fix(tmp_path, keys, entr
     fix = (f'cd -- {pki} && [ "$(pwd -P)" = {pki} ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) '
            f"-execdir chown -h -- {user}: {{}} +")
     # Item 19: the command is a line of its own, so the owner can copy exactly that line.
-    lines = [f"backup-data: refused: {path} is not owned by or not readable for {user}, so pki/ cannot be backed up."
+    lines = [f"backup-data: refused: {_shell_quoted(str(path))} is not owned by or not readable for {user}, so pki/ "
+             "cannot be backed up."
              " If root owns it (an older oura-access.sh run with sudo), run this line:",
              fix,
              "If anything root owns with more than one link is left after that, stop and look at it; do not chown it."]
@@ -1567,6 +1568,40 @@ def _section(text: str, heading: str) -> str:
     start = text.index(heading)
     ends = [i for i in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if i != -1]
     return text[start:min(ends) if ends else len(text)]
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "fifo"])
+def test_a_pki_name_with_a_newline_adds_no_line_to_the_refusal(tmp_path, keys, kind):
+    """
+    WP-O item 20: the refusal printed the entry's name raw, so one named `x<newline>sudo id #` put `sudo id # ...` on
+    a line of its own above the fix, and pasting the whole message ran it. Printed with %q, as the fix line is, the
+    message keeps its lines (three for an unreadable entry, one for a FIFO), and pasted line by line (as an
+    interactive shell runs a paste) only the fix line calls sudo.
+    """
+    (tmp_path / "root").mkdir()
+    scratch = Scratch(tmp_path / "root", keys)
+    scratch.good_conf()
+    entry = scratch.data / "pki" / "x\nsudo id #"
+    if kind == "fifo":
+        os.mkfifo(entry)
+    else:
+        entry.write_text("not readable\n")
+        entry.chmod(0)
+    try:
+        done = scratch.run()
+    finally:
+        entry.chmod(0o600)
+    assert done.returncode == 2, done.stderr
+    lines = done.stderr.splitlines()
+    why = "is not a regular file or directory" if kind == "fifo" else "is not owned by or not readable"
+    assert len(lines) == (1 if kind == "fifo" else 3), lines
+    assert lines[0].startswith(f"backup-data: refused: {_shell_quoted(str(entry))} {why}")
+    log = tmp_path / "sudo.log"
+    sudo = f'sudo() {{ printf "%s\\n" "$*" >> {shlex.quote(str(log))}; }}; '
+    for line in lines:
+        subprocess.run(["bash", "-c", sudo + line], capture_output=True, cwd="/", env={"PATH": "/usr/bin:/bin"})
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert [call.split()[:4] for call in calls] == ([] if kind == "fifo" else [["find", ".", "-xdev", "-user"]])
 
 
 def test_no_doc_or_hint_suggests_sudo_e():

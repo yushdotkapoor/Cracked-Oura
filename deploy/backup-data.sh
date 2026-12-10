@@ -285,7 +285,9 @@ if [ -L "$PKI_DIR" ]; then
 elif [ -d "$PKI_DIR" ]; then
     lock_pki
     odd=$(find "$PKI_DIR" -mindepth 1 ! -type f ! -type d -print -quit 2>/dev/null) || odd=""
-    [ -z "$odd" ] || refuse "$odd is not a regular file or directory; refusing to archive it."
+    # Names printed with %q, as the fix line is: one with a newline would otherwise put a line of its own (say,
+    # `sudo id #...`) into a message the owner may paste whole.
+    [ -z "$odd" ] || refuse "$(printf %q "$odd") is not a regular file or directory; refusing to archive it."
     bad=$(find "$PKI_DIR" \( ! -user "$(id -u)" -o ! -readable -o \( -type d ! -executable \) \) -print -quit \
         2>/dev/null) || bad=${bad:-$PKI_DIR}
     if [ -n "$bad" ]; then
@@ -299,7 +301,7 @@ elif [ -d "$PKI_DIR" ]; then
         printf -v fix 'cd -- %q && [ "$(pwd -P)" = %q ] && sudo find . -xdev -user 0 \\( -type d -o -links 1 \\) -execdir chown -h -- %q: {} +' \
             "$pki_real" "$pki_real" "$(id -un)"
         # The command on a line of its own, so the owner can copy exactly that line.
-        refuse "$bad is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
+        refuse "$(printf %q "$bad") is not owned by or not readable for $(id -un), so pki/ cannot be backed up." \
             "If root owns it (an older oura-access.sh run with sudo), run this line:"$'\n'"$fix"$'\n'"If anything" \
             "root owns with more than one link is left after that, stop and look at it; do not chown it."
     fi

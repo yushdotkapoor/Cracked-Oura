@@ -2031,30 +2031,43 @@ def test_access_env_takes_a_host_of_at_most_253_characters(box):
             assert done.stderr == f"error: {env} line 1: HOST is longer than 253 characters; refusing to use it\n"
 
 
-def test_a_port_with_leading_zeros_is_read_as_decimal(box):
+@pytest.mark.parametrize("port, backend, decimal, backend_decimal", [("012470", "027419", "12470", "27419"),
+                                                                     ("08", "09", "8", "9")])
+def test_a_port_with_leading_zeros_is_read_as_decimal(box, tmp_path, port, backend, decimal, backend_decimal):
     """
     WP-O item 20: read_settings took PORT=012470 as written, and ufw hands that to iptables, which reads it as
-    octal: 5432 was opened. Read as decimal once, nginx, ufw, add-app and every printed line get 12470.
+    octal: 5432 was opened. Read as decimal once (08 and 09 too, which are no octal number), nginx, ufw, add-app,
+    every printed line and the access.env init writes back get the decimal port; so does a first init's
+    BACKEND_PORT from the environment.
     """
     assert box.run("new", "add-device", "mac").returncode == 0
     box.set_role("live")
-    (box.pki("new") / "access.env").write_text(f"HOST={HOST}\nPORT=012470\nBACKEND_PORT=027419\n")
+    env = box.pki("new") / "access.env"
+    env.write_text(f"HOST={HOST}\nPORT={port}\nBACKEND_PORT={backend}\n")
     log = box.root / "root-commands.log"
     box.fake_root(copying=True)
     root = box.stub_path("ufw", f'echo "ufw $*" >> "{log}"\nif [ "$1" = status ]; then echo "Status: active"; fi\n')
     done = box.run("new", "install", PATH=root)
     assert done.returncode == 0, done.stderr
-    assert "ufw allow 12470/tcp comment Cracked Oura (client certificate required)" in log.read_text().splitlines()
+    assert f"ufw allow {decimal}/tcp comment Cracked Oura (client certificate required)" in log.read_text().splitlines()
     site = (box.nginx_etc / "sites-available" / "cracked-oura").read_text()
-    assert site.count("listen 12470 ssl") == 2 and "proxy_pass http://127.0.0.1:27419;" in site
-    assert "Allowing TCP 12470 through ufw...\n" in done.stdout and f"open https://{HOST}:12470 " in done.stdout
+    assert site.count(f"listen {decimal} ssl") == 2 and f"proxy_pass http://127.0.0.1:{backend_decimal};" in site
+    assert f"Writing {box.nginx_etc}/sites-available/cracked-oura (port {decimal})...\n" in done.stdout
+    assert f"Allowing TCP {decimal} through ufw...\n" in done.stdout
+    assert f"open https://{HOST}:{decimal} on a device" in done.stdout
     listed = box.run("new", "list")
-    assert listed.stdout.startswith(f"Address: https://{HOST}:12470  (backend 127.0.0.1:27419)\n")
+    assert listed.stdout.startswith(f"Address: https://{HOST}:{decimal}  (backend 127.0.0.1:{backend_decimal})\n")
     assert box.run("new", "add-app", "test1").returncode == 0
     urls = [c["argv"][c["argv"].index("--url") + 1] for c in box.cli_calls() if "--url" in c["argv"]]
-    assert urls == [f"https://{HOST}:12470"]
-    for text in (done.stdout, site, log.read_text(), listed.stdout):
-        assert "012470" not in text and "027419" not in text
+    assert urls == [f"https://{HOST}:{decimal}"]
+    assert box.run("new", "init", HOST).returncode == 0
+    assert env.read_text() == f"HOST={HOST}\nPORT={decimal}\nBACKEND_PORT={backend_decimal}\n"
+    box.stub_path("openssl-that-makes-nothing", "exit 0\n")
+    fresh = tmp_path / "fresh-pki"
+    first = box.run("new", "init", HOST, PORT, BACKEND_PORT=backend, CRACKED_OURA_PKI_DIR=str(fresh),
+                    OPENSSL=str(box.stubbin / "openssl-that-makes-nothing"))
+    assert first.returncode == 0, first.stderr
+    assert (fresh / "access.env").read_text() == f"HOST={HOST}\nPORT={PORT}\nBACKEND_PORT={backend_decimal}\n"
 
 
 def test_install_refuses_a_pki_directory_root_owns(box):
@@ -2126,14 +2139,20 @@ def _nginx_files(box: Sandbox) -> dict:
             for path in paths if os.path.lexists(path) for st in [path.lstat()]}
 
 
-_PUT_BACK = ("error: nginx -t refused the new configuration\n"
-             "The nginx files are back as they were before this install; nginx was not reloaded.\n")
+_PUT_BACK = "The nginx files are back as they were before this install; nginx was not reloaded.\n"
+# The call that fails (STUB_FAIL_ON): the first write, the link, nginx -t, the reload.
+_FAILURES = {"1": ("install", _PUT_BACK), "5": ("ln", _PUT_BACK),
+             "6": ("nginx", "error: nginx -t refused the new configuration\n" + _PUT_BACK),
+             "7": ("systemctl", _PUT_BACK)}
+_CALLS = ["install"] * 4 + ["ln", "nginx", "systemctl"]
 
 
-def test_install_puts_the_nginx_files_back_when_nginx_refuses_the_new_ones(box):
+@pytest.mark.parametrize("fail_on", list(_FAILURES), ids=[call for call, _ in _FAILURES.values()])
+def test_install_puts_the_nginx_files_back_when_it_fails(box, fail_on):
     """
-    WP-O item 20: install writes the live files before `nginx -t` can test them. When it refuses them, they are put
-    back exactly, and nginx is not reloaded: a configuration nginx refuses would stop every site at its next start.
+    WP-O item 20: install writes the live files before `nginx -t` can test them. On any failure from the first
+    write until nginx has reloaded, they are put back exactly: a configuration nginx refuses would stop every site at
+    its next start.
     """
     assert box.run("new", "add-device", "mac").returncode == 0
     root = box.fake_root(copying=True)
@@ -2143,17 +2162,18 @@ def test_install_puts_the_nginx_files_back_when_nginx_refuses_the_new_ones(box):
     assert box.run("new", "add-device", "ipad").returncode == 0      # so the second install changes devices.map
     log = box.root / "root-commands.log"
     log.unlink()
-    done = box.run("new", "install", PATH=root, STUB_FAIL_ON="6")
-    assert (done.returncode, done.stderr) == (1, _PUT_BACK)
-    assert [line.split()[0] for line in log.read_text().splitlines()] == ["install"] * 4 + ["ln", "nginx"]
+    done = box.run("new", "install", PATH=root, STUB_FAIL_ON=fail_on)
+    assert (done.returncode, done.stderr) == (1, _FAILURES[fail_on][1])
+    assert [line.split()[0] for line in log.read_text().splitlines()] == _CALLS[:int(fail_on)]
     assert _nginx_files(box) == before and box.tmp_entries() == []
 
 
-def test_a_first_install_nginx_refuses_leaves_nothing_in_nginx(box):
+@pytest.mark.parametrize("fail_on", list(_FAILURES), ids=[call for call, _ in _FAILURES.values()])
+def test_a_first_install_that_fails_leaves_nothing_in_nginx(box, fail_on):
     assert box.run("new", "add-device", "mac").returncode == 0
-    done = box.run("new", "install", PATH=box.fake_root(copying=True), STUB_FAIL_ON="6")
-    assert (done.returncode, done.stderr) == (1, _PUT_BACK)
-    assert len((box.root / "root-commands.log").read_text().splitlines()) == 6
+    done = box.run("new", "install", PATH=box.fake_root(copying=True), STUB_FAIL_ON=fail_on)
+    assert (done.returncode, done.stderr) == (1, _FAILURES[fail_on][1])
+    assert len((box.root / "root-commands.log").read_text().splitlines()) == int(fail_on)
     assert _nginx_files(box) == {} and box.tmp_entries() == []
 
 

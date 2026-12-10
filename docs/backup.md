@@ -359,9 +359,9 @@ backend.src.cli`, run from the checkout. The step numbers are those of
      which the readings show. The date where the baselines switch from Oura's readings to the ring's
      moves with the start.
   4. If it refuses with `The start would be before the newest reading imported from Oura.`, the message
-     goes on with that reading's time and the earliest start after it, with the ring's UTC offset, for
-     example `The earliest start after it, in the ring's time zone, is 2027-01-15T07:40:13-05:00`. Run
-     step 3 again with that time: `'2027-01-15T07:40:13-05:00'`. Don't add `--allow-overlap`.
+     goes on with that reading's time and a start after it, with the ring's UTC offset, for example
+     `A start after it, in the ring's time zone, is 2027-01-15T07:40:13-05:00`. Run step 3 again with
+     that time: `'2027-01-15T07:40:13-05:00'`. Don't add `--allow-overlap`.
 
   `cli ring status` then keeps saying `The key is not yet proven on the ring.`: the app reports that
   proof only once, during the wizard. That line changes nothing else. If `start` already shows the

@@ -243,20 +243,22 @@ def _before_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinf
     return newest if newest is not None and _to_local(changes, utc_ms) < newest else None
 
 
-def _start_after_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinfo]],
-                        newest: datetime) -> Optional[datetime]:
+def _start_after_export(conn: sqlite3.Connection, changes: List[Tuple[datetime, tzinfo]], newest: datetime,
+                        now_ms: int) -> Optional[datetime]:
     """
     A start `_before_export` lets through, as an aware time in the ring's zone there, or None: `newest` up to the
     whole second, read in each zone of the ring's log with the offset from before a change (fold 0: in a DST gap
     the instant after the gap, in a repeated hour its first occurrence, whose local time is already past the
-    reading's), and the earliest of those the check takes.
+    reading's), and the earliest of those the check takes that is not after `now_ms` (set_cutover's in_future
+    rule). Not always the earliest start the check takes: with a zone change between them, a time no zone's
+    reading of `newest` gives can pass too.
     """
     local = newest.replace(microsecond=0)
     if local < newest:
         local += timedelta(seconds=1)
     zones = [zone for _, zone in changes] or [timezone.utc]
     for utc_ms in sorted({(local.replace(tzinfo=zone) - _EPOCH) // _ONE_MS for zone in zones}):
-        if _before_export(conn, changes, utc_ms) is None:
+        if utc_ms <= now_ms and _before_export(conn, changes, utc_ms) is None:
             ring_local = _to_local(changes, utc_ms)
             return ring_local.replace(tzinfo=timezone(ring_local - _utc(utc_ms).replace(tzinfo=None)))
     return None
@@ -488,7 +490,7 @@ def set_cutover(conn: sqlite3.Connection, serial: str, new_utc_ms: int, now_ms: 
     newest = None if allow_overlap else _before_export(conn, changes, new_utc_ms)
     if newest is not None:
         raise IntervalError("before_export_rows", newest_export=newest,
-                            suggested_start=_start_after_export(conn, changes, newest))
+                            suggested_start=_start_after_export(conn, changes, newest, now_ms))
 
     conn.execute("UPDATE ring_device SET cutover_utc_ms = ?, cutover_at = ?, cutover_clamped_from_ms = NULL "
                  "WHERE id = ?", (new_utc_ms, sql_datetime(new_local), ring_id))

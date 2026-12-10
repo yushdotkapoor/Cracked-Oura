@@ -354,6 +354,7 @@ cmd_init() {
     local backend_port=${BACKEND_PORT:-27419}
     [[ $backend_port =~ ^[0-9]+$ ]] && [ "$backend_port" -ge 1 ] && [ "$backend_port" -le 65535 ] \
         || die "invalid BACKEND_PORT: $backend_port"
+    backend_port=$((10#$backend_port))   # decimal, as read_settings reads it
 
     if [ ! -f "$PKI_DIR/ca.key" ]; then
         echo "Creating the private CA (limited to $host)..."
