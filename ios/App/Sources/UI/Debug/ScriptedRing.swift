@@ -203,13 +203,15 @@ final class UIRing: RingTransport, @unchecked Sendable {
     }
 
     func connect() async throws {
-        let n: Int = lock.withLock {
+        let (n, started): (Int, Int) = lock.withLock {
             connectCalls += 1
-            return connectCalls
+            return (connectCalls, generation)
         }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in clock.schedule(afterMs: connectMs) { c.resume() } }
         if connectFails(n) { throw Gone() }
-        lock.withLock {
+        try lock.withLock {
+            // A drop while it was pending (the driver's cancel) ended it: it stays ended (review item 17).
+            guard generation == started else { throw Gone() }
             generation += 1
             let (stream, continuation) = AsyncStream<[UInt8]>.makeStream()
             self.stream = stream

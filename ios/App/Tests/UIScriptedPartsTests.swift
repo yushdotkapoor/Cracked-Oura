@@ -95,6 +95,30 @@ final class UIScriptedPartsTests: XCTestCase {
         await running.value
     }
 
+    /// Review item 17: the central cancels while the fake connect is pending. Past the connect's 100 ms the
+    /// ring is not connected again, the cancelled attempt gets no event, and the driver's job has returned:
+    /// nothing is left waiting for notifications.
+    func testACancelledConnectStaysCancelled() throws {
+        guard SimExecutor.isAvailable else { throw XCTSkip("the simulation needs TaskExecutor (iOS 18, macOS 15)") }
+        let executor = SimExecutor(), clock = SimClock(nowMs: WizardWorld.start)
+        let ring = UIRing(clock: clock, serial: ScriptedFakes.serial)
+        let returned = ResultFlag()
+        let driver = ScriptedRingDriver(ring: ring, run: { body in executor.start { await body(); returned.set() } })
+        let events = CallList()
+        driver.setHandler { attempt, event in events.add("\(attempt) \(event)") }
+        driver.start(attempt: 1, peripheralId: nil)
+        executor.runUntilIdle()
+        XCTAssertFalse(ring.connected, "the connect is pending")
+        XCTAssertFalse(returned.isSet)
+        driver.cancel()
+        let deadline = clock.nowMs() + 10 * ring.connectMs
+        while clock.advance(upTo: deadline) { executor.runUntilIdle() }
+        executor.runUntilIdle()
+        XCTAssertFalse(ring.connected, "the cancelled connect connected the ring")
+        XCTAssertTrue(returned.isSet, "the driver's job is still waiting")
+        XCTAssertEqual(events.all, [])
+    }
+
     /// Item 12c: under the argument the live parts (Keychain, Bluetooth, the app's directory) are never made,
     /// whichever of OuraRingApp.init and AppDelegate's launch runs first. Both are UIKit-only and no seam
     /// reaches them on Linux, so this reads their sources; `from` and the first-caller-wins `shared` have
