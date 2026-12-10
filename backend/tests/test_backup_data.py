@@ -44,6 +44,18 @@ DB_NAME = "oura_database.db"
 LISTED_FILES = (
     "ring_keys.json", "ring_devices.json", "auth.json", "instance_role", "oura_config.json", "oura_dashboard.json",
 )
+# The remote-access CA and device files oura-access.sh keeps in <data dir>/pki (audit m-D7): made-up stand-ins.
+PKI_DIRS = ("pki", "pki/devices", "pki/devices/revoked")
+PKI_FILES = {
+    "pki/access.env": b"HOST=home.example.invalid\nPORT=27443\nBACKEND_PORT=27419\n",
+    "pki/ca.key": b"-----BEGIN PRIVATE KEY-----\nWPB-TEST-CA-KEY\n-----END PRIVATE KEY-----\n",
+    "pki/ca.crt": b"-----BEGIN CERTIFICATE-----\nWPB-TEST-CA\n-----END CERTIFICATE-----\n",
+    "pki/ca.srl": b"01\n",
+    "pki/devices.map": b"ab" * 20 + b" 1; # iphone\n",
+    "pki/state.lock": b"",
+    "pki/devices/iphone.p12": b"WPB-TEST-P12",
+    "pki/devices/iphone.password": b"ABCD-EFGH-JKLM-NPQR\n",
+}
 ARCHIVE_RE = re.compile(r"^cracked-oura-\d{8}T\d{6}Z\.tar\.gpg$")
 MARKER = "WPB-PLAINTEXT-MARKER-5f3a9c"
 # The shared key vector of design v3 C: this key's fingerprint is bdf60c75ce75c838.
@@ -159,7 +171,9 @@ def _make_data_dir(data: Path) -> None:
     _write(data / "instance_role", b"scratch\n")
     _write(data / "oura_config.json", b'{"schedule_time": "11:00"}')
     _write(data / "oura_dashboard.json", b'{"dashboard": {"dashboards": [{"id": "mine"}]}}')
-    for name, content in EXCLUDED_FILES.items():
+    for name in PKI_DIRS:
+        (data / name).mkdir(mode=0o700)
+    for name, content in {**PKI_FILES, **EXCLUDED_FILES}.items():
         _write(data / name, content)
 
 
@@ -230,10 +244,11 @@ class Scratch:
                 if not inside or not resolved.is_relative_to(os.path.realpath("/tmp")):
                     raise RuntimeError(f"refusing to run with {name}={env[name]}: not a scratch path under /tmp")
 
-    def run(self, *args: str, env: Optional[Dict[str, str]] = None, script: Path = SCRIPT):
+    def run(self, *args: str, env: Optional[Dict[str, str]] = None, script: Path = SCRIPT, timeout: float = 600):
         env = env if env is not None else self.env()
         self.check_env(env)
-        return subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=600, cwd=self.root)
+        return subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=timeout,
+                              cwd=self.root)
 
     def archives(self, dest: Optional[Path] = None) -> List[Path]:
         return sorted((dest or self.dest).iterdir())
@@ -263,7 +278,7 @@ def _restore(keys: Keys, archive: Path, into: Path) -> List[str]:
     into.mkdir(mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(plain.stdout), mode="r:") as tar:
         members = tar.getmembers()
-        assert all(member.isfile() for member in members)
+        assert all(member.isfile() or member.isdir() for member in members)
         tar.extractall(into, filter="data")
     return [member.name for member in members]
 
@@ -304,24 +319,30 @@ def test_round_trip_restores_the_database_and_the_listed_files_only(scratch, key
 
     status_path = scratch.data / "backup_status.json"
     status = json.loads(status_path.read_text())
-    assert set(status) == {"last_ok_at_ms", "archive"}
+    assert set(status) == {"last_ok_at_ms", "archive", "dest_same_filesystem"}
     assert status["archive"] == archive.name
+    # DEST and the data directory are both under tmp_path: one filesystem (K 10 asks for another disk).
+    assert status["dest_same_filesystem"] is True
+    assert "same filesystem as the data directory" in result.stderr
     assert isinstance(status["last_ok_at_ms"], int) and before_ms <= status["last_ok_at_ms"] <= after_ms
     assert _mode(status_path) == 0o600
 
     # Only ciphertext left the data directory, and the server cannot read it back.
     raw = archive.read_bytes()
     assert MARKER.encode() not in raw and b"SQLite format 3" not in raw and TEST_KEY_HEX.encode() not in raw
+    assert b"WPB-TEST-CA-KEY" not in raw
     assert _gpg(keys.server, "--decrypt", str(archive), check=False).returncode != 0
 
     restored = scratch.root / "restore"
     names = _restore(keys, archive, restored)
-    assert sorted(names) == sorted([DB_NAME, *LISTED_FILES])
+    assert sorted(names) == sorted([DB_NAME, *LISTED_FILES, *PKI_DIRS, *PKI_FILES])
     assert _integrity(restored / DB_NAME) == "ok"
     assert _rows(restored / DB_NAME) == _rows(scratch.data / DB_NAME)
     assert len(_rows(restored / DB_NAME)) == 3000
-    for name in LISTED_FILES:
+    for name in (*LISTED_FILES, *PKI_FILES):
         assert (restored / name).read_bytes() == (scratch.data / name).read_bytes(), name
+    for name in PKI_FILES:
+        assert _mode(restored / name) == 0o600, name
     key_hex = json.loads((restored / "ring_keys.json").read_text())["rings"]["TESTSERIAL1"]["key_hex"]
     assert hashlib.sha256(bytes.fromhex(key_hex)).hexdigest()[:16] == TEST_KEY_FINGERPRINT
 
@@ -401,6 +422,54 @@ def test_snapshot_waits_for_a_write_lock_instead_of_failing(scratch, keys):
     assert len(_rows(restored / DB_NAME, "note = 'held'")) == 1
 
 
+def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
+    """
+    Audit server-data-safety-1: `sqlite3 .backup` copies 100 pages per step and starts over whenever another
+    connection commits, so under steady ring writes it never ended. 120,000 pages of 512 bytes take about 0.2 s
+    to copy, longer than the gap between two commits.
+    """
+    db = scratch.data / DB_NAME
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("PRAGMA page_size=512")
+    con.execute("VACUUM")
+    con.execute("CREATE TABLE filler (id INTEGER PRIMARY KEY, pad BLOB)")
+    con.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120000) "
+                "INSERT INTO filler (pad) SELECT zeroblob(400) FROM n")
+    con.close()
+    stop = threading.Event()
+    commits: List[float] = []
+
+    def write() -> None:
+        writer = sqlite3.connect(db, isolation_level=None, timeout=30)
+        try:
+            while not stop.is_set():
+                writer.execute("INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-04T00:00:00', 64, 'w')")
+                commits.append(time.monotonic())
+                time.sleep(0.1)
+        finally:
+            writer.close()
+
+    thread = threading.Thread(target=write)
+    thread.start()
+    scratch.good_conf()
+    try:
+        started = time.monotonic()
+        result = scratch.run(timeout=120)
+        finished = time.monotonic()
+    except subprocess.TimeoutExpired:
+        pytest.fail("the snapshot did not finish within 120 s while a writer committed every 100 ms")
+    finally:
+        stop.set()
+        thread.join(30)
+    assert result.returncode == 0, result.stderr
+    assert sum(started <= at <= finished for at in commits) >= 3  # the writer kept committing during the run
+    restored = scratch.root / "restore"
+    _restore(keys, scratch.archives()[0], restored)
+    assert _integrity(restored / DB_NAME) == "ok"
+    assert len(_rows(restored / DB_NAME, "note = 'w'")) >= 1
+    assert len(_rows(restored / DB_NAME, "note LIKE 'WPB%'")) == 3000
+
+
 def test_default_destination_is_created_0700_under_home(scratch, keys):
     scratch.conf(f"RECIPIENT={keys.fpr}\n")
     result = scratch.run()
@@ -436,7 +505,33 @@ def test_fingerprint_may_be_written_as_gpg_prints_it(scratch, keys, recipient):
     assert len(scratch.archives()) == 1
 
 
+def test_a_dest_on_another_filesystem_gets_no_warning(scratch, keys):
+    if not os.path.isdir("/dev/shm"):
+        pytest.skip("needs /dev/shm")
+    dest = Path(tempfile.mkdtemp(prefix="wpb-test-dest-", dir="/dev/shm"))
+    try:
+        if os.stat(dest).st_dev == os.stat(scratch.data).st_dev:
+            pytest.skip("/dev/shm is on the same filesystem as /tmp here")
+        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={dest}\n")
+        check = scratch.run("--check")
+        result = scratch.run()
+        status = json.loads((scratch.data / "backup_status.json").read_text())
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+    assert check.returncode == 0 and "same filesystem" not in check.stderr, check
+    assert result.returncode == 0 and "same filesystem" not in result.stderr, result.stderr
+    assert status["dest_same_filesystem"] is False
+
+
+def test_check_warns_when_dest_is_on_the_data_filesystem(scratch, keys):
+    scratch.good_conf()  # DEST does not exist yet: its nearest existing parent is judged
+    result = scratch.run("--check")
+    assert result.returncode == 0, result.stderr
+    assert f"DEST ({scratch.dest}) is on the same filesystem as the data directory" in result.stderr
+
+
 def test_missing_listed_files_are_skipped(scratch, keys):
+    shutil.rmtree(scratch.data / "pki")
     for name in LISTED_FILES:
         (scratch.data / name).unlink()
     scratch.good_conf()
@@ -640,7 +735,7 @@ def test_keep_defaults_to_30(scratch, keys):
 
 
 @pytest.mark.parametrize("line, kept", [("", 30), ("KEEP=\n", 30), ("KEEP=''\n", 30), ("KEEP=007\n", 7),
-                                        ("KEEP=999999\n", 999999)])
+                                        ("KEEP=999999\n", 999999), ("KEEP=0999999\n", 999999)])
 def test_keep_values_that_are_accepted(scratch, keys, line, kept):
     """An empty KEEP means the default; 999999 is the largest accepted (1000000 is refused, see the refusals)."""
     scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\n{line}")
@@ -764,6 +859,7 @@ def _refusal_cases():
         "KEEP not a number": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=ten\n"), "KEEP"),
         "KEEP fraction": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1.5\n"), "KEEP"),
         "KEEP too large": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=1000000\n"), "KEEP"),
+        "KEEP zeros": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nKEEP=0000000\n"), "KEEP"),
         "setting twice": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\nRECIPIENT={s.keys.fpr}\n"), "set twice"),
         "not NAME=value": (lambda s: s.conf(f"RECIPIENT {s.keys.fpr}\n"), "expected NAME=value"),
         "conf writable by others": (lambda s: s.conf(f"RECIPIENT={s.keys.fpr}\n", 0o620), "writable by other users"),
@@ -857,6 +953,27 @@ def test_refuses_a_data_directory_path_with_a_newline(scratch, keys, name, via_l
     before = _tree(scratch.root)
     result = scratch.run(env=scratch.env(CRACKED_OURA_DATA_DIR=str(given)))
     assert result.returncode == 2 and "newline" in result.stderr, (result.returncode, result.stderr)
+    assert _tree(scratch.root) == before
+
+
+@pytest.mark.parametrize("case", ["HOME ends in a newline", "DEST links to a name ending in a newline"])
+def test_refuses_a_home_or_dest_with_a_newline(scratch, keys, case):
+    """Audit gap-g5-3: command substitution dropped the newline, so the archive went to another directory."""
+    env = scratch.env()
+    if case == "HOME ends in a newline":
+        home = scratch.root / "home\n"
+        home.mkdir(mode=0o700)
+        env = scratch.env(HOME=str(home))
+        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST=~/bk\n")
+    else:
+        (scratch.root / "target\n").mkdir(mode=0o700)
+        (scratch.root / "target").mkdir(mode=0o700)
+        (scratch.root / "link").symlink_to(scratch.root / "target\n")
+        scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.root / 'link'}\n")
+    before = _tree(scratch.root)
+    for args in (("--check",), ()):
+        result = scratch.run(*args, env=env)
+        assert result.returncode == 2 and "newline" in result.stderr, (result.returncode, result.stderr)
     assert _tree(scratch.root) == before
 
 
@@ -994,8 +1111,21 @@ def _symlinked_listed_file(s: Scratch) -> None:
     (s.data / "auth.json").symlink_to(s.data / "oura_config.json")
 
 
+def _symlinked_pki(s: Scratch) -> None:
+    shutil.move(s.data / "pki", s.root / "pki-elsewhere")
+    (s.data / "pki").symlink_to(s.root / "pki-elsewhere")
+
+
+def _symlink_in_pki(s: Scratch) -> None:
+    (s.data / "pki" / "devices" / "stray.p12").symlink_to(s.data / "auth.json")
+
+
+def _fifo_in_pki(s: Scratch) -> None:
+    os.mkfifo(s.data / "pki" / "devices" / "stray", 0o600)
+
+
 def _corrupt_last_page(s: Scratch) -> None:
-    """Zeroes the page-type byte of the database's last page: `.backup` copies it, quick_check rejects it."""
+    """Zeroes the page-type byte of the database's last page: VACUUM INTO and quick_check both reject it."""
     db = s.data / DB_NAME
     data = bytearray(db.read_bytes())
     page_size = int.from_bytes(data[16:18], "big") or 65536
@@ -1016,24 +1146,50 @@ def _failing_status_write(s: Scratch) -> Dict[str, str]:
     return _stub(s, "mktemp", 'case "$*" in *.backup_status.json.*) exit 1 ;; esac\n')
 
 
-def _corrupt_index_page(s: Scratch) -> None:
-    """An index built after the rows ends the file, so the damaged page is an index page: sqlite3 exits 0
-    and lists the problem instead of failing."""
+def _add_index(s: Scratch) -> None:
+    """An index built after the rows ends the file, so its last page is an index page."""
     con = sqlite3.connect(s.data / DB_NAME)
     con.execute("CREATE INDEX heart_rate_note ON heart_rate (note)")
     con.commit()
     con.close()
+
+
+def _corrupt_index_page(s: Scratch) -> None:
+    _add_index(s)
     _corrupt_last_page(s)
 
 
+def _damaged_snapshot(s: Scratch) -> Dict[str, str]:
+    """
+    VACUUM INTO succeeds and its output's last page is then damaged as in _corrupt_last_page: only the
+    quick_check of the snapshot can catch that (VACUUM INTO itself refuses a damaged source).
+    """
+    return _stub(s, "sqlite3", 'case "$*" in *"VACUUM INTO"*) "$REAL" "$@" || exit $?\n'
+                 '  ps=$(od -An -tu1 -j16 -N2 oura_database.db | awk \'{ print $1 * 256 + $2 }\')\n'
+                 '  printf "\\000" | dd of=oura_database.db bs=1 conv=notrunc 2>/dev/null \\\n'
+                 '    seek=$(( $(stat -c %s oura_database.db) - ps ))\n'
+                 '  exit 0 ;; esac\n')
+
+
+def _damaged_snapshot_index_page(s: Scratch) -> Dict[str, str]:
+    """The damaged page is an index page: sqlite3 exits 0 and lists the problem instead of failing."""
+    _add_index(s)
+    return _damaged_snapshot(s)
+
+
 FAILURE_CASES = {
-    "snapshot fails quick_check (table page)": (_corrupt_last_page, "failed SQLite's quick_check"),
-    "snapshot fails quick_check (index page)": (_corrupt_index_page, "failed SQLite's quick_check"),
+    "damaged database (table page)": (_corrupt_last_page, "SQLite snapshot"),
+    "damaged database (index page)": (_corrupt_index_page, "SQLite snapshot"),
+    "snapshot fails quick_check (table page)": (_damaged_snapshot, "failed SQLite's quick_check"),
+    "snapshot fails quick_check (index page)": (_damaged_snapshot_index_page, "failed SQLite's quick_check"),
     "tar fails, gpg succeeds": (_failing_tar, "tar or gpg failed"),
     "archive cannot be flushed": (_failing_sync_of_partial, "cannot flush"),
-    "database is not SQLite": (_corrupt_database, "SQLite online backup"),
+    "database is not SQLite": (_corrupt_database, "SQLite snapshot"),
     "encryption fails": (_failing_gpg, "tar or gpg failed"),
     "listed file is a symlink": (_symlinked_listed_file, "symbolic link"),
+    "pki is a symlink": (_symlinked_pki, "symbolic link"),
+    "a symlink in pki": (_symlink_in_pki, "not a regular file or directory"),
+    "a FIFO in pki": (_fifo_in_pki, "not a regular file or directory"),
     "another backup is running": (_hold_lock, "another backup"),
 }
 
@@ -1235,9 +1391,10 @@ DOCS = REPO / "docs" / "backup.md"
 def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_prune():
     text = DOCS.read_text()
     table = text[text.index("## What goes into an archive"):text.index("Nothing else from the data directory")]
-    for name in (DB_NAME, *LISTED_FILES):
+    for name in (DB_NAME, *LISTED_FILES, "pki/"):
         assert f"| `{name}` |" in table, name
     assert "-mtime" not in text and "-delete" not in text  # no command that deletes archives by age
+    assert "Oura-live" not in text  # the service runs from the main checkout; that plan was dropped
     assert "`KEEP` is optional and defaults to 30" in text
     assert "An empty `KEEP=` also means 30" in text
 

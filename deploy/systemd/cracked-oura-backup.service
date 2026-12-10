@@ -1,7 +1,7 @@
 # Cracked Oura: one encrypted backup of the data directory (deploy/backup-data.sh).
 # Started daily by cracked-oura-backup.timer. Setup, restore and checks: docs/backup.md.
 #
-# Install (from the checkout the service runs from, e.g. ~/Oura-live, as the user who owns the data):
+# Install (from the checkout the service runs from, ~/Oura on this machine, as the user who owns the data):
 #   mkdir -p ~/.config/systemd/user
 #   for u in cracked-oura-backup.service cracked-oura-backup.timer; do
 #       sed "s|@REPO@|$PWD|g" deploy/systemd/$u > ~/.config/systemd/user/$u

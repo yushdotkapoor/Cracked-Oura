@@ -676,10 +676,11 @@ cmd_add_app() {
     trap - EXIT INT TERM HUP PIPE
     exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
-    echo "  $bundle   the pairing bundle: AirDrop it to the iPhone and open it with the app"
+    echo "  $bundle   the pairing bundle: copy it to a Mac (scp), AirDrop it from there to the iPhone and open it with the app (docs/ring-live-setup.md)"
     echo "  $dir/$name.password       the password the app asks for when it imports the bundle"
     echo "Then run: sudo $SCRIPT_DIR/oura-access.sh install"
     printf 'Delete the bundle after the transfer: rm -r %q\n' "$ADD_APP_BUNDLE_DIR"
+    echo "Delete the Mac's copy as well: it holds the app's device token in clear."
     echo "Do not save the bundle in a folder that syncs to iCloud or another cloud."
 }
 
