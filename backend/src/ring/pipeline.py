@@ -79,7 +79,9 @@ Readings of the text where it leaves room, and the choice made here (each is one
   version that made it "everything" is still there for the next run, and its chunks hold no undecoded batch.
 - After a run, `ring_decode_error` holds the corrupt records dated inside I: step 6 deletes the rows of records now
   undated or dated outside it. A chunk also loads records just outside I, and the run after a later cutover starts
-  again from the old one, so the rows of every loaded record would depend on the history (review r3).
+  again from the old one, so the rows of every loaded record would depend on the history (review r3). A chunk
+  therefore writes error rows only for records dated inside I: an incremental run's sweep dates only the records
+  it re-dated, and would keep a row a chunk wrote for an unchanged record outside I (heavy audit server-1).
 - Records are read whole, ids first and then a page at a time, never through a cursor left open while they are
   dated: with a rollback journal an open read holds a shared lock and every other writer's COMMIT waits for it.
 - a4 N8 point 5's span check (a 0x5d or 0x75 record spanning more than a day) fails the chunk, as v3:863 says for
@@ -691,7 +693,8 @@ class _Run:
         for rec, dated in loaded:
             decoded, error = _decode(rec.tag, rec.body)
             if error is not None:
-                errors[rec.id] = error
+                if _inside(self.interval, dated.unix_ms):   # only rows step 6 keeps (heavy audit server-1)
+                    errors[rec.id] = error
                 continue
             decoded_ok.append(rec.id)
             if decoded is None or isinstance(decoded, layouts.TimeAnchor):
