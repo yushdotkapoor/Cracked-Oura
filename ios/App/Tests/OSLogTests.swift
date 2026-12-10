@@ -98,7 +98,7 @@ final class OSLogTests: XCTestCase {
         }
         var cases: [String] = []
         // Groups of 10 or 12 digits are neither a frame (rule 3) nor 16 in a row (rule 1): only the
-        // total of 32 digits (rule 2) catches them.
+        // total of 16 bytes (rule 2) catches them.
         for size in [2, 4, 8, 10, 12, 16] {
             for separator in [" | ", " / ", ", ", "::", " - ", "\t|\t", "\u{2192}", " \u{2502} ", ";", "\n"] {
                 cases.append("key " + grouped(size).joined(separator: separator) + " end")
@@ -118,6 +118,155 @@ final class OSLogTests: XCTestCase {
                        "key {length = 16, bytes = <redacted>}")
     }
 
+    func testBytesPrintedWithoutALeadingZeroAreCountedAsBytes() {
+        // `String(byte, radix: 16)`: a byte below 0x10 has one digit. The key then has fewer than 32
+        // digits, and a group of one digit at the head is no frame (reviewer's finding, their two keys).
+        let lowKey: [UInt8] = [0x44, 0x01, 0x96, 0x0d, 0x8b, 0xac, 0x02, 0x65, 0x97, 0x03, 0x14, 0x2b, 0x08, 0x39,
+                               0x1d, 0x9a]
+        let low2: [UInt8] = [0x04, 0x31, 0x96, 0x7d, 0x8b, 0x0c, 0xc2, 0x65, 0x97, 0x43, 0x14, 0x2b, 0x68, 0x39,
+                             0x1d, 0x9a]
+        for key in [lowKey, low2] {
+            for separator in [" ", ", ", ":", " | ", "-", "\t"] {
+                let spelled = key.map { String($0, radix: 16) }.joined(separator: separator)
+                XCTAssertEqual(LogScrubber.scrub("key " + spelled + " end"), "key <redacted> end", spelled)
+                XCTAssertEqual(LogScrubber.scrub("key " + spelled.uppercased()), "key <redacted>", spelled)
+            }
+        }
+        XCTAssertEqual(LogScrubber.scrub("key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 9a"), "key <redacted>")
+        // Sixteen groups hold 16 bytes, whatever their size; fifteen groups of one digit hold 15 and pass.
+        // (A word after them whose head is a hex digit would be the 16th, glued to letters: `... 5 end`.)
+        let fifteen = (1 ... 15).map { String($0 % 10) }.joined(separator: " ")
+        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " ok"), "counts " + fifteen + " ok")
+        XCTAssertEqual(LogScrubber.scrub("counts " + fifteen + " 6 end"), "counts <redacted> end")
+        // A group of nine digits (too long for a frame) holds five bytes: three are 15 and pass, one more
+        // group of one digit makes 16.
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 ok"), "n 123456789 123456789 123456789 ok")
+        XCTAssertEqual(LogScrubber.scrub("n 123456789 123456789 123456789 1 ok"), "n <redacted> ok")
+    }
+
+    func testQuotedBytesLongSeparatorsAndWordsWithoutLeadingZerosAreRedacted() {
+        // Round 1 findings 1 and 5: `", "` has four characters, ` -> ` too, and `e` in a chain of 16-bit
+        // words stands for two bytes; each let the key, or half of it, pass.
+        let key = hex("4431967d8bacc2659743142b68391d9a")
+        let pairs = key.map { String(format: "%02x", $0) }
+        let fours = stride(from: 0, to: 16, by: 2).map { pairs[$0] + pairs[$0 + 1] }
+        for (line, expected) in [
+            // How Swift prints `bytes.map { String(format: "%02x", $0) }`, Python's repr of such a list,
+            // and the same once more inside a JSON string.
+            ("key \(pairs)", #"key ["<redacted>"]"#),
+            ("key [" + pairs.map { "'\($0)'" }.joined(separator: ", ") + "]", "key ['<redacted>']"),
+            ("key [" + pairs.map { #"\"\#($0)\""# }.joined(separator: ", ") + "]", #"key [\"<redacted>\"]"#),
+            ("key \(fours) end", #"key ["<redacted>"] end"#),
+            (#"write ["2f", "11", "2d", "a3", "8a", "87", "72"]"#, #"write ["<redacted>"]"#),
+            ("write ['24', '10', '44', '31']", "write ['<redacted>']"),
+            // Spaces do not count towards a separator's three characters.
+            ("write 2f -> 11 -> 2d -> a3", "write <redacted>"),
+            ("key " + pairs.joined(separator: " -> ") + " end", "key <redacted> end"),
+            ("key " + fours.joined(separator: "    ") + " end", "key <redacted> end"),
+            // 16-bit words without their leading zeros; seven of them hold 14 bytes and pass.
+            ("install 68c0:47ef:71a7:e:ce02:93ec:479f:d256", "install <redacted>"),
+            ("install 68c0:47ef:71a7:e:ce02:93ec:479f", "install 68c0:47ef:71a7:e:ce02:93ec:479f"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testADateOrTimeInsideTheChainCountsAndGoesWithIt() {
+        // Finding F2: the last three bytes read as 12:34:56 and were kept, which left 13 groups.
+        for (line, expected) in [
+            ("key 44:1:96:d:8b:ac:2:65:97:3:14:2b:8:12:34:56 end", "key <redacted> end"),
+            ("key 44:31:96:7d:8b:ac:c2:65:97:43:14:2b:8:12:34:56 end", "key <redacted> end"),
+            ("key 44 1 96 d 8b ac 2 12:34:56 65 97 3 14 2b 8 39 end", "key <redacted> end"),
+            // A date with its time counts with each field: 9 + 4 + 3 bytes.
+            ("key 44 1 96 d 8b ac 2 65 97 2026-12-08 18:25:48 end", "key <redacted> end"),
+            // A fraction of three digits holds two bytes: 11 + 3 + 2.
+            ("key 44 1 96 d 8b ac 2 65 97 3 14 18:25:48.364 end", "key <redacted> end"),
+            // Short of 16 bytes the date or time is kept, and still ends a frame.
+            ("key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 ok", "key 44 1 96 d 8b ac 2 65 2026-12-08 18:25:48 ok"),
+            ("write 2f 11 2d 12:34:56 ok", "write <redacted> 12:34:56 ok"),
+            ("write 2f 11 12:34:56 2d 3c ok", "write 2f 11 12:34:56 2d 3c ok"),
+            ("at 3 4 2026-12-08 18:25:48", "at 3 4 2026-12-08 18:25:48"),
+            // A UUID still ends the chain: 15 groups before it pass, and it stays.
+            ("key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab",
+             "key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    // MARK: Rule 2 glued to letters (round 4: `f"key{k.hex(' ')}"` writes `key7f 37 b9 ...`)
+
+    func testGroupsGluedToLettersAreCounted() {
+        for (line, expected) in [
+            // The hex tail of the word before (the chain after it holds 15 bytes) and the hex head of the word
+            // after, standing for the key's first and last bytes.
+            ("key7f 37 b9 2 b4 8 b2 6 37 e3 bb 6 cf 10 1c f0 end", "key<redacted> end"),
+            ("eb 8 26 19 4 9c 9f c 85 d1 b1 3d f1 a0 62 f2x ok", "<redacted> ok"),
+            ("x5ed3:8a9c:e73:aec6:7:418c:160:f72ay ok", "x<redacted> ok"),
+            // 32-bit words without their leading zeros: `2e9cc2` holds 4 bytes.
+            ("keyef3bca89 65574944 b982b901 6a6f6119 ok", "key<redacted> ok"),
+            ("47f2a597 841a92e2 73a022 a68dbdffx ok", "<redacted> ok"),
+            ("68e7ef15 2e9cc2 77b3edea ebf536e9 1 ok", "<redacted> ok"),
+            // The 24 frame of the key, glued: the chain after `key24` holds 17 bytes, so the `24` stays.
+            ("key24 10 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a ok", "key24 <redacted> ok"),
+            // A word whose tail or head the chain does not need stays whole.
+            ("write 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a end", "write <redacted> end"),
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-44-31 end", "id <redacted> end"),
+            // Read as words, the chain after the tail holds 16 bytes without it; read as bytes it does not.
+            ("xab 5ed3:8a9c:e73:aec6:7:418c:160:f72a ok", "xab <redacted> ok"),
+            ("xab 47f2a597 841a92e2 73a022 a68dbdff ok", "xab <redacted> ok"),
+            // Read as 32-bit words, the chain holds 16 bytes only with the tail, its second group of five
+            // to eight digits.
+            ("xab12345 1234a 1 2 3 ok", "x<redacted> ok"),
+            // So with the tail, the only one with a letter.
+            ("xab12345 12345 67890 1 2 ok", "x<redacted> ok"),
+            // Glued groups count toward 16 bytes only, not toward a frame.
+            ("x2f 11 2d", "x2f 11 2d"),
+            ("11 2d 2fold", "11 2d 2fold"),
+            // What this costs: a word whose head is hex after 15 bytes is the 16th, and two groups of five to
+            // eight digits with a letter among them read the chain as 32-bit words. Without a letter they are
+            // decimal counts or durations, and alone a build number; those read as bytes.
+            ("counts 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 end", "counts <redacted>"),
+            ("ids 1 2 12345 5678b ok", "ids <redacted> ok"),
+            ("ids 1 2 12345 56789 ok", "ids 1 2 12345 56789 ok"),
+            ("ids 1 2 3 1234a ok", "ids 1 2 3 1234a ok"),
+            ("iOS 18.2 (22C152) didDiscoverServices", "iOS 18.2 (22C152) didDiscoverServices"),
+            ("drain 535/1016 1% 146435 ms", "drain 535/1016 1% 146435 ms"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 500 keys each run, in each grouping, glued in each of the six ways.
+        var random = SplitMix(state: 0x61ce_d6e0_0b17_e5a1)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 500 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let words16 = stride(from: 0, to: 16, by: 2).map {
+                String(UInt16(key[$0]) << 8 | UInt16(key[$0 + 1]), radix: 16)
+            }
+            let words32 = stride(from: 0, to: 16, by: 4).map { i in
+                String(UInt32(key[i]) << 24 | UInt32(key[i + 1]) << 16 | UInt32(key[i + 2]) << 8 | UInt32(key[i + 3]),
+                       radix: 16)
+            }
+            let shown: [(pieces: [String], separator: String, perPiece: Int)] = [
+                (key.map { String($0, radix: 16) }, " ", 1), (key.map { String(format: "%02x", $0) }, ":", 1),
+                (key.map { String($0, radix: 16) }, "-", 1), (key.map { String($0) }, ":", 1),
+                (words16, ":", 2), (words32, " ", 4), (["24", "10"] + key.map { String(format: "%02x", $0) }, " ", 1),
+            ]
+            for (pieces, separator, perPiece) in shown {
+                for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                    let line = "got " + before + pieces.joined(separator: separator) + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    if showsEightKeyBytes(out, pieces, separator, perPiece: perPiece) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
     // MARK: Rule 4, escapes (finding: `\x44\x31...` passed)
 
     func testEscapedBytesAreRedacted() {
@@ -131,6 +280,244 @@ final class OSLogTests: XCTestCase {
         // A frame of three escaped bytes, with a separator of up to three characters.
         XCTAssertEqual(LogScrubber.scrub(#"write \x2f\x11\x2d"#), "write <redacted>")
         XCTAssertEqual(LogScrubber.scrub(#"write \x2f, \x11, \x2d ok"#), "write <redacted> ok")
+    }
+
+    // MARK: Rule 7, Python's bytes literal (finding: printable bytes after the last escape passed)
+
+    func testTheInsideOfABytesLiteralWithAnEscapeIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's two: a printable tail after the last escape, and printable runs of four or
+            // more between escapes.
+            (#"key b'\x96\x8b\x14+h9D1'"#, "key b'<redacted>'"),
+            (#"key b'\x96ABCD\x8b\xac\xc2eFGHI\x97\x14'"#, "key b'<redacted>'"),
+            (#"key b'D1\x96}\x8b\xac\xc2e\x97C\x14+h9\x1d\x9a' stored"#, "key b'<redacted>' stored"),
+            // One escape is enough; Python's other quotes; an escaped quote does not close it.
+            (#"got b'\x01' ok"#, "got b'<redacted>' ok"),
+            (#"got b"it's\x96 tail" ok"#, #"got b"<redacted>" ok"#),
+            (#"got b'\x96\'+tail' ok"#, "got b'<redacted>' ok"),
+            (#"got bytearray(b'\x96abc') ok"#, "got bytearray(b'<redacted>') ok"),
+            (#"got [b'\x96a', B'\X8bb'] ok"#, "got [b'<redacted>', B'<redacted>'] ok"),
+            // Nothing inside is kept, not even a UUID.
+            (#"got b'6f1c2a34-9b7e-4c1d-8a2f-0123456789ab\x01' ok"#, "got b'<redacted>' ok"),
+            // No closing quote: up to the end of the line, and the next line is judged on its own.
+            ("got b'\\x96+h9D1\nnext line", "got b'<redacted> next line"),
+            ("got b'\\x96+h9D1", "got b'<redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Without a `\x` escape a literal of up to 7 characters is ordinary text: a doubled backslash is a
+        // backslash. (8 or more go, `testABytesLiteralOfEightBytesOrMoreGoesWithoutAnEscape`.)
+        for line in [#"got b'hello' ok"#, "got b'' ok", #"path b'C:\\x' ok"#, #"got b'a\nb\tc' ok"#,
+                     #"it's b' or b""#] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        // Across the cut at 500 bytes (the line has 503).
+        let long = String(repeating: "y ", count: 240) + #"b'\x96\x8b\x14+h9D1' ok"#
+        XCTAssertEqual(long.utf8.count, 503)
+        XCTAssertEqual(LogScrubber.scrub(long), String(repeating: "y ", count: 240) + "b'<redacted>' ok")
+    }
+
+    // MARK: Rule 7 without an escape (round 3 major: a key of 16 printable bytes passed whole)
+
+    func testABytesLiteralOfEightBytesOrMoreGoesWithoutAnEscape() {
+        for (line, expected) in [
+            // The reviewer's, and the same literal plain, in a list and as a dict key.
+            ("18:25:48 key (b'5I_?iu+~wgzUANe}',) 18:25:49", "18:25:48 key (b'<redacted>',) 18:25:49"),
+            ("key b'5I_?iu+~wgzUANe}' ok", "key b'<redacted>' ok"),
+            ("got [b'5I_?iu+~wgzUANe}']", "got [b'<redacted>']"),
+            ("{b'5I_?iu+~wgzUANe}': 1}", "{b'<redacted>': 1}"),
+            // Python's other quote, an escaped quote and a backslash inside; the JSON form.
+            (#"key b"it's 5I_?iu+~" ok"#, #"key b"<redacted>" ok"#),
+            (#"key b'\'\\5I_?iu+~' ok"#, "key b'<redacted>' ok"),
+            (#"{"k":"b\"5I_?iu+~wgzUANe}\""}"#, #"{"k":"b\"<redacted>\""}"#),
+            // At the bound: 8 characters go, 7 stay; with no closing quote, up to the end of the line.
+            ("got b'abcdefgh' ok", "got b'<redacted>' ok"),
+            ("got b'abcdefg' ok", "got b'abcdefg' ok"),
+            ("got b'abcdefgh\nnext", "got b'<redacted> next"),
+            ("got b'abcdefg\nnext", "got b'abcdefg next"),
+            // With no escape to show whether the literal is escaped once more, a quote after a doubled
+            // backslash may be an escaped quote (`\\'`), so it does not close: up to the end of the line.
+            (#"key b'ab\\' ok"#, "key b'<redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys of printable bytes each run, in each form.
+        var random = SplitMix(state: 0x5eed_9a1e_b17e_0007)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(0x20 + random.next() % 95) }
+            let (literal, quote) = pythonRepr(key)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (line, expected) in [(literal, redacted), ("(" + literal + ",)", "(" + redacted + ",)"),
+                                     ("[" + literal + "]", "[" + redacted + "]"),
+                                     ("{" + literal + ": 1}", "{" + redacted + ": 1}")] {
+                // A key that ends in a backslash ends its literal so, and the rest of the line goes too.
+                let toTheEnd = line.components(separatedBy: literal)[0] + "b" + quote + "<redacted>"
+                for prefix in ["key ", "18:25:48 key ", ""] {
+                    let out = LogScrubber.scrub(prefix + line + " ok")
+                    if out == prefix + expected + " ok"
+                        || (literal.hasSuffix(#"\\"# + quote) && out == prefix + toTheEnd) { continue }
+                    failures += 1
+                    if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line + " ok"))" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 7 glued to a word (round 4: `f"key{k!r}"` writes `keyb'...'`)
+
+    func testABytesLiteralGluedToAWordIsRedacted() {
+        for (line, expected) in [
+            (#"keyb'\x01\xda\xa5`d\'5' ok"#, "keyb'<redacted>' ok"),
+            ("v2keyb'5I_?iu+~wgzUANe}' ok", "v2keyb'<redacted>' ok"),
+            (#"idB"\x96it's" ok"#, #"idB"<redacted>" ok"#),
+            // A raw bytes literal goes as well, and so may quoted text after a word that ends in `b`.
+            (#"got rb'\x96' ok"#, "got rb'<redacted>' ok"),
+            ("the 'web' interface is 'x'", "the 'web'<redacted>'x'"),
+            // Short and without an escape, it stays.
+            ("the 'web' or 'x'", "the 'web' or 'x'"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys each run, every other one printable, glued before and after.
+        var random = SplitMix(state: 0x91ae_d0b1_7e5e_ed05)
+        var failures = 0
+        var example = ""
+        for index in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in
+                index % 2 == 0 ? UInt8(truncatingIfNeeded: random.next()) : UInt8(0x20 + random.next() % 95)
+            }
+            let (literal, quote) = pythonRepr(key)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                let line = "got " + before + literal + after + " ok"
+                let out = LogScrubber.scrub(line)
+                // A key that ends in a backslash takes the rest of the line (see the test above).
+                if out == "got " + before + redacted + after + " ok"
+                    || (literal.hasSuffix(#"\\"# + quote) && out == "got " + before + "b" + quote + "<redacted>") {
+                    continue
+                }
+                failures += 1
+                if example.isEmpty { example = "\(line) -> \(out)" }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 7 before any other rule (finding F1: rule 4 took `(b'` and left the tail)
+
+    func testALiteralRightAfterPunctuationOrBytesIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's four.
+            (#"key (b'\x96\x8b\x14+h9D1', 16)"#, "key (b'<redacted>', 16)"),
+            (#"got [b'\x96\x8b\x14+h9D1']"#, "got [b'<redacted>']"),
+            (#"{b'\x96\x8b\x14+h9D1': 1}"#, "{b'<redacted>': 1}"),
+            (#"args=(b'\x96\x8b\x14+h9D1',)"#, "args=(b'<redacted>',)"),
+            // Several escapes and a printable tail, in a tuple, a list and as a dict key.
+            (#"key (b'D1\x96}\x8b\xac\xc2e\x97C\x14+h9\x1d\x9a', 16)"#, "key (b'<redacted>', 16)"),
+            (#"keys [b'\x96ABCD\x8b\xac\xc2eFGHI\x97\x14', B"\x01\x02\x03tail"]"#, #"keys [b'<redacted>', B"<redacted>"]"#),
+            (#"{b'\x96\x8b\xac\xc2+h9D1\x1d\x9a': 1, b'\x01\x02\x03ok': 2}"#, "{b'<redacted>': 1, b'<redacted>': 2}"),
+            // Whatever stands just before the `b` cannot take it: escapes, linked groups, base64.
+            (#"\x01\x02\x03(b'\x96+h9D1')"#, "<redacted>(b'<redacted>')"),
+            (#"key 44 31 96 7d 8b ac c2 65 97 43 14 2b 68 39 1d 9a b'\x96+h9D1'"#, "key <redacted> b'<redacted>'"),
+            (#"token QUJDREVGR0hJSktMTU5PUA+b'\x96\x8b+h9D1'"#, "token <redacted>b'<redacted>'"),  // `+` is base64
+            // A `b"` inside a literal is part of its inside; the search goes on after the closing quote.
+            (#"got b'\x01 b"\x02' ok" and b'\x03'"#, #"got b'<redacted>' ok" and b'<redacted>'"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testEscapesLinkedToALiteralGoWithIt() {
+        // Finding F3(a): the literal ends at its quote, and two escapes after it passed on their own.
+        for (line, expected) in [
+            (#"got b'\x01\x02\x03'\x04\x05 ok"#, "got b'<redacted>'<redacted> ok"),
+            (#"got b'\x01'\x04 ok"#, "got b'<redacted>'<redacted> ok"),
+            (#"got b'\x01', \x04 ok"#, "got b'<redacted>', <redacted> ok"),
+            (#"got b'\x01'%41+\x42 ok"#, "got b'<redacted>'<redacted> ok"),
+            // The same before the `b`.
+            (#"got \x04\x05(b'\x01') ok"#, "got <redacted>(b'<redacted>') ok"),
+            (#"got \x04 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
+            (#"got %41%42 b'\x01' ok"#, "got <redacted> b'<redacted>' ok"),
+            // As in rule 4, up to three characters that start a word before the first escape go too.
+            (#"key D1\x96(b'\x01') ok"#, "key <redacted>(b'<redacted>') ok"),
+            (#"key 2D1\x96(b'\x01') ok"#, "key <redacted>(b'<redacted>') ok"),
+            (#"key 12D1\x96(b'\x01') ok"#, "key 12D1<redacted>(b'<redacted>') ok"),  // no word start within three
+            (#"key D1 \x96(b'\x01') ok"#, "key D1 <redacted>(b'<redacted>') ok"),
+            // Between two literals, once.
+            (#"got b'\x01' \x04 b'\x02' ok"#, "got b'<redacted>' <redacted> b'<redacted>' ok"),
+            (#"got b'\x01'b'\x02' ok"#, "got b'<redacted>'b'<redacted>' ok"),
+            // Three characters between still link (they stay, as `, ` above); four or a line break do not.
+            (#"got b'\x01'abc\x04 ok"#, "got b'<redacted>'abc<redacted> ok"),
+            (#"got \x04a((b'\x01') ok"#, "got <redacted>a((b'<redacted>') ok"),
+            (#"got b'\x01'abcd\x04 ok"#, #"got b'<redacted>'abcd\x04 ok"#),
+            ("got b'\\x01'\n\\x04\\x05 ok", #"got b'<redacted>' \x04\x05 ok"#),
+            (#"got \x04ab((b'\x01') ok"#, #"got \x04ab((b'<redacted>') ok"#),
+            ("got \\x04\n(b'\\x01') ok", #"got \x04 (b'<redacted>') ok"#),
+            // A literal without a closing quote ends at the line break, which links nothing.
+            ("got b'\\x01\n\\x04 ok", #"got b'<redacted> \x04 ok"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testRandomKeysAsPythonReprInATupleAListOrADictKeyLeaveNoByte() {
+        // Seeded, so that every run checks the same 2,000 keys.
+        var random = SplitMix(state: 0x0123_4567_89ab_cdef)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let (literal, quote) = pythonRepr(key)
+            XCTAssertTrue(literal.contains(#"\x"#), literal)
+            let redacted = "b" + quote + "<redacted>" + quote
+            for (line, expected) in [("(" + literal + ", 16)", "(" + redacted + ", 16)"),
+                                     ("[" + literal + "]", "[" + redacted + "]"),
+                                     ("{" + literal + ": 1}", "{" + redacted + ": 1}")] {
+                for prefix in ["key ", "args=", "", "got 2f 11 "] where LogScrubber.scrub(prefix + line) != prefix + expected {
+                    failures += 1
+                    if example.isEmpty { example = "\(prefix + line) -> \(LogScrubber.scrub(prefix + line))" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 7 escaped once more (round 2 finding 2: `\\xca` was read as a backslash and an `x`)
+
+    func testABytesLiteralEscapedOnceMoreIsRedactedWhole() {
+        for (line, expected) in [
+            // The reviewer's, as a JSON string or a debug description writes the tuple.
+            (#"(b'\\xca\\x80t98D\\xce\\xfdXs=IJx\\x8b\\x9e', 16)"#, "(b'<redacted>', 16)"),
+            // Python's other quote, which JSON writes `\"`; a doubled escaped quote does not close a literal,
+            // a doubled backslash before the quote does.
+            (#"{"k":"b\"it's\\x96\\x8b+h9D1\""}"#, #"{"k":"b\"<redacted>\""}"#),
+            (#"(b'\\x96\\'\"+h9D1', 16)"#, "(b'<redacted>', 16)"),
+            (#"(b'\\x96\\\\', 16)"#, "(b'<redacted>', 16)"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: the same 2,000 keys each run, their repr escaped as JSON escapes a string.
+        var random = SplitMix(state: 0x7e57_d0b1_ed0e_5ca9)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 2_000 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let (literal, quote) = pythonRepr(key)
+            let doubled = literal.replacingOccurrences(of: #"\"#, with: #"\\"#).replacingOccurrences(of: "\"", with: #"\""#)
+            let mark = quote == "'" ? "'" : #"\""#
+            let redacted = "b" + mark + "<redacted>" + mark
+            for (line, expected) in [("(" + doubled + ", 16)", "(" + redacted + ", 16)"),
+                                     ("[" + doubled + "]", "[" + redacted + "]"),
+                                     ("{" + doubled + ": 1}", "{" + redacted + ": 1}")]
+                where LogScrubber.scrub(line) != expected {
+                failures += 1
+                if example.isEmpty { example = "\(line) -> \(LogScrubber.scrub(line))" }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
     }
 
     // MARK: Rule 6, base64 (finding: base64 of the 16 bytes passed)
@@ -150,9 +537,925 @@ final class OSLogTests: XCTestCase {
                                  ("token \"" + unpadded + "\"", "token \"<redacted>\"")] {
             XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
+        // URL-safe without a digit, read as camel case but for its `-` and `_`, which are signs as `+` and `/` are.
+        let camelLike = "AbcDef-GhiJkl_MnoPqrSw"
+        XCTAssertEqual(Data(base64Encoded: camelLike.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + "==")?.count, 16)
+        XCTAssertEqual(LogScrubber.scrub("key " + camelLike + " end"), "key <redacted> end")
+    }
+
+    // MARK: A base64 key whose head another rule takes (finding: rule 5 took 8 characters, 16 were left)
+
+    func testABase64KeyWhoseHeadAnotherRuleTakesGoesWhole() {
+        let key = "bfae6fDf/WXeZqOh/DovYw=="
+        let hexHead = "0123456789abcDEF+WXeZw=="  // 16 hex digits first: rule 1
+        for spelling in [key, hexHead] { XCTAssertEqual(Data(base64Encoded: spelling)?.count, 16, spelling) }
+        let unpadded = String(key.dropLast(2))
+        let urlSafe = unpadded.replacingOccurrences(of: "/", with: "_")
+        for (line, expected) in [
+            ("key=" + key, "key=<redacted>"),  // the project lead's example
+            ("key=" + unpadded, "key=<redacted>"),
+            ("key=" + urlSafe + ";", "key=<redacted>;"),
+            ("key " + key + " ok", "key <redacted> ok"),
+            // The head taken by rule 3 (a frame), rule 1 and rule 4.
+            ("got 2f 11 2d " + key + " ok", "got <redacted> ok"),
+            ("got 2f 11 2d " + urlSafe, "got <redacted>"),
+            ("key " + hexHead + " end", "key <redacted> end"),
+            (#"key \x41\x42\x43RDGWfYuswmWXQxQraDkdmg end"#, "key <redacted> end"),
+            // The rest of the run stops before a kept item, as rule 6's run does.
+            ("write 2f 11 2d-6f1c2a34-9b7e-4c1d-8a2f-0123456789ab", "write <redacted>6f1c2a34-9b7e-4c1d-8a2f-0123456789ab"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    // MARK: Base64 as JSON and URLs write it (round 1 finding 2: `\/` and `%2F` cut the run)
+
+    func testABase64KeyEscapedForJSONOrAURLGoesWhole() throws {
+        let signs = Data(hex("fbefbe0f7fff3c4dfbefbe0f7fff3c4d"))
+        let json = String(decoding: try JSONEncoder().encode(["key": signs]), as: UTF8.self)
+        XCTAssertTrue(json.contains(#"\/"#), json)
+        // + and / inside, not at the head, where rule 4 would take them with `k=` as its lead.
+        let mixed = try XCTUnwrap(Data(base64Encoded: "RDGWfYus+wmWX/xQraDkdg=="))
+        XCTAssertEqual(mixed.count, 16)
+        let query = try XCTUnwrap(mixed.base64EncodedString()
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        XCTAssertEqual(query, "RDGWfYus%2BwmWX%2FxQraDkdg%3D%3D")
+        for (line, expected) in [
+            (json, #"{"key":"<redacted>"}"#),
+            (#"{"key":"bfae6fDf\/WXeZqOh\/DovYw=="}"#, #"{"key":"<redacted>"}"#),  // the head goes to rule 5
+            (#"{"key":"bfae6fDf\/WXeZqOh\/DovYw"}"#, #"{"key":"<redacted>"}"#),
+            (#"{"key":"fbe+vg9\/\/zxN++\/+D3\/\/PE0="}"#, #"{"key":"<redacted>"}"#),
+            (#"{"key":"\/WXeZqOh\/DovYwbfae6fDf=="}"#, #"{"key":"<redacted>"}"#),
+            ("GET /x?k=" + query + "&y=1 HTTP/1.1", "GET /x?k=<redacted>&y=1 HTTP/1.1"),
+            ("GET /x?k=" + query.lowercased() + "&y=1", "GET /x?k=<redacted>&y=1"),
+            // Padding is all that makes (a) take this run (no digit or sign, letters that read as camel
+            // case), in either case as a URL writes it (round 3 survivor R24); without it the run stays.
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv%3d%3d&y=1", "GET /x?k=<redacted>&y=1"),
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv%3D%3D&y=1", "GET /x?k=<redacted>&y=1"),
+            ("GET /x?k=AbcdEfghIjklMnopQrstUv&y=1", "GET /x?k=AbcdEfghIjklMnopQrstUv&y=1"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    // MARK: Rule 6's second part (round 1 finding 3: keys the first part left whole)
+
+    func testWhatRule6sFirstPartLeavesOfAKeyIsRedacted() {
+        let same = ""
+        for (line, expected) in [
+            // The reviewer's: letters that read as camel case, standard and URL-safe, and no capital.
+            ("{oNfSzDjWlvGfjeEbEdKvLg: 1}", "{<redacted>: 1}"),
+            ("key yfoPcAlAdtXwslrjxcbimw batch 3", "key <redacted> batch 3"),
+            ("key axpqmem+abtqp4t765hgpw==", "key <redacted>"),
+            // No small letter; no capital with a digit and no padding; letters only with padding.
+            ("key AXPQMEM+ABTQP4T765HGPQ==", "key <redacted>"),
+            ("key axpqmem-abtqp4t765hgpw end", "key <redacted> end"),
+            ("key axpqmemsabtqpttrrhgpqw== end", "key <redacted> end"),
+            // Three capitals among the last 22 characters, the last of them A, Q, g or w.
+            ("key abcdefGhijklmNopqrStuw end", "key <redacted> end"),
+            ("key xyzabcdefGhijklmNopqrStuw end", "key <redacted> end"),  // the last 22 of a longer run
+            // 22 characters of their own need nothing more: two capitals, one `=`.
+            ("key abcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key axpqmemsabtqpttrrhgpqw= end", "key <redacted> end"),
+            // Glued to up to three letters or digits they need nothing more either (round 4).
+            ("key xabcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key xaxpqmemsabtqpttrrhgpqw= end", "key <redacted> end"),
+            ("key keyabcdefGhijklmnopqrStuw end", "key <redacted> end"),
+            ("key abcdefGhijklmnopqrStuwxyz end", "key <redacted> end"),
+            // What this costs: a word of up to 25 letters with such a letter in its 22nd to 25th place.
+            ("ble connectionStateDidChange", "ble <redacted>"),
+            // After a sign that they start with, nothing is glued to them.
+            ("key wxyz/bcdefghijklmnopqrstuw end", "key <redacted> end"),
+            // A last character that cannot end 16 bytes, and 21 characters, are no key. (Glued to four letters
+            // that do not end in `key`, with two capitals, `wxyz<key>` passes: a known limit, listed in the
+            // header and not asserted here.)
+            ("key abcdefGhijklmNopqrStux end", same),
+            ("key bcdefGhijklmNopqrStuw end", same),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        for spelling in ["oNfSzDjWlvGfjeEbEdKvLg", "yfoPcAlAdtXwslrjxcbimw", "axpqmem+abtqp4t765hgpw",
+                         "AXPQMEM+ABTQP4T765HGPQ", "axpqmemsabtqpttrrhgpqw", "abcdefGhijklmNopqrStuw"] {
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+        }
+    }
+
+    func testRandomKeysInBase64LeaveNoRunOfTwelveOfTheirCharacters() {
+        // Seeded, so that every run checks the same 3,000 keys, each in seven spellings and six places.
+        var random = SplitMix(state: 0x0f6a_f00b_a5e0_5eed)
+        let hexDigits = Array("0123456789abcdefABCDEF")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        var checked = 0
+        var failures: [String] = []
+        for round in 0 ..< 3_000 {
+            var standard = Array(Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }).base64EncodedString())
+            // Every other key gets a head that another rule takes: 8 to 15 hex digits (rule 5) or 16 to 18
+            // (rule 1) before a sign, or a frame of two-digit groups (rule 3). Only characters before the
+            // 22nd change, so it is still the base64 of 16 bytes.
+            if round % 2 == 1 {
+                let kind = random.next() % 3
+                if kind < 2 {
+                    let count = kind == 0 ? 8 + Int(random.next() % 8) : 16 + Int(random.next() % 3)
+                    for index in 0 ..< count { standard[index] = pick(hexDigits) }
+                    standard[count] = pick(["+", "/"])
+                } else {
+                    for index in 0 ..< 3 + Int(random.next() % 2) {
+                        standard[3 * index] = pick(hexDigits)
+                        standard[3 * index + 1] = pick(hexDigits)
+                        standard[3 * index + 2] = pick(["+", "/"])
+                    }
+                }
+            }
+            let padded = String(standard)
+            XCTAssertEqual(Data(base64Encoded: padded)?.count, 16, padded)
+            let unpadded = String(padded.dropLast(2))
+            let urlSafe = String(unpadded.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            // As JSON writes `/`, and as a URL query writes `+`, `/` and `=`.
+            let json = { (text: String) in text.replacingOccurrences(of: "/", with: #"\/"#) }
+            let query = { (text: String) in
+                text.replacingOccurrences(of: "+", with: "%2B").replacingOccurrences(of: "/", with: "%2F")
+                    .replacingOccurrences(of: "=", with: "%3D")
+            }
+            for spelling in [padded, unpadded, urlSafe, json(padded), json(unpadded), query(padded), query(unpadded)] {
+                let characters = Array(spelling)
+                for (prefix, suffix) in [("key ", ""), ("key=", ";"), ("token \"", "\" ok"), ("(", ", 16)"), ("[", "]"),
+                                         ("at 2026-12-08 18:25:48 ", " done")] {
+                    checked += 1
+                    let out = LogScrubber.scrub(prefix + spelling + suffix)
+                    let left = (0 ... characters.count - 12).contains { out.contains(String(characters[$0 ..< $0 + 12])) }
+                    // Rule 4 takes up to three characters before a URL escape near the start (`(f2%2B...`), so
+                    // the end of the prefix may go too.
+                    let shapes = (spelling.contains("%") ? 0 ... 3 : 0 ... 0)
+                        .map { String(prefix.dropLast($0)) + "<redacted>" + suffix }
+                    if left || !shapes.contains(out) {
+                        failures.append("\(prefix + spelling + suffix) -> \(out)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(checked, 21_000 * 6)
+        XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
+    }
+
+    // MARK: Rule 6(b) inside a run, and alone (round 2 finding 1: a key with base64 characters after it, or
+    // alone with no digit and fewer than three capitals, passed whole)
+
+    func testABase64KeyBetweenSignsOrAloneIsRedacted() {
+        for spelling in ["qmjaifyr+f1atqwt8kag2w", "jibxjzujqlMcBetyqtmxaw", "jibxjzujqlmcbetyqtmxaw",
+                         "/ibxjzujqlmcbetyqtmxaw"] {
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+        }
+        for (line, expected) in [
+            // The reviewer's four.
+            ("POST /api/ring/keys/qmjaifyr+f1atqwt8kag2w/install 200", "POST <redacted> 200"),
+            ("key_qmjaifyr+f1atqwt8kag2w_v2 done", "<redacted> done"),
+            ("ring abc-qmjaifyr+f1atqwt8kag2w-xyz", "ring <redacted>"),
+            ("key jibxjzujqlMcBetyqtmxaw", "key <redacted>"),
+            // Letters only between signs, also as JSON writes `/`; a sign at its head, glued to a word.
+            ("POST /keys/jibxjzujqlMcBetyqtmxaw/install", "POST <redacted>"),
+            (#"{"path":"\/keys\/jibxjzujqlmcbetyqtmxaw\/install"}"#, #"{"path":"<redacted>"}"#),
+            ("key keys_ibxjzujqlmcbetyqtmxaw done", "key <redacted> done"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testRandomKeysFromRule6aSHolesLeaveNoRunOfTwelveOfTheirCharacters() {
+        // Seeded. Each key has no digit and no padding, and either no capital, no small letter, or one or
+        // two capitals in small letters: what rule 6(a) leaves. Before (b) looked inside a run, a key with
+        // base64 characters after it passed whole.
+        var random = SplitMix(state: 0xb64_0bad_cafe_f00d)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        let upper = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        var failures: [String] = []
+        for round in 0 ..< 3_000 {
+            var key: [Character]
+            switch round % 3 {
+            case 0: key = (0 ..< 21).map { _ in pick(lower + ["+", "/"]) } + [pick(["g", "w"])]
+            case 1: key = (0 ..< 21).map { _ in pick(upper + ["+", "/"]) } + [pick(["A", "Q"])]
+            default:
+                key = (0 ..< 21).map { _ in pick(lower) } + [pick(["g", "w"])]
+                for _ in 0 ... round % 2 { key[Int(random.next() % 20)] = pick(upper) }
+            }
+            let standard = String(key)
+            XCTAssertEqual(Data(base64Encoded: standard + "==")?.count, 16, standard)
+            let urlSafe = String(key.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            let json = standard.replacingOccurrences(of: "/", with: #"\/"#)
+            for spelling in [standard, urlSafe, json] {
+                let characters = Array(spelling)
+                for (prefix, suffix) in [("key ", ""), ("key ", " end"), ("POST /api/ring/keys/", "/install 200"),
+                                         ("key_", "_v2 done"), ("ring abc-", "-xyz"), ("(", ", 16)"),
+                                         (#"{"k":""#, #""}"#)] {
+                    let out = LogScrubber.scrub(prefix + spelling + suffix)
+                    if (0 ... characters.count - 12).contains(where: { out.contains(String(characters[$0 ..< $0 + 12])) }) {
+                        failures.append("\(prefix + spelling + suffix) -> \(out)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures.count, 0, failures.prefix(5).joined(separator: "\n"))
+    }
+
+    // MARK: Rule 6(b) glued to a word (round 3 minor (b): `<key>x`, `x<key>y`, `<key>ms` passed whole)
+
+    func testBase64KeysGluedToAWordLeaveNoRunOfEightBytes() {
+        // Seeded: every other key is random; the rest are letters that read as camel case (a capital is
+        // followed by a small letter), with no digit or sign: what rule 6(a) leaves, about one key in 10,000.
+        var random = SplitMix(state: 0x91ed_b64e_7e57_0b5e)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        let upper = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        func pick(_ characters: [Character]) -> Character { characters[Int(random.next() % UInt64(characters.count))] }
+        var failures = 0
+        var example = ""
+        for round in 0 ..< 2_000 {
+            var key = ""
+            if round % 2 == 0 {
+                key = Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }).base64EncodedString()
+                key.removeLast(2)
+            } else {
+                for _ in 0 ..< 21 {
+                    key.append(key.last?.isUppercase == true || random.next() % 2 == 0 ? pick(lower) : pick(upper))
+                }
+                key.append(key.last?.isUppercase == true ? pick(["g", "w"]) : pick(["A", "Q", "g", "w"]))
+            }
+            XCTAssertEqual(Data(base64Encoded: key + "==")?.count, 16, key)
+            let urlSafe = String(key.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [key + "==", key, urlSafe] {
+                for (before, after) in [("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"), ("id", "")] {
+                    let line = "got " + before + spelling + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling.prefix(22))
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 11).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 6(b) after a word ending in `key` (round 5 F1: `v2key<key>` with no capital passed whole)
+
+    func testABase64KeyAfterAWordEndingInKeyIsRedacted() {
+        for (line, expected) in [
+            // The reviewer's, and the key a test here used to pin as passing.
+            ("ble auth value=v2keyhijklmnopqrstuvwxyzggg attempt=2", "ble auth value=<redacted> attempt=2"),
+            ("id v2keyaxpqmemsabtqpttrrhgpqw", "id <redacted>"),
+            // Any case, before a sign as well, and padded.
+            ("got deviceKeyaxpqmemsabtqpttrrhgpqw/x ok", "got <redacted> ok"),
+            ("got apiKEYaxpqmemsabtqpttrrhgpqw== ok", "got <redacted> ok"),
+            // What this costs: a word of `key` and 22 letters whose last is `A` `Q` `g` or `w` (the reviewer's).
+            ("ble v2keychainitemsearchpending", "ble <redacted>"),
+            // 21 characters in all hold 15 bytes at most: no key. (The 22 pinned here up to 4f78752,
+            // `axpqmemsabtqpttrrhxpqx`, decode to 16 bytes with `==`: a decoder leaves the last bits unchecked.)
+            ("got v2keyaxpqmemsabtqpttr ok", "got v2keyaxpqmemsabtqpttr ok"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // The reviewer's ordinary identifiers that no word ending in `key` heads stay (81504bd took any word).
+        for line in ["ble v2bluetoothconnectionpending", "ble v2notificationregistrationpending",
+                     "ble v2backgroundsynchronizationwaiting", "ble v2keychainaccessrequestpending",
+                     "ble peripheralIdentifierChangedAgainAndAgain",
+                     "upload url=https://host.example/v2/notificationsubscriptionpending status=200"] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        XCTAssertEqual(Data(base64Encoded: "hijklmnopqrstuvwxyzggg==")?.count, 16)
+        // Known to pass (the header has the measured numbers): such a key, with no digit, fewer than three
+        // capitals and no padding, after four or more letters that do not end in `key` (`auth<key>`), or with
+        // letters glued after it, four or more in all (`<key>done`). Not asserted here: no test requires a leak.
+        //
+        // Seeded: the reviewer's two kinds of key that rule 6(a) cannot take, small letters only and small
+        // letters with one capital, after words that end in `key`.
+        var random = SplitMix(state: 0xf1_6b_0a_2e_1c_e5_00_05)
+        let lower = Array("abcdefghijklmnopqrstuvwxyz")
+        var failures = 0
+        var example = ""
+        for round in 0 ..< 2_000 {
+            var key = (0 ..< 21).map { _ in lower[Int(random.next() % 26)] }
+            key.append(random.next() % 2 == 0 ? "g" : "w")
+            if round % 2 == 1 {
+                let place = Int(random.next() % 21)
+                key[place] = Character(key[place].uppercased())
+            }
+            let spelling = String(key)
+            XCTAssertEqual(Data(base64Encoded: spelling + "==")?.count, 16, spelling)
+            for before in ["key", "v2key", "deviceKey", "apiKEY", "sessionkey", "Key"] {
+                for line in ["got " + before + spelling + " ok", "got " + before + spelling + "== ok",
+                             "got /keys/" + before + spelling + "/install ok"] {
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 11).contains(where: { out.contains(String(key[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 6(c), the frame of the key in base64 (round 3 minor (c): `24 10 <key>` with no small letter)
+
+    func testABase64FrameStarting24IsRedactedWhateverItsLetters() {
+        let same = ""
+        for (line, expected) in [
+            ("got JBAGZLASMK6DB9V78-7_40XL end", "got <redacted> end"),
+            ("k: JBA72DJPGD+EEW9X6UQG0/UB) ok", "k: <redacted>) ok"),
+            // 16 characters go and 15 stay; a capital after `P`, or a first letter other than `J`, which no
+            // frame starting `24` has, stays.
+            ("got JBA72DJPGD+EEW9X end", "got <redacted> end"),
+            ("got JBA72DJPGD+EEW9 end", same),
+            ("got JQA72DJPGD+EEW9X6UZG0/UB end", same),
+            ("got KBA72DJPGD+EEW9X6UZG0/UB end", same),
+            // What this costs: a word of 16 letters or more that starts so.
+            ("ble JPEGQualityIsLowered", "ble <redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        // Seeded: the same 1,000 frames each run, with no small letter, standard and URL-safe, alone and glued.
+        var random = SplitMix(state: 0x2410_f4a3_e000_0024)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            var frame = "JB" + String(Array("ABCD")[Int(random.next() % 4)])
+            for _ in 0 ..< 21 { frame.append(alphabet[Int(random.next() % UInt64(alphabet.count))]) }
+            XCTAssertEqual(Data(base64Encoded: frame).map { Array($0.prefix(2)) }, [0x24, 0x10], frame)
+            let urlSafe = String(frame.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [frame, urlSafe] {
+                let characters = Array(spelling)
+                for (before, after) in [("", ""), ("key", ""), ("", "x"), ("v2key", ""), ("x", "y"), ("", "ms"),
+                                         ("id", "")] {
+                    let line = "got " + before + spelling + after + " ok"
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 13).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: Rule 6(c) after a prefix (round 5: `TX/<frame>` passed in about 79 of 100 frames)
+
+    func testABase64FrameAfterAPrefixIsRedacted() {
+        let same = ""
+        for (line, expected) in [
+            // The reviewer's: what is before the frame stays.
+            ("ble auth value=TX/JBAHHHHHHHHHHHHHHHHHHHHH attempt=2", "ble auth value=TX/<redacted> attempt=2"),
+            ("ble auth value=TX/JBA+CL/VRO1Q2X8X/OB7ZEWE attempt=2", "ble auth value=TX/<redacted> attempt=2"),
+            ("got SENT/JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got SENT/<redacted> ok"),
+            ("got TX_JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got TX_<redacted> ok"),
+            // The first frame start in the run, after the second sign.
+            ("got A/TX/JBA+CL/VRO1Q2X8X/OB7ZEWE ok", "got A/TX/<redacted> ok"),
+            // 16 bytes from the sign on go, 15 stay; and a word start is needed: `J` glued to letters stays.
+            ("got TX/JPEGQUALITYISLOW ok", "got TX/<redacted> ok"),
+            ("got TX/JPEGQUALITYISLO ok", same),
+            ("got TXJPEGQUALITYISLOWERED ok", same),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected == same ? line : expected, line)
+        }
+        // Seeded: frames with no small letter, standard and URL-safe, after the prefixes a log line may give a
+        // frame it sends or receives.
+        var random = SplitMix(state: 0x2410_7e5e_0000_7e5e)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            var frame = "JB" + String(Array("ABCD")[Int(random.next() % 4)])
+            for _ in 0 ..< 21 { frame.append(alphabet[Int(random.next() % UInt64(alphabet.count))]) }
+            XCTAssertEqual(Data(base64Encoded: frame).map { Array($0.prefix(2)) }, [0x24, 0x10], frame)
+            let urlSafe = String(frame.map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            for spelling in [frame, urlSafe] {
+                let characters = Array(spelling)
+                for prefix in ["TX/", "TX_", "SENT/", "RX/", "tx:", ">>", "TX-", "RX_", "rx/", "SEND/", "W/", "->",
+                               "out/", "frame=", "TX: ", "A/TX/"] {
+                    let line = "ble " + prefix + spelling + " ok"
+                    let out = LogScrubber.scrub(line)
+                    // 11 characters hold 8 bytes at the best alignment.
+                    if (0 ... 13).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    // MARK: URLs (round 5 F2: `https://10.20.30.40:8080/api/...` became `https://<redacted>`)
+
+    func testAURLStaysReadableAndAKeyInItIsRedacted() {
+        // Main's own example: main (525fe8d) wrote `upload url=https://<redacted>/api/v2/ring/upload status=200`,
+        // and 80fc3a8 dropped the path too (`upload url=https://<redacted> status=200`); both stay now.
+        XCTAssertEqual(LogScrubber.scrub("upload url=https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+                       "upload url=https://10.20.30.40:8080/api/v2/ring/upload status=200")
+        // The reviewer's URLs and the rest of its corpus's: no key, so nothing changes.
+        for url in ["https://10.20.30.40:8080/api/v2/ring/upload", "https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring",
+                    "https://oura.example.com/api/v2/ring/upload-pending", "https://oura.example.com/api/v2/ring/upload",
+                    "https://ring-owner.example.net:8443/api/v2/ring", "https://localhost:8443/health",
+                    "http://127.0.0.1:8000/api/v2/ring", "https://192.168.1.100:8443/api/v2/ring",
+                    "https://oura.example.com/status?count=412&elapsed_ms=1840",
+                    "https://oura.example.com/download/sync%20batch%20status",
+                    "https://oura.example.com/batches/6f1c2a34-9b7e-4c1d-8a2f-0123456789ab",
+                    "https://ring.example.org/api/ring/upload?since=2026-12-08T18:25:48Z&limit=100"] {
+            let line = "upload url=" + url + " status=200"
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        // An IPv6 address of 16 digits or more could hold 8 bytes of a key: replaced, as at bc0ec79.
+        XCTAssertEqual(LogScrubber.scrub("upload url=wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream status=200"),
+                       "upload url=wss://[<redacted> status=200")
+        // A key in a URL is still redacted: a path segment, a query value, a host label, the user part.
+        for (line, expected) in [
+            ("put https://oura.example.com/keys/RDGWfYuswmWXQxQraDkdmg/install ok",
+             "put https://oura.example.<redacted> ok"),
+            ("put https://oura.example.com/keys/axpqmemsabtqpttrrhgpqw/install ok",
+             "put https://oura.example.<redacted> ok"),
+            // Small letters in URL-safe base64: only the judging of the path a piece at a time finds it.
+            ("put https://oura.example.com/keys/axpqmemsab_qpttrrhgpqw/install ok",
+             "put https://oura.example.<redacted> ok"),
+            ("put https://oura.example.com/keys/4431967d8bacc2659743142b68391d9a/install ok",
+             "put https://oura.example.com/keys/<redacted> ok"),
+            ("put https://oura.example.com/keys/44:31:96:7d:8b:ac:c2:65:97:43:14:2b:68:39:1d:9a ok",
+             "put https://oura.example.com/keys/<redacted> ok"),
+            ("put https://oura.example.com/keys/RDGW%2FfYuswmWXQxQraDkdmg%3D%3D/install ok",
+             "put https://oura.example.<redacted> ok"),
+            ("put https://oura.example.com/f/JBAGZLASMK6DB9V78-7_40XL ok", "put https://oura.example.<redacted> ok"),
+            ("get https://oura.example.com/up?key=RDGW/fYuswmWXQxQraDkdmg==&n=1 ok",
+             "get https://oura.example.com/up?key=<redacted>&n=1 ok"),
+            ("get https://oura.example.com/up?n=1&key=4431967d8bacc2659743142b68391d9a ok",
+             "get https://oura.example.com/up?n=1&key=<redacted> ok"),
+            ("get https://4431967d8bacc2659743142b68391d9a.example.com/ ok", "get https://<redacted>.example.com/ ok"),
+            ("get https://u:RDGWfYuswmWXQxQraDkdmg@oura.example.com/ ok", "get https://u:<redacted>@oura.example.com/ ok"),
+            // Not a URL without its scheme: judged as any text.
+            ("at 10.20.30.40:8080 ok", "at <redacted> ok"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: random keys in a path segment and in a query, as URL-safe base64, as standard base64 written
+        // for a URL (`%2F` `%2B` `%3D`) or as it is in a query, and as hex.
+        var random = SplitMix(state: 0x0e1_5ca1_ab1e_f2f2)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 1_000 {
+            let key = Data((0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) })
+            let standard = key.base64EncodedString()
+            let urlSafe = String(standard.dropLast(2).map { $0 == "+" ? "-" : $0 == "/" ? "_" : $0 })
+            let escaped = standard.replacingOccurrences(of: "/", with: "%2F").replacingOccurrences(of: "+", with: "%2B")
+                .replacingOccurrences(of: "=", with: "%3D")
+            let hexKey = key.map { String(format: "%02x", $0) }.joined()
+            for (spelling, inPath) in [(urlSafe, true), (escaped, true), (hexKey, true), (standard, false)] {
+                var lines = ["get https://oura.example.com/x?key=\(spelling)&n=1 ok",
+                             "get https://oura.example.com/x?n=1&key=\(spelling) ok"]
+                if inPath {
+                    lines += ["put https://oura.example.com/keys/\(spelling)/install ok",
+                              "put https://10.20.30.40:8080/k/\(spelling) ok"]
+                }
+                for line in lines {
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    // 11 characters of base64 hold 8 bytes at the best alignment; 11 hex digits, 5.
+                    if (0 ... (characters.count - 11)).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// Round 6, the review of 81504bd: judging a URL a piece at a time let a key across its signs through
+    /// (`user:79:04:...@`: 20,000 of 20,000 keys at 81504bd, none at bc0ec79).
+    func testAKeyAcrossTheSignsOfAURLIsRedacted() {
+        for (line, expected) in [
+            ("get https://user:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4@ring.example.org/up status=200",
+             "get https://user:<redacted>@ring.example.org/up status=200"),
+            ("get https://79.04.61.75.d9.5d.39.db.df.ae.80.46.fc.c9.cc.f4/up status=200",
+             "get https://<redacted> status=200"),
+            ("get https://ring.example.org:79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4/up status=200",
+             "get https://ring.example.org:<redacted> status=200"),
+            ("get https://ring.example.org/keys/79/04/61/75/d9/5d/39/db/df/ae/80/46/fc/c9/cc/f4/install status=200",
+             "get https://ring.example.org/keys/<redacted> status=200"),
+            ("get https://ring.example.org/keys/79046175:d95d39db:dfae8046:fcc9ccf4/install status=200",
+             "get https://ring.example.org/keys/<redacted> status=200"),
+            // Not an IPv6 address: judged as any text.
+            ("get https://[79:04:61:75:d9:5d:39:db:df:ae:80:46:fc:c9:cc:f4]:8443/up status=200",
+             "get https://[<redacted> status=200"),
+            // Standard base64 holding a `/`: a key, a frame starting `24`, a key of capitals, and a frame
+            // that starts inside 22 characters that could be a key.
+            ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/xDvK12wAipsKa1/JMxVKbQ status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/JBA0YL4xIB5p/tqg7ui5mX9c/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/+6J4/PP3QPUF3Y551LHVOA==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://[2001:db8::1]:8443/keys/JBBdGhrL2BOw/R1cDOWsB+bs status=200",
+             "get https://[2001:db8::1]:<redacted> status=200"),
+            // An IPv6 address of eight full words holds 16 bytes, as a key written so does (at 3820071, 4,000
+            // of 4,000 lines passed); one of fewer than 16 digits stays (`[2001:db8:1:2:3:4:5:6]` above), and one
+            // of 16 or more could hold 8 bytes, so it is replaced even when shortened by `::` (as at bc0ec79).
+            // The rest of the URL goes with it, as above.
+            ("get https://[7904:6175:d95d:39db:dfae:8046:fcc9:ccf4]:8443/up status=200",
+             "get https://[<redacted> status=200"),
+            ("get https://[7904:6175:d95d:39db:dfae:46:fcc9:f4]/up status=200",
+             "get https://[<redacted>]/up status=200"),
+            ("get https://[2001:db8:10:20:30:4:5:6]/up status=200", "get https://[<redacted>]/up status=200"),
+            ("get https://[2001:db8:10:20:3:4:5:6]/up status=200", "get https://[2001:db8:10:20:3:4:5:6]/up status=200"),
+            ("get https://[fe80::1ff:fe23:4567:890a]:8443/up status=200", "get https://[<redacted> status=200"),
+            // The review of 81504bd's final URL matrix, against 84a60ee: a key glued to the escape of an
+            // IPv6 zone (`/MnM9A` was left, 12 bytes), and printable keys written as Python bytes and
+            // escaped, which rules 1 to 6 take across the signs that part a URL's pieces (each passed whole).
+            // A URL is replaced as plain text is wherever the URL's judging finds anything or an escape.
+            ("get https://[fe80::1%25eQRhddldOdvfroBG/MnM9A]:8443/up status=200",
+             "get https://[fe80::1%<redacted>]:8443/up status=200"),
+            ("get https://[fe80::1%25OLTmUuRNp/I3DZ4mDicTZQ==]:8443/up status=200",
+             "get https://[fe80::1%<redacted>]:8443/up status=200"),
+            // The review of 4f78752 (mutants that every test passed): a frame starting `24` glued to the escape
+            // of a zone (`24 10` and 16 key bytes), which the URL's judging alone finds; and one that starts
+            // inside the 24 characters of another and runs on past them (`/HHHHHHHHHHH` was left, 9 bytes).
+            ("get https://[fe80::1%25JBDGHHHHHHHHHHHHHHHHHHHH]:8443/up status=200",
+             "get https://[fe80::1%25<redacted>]:8443/up status=200"),
+            ("get https://[fe80::1%25JBDGHHHHHHH%2FJBDGHHHHHHHH/HHHHHHHHHHH]:8443/up status=200",
+             "get https://[fe80::1%25<redacted>]:8443/up status=200"),
+            // What runs on past the path is replaced as plain text is, as the query is judged.
+            ("get https://ring.example.org/up/2f.02?2f.01 status=200", "get https://ring.example.org/up/<redacted> status=200"),
+            ("get https://user:b%27%3Df.BD%2B%28R2N4SVx7F%27@ring.example.org/up status=200",
+             "get https://user:b%<redacted>@ring.example.org/up status=200"),
+            ("get https://ring.example.org:b%27zIGcn%5D31ED%2F.F9c2%27/up status=200",
+             "get https://ring.example.org:b%27zIGcn%<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        //
+        // Seeded: keys in the forms rules 1, 2, 4 and 6 take, in each part of a URL.
+        var random = SplitMix(state: 0x0e1_5ca1_ab1e_f3f3)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 60 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let hex = key.map { String(format: "%02x", $0) }
+            let words = stride(from: 0, to: 16, by: 2).map { hex[$0] + hex[$0 + 1] }
+            let frame = Data([0x24, 0x10] + key).base64EncodedString()
+            // Each form, and how many of its characters in a row show 8 bytes.
+            let forms: [(String, Int)] = [
+                (hex.joined(), 16), (hex.joined(separator: ":"), 23), (hex.joined(separator: "."), 23),
+                (hex.joined(separator: "/"), 23), (hex.joined(separator: "-"), 23), (words.joined(separator: "."), 19),
+                (key.map { String($0) }.joined(separator: "."), 15), (hex.map { "%" + $0 }.joined(), 24),
+                (Data(key).base64EncodedString(), 11), (String(Data(key).base64EncodedString().dropLast(2)), 11),
+                (frame, 11), (words.joined(separator: ":"), 19),
+            ]
+            for (spelling, shown) in forms {
+                for template in ["https://user:{k}@ring.example.org/up", "https://{k}@ring.example.org/up",
+                                 "https://[{k}]:8443/up",
+                                 "https://{k}/up", "https://{k}.ring.example.org/up", "https://ring.example.org:{k}/up",
+                                 "https://ring.example.org/keys/{k}/install", "https://ring.example.org/up/{k}",
+                                 "https://ring.example.org/up?key={k}&n=1", "https://ring.example.org/up#{k}",
+                                 "https://[2001:db8::1]:8443/keys/{k}"] {
+                    let line = "get " + template.replacingOccurrences(of: "{k}", with: spelling) + " status=200"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    if (0 ... (characters.count - shown)).contains(where: {
+                        out.contains(String(characters[$0 ..< $0 + shown]))
+                    }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// A key glued to a word of a URL, which plain text takes and the URL's own judging a piece at a time
+    /// does not: at 3233286 such a range was given back (200,000 random lines of URLs and keys: 638 keys
+    /// showed 8 bytes or more, against 17 as plain text). A range that holds a capital or 16 hex digits in
+    /// pieces of hex digits alone stays replaced.
+    func testAURLGivesNothingBackThatCouldHoldAKey() {
+        for (line, expected) in [
+            ("get x://bYa5Dvc01MAq/XW6vwlIXxQ/ab/1 status=200", "get x:<redacted> status=200"),
+            ("get https://hV2Ktt/KlFsirhBljCEGCng status=200", "get https:<redacted> status=200"),
+            ("get https://[2001:db8::1]:d5:47:44:4b:a1:b1:9b:41:46:57:2b:06:98:b1:d5:3a-GETdc.0f.8b.f9.b4.40.3e.c9.a7"
+                + ".20.35.8a.55.8c.e2.c4/up status=200",
+             "get https://[<redacted>.<redacted> status=200"),
+            // What stays: an address and the words of a path; an IPv6 address of 16 digits or more does not.
+            ("get https://10.20.30.40:8080/api/v2/ring/upload status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+            ("get https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring status=200",
+             "get https://[2001:db8:1:2:3:4:5:6]:8443/api/v2/ring status=200"),
+            ("get wss://[fe80::1c2b:3a4d:5e6f:7a8b]:27419/stream status=200", "get wss://[<redacted> status=200"),
+            // The bound: 15 hex digits in pieces of hex digits alone stay, 16 do not.
+            ("get https://10.20.30.40:8080/api/v2/ring/b0c status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/b0c status=200"),
+            ("get https://10.20.30.40:8080/api/v2/ring/b0c1 status=200", "get https://<redacted> status=200"),
+            // The review of 4f78752 (mutants that every test passed): each URL of a line is judged, not only the
+            // first; and a range with an escape stays replaced, as what it stands for is not judged here (the
+            // key `phvm/tuye/jawjgfundtuw` with its second `/` escaped, which only the escape keeps: no piece
+            // holds 22 characters, and the escape breaks the 22 in a row).
+            ("get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200",
+             "get https://localhost/ready then https://10.20.30.40:8080/api/v2/ring/upload status=200"),
+            ("get https://h/keys/phvmstuye/jawjgfundtuw%3d%3d/install status=200", "get https:<redacted> status=200"),
+            ("get https://h/keys/phvm/tuye%2fjawjgfundtuw/install status=200", "get https:<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: keys glued to a host or a word of the path.
+        var random = SplitMix(state: 0x91ed_0a11_ba5e_0b64)
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 60 {
+            let key = (0 ..< 16).map { _ in UInt8(truncatingIfNeeded: random.next()) }
+            let hex = key.map { String(format: "%02x", $0) }
+            let base64 = Data(key).base64EncodedString()
+            // Each form, and how many of its characters in a row show 8 bytes.
+            let forms: [(String, Int)] = [
+                (base64, 11), (String(base64.dropLast(2)), 11),
+                (base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_"), 11),
+                (hex.joined(separator: "."), 23), (hex.joined(separator: ":"), 23),
+            ]
+            for (spelling, shown) in forms {
+                for template in ["x://b{k}/ab/1", "https://h{k}", "https://ring.example.org/api/v2/ring{k}/up",
+                                 "https://10.20.30.40:8080/up{k}", "https://u:p@h{k}/up", "a://b/{k}x/c"] {
+                    let line = "get " + template.replacingOccurrences(of: "{k}", with: spelling) + " status=200"
+                    let out = LogScrubber.scrub(line)
+                    let characters = Array(spelling)
+                    if (0 ... (characters.count - shown)).contains(where: {
+                        out.contains(String(characters[$0 ..< $0 + shown]))
+                    }) {
+                        failures += 1
+                        if example.isEmpty { example = "\(line) -> \(out)" }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// A key in standard base64 with no capital that a `/` parts into pieces of a URL: the review of 4f78752
+    /// found 5 in its million uniformly random keys (and the same 5 padded) given back whole in
+    /// `/keys/<key>/install`, which bc0ec79 replaced; and its keys of small letters only.
+    func testAKeyWithNoCapitalAcrossASlashOfAURLIsRedacted() {
+        for (line, expected) in [
+            ("get https://ring.example.org/keys/afhtygatrxy/xoqg++05hw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/afhtygatrxy/xoqg++05hw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/7oujkruty5kjzu6nd45/qg/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/7oujkruty5kjzu6nd45/qg==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/hn7ptf0fg9a8+8/v9oae0w/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/hn7ptf0fg9a8+8/v9oae0w==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/66u036ybcwaa+gvkmyl2/w/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/66u036ybcwaa+gvkmyl2/w==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://ring.example.org/keys/rpm4mps/8ldm9sdy/2wpaw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/rpm4mps/8ldm9sdy/2wpaw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://h/keys/phvmstuye/jawjgfundtuw/up/install status=200", "get https:<redacted> status=200"),
+            ("get https://ring.example.org/keys/phvmstuye/jawjgfundtuw/install status=200",
+             "get https://ring.example.<redacted> status=200"),
+            ("get https://ring.example.org/keys/phvmstuye/jawjgfundtuw==/install status=200",
+             "get https://ring.example.<redacted>/install status=200"),
+            ("get https://phvmstuye/jawjgfundtuw/up status=200", "get https:<redacted> status=200"),
+            // What this costs: a path of words whose 22 characters in a row end in `g` or `w` (as at bc0ec79).
+            ("upload url=https://oura.example.com/api/v2/ring/upload/logs status=200",
+             "upload url=https://oura.example.<redacted> status=200"),
+            // The bound: 21 such characters in a row stay (`8080/api/v2/ring/blog`), 22 do not.
+            ("get https://10.20.30.40:8080/api/v2/ring/blog status=200",
+             "get https://10.20.30.40:8080/api/v2/ring/blog status=200"),
+            ("get https://10.20.30.40:8080/api/v2/ring/xblog status=200", "get https://<redacted> status=200"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+        // Seeded: such keys (22 characters of small letters, digits, `+` and `/`, one `/` at least, the last `g`
+        // or `w`, so 16 bytes) as a piece, padded, the host, glued to a word, after an address.
+        var random = SplitMix(state: 0x10e5_ca5e_51a5_4f00)
+        let alphabet = Array("abcdefghijklmnopqrstuvwxyz0123456789+/")
+        var failures = 0
+        var example = ""
+        for _ in 0 ..< 200 {
+            var characters = (0 ..< 21).map { _ in alphabet[Int(random.next() % UInt64(alphabet.count))] }
+            characters[Int(random.next() % 19) + 1] = "/"
+            characters.append(random.next() % 2 == 0 ? "g" : "w")
+            let key = String(characters)
+            XCTAssertEqual(Data(base64Encoded: key + "==")?.count, 16, key)
+            for template in ["https://ring.example.org/keys/{k}/install", "https://ring.example.org/keys/{k}==/install",
+                             "https://{k}/up", "https://h/a{k}b/c", "https://10.20.30.40:8080/up/{k}"] {
+                let line = "get " + template.replacingOccurrences(of: "{k}", with: key) + " status=200"
+                let out = LogScrubber.scrub(line)
+                // 11 characters hold 8 bytes at the best alignment.
+                if (0 ... 11).contains(where: { out.contains(String(characters[$0 ..< $0 + 11])) }) {
+                    failures += 1
+                    if example.isEmpty { example = "\(line) -> \(out)" }
+                }
+            }
+        }
+        XCTAssertEqual(failures, 0, example)
+    }
+
+    /// Bounds that no test held (round 2 finding 3: mutants that every test passed).
+    func testSeparatorsWordsPaddingAndSignsAtTheirBounds() {
+        let pairs = hex("4431967d8bacc2659743142b68391d9a").map { String(format: "%02x", $0) }
+        for (line, expected) in [
+            // Quotes and backslashes do not count towards a separator's three characters (`"], ["` has three
+            // that do), not even escaped once more.
+            ("key [" + pairs.map { #"["\#($0)"]"# }.joined(separator: ", ") + "]", #"key [["<redacted>"]]"#),
+            ("key [" + pairs.map { "['\($0)']" }.joined(separator: ", ") + "]", "key [['<redacted>']]"),
+            ("key [" + pairs.map { #"\\\"\#($0)\\\""# }.joined(separator: ", ") + "]", #"key [\\\"<redacted>\\\"]"#),
+            // Three characters link (four do not, see the holes), and a character outside ASCII counts once.
+            ("key " + pairs.joined(separator: " <-> ") + " end", "key <redacted> end"),
+            ("key " + pairs.joined(separator: " \u{2190}\u{2192} ") + " end", "key <redacted> end"),
+            // A group of three digits shows 16-bit words, as one of four does: eight words, 16 bytes.
+            ("install abc:1:2:3:4:5:6:7", "install <redacted>"),
+            // `%3D` is padding: `==` after the last 22 characters of a key glued to a word.
+            ("id keyaxpqmemsabtqpttrrhgpqw%3D%3D end", "id <redacted> end"),
+            // `-` is a sign for rule 6(a), as the header says.
+            ("hsts Strict-Transport-Security", "hsts <redacted>"),
+            // A word of 22 letters that ends as 16 bytes do, replaced as the header says.
+            ("ble peripheralIsConnecting", "ble <redacted>"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
     }
 
     // MARK: The other direction
+
+    /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
+    func testEveryMessageTheAppLogsPassesUnchanged() throws {
+        // Each call of a method of `Log` (`.note(<category>, <message>)`, with or without space or a line break
+        // before `(`) in the app's and RingCore's sources: its message is literals joined by `+`, or a choice
+        // `c ? a : b` of them, filled with realistic samples of what it interpolates. A message of another
+        // form fails, and an interpolation with no samples here fails with "add samples for <file:line>", so a
+        // package that adds a log call must register it here.
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        var sources: [(name: String, text: [Character])] = []
+        for directory in ["App/Sources", "RingCore/Sources"] {
+            let root = ios.appendingPathComponent(directory)
+            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
+            XCTAssertFalse(files.isEmpty, root.path)
+            for case let file as URL in files where file.pathExtension == "swift" {
+                sources.append((file.lastPathComponent, Array(try String(contentsOf: file, encoding: .utf8))))
+            }
+        }
+        let counts = ["0", "1", "2", "3", "7", "10", "12", "99", "100", "412", "1000", "4096", "146435"]
+        let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
+        let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
+        let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
+                     "not_found", "-"]
+        let bytes = (0 ... 255).map { String(format: "%02x", $0) }
+        let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
+        let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + ["syncWait"]
+        let outcomes: [SessionOutcome] = [.ok, .latched(reason: "any"), .error(reason: "any"), .skipped(.gateHeld),
+                                          .skipped(.pairingWaits), .skipped(.alreadyRunning), .skipped(.other)]
+        // Samples by `<file>: <expression>`, or by the expression in any file.
+        var values: [String: [String]] = [
+            // BLETransport: an ATT error code is one byte.
+            "code": (0 ... 255).map(String.init),
+            // The drain, the uploader and the bundle import, as they word their outcomes, counts and durations.
+            "s.ignored": counts, "counted": counts, "summary.count": counts, "parse.records.count": counts,
+            "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
+            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
+            #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
+            "Self.name(action)": ["done", "reject bad_record", "stop 401", "pause ring_not_authorised",
+                                  "retry after 30 s", "back off", "bug not_found"],
+            "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled"],
+            "when": ["before the store", "with the stored credentials"],
+            "error": ["unreadable", "tooLarge", "notJSON", "duplicateKey", "unknownKey", "unsupportedVersion",
+                      "badName", "badBaseURL", "badToken"]
+                + ["missingKey", "wrongType", "badBase64", "oversized", "notDER"].flatMap { kind in
+                    fields.map { "\(kind)(\"\($0)\")" }
+                },
+            "reason": ["no ring entry", "no ring key", "state or key unreadable", "latch or drain pause",
+                       "state unreadable"],
+            "Self.describe(bytes)": ["empty"] + (0 ... 255).flatMap { tag in
+                [1, 2, 4, 18, 20].map { "tag 0x\(String(tag, radix: 16)) length \($0)" }
+            },
+            "Self.hexByte(result)": bytes, "Self.hexByte(frame.payload[1])": bytes,
+            // The pairing wizard (WP5c): its steps, phases, probe classes, replies and server answers.
+            "step.rawValue": steps, "phase": ["r1", "r5", "unknownInstall", "r10", "r11", "r12", "r13", "r16", "r17"],
+            "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
+            "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
+            "Self.hexByte(p[1])": bytes,
+            #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
+            #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
+                + counts.map { "a 25 reply of \($0) bytes, no other status" },
+            "transport.lastAttErrorWasInsufficientSecurity": ["true", "false"],
+            "Self.describeServer(error)": ["no response"] + (statuses + ["no status"]).flatMap { status in
+                (codes.dropLast() + [""]).map { "\(status) \($0)" }
+            },
+            "Pairing.swift: Self.describe(outcome)": ["latched"] + steps.map { "stopped at \($0)" },
+            // The background coordinator (WP6d), as it describes a session's end.
+            "BackgroundCoordinator.swift: Self.describe(outcome)": outcomes.map(BackgroundCoordinator.describe),
+            #"cancelled ? "; link cancelled" : """#: ["", "; link cancelled"],
+        ]
+        var missing: [String] = []
+        func fill(_ template: [Piece], at place: String) -> [String] {
+            var filled = [""]
+            for piece in template {
+                switch piece {
+                case .text(let text): filled = filled.map { $0 + text }
+                case .value(let expression):
+                    let file = place.prefix(while: { $0 != ":" })
+                    guard let options = values["\(file): \(expression)"] ?? values[expression] else {
+                        missing.append("add samples for \(place): \(expression)")
+                        return []
+                    }
+                    filled = filled.flatMap { message in options.map { message + $0 } }
+                }
+            }
+            return filled
+        }
+        // The drain's outcomes as it words them, with every reason its source gives.
+        let drain = try XCTUnwrap(sources.first(where: { $0.name == "DrainEngine.swift" })?.text)
+        var reasons: Set<String> = []
+        for start in drain.indices where drain[start...].starts(with: "reason: \"") {
+            let line = drain[..<start].filter { $0 == "\n" }.count + 1
+            for template in templates(drain, start + 8 ..< literalEnd(drain, start + 8)) ?? [] {
+                reasons.formUnion(fill(template, at: "DrainEngine.swift:\(line)"))
+            }
+        }
+        XCTAssertTrue(reasons.contains("the ring refused a command, code 01"), "\(reasons.sorted().prefix(3))")
+        let drainOutcomes = ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map { "skipped (\($0))" }
+            + reasons.sorted().flatMap { ["latched (\($0))", "error (\($0))"] }
+        values["DrainEngine.swift: Self.describe(outcome)"] = drainOutcomes
+        values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
+        // Each method of `Log`, so that a method added to it is read as well.
+        let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
+        let body = try XCTUnwrap(protocols.range(of: "public protocol Log:")).upperBound
+        let methods = protocols[body...].prefix(while: { $0 != "}" }).components(separatedBy: "func ").dropFirst()
+            .map { String($0.prefix(while: { $0 != "(" })) }
+        XCTAssertEqual(methods, ["note"])
+        var calls = 0
+        var unsupported: [String] = []
+        func read(_ s: [Character], _ name: String) -> [String] {
+            var messages: [String] = []
+            for start in s.indices where s[start] == "." {
+                // `.note(` and `.note (`, which Swift reads as a call; and `.note` with `(` on the next line,
+                // which Swift does not compile, read as one too, so that no spelling is skipped.
+                let open = methods.compactMap { method -> Int? in
+                    guard s[(start + 1)...].starts(with: method) else { return nil }
+                    var open = start + 1 + method.count
+                    while open < s.count, s[open].isWhitespace { open += 1 }
+                    return open < s.count && s[open] == "(" ? open : nil
+                }.first
+                guard let open else { continue }
+                let place = "\(name):\(s[..<start].filter { $0 == "\n" }.count + 1)"
+                let close = groupEnd(s, open)
+                let arguments = split(s, open + 1 ..< close - 1, at: ",")
+                guard arguments.count == 2, let made = templates(s, arguments[1]) else {
+                    unsupported.append("a log call of another form at \(place): \(String(s[start ..< close]))")
+                    continue
+                }
+                calls += 1
+                messages += made.flatMap { fill($0, at: place) }
+            }
+            return messages
+        }
+        // The reader on the forms the calls take: a choice, literals joined by `+`, a literal inside an
+        // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped);
+        // and a message of another form, which is reported, not skipped.
+        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
+            + #"log.note("ble", "new \(unsampled)")"# + "\n"
+            + #"log?.note ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + "log?.note\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"
+            + #"log?.note("ble", message)"#
+        XCTAssertEqual(read(Array(sample), "sample"),
+                       durations.map { "in \($0) ms" } + codes.flatMap { code in
+                           ["before the store", "with the stored credentials"].map { "x \(code), \($0)" }
+                       })
+        XCTAssertEqual(missing, (2 ... 4).map { "add samples for sample:\($0): unsampled" })
+        XCTAssertEqual(unsupported, [#"a log call of another form at sample:6: .note("ble", message)"#])
+        calls = 0
+        missing = []
+        unsupported = []
+        let messages = sources.flatMap { read($0.text, $0.name) }
+        XCTAssertEqual(missing, [], "\(missing.count) interpolations without samples")
+        XCTAssertEqual(unsupported, [])
+        // On the tree merged with main at 8409f86 (WP5b, WP5c, WP6b, WP6d), 100 calls give 27,091 messages.
+        // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
+        // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
+        XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
+                           "session ended: latched; link cancelled", "gate set: 0 pending connects cancelled",
+                           "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02"])
+            .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
+        let changed = messages.filter { LogScrubber.scrub($0) != $0 }
+        XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
+    }
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
         for line in [
@@ -202,13 +1505,77 @@ final class OSLogTests: XCTestCase {
     func testTheDocumentedHolesPass() {
         for line in [
             "write 24 10",                    // two groups
-            "key 4431    967d    8bac",       // groups four characters apart
             "write 12:34:56",                 // three bytes that read as a time of day
             #"write \x24\x10"#,               // two escapes
+            "write 2f ---> 11 ---> 2d ---> a3",  // a frame whose separators have four characters
+            #"write \x2fABCD\x11ABCD\x2d"#,     // escapes four characters apart, outside a bytes literal
             "state fadedcab",                 // a hex word of letters only
             "id 1803080010",                  // a hex word of digits only
+            // No key bytes are pinned here (round 5): the holes that let a key pass are only listed in the
+            // header.
         ] {
             XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    func testEscapesLinkedToTheEndOfARedactionGoWithIt() {
+        // Finding F3(b): rule 2 took the `22` of `%22`, and the two escapes after it passed.
+        for (line, expected) in [
+            (#"x 9001-01-01.263767651->A0A6BFA 6708=%22\x3c\x42 ok"#, "x <redacted> ok"),
+            (#"write 2f 11 2d=%22\x3c\x42 ok"#, "write <redacted> ok"),
+            (#"key 44 1 96 d 8b ac 2 65 97 3 14 2b 8 39 1d %9a ok"#, "key <redacted> ok"),
+            // After the other rules as well: 16 hex digits, a short frame, base64.
+            (#"key 4431967d8bacc2659743142b68391d9a\x41 ok"#, "key <redacted> ok"),
+            (#"frame 2f112d0102 \x41\x42 ok"#, "frame <redacted> ok"),
+            (#"key RDGWfYuswmWXQxQraDkdmg==, %41 ok"#, "key <redacted> ok"),
+            // Not linked: four characters or a line break between.
+            (#"frame 2f112d0102 abc\x41 ok"#, #"frame <redacted> abc\x41 ok"#),
+            ("frame 2f112d0102\n\\x41 ok", #"frame <redacted> \x41 ok"#),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
+        }
+    }
+
+    func testEscapesOnSeparateLinesAreNotLinked() {
+        // Rule 4 links escapes across anything but a line break; the line breaks become spaces.
+        XCTAssertEqual(LogScrubber.scrub("write \\x2f\n\\x11\r\n\\x2d"), #"write \x2f \x11  \x2d"#)
+        XCTAssertEqual(LogScrubber.scrub("write \\x2f \\x11 \\x2d"), "write <redacted>")
+    }
+
+    /// Each rule and each kept form just inside and just outside its bound.
+    func testEachRuleAtItsBound() {
+        for (line, expected) in [
+            // Rule 1: 16 hex digits in a row inside a word; 15 pass.
+            ("nonce g0e2d6a0a08c99b43", "nonce g<redacted>"),
+            ("nonce g0e2d6a0a08c99b4", "nonce g0e2d6a0a08c99b4"),
+            // Rule 4: escapes three characters apart are linked (four apart pass, see the holes).
+            (#"write \x2fABC\x11ABC\x2d"#, "write <redacted>"),
+            // Rule 5: 8 hex digits with a digit and a letter; 7 pass.
+            ("frame 2f112d01 sent", "frame <redacted> sent"),
+            ("frame 2f112d0 sent", "frame 2f112d0 sent"),
+            // Rule 6: 16 characters with a digit; 15 pass.
+            ("token Gh1Gh1Gh1Gh1Gh1G", "token <redacted>"),
+            ("token Gh1Gh1Gh1Gh1Gh1", "token Gh1Gh1Gh1Gh1Gh1"),
+            // A date followed by `,` and a digit is the head of a chain, not a date.
+            ("at 2026-12-08,44,31", "at <redacted>"),
+            ("at 2026-12-08, 44", "at 2026-12-08, 44"),
+            // A UUID likewise.
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-44-31", "id <redacted>"),
+            ("id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab- 44", "id 6f1c2a34-9b7e-4c1d-8a2f-0123456789ab- 44"),
+            // Day 1-31.
+            ("at 2026-12-31 18:25", "at 2026-12-31 18:25"),
+            ("at 2026-12-32 18:25", "at <redacted>"),
+            ("at 2026-12-00 18:25", "at <redacted>"),
+            // Minute 0-59, second 0-60 (a leap second).
+            ("at 12:59:56", "at 12:59:56"),
+            ("write 12:60:56", "write <redacted>"),
+            ("at 23:59:60", "at 23:59:60"),
+            ("write 12:34:61", "write <redacted>"),
+            // A fraction of up to nine digits; a tenth makes it no time, and the three bytes before go.
+            ("at 18:25:48.123456789", "at 18:25:48.123456789"),
+            ("at 18:25:48.1234567890", "at <redacted>.1234567890"),
+        ] {
+            XCTAssertEqual(LogScrubber.scrub(line), expected, line)
         }
     }
 
@@ -246,8 +1613,52 @@ final class OSLogTests: XCTestCase {
         }
     }
 
+    // MARK: Cost (finding: 10 KB of `Gh-` took 9 s)
+
+    /// Long lines of near misses, the reviewer's units among them. Each word start inside a base64 run that
+    /// fails rule 6 scanned the rest of the run again: 40 KB of `Gh-` took 91 s, of `gh/` 76 s. Now a debug
+    /// build takes 6 to 33 ms for any of them; the bound allows 25 ms per KB.
+    func testLongLinesScrubInLinearTime() {
+        let units = ["1 ", "a-", "Ab/", "12:", "gh/", "Gh-", "GH_", "ab cd gh ", #"\x41\x42 gh "#, "Ghij-",
+                     "g0123456789abcde-", "b'b\"", "b'x", "2f 11 ", "ab:cd:ef:gh ", "xY_",
+                     "6f1c2a34-9b7e-4c1d-8a2f-0123456789ab-", "1 12:34:56 ", "2026-12-08 9 ", #"(b'\x41', "#,
+                     #"\x41 b'\x42' "#, "2f112d0102/Ab ", #"\x41\x42\x43Ab "#, #""ab", "#, #"1    "''"   x "#,
+                     #"gh\/"#, "gh%2f", "abcdefghijklmnopqrstuvw-", "abcdefGhijklmnopqrStuw ",
+                     // Round 5: a `J` glued inside a run is no frame start, and must not undo the memo.
+                     "TXJGLLLLLLLLLLLLLLLLL-",
+                     // Each URL here starts inside one chain of groups that runs to the end of the line; judging
+                     // every URL anew scanned the rest of the chain again (40 KB of `a://b ` took 616 ms -O).
+                     "a://b ", "ab://c?", "a:// "]
+        for unit in units {
+            // The small size first: a quadratic scrub fails there within a second or so instead of holding
+            // the run for minutes on the large one.
+            for size in [4_000, 40_000] {
+                let line = String(repeating: unit, count: size / unit.utf8.count)
+                let limit = Double(size) / 40_000
+                let started = Date()
+                _ = LogScrubber.scrub(line)
+                let seconds = Date().timeIntervalSince(started)
+                XCTAssertLessThan(seconds, limit, "\(size) bytes of \(unit.debugDescription)")
+                if seconds >= limit { break }
+            }
+        }
+    }
+
+    func testARunTooWeakForRule6DoesNotShieldTheNextOne() {
+        // What the scrub skips is the rest of a run already found too weak; the next run is judged anew.
+        XCTAssertEqual(LogScrubber.scrub("peripheralIdentifierChanged RDGWfYuswmWXQxQraDkdmg"),
+                       "peripheralIdentifierChanged <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("gh/gh/gh/gh/gh/gh/ RDGWfYuswmWXQxQraDkdmg"), "gh/gh/gh/gh/gh/gh/ <redacted>")
+        XCTAssertEqual(LogScrubber.scrub("Gh-Gh-Gh-Gh-Gh-Gh-Gh-Gh-RDGWfYuswmWXQxQraDkdmg ok"), "<redacted> ok")
+    }
+
     func testLineBreaksAndLength() {
         XCTAssertEqual(LogScrubber.scrub("a\nb\r\nc"), "a b  c")
+        // 500 bytes pass whole; one more and the line is cut at 500.
+        let exact = String(repeating: "x", count: LogScrubber.maxLength)
+        XCTAssertEqual(LogScrubber.scrub(exact), exact)
+        XCTAssertEqual(LogScrubber.scrub(exact + "y"), exact + "...")
+        XCTAssertEqual(LogScrubber.maxLength, 500)
         let long = String(repeating: "x", count: 5000)
         let out = LogScrubber.scrub(long)
         XCTAssertEqual(out.count, LogScrubber.maxLength + 3)
@@ -273,9 +1684,125 @@ final class OSLogTests: XCTestCase {
     }
 }
 
+/// Python's `repr` of bytes, and the quote it chose.
+func pythonRepr(_ bytes: [UInt8]) -> (literal: String, quote: String) {
+    let quote: UInt8 = bytes.contains(0x27) && !bytes.contains(0x22) ? 0x22 : 0x27
+    var inside = ""
+    for byte in bytes {
+        switch byte {
+        case 0x5c: inside += #"\\"#
+        case 0x09: inside += #"\t"#
+        case 0x0a: inside += #"\n"#
+        case 0x0d: inside += #"\r"#
+        case quote: inside += #"\"# + String(UnicodeScalar(byte))
+        case 0x20 ... 0x7e: inside += String(UnicodeScalar(byte))
+        default: inside += String(format: #"\x%02x"#, byte)
+        }
+    }
+    let mark = String(UnicodeScalar(quote))
+    return ("b" + mark + inside + mark, mark)
+}
+
+/// Whether `out` still shows 8 bytes of the key or more, as consecutive pieces of it (each `perPiece` bytes)
+/// joined by `separator`.
+func showsEightKeyBytes(_ out: String, _ pieces: [String], _ separator: String, perPiece: Int) -> Bool {
+    let width = (8 + perPiece - 1) / perPiece
+    return (0 ... (pieces.count - width)).contains { out.contains(pieces[$0 ..< $0 + width].joined(separator: separator)) }
+}
+
+/// SplitMix64, for seeded fuzzing.
+struct SplitMix {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9e37_79b9_7f4a_7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+        return z ^ (z >> 31)
+    }
+}
+
 final class RecordingSink: LogSink, @unchecked Sendable {
     private let lock = NSLock()
     private var _lines: [(category: String, message: String)] = []
     var lines: [(category: String, message: String)] { lock.withLock { _lines } }
     func write(category: String, message: String) { lock.withLock { _lines.append((category, message)) } }
+}
+
+// Reading the app's log calls from its sources (testEveryMessageTheAppLogsPassesUnchanged).
+
+/// A log message as written: its literal text and the expressions it interpolates.
+private enum Piece { case text(String), value(String) }
+
+/// The index just past the literal whose `"` is at `start`, its interpolations and their literals included.
+private func literalEnd(_ s: [Character], _ start: Int) -> Int {
+    var i = start + 1
+    while s[i] != "\"" {
+        if s[i] == "\\", s[i + 1] == "(" { i = groupEnd(s, i + 1) } else { i += s[i] == "\\" ? 2 : 1 }
+    }
+    return i + 1
+}
+
+/// The index just past the `)` that closes the `(` at `start`, literals skipped.
+private func groupEnd(_ s: [Character], _ start: Int) -> Int {
+    var depth = 0, i = start
+    repeat {
+        if s[i] == "\"" { i = literalEnd(s, i); continue }
+        if s[i] == "(" { depth += 1 } else if s[i] == ")" { depth -= 1 }
+        i += 1
+    } while depth > 0
+    return i
+}
+
+/// `range` cut at each `separator` outside literals and parentheses, each part without surrounding space.
+private func split(_ s: [Character], _ range: Range<Int>, at separator: String) -> [Range<Int>] {
+    var parts: [Range<Int>] = [], start = range.lowerBound, i = range.lowerBound
+    func trimmed(_ part: Range<Int>) -> Range<Int> {
+        var (low, high) = (part.lowerBound, part.upperBound)
+        while low < high, s[low].isWhitespace { low += 1 }
+        while high > low, s[high - 1].isWhitespace { high -= 1 }
+        return low ..< high
+    }
+    while i < range.upperBound {
+        if s[i] == "\"" { i = literalEnd(s, i); continue }
+        if s[i] == "(" { i = groupEnd(s, i); continue }
+        if s[i...].starts(with: separator) {
+            parts.append(trimmed(start ..< i))
+            i += separator.count
+            start = i
+            continue
+        }
+        i += 1
+    }
+    return parts + [trimmed(start ..< range.upperBound)]
+}
+
+/// The messages that `range` can be: literals joined by `+`, or `c ? a : b` of such; nil for anything else.
+private func templates(_ s: [Character], _ range: Range<Int>) -> [[Piece]]? {
+    let choice = split(s, range, at: " ? ")
+    if choice.count == 2 {
+        let branches = split(s, choice[1], at: " : ")
+        guard branches.count == 2, let a = templates(s, branches[0]), let b = templates(s, branches[1]) else { return nil }
+        return a + b
+    }
+    var pieces: [Piece] = []
+    for part in split(s, range, at: "+") {
+        guard !part.isEmpty, s[part.lowerBound] == "\"", literalEnd(s, part.lowerBound) == part.upperBound else { return nil }
+        var text = "", i = part.lowerBound + 1
+        while i < part.upperBound - 1 {
+            if s[i] == "\\", s[i + 1] == "(" {
+                let end = groupEnd(s, i + 1)
+                pieces += [.text(text), .value(String(s[i + 2 ..< end - 1]))]
+                text = ""
+                i = end
+            } else {
+                if s[i] == "\\" { i += 1 }  // `\"` and `\\`; the app's messages use no other escape
+                text.append(s[i])
+                i += 1
+            }
+        }
+        pieces.append(.text(text))
+    }
+    return [pieces]
 }

@@ -113,7 +113,7 @@ final class PairingKeyedAfterInstallTests: XCTestCase {
         XCTAssertEqual(w.ring.probes, 5, "R6, R8, after the silence, R8 again, after 25 01 01")
         XCTAssertEqual(atR11.value?.auths, 1)
         XCTAssertEqual(atR11.value?.wizard?.installAckInferred, true)
-        XCTAssertEqual(w.log.count(containing: "R9 probe after 25 01 01: keyed"), 1)
+        XCTAssertEqual(w.log.count(containing: "R9 probe after install code 01: keyed"), 1)
     }
 
     /// The probe after that `25 01 01` answers R02: "refused", no authentication.

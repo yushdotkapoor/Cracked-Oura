@@ -178,10 +178,10 @@ final class BLETransportTests: XCTestCase {
         // The second connection is still usable.
         let write = Task { try await transport.write([0x0c, 0x00]) }
         await waitUntil("write") { driver.writes.count == 1 }
-        driver.emit(.wrote(.writeFailed(att: nil)), attempt: old)
+        driver.emit(.wrote(.writeFailed(att: 0x0f)), attempt: old)
         driver.emit(.wrote(nil))
         try await value(of: write)
-        XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+        XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity, "the old connection's refusal is not this one's")
         await transport.disconnect()
         let received = try await value(of: reader)
         XCTAssertEqual(received, [[1]])
@@ -271,28 +271,79 @@ final class BLETransportTests: XCTestCase {
         }
     }
 
-    func testTheFirstAttErrorDecides() async throws {
-        // Design v3 G1: whether the FIRST write or subscription was refused for security. 0x0e
-        // ("unlikely error") stands for any ATT error that is not about security.
-        for (codes, expected) in [([0x0f, 0x0e], true), ([0x05, 0x0e, 0x0e], true), ([0x0e, 0x0f], false),
-                                  ([0x0e, 0x05, 0x0f], false), ([0x0e], false), ([0x0f], true)] {
-            // During the connect, before it is ready.
+    func testAnySecurityRefusalBeforeTheFirstSuccessfulWriteCounts() async throws {
+        // Design v3 G1, as ruled: any write or subscription refused with 0x05 or 0x0f before the first
+        // successful write. 0x0e ("unlikely error") stands for any ATT error that is not about security.
+        for (codes, expected) in [([0x0f, 0x0e], true), ([0x05, 0x0e, 0x0e], true), ([0x0e, 0x0f], true),
+                                  ([0x0e, 0x0e, 0x05], true), ([0x0e, 0x05, 0x0e], true), ([0x0e], false),
+                                  ([0x0e, 0x0e], false), ([0x05], true), ([0x0f], true), ([], false)] {
+            // Refused writes on a connection, then a write that succeeds.
             let driver = FakeDriver()
             let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
-            let task = Task { try await transport.connect() }
-            await waitUntil("start") { driver.starts.count == 1 }
-            for code in codes { driver.emit(.attError(code: code)) }
-            driver.emit(.ready(peripheralId: Self.ringId))
-            try await value(of: task)
-            XCTAssertEqual(transport.lastAttErrorWasInsufficientSecurity, expected, "\(codes) during the connect")
+            try await connected(transport, driver)
+            for code in codes {
+                let refused = await writeAnswered(transport, driver, .writeFailed(att: code))
+                XCTAssertEqual(refused.failure as? BLEError, .writeFailed(att: code))
+            }
+            let ok = await writeAnswered(transport, driver, nil)
+            XCTAssertNil(ok.failure)
+            XCTAssertEqual(transport.lastAttErrorWasInsufficientSecurity, expected, "\(codes) on the writes")
 
-            // On the first writes of a connection that was ready without any error.
-            let writerDriver = FakeDriver()
-            let fresh = BLECentral(driver: writerDriver).transport(peripheralId: Self.ringId)
-            try await connected(fresh, writerDriver)
-            for code in codes { _ = await writeAnswered(fresh, writerDriver, .writeFailed(att: code)) }
-            XCTAssertEqual(fresh.lastAttErrorWasInsufficientSecurity, expected, "\(codes) on the writes")
+            // Attempts that fail on a refused subscription, then one that works and writes.
+            let retryDriver = FakeDriver()
+            let retried = BLECentral(driver: retryDriver).transport(peripheralId: Self.ringId)
+            for code in codes {
+                let before = retryDriver.starts.count
+                let attempt = Task { try await retried.connect() }
+                await waitUntil("start") { retryDriver.starts.count == before + 1 }
+                retryDriver.emit(.failed(.subscribeFailed(att: code)))
+                let outcome = await result(of: attempt)
+                XCTAssertEqual(outcome.failure as? BLEError, .subscribeFailed(att: code))
+            }
+            try await connected(retried, retryDriver)
+            _ = await writeAnswered(retried, retryDriver, nil)
+            XCTAssertEqual(retried.lastAttErrorWasInsufficientSecurity, expected, "\(codes) on the subscriptions")
         }
+    }
+
+    func testARefusalAfterOtherErrorsStillCounts() async throws {
+        // 0x0e, then 0x0f, then success: the refusal is on record although it was not the first error.
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x0e))
+        XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x0f))
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+        let ok = await writeAnswered(transport, driver, nil)
+        XCTAssertNil(ok.failure)
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+    }
+
+    func testAnErrorOnANotificationNeverCounts() async throws {
+        // A notification's error, of any kind, neither makes the record nor hides a later refusal.
+        let driver = FakeDriver()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId)
+        try await connected(transport, driver)
+        driver.emit(.attError(code: 0x0e))
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x0f))
+        XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
+
+        // 0x05 and 0x0f on notifications, during the connect and after it, before any write.
+        let quiet = FakeDriver()
+        let fresh = BLECentral(driver: quiet).transport(peripheralId: Self.ringId)
+        let task = Task { try await fresh.connect() }
+        await waitUntil("start") { quiet.starts.count == 1 }
+        quiet.emit(.attError(code: 0x05))
+        quiet.emit(.attError(code: 0x0f))
+        quiet.emit(.ready(peripheralId: Self.ringId))
+        try await value(of: task)
+        quiet.emit(.attError(code: 0x0f))
+        quiet.emit(.attError(code: 0x05))
+        XCTAssertFalse(fresh.lastAttErrorWasInsufficientSecurity)
+        let ok = await writeAnswered(fresh, quiet, nil)
+        XCTAssertNil(ok.failure)
+        XCTAssertFalse(fresh.lastAttErrorWasInsufficientSecurity)
     }
 
     func testNothingAfterTheFirstSuccessfulWriteIsEvidence() async throws {
@@ -346,8 +397,8 @@ final class BLETransportTests: XCTestCase {
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
         try await connected(transport, driver)
         XCTAssertFalse(transport.lastAttErrorWasInsufficientSecurity)
-        // An ATT error on a notification counts as well.
-        driver.emit(.attError(code: 0x05))
+        // A refused write of the new connection is on its record.
+        _ = await writeAnswered(transport, driver, .writeFailed(att: 0x05))
         XCTAssertTrue(transport.lastAttErrorWasInsufficientSecurity)
     }
 
@@ -633,6 +684,18 @@ final class BLETransportTests: XCTestCase {
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 101.5), .no)
         // From here on a disconnect of that ring is a real one.
         XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertEqual(cancels, PendingCancels(limit: 10))
+    }
+
+    func testTheOwedCallbackIsTakenOnlyOnce() {
+        // disconnect() with no connect() after it: the driver's own callback arrives and nothing asks.
+        var cancels = PendingCancels(limit: 10)
+        cancels.cancelled("ring", linkExisted: true, at: 100)
+        XCTAssertTrue(cancels.disconnectArrived("ring"), "the driver's own callback")
+        // The next disconnect of that ring is a real one, to be reported ...
+        XCTAssertFalse(cancels.disconnectArrived("ring"), "a second callback is not the driver's own")
+        // ... and a new attempt does not wait for a callback that has come.
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 100.5), .no)
         XCTAssertEqual(cancels, PendingCancels(limit: 10))
     }
 
