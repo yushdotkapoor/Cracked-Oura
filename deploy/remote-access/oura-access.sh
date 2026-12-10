@@ -48,7 +48,12 @@ OPENSSL=${OPENSSL:-/usr/bin/openssl}
 [ -x "$OPENSSL" ] || OPENSSL=$(command -v openssl)
 
 NGINX_CONF_DIR=${CRACKED_OURA_NGINX_DIR:-/etc/nginx/cracked-oura}
-NGINX_SITE=/etc/nginx/sites-available/cracked-oura
+NGINX_ETC=${CRACKED_OURA_NGINX_ETC:-/etc/nginx}   # for tests, as CRACKED_OURA_NGINX_DIR
+# Absolute, as PKI_DIR below: install reads pki/ from inside it.
+[[ $NGINX_CONF_DIR == /* ]] || NGINX_CONF_DIR=$PWD/$NGINX_CONF_DIR
+[[ $NGINX_ETC == /* ]] || NGINX_ETC=$PWD/$NGINX_ETC
+NGINX_SITE=$NGINX_ETC/sites-available/cracked-oura
+NGINX_LINK=$NGINX_ETC/sites-enabled/cracked-oura
 CA_NAME="Private Home CA"
 SERVER_DAYS=800   # Apple accepts at most 825 days for server certificates
 DEVICE_DAYS=730
@@ -263,10 +268,12 @@ write_settings_locked() {
     put_in_place "$tmp" "$SETTINGS"
 }
 
+# $1: the name to read access.env by (install's is relative to pki/); messages name $SETTINGS.
 load_settings() {
+    local file=${1:-$SETTINGS}
     # Not -f, which follows a link: read_settings refuses a link, and reads a FIFO as empty.
-    [ -e "$SETTINGS" ] || [ -L "$SETTINGS" ] || die "run 'oura-access.sh init <hostname>' first"
-    read_settings
+    [ -e "$file" ] || [ -L "$file" ] || die "run 'oura-access.sh init <hostname>' first"
+    read_settings "$file"
 }
 
 # access.env is read, never sourced: install reads it as root, and pki/ can be written by the owner's uid, which
@@ -275,10 +282,10 @@ load_settings() {
 # zeros). So no value can hold shell code, or a space, ';', '{' or quote for nginx. add-app checks the address
 # more strictly (valid_host, valid_port).
 read_settings() {
-    local text line key value n=0 seen=" " LC_ALL=C
+    local file=${1:-$SETTINGS} text line key value n=0 seen=" " LC_ALL=C
     # Read once (read_capped). The "." keeps the newlines at the end, which $(...) would cut; bash drops a NUL (with
     # a warning, sent to /dev/null here), as `read` did, and the checks below see what is left.
-    { text=$(read_capped "$SETTINGS" && echo .); } 2>/dev/null \
+    { text=$(read_capped "$file" && echo .); } 2>/dev/null \
         || die "$SETTINGS could not be read, or is a symbolic link; refusing to use it"
     text=${text%.}
     [ "${#text}" -le "$READ_MAX" ] || die "$SETTINGS is over 1 MiB; refusing to use it"
@@ -301,10 +308,11 @@ read_settings() {
             [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
                 || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
         fi
+        # Ports as decimal from here on: ufw hands "012470" to iptables, which reads it as octal (5432).
         case $key in
             HOST) HOST=$value ;;
-            PORT) PORT=$value ;;
-            BACKEND_PORT) BACKEND_PORT=$value ;;
+            PORT) PORT=$((10#$value)) ;;
+            BACKEND_PORT) BACKEND_PORT=$((10#$value)) ;;
         esac
     done < <(printf '%s' "$text")
     for key in HOST PORT BACKEND_PORT; do
@@ -913,24 +921,56 @@ render_site() {
 }
 
 INSTALL_TMP=""
+LIVE=()          # what install changes in nginx; $INSTALL_TMP/live/<index> holds each one as it was
+LIVE_SAVED=""    # set from the first change until nginx has reloaded: a failure then puts LIVE back
+NEW_CONF_DIR=""  # set when NGINX_CONF_DIR did not exist before
+
+# Puts each path of LIVE back as it was, or removes it if it was not there. Returns 1 if a step failed.
+put_back_live() {
+    local i rc=0
+    for i in "${!LIVE[@]}"; do
+        rm -f -- "${LIVE[i]}" || rc=1
+        if [ -e "$INSTALL_TMP/live/$i" ] || [ -L "$INSTALL_TMP/live/$i" ]; then
+            cp -a -- "$INSTALL_TMP/live/$i" "${LIVE[i]}" || rc=1
+        fi
+    done
+    if [ -n "$NEW_CONF_DIR" ] && [ -d "$NGINX_CONF_DIR" ]; then rmdir -- "$NGINX_CONF_DIR" || rc=1; fi
+    return "$rc"
+}
+
+install_exit() {
+    local rc=$?
+    if [ "$rc" != 0 ] && [ -n "$LIVE_SAVED" ]; then
+        if put_back_live; then
+            echo "The nginx files are back as they were before this install; nginx was not reloaded." >&2
+        else
+            echo "error: the nginx files could not all be put back; fix them (sudo nginx -t) before nginx restarts" >&2
+        fi
+    fi
+    rm -rf -- "$INSTALL_TMP"
+}
 
 cmd_install() {
     [ "$(id -u)" = 0 ] || die "run with sudo: sudo $0 install"
-    load_settings
-    [ -s "$DEVICES_MAP" ] || echo "warning: no devices yet; nobody will be able to connect" >&2
+    # Entered once by its real path, and every file below is read by its name in it: the working directory holds
+    # its inode, so pki/ or a parent swapped for a link later changes nothing root reads. init runs only as the
+    # owner, so a pki/ that root owns is not one it made.
+    cd -P -- "$PKI_DIR" 2>/dev/null || die "run 'oura-access.sh init <hostname>' first"
+    [ "$(stat -c %u .)" != 0 ] || die "$PKI_DIR is owned by root; refusing to install from it"
+    load_settings access.env
+    [ -s devices.map ] || echo "warning: no devices yet; nobody will be able to connect" >&2
 
-    # Removed on every way out, also when a later step fails under set -e. The trap names the
-    # variable and reads it when it runs: a path pasted into the trap text would be run as shell
-    # code, and this command runs as root.
+    # Removed on every way out, also when a later step fails under set -e. The trap names a function, which reads
+    # the variable when it runs: a path pasted into the trap text would be run as shell code, and this runs as root.
     INSTALL_TMP=$(mktemp -d)
-    trap 'rm -rf -- "$INSTALL_TMP"' EXIT
+    trap install_exit EXIT
     # Each file root takes from pki/ is read once (read_capped), into root's own directory, and only that copy is
     # checked and installed: a change to pki/ after this is not installed.
     local name
     for name in ca.crt server.crt server.key devices.map; do
-        [ ! -L "$PKI_DIR/$name" ] && [ -f "$PKI_DIR/$name" ] \
+        [ ! -L "$name" ] && [ -f "$name" ] \
             || die "$PKI_DIR/$name is a symbolic link or not a regular file; refusing to install it"
-        read_capped "$PKI_DIR/$name" > "$INSTALL_TMP/$name" 2>/dev/null \
+        read_capped "$name" > "$INSTALL_TMP/$name" 2>/dev/null \
             || die "$PKI_DIR/$name could not be read, or is a symbolic link; refusing to install it"
         [ "$(stat -c %s -- "$INSTALL_TMP/$name")" -le "$READ_MAX" ] \
             || die "$PKI_DIR/$name is over 1 MiB; refusing to install it"
@@ -946,6 +986,18 @@ cmd_install() {
         *) die "could not check $DEVICES_MAP" ;;
     esac
 
+    # nginx can test only the live files, so they change before it can. What was there is kept, and install_exit
+    # puts it back on a failure before the reload: a configuration nginx refuses stops every site at its next start.
+    LIVE=("$NGINX_CONF_DIR/ca.crt" "$NGINX_CONF_DIR/server.crt" "$NGINX_CONF_DIR/devices.map"
+          "$NGINX_CONF_DIR/server.key" "$NGINX_SITE" "$NGINX_LINK")
+    mkdir -- "$INSTALL_TMP/live"
+    [ -d "$NGINX_CONF_DIR" ] || NEW_CONF_DIR=1
+    local i
+    for i in "${!LIVE[@]}"; do
+        if [ -e "${LIVE[i]}" ] || [ -L "${LIVE[i]}" ]; then cp -a -- "${LIVE[i]}" "$INSTALL_TMP/live/$i"; fi
+    done
+    LIVE_SAVED=1
+
     echo "Installing certificates into $NGINX_CONF_DIR..."
     install -d -m 0700 -o root -g root "$NGINX_CONF_DIR"
     install -m 0644 -o root -g root "$INSTALL_TMP/ca.crt" "$INSTALL_TMP/server.crt" "$INSTALL_TMP/devices.map" \
@@ -955,10 +1007,11 @@ cmd_install() {
     echo "Writing $NGINX_SITE (port $PORT)..."
     render_site "$PORT" "$NGINX_CONF_DIR" > "$INSTALL_TMP/site"
     install -m 0644 -o root -g root "$INSTALL_TMP/site" "$NGINX_SITE"
-    ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/cracked-oura
+    ln -sf "$NGINX_SITE" "$NGINX_LINK"
 
-    nginx -t
+    nginx -t || die "nginx -t refused the new configuration"
     systemctl reload nginx
+    LIVE_SAVED=""
 
     if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
         echo "Allowing TCP $PORT through ufw..."
