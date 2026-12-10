@@ -197,19 +197,31 @@ final class JTestRunTests: XCTestCase {
         XCTAssertTrue(text.contains("ms: 2f 06 21 05 01 00 01 00\n"), text)
     }
 
-    /// The serial's reply late, in the hardware id's window, ahead of the hardware id's: still found, still cut.
-    func testALateSerialIsFoundAndNotShown() async {
-        var replies = Self.keyedRing()
-        replies[fromHex("1803180010")] = replies[fromHex("1803080010")]! + replies[fromHex("1803180010")]!
-        replies[fromHex("1803080010")] = nil
-        let result = await runOnce(ScriptedRing(replies: replies))
-        XCTAssertEqual(result.serial, Self.serial)
-        assertNoSerial(result.text)
-        XCTAssertTrue(result.text.contains("J1 serial: sent 18 03 08 00 10\n  no reply\n"), result.text)
-        XCTAssertTrue(result.text.contains("19 11, status 00, text of 12 bytes shaped AA9999999999, then 4 zero bytes"
-                                           + " [the serial is on the page, not here]"), result.text)
-        XCTAssertTrue(result.text.contains("text \"BLB_03\""), result.text)
-        XCTAssertTrue(result.text.contains("2f 0f 02 01 [the serial, not shown] 07"), result.text)
+    /// The serial's reply outside the serial read's own window, before or after the hardware id's (the review's
+    /// cases a, b and c): either could be the serial, so none is taken. No text of either is shown; the page
+    /// shows no serial, and J1 fails, so the owner runs again.
+    func testAProductInfoReplyOutsideTheSerialWindowFailsClosed() async {
+        let serialReply = Self.keyedRing()[fromHex("1803080010")]!
+        let hwidReply = Self.keyedRing()[fromHex("1803180010")]!
+        let cases: [(name: String, hwidWindow: [[UInt8]], j3Window: [[UInt8]])] = [
+            ("a: serial, then hwid, in the hwid window", serialReply + hwidReply, [fromHex("2f022f01")]),
+            ("b: hwid, then serial, in the hwid window", hwidReply + serialReply, [fromHex("2f022f01")]),
+            ("c: hwid, then serial in J3's window", hwidReply, serialReply + [fromHex("2f022f01")]),
+        ]
+        for c in cases {
+            var replies = Self.keyedRing()
+            replies[fromHex("1803080010")] = nil
+            replies[fromHex("1803180010")] = c.hwidWindow
+            replies[fromHex("0c00")] = c.j3Window
+            let result = await runOnce(ScriptedRing(replies: replies))
+            XCTAssertNil(result.serial, c.name)
+            assertNoSerial(result.text)
+            XCTAssertFalse(result.text.contains("BLB_03"), "\(c.name): the hardware id's text is not shown either")
+            XCTAssertTrue(result.text.contains("J1 serial: sent 18 03 08 00 10\n  no reply\n"), c.name)
+            let unshown = result.text.components(separatedBy: "[not shown: no serial was recognised, so no product-info text is]")
+            XCTAssertEqual(unshown.count - 1, 2, "\(c.name): both product-info replies by their shape only")
+            XCTAssertTrue(result.text.contains("2f 0f 02 01 [12 printable bytes shaped AA9999999999] 07"), c.name)
+        }
     }
 
     /// One product-info reply alone outside the serial's window could be either: no serial is taken, and no

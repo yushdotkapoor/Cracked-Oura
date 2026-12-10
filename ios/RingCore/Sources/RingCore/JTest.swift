@@ -158,15 +158,15 @@ public enum JTest {
                       keyedProbeReply: j3.value)
     }
 
-    /// The serial's reply: the run's first product-info frame (tag 0x19, status 00, some text), as the serial is
-    /// read before the hardware id. It is taken when it came in the serial read's window or a second one (the
-    /// hardware id's) came after it; alone outside that window it could be either, so none is taken.
+    /// The serial's reply: the run's first product-info frame (tag 0x19, status 00, some text), and only when it
+    /// came in the serial read's own window. Outside it, it could be the hardware id's reply, in either order, so
+    /// none is taken and the report fails closed (the owner runs again).
     static func serialFrame(_ done: [Exchange]) -> Frame? {
         let texts: [(step: Command, frame: Frame)] = done.flatMap { exchange in
             exchange.notifications.flatMap { frames($0.bytes) }.filter { Replies.productText($0) != nil }
                 .map { (exchange.command, $0) }
         }
-        guard let first = texts.first, first.step == .serial || texts.count > 1 else { return nil }
+        guard let first = texts.first, first.step == .serial else { return nil }
         return first.frame
     }
 

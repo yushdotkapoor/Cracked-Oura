@@ -90,9 +90,10 @@ Make at most three runs, and send every report.
 then each reply with its time, tag, length and bytes. Three things are left out:
 - the nonce bytes: J2 counts them and checks there are exactly 15;
 - the serial: J1 gives only its shape, for example `AA9999999999`, and its padding; any run of
-  bytes equal to the serial is cut from every other reply too. If the run cannot tell which reply
-  is the serial, it shows no text at all: every `19` reply and every run of six or more printable
-  bytes in any reply appear by their shape only;
+  bytes equal to the serial is cut from every other reply too. The serial is taken only from a
+  reply that comes in the serial read's own window. If it comes later, the run cannot tell it
+  from the hardware id's, so it takes no serial and shows no text at all: every `19` reply and
+  every run of six or more printable bytes in any reply appear by their shape only;
 - the Bluetooth address inside the firmware reply.
 
 The last lines are `J3 result: KEYED_PROBE_REPLY = …` and the transport's notes (`ble: ready`, ATT
@@ -105,9 +106,10 @@ ring as R6 will see the reset one.
 ### Pass or fail
 
 - **J1 passes** when the report has all three replies: the firmware reply (`09 …; api …, firmware
-  …`), the serial reply (`19 …, status 00, text of … bytes shaped …`) and the hardware id reply
-  (`19 …; text "…"`), and the page shows a serial. It fails when any of them is missing, or the
-  report says `no serial was recognised`.
+  …`), the serial reply under `J1 serial` (`19 …, status 00, text of … bytes shaped …`) and the
+  hardware id reply (`19 …; text "…"`), and the page shows a serial. It fails when any of them is
+  missing, the page shows no serial, or the report says `no serial was recognised`: then run
+  again.
 - **J2 passes** on `J2 wants 15: ok`. It fails on `J2 wants 15: NOT 15` or `no reply`.
 - **J3** has no fail: every result is a measurement. Its table is in the next section.
 - **J4 passes** when each of the four `J4 …` steps has at least one `after … ms:` reply line. It
