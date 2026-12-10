@@ -14,6 +14,8 @@
     "build:backend": "cd ../backend && ./venv/bin/python -m PyInstaller --noconfirm build.spec && cd ../frontend",
     "build": "node -e \"require('fs').rmSync('dist', {recursive: true, force: true})\" && npm run build:backend && tsc -b && vite build && tsc -p electron/tsconfig.json && echo '{\"type\":\"commonjs\"}' > dist-electron/package.json && electron-builder",
     "lint": "eslint .",
+    "test": "node --experimental-strip-types --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc -b",
     "preview": "vite preview"
   },
   "build": {

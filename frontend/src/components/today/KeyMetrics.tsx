@@ -49,7 +49,8 @@ export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverri
             sparkline={
                 !showSparkline && !usualRange && !note ? undefined : (
                     <>
-                        {note && <div className="mb-1 truncate px-1 text-xs text-glow-faint">{note}</div>}
+                        {/* Wraps rather than truncates: five tiles a row leave it too little width near 1024 px. */}
+                        {note && <div className="mb-1 px-1 text-xs leading-tight text-glow-faint">{note}</div>}
                         {usualRange && showDelta && (
                             <div className="mb-1 truncate px-1 text-xs text-glow-faint">
                                 Usual <span className="tabular-nums text-glow-muted">{usualRange}</span>
@@ -70,6 +71,7 @@ export function MetricTile({ id, info, value, baseline, day, onOpen, valueOverri
                 )
             }
             onClick={() => onOpen(source ?? id)}
+            description={note}
             className="h-full p-3.5 sm:p-4"
         />
     );

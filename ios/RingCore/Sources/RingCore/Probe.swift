@@ -20,6 +20,13 @@ public enum ProbeClass: String, Sendable {
         default: return .other
         }
     }
+
+    /// A reply to the keyless probe: a 0x0d frame, a `2f … 2f` status, or a frame of any tag other than 0x2f
+    /// and 0x25 (classified `OTHER`). A 0x2f reply to another 0x2f command is not taken for it, nor is a 0x25
+    /// frame, the install's reply: one that comes after R9's 5 s is ignored and the probe decides (review m3).
+    public static func isReply(_ frame: Frame) -> Bool {
+        frame.tag != 0x25 && (frame.tag == 0x0d || frame.tag != 0x2f || frame.payload.first == 0x2f)
+    }
 }
 
 /// What the keyed ring answered to the keyless probe in test J3.

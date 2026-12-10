@@ -176,6 +176,16 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertTrue(w.ring.writes.contains([0x2f, 0x02, 0x20, 0x05]), "the probe was read")
     }
 
+    /// [M 5] R7 and R13 log every byte of the bundling probe's reply, so that reset day records its layout
+    /// (WP-J). App/Tests/UILogTests checks that the app's log scrubber keeps such a line.
+    func testR7AndR13LogTheBundlingReplyBytes() {
+        let w = PairingWorld()
+        w.ring.bundlingOff = false
+        XCTAssertEqual(w.run(), .finished)
+        let bytes = "bundling probe reply: byte0=2f byte1=06 byte2=21 byte3=05 byte4=01 byte5=00 byte6=01 byte7=00"
+        XCTAssertEqual(w.log.lines.filter { $0.contains("bundling probe reply") }, ["pairing: R7 " + bytes, "pairing: R13 " + bytes])
+    }
+
     /// Review MR36: R14 waits 1 s on the link after `12 09` before it sends `0c 00`.
     func testR14WaitsOneSecondAfterSettingTheClock() throws {
         let w = PairingWorld()
