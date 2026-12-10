@@ -14,11 +14,17 @@ The tool only works against a scratch instance:
 - They refuse a data directory that holds a symbolic link anywhere in it (the database, its journals, the marker, the
   export's zip, a subdirectory, any file) or a file with a second hard link. Through either, a file the backend
   writes could belong to another directory, the live one included. This is checked before any backend module is
-  imported. `--data-dir` itself must be the directory, not a symbolic link to it. The marker and the lock are opened
-  with `O_NOFOLLOW`. `prepare` writes the export's zip to a new file in the directory (created with `O_EXCL` and
-  `O_NOFOLLOW`), and removes it after the import. These checks are for a link left there by accident, not for a
-  process that swaps one in while the tool runs: the backend then opens the lock and the database by path
-  (`role.take_server_lock`, `database.py`), a moment after the last check.
+  imported. `--data-dir` itself must be the directory, not a symbolic link to it.
+- The tool itself opens three files with `O_NOFOLLOW`: the marker, each time the tool reads the role itself;
+  `ring_devices.json`, in `run`'s token check; and the export's zip, which `prepare` writes to a new file
+  created with `O_EXCL` and `O_NOFOLLOW` (`tempfile.mkstemp`) and removes after the import. Every other file in the
+  directory is opened by path, following links:
+  - the lock, by `role.take_server_lock` (`O_CREAT`);
+  - the marker, when the backend reads it again (`role.read_role`);
+  - the database and its journals, by `database.py` and SQLite;
+  - the database, by `run`'s read-only view.
+  Only the link scans protect those files. `prepare` scans before the lock, after it, and before each write;
+  `run` scans once, at its start.
 - `prepare` repeats every check after it takes the server lock and again before each write (the import and the
   ring's registration). It holds the lock until it exits.
 - `run` first asks the server at `--url` for its role (`GET /api/ring/v1/status`). It continues only when the answer
@@ -29,6 +35,16 @@ The tool only works against a scratch instance:
   server's short error code. As a second safeguard, every line it prints passes through a filter that masks the
   launch token, both device tokens and anything that looks like a token (`cor1_…`, `Bearer …`) as `***`.
 - There is **no option to post to the live instance**.
+
+Accepted limits, by the project lead's ruling:
+
+- A process that is actively racing the tool can swap a link in between the last scan and the backend's open of the
+  lock or the database. The checks are meant for a link left there by accident.
+- Binding check 1 (below) calls private helpers of `backend/src/ring/devices.py` (`_parse_token`, `_parse_bytes`,
+  `_entry_accepts`), so that it reuses the backend's own token check. A test fails if their behaviour changes.
+- Bind mounts are not detected. A bind mount is not a link, so the scans cannot see one inside the directory.
+- Free-text server fields are never printed: not an error's detail, and not the decoder's `last_error`. The tool
+  says only that `last_error` is set, so read it from `GET /api/ring/v1/status`.
 
 ## Commands
 
