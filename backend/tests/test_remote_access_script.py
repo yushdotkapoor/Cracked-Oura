@@ -475,9 +475,11 @@ def test_usage_gains_only_the_add_app_line_and_three_paragraphs(both):
         assert new_lines[end - 1] == "" and "After revoke-device the name cannot be given to an app again" in text
         assert "Only install runs with sudo: every command that writes in the PKI directory refuses" in text
         rest = new_lines[:start] + new_lines[end:]
-        assert [line for line in rest if line not in added] == old_lines
-        # The end is as it always was (the old script already showed its first two lines of code).
-        assert new_lines[-3:] == old_lines[-3:] == ["set -euo pipefail", "umask 077", ""]
+        # The old script also showed its first two lines of code and a blank line (heavy audit ops-2); now the
+        # usage ends with the comment.
+        assert old_lines[-3:] == ["set -euo pipefail", "umask 077", ""]
+        assert [line for line in rest if line not in added] == old_lines[:-3]
+        assert new_lines[-1] == new_lines[end]
 
 
 def test_the_help_text_says_when_revoke_device_warns(box):

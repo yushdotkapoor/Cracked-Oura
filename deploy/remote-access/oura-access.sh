@@ -1045,5 +1045,5 @@ case "${1:-}" in
     icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
-    *) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 1 ;;   # the opening comment, without the code after it
 esac
