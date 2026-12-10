@@ -1,7 +1,7 @@
 // Probe classification (amendment 1 G1-1).
 //
-// The battery reply below is test data ported from open_oura (crates/oura-protocol/src/device.rs:126-130),
-// under its licence:
+// The battery reply and the batch summary `2f0a420800039e0e00000000` below are test data ported from open_oura
+// (crates/oura-protocol/src/device.rs:126-130, events.rs:1203-1206), under its licence:
 //
 //   MIT License
 //

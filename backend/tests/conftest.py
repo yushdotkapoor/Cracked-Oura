@@ -11,11 +11,13 @@ or one test at a time in one process, for debugging (`-n 0`):
 The backend resolves its data directory and opens the database at import time,
 so the environment is configured here, before any test module imports `backend`.
 Every test process (the run, and each xdist worker) makes its own new data directory, HOME and GNUPGHOME
-inside the ones given (in the system temp directory for one not given), and refuses to run in the real home.
+inside the ones given (in the system temp directory for one not given), refuses to run in the real home, and
+removes the three when it ends.
 """
 import fcntl
 import os
 import pwd
+import shutil
 import tempfile
 from contextlib import contextmanager
 from typing import Iterator, Optional
@@ -25,6 +27,7 @@ import pytest
 _REAL_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
 _WORKER = os.environ.get("PYTEST_XDIST_WORKER", "main")
 _CLAIMS = []  # a descriptor of each directory this process claimed, locked until it exits
+_MADE = []  # the directories this process made, removed when it ends (pytest_unconfigure)
 
 
 def _outside_real_home(path: str) -> str:
@@ -56,6 +59,7 @@ def _own_dir(variable: str) -> str:
     parent = _outside_real_home(os.environ.get(variable) or tempfile.gettempdir())
     os.makedirs(parent, mode=0o700, exist_ok=True)
     path = _outside_real_home(tempfile.mkdtemp(prefix=f"cracked-oura-test-{_WORKER}-", dir=parent))
+    _MADE.append(path)
     _claim(path)
     os.environ[variable] = path
     return path
@@ -67,6 +71,26 @@ _own_dir("GNUPGHOME")
 os.environ["CRACKED_OURA_API_TOKEN"] = "test-token"
 
 TEST_TOKEN = "test-token"
+
+
+def pytest_unconfigure(config):
+    """
+    Removes the directories this process made. A worker's are inside the controller's, and the controller ends
+    after its workers, so a worker killed before its own removal leaves nothing behind either.
+    """
+    for path in _MADE:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+ALLOW_NO_GIT_ENV = "CRACKED_OURA_ALLOW_NO_GIT"
+
+
+def without_git_history(reason):
+    """Fails the test loudly; skips it only when CRACKED_OURA_ALLOW_NO_GIT=1 says to (e.g. a source archive)."""
+    if os.environ.get(ALLOW_NO_GIT_ENV) == "1":
+        pytest.skip(f"{reason} (skipped because {ALLOW_NO_GIT_ENV}=1)")
+    pytest.fail(f"{reason}: this test needs git and the repository's history. Set {ALLOW_NO_GIT_ENV}=1 to skip "
+                "it on purpose.", pytrace=False)
 
 
 @pytest.hookimpl(wrapper=True)

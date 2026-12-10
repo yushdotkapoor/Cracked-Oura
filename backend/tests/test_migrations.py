@@ -1,6 +1,5 @@
 """Schema migrations: older databases gain the new columns and indexes, data stays intact."""
 import hashlib
-import os
 import subprocess
 import types
 from datetime import date
@@ -16,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.src import migrations
 from backend.src.migrations import SCHEMA_VERSION, get_schema_version, run_migrations
 from backend.src.models import Base, SleepSession
+from conftest import without_git_history
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -190,26 +190,15 @@ def _alter_statements(engine, run):
     return seen
 
 
-ALLOW_NO_GIT_ENV = "CRACKED_OURA_ALLOW_NO_GIT"
-
-
-def _without_git_history(reason):
-    """Fails the test loudly; skips it only when CRACKED_OURA_ALLOW_NO_GIT=1 says to (e.g. a source archive)."""
-    if os.environ.get(ALLOW_NO_GIT_ENV) == "1":
-        pytest.skip(f"{reason} (skipped because {ALLOW_NO_GIT_ENV}=1)")
-    pytest.fail(f"{reason}: this test needs git and the repository's history. Set {ALLOW_NO_GIT_ENV}=1 to skip "
-                "it on purpose.", pytrace=False)
-
-
 def _models_at(commit):
     """The declarative Base of backend/src/models.py as it was at `commit`, read from git."""
     try:
         shown = subprocess.run(["git", "show", f"{commit}:backend/src/models.py"], cwd=REPO_ROOT,
                                capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        _without_git_history("git is not available")
+        without_git_history("git is not available")
     if shown.returncode != 0:
-        _without_git_history(f"commit {commit} is not in this checkout")
+        without_git_history(f"commit {commit} is not in this checkout")
     module = types.ModuleType(f"models_at_{commit}")
     exec(compile(shown.stdout, f"{commit}:backend/src/models.py", "exec"), module.__dict__)
     return module.Base
@@ -377,8 +366,8 @@ def test_init_db_runs_the_migrations():
 
 # --- ring_decode_state built nullable by an early WP1a branch (final audit critic-live-db-intermediate-schema-1) ---
 
-# The table as the chain 401 -> 3ae -> 075 -> 885 of that branch left it (/tmp/ring-audit/critic/
-# live-db-intermediate-schema, case c_401_3ae_075_885): the four columns added later, nullable, no default.
+# The table as the chain 401 -> 3ae -> 075 -> 885 of that branch left it (the final audit's case
+# c_401_3ae_075_885): the four columns added later, nullable, no default.
 _NULLABLE_STATE = """CREATE TABLE ring_decode_state (
     ring_id INTEGER NOT NULL, decoder_version INTEGER NOT NULL, pending BOOLEAN NOT NULL,
     last_batch_pk INTEGER DEFAULT '0' NOT NULL, redecode_from_ms BIGINT, fail_count INTEGER DEFAULT '0' NOT NULL,
