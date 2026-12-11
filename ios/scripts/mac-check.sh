@@ -2,6 +2,7 @@
 # The iPhone app's first build on the owner's Mac (docs/dev/mac-first-build.md).
 #   ios/scripts/mac-check.sh [--device] [--sim-run] [--sim-test]   run every check; results in ios/mac-results/<sha>/
 #   ios/scripts/mac-check.sh --save-summary          copy that run's summary.md to ios/mac-summaries/<sha>.md
+#   ios/scripts/mac-check.sh --quick                 only the SwiftPM tests and xcodegen; results in <sha>-quick/
 # --device: also signed builds for a real iPhone (the app, the J test build), with ios/Local.xcconfig's team and id.
 # --sim-run: also boot an iPhone simulator, install the scripted-fakes build, launch it and take a screenshot.
 # --sim-test: also run the app's test bundle on an iPhone simulator (its own Keychain; a few minutes).
@@ -15,17 +16,18 @@ set -u
 export GIT_TERMINAL_PROMPT=0
 
 usage() {
-    sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,8p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
-device=0 simrun=0 simtest=0 save=0
+device=0 simrun=0 simtest=0 save=0 quick=0
 for arg do # the portable form of `for arg in "$@"`
     case $arg in
     --device) device=1 ;;
     --sim-run) simrun=1 ;;
     --sim-test) simtest=1 ;;
     --save-summary) save=1 ;;
+    --quick) quick=1 ;;
     -h | --help) usage ;;
     *)
         echo "unknown option: $arg" >&2
@@ -33,6 +35,10 @@ for arg do # the portable form of `for arg in "$@"`
         ;;
     esac
 done
+if [ "$quick" = 1 ] && [ "$save" = 1 ]; then
+    echo "--quick and --save-summary do not go together: a quick run's summary is not sent back" >&2
+    usage
+fi
 
 here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 repo=$(git -C "$here" rev-parse --show-toplevel) || {
@@ -41,10 +47,13 @@ repo=$(git -C "$here" rev-parse --show-toplevel) || {
 }
 ios=$repo/ios
 sha=$(git -C "$repo" rev-parse --short=12 HEAD) || exit 1
-out=$ios/mac-results/$sha
+run_name=$sha
+# --quick (update-phone.sh) keeps its results apart, so a full run's summary stays.
+[ "$quick" = 0 ] || run_name=$sha-quick
+out=$ios/mac-results/$run_name
 summary=$out/summary.md
 # What the terminal shows: relative to the repository, as the path holds the user name.
-shown=ios/mac-results/$sha
+shown=ios/mac-results/$run_name
 
 if [ "$save" = 1 ]; then
     if [ ! -f "$summary" ]; then
@@ -296,7 +305,10 @@ settings() {
 
 # xcode_step <name> <command...>: a step that needs Xcode and the generated project; false unless it ran and passed.
 xcode_step() {
-    if [ "$xcode_ok" = 0 ]; then
+    if [ "$quick" = 1 ]; then
+        skip "$1" "not in --quick"
+        return 1
+    elif [ "$xcode_ok" = 0 ]; then
         unable "$1" "xcodebuild does not run (Xcode)"
         return 1
     elif [ "$project_ok" = 0 ]; then
@@ -432,8 +444,11 @@ MAC_CHECK_SECRETS=$(secrets 2>/dev/null) python3 -I "$here/mac_summary.py" "$out
 failed=$(awk -F '\t' '$2 != "0" && $2 != "skipped"' "$out/steps.tsv" | wc -l | tr -d ' ')
 echo
 echo "Summary: $shown/summary.md ($(wc -l <"$summary" | tr -d ' ') lines; $failed failed steps)"
-echo "Send it back in one of two ways:"
-echo "  1. paste it into the chat, from the repository root:   pbcopy < $shown/summary.md"
-echo "  2. ios/scripts/mac-check.sh --save-summary, then commit ios/mac-summaries/$sha.md"
-echo "The repository is PUBLIC: read the summary before you paste or commit it."
+# A quick run (update-phone.sh) is not sent back.
+if [ "$quick" = 0 ]; then
+    echo "Send it back in one of two ways:"
+    echo "  1. paste it into the chat, from the repository root:   pbcopy < $shown/summary.md"
+    echo "  2. ios/scripts/mac-check.sh --save-summary, then commit ios/mac-summaries/$sha.md"
+    echo "The repository is PUBLIC: read the summary before you paste or commit it."
+fi
 [ "$failed" = 0 ]

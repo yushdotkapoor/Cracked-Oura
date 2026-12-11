@@ -870,7 +870,13 @@ class MacCheckRunTests(unittest.TestCase):
             text=True,
         )
         results = os.path.join(repo, "ios", "mac-results")
-        (sha,) = [d for d in os.listdir(results) if d != "DerivedData"]
+        # A refused run writes no results at all.
+        runs = (
+            [d for d in os.listdir(results) if d != "DerivedData"]
+            if os.path.isdir(results)
+            else []
+        )
+        (sha,) = runs or [""]
 
         def read(path):
             try:
@@ -929,6 +935,37 @@ class MacCheckRunTests(unittest.TestCase):
         self.assertEqual(steps["xcode-device-jtest"][0], "unable")
         self.assertEqual(steps["sim-run"][0], "skipped")  # xcode-sim-fakes says why
         self.assertIn("8 of 13 steps failed (8 unable to run here).", summary)
+
+    def test_quick_runs_only_the_swiftpm_steps_and_xcodegen(self):
+        # What update-phone.sh runs before its own device build. Its results stay
+        # apart from a full run's.
+        run, steps, _, calls = self.run_check("--quick", STUB_SIM="1")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(
+            [name for name, row in steps.items() if row[0] == "0"],
+            ["ringcore-build", "ringcore-test", "app-build", "app-test", "xcodegen"],
+        )
+        for name in [
+            "xcode-settings",
+            "xcode-sim-release",
+            "xcode-sim-fakes",
+            "xcode-sim-tests",
+            "xcode-sim-jtest",
+        ]:
+            self.assertEqual(steps[name][0:3:2], ["skipped", "not in --quick"])
+        self.assertEqual(calls.count("xcodebuild"), calls.count("xcodebuild -version"))
+        self.assertRegex(
+            run.stdout, r"Summary: ios/mac-results/[0-9a-f]{12}-quick/summary\.md"
+        )
+        # A quick run's summary is not sent back.
+        self.assertNotIn("Send it back", run.stdout)
+        self.assertNotIn("--save-summary", run.stdout)
+
+    def test_quick_and_save_summary_together_are_refused(self):
+        run, steps, _, calls = self.run_check("--quick", "--save-summary")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--quick and --save-summary do not go together", run.stderr)
+        self.assertEqual((steps, calls), ({}, ""))
 
     def test_the_simulator_steps(self):
         run, steps, _, _ = self.run_check("--sim-run", "--sim-test")
