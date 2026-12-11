@@ -293,7 +293,8 @@ rm -rf "$R"
 ```
 
 **Setup ends here.** Nothing below is a setup step. Restoring onto the server is on its own page,
-[disaster-restore.md](disaster-restore.md), and only for after losing the server's disk: never as a
+[disaster-restore.md](disaster-restore.md), and only for after the server's disk is lost, or when you
+are asked to after `deploy/update.sh` stopped with exit 3 ([setup.md](setup.md) step 7.1): never as a
 test.
 
 ## Old archives

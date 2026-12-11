@@ -17,8 +17,8 @@ password, your team id or your bundle id into an issue, a commit or a chat that 
 
 Two kinds of pages are not part of this path:
 
-- [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost. Never run
-  it as a test.
+- [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you
+  are asked to after `deploy/update.sh` stopped with exit 3 (7.1). Never run it as a test.
 - [dev/](dev/) is project research. Its before-reset half (the J tests J1 to J4, the J3 result, the
   rehearsal) was done for an Oura Ring 5 on firmware 2.2.12, so an owner of that ring skips it. J5 and
   the after-reset measurements are still open on the first ring (see
@@ -400,7 +400,8 @@ the other lines say. Send the block, and only the block. Never send, paste or ph
 [backup.md](backup.md).
 
 Backups are done. Restoring onto the server is **not** part of setup:
-[disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost.
+[disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you are
+asked to after `deploy/update.sh` stopped with exit 3 (7.1).
 
 ## 4. The app on the phone
 
@@ -1162,7 +1163,8 @@ steps are not checked.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
 - Take a backup right after any change to the ring setup: `deploy/backup-data.sh`.
-- If the server's disk is lost, and only then: [disaster-restore.md](disaster-restore.md).
+- Only after the server's disk is lost, or when you are asked to after `deploy/update.sh` stopped with
+  exit 3 (7.1): [disaster-restore.md](disaster-restore.md).
 
 ### 7.4 Mac: app updates and the yearly profile (new)
 
