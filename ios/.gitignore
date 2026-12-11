@@ -12,3 +12,6 @@ mac-results/
 # Local.env that held the team: never committed.
 Local.xcconfig
 Local.env
+# scripts/update-phone.sh: SHA-256 hashes of the team and bundle id of its last install (never the ids).
+Local.phone-stamp
+Local.phone-stamp.tmp
