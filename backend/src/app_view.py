@@ -556,7 +556,8 @@ def today(day: str, ring: Optional[dict]) -> dict:
     ids = sorted({mid for _, mid, _ in SCORES} | {mid for mid, _ in MEASURED} | set(TODAY_TILES)
                  | set(TILE_FALLBACK.values()))
     base = {b["id"]: b for b in insights.baselines(d.isoformat(), ids)["metrics"]}
-    last_day = data_api.metrics_overview()["data_range"]["last"]
+    rng = data_api.metrics_overview()["data_range"]  # None when the only rows are workouts, resilience or sessions
+    last_day = rng["last"] if rng else detail["day"]
     sections = [_verdict(detail, base), _night(detail), _tiles(detail, base, d), _alerts(d), _week(d),
                 _tags(detail), _workouts(detail)]
     return {

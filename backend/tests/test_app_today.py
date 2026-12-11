@@ -541,6 +541,37 @@ def test_a_dashboard_token_and_a_session_read_the_real_facade(app, ring_env, mon
         auth._reset_state_for_tests()
 
 
+ONLY_ROWS = {
+    "workout": "INSERT INTO workout (id, day, start_time, end_time, activity) VALUES ('w-only', '2026-12-10', "
+               "'2026-12-10 12:00:00.000000', '2026-12-10 12:30:00.000000', 'walking')",
+    "resilience": "INSERT INTO resilience (id, day, level) VALUES ('r-only', '2026-12-10', 'solid')",
+    "sleep_session": "INSERT INTO sleep_session (id, day, type) VALUES ('s-only', '2026-12-10', 'long_sleep')",
+}
+
+
+@pytest.mark.parametrize("table", list(ONLY_ROWS))
+def test_a_day_only_a_table_outside_the_data_range_has_is_a_today(owner, ring_env, table):
+    """get_day finds the day through every day table; metric_catalog.data_range has none (no ring cutover)."""
+    from backend.src import data_api
+    from backend.src.database import engine
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(ONLY_ROWS[table]))
+        insights.invalidate_cache()
+        assert data_api.metrics_overview()["data_range"] is None
+        for query in ("", "?day=2026-12-10"):
+            res = owner.get(FACADE + query)
+            assert res.status_code == 200, (query, res.text)
+            body = res.json()
+            validate(body)
+            assert (body["day"], body["freshness"]["data_last_day"], body["freshness"]["text"]) == (
+                "2026-12-10", "2026-12-10", "Data up to Thu, Dec 10")
+    finally:
+        _empty_data_tables()
+        insights.invalidate_cache()
+
+
 def test_the_first_and_last_days_data_api_accepts_are_not_bad_days(owner, ring_env):
     for day in ("1970-01-01", "2100-12-31"):
         _assert_error(owner.get(f"{FACADE}?day={day}"), "no_data")
