@@ -423,9 +423,9 @@ _limiter = _RateLimiter(RATE_LIMIT_MAX_FAILURES, RATE_LIMIT_WINDOW_SECONDS)
 
 @dataclass(frozen=True)
 class AuthInfo:
-    method: Optional[str] = None  # "token" | "device" | "session" | None
+    method: Optional[str] = None  # "token" | "device" | "dashboard" | "session" | None
     session_hash: Optional[str] = None
-    device_id: Optional[str] = None  # set when method == "device"
+    device_id: Optional[str] = None  # set when method is "device" or "dashboard"
 
     @property
     def authenticated(self) -> bool:
@@ -456,6 +456,17 @@ _DEVICE_ONLY_ENDPOINTS = (
 )
 
 
+# The only requests a dashboard token (`cod1_`) may make: GET on these exact paths of the read-only facade
+# (api/app_routes.py). No trailing slash, no other path under /api/app/v1, nothing else on the server.
+_DASHBOARD_ENDPOINTS = (
+    re.compile(r"/api/app/v1/today"),
+)
+
+
+def _is_dashboard_endpoint(method: str, path: str) -> bool:
+    return method == "GET" and any(pattern.fullmatch(path) for pattern in _DASHBOARD_ENDPOINTS)
+
+
 def _is_ring_path(path: str) -> bool:
     return path.startswith(RING_PREFIX)
 
@@ -464,11 +475,11 @@ def _is_device_only(method: str, path: str) -> bool:
     return any(method == m and pattern.fullmatch(path) for m, pattern in _DEVICE_ONLY_ENDPOINTS)
 
 
-def _device_bearer(headers: Headers) -> Optional[str]:
-    """The Bearer value when it starts with `cor1_` (a device token, valid or not), else None."""
+def _device_bearer(headers: Headers, prefix: str = ring_devices.TOKEN_PREFIX) -> Optional[str]:
+    """The Bearer value when it starts with `prefix` (default `cor1_`: a device token, valid or not), else None."""
     scheme, _, value = headers.get("authorization", "").partition(" ")
     value = value.strip()
-    if scheme.lower() == "bearer" and value.startswith(ring_devices.TOKEN_PREFIX):
+    if scheme.lower() == "bearer" and value.startswith(prefix):
         return value
     return None
 
@@ -491,13 +502,28 @@ def _device_from_bearer(headers: Headers) -> Optional[str]:
         return None
 
 
+def _dashboard_from_bearer(headers: Headers) -> Optional[str]:
+    """The device id when the Bearer is a valid dashboard token for this request's certificate, else None."""
+    token = _device_bearer(headers, ring_devices.DASHBOARD_PREFIX)
+    if token is None:
+        return None
+    try:
+        return ring_devices.verify_dashboard(token, _client_fingerprint(headers))
+    except Exception as e:  # fail closed; never log the token
+        logger.error("Dashboard token check failed (%s); the request is refused.", type(e).__name__)
+        return None
+
+
 def _device_check_writes(headers: Headers) -> bool:
-    """True when checking this request's device token will record its first use, which writes a file."""
-    token = _device_bearer(headers)
-    if token is None or _bearer_matches(headers):
+    """True when checking this request's device or dashboard token will record its first use, which writes a file."""
+    if _bearer_matches(headers):
         return False
     try:
-        return ring_devices.first_use_pending(token, _client_fingerprint(headers))
+        token = _device_bearer(headers)
+        if token is not None:
+            return ring_devices.first_use_pending(token, _client_fingerprint(headers))
+        token = _device_bearer(headers, ring_devices.DASHBOARD_PREFIX)
+        return token is not None and ring_devices.dashboard_first_use_pending(token, _client_fingerprint(headers))
     except Exception:
         return False  # `_authenticate` meets the same failure and refuses the request
 
@@ -509,6 +535,10 @@ def _authenticate(conn: HTTPConnection) -> AuthInfo:
         device_id = _device_from_bearer(conn.headers)
         # A failing device token never falls through to the session cookie.
         return AuthInfo("device", device_id=device_id) if device_id else AuthInfo()
+    if _device_bearer(conn.headers, ring_devices.DASHBOARD_PREFIX) is not None:
+        device_id = _dashboard_from_bearer(conn.headers)
+        # Nor does a failing dashboard token.
+        return AuthInfo("dashboard", device_id=device_id) if device_id else AuthInfo()
     session_hash = _valid_session_hash(conn.cookies.get(SESSION_COOKIE))
     if session_hash:
         return AuthInfo("session", session_hash)
@@ -517,7 +547,7 @@ def _authenticate(conn: HTTPConnection) -> AuthInfo:
 
 async def _authenticate_off_loop(conn: HTTPConnection) -> AuthInfo:
     """
-    `_authenticate` for the middleware. The first use of a device token is written to ring_devices.json
+    `_authenticate` for the middleware. The first use of a device or dashboard token is written to ring_devices.json
     with an fsync, which must not run on the event loop: that one check runs in a worker thread. Every
     other check only reads cached state and runs in place.
     """
@@ -534,16 +564,19 @@ def _request_auth(request: Request) -> AuthInfo:
 def _scope_refusal(info: AuthInfo, headers: Headers, path: str, method: str) -> Optional[tuple[int, str]]:
     """
     (status, ring error code) when the credential may not be used on this path (design B1), else None.
-    Paths outside /api/ring/v1/ keep the existing rules unless a device token is involved.
+    Paths outside /api/ring/v1/ keep the existing rules unless a device token is involved. A dashboard
+    token may only GET the facade's exact paths (_DASHBOARD_ENDPOINTS); everything else is 403 scope.
     """
     if not info.authenticated:
-        if _device_bearer(headers) is not None:
+        if _device_bearer(headers) is not None or _device_bearer(headers, ring_devices.DASHBOARD_PREFIX) is not None:
             return 401, "bad_token"
         if _is_ring_path(path) and method != "OPTIONS":  # preflights carry no credentials
             return 401, "no_credentials"
         return None
     if info.method == "device":
         return None if _is_ring_path(path) else (403, "scope")
+    if info.method == "dashboard":
+        return None if _is_dashboard_endpoint(method, path) else (403, "scope")
     if _is_device_only(method, path):
         return 403, "scope"
     return None
@@ -628,6 +661,8 @@ class AuthMiddleware:
         method = scope.get("method", "GET")
 
         refusal = _scope_refusal(info, conn.headers, path, method)
+        if refusal is None and info.method == "dashboard" and scope["type"] != "http":
+            refusal = (403, "scope")  # a dashboard token is for HTTP GET only: never a websocket, before routing
         if refusal is not None:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})

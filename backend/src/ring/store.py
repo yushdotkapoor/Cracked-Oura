@@ -625,6 +625,26 @@ def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
     }
 
 
+def _last_upload_row(conn: sqlite3.Connection, ring_id: int) -> Optional[tuple]:
+    """(received_at_ms, device_id, record_count) of the ring's newest batch by id; None when it has none."""
+    return conn.execute("SELECT received_at_ms, device_id, record_count FROM ring_upload_batch WHERE ring_id = ? "
+                        "ORDER BY id DESC LIMIT 1", (ring_id,)).fetchone()
+
+
+def freshness(conn: sqlite3.Connection) -> List[dict]:
+    """
+    For each authorised ring, in the order of `serials`: `last_upload_at_ms` and `last_record_local`, the
+    values ring_object serves as last_upload.at_ms and last_record_local. Nothing else: no serial, no device
+    name (so ring_devices.json is not read) and no key.
+    """
+    out = []
+    for (ring_id,) in conn.execute("SELECT id FROM ring_device ORDER BY id").fetchall():
+        last = _last_upload_row(conn, ring_id)
+        out.append({"last_upload_at_ms": last[0] if last else None,
+                    "last_record_local": _last_record_local(conn, ring_id)})
+    return out
+
+
 def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] = None) -> Optional[dict]:
     """
     The ring object of A4 (as extended by amendments 1, 3, 10, 14 and 15) without its `key` block, or
@@ -648,8 +668,7 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     battery = None
     if ring["battery_percent"] is not None and ring["battery_at_ms"] is not None:
         battery = {"percent": ring["battery_percent"], "at_ms": ring["battery_at_ms"]}
-    last = conn.execute("SELECT received_at_ms, device_id, record_count FROM ring_upload_batch WHERE ring_id = ? "
-                        "ORDER BY id DESC LIMIT 1", (ring_id,)).fetchone()
+    last = _last_upload_row(conn, ring_id)
     last_upload = None
     if last is not None:
         last_upload = {"at_ms": last[0], "device": _device_name(last[1]), "records": last[2]}

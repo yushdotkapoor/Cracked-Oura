@@ -1,0 +1,1177 @@
+{
+ "_about": "Shared by backend/tests/test_app_wording.py (backend/src/app_view.py) and frontend/src/components/today/wording.test.ts (describe.ts, text.ts, data.ts). The expected strings come from the TypeScript, the source of truth; regenerate them with the command in wording.test.ts.",
+ "metrics": {
+  "night.average_hrv": {
+   "id": "night.average_hrv",
+   "unit": "ms",
+   "kind": "number",
+   "decimals": 0
+  },
+  "night.lowest_heart_rate": {
+   "id": "night.lowest_heart_rate",
+   "unit": "bpm",
+   "kind": "number",
+   "decimals": 0
+  },
+  "night.total_sleep": {
+   "id": "night.total_sleep",
+   "unit": "h",
+   "kind": "duration",
+   "decimals": 2
+  },
+  "night.latency": {
+   "id": "night.latency",
+   "unit": "min",
+   "kind": "duration",
+   "decimals": 0
+  },
+  "night.efficiency": {
+   "id": "night.efficiency",
+   "unit": "%",
+   "kind": "number",
+   "decimals": 0
+  },
+  "readiness.temperature_deviation": {
+   "id": "readiness.temperature_deviation",
+   "unit": "°C",
+   "kind": "number",
+   "decimals": 2
+  },
+  "body.skin_temp_deviation": {
+   "id": "body.skin_temp_deviation",
+   "unit": "°C",
+   "kind": "number",
+   "decimals": 2
+  },
+  "night.average_breath": {
+   "id": "night.average_breath",
+   "unit": "/min",
+   "kind": "number",
+   "decimals": 1
+  },
+  "activity.steps": {
+   "id": "activity.steps",
+   "unit": "",
+   "kind": "number",
+   "decimals": 0
+  },
+  "night.bedtime": {
+   "id": "night.bedtime",
+   "unit": "h",
+   "kind": "time_of_day",
+   "decimals": 2
+  },
+  "night.wake_time": {
+   "id": "night.wake_time",
+   "unit": "h",
+   "kind": "time_of_day",
+   "decimals": 2
+  },
+  "sleep.score": {
+   "id": "sleep.score",
+   "unit": "",
+   "kind": "score",
+   "decimals": 0
+  },
+  "stress.resilience_level": {
+   "id": "stress.resilience_level",
+   "unit": "",
+   "kind": "ordinal",
+   "decimals": 0
+  },
+  "sleep.average_spo2": {
+   "id": "sleep.average_spo2",
+   "unit": "%",
+   "kind": "number",
+   "decimals": 1
+  }
+ },
+ "tiles": {
+  "ids": [
+   "night.average_hrv",
+   "night.lowest_heart_rate",
+   "night.total_sleep",
+   "night.deep_sleep",
+   "night.rem_sleep",
+   "night.efficiency",
+   "night.latency",
+   "readiness.temperature_deviation",
+   "night.average_breath",
+   "activity.steps"
+  ],
+  "fallback": {
+   "readiness.temperature_deviation": "body.skin_temp_deviation"
+  },
+  "labels": {
+   "night.average_hrv": "HRV",
+   "night.lowest_heart_rate": "Resting HR",
+   "night.total_sleep": "Total sleep",
+   "night.deep_sleep": "Deep sleep",
+   "night.rem_sleep": "REM sleep",
+   "night.efficiency": "Efficiency",
+   "night.latency": "Fell asleep in",
+   "readiness.temperature_deviation": "Temperature",
+   "night.average_breath": "Breathing rate",
+   "activity.steps": "Steps"
+  }
+ },
+ "vs_usual": [
+  {
+   "b": {
+    "value": 5,
+    "low": 1,
+    "high": 9,
+    "status": "above",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "well-above"
+  },
+  {
+   "b": {
+    "value": 5,
+    "low": 1,
+    "high": 9,
+    "status": "below",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "well-below"
+  },
+  {
+   "b": {
+    "value": 10,
+    "low": 1,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "above"
+  },
+  {
+   "b": {
+    "value": 0,
+    "low": 1,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "below"
+  },
+  {
+   "b": {
+    "value": 5,
+    "low": 1,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "within"
+  },
+  {
+   "b": {
+    "value": 9,
+    "low": 1,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "within"
+  },
+  {
+   "b": {
+    "value": null,
+    "low": 1,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "unknown"
+  },
+  {
+   "b": {
+    "value": 5,
+    "low": null,
+    "high": 9,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "unknown"
+  },
+  {
+   "b": {
+    "value": 5,
+    "low": 1,
+    "high": 9,
+    "status": "unknown",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "unknown"
+  }
+ ],
+ "format": [
+  {
+   "id": "night.average_hrv",
+   "v": 52.5,
+   "expect": "53 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "v": -0.4,
+   "expect": "0 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "v": null,
+   "expect": "–"
+  },
+  {
+   "id": "night.lowest_heart_rate",
+   "v": 47.5,
+   "expect": "48 bpm"
+  },
+  {
+   "id": "night.total_sleep",
+   "v": 7.9999,
+   "expect": "8h"
+  },
+  {
+   "id": "night.total_sleep",
+   "v": 0.008,
+   "expect": "0m"
+  },
+  {
+   "id": "night.latency",
+   "v": 59.6,
+   "expect": "60 min"
+  },
+  {
+   "id": "night.latency",
+   "v": 60,
+   "expect": "1h"
+  },
+  {
+   "id": "night.latency",
+   "v": 135.5,
+   "expect": "2h 16m"
+  },
+  {
+   "id": "night.efficiency",
+   "v": 92.5,
+   "expect": "93%"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "v": -0.004,
+   "expect": "0.00°C"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "v": 0.125,
+   "expect": "+0.13°C"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "v": -1.5,
+   "expect": "−1.50°C"
+  },
+  {
+   "id": "body.skin_temp_deviation",
+   "v": 0.005,
+   "expect": "+0.01°C"
+  },
+  {
+   "id": "night.average_breath",
+   "v": 13.25,
+   "expect": "13.3/min"
+  },
+  {
+   "id": "night.average_breath",
+   "v": -2.05,
+   "expect": "−2.1/min"
+  },
+  {
+   "id": "activity.steps",
+   "v": 1234567.5,
+   "expect": "1,234,568"
+  },
+  {
+   "id": "activity.steps",
+   "v": -1500,
+   "expect": "−1,500"
+  },
+  {
+   "id": "night.bedtime",
+   "v": 5.0083,
+   "expect": "23:00"
+  },
+  {
+   "id": "night.bedtime",
+   "v": -18.5,
+   "expect": "23:30"
+  },
+  {
+   "id": "night.bedtime",
+   "v": 7.99,
+   "expect": "01:59"
+  },
+  {
+   "id": "night.wake_time",
+   "v": 23.999,
+   "expect": "00:00"
+  },
+  {
+   "id": "night.wake_time",
+   "v": -0.25,
+   "expect": "23:45"
+  },
+  {
+   "id": "sleep.score",
+   "v": 84.5,
+   "expect": "85"
+  },
+  {
+   "id": "stress.resilience_level",
+   "v": 3.4,
+   "expect": "Solid"
+  },
+  {
+   "id": "stress.resilience_level",
+   "v": 5.5,
+   "expect": "6"
+  },
+  {
+   "id": "stress.resilience_level",
+   "v": 0,
+   "expect": "0"
+  },
+  {
+   "id": "sleep.average_spo2",
+   "v": 96.55,
+   "expect": "96.6%"
+  },
+  {
+   "id": "night.total_sleep",
+   "v": 0.125,
+   "expect": "8m"
+  },
+  {
+   "id": "night.total_sleep",
+   "v": -0.125,
+   "expect": "−8m"
+  },
+  {
+   "id": "night.wake_time",
+   "v": 7.125,
+   "expect": "07:08"
+  },
+  {
+   "id": "night.wake_time",
+   "v": -0.025,
+   "expect": "23:59"
+  },
+  {
+   "id": "night.latency",
+   "v": 59.5,
+   "expect": "60 min"
+  },
+  {
+   "id": "night.latency",
+   "v": -90.5,
+   "expect": "−91 min"
+  },
+  {
+   "id": "night.average_hrv",
+   "v": 0.5,
+   "expect": "1 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "v": -0.5,
+   "expect": "−1 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "v": -1.5,
+   "expect": "−2 ms"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "v": 0.005,
+   "expect": "+0.01°C"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "v": -0.005,
+   "expect": "−0.01°C"
+  },
+  {
+   "id": "night.average_breath",
+   "v": 0.05,
+   "expect": "0.1/min"
+  }
+ ],
+ "range": [
+  {
+   "id": "night.average_hrv",
+   "low": 48.5,
+   "high": 59.4,
+   "expect": "49–59 ms"
+  },
+  {
+   "id": "night.total_sleep",
+   "low": 7,
+   "high": 7.7667,
+   "expect": "7h–7h 46m"
+  },
+  {
+   "id": "night.latency",
+   "low": 45,
+   "high": 75,
+   "expect": "45–1h 15m"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "low": -0.12,
+   "high": 0.08,
+   "expect": "−0.12–+0.08°C"
+  },
+  {
+   "id": "night.bedtime",
+   "low": 4.75,
+   "high": 5.5,
+   "expect": "22:45–23:30"
+  },
+  {
+   "id": "night.efficiency",
+   "low": 88.5,
+   "high": 93.5,
+   "expect": "89–94%"
+  },
+  {
+   "id": "night.average_breath",
+   "low": 13.2,
+   "high": 14.15,
+   "expect": "13.2–14.2/min"
+  },
+  {
+   "id": "activity.steps",
+   "low": 6000,
+   "high": 9450.5,
+   "expect": "6,000–9,451"
+  },
+  {
+   "id": "night.average_hrv",
+   "low": null,
+   "high": 59,
+   "expect": "–"
+  }
+ ],
+ "describe": [
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 67,
+    "low": 48.5,
+    "high": 59,
+    "status": "above",
+    "good": true,
+    "baseline": null
+   },
+   "expect": "67 ms is well above your usual range (49–59 ms): a good sign."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 52.5,
+    "low": 48.5,
+    "high": 59.4,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "53 ms is right in your usual range (49–59 ms)."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 47,
+    "low": 48.5,
+    "high": 59,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "47 ms is a little below your usual range (49–59 ms)."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 61,
+    "low": 48.5,
+    "high": 59,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "61 ms is a little above your usual range (49–59 ms)."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 40,
+    "low": 48.5,
+    "high": 59,
+    "status": "below",
+    "good": false,
+    "baseline": null
+   },
+   "expect": "40 ms is well below your usual range (49–59 ms): worth keeping an eye on."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": null,
+    "low": 1,
+    "high": 2,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "No value recorded for this day."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 50,
+    "low": null,
+    "high": 59,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "Not enough history yet for a usual range: it needs at least 7 of the previous 28 days."
+  },
+  {
+   "id": "night.average_hrv",
+   "b": {
+    "value": 50,
+    "low": 40,
+    "high": 60,
+    "status": "unknown",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "Not enough history yet for a usual range: it needs at least 7 of the previous 28 days."
+  },
+  {
+   "id": "night.lowest_heart_rate",
+   "b": {
+    "value": 62,
+    "low": 50,
+    "high": 55,
+    "status": "above",
+    "good": false,
+    "baseline": null
+   },
+   "expect": "62 bpm is well above your usual range (50–55 bpm): worth keeping an eye on."
+  },
+  {
+   "id": "night.lowest_heart_rate",
+   "b": {
+    "value": 49.5,
+    "low": 50.5,
+    "high": 55.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "50 bpm is a little below your usual range (51–56 bpm)."
+  },
+  {
+   "id": "night.total_sleep",
+   "b": {
+    "value": 8.1667,
+    "low": 7,
+    "high": 7.7667,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "8h 10m is a little longer than your usual range (7h–7h 46m)."
+  },
+  {
+   "id": "night.total_sleep",
+   "b": {
+    "value": 6.25,
+    "low": 7,
+    "high": 7.75,
+    "status": "below",
+    "good": false,
+    "baseline": null
+   },
+   "expect": "6h 15m is well shorter than your usual range (7h–7h 45m): worth keeping an eye on."
+  },
+  {
+   "id": "night.total_sleep",
+   "b": {
+    "value": 7.5,
+    "low": 7,
+    "high": 8,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "7h 30m is right in your usual range (7h–8h)."
+  },
+  {
+   "id": "night.latency",
+   "b": {
+    "value": 10,
+    "low": 5,
+    "high": 15,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "10 min is right in your usual range (5–15 min)."
+  },
+  {
+   "id": "night.latency",
+   "b": {
+    "value": 75,
+    "low": 5,
+    "high": 15,
+    "status": "above",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "1h 15m is well longer than your usual range (5–15 min)."
+  },
+  {
+   "id": "night.latency",
+   "b": {
+    "value": 0.5,
+    "low": 0,
+    "high": 2.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "1 min is right in your usual range (0–3 min)."
+  },
+  {
+   "id": "night.efficiency",
+   "b": {
+    "value": 96,
+    "low": 88,
+    "high": 93,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "96% is a little above your usual range (88–93%)."
+  },
+  {
+   "id": "night.efficiency",
+   "b": {
+    "value": 92.5,
+    "low": 88.5,
+    "high": 93.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "93% is right in your usual range (89–94%)."
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "b": {
+    "value": 0.22,
+    "low": -0.1,
+    "high": 0.1,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "+0.22°C is a little above your usual range (−0.10–+0.10°C)."
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "b": {
+    "value": -0.004,
+    "low": -0.1,
+    "high": 0.1,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "0.00°C is right in your usual range (−0.10–+0.10°C)."
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "b": {
+    "value": -0.35,
+    "low": -0.12,
+    "high": 0.08,
+    "status": "below",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "−0.35°C is well below your usual range (−0.12–+0.08°C)."
+  },
+  {
+   "id": "body.skin_temp_deviation",
+   "b": {
+    "value": 0.125,
+    "low": -0.105,
+    "high": 0.115,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "+0.13°C is a little above your usual range (−0.11–+0.12°C)."
+  },
+  {
+   "id": "night.average_breath",
+   "b": {
+    "value": 13.65,
+    "low": 13.2,
+    "high": 14.1,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "13.7/min is right in your usual range (13.2–14.1/min)."
+  },
+  {
+   "id": "activity.steps",
+   "b": {
+    "value": 12345.5,
+    "low": 6000,
+    "high": 9450.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "12,346 is a little above your usual range (6,000–9,451)."
+  },
+  {
+   "id": "activity.steps",
+   "b": {
+    "value": 999.5,
+    "low": 1000,
+    "high": 2000,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "1,000 is a little below your usual range (1,000–2,000)."
+  },
+  {
+   "id": "night.bedtime",
+   "b": {
+    "value": 5.0833,
+    "low": 4.5,
+    "high": 5.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "23:05 is right in your usual range (22:30–23:30)."
+  },
+  {
+   "id": "night.bedtime",
+   "b": {
+    "value": 6.75,
+    "low": 4.5,
+    "high": 5.5,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "00:45 is a little later than your usual range (22:30–23:30)."
+  },
+  {
+   "id": "night.bedtime",
+   "b": {
+    "value": -0.5,
+    "low": -1,
+    "high": 0.25,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "17:30 is right in your usual range (17:00–18:15)."
+  },
+  {
+   "id": "night.wake_time",
+   "b": {
+    "value": 7.5833,
+    "low": 6.9,
+    "high": 7.2,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "07:35 is a little later than your usual range (06:54–07:12)."
+  },
+  {
+   "id": "sleep.score",
+   "b": {
+    "value": 91,
+    "low": 79,
+    "high": 88,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "91 is a little above your usual range (79–88)."
+  },
+  {
+   "id": "sleep.score",
+   "b": {
+    "value": 83.5,
+    "low": 79,
+    "high": 88,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "84 is right in your usual range (79–88)."
+  }
+ ],
+ "diff": [
+  {
+   "id": "night.average_hrv",
+   "value": 67,
+   "baseline": 55,
+   "expect": "12 ms above your usual 55 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "value": 55.4,
+   "baseline": 55,
+   "expect": "the same as your usual 55 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "value": 54.5,
+   "baseline": 55,
+   "expect": "1 ms below your usual 55 ms"
+  },
+  {
+   "id": "night.average_hrv",
+   "value": null,
+   "baseline": 55,
+   "expect": null
+  },
+  {
+   "id": "night.lowest_heart_rate",
+   "value": 47.25,
+   "baseline": 52.5,
+   "expect": "5 bpm below your usual 53 bpm"
+  },
+  {
+   "id": "night.total_sleep",
+   "value": 8.1667,
+   "baseline": 7.5,
+   "expect": "40m longer than your usual 7h 30m"
+  },
+  {
+   "id": "night.total_sleep",
+   "value": 7.5,
+   "baseline": 7.5083,
+   "expect": "the same as your usual 7h 30m"
+  },
+  {
+   "id": "night.total_sleep",
+   "value": 6,
+   "baseline": 7.75,
+   "expect": "1h 45m shorter than your usual 7h 45m"
+  },
+  {
+   "id": "night.latency",
+   "value": 10,
+   "baseline": 12.5,
+   "expect": "3 min shorter than your usual 13 min"
+  },
+  {
+   "id": "night.latency",
+   "value": 12.4,
+   "baseline": 12,
+   "expect": "the same as your usual 12 min"
+  },
+  {
+   "id": "night.efficiency",
+   "value": 96,
+   "baseline": 92.5,
+   "expect": "4% above your usual 93%"
+  },
+  {
+   "id": "night.efficiency",
+   "value": 92.54,
+   "baseline": 92.5,
+   "expect": "the same as your usual 93%"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "value": 0.22,
+   "baseline": -0.01,
+   "expect": "0.23°C above your usual −0.01°C"
+  },
+  {
+   "id": "readiness.temperature_deviation",
+   "value": 0.001,
+   "baseline": 0,
+   "expect": "the same as your usual 0.00°C"
+  },
+  {
+   "id": "night.average_breath",
+   "value": 13.65,
+   "baseline": 13.2,
+   "expect": "0.5/min above your usual 13.2/min"
+  },
+  {
+   "id": "night.average_breath",
+   "value": 13.21,
+   "baseline": 13.2,
+   "expect": "the same as your usual 13.2/min"
+  },
+  {
+   "id": "activity.steps",
+   "value": 12345,
+   "baseline": 8000,
+   "expect": "4,345 above your usual 8,000"
+  },
+  {
+   "id": "activity.steps",
+   "value": 8000.2,
+   "baseline": 8000,
+   "expect": "the same as your usual 8,000"
+  },
+  {
+   "id": "night.bedtime",
+   "value": 5.25,
+   "baseline": 5,
+   "expect": "15 min later than your usual 23:00"
+  },
+  {
+   "id": "night.wake_time",
+   "value": 7,
+   "baseline": 7.5,
+   "expect": "30 min earlier than your usual 07:30"
+  },
+  {
+   "id": "sleep.score",
+   "value": 91,
+   "baseline": 83.5,
+   "expect": "8 above your usual 84"
+  },
+  {
+   "id": "night.average_hrv",
+   "value": 55,
+   "baseline": null,
+   "expect": null
+  }
+ ],
+ "hero": [
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": 91,
+     "where": "above"
+    },
+    {
+     "kind": "readiness",
+     "score": 84,
+     "where": "well-above"
+    },
+    {
+     "kind": "activity",
+     "score": 73,
+     "where": "within"
+    }
+   ],
+   "expect": "Sleep and readiness are above your usual; activity is in its usual range."
+  },
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": null,
+     "where": "unknown"
+    },
+    {
+     "kind": "readiness",
+     "score": null,
+     "where": "unknown"
+    },
+    {
+     "kind": "activity",
+     "score": null,
+     "where": "unknown"
+    }
+   ],
+   "expect": "No scores for this day yet. They appear after your ring syncs."
+  },
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": 70,
+     "where": "below"
+    },
+    {
+     "kind": "readiness",
+     "score": null,
+     "where": "unknown"
+    },
+    {
+     "kind": "activity",
+     "score": 80,
+     "where": "well-below"
+    }
+   ],
+   "expect": "Sleep and activity are below your usual."
+  },
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": 70,
+     "where": "unknown"
+    },
+    {
+     "kind": "readiness",
+     "score": 71,
+     "where": "unknown"
+    },
+    {
+     "kind": "activity",
+     "score": 80,
+     "where": "unknown"
+    }
+   ],
+   "expect": "Your usual ranges appear after a week of data."
+  },
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": 70,
+     "where": "within"
+    },
+    {
+     "kind": "readiness",
+     "score": 71,
+     "where": "within"
+    },
+    {
+     "kind": "activity",
+     "score": 80,
+     "where": "within"
+    }
+   ],
+   "expect": "Sleep, readiness and activity are in their usual range."
+  },
+  {
+   "items": [
+    {
+     "kind": "sleep",
+     "score": 70,
+     "where": "within"
+    },
+    {
+     "kind": "readiness",
+     "score": 71,
+     "where": "above"
+    },
+    {
+     "kind": "activity",
+     "score": null,
+     "where": "within"
+    }
+   ],
+   "expect": "Readiness is above your usual; sleep is in its usual range."
+  }
+ ],
+ "measured": [
+  {
+   "items": [
+    {
+     "name": "sleep time",
+     "where": "within"
+    },
+    {
+     "name": "HRV",
+     "where": "above"
+    },
+    {
+     "name": "resting heart rate",
+     "where": "within"
+    }
+   ],
+   "expect": "Oura's scores aren't in your data for this day. From your measurements: HRV is above your usual; sleep time and resting heart rate are in their usual range."
+  },
+  {
+   "items": [
+    {
+     "name": "sleep time",
+     "where": "unknown"
+    },
+    {
+     "name": "HRV",
+     "where": "unknown"
+    },
+    {
+     "name": "resting heart rate",
+     "where": "unknown"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "items": [
+    {
+     "name": "sleep time",
+     "where": "well-below"
+    },
+    {
+     "name": "HRV",
+     "where": "below"
+    },
+    {
+     "name": "resting heart rate",
+     "where": "unknown"
+    }
+   ],
+   "expect": "Oura's scores aren't in your data for this day. From your measurements: sleep time and HRV are below your usual."
+  },
+  {
+   "items": [
+    {
+     "name": "sleep time",
+     "where": "well-above"
+    },
+    {
+     "name": "HRV",
+     "where": "unknown"
+    },
+    {
+     "name": "resting heart rate",
+     "where": "unknown"
+    }
+   ],
+   "expect": "Oura's scores aren't in your data for this day. From your measurements: sleep time is above your usual."
+  }
+ ]
+}

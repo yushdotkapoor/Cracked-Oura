@@ -25,6 +25,11 @@ that request only; it is not remembered.
 
 The data directory is the one holding the database this process opened (`database.BASE_DIR`), like
 the role marker (ring/role.py).
+
+A dashboard token (`cod1_`, same format) is a second entry named `<ring device>-dash` with "scope":
+"dashboard" and the ring device's cert_sha1. It is read-only (the auth middleware lets it GET the
+/api/app/v1 facade only), it always needs its certificate, and `verify` never accepts it: only
+`verify_dashboard` does. A server from before dashboard tokens loads such a file and refuses `cod1_`.
 """
 from __future__ import annotations
 
@@ -58,6 +63,11 @@ _SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _CERT_SHA1_RE = re.compile(r"[0-9A-Fa-f]{40}")
 _TOKEN_LENGTH = len(TOKEN_PREFIX) + 8 + 1 + 43
 _ENTRY_KEYS = frozenset({"name", "scope", "token_sha256", "cert_sha1", "created_at", "first_used_at", "revoked_at"})
+
+DASHBOARD_PREFIX = "cod1_"
+DASHBOARD_SCOPE = "dashboard"
+DASHBOARD_SUFFIX = "-dash"
+_DASHBOARD_BASE_MAX = 32 - len(DASHBOARD_SUFFIX)  # names are capped at 32 (_NAME_RE)
 
 _T = TypeVar("_T")
 
@@ -387,40 +397,88 @@ def _check_cert_sha1(cert_sha1: Any) -> Optional[str]:
     return cert_sha1.lower()
 
 
-def create_device(name: str, cert_sha1: Optional[str] = None) -> Tuple[str, str]:
+def _add_entry(data: Dict[str, Any], name: str, scope: str, cert: Optional[str], prefix: str) -> Tuple[str, str]:
+    """Adds an entry to `data` and returns (id, token); DeviceError when the name is taken (revoked ones too)."""
+    devices = data["devices"]
+    if any(entry.get("name") == name for entry in devices.values()):
+        raise DeviceError(f"A device named {name!r} already exists.")
+    device_id = secrets.token_hex(4)
+    while device_id in devices:
+        device_id = secrets.token_hex(4)
+    token = f"{prefix}{device_id}_{secrets.token_urlsafe(32)}"
+    devices[device_id] = {
+        "name": name,
+        "scope": scope,
+        "token_sha256": _sha256_hex(token),
+        "cert_sha1": cert,
+        "created_at": _utc_now_iso(),
+        "first_used_at": None,
+        "revoked_at": None,
+    }
+    return device_id, token
+
+
+def _check_dashboard_base(name: str) -> None:
+    if len(name) > _DASHBOARD_BASE_MAX:
+        raise DeviceError(f"A device with a dashboard token has a name of at most {_DASHBOARD_BASE_MAX} characters.")
+
+
+def create_device(name: str, cert_sha1: Optional[str] = None, with_dashboard: bool = False) -> Tuple[str, ...]:
     """
     Adds a device and returns (id, token). This is the only time the token exists in clear.
 
     The name must be unique among all devices, revoked ones included, so `revoke_device(name)` is
-    never ambiguous. The instance role decides (A5): no marker refuses, "live" requires `cert_sha1`.
+    never ambiguous, and must not end in '-dash' (the names of dashboard tokens). The instance role
+    decides (A5): no marker refuses, "live" requires `cert_sha1`.
     Raises DeviceError (DeviceFileError when the file is unreadable) and then changes nothing.
+
+    With `with_dashboard`, its dashboard token `<name>-dash` is written in the same step (see
+    `create_dashboard`) and the result is (id, token, dashboard id, dashboard token).
     """
     name = _check_name(name)
+    if name.endswith(DASHBOARD_SUFFIX):
+        raise DeviceError(f"A device name may not end in {DASHBOARD_SUFFIX!r}: that is a dashboard token's name.")
     cert = _check_cert_sha1(cert_sha1)
+    if with_dashboard:
+        _check_dashboard_base(name)
+        if cert is None:
+            raise DeviceError("A dashboard token needs the device's certificate's SHA-1 fingerprint.")
     current_role = role.read_role()
     if current_role is None:
         raise DeviceError("The instance role is not set; run `cli ring init-role` first.")
     if current_role == "live" and cert is None:
         raise DeviceError("On a live instance a device needs its certificate's SHA-1 fingerprint.")
 
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[str, ...], bool]:
+        result = _add_entry(data, name, SCOPE, cert, TOKEN_PREFIX)
+        if with_dashboard:
+            result += _add_entry(data, name + DASHBOARD_SUFFIX, DASHBOARD_SCOPE, cert, DASHBOARD_PREFIX)
+        return result, True
+
+    return _mutate(apply)
+
+
+def create_dashboard(base: str) -> Tuple[str, str]:
+    """
+    Adds the dashboard token of the device named `base` and returns (id, token), the only time that token
+    exists in clear. `base` must be a live (unrevoked) ring device with a certificate; the new entry is
+    `<base>-dash`, bound to the same certificate. A revoked dashboard token of that name is removed first,
+    so a token revoked on its own can be minted again; a live one, or another entry with the name, refuses.
+    Raises DeviceError and then changes nothing.
+    """
+    base = _check_name(base)
+    _check_dashboard_base(base)
+
     def apply(data: Dict[str, Any]) -> Tuple[Tuple[str, str], bool]:
-        devices = data["devices"]
-        if any(entry.get("name") == name for entry in devices.values()):
-            raise DeviceError(f"A device named {name!r} already exists.")
-        device_id = secrets.token_hex(4)
-        while device_id in devices:
-            device_id = secrets.token_hex(4)
-        token = f"{TOKEN_PREFIX}{device_id}_{secrets.token_urlsafe(32)}"
-        devices[device_id] = {
-            "name": name,
-            "scope": SCOPE,
-            "token_sha256": _sha256_hex(token),
-            "cert_sha1": cert,
-            "created_at": _utc_now_iso(),
-            "first_used_at": None,
-            "revoked_at": None,
-        }
-        return (device_id, token), True
+        entry = next((e for e in data["devices"].values() if e.get("name") == base), None)
+        if entry is None or entry["scope"] != SCOPE or entry["revoked_at"] is not None or entry["cert_sha1"] is None:
+            raise DeviceError(f"{base!r} is not an unrevoked ring device with a certificate.")
+        cert = _check_cert_sha1(entry["cert_sha1"])
+        name = base + DASHBOARD_SUFFIX
+        for device_id, old in list(data["devices"].items()):
+            if old.get("name") == name and old["scope"] == DASHBOARD_SCOPE and old["revoked_at"] is not None:
+                del data["devices"][device_id]
+        return _add_entry(data, name, DASHBOARD_SCOPE, cert, DASHBOARD_PREFIX), True
 
     return _mutate(apply)
 
@@ -453,28 +511,34 @@ def list_devices() -> List[Dict[str, Any]]:
 def revoke_device(name: str) -> bool:
     """
     Revokes the device with this name: True when it is revoked (also when it already was; the first
-    revocation time is kept), False when no device has that name. The entry stays in the file.
+    revocation time is kept), False when no device has that name. The entry stays in the file. Its
+    dashboard token `<name>-dash` is revoked with it, but only an entry whose scope is "dashboard".
     """
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         return False
 
     def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
-        for entry in data["devices"].values():
-            if entry.get("name") == name:
-                if entry.get("revoked_at") is None:
-                    entry["revoked_at"] = _utc_now_iso()
-                    return True, True
-                return True, False
-        return False, False
+        entries = list(data["devices"].values())
+        entry = next((e for e in entries if e.get("name") == name), None)
+        if entry is None:
+            return False, False
+        dash = next((e for e in entries if e.get("name") == name + DASHBOARD_SUFFIX), None)
+        targets = [entry] + ([dash] if dash is not None and dash.get("scope") == DASHBOARD_SCOPE else [])
+        now, changed = _utc_now_iso(), False
+        for target in targets:
+            if target.get("revoked_at") is None:
+                target["revoked_at"] = now
+                changed = True
+        return True, changed
 
     return _mutate(apply)
 
 
-def _parse_token(token: Any) -> Optional[str]:
-    """The device id of a well-formed token, else None."""
-    if not isinstance(token, str) or len(token) != _TOKEN_LENGTH or not token.startswith(TOKEN_PREFIX):
+def _parse_token(token: Any, prefix: str = TOKEN_PREFIX) -> Optional[str]:
+    """The device id of a well-formed token with this prefix (both prefixes are 5 characters), else None."""
+    if not isinstance(token, str) or len(token) != _TOKEN_LENGTH or not token.startswith(prefix):
         return None
-    device_id, sep, secret = token[len(TOKEN_PREFIX):].partition("_")
+    device_id, sep, secret = token[len(prefix):].partition("_")
     if sep != "_" or not _ID_RE.fullmatch(device_id) or not _SECRET_RE.fullmatch(secret):
         return None
     return device_id
@@ -532,11 +596,55 @@ def first_use_pending(token: str, fingerprint_header: Optional[str]) -> bool:
     return _entry_accepts(entry, token, fingerprint_header) and entry.get("first_used_at") is None
 
 
-def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[str]) -> Optional[str]:
+def _dashboard_accepts(entry: Any, token: str, fingerprint_header: Optional[str]) -> bool:
+    """_entry_accepts for scope "dashboard", except that the certificate is always required."""
+    if not isinstance(entry, dict) or entry.get("scope") != DASHBOARD_SCOPE or entry.get("revoked_at") is not None:
+        return False
+    expected, cert = entry.get("token_sha256"), entry.get("cert_sha1")
+    if not isinstance(expected, str) or not isinstance(cert, str) or not _CERT_SHA1_RE.fullmatch(cert):
+        return False  # no certificate, or a malformed one, binds the token to nothing
+    if not isinstance(fingerprint_header, str):
+        return False
+    if not hmac.compare_digest(_sha256_hex(token).encode("ascii"), expected.encode("utf-8")):
+        return False
+    return hmac.compare_digest(fingerprint_header.strip().lower().encode("utf-8"), cert.lower().encode("utf-8"))
+
+
+def _dashboard_entry(token: Any, fingerprint_header: Optional[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(id, entry) when `token` is a valid dashboard token for this certificate (cached read), else None."""
+    device_id = _parse_token(token, DASHBOARD_PREFIX)
+    data = _load() if device_id is not None else None
+    entry = data["devices"].get(device_id) if data is not None else None
+    return (device_id, entry) if _dashboard_accepts(entry, token, fingerprint_header) else None
+
+
+def verify_dashboard(token: str, fingerprint_header: Optional[str]) -> Optional[str]:
+    """
+    `verify` for a dashboard token (`cod1_`): the device id when the entry has scope "dashboard", is not
+    revoked and is bound to the certificate `fingerprint_header` names; None otherwise, also for an entry
+    without a certificate. The first success records `first_used_at`.
+    """
+    found = _dashboard_entry(token, fingerprint_header)
+    if found is None:
+        return None
+    device_id, entry = found
+    if entry.get("first_used_at") is None:
+        return _record_first_use(device_id, token, fingerprint_header, _dashboard_accepts)
+    return device_id
+
+
+def dashboard_first_use_pending(token: str, fingerprint_header: Optional[str]) -> bool:
+    """`first_use_pending` for `verify_dashboard`."""
+    found = _dashboard_entry(token, fingerprint_header)
+    return found is not None and found[1].get("first_used_at") is None
+
+
+def _record_first_use(device_id: str, token: str, fingerprint_header: Optional[str],
+                      accepts: Callable[[Any, str, Optional[str]], bool] = _entry_accepts) -> Optional[str]:
     """Sets first_used_at under the locks, after checking the token again against the file as it is now."""
     def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
         entry = data["devices"].get(device_id)
-        if not _entry_accepts(entry, token, fingerprint_header):
+        if not accepts(entry, token, fingerprint_header):
             return False, False  # revoked (or changed) since the cached read
         if entry.get("first_used_at") is not None:
             return True, False
