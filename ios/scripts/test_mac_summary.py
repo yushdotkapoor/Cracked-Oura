@@ -870,7 +870,13 @@ class MacCheckRunTests(unittest.TestCase):
             text=True,
         )
         results = os.path.join(repo, "ios", "mac-results")
-        (sha,) = [d for d in os.listdir(results) if d != "DerivedData"]
+        # A refused run writes no results at all.
+        runs = (
+            [d for d in os.listdir(results) if d != "DerivedData"]
+            if os.path.isdir(results)
+            else []
+        )
+        (sha,) = runs or [""]
 
         def read(path):
             try:
@@ -951,6 +957,15 @@ class MacCheckRunTests(unittest.TestCase):
         self.assertRegex(
             run.stdout, r"Summary: ios/mac-results/[0-9a-f]{12}-quick/summary\.md"
         )
+        # A quick run's summary is not sent back.
+        self.assertNotIn("Send it back", run.stdout)
+        self.assertNotIn("--save-summary", run.stdout)
+
+    def test_quick_and_save_summary_together_are_refused(self):
+        run, steps, _, calls = self.run_check("--quick", "--save-summary")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--quick and --save-summary do not go together", run.stderr)
+        self.assertEqual((steps, calls), ({}, ""))
 
     def test_the_simulator_steps(self):
         run, steps, _, _ = self.run_check("--sim-run", "--sim-test")

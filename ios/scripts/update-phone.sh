@@ -9,18 +9,21 @@
 #   3. reads the team and the bundle id Xcode will sign with (ios/Local.xcconfig, through Signing.xcconfig)
 #      and REFUSES unless both are the ones of the last install by this script. Their SHA-256 hashes are
 #      kept in ios/Local.phone-stamp (gitignored). Another team or bundle id orphans the ring: see "Keep the
-#      app, its team and its bundle id" in docs/mac-first-build.md. Before this script's first install there
-#      is no stamp yet: it asks you to confirm, and records one after the install;
+#      app, its team and its bundle id" in docs/setup.md. Before this script's first install there is no
+#      stamp yet: it asks you to confirm, and records one after the install;
 #   4. builds the OuraRing scheme in Debug for an iPhone, as Xcode's Run does, and checks the built app's
 #      bundle id and signing team against step 3;
 #   5. xcrun devicectl device install app, to the one paired iPhone, over USB or the network. If that
 #      fails, or there is not exactly one paired iPhone, it says to open Xcode and press Run instead.
 # The team id and the bundle id are never printed: the stamp holds their hashes, and error lines are shown
-# with both replaced. The full logs are in ios/mac-results/update-phone/ (gitignored); they do hold both,
-# so never paste them whole.
-# Exit code: 0 installed, 3 refused (team or bundle id), 4 not installed (open Xcode and press Run),
-# 1 any other failure.
+# with both replaced (and with the clone's path and your home folder shortened). The full logs are in
+# ios/mac-results/update-phone/ (gitignored); they do hold both, so never paste them whole.
+# Exit code: 0 installed, 2 wrong usage (or this bash cannot parse the script), 3 refused (team or bundle
+# id), 4 not installed (open Xcode and press Run), 1 any other failure.
 # Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}.
+
+# The whole file is parsed before anything runs (bash reads a script one command at a time).
+"$BASH" -n "$0" || { echo "update-phone: this bash ($BASH_VERSION) cannot parse $0; nothing was changed." >&2; exit 2; }
 
 set -u
 export GIT_TERMINAL_PROMPT=0
@@ -42,14 +45,18 @@ logs=$ios/mac-results/update-phone
 dd=$ios/mac-results/DerivedData
 app=$dd/Build/Products/Debug-iphoneos/OuraRing.app
 placeholder=org.crackedoura.ring # Signing.xcconfig's neutral id, which an iPhone build refuses
+tilde='~'
 team=
 bundle=
 
-# redact: stdin to stdout, with the team and the bundle id replaced.
+# redact: stdin to stdout, with the bundle id and the team replaced (the bundle id first: it may hold the
+# team), the clone's path dropped and the home folder shown as ~.
 redact() {
     while IFS= read -r line || [ -n "$line" ]; do
-        [ -z "$team" ] || line=${line//"$team"/<team>}
         [ -z "$bundle" ] || line=${line//"$bundle"/<bundle id>}
+        [ -z "$team" ] || line=${line//"$team"/<team>}
+        line=${line//"$repo/"/}
+        [ -z "$HOME" ] || line=${line//"$HOME"/"$tilde"}
         printf '   %s\n' "$line"
     done
 }
@@ -60,7 +67,8 @@ stamp_value() { sed -n "s/^$1 //p" "$stamp" 2>/dev/null; }
 
 xcode_run_hint() {
     echo "Open ios/OuraRing.xcodeproj in Xcode, pick the scheme OuraRing and your iPhone, and press Run."
-    echo "If Xcode offers to delete the app and install it again, DO NOT accept (docs/mac-first-build.md)."
+    echo "If Xcode offers to delete the app and install it again, DO NOT accept (docs/setup.md, \"Keep the app,"
+    echo "its team and its bundle id\")."
 }
 
 # --- 1, 2: the newest code, and mac-check's quick steps.
@@ -91,25 +99,32 @@ printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$' || team=
 printf '%s' "$bundle" | grep -Eq '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' || bundle=
 [ "$bundle" != "$placeholder" ] || bundle=
 if [ -z "$team" ] || [ -z "$bundle" ]; then
-    die "Xcode sees no team or no bundle id: ios/Local.xcconfig needs DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md). Nothing was installed."
+    die "Xcode sees no team or no bundle id: ios/Local.xcconfig needs DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/setup.md step 4.2). Nothing was installed."
+fi
+# Hashed here, at the top level, so that a failing shasum stops the run (die in $(...) would not).
+team_sha=$(sha "$team")
+bundle_sha=$(sha "$bundle")
+if ! { printf '%s' "$team_sha" | grep -Eq '^[0-9a-f]{64}$' && printf '%s' "$bundle_sha" | grep -Eq '^[0-9a-f]{64}$'; }; then
+    die "cannot compute SHA-256 with shasum; nothing was built or installed."
 fi
 
 refuse() {
     echo "update-phone: REFUSED: $1 that Xcode would sign with is not the one of the last install (ios/Local.phone-stamp)." >&2
     echo "Installing would put a second, empty app on the phone or orphan the ring: see \"Keep the app, its team" >&2
-    echo "and its bundle id\" in docs/mac-first-build.md. Put the value of the first install back into" >&2
+    echo "and its bundle id\" in docs/setup.md. Put the value of the first install back into" >&2
     echo "ios/Local.xcconfig (your password manager has it). Nothing was built or installed." >&2
+    echo "If ios/Local.xcconfig is right and the stamp is wrong, do not delete the stamp: send this output and ask." >&2
     exit 3
 }
 if [ -e "$stamp" ]; then
-    [ "$(stamp_value team)" = "$(sha "$team")" ] || refuse "the team"
-    [ "$(stamp_value bundle)" = "$(sha "$bundle")" ] || refuse "the bundle id"
+    [ "$(stamp_value team)" = "$team_sha" ] || refuse "the team"
+    [ "$(stamp_value bundle)" = "$bundle_sha" ] || refuse "the bundle id"
     echo "== the team and the bundle id are the ones of the last install"
 else
     echo "There is no ios/Local.phone-stamp yet: this script has not installed on the phone from this clone."
     echo "After this install it records the team and the bundle id, and from then on refuses any other."
-    echo "Go on only if the app on the phone was installed from this Mac with the same ios/Local.xcconfig, or"
-    echo "the app is not on the phone yet."
+    echo "Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Ring Sync,"
+    echo "and you have not changed the team or bundle id since. If unsure, type no and use Xcode Run once."
     printf 'Type yes to go on: '
     read -r answer || answer=
     [ "$answer" = yes ] || die "nothing was built or installed."
@@ -156,7 +171,7 @@ if ! xcrun devicectl device install app --device "$device" "$app" >"$logs/instal
     xcode_run_hint
     exit 4
 fi
-if ! { printf 'team %s\nbundle %s\n' "$(sha "$team")" "$(sha "$bundle")" >"$stamp.tmp" && mv -f "$stamp.tmp" "$stamp"; }; then
+if ! { printf 'team %s\nbundle %s\n' "$team_sha" "$bundle_sha" >"$stamp.tmp" && mv -f "$stamp.tmp" "$stamp"; }; then
     die "installed, but cannot write ios/Local.phone-stamp."
 fi
 echo "Installed over the app on the iPhone: $(git -C "$repo" rev-parse --short=12 HEAD)."

@@ -19,6 +19,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, List
 
@@ -46,6 +48,7 @@ PULL = REPO / "deploy" / "mac" / "pull-backups.sh"
 RESTORE = REPO / "deploy" / "mac" / "restore-test.sh"
 UPDATE_PHONE = REPO / "ios" / "scripts" / "update-phone.sh"
 ALL_SCRIPTS = (SETUP, BACKUP_KEY, PULL, RESTORE, UPDATE_PHONE, REPO / "ios" / "scripts" / "mac-check.sh")
+MAC_SCRIPTS = (BACKUP_KEY, PULL, RESTORE, UPDATE_PHONE)
 
 pytestmark = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("bash", "gpg", "gpgconf", "sqlite3", "tar", "flock", "git", "shasum")),
@@ -107,9 +110,36 @@ def test_scripts_parse_and_mac_scripts_avoid_bash4():
         assert os.access(script, os.X_OK), script
     # macOS's /bin/bash is 3.2: none of what came with bash 4.
     bash4 = re.compile(r"\bmapfile\b|\breadarray\b|declare -A|local -A|\$\{\w+(,,|\^\^)\}|\|&|&>>|\bcoproc\b")
-    for script in (BACKUP_KEY, PULL, RESTORE, UPDATE_PHONE):
+    for script in MAC_SCRIPTS:
         code = [ln for ln in script.read_text().splitlines() if not ln.lstrip().startswith("#")]
         assert [ln for ln in code if bash4.search(ln)] == [], script
+
+
+# What each Mac script would run first, logged if it ever runs.
+FIRST_ACTIONS = ("git", "gpg", "launchctl", "ssh", "ssh-keygen", "mktemp", "rsync", "xcodebuild", "xcrun")
+
+
+@pytest.mark.parametrize("script, args", [(BACKUP_KEY, []), (PULL, ["--uninstall"]), (RESTORE, ["newest"]),
+                                          (UPDATE_PHONE, [])], ids=lambda v: getattr(v, "name", ""))
+def test_mac_scripts_parse_the_whole_file_before_they_do_anything(tmp_path, script, args):
+    """bash reads a script one command at a time: without the guard, a line macOS's bash 3.2 cannot parse
+    stops the run only once it is reached, after what came before it has run."""
+    lines = script.read_text().splitlines()
+    first = next(ln for ln in lines[1:] if ln.strip() and not ln.lstrip().startswith("#"))
+    assert first.startswith('"$BASH" -n "$0" || {'), first
+    broken = _write(tmp_path / "copy" / script.name, script.read_text() + "\nif then fi\n")
+    bins = tmp_path / "bin"
+    for name in FIRST_ACTIONS:
+        _write(bins / name, '#!/bin/sh\necho "$0 $*" >>"$STUB_LOG"\n')
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "CrackedOuraBackups").mkdir()
+    (home / "CrackedOuraBackups" / "cracked-oura-20261201T043000Z.tar.gpg").write_bytes(b"x")
+    log = tmp_path / "stub.log"
+    result = _run([broken, *args], _env(tmp_path, home, _gnupghome(tmp_path / "gnupg"), bins, STUB_LOG=str(log)))
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "cannot parse" in result.stderr and "nothing was changed" in result.stderr
+    assert result.stdout == "" and not log.exists()
 
 
 # --- backup-setup.sh (server) --------------------------------------------------------------------------------
@@ -229,6 +259,49 @@ def test_backup_setup_refuses_anything_but_exactly_one_key(server, keys, variant
     assert server.calls() == ""
 
 
+def _revocation(rev_file: Path) -> bytes:
+    """A revocation certificate as gpg stores it has its armor line commented out with a colon."""
+    return rev_file.read_bytes().replace(b":-----BEGIN PGP PUBLIC", b"-----BEGIN PGP PUBLIC")
+
+
+@pytest.fixture(scope="module")
+def unusable_keys(keys):
+    """Public keys that cannot receive backups: an expired one, a revoked one, and one that only signs."""
+    home = _gnupghome(Path(tempfile.mkdtemp(prefix="wpmac-test-gpg-", dir="/tmp")) / "gnupg")
+    try:
+        # Made in 2020 to last one day.
+        _gpg(home, "--faked-system-time", "20200101T000000!", "--pinentry-mode", "loopback", "--passphrase", "",
+             "--quick-generate-key", "Cracked Oura backup (expired)", "default", "default", "1d")
+        listing = _gpg(home, "--with-colons", "--list-keys", "Cracked Oura backup (expired)").stdout.decode()
+        expired = re.search(r"^fpr:+([0-9A-F]{40}):", listing, re.M).group(1)
+        revoked = _new_key(home, "Cracked Oura backup (revoked)", "default", "default")
+        _gpg(home, "--import", stdin=_revocation(home / "openpgp-revocs.d" / f"{revoked}.rev"))
+
+        def public(gnupg: Path, fpr: str) -> str:
+            return _gpg(gnupg, "--armor", "--export", fpr).stdout.decode()
+
+        yield {"expired": public(home, expired), "revoked": public(home, revoked),
+               "sign-only": public(keys.owner, keys.sign_only)}
+    finally:
+        _kill_agents(home)
+        shutil.rmtree(home.parent, ignore_errors=True)
+
+
+@pytest.mark.parametrize("variant, says", [("expired", "expired or revoked"), ("revoked", "expired or revoked"),
+                                           ("sign-only", "cannot encrypt")])
+def test_backup_setup_refuses_a_key_that_cannot_receive_backups_and_keeps_the_conf(
+        server, unusable_keys, variant, says):
+    conf = server.data / "backup.conf"
+    working = b"RECIPIENT=0123456789ABCDEF0123456789ABCDEF01234567\nKEEP=7\n"
+    conf.write_bytes(working)
+    conf.chmod(0o600)
+    result = server.setup(unusable_keys[variant])
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert says in result.stderr and "Nothing was imported or written" in result.stderr
+    assert conf.read_bytes() == working
+    assert server.public_keys() == [] and server.calls() == ""
+
+
 # --- backup-key.sh (Mac) --------------------------------------------------------------------------------------
 
 
@@ -265,6 +338,14 @@ def test_backup_key_exports_the_secret_to_one_private_folder_and_prints_only_the
         assert len(list(home.iterdir())) == 2
         listing = _gpg(gnupg, "--with-colons", "--list-secret-keys").stdout.decode()
         assert listing.count("\nsec:") + listing.startswith("sec:") == 1
+
+        # Revoked with its own certificate, the key no longer counts: the next run makes a new one.
+        _gpg(gnupg, "--import", stdin=_revocation(folder / "revocation-certificate.rev"))
+        rotated = _run([BACKUP_KEY], env)
+        assert rotated.returncode == 0, rotated.stdout + rotated.stderr
+        assert "Creating the GPG key" in rotated.stdout
+        (new_fpr,) = re.findall(r"^  ([0-9A-F]{40})$", rotated.stdout, re.M)
+        assert new_fpr != fpr
     finally:
         _kill_agents(gnupg)
 
@@ -344,6 +425,18 @@ def test_restore_test_passes_on_the_newest_good_archive(tmp_path, keys, archive)
     assert named.returncode == 0 and named.stdout == out
 
 
+def _encrypted_tar(keys, members: Dict[str, bytes]) -> bytes:
+    """A tar of these files, encrypted to the owner's key, as an archive whose content is wrong."""
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w") as made:
+        for name, data in members.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            made.addfile(member, io.BytesIO(data))
+    return _gpg(keys.owner, "--trust-model", "always", "--encrypt", "--recipient", keys.fpr,
+                stdin=tar.getvalue()).stdout
+
+
 def test_restore_test_fails_on_a_bad_or_empty_decrypt(tmp_path, keys, archive):
     mac = Mac(tmp_path, keys)
     stranger = _gnupghome(tmp_path / "gnupg-stranger")
@@ -365,17 +458,25 @@ def test_restore_test_fails_on_a_bad_or_empty_decrypt(tmp_path, keys, archive):
         damaged = mac.backups / "cracked-oura-20260104T000000Z.tar.gpg"
         damaged.write_bytes(_gpg(keys.owner, "--trust-model", "always", "--encrypt", "--recipient", keys.fpr,
                                  stdin=tar.getvalue()).stdout)
+        good_db = tmp_path / "good.db"
+        subprocess.run(["sqlite3", str(good_db), "CREATE TABLE t (x); INSERT INTO t VALUES (1);"], check=True)
+        empty_db = mac.backups / "cracked-oura-20260105T000000Z.tar.gpg"
+        empty_db.write_bytes(_encrypted_tar(keys, {DB_NAME: b""}))
+        bad_ring_keys = mac.backups / "cracked-oura-20260106T000000Z.tar.gpg"
+        bad_ring_keys.write_bytes(_encrypted_tar(keys, {DB_NAME: good_db.read_bytes(), "ring_keys.json": b"{"}))
         for path, reason in ((broken, "gpg could not decrypt the archive"),
                              (foreign, "gpg could not decrypt the archive"),
                              (empty, "the archive decrypted to an empty file"),
-                             (damaged, "integrity_check did not say ok")):
+                             (damaged, "integrity_check did not say ok"),
+                             (empty_db, "oura_database.db is empty"),
+                             (bad_ring_keys, "ring_keys.json cannot be read")):
             result = mac.restore_test(str(path))
             assert result.returncode == 1, (path.name, result.stdout)
             assert result.stdout.startswith("==== restore test: FAIL ====\n"), result.stdout
             assert re.search(r"reason\s+" + re.escape(reason), result.stdout), result.stdout
             assert "does not count as restored" in result.stdout
             assert list((tmp_path / "tmp").iterdir()) == []
-        # The newest (here the damaged one) by default.
+        # The newest (here the one with the broken ring_keys.json) by default.
         assert mac.restore_test().returncode == 1
     finally:
         _kill_agents(stranger)
@@ -385,7 +486,8 @@ def test_restore_test_fails_on_a_bad_or_empty_decrypt(tmp_path, keys, archive):
 
 
 # sshd in miniature: the -i key's authorized_keys line decides; its command="..." runs with SSH_ORIGINAL_COMMAND,
-# as the server's user (HOME and the directory are the fake server's home).
+# as the server's user (HOME and the directory are the fake server's home). With FAKE_OTHER_KEY set, a key the
+# server does not know is let in anyway, unrestricted, as when ssh falls back to an IdentityFile of ~/.ssh/config.
 SSH_STUB = r'''#!{python} -I
 import os, re, sys
 args, key, i = sys.argv[1:], None, 0
@@ -415,6 +517,9 @@ for line in open(os.path.join(server_home, ".ssh", "authorized_keys")):
         env["SSH_ORIGINAL_COMMAND"] = command
         os.execvpe("sh", ["sh", "-c", forced.group(1)], env)
     os.execvpe("sh", ["sh", "-c", command], env)
+if os.environ.get("FAKE_OTHER_KEY"):
+    os.chdir(server_home)
+    os.execvpe("sh", ["sh", "-c", command], dict(os.environ, HOME=server_home))
 sys.stderr.write("Permission denied (publickey).\n")
 sys.exit(255)
 '''.replace("{python}", sys.executable)
@@ -444,8 +549,11 @@ class Pull:
         for name in ("cracked-oura-20261201T043000Z.tar.gpg", "cracked-oura-20261202T043000Z.tar.gpg"):
             self.archives[name] = os.urandom(3000)
             (self.server_dir / name).write_bytes(self.archives[name])
-        # A backup still being written.
+        # A backup still being written, and what is not an archive.
         (self.server_dir / ".cracked-oura-20261203T043000Z.tar.gpg.partial.Ab12Cd").write_bytes(b"partial")
+        (self.server_dir / "notes.txt").write_text("not an archive")
+        (self.server_dir / "cracked-oura-sub").mkdir()
+        (self.server_dir / "cracked-oura-sub" / "cracked-oura-20261204T043000Z.tar.gpg").write_bytes(b"nested")
         self.bins = root / "bin"
         for name, text in MAC_STUBS.items():
             _write(self.bins / name, text)
@@ -461,15 +569,21 @@ class Pull:
         """--install, adding what `authorize` makes of the printed line to the server's authorized_keys."""
         proc = subprocess.Popen([str(PULL), "--install", "owner@server.invalid"], env=self.env, text=True,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        lines = []
-        for line in proc.stdout:
-            lines.append(line)
-            if line.startswith("restrict,"):
-                break
-        printed = [ln for ln in lines if ln.startswith("restrict,")]
-        if printed:
-            self.authorized_keys.write_text(authorize(printed[0].rstrip("\n")) + "\n")
-        out, err = proc.communicate("\n", timeout=300)
+        # The read loop below has no timeout of its own: a script that never prints the line would hang it.
+        killer = threading.Timer(60, proc.kill)
+        killer.start()
+        try:
+            lines = []
+            for line in proc.stdout:
+                lines.append(line)
+                if line.startswith("restrict,"):
+                    break
+            printed = [ln for ln in lines if ln.startswith("restrict,")]
+            if printed:
+                self.authorized_keys.write_text(authorize(printed[0].rstrip("\n")) + "\n")
+            out, err = proc.communicate("\n", timeout=300)
+        finally:
+            killer.cancel()
         return proc.returncode, "".join(lines) + out, err, printed
 
     def calls(self) -> str:
@@ -496,7 +610,7 @@ def test_pull_backups_install_prints_one_restricted_read_only_line_pulls_and_ins
     assert subprocess.run(["ssh-keygen", "-l", "-f", str(pull.authorized_keys)], capture_output=True).returncode == 0
     assert _mode(pull.key) == 0o600 and _mode(pull.home / ".ssh") == 0o700
 
-    assert pull.local_files() == pull.archives  # the partial file is skipped
+    assert pull.local_files() == pull.archives  # archives only: no partial file, notes or subdirectory
     assert _mode(pull.local) == 0o700
     agent = plistlib.loads(pull.plist.read_bytes())
     assert agent["Label"] == "org.crackedoura.pull-backups"
@@ -511,6 +625,7 @@ def test_pull_backups_install_prints_one_restricted_read_only_line_pulls_and_ins
     (pull.local / "cracked-oura-20261201T043000Z.tar.gpg").write_bytes(b"kept as it is")
     job = _run(["/bin/bash", pull.job, "--run", shutil.which("rsync"), "owner@server.invalid"], pull.env)
     assert job.returncode == 0, job.stdout + job.stderr
+    assert "-o BatchMode=yes owner@server.invalid printf cracked-oura-%s unrestricted\n" in pull.calls()
     # Unattended: never a prompt, and this key only.
     assert re.search(r"^ssh -i \S+/\.ssh/cracked-oura-backups -o IdentitiesOnly=yes "
                      r"-o PreferredAuthentications=publickey -o BatchMode=yes "
@@ -547,6 +662,22 @@ def test_pull_backups_install_prints_one_restricted_read_only_line_pulls_and_ins
     assert f"launchctl bootout gui/{os.getuid()}/org.crackedoura.pull-backups\n" in pull.calls()
 
 
+def test_pull_backups_daily_job_stops_when_ssh_gets_in_with_another_key(pull):
+    rc, out, err, _ = pull.install()
+    assert rc == 0, out + err
+    before = pull.local_files()
+    # The restricted line is gone, and ssh gets in with another key that may do anything.
+    pull.authorized_keys.write_text("")
+    (pull.server_home / "outside.txt").write_text("not a backup")
+    env = {**pull.env, "FAKE_OTHER_KEY": "1"}
+    job = _run(["/bin/bash", pull.job, "--run", shutil.which("rsync"), "owner@server.invalid"], env)
+    assert job.returncode == 1, job.stdout + job.stderr
+    assert "STOPPED: the server ran a command for this key" in job.stdout
+    assert "osascript -e display notification" in pull.calls()
+    assert pull.local_files() == before  # nothing came over, not even archives
+    assert "rsync --server" not in pull.calls().rsplit("printf cracked-oura-%s unrestricted", 1)[-1]
+
+
 def test_pull_backups_install_stops_when_the_server_lets_the_key_run_commands(pull):
     # The key added without its restriction: the server would run anything for it.
     rc, out, err, printed = pull.install(authorize=lambda line: line.split(" ", 1)[1])
@@ -567,13 +698,21 @@ PHONE_STUBS = {
 echo "xcodebuild $*" >>"$STUB_LOG"
 case "$*" in
 *-showBuildSettings*)
+    # The test bundle's section, first with STUB_TESTS_FIRST: another team and bundle id.
+    tests=("Build settings for action build and target OuraRingTests:" "    DEVELOPMENT_TEAM = OTHERTEAM9" \
+        "    PRODUCT_BUNDLE_IDENTIFIER = $FAKE_BUNDLE.tests")
+    [ -z "${STUB_TESTS_FIRST:-}" ] || printf '%s\n' "${tests[@]}"
     printf '%s\n' "Build settings for action build and target OuraRing:" "    DEVELOPMENT_TEAM = $FAKE_TEAM" \
-        "    PRODUCT_BUNDLE_IDENTIFIER = $FAKE_BUNDLE" "Build settings for action build and target OuraRingTests:" \
-        "    PRODUCT_BUNDLE_IDENTIFIER = $FAKE_BUNDLE.tests" ;;
+        "    PRODUCT_BUNDLE_IDENTIFIER = $FAKE_BUNDLE"
+    [ -n "${STUB_TESTS_FIRST:-}" ] || printf '%s\n' "${tests[@]}" ;;
 *" build")
     echo "Signing Identity: Apple Development ($FAKE_TEAM) for $FAKE_BUNDLE"
     if [ -n "${STUB_BUILD_FAILS:-}" ]; then
+        project=$2
         echo "error: No profiles for '$FAKE_BUNDLE' were found (team $FAKE_TEAM)"
+        echo "error: $FAKE_BUNDLE and $FAKE_BUNDLE.tests need a provisioning profile"
+        echo "error: $HOME/Library/MobileDevice/Provisioning Profiles/x.mobileprovision is missing"
+        echo "${project%/ios/OuraRing.xcodeproj}/ios/App/Sources/Sync.swift:3:4: error: e"
         exit 65
     fi
     while [ "$1" != -derivedDataPath ]; do shift; done
@@ -583,7 +722,8 @@ case "$*" in
         "$app/Info.plist" "${FAKE_BUILT_BUNDLE:-$FAKE_BUNDLE}" ;;
 esac
 """,
-    "codesign": '#!/bin/sh\necho "Identifier=$FAKE_BUNDLE" >&2\necho "TeamIdentifier=$FAKE_TEAM" >&2\n',
+    "codesign": '#!/bin/sh\necho "Identifier=$FAKE_BUNDLE" >&2\n'
+                'echo "TeamIdentifier=${FAKE_BUILT_TEAM:-$FAKE_TEAM}" >&2\n',
     "xcrun": r"""#!/bin/bash
 echo "xcrun $*" >>"$STUB_LOG"
 case "$1 $2 $3" in
@@ -641,6 +781,7 @@ class Phone:
                               text=True, timeout=60).stdout
 
     def write_stamp(self, team: str = TEAM, bundle: str = BUNDLE) -> None:
+        """The stamp of an install with this team and bundle id."""
         def sha(value: str) -> str:
             return hashlib.sha256(value.encode()).hexdigest()
 
@@ -661,9 +802,9 @@ def phone(tmp_path):
     return Phone(tmp_path)
 
 
-def _no_ids(result) -> None:
+def _no_ids(result, bundle: str = BUNDLE) -> None:
     printed = result.stdout + result.stderr
-    assert TEAM not in printed and BUNDLE not in printed, printed
+    assert TEAM not in printed and bundle not in printed, printed
 
 
 def test_update_phone_pulls_checks_builds_and_installs_when_the_stamp_matches(phone):
@@ -691,18 +832,47 @@ def test_update_phone_refuses_another_team_or_bundle_id_and_never_prints_them(ph
     result = phone.run()
     assert result.returncode == 3, result.stdout + result.stderr
     assert f"REFUSED: the {which} that Xcode would sign with" in result.stderr
+    assert result.stderr.endswith("If ios/Local.xcconfig is right and the stamp is wrong, do not delete the stamp: "
+                                  "send this output and ask.\n")
     _no_ids(result)
     assert " build\n" not in phone.calls() and not phone.installed()
     assert phone.stamp.read_text() == stamp
 
 
-def test_update_phone_refuses_a_built_app_with_another_bundle_id(phone):
+@pytest.mark.parametrize("built", [{"FAKE_BUILT_BUNDLE": "com.wpmacfake.secretring.second"},
+                                   {"FAKE_BUILT_TEAM": "OTHERTEAM9"}], ids=["bundle id", "team"])
+def test_update_phone_refuses_a_built_app_with_another_bundle_id_or_team(phone, built):
     phone.write_stamp()
-    result = phone.run(FAKE_BUILT_BUNDLE="com.wpmacfake.secretring.second")
+    result = phone.run(**built)
     assert result.returncode == 1
     assert "built app's bundle id or signing team" in result.stderr
     _no_ids(result)
     assert not phone.installed()
+
+
+def test_update_phone_refuses_the_placeholder_bundle_id(phone):
+    result = phone.run(stdin="yes\n", FAKE_BUNDLE="org.crackedoura.ring")
+    assert result.returncode == 1
+    assert "docs/setup.md step 4.2" in result.stderr
+    assert " build\n" not in phone.calls() and not phone.installed() and not phone.stamp.exists()
+
+
+def test_update_phone_reads_the_app_target_whatever_the_order_of_the_sections(phone):
+    phone.write_stamp()
+    result = phone.run(STUB_TESTS_FIRST="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert phone.installed()
+
+
+def test_update_phone_stops_when_shasum_fails(phone):
+    _write(phone.bins / "shasum", "#!/bin/sh\nexit 127\n")
+    first = phone.run(stdin="yes\n")
+    assert first.returncode == 1 and "cannot compute SHA-256" in first.stderr
+    assert not phone.installed() and not phone.stamp.exists()
+    # A stamp of empty hashes must not match empty hashes either.
+    phone.stamp.write_text("team \nbundle \n")
+    again = phone.run(stdin="yes\n")
+    assert again.returncode == 1 and not phone.installed()
 
 
 def test_update_phone_first_install_asks_then_records_the_stamp(phone):
@@ -711,6 +881,9 @@ def test_update_phone_first_install_asks_then_records_the_stamp(phone):
     _no_ids(no)
     yes = phone.run(stdin="yes\n")
     assert yes.returncode == 0, yes.stdout + yes.stderr
+    assert ("Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Ring Sync,\n"
+            "and you have not changed the team or bundle id since. If unsure, type no and use Xcode Run once.\n"
+            ) in yes.stdout
     _no_ids(yes)
     assert phone.installed()
     team_sha, bundle_sha = (hashlib.sha256(v.encode()).hexdigest() for v in (TEAM, BUNDLE))
@@ -729,14 +902,27 @@ def test_update_phone_falls_back_to_xcode_run_when_devicectl_cannot_install(phon
     assert not phone.stamp.exists()  # nothing was installed, so nothing is recorded
 
 
-def test_update_phone_stops_on_a_failed_check_or_build_without_printing_the_ids(phone):
+def test_update_phone_stops_on_a_failed_check_without_printing_the_ids(phone):
     phone.write_stamp()
     checks = phone.run(STUB_MACCHECK_RC="1")
     assert checks.returncode == 1 and "mac-check.sh --quick failed" in checks.stderr
     assert "-showBuildSettings" not in phone.calls()
-    build = phone.run(STUB_BUILD_FAILS="1")
-    assert build.returncode == 1 and "the build failed" in build.stderr
-    assert "No profiles for '<bundle id>' were found (team <team>)" in build.stdout
     _no_ids(checks)
-    _no_ids(build)
+    assert not phone.installed()
+
+
+# The second bundle id holds the team: replacing the team first would leave the rest of the bundle id shown.
+@pytest.mark.parametrize("bundle", [BUNDLE, f"com.{TEAM}.secretring"])
+def test_update_phone_shows_build_errors_with_the_ids_and_paths_replaced(phone, bundle):
+    phone.write_stamp(bundle=bundle)
+    build = phone.run(STUB_BUILD_FAILS="1", FAKE_BUNDLE=bundle)
+    assert build.returncode == 1 and "the build failed" in build.stderr
+    for line in ("   error: No profiles for '<bundle id>' were found (team <team>)\n",
+                 "   error: <bundle id> and <bundle id>.tests need a provisioning profile\n",
+                 "   error: ~/Library/MobileDevice/Provisioning Profiles/x.mobileprovision is missing\n",
+                 "   ios/App/Sources/Sync.swift:3:4: error: e\n"):
+        assert line in build.stdout, build.stdout
+    assert str(phone.home) not in build.stdout and str(phone.clone) not in build.stdout
+    _no_ids(build, bundle)
+    assert "secretring" not in build.stdout
     assert not phone.installed()

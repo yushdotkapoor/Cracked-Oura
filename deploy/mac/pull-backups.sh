@@ -19,13 +19,18 @@
 #      at 09:00, or when the Mac wakes if it slept through that time. It runs a copy of this script kept in
 #      ~/Library/Application Support/CrackedOura, with the rsync first on your PATH now (brew install rsync
 #      for a current one, then --install again).
-# Each pull copies new archives into ~/CrackedOuraBackups and never changes or deletes one already there
-# (rsync --ignore-existing); names starting with "." (a backup still being written) are skipped. A daily pull
-# that fails three times, a minute apart, shows a macOS notification. Its log is
-# ~/Library/Logs/cracked-oura-pull-backups.log.
+# Each pull copies new archives (cracked-oura-<time>.tar.gpg, nothing else) into ~/CrackedOuraBackups and
+# never changes or deletes one already there (rsync --ignore-existing); names starting with "." (a backup still
+# being written) are skipped. Before each daily pull the job checks again that the server runs nothing but
+# rrsync for this key, and stops if it does. A daily pull that fails three times, a minute apart, or that
+# check, shows a macOS notification. Its log is ~/Library/Logs/cracked-oura-pull-backups.log.
 # --uninstall removes the agent and the copy of this script. The key and the server's authorized_keys line
 # stay: delete that line on the server to revoke the key.
+# Exit code: 0 done, 1 failed, 2 wrong usage (or this bash cannot parse the script).
 # Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}.
+
+# The whole file is parsed before anything runs (bash reads a script one command at a time).
+"$BASH" -n "$0" || { echo "pull-backups: this bash ($BASH_VERSION) cannot parse $0; nothing was changed." >&2; exit 2; }
 
 set -u
 umask 077
@@ -59,14 +64,26 @@ check_server() {
 }
 
 # pull <rsync> <server> <more ssh options, or "">: new archives into ~/CrackedOuraBackups, as docs/backup.md's
-# rsync. rrsync on the server serves the backup directory as the root, hence "./".
+# rsync. rrsync on the server serves the backup directory as the root, hence "./". Only archive names come
+# over: should ssh ever log in with another key, "./" would be the whole home folder.
 pull() {
     rsync_bin=$1 server=$2
     mkdir -p "$LOCAL_DIR" || return 1
     chmod 700 "$LOCAL_DIR" || return 1
-    "$rsync_bin" -a --ignore-existing --exclude '.*' \
+    "$rsync_bin" -a --ignore-existing --exclude '.*' --include 'cracked-oura-*.tar.gpg' --exclude '*' \
         -e "ssh -i '$KEY' -o IdentitiesOnly=yes -o PreferredAuthentications=publickey $3" \
         "$server:./" "$LOCAL_DIR/"
+}
+
+# unrestricted <server> <more ssh options, or "">: true when the server runs a command of ours, so the
+# authorized_keys line is not in force: ssh got in with another key (an IdentityFile of ~/.ssh/config, say).
+# The marker is only in what a shell prints, not in the command, which an older rrsync repeats when it refuses.
+unrestricted() {
+    # shellcheck disable=SC2086 # $2 splits into ssh's options, or into none
+    out=$(ssh -n -i "$KEY" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey $2 "$1" \
+        printf cracked-oura-%s unrestricted 2>&1)
+    case $out in *cracked-oura-unrestricted*) return 0 ;; esac
+    return 1
 }
 
 notify() {
@@ -102,7 +119,8 @@ install_agent() {
     case $pub in "ssh-ed25519 "*) ;; *) die "$KEY.pub is not an ed25519 key." ;; esac
 
     echo
-    echo "On the server, as the user the backups run as, add this ONE line to ~/.ssh/authorized_keys:"
+    echo "On the server, as the user the backups run as, add this ONE line to ~/.ssh/authorized_keys"
+    echo "(see docs/setup.md step 3):"
     echo
     # restrict: no shell, pty or forwarding. rrsync -ro: rsync can only read, and only that directory.
     echo "restrict,command=\"rrsync -ro $dir\" $pub"
@@ -110,15 +128,10 @@ install_agent() {
     printf 'Then press Enter here. '
     read -r _ || die "no Enter; nothing was installed."
 
-    # A key the server lets run any command would mean the line above is not in force (another key let ssh
-    # in): stop rather than pull through it. The marker is only in what a shell prints, not in the command,
-    # which an older rrsync repeats in its refusal.
     echo "Checking that the server lets this key run nothing but rrsync."
-    out=$(ssh -n -i "$KEY" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey "$server" \
-        printf cracked-oura-%s unrestricted 2>&1)
-    case $out in
-    *cracked-oura-unrestricted*) die "the server ran a command for this key: the line above is not in its ~/.ssh/authorized_keys exactly as printed. Nothing was installed." ;;
-    esac
+    if unrestricted "$server" ""; then
+        die "the server ran a command for this key: the line above is not in its ~/.ssh/authorized_keys exactly as printed. Nothing was installed."
+    fi
     echo "Pulling once."
     pull "$rsync_bin" "$server" "" || die "the pull failed (above). Check the line on the server and run --install again. Nothing was installed."
     echo "The pull worked: $(find "$LOCAL_DIR" -maxdepth 1 -name 'cracked-oura-*.tar.gpg' | wc -l | tr -d ' ') archives in ~/CrackedOuraBackups."
@@ -177,9 +190,14 @@ run_job() {
     rsync_bin=$1 server=$2
     check_server "$server"
     echo "$(date '+%Y-%m-%d %H:%M:%S') pulling"
+    # BatchMode: never wait for a prompt; the host key must be known (--install's pull confirmed it).
+    if unrestricted "$server" "-o BatchMode=yes"; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') STOPPED: the server ran a command for this key, so its authorized_keys line is not in force; nothing was pulled"
+        notify
+        exit 1
+    fi
     # The network may need a moment after the Mac wakes.
     tries=1
-    # BatchMode: never wait for a prompt; the host key must be known (--install's pull confirmed it).
     until pull "$rsync_bin" "$server" "-o BatchMode=yes"; do
         if [ "$tries" -ge 3 ]; then
             echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED after $tries tries"

@@ -7,8 +7,9 @@
 # Run it as the user the cracked-oura service runs as, from the checkout the service runs from. In order,
 # stopping at the first step that fails:
 #   1. reads the pasted key. It must be exactly ONE OpenPGP PUBLIC key, the block backup-key.sh printed.
-#      Anything holding secret key material, and anything holding more than one key, is refused before
-#      anything is imported or written: the secret key never belongs on this server;
+#      Anything holding secret key material, anything holding more than one key, and a key that is expired,
+#      revoked or cannot encrypt are refused before anything is imported or written (a working backup.conf
+#      stays as it is). The secret key never belongs on this server;
 #   2. imports it into this account's GnuPG keyring ($GNUPGHOME, else ~/.gnupg) and prints its fingerprint,
 #      which must equal the one backup-key.sh printed;
 #   3. writes RECIPIENT=<that fingerprint> into <data dir>/backup.conf (mode 0600). An existing backup.conf
@@ -18,7 +19,7 @@
 #   5. installs the systemd user units cracked-oura-backup.service and .timer into ~/.config/systemd/user and
 #      enables the timer (a backup daily at 04:30), and says so if lingering is off.
 # The data directory is $CRACKED_OURA_DATA_DIR, else ~/.local/share/CrackedOura.
-# Exit code: 0 when all is done, 2 when the key is refused (nothing changed), 1 for any other failure.
+# Exit code: 0 when all is done, 2 for wrong usage or a refused key (nothing changed), 1 for any other failure.
 
 set -euo pipefail
 umask 077
@@ -81,6 +82,16 @@ fi
 [ "$(printf '%s\n' "$listing" | grep -c '^pub:' || true)" = 1 ] || refuse "this does not hold exactly one key."
 FPR=$(printf '%s\n' "$listing" | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; exit }')
 [[ $FPR =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] || refuse "gpg printed no fingerprint for this key."
+# The pub record: field 2 is the validity (e expired, r revoked), field 12 the key's usable capabilities,
+# where a capital E means it can encrypt.
+pub_record=$(printf '%s\n' "$listing" | grep '^pub:')
+case $(cut -d: -f2 <<<"$pub_record") in
+e | r) refuse "this key is expired or revoked: make a new key with deploy/mac/backup-key.sh (see docs/setup.md step 3) and paste that." ;;
+esac
+case $(cut -d: -f12 <<<"$pub_record") in
+*E*) ;;
+*) refuse "this key cannot encrypt, so it cannot receive backups: paste the key deploy/mac/backup-key.sh printed (see docs/setup.md step 3)." ;;
+esac
 UID_NAME=$(printf '%s\n' "$listing" | awk -F: '$1 == "uid" { print $10; exit }')
 
 # --- 2. Import ------------------------------------------------------------------------------------
@@ -133,3 +144,4 @@ command -v rrsync >/dev/null 2>&1 ||
     echo "Note: rrsync is not installed here; deploy/mac/pull-backups.sh needs it (it comes with rsync 3.2.4 or later)."
 echo
 echo "Done. Next, on the Mac: deploy/mac/pull-backups.sh --install <what you type after ssh to reach this server>"
+echo "(see docs/setup.md step 3)."

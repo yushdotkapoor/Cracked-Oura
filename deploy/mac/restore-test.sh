@@ -17,8 +17,11 @@
 # of SHA-256 over the key; never the key itself). Each must equal the fingerprint on the "key" line of
 # `backend/venv/bin/python -m backend.src.cli ring status` on the server. An archive without ring_keys.json
 # is expected only before the reset-day wizard has stored the ring's key on the server.
-# Exit code: 0 for PASS, 1 for FAIL, 2 for wrong usage.
+# Exit code: 0 for PASS, 1 for FAIL, 2 for wrong usage (or this bash cannot parse the script).
 # Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}.
+
+# The whole file is parsed before anything runs (bash reads a script one command at a time).
+"$BASH" -n "$0" || { echo "restore-test: this bash ($BASH_VERSION) cannot parse $0; nothing was changed." >&2; exit 2; }
 
 set -u -o pipefail
 umask 077
@@ -127,11 +130,12 @@ if [ "$result" = PASS ]; then
     indent integrity "$integrity"
     indent "ring keys" "$rings"
     indent files "$(printf '%s\n' "$files" | tr '\n' ' ')"
-    echo "  Each fingerprint must equal the one on the \"key\" line of \`cli ring status\` on the server."
+    echo "  Each fingerprint must equal the one on the \"key\" line of \`cli ring status\` on the server"
+    echo "  (see docs/setup.md step 3)."
 else
     indent reason "$reason"
     indent "gpg said" "$(cat "$R/gpg.err")"
-    indent "tar said" "$(cat "$R/tar.err")"
+    indent "tar said" "$(cat "$R/tar.err" 2>/dev/null)"
     indent integrity "$integrity"
     indent "ring keys" "$rings"
     echo "  This archive does not count as restored."

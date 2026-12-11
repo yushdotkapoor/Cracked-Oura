@@ -35,6 +35,10 @@ for arg do # the portable form of `for arg in "$@"`
         ;;
     esac
 done
+if [ "$quick" = 1 ] && [ "$save" = 1 ]; then
+    echo "--quick and --save-summary do not go together: a quick run's summary is not sent back" >&2
+    usage
+fi
 
 here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 repo=$(git -C "$here" rev-parse --show-toplevel) || {
@@ -440,8 +444,11 @@ MAC_CHECK_SECRETS=$(secrets 2>/dev/null) python3 -I "$here/mac_summary.py" "$out
 failed=$(awk -F '\t' '$2 != "0" && $2 != "skipped"' "$out/steps.tsv" | wc -l | tr -d ' ')
 echo
 echo "Summary: $shown/summary.md ($(wc -l <"$summary" | tr -d ' ') lines; $failed failed steps)"
-echo "Send it back in one of two ways:"
-echo "  1. paste it into the chat, from the repository root:   pbcopy < $shown/summary.md"
-echo "  2. ios/scripts/mac-check.sh --save-summary, then commit ios/mac-summaries/$sha.md"
-echo "The repository is PUBLIC: read the summary before you paste or commit it."
+# A quick run (update-phone.sh) is not sent back.
+if [ "$quick" = 0 ]; then
+    echo "Send it back in one of two ways:"
+    echo "  1. paste it into the chat, from the repository root:   pbcopy < $shown/summary.md"
+    echo "  2. ios/scripts/mac-check.sh --save-summary, then commit ios/mac-summaries/$sha.md"
+    echo "The repository is PUBLIC: read the summary before you paste or commit it."
+fi
 [ "$failed" = 0 ]

@@ -4,16 +4,21 @@
 #   deploy/mac/backup-key.sh
 #
 # 1. Creates the GPG key "Cracked Oura backup" (gpg asks for a passphrase: pick a strong one and keep it in
-#    your password manager). If this Mac's keyring already holds exactly one secret key of that name, it
-#    uses that one instead.
+#    your password manager). If this Mac's keyring already holds exactly one usable secret key of that name,
+#    it uses that one instead. A revoked or expired one does not count: after revoking the key, this makes
+#    a new one.
 # 2. Exports the secret key (gpg asks for the passphrase again) and its revocation certificate into ONE new
 #    folder, ~/cracked-oura-backup-key-<date>.<6 characters>, mode 0700.
 # 3. Prints the public key and its fingerprint. Paste the public key into deploy/backup-setup.sh on the
-#    server, and check that the server prints the same fingerprint.
+#    server, and check that the server prints the same fingerprint (docs/setup.md step 3).
 # Then move that folder into your password manager or onto a USB stick that stays offline, and delete it
 # from the Mac: without the secret key and its passphrase, no backup can ever be opened again.
 # The secret key is never printed. Needs gpg (brew install gnupg).
+# Exit code: 0 done, 1 failed, 2 wrong usage (or this bash cannot parse the script).
 # Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}.
+
+# The whole file is parsed before anything runs (bash reads a script one command at a time).
+"$BASH" -n "$0" || { echo "backup-key: this bash ($BASH_VERSION) cannot parse $0; nothing was changed." >&2; exit 2; }
 
 set -u -o pipefail
 umask 077
@@ -36,17 +41,18 @@ if [ -t 0 ]; then
     export GPG_TTY
 fi
 
-# The fingerprints of the secret keys whose user id is exactly $uid.
+# The fingerprints of the secret keys whose user id is exactly $uid, leaving out revoked (r) and expired (e) ones.
 secret_fprs() {
     gpg --batch --with-colons --list-secret-keys -- "=$uid" 2>/dev/null |
-        awk -F: '$1 == "sec" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }'
+        awk -F: '$1 == "sec" { want = ($2 != "r" && $2 != "e"); next } want && $1 == "fpr" { print $10; want = 0 }'
 }
 
 fpr=$(secret_fprs)
 case $(printf '%s' "$fpr" | grep -c .) in
 0)
     echo "Creating the GPG key \"$uid\". gpg asks for a passphrase: pick a strong one and keep it in your password manager."
-    gpg --quick-generate-key "$uid" default default never || die "gpg could not create the key; nothing was exported."
+    # --yes: create it even though a revoked or expired key has this name.
+    gpg --yes --quick-generate-key "$uid" default default never || die "gpg could not create the key; nothing was exported."
     fpr=$(secret_fprs)
     [ "$(printf '%s' "$fpr" | grep -c .)" = 1 ] || die "cannot find the key gpg just created; nothing was exported."
     ;;
@@ -87,7 +93,7 @@ echo "The backup key \"$uid\", fingerprint:"
 echo "  $fpr"
 echo
 echo "The PUBLIC key. Copy every line from -----BEGIN to -----END and paste it into deploy/backup-setup.sh on"
-echo "the server, which must print the same fingerprint:"
+echo "the server, which must print the same fingerprint (see docs/setup.md step 3):"
 echo
 printf '%s\n' "$public"
 echo
@@ -95,6 +101,7 @@ echo "The secret key and the revocation certificate are in this new folder (mode
 echo "  $dir"
 echo "    secret-key.asc, protected by the passphrase"
 echo "    $rev_note"
-echo "Move the folder into your password manager or onto a USB stick that stays offline. Then delete it here:"
+echo "Move the folder into your password manager or onto a USB stick that stays offline (see docs/setup.md"
+echo "step 3). Then delete it here:"
 printf '  rm -rf %q\n' "$dir"
 echo "Without the secret key and its passphrase, no backup can ever be opened again."
