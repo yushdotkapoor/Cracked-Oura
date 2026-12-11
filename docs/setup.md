@@ -1101,17 +1101,30 @@ Its exit code says what happened (`echo $?` prints it):
 
 After exit 3, and after any run cut off from the restart on (a closed terminal, Ctrl-C), the stop
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
-Remove it only when asked.
+Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
-then start the service. Never restart it before the restore: that would start the new code on the
-restored database.
+then start the service. Never start it before the restore: that would run the deployed commit on the
+migrated database. Never restore before the checkout: disaster-restore.md starts the service at its
+end, which would run the new code on the restored database.
+
+Run both blocks in the same terminal, from the checkout. First, the way back, as the stop marker
+records it (this changes nothing):
+
+```sh
+OLD=$(sed -n 's/^deployed commit (the way back): \([0-9a-f]\{40,\}\)$/\1/p' .git/cracked-oura-update.stopped)
+echo "${OLD:-none known}"
+```
+
+- It must print a long commit id that begins with the deployed commit the message names. If it prints
+  `none known`, or anything else, stop and ask, and run nothing below.
+
+Then stop the service, record the way back, check it out and rebuild it:
 
 ```sh
 systemctl --user stop cracked-oura
-OLD=$(git rev-parse --verify refs/cracked-oura/deployed)
-echo "$OLD"
+git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
 git checkout --detach "$OLD"
 backend/venv/bin/python -m pip install -r backend/requirements.txt
@@ -1119,17 +1132,30 @@ cd frontend
 npm ci --legacy-peer-deps
 npm run build:web
 cd ..
+test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura/deployed)" = "$OLD" && echo "on the deployed commit"
 ```
 
-- `echo "$OLD"` must begin with the deployed commit the message names. If it doesn't, or the
-  `git rev-parse` line fails, stop and ask.
-- The `symbolic-ref` line lets the next `deploy/update.sh` return to `main` by itself, as after a
-  rollback.
+- The last line must print exactly `on the deployed commit`. If it prints nothing, or a line before it
+  printed an error (`fatal:`, `error:`, `ERROR`, `npm ERR!`), stop and ask, and restore nothing: the
+  checkout may still hold the new code.
+- The `update-ref` and `symbolic-ref` lines let the next `deploy/update.sh` return to `main` by itself,
+  as after a rollback. With no schema version recorded for that commit, a later failed update stops
+  instead of rolling back.
 - With a venv that has no pip, use `uv pip install --python backend/venv/bin/python -r
   backend/requirements.txt` (1.2). Never `npm run build` (1.2).
-- If the message names a backup to restore: restore it now, with the service still stopped, as
-  [disaster-restore.md](disaster-restore.md) shows. That page starts the service near its end; don't
-  start it earlier.
+- If you are asked to restore a backup: restore the one you are asked to, now, with the service still
+  stopped. An archive `deploy/update.sh` just took is on the server only, until the Mac's next pull.
+  So first, on the Mac, pull at once as in 3.4:
+
+  ```sh
+  launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+  tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
+  ```
+
+  Run the `tail` line again until its last line is `<date> <time> ok`, with a time after your
+  `kickstart`. Then `ls ~/CrackedOuraBackups` must list the archive you are to restore. Then restore
+  it as [disaster-restore.md](disaster-restore.md) shows, from its first block on. That page starts
+  the service at its end; don't start it earlier.
 - Otherwise, start it: `systemctl --user start cracked-oura`.
 
 Then run `deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are asked.

@@ -207,7 +207,7 @@ main() {
         fi
         go_back "$WHY"
     fi
-    record_deployed "$NEW"
+    record_deployed "$NEW" || true  # on a branch here: it returns 1 only for a detached HEAD
     disarm
 
     say "done: $(short "$OLD") → $(short "$NEW") ($(git -C "$REPO" log --format=%s -1))"
@@ -382,16 +382,21 @@ check_service() {
 }
 
 # The deployed commit, then "<commit> <schema version it runs on>" (read after its checks passed; "unreadable"
-# when it cannot be read, which stops a later rollback). The record changes only with the ref.
+# when it cannot be read, which stops a later rollback). The record changes only with the ref. Returns 1 only
+# when no deployed commit is recorded and HEAD is detached: the next run then refuses.
 record_deployed() {
     local version current
     if ! git -C "$REPO" update-ref -m "deploy/update.sh" "$DEPLOYED_REF" "$1" 2>>"$LOG"; then
         if current=$(git -C "$REPO" rev-parse -q --verify "$DEPLOYED_REF^{commit}"); then
             say "warning: could not record $(short "$1") in $DEPLOYED_REF, which still names $(short "$current"):" \
                 "the next run takes that as the way back."
-        else
+        elif git -C "$REPO" symbolic-ref -q HEAD >/dev/null; then
             say "warning: could not record $(short "$1") in $DEPLOYED_REF: the next run takes HEAD's reflog as the" \
                 "way back."
+        else
+            say "warning: could not record $(short "$1") in $DEPLOYED_REF: the next run refuses (the checkout is" \
+                "detached and no deployed commit is recorded): send this output and ask."
+            return 1
         fi
         return 0
     fi
@@ -400,11 +405,14 @@ record_deployed() {
         say "warning: could not write $SCHEMA_RECORD: a rollback to $(short "$1") will stop instead."
 }
 
-# The marker that makes every later run refuse until the owner, when asked, removes it.
+# The marker that makes every later run refuse until the owner, when asked, removes it. Its second line is what
+# docs/setup.md section 7.1 reads back as the way back: a full commit id, or "none known".
 write_marker() {
+    local back=$OLD
+    [ -n "$back" ] && [ "$back" != "$NEW" ] || back="none known"
     {
         printf 'stopped at %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
-        printf 'deployed commit (the way back): %s\n' "${OLD:-unknown}"
+        printf 'deployed commit (the way back): %s\n' "$back"
         printf 'new commit: %s\n' "$NEW"
         printf 'checked out now: %s\n' "$(git -C "$REPO" rev-parse HEAD)"
         printf 'backup taken before the restart: %s\n' "${BACKUP_FILE:-none}"
@@ -445,12 +453,14 @@ go_back() {
     else
         restarted=1
         if check_service; then
-            record_deployed "$OLD"
+            local next="Once a fix is pushed, run deploy/update.sh again."
+            record_deployed "$OLD" ||
+                next="The next run refuses (no deployed commit is recorded): send this output and ask."
             disarm
             printf '%s: ROLLED BACK: the service runs %s (%s) again (health OK, journal clean, schema query OK).\n' \
                 "$PROG" "$(short "$OLD")" "$(git -C "$REPO" log --format=%s -1)" >&2
-            printf '%s: the checkout is on that commit, detached; %s was left where the pull put it. Once a fix is pushed, run deploy/update.sh again.\n' \
-                "$PROG" "$BRANCH" >&2
+            printf '%s: the checkout is on that commit, detached; %s was left where the pull put it. %s\n' \
+                "$PROG" "$BRANCH" "$next" >&2
             [ -z "$BACKUP_FILE" ] || printf '%s: the backup taken before the restart: %s\n' "$PROG" "$BACKUP_FILE" >&2
             printf '%s: log: %s\n' "$PROG" "$LOG" >&2
             exit 1

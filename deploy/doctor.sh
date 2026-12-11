@@ -222,7 +222,8 @@ norm_path() {
 # True when ~/.ssh/authorized_keys has the line deploy/mac/pull-backups.sh --install prints for this server: a key
 # with the option `restrict` and the forced command `rrsync -ro <DEST of backup.conf>`. Only reads; prints nothing,
 # so no key reaches the output. Sets PULL_ARG, what --install needs after <server>: nothing for the default DEST,
-# else " <DEST>"; and PULL_PLAIN="" when DEST fails pull-backups.sh's own check (letters, digits, . _ / ~ -, no ..).
+# else " <DEST>"; and PULL_PLAIN="" when DEST fails pull-backups.sh's own check (letters, digits, . _ / ~ -, no ..,
+# starting with / or ~/).
 # shellcheck disable=SC2088 # backup-data.sh's default DEST, as text
 mac_pull_line() {
     local keys=$HOME/.ssh/authorized_keys dest="~/backups/cracked-oura" line value="" options want
@@ -234,6 +235,7 @@ mac_pull_line() {
     PULL_ARG="" PULL_PLAIN=1
     [ -z "$value" ] || [ "$value" = "$dest" ] || PULL_ARG=" $(q "$value")"
     case $value in *[!A-Za-z0-9._/~-]* | *..*) PULL_PLAIN="" ;; esac
+    case $value in "" | /* | "~/"*) ;; *) PULL_PLAIN="" ;; esac
     [ -z "$value" ] || dest=$value
     [ -f "$keys" ] && [ -r "$keys" ] || return 1
     want=$(norm_path "$dest") || return 1
@@ -270,7 +272,7 @@ else
         done_ "backup disk" "same filesystem as the data, but the archives are copied off this machine by the Mac's daily pull (its line in ~/.ssh/authorized_keys: found); check its last run on the Mac"
     elif [ -z "$PULL_PLAIN" ]; then
         todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both (the Mac's pull line in ~/.ssh/authorized_keys: not found)" \
-            "the Mac's pull (deploy/mac/pull-backups.sh) needs DEST in backup.conf made of plain path characters (letters, digits, . _ / ~ -, no ..); change DEST, then run deploy/doctor.sh again"
+            "the Mac's pull (deploy/mac/pull-backups.sh) needs DEST in backup.conf made of plain path characters (letters, digits, . _ / ~ -, no ..), starting with / or ~/; change DEST, then run deploy/doctor.sh again"
     else
         todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both (the Mac's pull line in ~/.ssh/authorized_keys: not found)" \
             "on the Mac, run deploy/mac/pull-backups.sh --install <server>$PULL_ARG, then add the line it prints to ~/.ssh/authorized_keys on this server"

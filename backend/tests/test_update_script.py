@@ -545,7 +545,10 @@ def test_a_first_run_with_no_way_back_stops_without_a_rollback(server, started):
     assert "Do nothing else: send this output and ask." in err and "ROLLED BACK" not in err
     names = _names(server.calls())
     assert names.count(RESTART) == 1 and names.count("npm ci --legacy-peer-deps") == 1
-    assert server.head() == new and "no way back" in server.marker.read_text()
+    text = server.marker.read_text()
+    assert server.head() == new and "no way back" in text
+    # The line docs/setup.md section 7.1 reads the way back from.
+    assert "\ndeployed commit (the way back): none known\n" in text
 
 
 def test_a_checkout_fast_forwarded_by_hand_is_deployed(server):
@@ -661,7 +664,8 @@ def test_a_failed_rollback_stops_with_the_marker_and_says_why(server):
     assert err.index("Do nothing else: send this output and ask.") < err.index("docs/setup.md section 7.1")
     assert RESTART not in _names(server.calls())
     text = server.marker.read_text()
-    assert "the rollback failed" in text and server.old in text and new in text
+    assert "the rollback failed" in text and new in text
+    assert f"\ndeployed commit (the way back): {server.old}\n" in text
 
 
 def test_a_rollback_whose_checks_fail_says_the_service_may_be_down(server):
@@ -943,7 +947,7 @@ def test_a_landing_during_the_run_stops_before_the_restart(server):
 
 
 def test_an_outside_flock_on_the_lock_fails_while_an_update_runs(server):
-    """How a landing takes the lock: flock -n <git dir>/cracked-oura-update.lock git merge --ff-only ..."""
+    """How a landing takes the lock: flock -n -o <git dir>/cracked-oura-update.lock git merge --ff-only ..."""
     new = server.commit("slow", "starts slowly")
     proc = server.start(wait_s=10)
     _read_until(proc, "waiting up to")
@@ -988,6 +992,27 @@ def test_a_stale_lock_on_the_deployed_ref_leaves_ref_and_record_as_they_were(ser
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"which still names {server.old[:7]}: the next run takes that as the way back." in result.stdout
     assert server.deployed() == server.old and server.record.read_text() == f"{server.old} 1\n"
+
+
+def test_a_first_run_rollback_that_cannot_record_the_deployed_commit_says_the_next_run_refuses(server):
+    """No deployed ref, and a stale lock keeps update-ref from writing one: the rollback leaves HEAD detached."""
+    server.forget_deployed()
+    server.commit("down", "broken")
+    _git(server.srv, "pull", "-q", "--ff-only")
+    server.started(time.time() - 1800)
+    refs = server.srv / ".git" / "refs" / "cracked-oura"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "deployed.lock").write_text("")
+    result = server.run(wait_s=1)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1 and "ROLLED BACK" in result.stderr, out
+    assert (f"could not record {server.old[:7]} in {DEPLOYED}: the next run refuses (the checkout is detached and no "
+            "deployed commit is recorded): send this output and ask.") in result.stdout
+    assert "The next run refuses (no deployed commit is recorded): send this output and ask." in result.stderr
+    assert "reflog as the way back" not in out and "Once a fix is pushed" not in out
+    assert server.head() == server.old and server.branch() == "" and not server.marker.exists()
+    again = server.run()
+    assert again.returncode == 2 and "which is not the deployed commit" in again.stderr, again.stderr
 
 
 def test_a_schema_version_unreadable_when_recorded_stops_a_later_rollback(server):
