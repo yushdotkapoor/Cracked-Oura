@@ -351,10 +351,13 @@ It makes a key that can only read the archives, then prints ONE line that starts
 `restrict,command="rrsync -ro …"` part included. Never use `ssh-copy-id` for this key: it would add
 the key without that part, and the key could then run any command on the server.
 
-On the server, run the two lines below, paste the printed line, then press Enter and Ctrl-D:
+On the server, run the three lines below, paste the printed line, then press Enter and Ctrl-D. The
+`echo` line adds an empty line first, so the new line cannot run onto the file's last key; ssh
+ignores empty lines.
 
 ```sh
 mkdir -p -m 700 ~/.ssh
+echo >> ~/.ssh/authorized_keys
 cat >> ~/.ssh/authorized_keys
 ```
 
@@ -509,8 +512,8 @@ ios/scripts/mac-check.sh --device
 
 It builds and tests the app, then a signed build for the iPhone. It takes a while.
 
-**Success:** every step of its summary passes, `xcode-device` included, and the summary's last line
-ends with `0 failed steps)`.
+**Success:** every step of its summary passes, `xcode-device` included, and the line that starts
+with `Summary:` ends with `0 failed steps)`.
 
 **If it fails:** if a step reports "no devices" or "No profiles", the iPhone is not registered with
 your team yet. Open the project (`open ios/OuraRing.xcodeproj`), pick your iPhone as the run
@@ -796,8 +799,8 @@ character. Don't go on to reset day with a copy that does not match.
 deploy/backup-data.sh
 ```
 
-It ends with a `wrote` line; the archive's file name is its part after the last `/`, for example
-`cracked-oura-20270115T070000Z.tar.gpg`.
+It ends with a `wrote` line. The archive's file name is the name in it ending in `.tar.gpg`, for
+example `cracked-oura-20270115T070000Z.tar.gpg`.
 
 Then, on the Mac, pull it at once:
 
@@ -981,7 +984,8 @@ deploy/backup-data.sh
 ```
 
 **Success:** `Ring …: registered`, then its `start` line, and the backup's `wrote` line. Note the
-archive's file name from that line (its part after the last `/`) for 6.10.
+archive's file name from that line for 6.10: the name ending in `.tar.gpg` (for example
+`cracked-oura-20270115T070000Z.tar.gpg`).
 
 Right after the reset, `ring status` also says `… records are dated outside this ring's interval and
 are not decoded. …` and names `cli ring set-cutover`. That is expected: they are the ring's records
@@ -1170,32 +1174,35 @@ steps are not checked.
 
 ### 7.4 Mac: app updates and the yearly profile (new)
 
-With the iPhone connected (or paired over the network):
-
-```sh
-ios/scripts/update-phone.sh
-```
-
-It pulls (no separate `git pull` needed), runs the quick checks, builds the app and installs it over
-the one on the phone. It refuses when the team or the bundle id differs from the values of its own
+`ios/scripts/update-phone.sh` pulls (no separate `git pull` needed), runs the quick checks, builds the
+app and installs it over the one on the phone. It refuses when the team or the bundle id differs from the values of its own
 last install.
 
-Its first run has no last install to compare with, so it asks `Type yes to go on:`. Before you answer,
-compare `ios/Local.xcconfig` with the two values you recorded in 4.2 (your password manager):
+**Before its first run:** the first run has no last install to compare with, so it will ask
+`Type yes to go on:`. Check now, before you start it, that `ios/Local.xcconfig` holds the two values
+you recorded in 4.2 (your password manager):
 
 ```sh
 cat ios/Local.xcconfig
 ```
 
-Type `yes` only if both match. If either differs, type `no` and ask.
+If either differs, do not run it: ask. Then, with the iPhone connected (or paired over the network):
+
+```sh
+ios/scripts/update-phone.sh
+```
+
+At `Type yes to go on:`, type `yes` only if both values matched; otherwise type `no` and ask.
 
 **Success:** exit code 0, the app is installed.
 
 **If it fails** (`echo $?` prints the code):
 
-- **3:** refused: the team or the bundle id differs from the installed app's. Never work around this
-  refusal: put back the values of the first install (from your password manager) and run it again.
-  Never delete the app to make an install work (step 4).
+- **3:** refused: the team or the bundle id differs from the last install by this script
+  (`ios/Local.phone-stamp`). Never work around this refusal: put back the values of the first install
+  (from your password manager) and run it again. If `ios/Local.xcconfig` already matches your
+  password manager, do not delete the stamp: send the output and ask. Never delete the app to make an
+  install work (step 4).
 - **4:** not installed, for example no paired iPhone was found: open Xcode and press Run (scheme
   **OuraRing**, your iPhone), as in 4.5.
 - **1:** anything else; it says what.
