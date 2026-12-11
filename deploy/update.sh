@@ -16,7 +16,7 @@
 #      (four lines, each with |1|);
 #   6. on a failure after the pull: checks out the noted commit (detached), rebuilds, restarts and checks
 #      again, and says so. If the schema version changed (a migration step ran), it does NOT go back blind: it
-#      stops and names the backup it took and docs/backup.md, "Restore onto the server".
+#      stops and names the backup it took and docs/disaster-restore.md.
 #
 # The output of each step goes to a log file in $TMPDIR (default /tmp). Its path is printed when a step fails;
 # the file is removed after a successful update.
@@ -259,7 +259,7 @@ stop_after_migration() {
     printf '%s: may not read what it wrote. The checkout stays on %s; the service was not restarted again.\n' \
         "$PROG" "$(short "$new")" >&2
     printf '%s: the backup taken before the restart (before the migration): %s\n' "$PROG" "$BACKUP_FILE" >&2
-    printf '%s: to go back, restore it as docs/backup.md, "Restore onto the server", says, then check out %s.\n' \
+    printf '%s: to go back, restore it as docs/disaster-restore.md says, then check out %s.\n' \
         "$PROG" "$(short "$old")" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2
     exit 3

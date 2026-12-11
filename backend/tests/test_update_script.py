@@ -341,7 +341,7 @@ def test_a_migration_that_ran_stops_without_a_rollback(server):
     assert "STOPPED WITHOUT A ROLLBACK" in err and "from 1 to 2" in err
     archive = sorted((server.base / "backups").iterdir())
     assert len(archive) == 1 and str(archive[0]) in err
-    assert "docs/backup.md" in err and "Restore onto the server" in err
+    assert "docs/disaster-restore.md" in err
     assert "ROLLED BACK" not in err
     assert _names(server.calls()).count(f"systemctl --user restart {UNIT}") == 1
 

@@ -11,7 +11,8 @@
 # The items: the service is active; the dashboard password is set; access.env is there; the installed nginx
 # site is what `oura-access.sh render` makes and is enabled; the device list has a device; the instance role is
 # live; backup.conf is there; the backup timer is enabled; lingering is on; the last backup is under 48 hours
-# old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"); the DNS name in access.env
+# old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"), or ~/.ssh/authorized_keys has
+# the Mac's read-only pull line for DEST (deploy/mac/pull-backups.sh --install); the DNS name in access.env
 # resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies and
 # the age of its last upload (36 hours at most).
 #
@@ -191,6 +192,41 @@ else
         "sudo loginctl enable-linger $(id -un)"
 fi
 
+# A path as backup-data.sh reads DEST: ~ and ~/... are $HOME; then made absolute and normalised (nothing need exist).
+# shellcheck disable=SC2088 # the ~ here is the literal text of the setting, expanded by hand
+norm_path() {
+    local p=$1
+    case $p in "~") p=$HOME ;; "~/"*) p=$HOME/${p:2} ;; esac
+    realpath -m -- "$p" 2>/dev/null
+}
+
+# True when ~/.ssh/authorized_keys has the line deploy/mac/pull-backups.sh --install prints for this server: a key
+# with the option `restrict` and the forced command `rrsync -ro <DEST of backup.conf>`. Only reads; prints nothing,
+# so no key reaches the output.
+# shellcheck disable=SC2088 # backup-data.sh's default DEST, as text
+mac_pull_line() {
+    local keys=$HOME/.ssh/authorized_keys dest="~/backups/cracked-oura" line value options want
+    [ -f "$keys" ] && [ -r "$keys" ] || return 1
+    if [ -r "$DATA_DIR/backup.conf" ]; then
+        value=$(sed -n 's/^[[:space:]]*DEST[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$DATA_DIR/backup.conf" |
+            head -n 1)
+        if [[ $value =~ ^\"(.*)\"$ ]] || [[ $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+        [ -z "$value" ] || dest=$value
+    fi
+    want=$(norm_path "$dest") || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        # <options> <key type> <key> [comment]: the options are what comes before the key type.
+        [[ $line =~ ^(.*[^[:space:]])[[:space:]]+(ssh-[a-z0-9-]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/]+=* ]] ||
+            continue
+        options=${BASH_REMATCH[1]}
+        [[ $options =~ (^|,)restrict(,|$) ]] || continue
+        [[ $options =~ (^|,)command=\"([^\"]*)\"(,|$) ]] || continue
+        [[ ${BASH_REMATCH[2]} =~ ^([^[:space:]]*/)?rrsync[[:space:]]+-ro[[:space:]]+([^[:space:]]+)$ ]] || continue
+        [ "$(norm_path "${BASH_REMATCH[2]}")" = "$want" ] && return 0
+    done <"$keys"
+    return 1
+}
+
 backup_now="$(q "$REPO/deploy/backup-data.sh")"
 status_file=$DATA_DIR/backup_status.json
 last_ok=""
@@ -207,9 +243,11 @@ else
     fi
     if grep -q '"dest_same_filesystem": *false' "$status_file"; then
         done_ "backup disk" "the archives are on another filesystem than the data"
+    elif mac_pull_line; then
+        done_ "backup disk" "same filesystem as the data, but the archives are copied off this machine by the Mac's daily pull (its line in ~/.ssh/authorized_keys: found); check its last run on the Mac"
     else
-        todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both" \
-            "set DEST in backup.conf to another disk, or copy the archives off this machine (docs/backup.md step 6)"
+        todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both (the Mac's pull line in ~/.ssh/authorized_keys: not found)" \
+            "on the Mac, run deploy/mac/pull-backups.sh --install, then add the line it prints to ~/.ssh/authorized_keys on this server"
     fi
 fi
 
@@ -273,7 +311,7 @@ else
                     *"of 2 copies confirmed"*)
                         todo "$label" "registered; the key is not yet proven on the ring" "sync the ring in the app; its next connection proves the key" ;;
                     *unknown*)
-                        todo "$label" "registered; ring_keys.json cannot be read" "docs/backup.md, \"Restore onto the server\"" ;;
+                        todo "$label" "registered; ring_keys.json cannot be read" "docs/disaster-restore.md" ;;
                     *)
                         todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/ring-live-setup.md)" ;;
                 esac ;;

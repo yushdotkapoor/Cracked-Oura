@@ -335,8 +335,8 @@ CASES = [
      "deploy/backup-data.sh"),
     ("backup-never", _rm("backup_status.json"), {}, {}, {"last backup", "backup disk"}, "last backup",
      "deploy/backup-data.sh"),
-    ("backup-same-disk", lambda b: b.backup_status(same_fs=True), {}, {}, {"backup disk"}, "backup disk",
-     "set DEST in backup.conf"),
+    ("backup-same-disk-no-mac-pull", lambda b: b.backup_status(same_fs=True), {}, {}, {"backup disk"}, "backup disk",
+     "on the Mac, run deploy/mac/pull-backups.sh --install, then add the line it prints to ~/.ssh/authorized_keys"),
     ("dns-does-not-resolve", None, {"FAKE_ADDR": ""}, {}, {"remote address"}, "remote address",
      f"getent hosts {HOST}"),
     ("port-does-not-answer", None, {"FAKE_ADDR": "127.0.0.2"}, {}, {"remote address"}, "remote address",
@@ -380,3 +380,40 @@ def test_each_item_not_done_says_why_and_what_comes_next(box, monkeypatch, chang
     assert next_step in lines[item][2], output
     if item == "nginx site" and next_step.startswith("| sudo"):
         assert "can't check without sudo" in lines[item][1]
+
+
+# A made-up public key: never a real one, and never to be printed.
+FAKE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWPOPSFAKEKEYNOTREAL0123456789abcdefghij wp-ops-test"
+MAC_PULL = 'restrict,command="rrsync -ro ~/backups/cracked-oura" ' + FAKE_KEY
+
+
+@pytest.mark.parametrize("keys_line, dest, found", [
+    (MAC_PULL, None, True),
+    ('command="/usr/bin/rrsync -ro ~/backups/cracked-oura/",restrict ' + FAKE_KEY, None, True),
+    ('restrict,command="rrsync -ro {home}/b2" ' + FAKE_KEY, '"~/b2"', True),
+    ('command="rrsync -ro ~/backups/cracked-oura" ' + FAKE_KEY, None, False),  # no restrict
+    ('restrict,command="rrsync ~/backups/cracked-oura" ' + FAKE_KEY, None, False),  # not read-only
+    ('restrict,command="rrsync -ro ~/elsewhere" ' + FAKE_KEY, None, False),  # another directory than DEST
+    ("# " + MAC_PULL, None, False),
+    (MAC_PULL, "~/b2", False),  # DEST moved, the line did not
+], ids=["plan-line", "full-path-and-slash", "absolute-vs-tilde", "no-restrict", "not-read-only", "other-dir",
+        "commented-out", "dest-moved"])
+def test_same_disk_is_done_when_the_mac_pulls_the_archives(box, monkeypatch, keys_line, dest, found):
+    box.backup_status(same_fs=True)
+    ssh = box.home / ".ssh"
+    ssh.mkdir(mode=0o700)
+    (ssh / "authorized_keys").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER other\n"
+                                         + keys_line.format(home=box.home) + "\n")
+    (ssh / "authorized_keys").chmod(0o600)
+    if dest:
+        with open(box.data / "backup.conf", "a") as conf:
+            conf.write(f"DEST={dest}\n")
+    rc, lines, output = box.run(_ring_status(monkeypatch))
+    done, reason, next_step = lines["backup disk"]
+    assert "AAAAC3" not in output and "WPOPSFAKEKEY" not in output
+    if found:
+        assert rc == 0 and done, output
+        assert "found" in reason and "check its last run on the Mac" in reason
+    else:
+        assert rc == 1 and not done, output
+        assert "not found" in reason and "pull-backups.sh --install" in next_step
