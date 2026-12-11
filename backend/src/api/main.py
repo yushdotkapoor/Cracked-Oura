@@ -59,6 +59,7 @@ from backend.src.api.data_routes import router as data_router  # noqa: E402
 from backend.src.api.insights_routes import router as insights_router  # noqa: E402
 from backend.src.api.advisor_routes import router as advisor_router  # noqa: E402
 from backend.src.api.ring_routes import router as ring_router  # noqa: E402
+from backend.src.api.app_routes import router as app_router  # noqa: E402
 from backend.src.database import init_db  # noqa: E402
 from backend.src.ring import role as ring_role  # noqa: E402
 from backend.src.sync import sync_service  # noqa: E402
@@ -160,6 +161,7 @@ app.include_router(data_router)
 app.include_router(insights_router)
 app.include_router(advisor_router)
 app.include_router(ring_router)
+app.include_router(app_router)
 
 # Auth must wrap every API route (and /docs) but not the static UI mounted below.
 install_auth(app)
