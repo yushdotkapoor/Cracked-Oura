@@ -152,6 +152,30 @@ def test_with_dashboard_changes_nothing_when_the_dashboard_name_is_taken(env):
     assert sorted(_by_name()) == ["phone-dash"]
 
 
+def test_a_dashboard_token_revoked_alone_can_be_minted_again(env):
+    """The design's "run add-dash again": a revoked dashboard token gives way to a new one."""
+    _, ring_token, old_id, old_token = _phone(env)
+    assert devices.revoke_device("phone-dash") is True
+    new_id, new_token = devices.create_dashboard("phone")
+    assert new_token != old_token and new_id != old_id
+    assert devices.verify_dashboard(new_token, CERT) == new_id
+    assert devices.verify_dashboard(old_token, CERT) is None
+    listed = [d for d in devices.list_devices() if d["name"] == "phone-dash"]
+    assert len(listed) == 1 and listed[0]["id"] == new_id and not listed[0]["revoked"]  # never two of one name
+    assert devices.verify(ring_token, CERT) is not None  # the ring device is untouched
+    with pytest.raises(devices.DeviceError):
+        devices.create_dashboard("phone")  # a live dashboard token still refuses a second one
+
+
+def test_a_revoked_entry_of_another_scope_is_not_replaced(env):
+    _plant({"11111111": ("phone", "ring", "cor1_a", CERT), "22222222": ("phone-dash", "ring", "cor1_b", CERT)})
+    devices.revoke_device("phone-dash")
+    before = devices._path().read_bytes()
+    with pytest.raises(devices.DeviceError):
+        devices.create_dashboard("phone")
+    assert devices._path().read_bytes() == before
+
+
 def test_create_dashboard_binds_the_base_certificate(env):
     ring_id, _, _, _ = _phone(env, with_dashboard=False)
     dash_id, dash_token = devices.create_dashboard("phone")
@@ -370,6 +394,15 @@ def test_a_dashboard_token_on_a_websocket_elsewhere_is_closed(env, anon):
     _, _, _, dash_token = _phone(env)
     with pytest.raises(WebSocketDisconnect) as closed:
         with anon.websocket_connect("/api/anything", headers=_headers(dash_token)):
+            pass
+    assert closed.value.code == 1008
+
+
+def test_a_dashboard_token_on_a_websocket_to_the_facade_is_closed(env, anon):
+    """Only an HTTP GET passes: a websocket upgrade on the facade's exact path is refused before routing."""
+    _, _, _, dash_token = _phone(env)
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with anon.websocket_connect(FACADE, headers=_headers(dash_token)):
             pass
     assert closed.value.code == 1008
 

@@ -11,6 +11,11 @@ Rules for every route here:
   echoes input. Every error is fixed JSON {"detail", "code"} holding no part of the request (the ring_error
   pattern); an unexpected failure is the fixed 500 `internal`, logged by class and frames only.
 - Every body carries `contract: 1`. Changes are additive; a breaking one goes to /api/app/v2.
+- The error codes are the contract the app acts on:
+    400 `bad_day`    the request was wrong (the app's bug, never the data's);
+    404 `no_data`    no data yet (an empty database), or none for that day: the app shows its empty state;
+    404 `not_found`, or 403 `scope` from the middleware: the server or the app needs an update;
+    500 `internal`   a server fault; try again later.
 - Credentials: the dashboard token (`cod1_`, which may GET only the paths in auth._DASHBOARD_ENDPOINTS),
   the session and the launch token. A ring device token (`cor1_`) gets 403 `scope` from the middleware.
 """
@@ -51,7 +56,10 @@ def app_error(code: str) -> JSONResponse:
 
 
 def _day(request: Request) -> Optional[str]:
-    """'latest' or a valid YYYY-MM-DD from the one `day` parameter (absent: 'latest'); None when malformed."""
+    """
+    'latest' or a valid YYYY-MM-DD between data_api.MIN_DAY and MAX_DAY (as data_api accepts) from the one
+    `day` parameter (absent: 'latest'); None when malformed or out of range.
+    """
     given = request.query_params.getlist("day")
     if len(given) > 1:
         return None
@@ -61,16 +69,16 @@ def _day(request: Request) -> Optional[str]:
     if not _DAY_RE.fullmatch(day):
         return None
     try:
-        date.fromisoformat(day)
+        parsed = date.fromisoformat(day)
     except ValueError:
         return None
-    return day
+    return day if data_api.MIN_DAY <= parsed <= data_api.MAX_DAY else None
 
 
-def _ring_status() -> Optional[dict]:
-    """The ring status without the device list, for freshness; None when the role is not set (no ring here)."""
+def _freshness() -> Optional[dict]:
+    """The ring's side of freshness, read without key or device files; None without a role or while busy."""
     try:
-        return service.status(include_devices=False)
+        return service.freshness()
     except RingError:
         return None
 
@@ -82,7 +90,7 @@ def get_today(request: Request) -> JSONResponse:
     if day is None:
         return app_error("bad_day")
     try:
-        return JSONResponse(app_view.today(day, _ring_status()))
+        return JSONResponse(app_view.today(day, _freshness()))
     except data_api.NotFound:
         return app_error("no_data")
     except Exception as e:

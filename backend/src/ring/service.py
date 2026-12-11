@@ -399,6 +399,19 @@ def _device_rows(unreadable: _Unreadable) -> Optional[List[Dict[str, Any]]]:
              "revoked": d["revoked"]} for d in listed]
 
 
+def freshness() -> Optional[dict]:
+    """
+    What the phone's "Data up to" line needs (api/app_routes.py): the server time and, per ring in status()
+    order, the last upload's time and the newest record's local time (store.freshness). It reads neither
+    ring_keys.json nor ring_devices.json, unlike status(). None when the role is not set (no ring here).
+    """
+    if role.read_role() is None:
+        return None
+    with _transaction(write=False) as conn:
+        rings = store.freshness(conn)
+    return {"server_time_ms": store.clock_ms(), "rings": rings}
+
+
 def status(include_devices: bool) -> dict:
     """
     `GET status` (A4): every ring object, the backup's last success and the failed imports kept for

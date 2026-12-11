@@ -462,7 +462,9 @@ def create_dashboard(base: str) -> Tuple[str, str]:
     """
     Adds the dashboard token of the device named `base` and returns (id, token), the only time that token
     exists in clear. `base` must be a live (unrevoked) ring device with a certificate; the new entry is
-    `<base>-dash`, bound to the same certificate. Raises DeviceError and then changes nothing.
+    `<base>-dash`, bound to the same certificate. A revoked dashboard token of that name is removed first,
+    so a token revoked on its own can be minted again; a live one, or another entry with the name, refuses.
+    Raises DeviceError and then changes nothing.
     """
     base = _check_name(base)
     _check_dashboard_base(base)
@@ -472,7 +474,11 @@ def create_dashboard(base: str) -> Tuple[str, str]:
         if entry is None or entry["scope"] != SCOPE or entry["revoked_at"] is not None or entry["cert_sha1"] is None:
             raise DeviceError(f"{base!r} is not an unrevoked ring device with a certificate.")
         cert = _check_cert_sha1(entry["cert_sha1"])
-        return _add_entry(data, base + DASHBOARD_SUFFIX, DASHBOARD_SCOPE, cert, DASHBOARD_PREFIX), True
+        name = base + DASHBOARD_SUFFIX
+        for device_id, old in list(data["devices"].items()):
+            if old.get("name") == name and old["scope"] == DASHBOARD_SCOPE and old["revoked_at"] is not None:
+                del data["devices"][device_id]
+        return _add_entry(data, name, DASHBOARD_SCOPE, cert, DASHBOARD_PREFIX), True
 
     return _mutate(apply)
 

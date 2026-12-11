@@ -5,10 +5,10 @@
  "next_day": "2026-12-11",
  "freshness": {
   "server_time_ms": 1798000000000,
-  "last_upload_at_ms": null,
-  "last_record_local": "2027-01-09T07:08:00",
-  "data_last_day": "2027-01-09",
-  "text": "Data up to Sat, Jan 9, 07:08"
+  "last_upload_at_ms": 1798100000000,
+  "last_record_local": "2027-02-18T15:50:00",
+  "data_last_day": "2027-02-18",
+  "text": "Data up to Thu, Feb 18, 15:50"
  },
  "sections": [
   {
@@ -1323,6 +1323,36 @@
    "sentences": [
     "You slept 8 h 03 min a night on average.",
     "Your HRV averaged 56 ms, in line with your usual."
+   ]
+  },
+  {
+   "kind": "tags",
+   "fallback": "Tags: Caffeine",
+   "night_tags": [],
+   "tags": [
+    {
+     "label": "Caffeine",
+     "code": "tag_generic_caffeine",
+     "time": "14:00"
+    }
+   ]
+  },
+  {
+   "kind": "workouts",
+   "fallback": "Workouts: Walking",
+   "items": [
+    {
+     "label": "Walking",
+     "intensity": null,
+     "start_time": "2026-12-10T12:00:00",
+     "end_time": "2026-12-10T12:30:00",
+     "time": "12:00",
+     "minutes": 30.0,
+     "calories": null,
+     "distance_m": null,
+     "display": "30m",
+     "value_kind": "duration"
+    }
    ]
   }
  ]

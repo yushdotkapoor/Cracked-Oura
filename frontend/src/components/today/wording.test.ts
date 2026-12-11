@@ -81,6 +81,9 @@ test('the shared wording cases match describe.ts, text.ts, format.ts and data.ts
         const standIn = tiles.fallback[id];
         assert.equal(today.tileSource(id, { [id]: null, [standIn ?? 'x']: 1 }), standIn ?? id);
         assert.equal(today.tileSource(id, { [id]: 1, [standIn ?? 'x']: 1 }), id);
+        // Every key but the tile has a value, so a stand-in data.ts has and the cases lack shows up here.
+        const probe = new Proxy({}, { get: (_, key) => (key === id ? null : 1) }) as Record<string, number | null>;
+        assert.equal(today.tileSource(id, probe), standIn ?? id);
     }
     if (write) writeFileSync(CASES, `${JSON.stringify(cases, null, 1)}\n`);
 });

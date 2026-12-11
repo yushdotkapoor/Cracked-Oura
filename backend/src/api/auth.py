@@ -661,6 +661,8 @@ class AuthMiddleware:
         method = scope.get("method", "GET")
 
         refusal = _scope_refusal(info, conn.headers, path, method)
+        if refusal is None and info.method == "dashboard" and scope["type"] != "http":
+            refusal = (403, "scope")  # a dashboard token is for HTTP GET only: never a websocket, before routing
         if refusal is not None:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})

@@ -5,7 +5,7 @@
  "next_day": null,
  "freshness": {
   "server_time_ms": 1798000000000,
-  "last_upload_at_ms": null,
+  "last_upload_at_ms": 1798100000000,
   "last_record_local": "2027-01-09T07:08:00",
   "data_last_day": "2027-01-09",
   "text": "Data up to Sat, Jan 9, 07:08"

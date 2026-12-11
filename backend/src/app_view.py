@@ -14,7 +14,15 @@ backend/tests/fixtures/app_v1/wording_cases.json is run against both (pytest and
 cannot drift. Numbers are rounded as JavaScript does (Intl.NumberFormat and Math.round), not as Python's
 round() does, so 52.5 ms reads "53 ms" on both.
 
-Data is read through data_api, the insights engine and the ring status (without keys or devices) only.
+Data is read through data_api, the insights engine and ring.service.freshness() (no key or device file).
+
+Contract 1, for the app's decoder:
+- `verdict` is the only section kind that is always sent. Every other kind is optional (today the server
+  also always sends night, tiles and week; alerts, tags and workouts only when they have something), and the
+  `tiles` section's items may be empty (a day with data but no tile with a value in 30 days).
+- Every item with value_kind "time_of_day" carries hours after local midnight, in [0, 24), and its display
+  is format_clock(value). The catalogue's night.bedtime is hours after 18:00: it is converted here (_item),
+  and any later endpoint must convert it too.
 """
 from __future__ import annotations
 
@@ -327,16 +335,21 @@ def value_kind(mid: str) -> str:
 
 def _item(mid: str, label: str, value: Any) -> Dict[str, Any]:
     info = _info(mid)
-    return {"id": mid, "label": label, "display": format_metric_text(info, value), "value": value,
-            "unit": info["unit"], "value_kind": value_kind(mid)}
+    display = format_metric_text(info, value)
+    if value_kind(mid) == "time_of_day" and _finite(value):  # hours after midnight in [0, 24); bedtime is 18-based
+        value = (18 + value if mid == "night.bedtime" or mid.endswith(".bedtime") else value) % 24
+        display = format_clock(value)
+    return {"id": mid, "label": label, "display": display, "value": value, "unit": info["unit"],
+            "value_kind": value_kind(mid)}
 
 
 def _hours_after_midnight(local: Optional[str]) -> Optional[float]:
+    """The clock time of a local timestamp as hours after midnight, to the minute (as clockFromLocal shows it)."""
     try:
         t = datetime.fromisoformat(local)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    return round(t.hour + t.minute / 60 + t.second / 3600, 4)
+    return round(t.hour + t.minute / 60, 4)
 
 
 def _verdict(detail: dict, base: Dict[str, dict]) -> dict:
@@ -412,6 +425,8 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
         fallback = TILE_FALLBACK.get(tid)
         source = fallback if metrics.get(tid) is None and fallback and metrics.get(fallback) is not None else tid
         spark = _spark(source, day)
+        if source == tid and fallback and metrics.get(tid) is None and all(v is None for v in spark["v"]):
+            source, spark = fallback, _spark(fallback, day)  # no value of its own in 30 days: the stand-in's
         if all(v is None for v in spark["v"]):
             continue  # no value in 30 days (e.g. stages, breath or steps on a ring-only day)
         info, value, b = _info(tid), metrics.get(source), base.get(source)
@@ -435,13 +450,13 @@ def _alerts(day: date) -> Optional[dict]:
     found = insights.anomalies((day - timedelta(days=30)).isoformat(), day.isoformat())
     d = day.isoformat()
     event = next((e for e in found["events"] if e["start"] <= d <= e["end"]), None)
-    stood_out = sorted((a for a in found["anomalies"] if a["day"] == d), key=lambda a: -abs(a["z"]))[:ALERTS]
+    # ids are checked against the catalogue before the top ALERTS are taken
+    stood_out = sorted((a for a in found["anomalies"] if a["day"] == d and a["id"] in CATALOG),
+                       key=lambda a: -abs(a["z"]))[:ALERTS]
     if event is None and not stood_out:
         return None
     items = []
     for a in stood_out:
-        if a["id"] not in CATALOG:  # ids are checked against the catalogue
-            continue
         info = _info(a["id"])
         reasons = [f"after {t}" for t in a["tags"]] + \
             ([EVENT_TITLES.get(a["event"], a["event"]).lower()] if a["event"] else [])
@@ -515,35 +530,33 @@ def _workouts(detail: dict) -> Optional[dict]:
     return {"kind": "workouts", "fallback": "Workouts: " + ", ".join(i["label"] for i in items), "items": items}
 
 
-def _freshness(ring_status: Optional[dict], last_day: Optional[str]) -> dict:
-    """When the data was last brought up to date: the ring's newest upload and record, else the last data day."""
-    rings = [r for r in (ring_status or {}).get("rings") or [] if r]
-    uploads = [r["last_upload"]["at_ms"] for r in rings if r.get("last_upload")]
-    records = [r["last_record_local"] for r in rings if r.get("last_record_local")]
+def _freshness(ring: Optional[dict], last_day: str) -> dict:
+    """When the data was last brought up to date: the rings' newest upload and record, else the last data day."""
+    rings = (ring or {}).get("rings") or []
+    uploads = [r["last_upload_at_ms"] for r in rings if r["last_upload_at_ms"] is not None]
+    records = [r["last_record_local"] for r in rings if r["last_record_local"]]
     last_record = max(records) if records else None
     if last_record:
         shown = f"Data up to {text.day(date.fromisoformat(last_record[:10]))}, {clock_from_local(last_record)}"
-    elif last_day:
-        shown = f"Data up to {text.day(date.fromisoformat(last_day))}"
     else:
-        shown = "No data yet"
-    return {"server_time_ms": (ring_status or {}).get("server_time_ms"),
+        shown = f"Data up to {text.day(date.fromisoformat(last_day))}"
+    return {"server_time_ms": (ring or {}).get("server_time_ms"),
             "last_upload_at_ms": max(uploads) if uploads else None, "last_record_local": last_record,
             "data_last_day": last_day, "text": shown}
 
 
-def today(day: str, ring_status: Optional[dict]) -> dict:
+def today(day: str, ring: Optional[dict]) -> dict:
     """
-    The Today screen for `day` ('latest' or YYYY-MM-DD, already checked). `ring_status` is
-    ring.service.status(include_devices=False), or None when there is no ring. Raises data_api.NotFound
-    when there is no data for the day.
+    The Today screen for `day` ('latest' or YYYY-MM-DD, already checked). `ring` is ring.service.freshness(),
+    or None when there is no ring. Raises data_api.NotFound when there is no data for the day (get_day comes
+    first, so every later read has data).
     """
     detail = data_api.get_day(day)
     d = date.fromisoformat(detail["day"])
     ids = sorted({mid for _, mid, _ in SCORES} | {mid for mid, _ in MEASURED} | set(TODAY_TILES)
                  | set(TILE_FALLBACK.values()))
     base = {b["id"]: b for b in insights.baselines(d.isoformat(), ids)["metrics"]}
-    rng = data_api.metrics_overview()["data_range"]
+    last_day = data_api.metrics_overview()["data_range"]["last"]
     sections = [_verdict(detail, base), _night(detail), _tiles(detail, base, d), _alerts(d), _week(d),
                 _tags(detail), _workouts(detail)]
     return {
@@ -551,6 +564,6 @@ def today(day: str, ring_status: Optional[dict]) -> dict:
         "day": detail["day"],
         "prev_day": detail["prev_day"],
         "next_day": detail["next_day"],
-        "freshness": _freshness(ring_status, rng["last"] if rng else None),
+        "freshness": _freshness(ring, last_day),
         "sections": [s for s in sections if s is not None],
     }

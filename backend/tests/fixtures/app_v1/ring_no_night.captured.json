@@ -1,0 +1,83 @@
+{
+ "contract": 1,
+ "day": "2027-02-18",
+ "prev_day": "2027-01-09",
+ "next_day": null,
+ "freshness": {
+  "server_time_ms": 1798000000000,
+  "last_upload_at_ms": 1798100000000,
+  "last_record_local": "2027-02-18T15:50:00",
+  "data_last_day": "2027-02-18",
+  "text": "Data up to Thu, Feb 18, 15:50"
+ },
+ "sections": [
+  {
+   "kind": "verdict",
+   "fallback": "No scores for this day yet. They appear after your ring syncs.",
+   "sentence": "No scores for this day yet. They appear after your ring syncs.",
+   "scores": [
+    {
+     "kind": "sleep",
+     "id": "sleep.score",
+     "label": "Sleep",
+     "value": null,
+     "display": "–",
+     "baseline": null,
+     "low": null,
+     "high": null,
+     "vs_usual": "unknown",
+     "good": null,
+     "value_kind": "number"
+    },
+    {
+     "kind": "readiness",
+     "id": "readiness.score",
+     "label": "Readiness",
+     "value": null,
+     "display": "–",
+     "baseline": null,
+     "low": null,
+     "high": null,
+     "vs_usual": "unknown",
+     "good": null,
+     "value_kind": "number"
+    },
+    {
+     "kind": "activity",
+     "id": "activity.score",
+     "label": "Activity",
+     "value": null,
+     "display": "–",
+     "baseline": null,
+     "low": null,
+     "high": null,
+     "vs_usual": "unknown",
+     "good": null,
+     "value_kind": "number"
+    }
+   ],
+   "resilience": null
+  },
+  {
+   "kind": "night",
+   "fallback": "No night recorded for this day.",
+   "bedtime_start": null,
+   "bedtime_end": null,
+   "stages": null,
+   "items": []
+  },
+  {
+   "kind": "tiles",
+   "fallback": "No key metrics for this day.",
+   "items": []
+  },
+  {
+   "kind": "week",
+   "fallback": "No data for this week.",
+   "week_start": "2027-02-12",
+   "week_end": "2027-02-18",
+   "headline": "No data for this week.",
+   "sentences": []
+  }
+ ]
+}

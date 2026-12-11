@@ -32,6 +32,8 @@ CERT = "0123456789abcdef0123456789abcdef01234567"
 RING_FIRST = date(2026, 12, 1)
 RING_NIGHTS = 40
 RING_LAST = RING_FIRST + timedelta(days=RING_NIGHTS - 1)
+NO_NIGHT_DAY = RING_LAST + timedelta(days=40)  # daytime heart rate only, no night in its 30 days: no tile at all
+UPLOAD_AT_MS = 1_798_100_000_000
 SERVER_TIME_MS = 1_798_000_000_000  # the captured bodies' fixed server time
 MAX_BYTES = 40 * 1024
 ALL_KINDS_DAY = "2026-08-09"  # an export day with every section kind: a poor-recovery event, tags and a workout
@@ -100,12 +102,52 @@ def _plant_ring(rng: random.Random) -> None:
                 conn.execute(text("INSERT INTO temperature (timestamp, skin_temp, ring_id) VALUES (:t, :v, :r)"),
                              {"t": stamp, "v": round(33.4 + offset + rng.uniform(-0.1, 0.1), 2), "r": ring_id})
                 t += timedelta(minutes=10)  # raw_metrics needs 30 temperature readings a night
+        conn.execute(text(
+            "INSERT INTO ring_upload_batch (batch_id, device_id, ring_id, session_id, session_seq, final, "
+            "captured_at_ms, received_at_ms, record_count, new_count, body_sha256, cursor_start_ms, cursor_end_ms, "
+            "header) VALUES ('00000000-0000-4000-8000-000000000001', 'abcd1234', :r, "
+            "'00000000-0000-4000-8000-000000000002', 0, 1, :at, :at, 10, 10, :sha, 0, 0, '{}')"
+        ), {"r": ring_id, "at": UPLOAD_AT_MS, "sha": "0" * 64})
+
+
+def _plant_daytime_heart_rate(day: date) -> None:
+    """A ring day with heart rate from 10:00 to 16:00 and no sleep session."""
+    from backend.src.database import engine
+    from backend.src.ring.db import sql_datetime
+
+    with engine.begin() as conn:
+        ring_id = conn.execute(text("SELECT id FROM ring_device WHERE serial = 'SYNTH01'")).scalar_one()
+        for minute in range(0, 360, 10):
+            at = datetime(day.year, day.month, day.day, 10) + timedelta(minutes=minute)
+            conn.execute(text("INSERT INTO heart_rate (timestamp, bpm, source, ring_id) VALUES (:t, 72, 'ring', :r)"),
+                         {"t": sql_datetime(at), "r": ring_id})
+
+
+NULL_ROWS = (
+    "INSERT INTO workout (id, day, start_time, end_time, activity, intensity, calories, distance) VALUES "
+    "('w-nulls', '2026-12-10', '2026-12-10 12:00:00.000000', '2026-12-10 12:30:00.000000', 'walking', NULL, "
+    "NULL, NULL)",
+    "INSERT INTO tag (id, start_time, end_time, tag_type_code, comment) VALUES "
+    "('tag-daytime', '2026-12-10 14:00:00.000000', NULL, 'tag_generic_caffeine', NULL)",
+)
+
+
+def _null_alert(real):
+    """insights.anomalies with one more anomaly on 2026-12-10 that has no baseline (a shape the data rarely gives)."""
+    def anomalies(start, end, *args):
+        found = real(start, end, *args)
+        found["anomalies"].append({
+            "day": "2026-12-10", "id": "night.average_hrv", "label": "HRV (night average)", "unit": "ms",
+            "value": 80.0, "baseline": None, "z": 9.0, "direction": "up", "good": True, "tags": [], "event": None,
+            "explained": False})
+        return found
+    return anomalies
 
 
 def _get(client, query=""):
     res = client.get(FACADE + query, follow_redirects=False)
     body = res.json()
-    if res.status_code == 200:
+    if res.status_code == 200 and body["freshness"]["server_time_ms"] is not None:
         body["freshness"]["server_time_ms"] = SERVER_TIME_MS  # the only value that changes from run to run
     return res.status_code, body, len(res.content)
 
@@ -121,14 +163,27 @@ def bodies(app, tmp_path_factory):
         for q in queries:
             out[(name, q)] = _get(client, q)
 
+    from backend.src.database import engine
+
     try:
         with _ring_env_context():
             _empty_data_tables()
             capture("empty", "", "?day=2026-11-30")
             _plant_ring(random.Random(5))
             capture("ring_only", "", f"?day={RING_FIRST}", f"?day={RING_FIRST + timedelta(days=9)}")
+            _plant_daytime_heart_rate(NO_NIGHT_DAY)
+            capture("ring_only", f"?day={NO_NIGHT_DAY}")
             _seed_test_database(tmp_path_factory.mktemp("export"))
+            with engine.begin() as conn:
+                for statement in NULL_ROWS:
+                    conn.execute(text(statement))
             capture("mixed", "", "?day=2026-12-10", f"?day={RING_FIRST}", "?day=2026-11-30")
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(insights, "anomalies", _null_alert(insights.anomalies))
+                capture("mixed_null_alert", "?day=2026-12-10")
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM workout WHERE id = 'w-nulls'"))
+                conn.execute(text("DELETE FROM tag WHERE id = 'tag-daytime'"))
         # Leaving the ring context removed the ring rows: the export alone is left.
         capture("export_only", "", "?day=2026-11-30", f"?day={ALL_KINDS_DAY}", "?day=2026-04-05")
     finally:
@@ -138,7 +193,9 @@ def bodies(app, tmp_path_factory):
 
 
 CAPTURED = {"empty": ("empty", ""), "export_only": ("export_only", ""), "ring_only": ("ring_only", ""),
-            "mixed": ("mixed", "?day=2026-12-10"), "all_kinds": ("export_only", f"?day={ALL_KINDS_DAY}")}
+            "mixed": ("mixed", "?day=2026-12-10"), "all_kinds": ("export_only", f"?day={ALL_KINDS_DAY}"),
+            "ring_no_night": ("ring_only", f"?day={NO_NIGHT_DAY}"),
+            "null_alert": ("mixed_null_alert", "?day=2026-12-10")}
 
 
 # --- the validator ------------------------------------------------------------------------------------
@@ -152,6 +209,8 @@ def _check_item(item, keys):
     assert item["value_kind"] in VALUE_KINDS
     assert _number(item.get("value"))
     assert isinstance(item.get("display", ""), str) and item.get("display", "x")
+    if item["value_kind"] == "time_of_day" and item.get("value") is not None:
+        assert 0 <= item["value"] < 24 and app_view.format_clock(item["value"]) == item["display"], item
 
 
 def validate(body):
@@ -162,7 +221,8 @@ def validate(body):
     assert set(body["freshness"]) == FRESHNESS_KEYS and isinstance(body["freshness"]["text"], str)
     kinds = [s["kind"] for s in body["sections"]]
     assert kinds == sorted(kinds, key=ORDER.index) and len(set(kinds)) == len(kinds)
-    assert {"verdict", "night", "tiles", "week"} <= set(kinds)
+    assert kinds[0] == "verdict"  # the contract: only verdict is always sent ...
+    assert {"night", "tiles", "week"} <= set(kinds)  # ... these the server sends today, the app must not rely on it
     for s in body["sections"]:
         assert set(s) == SECTION_KEYS[s["kind"]], s["kind"]
         assert isinstance(s["fallback"], str) and s["fallback"]
@@ -176,7 +236,7 @@ def validate(body):
             for x in s["items"]:
                 _check_item(x, ITEM_KEYS)
         elif s["kind"] == "tiles":
-            assert 1 <= len(s["items"]) <= 10
+            assert 0 <= len(s["items"]) <= 10
             for x in s["items"]:
                 _check_item(x, TILE_KEYS)
                 assert x["id"] in app_view.TODAY_TILES and x["source"] in CATALOG and x["vs_usual"] in WHERE
@@ -185,10 +245,11 @@ def validate(body):
                 assert len(spark["v"]) == len(spark["low"]) == len(spark["high"]) <= app_view.MAX_POINTS
                 assert any(v is not None for v in spark["v"]) and all(map(_number, spark["v"] + spark["low"]))
         elif s["kind"] == "alerts":
-            assert len(s["items"]) <= app_view.ALERTS <= 20
+            assert len(s["items"]) <= 5
             for x in s["items"]:
                 _check_item(x, ALERT_KEYS)
                 assert x["id"] in CATALOG
+                assert (x["baseline"] is None) == (x["usual"] is None)
             assert s["event"] is None or set(s["event"]) == EVENT_KEYS
             assert s["event"] or s["items"]
         elif s["kind"] == "week":
@@ -222,7 +283,7 @@ def test_every_200_body_passes_the_validator_and_the_size_target(bodies):
             validate(body)
             seen.add(name)
         assert size <= MAX_BYTES, (name, query, size)
-    assert seen == {"export_only", "ring_only", "mixed"}
+    assert seen == {"export_only", "ring_only", "mixed", "mixed_null_alert"}
 
 
 def test_every_section_kind_is_validated(bodies):
@@ -262,15 +323,37 @@ def test_ring_only_days_show_no_empty_tiles(bodies):
     assert all(s["value"] is None for s in verdict["scores"])
     assert verdict["sentence"].startswith("Oura's scores aren't in your data for this day. From your measurements: ")
     assert body["freshness"]["last_record_local"].startswith(RING_LAST.isoformat())
+    assert body["freshness"]["last_upload_at_ms"] == UPLOAD_AT_MS
     assert body["freshness"]["text"].startswith("Data up to ")
     first = bodies[("ring_only", f"?day={RING_FIRST}")][1]
     assert _section(first, "verdict")["sentence"] == "No scores for this day yet. They appear after your ring syncs."
     assert first["prev_day"] is None
 
 
+def test_a_ring_day_without_a_night_has_an_empty_tiles_section(bodies):
+    status, body, _ = bodies[("ring_only", f"?day={NO_NIGHT_DAY}")]
+    assert status == 200
+    night = _section(body, "night")
+    assert (night["bedtime_start"], night["bedtime_end"], night["stages"], night["items"]) == (None, None, None, [])
+    tiles = _section(body, "tiles")
+    assert tiles["items"] == [] and tiles["fallback"] == "No key metrics for this day."
+
+
+def test_the_null_shapes_are_captured(bodies):
+    _, body, _ = bodies[("mixed", "?day=2026-12-10")]
+    workout = _section(body, "workouts")["items"][0]
+    assert (workout["intensity"], workout["calories"], workout["distance_m"]) == (None, None, None)
+    assert workout["display"] == "30m"
+    assert [t["label"] for t in _section(body, "tags")["tags"]] == ["Caffeine"]
+    _, patched, _ = bodies[("mixed_null_alert", "?day=2026-12-10")]
+    alert = next(a for a in _section(patched, "alerts")["items"] if a["value"] == 80.0)
+    assert (alert["baseline"], alert["usual"]) == (None, None)
+    assert bodies[("ring_only", "")][1]["freshness"]["last_upload_at_ms"] == UPLOAD_AT_MS
+
+
 def test_mixed(bodies):
     _, latest, _ = bodies[("mixed", "")]
-    assert latest["day"] == RING_LAST.isoformat()
+    assert latest["day"] == NO_NIGHT_DAY.isoformat()
     _, across, _ = bodies[("mixed", "?day=2026-12-10")]
     # The 30 days before a ring day reach back into the export: its tiles stay, with no value today.
     assert _tiles(across)["night.deep_sleep"]["value"] is None
@@ -321,7 +404,7 @@ def _assert_error(res, code, *secrets):
 @pytest.mark.parametrize("query", [
     "?day=bad", "?day=2026-02-30", "?day=2026-2-01", "?day=LATEST", "?day=latest%20", "?day=",
     "?day=%EF%BC%92%EF%BC%90%EF%BC%92%EF%BC%96-01-01", "?day=2026-01-01&day=2026-01-02", "?day=" + "9" * 5000,
-    "?day=<script>",
+    "?day=<script>", "?day=1969-12-31", "?day=2101-01-01", "?day=9999-12-31", "?day=0000-01-01",
 ])
 def test_a_bad_day_is_a_fixed_400_that_echoes_nothing(owner, query):
     _assert_error(owner.get(FACADE + query), "bad_day", "script", "999999", "LATEST")
@@ -359,11 +442,87 @@ def test_no_role_means_no_ring_freshness(owner, ring_env, monkeypatch):
     assert owner.get(FACADE).json() == {"contract": 1} and seen["ring_status"] is None
 
 
-def test_the_status_it_reads_has_no_device_list(owner, ring_env, monkeypatch):
+def test_the_ring_read_has_times_only(owner, ring_env, monkeypatch):
     seen = {}
-    monkeypatch.setattr(app_view, "today", lambda day, ring_status: seen.update(s=ring_status) or {"contract": 1})
+    monkeypatch.setattr(app_view, "today", lambda day, ring: seen.update(s=ring) or {"contract": 1})
     owner.get(FACADE)
-    assert seen["s"] is not None and "devices" not in seen["s"]
+    assert set(seen["s"]) == {"server_time_ms", "rings"} and seen["s"]["rings"] == []
+
+
+# --- freshness: one source with status(), and no key or device file ----------------------------------
+
+def _two_rings():
+    """Ring 1 with an upload batch and heart rate, ring 2 with neither."""
+    from backend.src.database import engine
+    from backend.src.ring.db import sql_datetime
+
+    _plant_ring(random.Random(1))
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('SYNTH02', 2)"))
+    return sql_datetime
+
+
+def test_freshness_matches_status_ring_by_ring(app, ring_env):
+    from backend.src.ring import service
+
+    _two_rings()
+    status, fresh = service.status(include_devices=False), service.freshness()
+    assert len(status["rings"]) == len(fresh["rings"]) == 2
+    for ring, entry in zip(status["rings"], fresh["rings"]):
+        assert set(entry) == {"last_upload_at_ms", "last_record_local"}
+        at = ring["last_upload"]["at_ms"] if ring["last_upload"] else None
+        assert (at, ring["last_record_local"]) == (entry["last_upload_at_ms"], entry["last_record_local"])
+    assert fresh["rings"][0]["last_upload_at_ms"] == UPLOAD_AT_MS and fresh["rings"][1] == {
+        "last_upload_at_ms": None, "last_record_local": None}
+    ring_env.set_role(None)
+    assert service.freshness() is None
+
+
+@pytest.mark.parametrize("keys_file", ["absent", "directory", "unreadable"])
+def test_the_facade_reads_no_key_or_device_file(app, owner, ring_env, monkeypatch, keys_file):
+    import builtins
+
+    _two_rings()
+    path = os.path.join(ring_env.data_dir, "ring_keys.json")
+    if keys_file == "directory":
+        os.mkdir(path)
+    elif keys_file == "unreadable":
+        with open(path, "w") as f:
+            f.write("{}")
+        os.chmod(path, 0)
+
+    opened = []
+    real_os_open, real_open = os.open, builtins.open
+
+    def guard(real):
+        def checked(file, *args, **kwargs):
+            if os.path.basename(str(file)) in ("ring_keys.json", "ring_devices.json"):
+                opened.append(os.path.basename(str(file)))
+            return real(file, *args, **kwargs)
+        return checked
+
+    try:
+        monkeypatch.setattr(os, "open", guard(real_os_open))
+        monkeypatch.setattr(builtins, "open", guard(real_open))
+        insights.invalidate_cache()
+        res = owner.get(FACADE)
+        assert res.status_code == 200, res.text
+        assert res.json()["freshness"]["last_upload_at_ms"] == UPLOAD_AT_MS
+        assert opened == []
+        monkeypatch.undo()
+        if keys_file == "unreadable":  # the control: status() does try to open ring_keys.json
+            from backend.src.ring import service
+
+            monkeypatch.setattr(os, "open", guard(real_os_open))
+            service.status(include_devices=False)
+            assert "ring_keys.json" in opened
+    finally:
+        if keys_file == "unreadable":
+            os.chmod(path, 0o600)
+        elif keys_file == "directory":
+            os.rmdir(path)
+        _empty_data_tables()
+        insights.invalidate_cache()
 
 
 def test_a_dashboard_token_and_a_session_read_the_real_facade(app, ring_env, monkeypatch):
@@ -380,3 +539,110 @@ def test_a_dashboard_token_and_a_session_read_the_real_facade(app, ring_env, mon
         assert browser.get(FACADE).json() == {"contract": 1, "day": "latest"}
     finally:
         auth._reset_state_for_tests()
+
+
+def test_the_first_and_last_days_data_api_accepts_are_not_bad_days(owner, ring_env):
+    for day in ("1970-01-01", "2100-12-31"):
+        _assert_error(owner.get(f"{FACADE}?day={day}"), "no_data")
+
+
+# --- the section builders, on planted inputs (caps pinned with literals) -----------------------------
+
+DAY = date(2026, 12, 10)
+
+
+def _anomaly(z, day=DAY.isoformat(), mid="night.average_hrv"):
+    return {"day": day, "id": mid, "label": "x", "unit": "ms", "value": float(z), "baseline": 50.0, "z": float(z),
+            "direction": "up" if z > 0 else "down", "good": None, "tags": [], "event": None, "explained": False}
+
+
+def test_alerts_keep_the_top_five_of_the_day_by_absolute_z(monkeypatch):
+    other_day, not_in_catalogue = _anomaly(99, day="2026-12-09"), _anomaly(98, mid="not.a.metric")
+    found = [_anomaly(z) for z in (1, -9, 3, -4, 8, 2, -5)] + [other_day, not_in_catalogue]
+    monkeypatch.setattr(insights, "anomalies", lambda start, end: {"anomalies": found, "events": []})
+    alerts = app_view._alerts(DAY)
+    assert [a["z"] for a in alerts["items"]] == [-9.0, 8.0, -5.0, -4.0, 3.0]
+    assert len(alerts["items"]) == 5 and alerts["event"] is None
+
+
+def test_no_alert_and_no_event_is_no_section(monkeypatch):
+    monkeypatch.setattr(insights, "anomalies", lambda start, end: {"anomalies": [], "events": []})
+    assert app_view._alerts(DAY) is None
+
+
+def _tag(i):
+    return {"label": f"Tag {i}", "code": f"tag_{i}", "start_time": "2026-12-10T08:00:00"}
+
+
+def _workout(i):
+    return {"activity": "walking", "intensity": None, "start_time": None, "end_time": None, "calories": None,
+            "distance": None}
+
+
+def test_tags_and_workouts_are_capped_at_twenty():
+    tags = app_view._tags({"night_tags": [_tag(i) for i in range(25)], "tags": [_tag(i) for i in range(25)]})
+    assert len(tags["night_tags"]) == 20 and len(tags["tags"]) == 20
+    assert [t["label"] for t in tags["tags"]] == [f"Tag {i}" for i in range(20)]
+    workouts = app_view._workouts({"workouts": [_workout(i) for i in range(25)]})
+    assert len(workouts["items"]) == 20
+    assert app_view._tags({"night_tags": [], "tags": []}) is None
+    assert app_view._workouts({"workouts": []}) is None
+
+
+def _detail(sleep=None, readiness=None, activity=None):
+    return {"scores": {"sleep": {"score": sleep}, "readiness": {"score": readiness}, "activity": {"score": activity}},
+            "resilience": None}
+
+
+BASE = {
+    "sleep.score": {"id": "sleep.score", "value": 80, "baseline": 80, "low": 70, "high": 90, "status": "normal",
+                    "good": None},
+    "night.average_hrv": {"id": "night.average_hrv", "value": 70, "baseline": 55, "low": 50, "high": 60,
+                          "status": "normal", "good": None},
+}
+
+
+def test_one_score_is_enough_for_the_score_sentence():
+    assert app_view._verdict(_detail(sleep=80), BASE)["sentence"] == "Sleep is in its usual range."
+
+
+def test_without_scores_the_verdict_is_measured():
+    assert app_view._verdict(_detail(), BASE)["sentence"] == (
+        "Oura's scores aren't in your data for this day. From your measurements: HRV is above your usual.")
+    assert app_view._verdict(_detail(), {})["sentence"] == (
+        "No scores for this day yet. They appear after your ring syncs.")
+
+
+def _fake_spark(with_values):
+    def spark(mid, day):
+        v = [None] * 29 + [1.0] if mid in with_values else [None] * 30  # one value in 30 days is history
+        return {"start": "2026-11-11", "end": day.isoformat(), "v": v, "low": [None] * 30, "high": [None] * 30}
+    return spark
+
+
+def test_a_tile_with_no_history_of_its_own_takes_its_stand_in(monkeypatch):
+    """The tile and its stand-in are both missing today; only the stand-in has values in 30 days."""
+    monkeypatch.setattr(app_view, "_spark", _fake_spark({"body.skin_temp_deviation", "night.average_hrv"}))
+    metrics = {tid: None for tid in app_view.TODAY_TILES} | {"body.skin_temp_deviation": None}
+    tiles = {t["id"]: t for t in app_view._tiles({"metrics": metrics}, {}, DAY)["items"]}
+    assert list(tiles) == ["night.average_hrv", "readiness.temperature_deviation"]
+    temperature = tiles["readiness.temperature_deviation"]
+    assert (temperature["source"], temperature["note"], temperature["value"]) == (
+        "body.skin_temp_deviation", "From raw readings", None)
+    assert tiles["night.average_hrv"]["source"] == "night.average_hrv"
+
+
+def test_a_tile_with_history_of_its_own_keeps_it(monkeypatch):
+    own_and_stand_in = {"readiness.temperature_deviation", "body.skin_temp_deviation"}
+    monkeypatch.setattr(app_view, "_spark", _fake_spark(own_and_stand_in))
+    metrics = {tid: None for tid in app_view.TODAY_TILES} | {"body.skin_temp_deviation": None}
+    tiles = app_view._tiles({"metrics": metrics}, {}, DAY)["items"]
+    assert [(t["id"], t["source"], t["note"]) for t in tiles] == [
+        ("readiness.temperature_deviation", "readiness.temperature_deviation", None)]
+
+
+def test_a_bedtime_alert_is_hours_after_midnight():
+    item = app_view._item("night.bedtime", "Bedtime", 5.25)  # the catalogue's 18-based 23:15
+    assert (item["value"], item["display"], item["value_kind"]) == (23.25, "23:15", "time_of_day")
+    late = app_view._item("night.bedtime", "Bedtime", 7.5)
+    assert (late["value"], late["display"]) == (1.5, "01:30")
