@@ -2,9 +2,10 @@
 
 These tests run on the iPhone while the ring still belongs to the Oura app. They measure how the
 ring really answers before the switch-over day, when the ring is reset and our app installs its own
-key (design v3, section J). **They block the reset:** the reset-day wizard can tell a reset ring from
-a keyed one only once test J3 has set `KEYED_PROBE_REPLY` to `.refused` (step R6). Until then the
-wizard stops before its reset page (R2), with nothing sent to the ring.
+key (design v3, section J). **They block the reset.** The reset-day wizard tells a reset ring from a
+keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set from J3 runs 1 and 3
+(the ring off the charger, then on it). A build from before that commit stops before its reset page
+(R2), with nothing sent to the ring.
 
 | Test | What | Build | Ring needed |
 |---|---|---|---|
@@ -138,10 +139,11 @@ Not the serial.
 
 ## J3 and `KEYED_PROBE_REPLY`
 
-`KEYED_PROBE_REPLY` is in `ios/RingCore/Sources/RingCore/Probe.swift` and is `.unknown` until J3
-has run. The J build never changes it. The Project Agent sets it in a separate commit, from the
-`J3 result` line of your report, and runs the RingCore tests again. The J build's line maps the
-reply to `0c 00` like this:
+`KEYED_PROBE_REPLY` is in `ios/RingCore/Sources/RingCore/Probe.swift`. It is now `.refused`: J3 runs
+1 and 3 on 2026-12-10, with the ring off the charger and then on it, both answered `0c 00` with
+`2f 02 2f 01`. It was set in its own commit, from the `J3 result` lines, and the RingCore tests were
+run again. The J build never changes it; a new J3 result would be set the same way. The J build's
+line maps the reply to `0c 00` like this:
 
 | Keyed ring's reply to `0c 00` | J3 result | What it means for the reset day |
 |---|---|---|
@@ -238,9 +240,9 @@ imports is the app's real one; don't repeat steps 6, 7 and 9 afterwards.
 6. Delete both other copies of the bundle, as step 9 says (the app deletes its own): on the Mac
    `rm -r ~/oura-bundle`, and on the server the `rm -r /tmp/oura-app-bundle.<random>` line that
    `add-app` printed.
-7. **Do not** tap **Start** on the Ring tab: J6 does not pair. Until J3's `.refused` is committed, the
-   wizard stops before its reset page anyway, with "This build does not pair: KEYED_PROBE_REPLY must be
-   .refused (test J3, …)"; after that, **Start** begins the real switch-over.
+7. **Do not** tap **Start** on the Ring tab: J6 does not pair. J3's `.refused` is committed, so on a
+   build with it **Start** begins the real switch-over. (A build from before that commit stops before
+   its reset page, with "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, …)".)
 
 This covers M 22 (`SecPKCS12Import` of the bundle on the phone) and the certificate path through
 nginx over mobile data. It does not cover M 21: the app uploads in a foreground session (its

@@ -194,7 +194,7 @@ final class WizardWorld: @unchecked Sendable {
         let flow = PairingFlow(transport: ring, cipher: XorCipher(), digest: CryptoKitDigest(), clock: clock, zone: TestZone(),
                                server: server, keys: keys, owner: prompt, state: store, drain: engine,
                                notifier: SilentNotifier(), log: log, gate: gate,
-                               keyedProbeReply: .refused)   // the shipped .unknown stops before R2 (WP-P B)
+                               keyedProbeReply: .refused)   // explicit: .unknown or .battery stops before R2 (WP-P B)
         let at = log.lines.count
         lock.withLock {
             _flows.append(flow)

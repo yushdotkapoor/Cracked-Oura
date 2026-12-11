@@ -63,7 +63,7 @@ final class CodecProbeTests: XCTestCase {
         XCTAssertEqual(ProbeClass.keyed.rawValue, "keyed")
         XCTAssertEqual(ProbeClass.battery.rawValue, "battery")
         XCTAssertEqual(ProbeClass.other.rawValue, "other")
-        // .unknown until test J3 has run on the keyed ring (G1-1).
-        guard case .unknown = KEYED_PROBE_REPLY else { return XCTFail("KEYED_PROBE_REPLY must be .unknown") }
+        // Set from test J3 on the keyed ring (G1-1): it refused 0c 00 with 2f 02 2f 01.
+        guard case .refused = KEYED_PROBE_REPLY else { return XCTFail("KEYED_PROBE_REPLY must be .refused") }
     }
 }
