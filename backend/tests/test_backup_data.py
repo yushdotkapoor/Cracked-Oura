@@ -1567,6 +1567,7 @@ def test_unit_files_run_the_script_daily():
 # --- docs/backup.md -------------------------------------------------------------------------------
 
 DOCS = REPO / "docs" / "backup.md"
+DISASTER = REPO / "docs" / "disaster-restore.md"  # backup.md's "Restore onto the server", moved
 
 
 def test_docs_list_the_settings_files_and_describe_keep_instead_of_an_age_based_prune():
@@ -1601,15 +1602,16 @@ def test_the_restore_test_keeps_its_guards_and_shows_the_key_last():
                  'test -s "$R/oura_database.db" && sqlite3 "$R/oura_database.db" "pragma integrity_check"\n'):
         assert line in mac, line
     assert mac.index("**Pass:**") < mac.index("ring show-key <serial>\n") < mac.index('rm -rf "$R"\n')
-    server = _section(DOCS.read_text(), "## Restore onto the server")
+    server = _section(DISASTER.read_text(), "## Restore onto the server")
     assert 'mv "$DATA" "$DATA.failed-$(date +%Y%m%d-%H%M%S)" && mkdir -m 700 "$DATA"' in server
 
 
 MAC_BLOCKS = {  # the first line of every code block the owner runs on the Mac
-    "backup.md": ("brew install gnupg", "( umask 077; gpg --armor --export-secret-keys",
-                  "rm cracked-oura-backup-SECRET", "gpg --armor --export FPR", "rsync -a --ignore-existing",
-                  "set -o pipefail\nR=$(mktemp -d)", 'CRACKED_OURA_DATA_DIR="$R"', 'rm -rf "$R"', "SERVER_DATA="),
-    "ring-live-setup.md": ("mkdir -m 700 ~/oura-bundle",),
+    "backup.md": ("brew install gnupg", "FPR=$(gpg --with-colons", "( umask 077; gpg --armor --export-secret-keys",
+                  "rm cracked-oura-backup-SECRET", "ls ~/.gnupg/openpgp-revocs.d/", 'gpg --armor --export "${FPR:?}"',
+                  "rsync -a --ignore-existing", "set -o pipefail\nR=$(mktemp -d)", 'CRACKED_OURA_DATA_DIR="$R"',
+                  'rm -rf "$R"'),
+    "disaster-restore.md": ("SERVER_DATA=",),
 }
 
 
@@ -1620,6 +1622,30 @@ def test_no_block_run_on_the_mac_has_a_hash():
         for first in firsts:
             found = [b for b in blocks if b.startswith(first)]
             assert len(found) == 1 and "#" not in found[0], (name, first, found)
+
+
+def _setup_blocks_on_the_mac() -> list:
+    """Every code block of setup.md under a step whose place label names the Mac ("### 3.4 Mac and Server: ...")."""
+    found, mac, block = [], False, None
+    for line in (REPO / "docs" / "setup.md").read_text().splitlines():
+        if block is None and line.startswith("### "):
+            mac = re.match(r"### [\d.]+ [^:]*\bMac\b[^:]*:", line) is not None
+        elif line.strip().startswith("```"):
+            if block is not None and mac:
+                found.append("\n".join(block))
+            block = [] if block is None else None
+        elif block is not None:
+            block.append(line)
+    return found
+
+
+def test_no_block_run_on_the_mac_in_setup_md_has_a_hash():
+    """As above, for setup.md: its steps say where they run, so every block of a Mac step is pasted into zsh."""
+    blocks = _setup_blocks_on_the_mac()
+    for first in ("brew install gnupg", "read -r SERVER", "ios/scripts/update-phone.sh", "tail -3 ~/Library"):
+        assert any(b.lstrip().startswith(first) for b in blocks), first
+    assert not any("deploy/update.sh" in b for b in blocks)  # 7.1 is a Server step
+    assert not [b for b in blocks if "#" in b]
 
 
 def test_docs_say_which_files_in_dest_the_script_ever_deletes():
@@ -1674,7 +1700,7 @@ def test_a_pki_name_with_a_newline_adds_no_line_to_the_refusal(tmp_path, keys, k
 def test_no_doc_or_hint_suggests_sudo_e():
     # GNU find's -execdir refuses a PATH with a relative entry; plain sudo's secure_path has none. `sudo -E`
     # would keep the owner's PATH (and TMPDIR) for root.
-    for path in (DOCS, REPO / "docs" / "ring-live-setup.md", REPO / "README.md", SCRIPT,
+    for path in (DOCS, DISASTER, REPO / "docs" / "setup.md", REPO / "README.md", SCRIPT,
                  REPO / "deploy" / "remote-access" / "oura-access.sh"):
         text = path.read_text()
         assert "sudo -E" not in text and "--preserve-env" not in text, path
@@ -1688,7 +1714,7 @@ def test_docs_say_gpg_conf_is_not_read():
 def test_docs_setup_and_restore_commands_are_safe_to_follow():
     text = DOCS.read_text()
     # The restore onto the server names the data directory as $DATA does, not a hard-coded default.
-    assert "~/.local/share/CrackedOura" not in _section(text, "## Restore onto the server")
+    assert "~/.local/share/CrackedOura" not in _section(DISASTER.read_text(), "## Restore onto the server")
     # The private-key export is written under umask 077.
     export = next(line for line in text.splitlines() if "--export-secret-keys" in line)
     assert "umask 077" in export

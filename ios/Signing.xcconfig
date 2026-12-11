@@ -1,4 +1,4 @@
-// The iPhone app's signing: the team and the bundle id (docs/mac-first-build.md, section 1).
+// The iPhone app's signing: the team and the bundle id (docs/setup.md, step 4.2).
 // project.yml's configFiles hands this file to every configuration, so what ios/Local.xcconfig sets
 // survives `xcodegen generate`.
 //

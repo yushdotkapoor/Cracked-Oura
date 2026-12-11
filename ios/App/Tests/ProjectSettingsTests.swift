@@ -193,7 +193,7 @@ final class ProjectSettingsTests: XCTestCase {
         "script: |",
         "if [ \"$PLATFORM_NAME\" = iphoneos ] && { [ -z \"$CRACKED_OURA_BUNDLE_ID\" ] || "
             + "[ \"$CRACKED_OURA_BUNDLE_ID\" = org.crackedoura.ring ]; }; then",
-        "echo \"error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)\"",
+        "echo \"error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/setup.md)\"",
         "exit 1",
         "fi",
         "settings:",

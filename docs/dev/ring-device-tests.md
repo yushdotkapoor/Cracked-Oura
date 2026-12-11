@@ -1,5 +1,11 @@
 # Ring device tests before the reset (the J tests)
 
+> **Project research, done once. Owners skip this.** The owner's guide is [setup.md](../setup.md).
+> The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
+> 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
+> setup.md lists them under "First ring only, until measured". An owner with another model or
+> firmware follows this page instead of skipping it.
+
 These tests run on the iPhone while the ring still belongs to the Oura app. They measure how the
 ring really answers before the switch-over day, when the ring is reset and our app installs its own
 key (design v3, section J). **They block the reset.** The reset-day wizard tells a reset ring from a
@@ -47,8 +53,8 @@ deleting it never touches the **Ring Sync** app or its data.
   3. Settings > Bluetooth: off, then on again. This drops any link iOS still holds for Oura. (The
      switch in Control Center is not enough.)
 - On the Mac: `ios/Local.xcconfig` with your team and the live bundle id
-  ([mac-first-build.md](mac-first-build.md) section 1), and Xcode, XcodeGen and the iPhone in
-  Developer Mode, as in its section 4.
+  ([setup.md](../setup.md) step 4.2), and Xcode, XcodeGen and the iPhone in Developer Mode, as in
+  its steps 4.1 and 4.3.
 
 ## Install the J build
 
@@ -214,13 +220,13 @@ default holds: sync as often as iOS allows, and the 36-hour warning.
 
 ## J6: the server path over mobile data (normal app, no ring)
 
-This touches the live server. Run it only once you have decided to. J6 is steps 6, 7 and 9 of
-[ring-live-setup.md](ring-live-setup.md), done over mobile data, so it comes after that page's steps
-1 to 4. Step 4 (`ring init-role live`) is **permanent**, and the import below needs it: until the role
+This touches the live server. Run it only once you have decided to. J6 is steps 5.2, 5.3 and 5.5 to 5.7 of
+[setup.md](../setup.md), done over mobile data, so it comes after that page's step 5.1 (and steps 1
+to 3 before it). Step 5.1 (`ring init-role live`) is **permanent**, and the import below needs it: until the role
 is set, the server's ring status answers 503 `role_not_set` and the app imports nothing. The bundle J6
-imports is the app's real one; don't repeat steps 6, 7 and 9 afterwards.
+imports is the app's real one; don't repeat those steps afterwards.
 
-1. On the server, steps 6 and 7 of the runbook. The first **not** with `sudo`, and with a name never
+1. On the server, steps 5.2 and 5.3 of setup.md. The first **not** with `sudo`, and with a name never
    used before:
 
        deploy/remote-access/oura-access.sh add-app <name>
@@ -229,8 +235,8 @@ imports is the app's real one; don't repeat steps 6, 7 and 9 afterwards.
    Keep `add-app`'s output on screen: the bundle's path, its password file and the line that deletes
    the bundle.
 2. Install the normal app (scheme **OuraRing**) on the iPhone, as in
-   [mac-first-build.md](mac-first-build.md) section 4.
-3. Step 9 of the runbook, up to the import. The server can't AirDrop: copy the bundle to the Mac with
+   [setup.md](../setup.md) step 4.
+3. Step 5.5 of setup.md, up to the import. The server can't AirDrop: copy the bundle to the Mac with
    `scp` into `~/oura-bundle`, AirDrop it from the Mac (Wi-Fi and Bluetooth on: AirDrop needs both)
    and open it on the iPhone with **Ring Sync**.
 4. Now turn **Wi-Fi off** on the iPhone (Settings > Wi-Fi), so that the import goes over mobile data.
@@ -241,7 +247,7 @@ imports is the app's real one; don't repeat steps 6, 7 and 9 afterwards.
 5. Send back the message the app shows, with the host replaced by `<host>`.
    **Pass:** "This phone now uses your server at …", and only that. **Fail:** any other
    message, a "Not imported: …" one included.
-6. Delete both other copies of the bundle, as step 9 says (the app deletes its own): on the Mac
+6. Delete both other copies of the bundle, as setup.md step 5.7 says (the app deletes its own): on the Mac
    `rm -r ~/oura-bundle`, and on the server the `rm -r /tmp/oura-app-bundle.<random>` line that
    `add-app` printed.
 7. **Do not** tap **Start** on the Ring tab: J6 does not pair. J3's `.refused` is committed, so on a
@@ -270,7 +276,7 @@ What covers the path instead:
 **Remaining risk:** a proxy limit on that `POST`, either body size or timeout. The repo's nginx
 template allows it: `client_max_body_size 2100m` and 300 s read and send timeouts
 (`deploy/remote-access/nginx-site.conf.template`, lines 61 to 66). What is left to check is that
-the live nginx matches the template. That check is step 8 of [ring-live-setup.md](ring-live-setup.md).
+the live nginx matches the template. That check is step 5.4 of [setup.md](../setup.md).
 
 ## The device measurements: before and after the reset
 
@@ -367,12 +373,12 @@ How the lines answer the rows:
 Run the read-only queries of [ring-m-rows.sql](ring-m-rows.sql) once after R16, before the next
 background sync (the reset-day check below), and again soon after the ring's first reboot that
 kept its buffer (for example after its battery ran flat). On the server, in the terminal of
-[ring-live-setup.md](ring-live-setup.md) (`CRACKED_OURA_DATA_DIR` unset):
+[setup.md](../setup.md) (`CRACKED_OURA_DATA_DIR` unset):
 
 ```sh
 cd ~/Oura
 DATA=$HOME/.local/share/CrackedOura
-sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
+sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/dev/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
 ```
 
 Send back the file. The rule, read in this order:

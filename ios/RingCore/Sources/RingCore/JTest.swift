@@ -1,5 +1,5 @@
 // The J test build's one run (design v3 J, tests J1 to J4), on the ring while it still holds the Oura app's
-// key. The owner's steps are in docs/ring-device-tests.md.
+// key. The owner's steps are in docs/dev/ring-device-tests.md.
 //
 // One connection: J1's reads (firmware, serial, hardware id), then J3's `0c 00`, then J4's four read-only
 // probes, then J2's nonce request, which is never answered; then the disconnect. `0c 00` comes straight after

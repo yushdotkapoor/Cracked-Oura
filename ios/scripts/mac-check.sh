@@ -1,5 +1,5 @@
 #!/bin/bash
-# The iPhone app's first build on the owner's Mac (docs/mac-first-build.md).
+# The iPhone app's first build on the owner's Mac (docs/dev/mac-first-build.md).
 #   ios/scripts/mac-check.sh [--device] [--sim-run] [--sim-test]   run every check; results in ios/mac-results/<sha>/
 #   ios/scripts/mac-check.sh --save-summary          copy that run's summary.md to ios/mac-summaries/<sha>.md
 # --device: also signed builds for a real iPhone (the app, the J test build), with ios/Local.xcconfig's team and id.
@@ -181,7 +181,7 @@ info signing "$signing"
 old_team=$(value_of "$ios/Local.env" DEVELOPMENT_TEAM '\(export[[:space:]]\{1,\}\)\{0,1\}' | sed 's/#.*//' |
     tr -d "\"' \t")
 [ -n "$team" ] || [ -z "$old_team" ] ||
-    note "Xcode does not read ios/Local.env: put its team in ios/Local.xcconfig as DEVELOPMENT_TEAM = <id> (docs/mac-first-build.md)"
+    note "Xcode does not read ios/Local.env: put its team in ios/Local.xcconfig as DEVELOPMENT_TEAM = <id> (docs/dev/mac-first-build.md)"
 
 changed=$(git -C "$repo" status --porcelain | wc -l | tr -d ' ')
 tree="tree clean"
@@ -215,7 +215,7 @@ if [ -n "$python" ]; then
         info python "run with $python, which cannot import pydantic: expect cross-check failures"
     fi
 else
-    info python "skipped: no RINGCORE_PYTHON and no backend/venv (docs/mac-first-build.md)"
+    info python "skipped: no RINGCORE_PYTHON and no backend/venv (docs/dev/mac-first-build.md)"
 fi
 
 # The tests run as you, on your real home. They run only from a test binary just built that links
@@ -318,11 +318,11 @@ xcode_step xcode-sim-release xb -scheme OuraRing -configuration Release -destina
 xcode_step xcode-sim-fakes xb -scheme "$fakes" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build &&
     fakes_ok=1
 xcode_step xcode-sim-tests xb -scheme OuraRing -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build-for-testing
-# The probe-only J test build (docs/ring-device-tests.md): RingCore compiled in with RING_J_TEST.
+# The probe-only J test build (docs/dev/ring-device-tests.md): RingCore compiled in with RING_J_TEST.
 xcode_step xcode-sim-jtest xb -scheme "$jtest" -configuration Debug -destination "$sim" CODE_SIGNING_ALLOWED=NO build
 
 # --- d: signed builds for a real iPhone, as Xcode's Run makes them: team and bundle id from ios/Local.xcconfig.
-# Refused without both: with the placeholder it would install a second app (docs/mac-first-build.md).
+# Refused without both: with the placeholder it would install a second app (docs/setup.md).
 
 # device_step <name> <scheme>
 device_step() {
@@ -331,14 +331,14 @@ device_step() {
     elif [ "$local_include" = 1 ]; then
         unable "$1" "ios/Local.xcconfig includes another file: put the values directly in ios/Local.xcconfig"
     elif [ -z "$team" ] || [ -z "$bundle_id" ]; then
-        unable "$1" "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/mac-first-build.md)"
+        unable "$1" "ios/Local.xcconfig needs both DEVELOPMENT_TEAM and CRACKED_OURA_BUNDLE_ID (docs/setup.md)"
     else
         xcode_step "$1" xb -scheme "$2" -configuration Debug -destination "generic/platform=iOS" \
             -allowProvisioningUpdates build
     fi
 }
 device_step xcode-device OuraRing
-# The J test build as it goes on the phone (docs/ring-device-tests.md): its .jtest id, profile and iPhone guard.
+# The J test build as it goes on the phone (docs/dev/ring-device-tests.md): its .jtest id, profile and iPhone guard.
 device_step xcode-device-jtest "$jtest"
 
 # --- e, f: on an iPhone simulator, the scripted-fakes build (--sim-run) and the test bundle (--sim-test).

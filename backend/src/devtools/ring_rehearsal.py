@@ -1,6 +1,6 @@
 """
 The ring rehearsal (design v3 section J, WP8; amendment 1 J-1): synthetic ring records through the real upload
-path, against a scratch instance only. docs/ring-rehearsal.md has the whole command sequence.
+path, against a scratch instance only. docs/dev/ring-rehearsal.md has the whole command sequence.
 
     python -m backend.src.devtools.ring_rehearsal prepare --data-dir D
     CRACKED_OURA_API_TOKEN=... python -m backend.src.devtools.ring_rehearsal run --data-dir D \\
@@ -576,7 +576,7 @@ def run(args: argparse.Namespace) -> int:
         local = local_view(directory)
     except sqlite3.Error as e:
         raise Refused(f"the database of {directory} cannot be read ({e}). If a server was killed while it wrote "
-                      "there, start a server on that directory (docs/ring-rehearsal.md, step 3) and run again: the "
+                      "there, start a server on that directory (docs/dev/ring-rehearsal.md, step 3) and run again: the "
                       "server's first read rolls the interrupted write back. Nothing was sent.") from None
     if local is None or local["cutover_utc_ms"] is None:
         raise Refused(f"the database of {directory} has no ring {SERIAL} with a start; run `prepare` first. "
@@ -704,7 +704,7 @@ def wait_for_decode(http: Http, token: str, after_ms: int) -> Tuple[Optional[dic
 
 
 def _check_pages(http: Http, token: str, synthetic, nights: int, report: Report) -> None:
-    """Step b, the Today and Sleep pages, through the endpoints they call (docs/ring-rehearsal.md)."""
+    """Step b, the Today and Sleep pages, through the endpoints they call (docs/dev/ring-rehearsal.md)."""
     newest = synthetic.truth.nights[-1].day.isoformat()
     status, day = http.call("GET", "/api/day/latest", token)
     day = day if status == 200 and isinstance(day, dict) else {}

@@ -153,6 +153,8 @@ backend/venv/bin/python -m backend.src.cli set-password   # also: revoke-session
 ### Headless server
 Run Cracked Oura on an always-on Linux machine (home server, mini PC, VPS) and use it from your laptop and phone. The server needs no screen: the Oura sign-in runs in a hidden browser, and you enter the emailed code in the web UI.
 
+**To set it up, follow [docs/setup.md](docs/setup.md).** It is the one guide, in order: the server, remote access, backups, the iPhone app, connecting the phone, the ring, daily life and recurring chores. The steps below are a short overview of its first steps, plus other ways to reach the server from a browser.
+
 **1. Install and set a password** (over SSH, from the repository root):
 ```bash
 cd frontend && npm ci --legacy-peer-deps && npm run build:web && cd ..
@@ -190,7 +192,7 @@ journalctl --user -u cracked-oura -f     # logs
   ```
   Forward TCP 27443 on your router to this machine. Copy `~/.local/share/CrackedOura/pki/devices/<device>.mobileconfig` to the device (AirDrop works) and install it; the password is in `<device>.password` next to it. On iPhone, also turn on the CA under Settings → General → About → Certificate Trust Settings. To remove a lost device: `revoke-device <name>`, then `install` again. For the app's icon on an iPhone home screen, run `oura-access.sh icon-profile` and install `~/.local/share/CrackedOura/pki/home-screen-icon.mobileconfig` the same way. Safari's "Add to Home Screen" shows a letter instead, because iOS fetches the icon without the device key.
 
-**Deploying updates.** Follow steps 1 to 3 of [docs/ring-live-setup.md](docs/ring-live-setup.md): note the running commit, update the checkout the service runs from, take a backup, restart and check, and go back to the noted commit if the check fails.
+**Deploying updates.** Run `deploy/update.sh` (new) from the checkout the service runs from. It updates the server and checks it. If the check fails it tries to go back to the commit that ran before, and its exit code says what happened: 0 updated, 1 failed and went back (or changed nothing), 2 refused with nothing changed, 3 did not go back and the service may be down (send the output and ask). See [docs/setup.md](docs/setup.md), step 7.1.
 
 **4. Sync.** In **Settings → Sync**, enter your Oura email and choose **Sign in to Oura**. Oura emails you a code; enter it in the same screen (from your phone works). After that the daily sync runs on its own until Oura asks for a new code.
 

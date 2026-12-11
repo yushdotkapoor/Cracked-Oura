@@ -1,5 +1,8 @@
 # Ring rehearsal on a scratch instance
 
+> **Project research, done once. Owners skip this.** The owner's guide is [setup.md](../setup.md).
+> An owner with another model or firmware follows this page instead of skipping it.
+
 `backend/src/devtools/ring_rehearsal.py` pushes synthetic ring records through the real upload path, the same HTTP
 endpoints the phone app uses, into a **scratch** instance. A scratch instance is a second data directory with its own
 server on its own port. (Ring design v3, section J and work package WP8; amendment 1, J-1.) The records come from

@@ -1,5 +1,5 @@
 // Audit PKG-5 (drain-2, gap-g4-3): the sync log's per-fetch, FINAL and clock lines, which answer device rows
-// M 6 to 10 and M 24 (docs/ring-device-tests.md).
+// M 6 to 10 and M 24 (docs/dev/ring-device-tests.md).
 
 import Foundation
 import XCTest
