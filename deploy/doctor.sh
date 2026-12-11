@@ -165,7 +165,7 @@ case $role in
     live) done_ role "the instance role is live" ;;
     scratch) todo role "this data directory has the role scratch (a rehearsal one, for good)" \
         "unset CRACKED_OURA_DATA_DIR, then run deploy/doctor.sh again" ;;
-    *) todo role "no instance role (permanent once set: docs/ring-live-setup.md step 4)" "$(in_repo "$CLI ring init-role live")" ;;
+    *) todo role "no instance role (permanent once set: docs/setup.md section 5.1)" "$(in_repo "$CLI ring init-role live")" ;;
 esac
 
 # --- Backups (deploy/backup-data.sh, docs/backup.md) --------------------------------------------------------
@@ -301,7 +301,7 @@ else
         local label="ring $serial"
         case $state in
             ended*) done_ "$label" "ended (its uploads stay stored)"; return 0 ;;
-            authorised*) todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/ring-live-setup.md)" ;;
+            authorised*) todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
             registered*)
                 case $key in
                     *"2 of 2 copies confirmed"*"; proven on the ring")
@@ -313,7 +313,7 @@ else
                     *unknown*)
                         todo "$label" "registered; ring_keys.json cannot be read" "docs/disaster-restore.md" ;;
                     *)
-                        todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/ring-live-setup.md)" ;;
+                        todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
                 esac ;;
             *) todo "$label" "state unknown: ${state:0:40}" "$(in_repo "$CLI ring status")" ;;
         esac
@@ -343,7 +343,7 @@ else
     done <<<"$ring_status"
     ring_lines
     if [ "$rings" = 0 ]; then
-        todo ring "no ring is authorised" "$(in_repo "$CLI ring authorise <serial>")   # docs/ring-live-setup.md step 5"
+        todo ring "no ring is authorised" "$(in_repo "$CLI ring authorise <serial>")   # docs/setup.md section 6.1"
         todo "last upload" "no ring" "the ring line above"
     fi
 fi

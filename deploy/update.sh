@@ -4,7 +4,7 @@
 #   deploy/update.sh        run it as the user the cracked-oura service runs as; it updates the checkout it
 #                           lives in (the one the service runs from)
 #
-# This is docs/ring-live-setup.md steps 0 to 3, in order:
+# This is the update procedure of docs/setup.md section 7.1 (update, check, go back), in order:
 #   1. refuses a checkout with changes (`git status --short` must print nothing) or one that is not on a
 #      branch, and refuses unless `deploy/backup-data.sh --check` passes. Notes HEAD: the way back;
 #   2. `git pull --ff-only`. When nothing is new it says so and stops: no rebuild, no restart;
@@ -12,8 +12,8 @@
 #      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
 #   4. takes a backup with deploy/backup-data.sh;
 #   5. restarts the service, waits for /api/health, checks that the unit is active, scans the unit's journal
-#      since the restart for ERROR, Traceback, "Could not" and "Cannot add", and runs the schema query of step 0
-#      (four lines, each with |1|);
+#      since the restart for ERROR, Traceback, "Could not" and "Cannot add", and runs the ring_decode_state
+#      schema query (four lines, each with |1|: its four columns are NOT NULL);
 #   6. on a failure after the pull: checks out the noted commit (detached), rebuilds, restarts and checks
 #      again, and says so. If the schema version changed (a migration step ran), it does NOT go back blind: it
 #      stops and names the backup it took and docs/disaster-restore.md.
@@ -112,7 +112,7 @@ main() {
     say "done: $(short "$old") → $(short "$new") ($(git -C "$REPO" log --format=%s -1))"
     say "backup: $BACKUP_FILE"
     say "health: OK ($HEALTH_URL answers; $UNIT is active; no ERROR, Traceback, Could not or Cannot add in its" \
-        "journal; the schema query of step 0 printed four lines with |1|)"
+        "journal; the ring_decode_state schema query printed four lines with |1|)"
     rm -f -- "$LOG"
 }
 
@@ -141,7 +141,7 @@ venv_by_uv() { grep -qE '^[[:space:]]*uv[[:space:]]*=' "$REPO/backend/venv/pyven
 
 in_frontend() { (cd -- "$REPO/frontend" && "$@"); }
 
-# The Python packages and the web UI of the commit checked out now (docs/ring-live-setup.md step 1).
+# The Python packages and the web UI of the commit checked out now (docs/setup.md section 7.1).
 rebuild() {
     if venv_by_uv; then
         run "installing the Python packages (uv pip)" \
@@ -179,7 +179,7 @@ schema_version() {
     echo "${value:-none}"
 }
 
-# Restarts the unit and runs the checks of step 3. Sets WHY on failure.
+# Restarts the unit and runs the checks of docs/setup.md section 7.1. Sets WHY on failure.
 check_service() {
     local since deadline found lines
     since=$(date +%s)
@@ -213,16 +213,16 @@ check_service() {
     lines=$(sqlite3 -init /dev/null -batch -readonly -cmd '.timeout 30000' "$DB" \
         "SELECT name, \"notnull\", dflt_value FROM pragma_table_info('ring_decode_state') WHERE name IN ('collided_by_chunk','undated_windows','far_windows','redecode_requests') ORDER BY name;" \
         2>>"$LOG") || {
-        WHY="the schema query of step 0 could not read $DB"
+        WHY="the ring_decode_state schema query could not read $DB"
         return 1
     }
     if [ "$(printf '%s\n' "$lines" | grep -cE '^[a-z_]+\|1\|')" != 4 ] || [ "$(printf '%s\n' "$lines" | wc -l)" != 4 ]; then
-        WHY="the schema query of step 0 did not print four lines with |1|:"$'\n'"${lines:-(nothing)}"
+        WHY="the ring_decode_state schema query did not print four lines with |1|:"$'\n'"${lines:-(nothing)}"
         return 1
     fi
 }
 
-# A failure after the pull: back to the commit noted in step 1, rebuilt and restarted. Never returns.
+# A failure after the pull: back to the commit noted at the start, rebuilt and restarted. Never returns.
 go_back() {
     local old=$1 why=$2
     printf '%s: FAILED: %s\n' "$PROG" "$why" >&2
@@ -237,7 +237,7 @@ go_back() {
         exit 1
     fi
     printf '%s: THE ROLLBACK FAILED TOO: %s\n' "$PROG" "$WHY" >&2
-    printf '%s: the service may be down. Follow docs/ring-live-setup.md step 3, "If it goes wrong", by hand (commit %s).\n' \
+    printf '%s: the service may be down. Go back by hand as docs/setup.md section 7.1 says (commit %s).\n' \
         "$PROG" "$old" >&2
     [ -z "$BACKUP_FILE" ] || printf '%s: the backup taken before the restart: %s\n' "$PROG" "$BACKUP_FILE" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2

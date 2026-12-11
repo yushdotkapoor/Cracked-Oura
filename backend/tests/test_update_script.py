@@ -3,11 +3,12 @@ deploy/update.sh end to end, on a scratch checkout (WP-UPD).
 
 Each test makes, under pytest's tmp_path: a bare "origin" repository; a clone of it standing in for the
 server's checkout, holding a copy of update.sh and a fake deploy/backup-data.sh; a scratch data directory with
-a small database (the ring_decode_state columns of step 0 and schema_meta); and a bin directory first on PATH
-with a fake systemctl, journalctl, uv and npm. The fake systemctl refuses every unit but the scratch one. Its
-`restart` reads the file `behaviour` of the commit checked out at that moment, so a commit can stand for code
-that comes up, never answers, logs an ERROR or migrates the schema and then fails. /api/health is a real HTTP
-listener of this test on a port in 28100-28999. It answers 200 only while the fake service is up.
+a small database (the ring_decode_state columns the schema query checks, and schema_meta); and a bin directory
+first on PATH with a fake systemctl, journalctl, uv and npm. The fake systemctl refuses every unit but the
+scratch one. Its `restart` reads the file `behaviour` of the commit checked out at that moment, so a commit
+can stand for code that comes up, never answers, logs an ERROR or migrates the schema and then fails.
+/api/health is a real HTTP listener of this test on a port in 28100-28999. It answers 200 only while the fake
+service is up.
 No real unit, data directory, port or backup destination is touched.
 """
 import http.server
@@ -275,7 +276,7 @@ def test_happy_path_updates_backs_up_restarts_and_prints_the_summary(server):
     assert "health: OK" in out
     calls = server.calls()
     names = _names(calls)
-    # Steps in the order of docs/ring-live-setup.md 1 to 3, once each.
+    # Steps in the order of docs/setup.md section 7.1, once each.
     req = server.srv / "backend" / "requirements.txt"
     order = ["python -m pip --version", "backup-data.sh --check", f"python -m pip install -r {req}",
              "npm ci --legacy-peer-deps", "npm run build:web", "backup-data.sh ", f"systemctl --user restart {UNIT}",
