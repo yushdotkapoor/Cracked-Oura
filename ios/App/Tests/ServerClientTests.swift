@@ -36,6 +36,10 @@ import XCTest
 import FoundationNetworking
 #endif
 
+#if canImport(Security)
+import Security   // tls_protocol_version_t
+#endif
+
 final class ServerClientTests: XCTestCase {
     private var transport = ScriptedTransport()
     private var client: ServerClient!
@@ -453,7 +457,7 @@ final class ServerClientTests: XCTestCase {
         let request = HTTPRequest(method: "POST", url: URL(string: "https://h.test:1/api/ring/v1/batches")!,
                                   headers: ["Authorization": "Bearer x", "Content-Type": ServerClient.batchMediaType],
                                   body: [1, 2, 3], timeoutSeconds: 60)
-        let urlRequest = request.urlRequest()
+        let urlRequest = try XCTUnwrap(request.urlRequest())
         XCTAssertEqual(urlRequest.httpMethod, "POST")
         XCTAssertEqual(urlRequest.url, request.url)
         XCTAssertEqual(urlRequest.value(forHTTPHeaderField: "Authorization"), "Bearer x")
@@ -465,6 +469,20 @@ final class ServerClientTests: XCTestCase {
         XCTAssertNil(urlRequest.value(forHTTPHeaderField: "Content-Encoding"))
     }
 
+    /// ATS lets every load through (project.yml), so the transport's only URLRequest, and with it its data task,
+    /// exists for https alone, in any case of the scheme.
+    func testNoURLRequestButHTTPS() {
+        func request(_ url: String) -> URLRequest? {
+            HTTPRequest(method: "GET", url: URL(string: url)!, headers: ["Authorization": "Bearer x"], body: nil,
+                        timeoutSeconds: 20).urlRequest()
+        }
+        XCTAssertNotNil(request("HTTPS://h.test:1/api/ring/v1/status"))
+        for url in ["http://h.test:1/api/ring/v1/status", "HTTP://h.test/", "ws://h.test/", "ftp://h.test/",
+                    "file:///tmp/x", "h.test/api"] {
+            XCTAssertNil(request(url), url)
+        }
+    }
+
     func testTheSessionConfiguration() {
         let configuration = PinnedSession.configuration()
         XCTAssertNil(configuration.urlCache)
@@ -474,6 +492,9 @@ final class ServerClientTests: XCTestCase {
         XCTAssertEqual(configuration.httpCookieAcceptPolicy, .never)
         XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
         XCTAssertNil(configuration.httpAdditionalHeaders)
+        #if canImport(Security)
+        XCTAssertEqual(configuration.tlsMinimumSupportedProtocolVersion, .TLSv13, "ATS is off: this is the floor")
+        #endif
     }
 
     // MARK: Helper

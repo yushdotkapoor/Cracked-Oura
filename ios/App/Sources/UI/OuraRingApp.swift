@@ -13,6 +13,9 @@ struct OuraRingApp: App {
     /// WP6d's life cycle: launch, foreground and the background refresh task.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     private let screens: AppScreens?
+    /// The tab shown; opening a bundle shows the Server tab, where its passphrase is typed.
+    @State private var pane = Pane.status
+    private enum Pane { case status, ring, server }
 
     init() {
         switch AppPartsChoice.from(CommandLine.arguments) {
@@ -53,15 +56,21 @@ struct OuraRingApp: App {
     var body: some Scene {
         WindowGroup {
             if let screens {
-                TabView {
+                TabView(selection: $pane) {
                     StatusView(model: screens.status)
                         .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
+                        .tag(Pane.status)
                     WizardView(model: screens.wizard)
                         .tabItem { Label("Ring", systemImage: "circle.circle") }
+                        .tag(Pane.ring)
                     ServerView(model: screens.server)
                         .tabItem { Label("Server", systemImage: "server.rack") }
+                        .tag(Pane.server)
                 }
-                .onOpenURL { screens.server.receive($0) }
+                .onOpenURL { url in
+                    pane = .server
+                    screens.server.receive(url)
+                }
             } else {
                 Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
             }
