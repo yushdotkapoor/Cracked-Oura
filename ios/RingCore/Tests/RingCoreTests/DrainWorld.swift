@@ -174,6 +174,8 @@ final class DrainWorld {
     /// recoverAtLaunch, R12, ACCEPT, rollback). `session()` checks it at both ends; a test that starts outside it
     /// on purpose sets this. A resume cursor (WP-R) breaks it: see the jump check in Envelope.swift.
     var markerlessCursorAllowed = false
+    /// How the last `session()` ended (`runSessionEnded`).
+    private(set) var lastEnd: SessionEnd?
 
     /// Runs one session to its end. Fails the test on a deadlock. `linkStaysUp`: a link the session found up
     /// is not its own (the wizard's) and stays up.
@@ -190,9 +192,15 @@ final class DrainWorld {
         }
         markerless("before")
         defer { markerless("after") }
-        guard let outcome = sim.run({ await engine.runSession(serial: serial, fromPairing: fromPairing) }) else {
+        guard let (outcome, end) = sim.run({ await engine.runSessionEnded(serial: serial, fromPairing: fromPairing) }) else {
             XCTFail("the session never ended", file: file, line: line)
             return .error(reason: "deadlock")
+        }
+        lastEnd = end
+        switch outcome {
+        case .ok: XCTAssertFalse([.skipped, .error].contains(end), "\(end)", file: file, line: line)
+        case .skipped: XCTAssertEqual(end, .skipped, file: file, line: line)
+        case .latched, .error: XCTAssertEqual(end, .error, file: file, line: line)
         }
         noteSealed()
         XCTAssertEqual(ring.connected, linkStaysUp, linkStaysUp ? "the wizard's link was cut" : "the session left the link open",

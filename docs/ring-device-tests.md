@@ -178,7 +178,7 @@ and its real sync. It does not block the reset.
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
    | `connected: session started` | the ring was in range and a sync session began |
-   | `session ended: ok` | that session drained the ring (other endings: `error (…)` and `latched (…)`) |
+   | `session ended: ok (…)` | that session ended cleanly; how: `caught up` (it drained the ring to the top), `stopped below the top` (the next session reads on), `the pass limit`, `the wizard waits` or `the background time ran out` (other endings: `error (…)` and `latched (…)`) |
    | `skipped: …` | the session was refused before it began (for example `skipped: a session of this ring is running`; `skipped: no drain engine for this ring` comes from the coordinator) |
    | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
    | `link cancelled after a skipped session` | a skipped session's link was dropped |

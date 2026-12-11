@@ -42,6 +42,8 @@ final class DrainTailTests: XCTestCase {
         XCTAssertEqual(w.ringState.marker, w.marker(of: ring.store.first { $0.ringMs == w.ringState.cursorMs }!))
         XCTAssertEqual(finalLines(w), ["drain: final: replay no, replaying off, confirmation none, anchor sent"])
         XCTAssertEqual(w.log.count(containing: "drain: flush: 4 sent, 8 released, 0 also fetched"), 1, "two live frames a flush")
+        XCTAssertEqual(w.lastEnd, .caughtUp, "the Project Agent's CR4: caught up in 4 passes")
+        XCTAssertEqual(w.log.lines.last, "drain: session ended: ok (caught up)")
         w.upload()
         let left = w.neverUploaded
         XCTAssertEqual(left.count, 4)
@@ -83,6 +85,8 @@ final class DrainTailTests: XCTestCase {
             XCTAssertEqual(w.ring.fetchStarts.count, 200, label)
             XCTAssertEqual(w.log.count(containing: "drain: tail: "), 0, label)
             XCTAssertEqual(w.log.count(containing: "anchor none (the pass limit)"), 1, label)
+            XCTAssertEqual(w.lastEnd, .passLimit, label)
+            XCTAssertEqual(w.log.lines.last, "drain: session ended: ok (the pass limit)", label)
         }
     }
 
@@ -115,8 +119,8 @@ final class DrainTailTests: XCTestCase {
             w.ring.fetchMode = { _, _ in .slow(ms: 200) }
             let engine = w.engine, serial = w.serial
             XCTAssertFalse(engine.finishSoon(), "no session runs; " + label)
-            let outcome = ResultBox<SessionOutcome>()
-            w.sim.spawn { outcome.set(await engine.runSession(serial: serial)) }
+            let outcome = ResultBox<(outcome: SessionOutcome, end: SessionEnd)>()
+            w.sim.spawn { outcome.set(await engine.runSessionEnded(serial: serial)) }
             let flush = "write " + hexString([0x28, 0x01, 0x00])
             func flushes() -> Int { w.ring.events.filter { $0 == flush }.count }
             w.sim.runUntil(ms: w.now + 5_000)
@@ -129,7 +133,8 @@ final class DrainTailTests: XCTestCase {
             XCTAssertGreaterThan(fetchesAtAsk, 1, label)
             XCTAssertTrue(engine.finishSoon(), label)
             w.sim.runUntil(ms: w.now + 3_600_000)
-            XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(outcome.value?.outcome, .ok, label)
+            XCTAssertEqual(outcome.value?.end, .expiry, label)
             XCTAssertEqual(w.ring.fetchStarts.count, fetchesAtAsk, "no fetch after the expiry; " + label)
             XCTAssertEqual(w.log.count(containing: "drain: yield: the background time ran out"), 1, label)
             XCTAssertEqual(finalLines(w), ["drain: final: replay no, replaying off, confirmation none, anchor none (the background time ran out)"],
@@ -194,6 +199,7 @@ final class DrainTailTests: XCTestCase {
                 XCTAssertFalse(w.ringState.ownClockMissed, label)
                 XCTAssertEqual(w.ringState.replaying, replaying, label)
                 XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors, "no anchor from a capped fetch; " + label)
+                XCTAssertEqual(w.lastEnd, .stoppedShort, label)
                 ring.fetchMode = { _, _ in .normal }
                 w.pass(hour)
                 XCTAssertEqual(w.session(), .ok, label)

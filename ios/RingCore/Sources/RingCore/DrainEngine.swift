@@ -111,6 +111,22 @@ public final class DrainEngine: @unchecked Sendable {
     /// engine runs one at a time: a call while one runs returns `.skipped(.alreadyRunning)` without touching
     /// the transport.
     public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
+        await runSessionEnded(serial: serial, fromPairing: fromPairing).outcome
+    }
+
+    /// `runSession`, and how the session ended (WP-D2).
+    public func runSessionEnded(serial: String, fromPairing: Bool = false) async -> (outcome: SessionOutcome, end: SessionEnd) {
+        var okEnd = SessionEnd.caughtUp
+        let outcome = await run(serial: serial, fromPairing: fromPairing, okEnd: &okEnd)
+        switch outcome {
+        case .ok: return (outcome, okEnd)
+        case .skipped: return (outcome, .skipped)
+        case .latched, .error: return (outcome, .error)
+        }
+    }
+
+    /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
+    private func run(serial: String, fromPairing: Bool, okEnd: inout SessionEnd) async -> SessionOutcome {
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
         let decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
@@ -175,6 +191,7 @@ public final class DrainEngine: @unchecked Sendable {
                 await self.drain(session, link)
             }
             battery = session.battery
+            okEnd = session.end
             switch opened {
             case .ran(let result): outcome = result
             case .connectFailed: outcome = .error(reason: "connect failed")
@@ -207,7 +224,7 @@ public final class DrainEngine: @unchecked Sendable {
         } catch {
             deps.log.note("drain", "schedule not persisted")
         }
-        deps.log.note("drain", "session ended: \(Self.describe(outcome))")
+        deps.log.note("drain", "session ended: \(Self.describe(outcome, okEnd))")
         return outcome
     }
 
@@ -244,6 +261,8 @@ public final class DrainEngine: @unchecked Sendable {
         var flushes = 0
         /// The yield was the background task's expiry, not a waiting wizard (for the FINAL line).
         var expired = false
+        /// How FINAL ended the session.
+        var end = SessionEnd.caughtUp
         var firstFetchStart: UInt64?
         /// The latest fetch start that skipped records, and the records it skipped: the ACCEPT of a repeat at that
         /// start stops before a record only the repeat skips (WP-D round 3). An earlier start is forgotten.
@@ -1038,6 +1057,8 @@ public final class DrainEngine: @unchecked Sendable {
         // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done. Nor does one after a
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
+        s.end = entered == .passLimit ? .passLimit : entered == .yield ? (s.expired ? .expiry : .yield)
+            : s.freshAfterEmpty ? .caughtUp : .stoppedShort
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
@@ -1179,9 +1200,17 @@ public final class DrainEngine: @unchecked Sendable {
         return String([digits[Int(b >> 4)], digits[Int(b & 0x0f)]])
     }
 
-    static func describe(_ outcome: SessionOutcome) -> String {
+    static func describe(_ outcome: SessionOutcome, _ end: SessionEnd? = nil) -> String {
         switch outcome {
-        case .ok: return "ok"
+        case .ok:
+            switch end {
+            case .caughtUp?: return "ok (caught up)"
+            case .stoppedShort?: return "ok (stopped below the top)"
+            case .passLimit?: return "ok (the pass limit)"
+            case .yield?: return "ok (the wizard waits)"
+            case .expiry?: return "ok (the background time ran out)"
+            case nil, .skipped?, .error?: return "ok"   // FINAL sets none of the last two
+            }
         case .skipped(let reason): return "skipped (\(reason))"
         case .latched(let reason): return "latched (\(reason))"
         case .error(let reason): return "error (\(reason))"

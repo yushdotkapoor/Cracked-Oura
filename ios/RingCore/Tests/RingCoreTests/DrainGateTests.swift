@@ -795,6 +795,7 @@ final class DrainGateTests: XCTestCase {
             XCTAssertEqual(w.log.count(containing: "fetching again"), 0, row)
             XCTAssertEqual(w.log.count(containing: "fetching the marker's record again"), 0, row)
             XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, row)
+            XCTAssertEqual(w.log.count(containing: "session ended: ok (the wizard waits)"), 1, row)
             w.noteSealed()
             XCTAssertTrue(w.batches().last!.isFinal, row)
             XCTAssertNil(w.batches().last!.anchor, row)

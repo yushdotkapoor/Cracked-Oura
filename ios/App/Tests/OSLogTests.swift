@@ -1532,6 +1532,9 @@ final class OSLogTests: XCTestCase {
         let drainOutcomes = ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map { "skipped (\($0))" }
             + reasons.sorted().flatMap { ["latched (\($0))", "error (\($0))"] }
         values["DrainEngine.swift: Self.describe(outcome)"] = drainOutcomes
+        values["DrainEngine.swift: Self.describe(outcome, okEnd)"] = drainOutcomes
+            + ["caught up", "stopped below the top", "the pass limit", "the wizard waits", "the background time ran out"]
+            .map { "ok (\($0))" }
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
@@ -1613,6 +1616,7 @@ final class OSLogTests: XCTestCase {
                            "fetch: back 100, result ff, n 0, left 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
                            "fetch: back none, result 00, n 65535, left 16777216, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
                            "final: replay yes, replaying kept, confirmation rolled back, anchor none (a replay)",
+                           "session ended: ok (caught up)", "session ended: ok (the pass limit)",
                            "tail: 3 new left for the next session", "flush: 3 sent, 7 released, 0 also fetched",
                            "yield: the background time ran out", "expiry: the session will finish at the next safe point",
                            "final: replay no, replaying kept, confirmation none, anchor none (the background time ran out)",

@@ -208,7 +208,7 @@ final class DrainModelTests: XCTestCase {
                     XCTAssertNil(above, "a stale anchor (\(ms) at \(at)): \(context)")
                 }
                 if ring.tailPerFlush > 0 && ring.perFetch >= 32 {
-                    XCTAssertFalse(lines.contains { $0.contains("anchor none (the pass limit)") }, "a tail ran to the pass limit: \(context)")
+                    XCTAssertNotEqual(w.lastEnd, .passLimit, "a tail ran to the pass limit: \(context)")
                 }
             }
 
