@@ -5,34 +5,46 @@
 #                           lives in (the one the service runs from)
 #
 # This is the update procedure of docs/setup.md section 7.1 (update, check, go back), in order:
-#   1. refuses a checkout with changes (`git status --short` must print nothing) or one that is not on a
-#      branch, and refuses unless `deploy/backup-data.sh --check` passes. Notes HEAD: the way back;
-#   2. `git pull --ff-only`. When nothing is new it says so and stops: no rebuild, no restart;
-#   3. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
+#   1. refuses (exit 2, nothing changed) when: it is given an argument; it runs as root; another update.sh
+#      runs; an earlier run stopped without a rollback (its marker, <git dir>/cracked-oura-update.stopped,
+#      is there); the unit's WorkingDirectory is not this checkout; the checkout has changes (`git status
+#      --short` prints something); HEAD is detached anywhere but at the deployed commit; or
+#      `deploy/backup-data.sh --check` fails;
+#   2. the way back is the DEPLOYED commit, recorded in refs/cracked-oura/deployed by every successful update
+#      and rollback, not HEAD: a checkout fast-forwarded by hand may hold code that never ran. With no record
+#      yet (the first run) it says so and takes HEAD;
+#   3. HEAD detached at the deployed commit is what a rollback leaves: it checks out the branch recorded in
+#      refs/cracked-oura/branch first. Then `git pull --ff-only`. Only when HEAD is the deployed commit after
+#      the pull is there nothing to do (and never on the first run);
+#   4. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
 #      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
-#   4. takes a backup with deploy/backup-data.sh;
-#   5. restarts the service, waits for /api/health, checks that the unit is active, scans the unit's journal
-#      since the restart for ERROR, Traceback, "Could not" and "Cannot add", and runs the ring_decode_state
-#      schema query (four lines, each with |1|: its four columns are NOT NULL);
-#   6. on a failure after the pull: checks out the noted commit (detached), rebuilds, restarts and checks
-#      again, and says so. If the schema version changed (a migration step ran), it does NOT go back blind: it
-#      stops and names the backup it took and docs/disaster-restore.md.
+#   5. takes a backup with deploy/backup-data.sh;
+#   6. restarts the service, waits for /api/health, checks that the unit is active, scans the unit's journal
+#      from the moment the restart returned for ERROR, Traceback, "Could not" and "Cannot add", and runs the
+#      ring_decode_state schema query (four lines, each with |1|: its four columns are NOT NULL);
+#   7. on a failure after the pull: stops the service if it was restarted, then reads the schema version. If it
+#      changed (a migration ran) or cannot be read, it does NOT go back: it stops (exit 3), says what to do
+#      when asked, and leaves the marker. Otherwise it checks out the deployed commit (detached; the branch is
+#      left where the pull put it), rebuilds, restarts and checks again, and says so. A rollback that fails
+#      also stops with exit 3 and the marker.
 #
 # The output of each step goes to a log file in $TMPDIR (default /tmp). Its path is printed when a step fails;
 # the file is removed after a successful update.
 #
 # Exit codes:
-#   0  updated (the summary names both commits and the backup), or already up to date
-#   1  failed and nothing changed, or failed and rolled back to the noted commit (the message says which)
+#   0  updated (the summary names both commits and the backup), or the deployed commit is current
+#   1  failed before anything was rebuilt (the message says what state the checkout is in), or failed and
+#      rolled back to the deployed commit
 #   2  refused before anything changed
-#   3  stopped WITHOUT a rollback: a migration ran, or the rollback failed too. Read the message.
+#   3  stopped WITHOUT a rollback: a migration ran, or the rollback failed too. Send the output and ask; the
+#      next run refuses until the marker is removed, which is done only when asked.
 #
 # Overrides. The defaults are the real server's; the tests point them at a scratch checkout:
 #   CRACKED_OURA_UNIT       the systemd user unit (default cracked-oura)
 #   CRACKED_OURA_PORT       the port /api/health is asked on (default 27419)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura); backup-data.sh reads it too
 #   UPDATE_HEALTH_WAIT_S    how many seconds to wait for /api/health after a restart (default 60)
-#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl) is taken from PATH.
+#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl, flock) is taken from PATH.
 
 # Everything runs from main, which bash reads whole before it starts: `git pull` may replace this file.
 main() {
@@ -40,6 +52,7 @@ main() {
     umask 077
 
     PROG=update
+    [ $# -eq 0 ] || refuse "update.sh takes no arguments; see its header."
     # The script's real path: run through a symbolic link, the link's directory is not the checkout.
     REPO=$(dirname -- "$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")")
     UNIT=${CRACKED_OURA_UNIT:-cracked-oura}
@@ -49,8 +62,10 @@ main() {
     PY=$REPO/backend/venv/bin/python
     DB=$DATA_DIR/oura_database.db
     HEALTH_URL=http://127.0.0.1:$PORT/api/health
-    BACKUP_FILE=""
-    WHY=""
+    DEPLOYED_REF=refs/cracked-oura/deployed
+    BRANCH_REF=refs/cracked-oura/branch
+    BACKUP_FILE="" WHY="" STEP="" OLD="" NEW="" LOG=""
+    SERVICE="was not restarted and still runs what it ran before this update"
 
     [ "$(id -u)" != 0 ] || refuse "run it as the user the $UNIT service runs as, without sudo."
     [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] || refuse "CRACKED_OURA_PORT is not a port number: $PORT"
@@ -58,58 +73,109 @@ main() {
     [ -f "$REPO/backend/venv/pyvenv.cfg" ] && [ -x "$PY" ] || refuse "no backend/venv in $REPO (see README)."
 
     # --- 1. Preconditions: every one is checked before anything changes ---------------------------------
-    local tool dirty old new
-    for tool in git npm curl sqlite3 systemctl journalctl; do
+    local tool git_dir workdir dirty head return_to_branch="" first=""
+    for tool in git npm curl sqlite3 systemctl journalctl flock; do
         command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed (or not on PATH)."
     done
+    git_dir=$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null) || refuse "$REPO is not a git checkout."
+    exec 9>"$git_dir/cracked-oura-update.lock"
+    flock -n 9 || refuse "another update.sh is running."
+    MARKER=$git_dir/cracked-oura-update.stopped
+    if [ -e "$MARKER" ]; then
+        {
+            printf '%s: refused: an earlier run stopped without a rollback. Its marker %s says:\n' "$PROG" "$MARKER"
+            cat -- "$MARKER"
+            printf '%s: Send this output and ask. Remove it only when asked: rm %q\n' "$PROG" "$MARKER"
+        } >&2
+        exit 2
+    fi
+    workdir=$(systemctl --user show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
+    [ -n "$workdir" ] && [ "$(realpath -m -- "$workdir")" = "$REPO" ] ||
+        refuse "$UNIT does not run from this checkout ($REPO): its WorkingDirectory is '$workdir'. Run the" \
+            "update.sh of the checkout the service runs from."
     dirty=$(git -C "$REPO" status --porcelain) || refuse "$REPO is not a git checkout."
     [ -z "$dirty" ] ||
         refuse "the checkout $REPO has changes (git status --short lists them). Commit or remove them first."
-    BRANCH=$(git -C "$REPO" symbolic-ref -q --short HEAD) ||
-        refuse "the checkout is not on a branch (an update that rolled back leaves it on the old commit). Once" \
-            "the fix is pushed, run: git -C $(printf %q "$REPO") checkout main"
+    head=$(git -C "$REPO" rev-parse HEAD)
+    OLD=$(git -C "$REPO" rev-parse -q --verify "$DEPLOYED_REF^{commit}") || OLD=""
+    if ! BRANCH=$(git -C "$REPO" symbolic-ref -q --short HEAD); then
+        [ -n "$OLD" ] && [ "$head" = "$OLD" ] ||
+            refuse "the checkout is detached at $(short "$head"), which is not the deployed commit. Send this" \
+                "output and ask."
+        BRANCH=$(git -C "$REPO" symbolic-ref -q --short "$BRANCH_REF") ||
+            refuse "the checkout is detached at the deployed commit $(short "$head") (a rollback leaves it so)," \
+                "but no branch is recorded to go back to. Send this output and ask."
+        return_to_branch=1
+    fi
     if venv_by_uv; then
         command -v uv >/dev/null 2>&1 || refuse "uv made backend/venv (its pyvenv.cfg says so), but uv is not on PATH."
     else
         "$PY" -m pip --version >/dev/null 2>&1 || refuse "backend/venv has no pip, and its pyvenv.cfg names no uv."
     fi
-    old=$(git -C "$REPO" rev-parse HEAD)
     LOG=$(mktemp "${TMPDIR:-/tmp}/cracked-oura-update.XXXXXX")
-    say "data directory $DATA_DIR; service $UNIT; running commit $(short "$old") on $BRANCH"
+    if [ -z "$OLD" ]; then
+        first=1
+        OLD=$head
+        say "no deployed commit is recorded yet (the first run of update.sh here): $(short "$OLD"), checked out" \
+            "now, is taken as the way back, and what the pull leaves is rebuilt and restarted even if nothing is new."
+    else
+        SERVICE="was not restarted and still runs $(short "$OLD")"
+    fi
+    say "data directory $DATA_DIR; service $UNIT; deployed commit $(short "$OLD"); branch $BRANCH"
     run "checking the backup setup (backup-data.sh --check)" "$REPO/deploy/backup-data.sh" --check ||
         refuse "deploy/backup-data.sh --check failed, so there would be no backup to go back to. Nothing changed." \
             "See docs/backup.md, \"One-time setup\". Log: $LOG"
 
     # --- 2. Pull ----------------------------------------------------------------------------------------
-    run "git pull --ff-only" git -C "$REPO" pull --ff-only ||
-        fail_unchanged "git pull --ff-only failed (see the log). Nothing changed: the service still runs $(short "$old")."
-    new=$(git -C "$REPO" rev-parse HEAD)
-    if [ "$new" = "$old" ]; then
-        say "already up to date at $(short "$old"); nothing to do."
+    if [ -n "$return_to_branch" ]; then
+        run "back to $BRANCH (a rollback left the checkout on $(short "$head"))" git -C "$REPO" checkout -q "$BRANCH" ||
+            fail "git checkout $BRANCH failed (see the log). Nothing was rebuilt or restarted."
+    fi
+    local before_pull
+    before_pull=$(git -C "$REPO" rev-parse HEAD)
+    if ! run "git pull --ff-only" git -C "$REPO" pull --ff-only; then
+        if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then
+            fail "git pull --ff-only failed and left the checkout half-updated (git status lists changes; it was" \
+                "clean before). Nothing was rebuilt or restarted. Put the checkout back with:" \
+                "git -C $(printf %q "$REPO") reset --hard $before_pull"
+        fi
+        fail "git pull --ff-only failed (see the log). Nothing was rebuilt or restarted: the service still runs" \
+            "what it ran before."
+    fi
+    NEW=$(git -C "$REPO" rev-parse HEAD)
+    if [ -z "$first" ] && [ "$NEW" = "$OLD" ]; then
+        say "$(short "$OLD") is deployed and nothing is new; nothing to do."
         rm -f -- "$LOG"
         exit 0
     fi
-    say "new commit $(git -C "$REPO" log --oneline -1)"
+    say "to deploy: $(git -C "$REPO" log --oneline -1)"
 
     # --- 3 to 5. Rebuild, backup, restart and check ------------------------------------------------------
-    local version_before
+    local version_before version_after failure
     if ! rebuild; then
-        go_back "$old" "the rebuild of $(short "$new") failed"
+        go_back "the rebuild of $(short "$NEW") failed ($STEP)"
     fi
     if ! backup; then
-        go_back "$old" "the backup failed"
+        go_back "the backup failed"
     fi
     version_before=$(schema_version) || version_before=unreadable
     if ! check_service; then
-        local failure=$WHY version_after
+        failure=$WHY
+        # The failing service may still be migrating: stopped first, its schema version is final.
+        if run "stopping $UNIT before the schema version is read" systemctl --user stop "$UNIT"; then
+            SERVICE="is stopped (systemctl --user stop $UNIT)"
+        else
+            SERVICE="could not be stopped (systemctl --user stop $UNIT failed)"
+        fi
         version_after=$(schema_version) || version_after=unreadable
         if [ "$version_after" != "$version_before" ] || [ "$version_after" = unreadable ]; then
-            stop_after_migration "$old" "$new" "$failure" "$version_before" "$version_after"
+            stop_after_migration "$failure" "$version_before" "$version_after"
         fi
-        go_back "$old" "$failure"
+        go_back "$failure"
     fi
+    record_deployed "$NEW"
 
-    say "done: $(short "$old") → $(short "$new") ($(git -C "$REPO" log --format=%s -1))"
+    say "done: $(short "$OLD") → $(short "$NEW") ($(git -C "$REPO" log --format=%s -1))"
     say "backup: $BACKUP_FILE"
     say "health: OK ($HEALTH_URL answers; $UNIT is active; no ERROR, Traceback, Could not or Cannot add in its" \
         "journal; the ring_decode_state schema query printed four lines with |1|)"
@@ -121,19 +187,20 @@ refuse() {
     printf '%s: refused: %s\n' "$PROG" "$*" >&2
     exit 2
 }
-fail_unchanged() {
+fail() {
     printf '%s: FAILED: %s Log: %s\n' "$PROG" "$*" "$LOG" >&2
     exit 1
 }
 short() { git -C "$REPO" rev-parse --short "$1"; }
 
-# Runs a step with its output in the log. Prints what it is doing; returns the step's status.
+# Runs a step with its output in the log, without the lock's descriptor. Prints what it is doing; returns the
+# step's status.
 run() {
     local what=$1
     shift
     say "$what ..."
     printf '\n=== %s: %s\n' "$what" "$*" >>"$LOG"
-    "$@" >>"$LOG" 2>&1 </dev/null
+    "$@" >>"$LOG" 2>&1 </dev/null 9>&-
 }
 
 # uv writes a `uv = <version>` line into the pyvenv.cfg of a venv it makes; such a venv has no pip.
@@ -141,16 +208,21 @@ venv_by_uv() { grep -qE '^[[:space:]]*uv[[:space:]]*=' "$REPO/backend/venv/pyven
 
 in_frontend() { (cd -- "$REPO/frontend" && "$@"); }
 
-# The Python packages and the web UI of the commit checked out now (docs/setup.md section 7.1).
+# The Python packages and the web UI of the commit checked out now (docs/setup.md section 7.1). On a failure
+# STEP names the step.
 rebuild() {
     if venv_by_uv; then
+        STEP="uv pip install"
         run "installing the Python packages (uv pip)" \
             uv pip install --python "$PY" -r "$REPO/backend/requirements.txt" || return 1
     else
+        STEP="pip install"
         run "installing the Python packages (pip)" "$PY" -m pip install -r "$REPO/backend/requirements.txt" ||
             return 1
     fi
+    STEP="npm ci"
     run "npm ci" in_frontend npm ci --legacy-peer-deps || return 1
+    STEP="npm run build:web"
     run "npm run build:web" in_frontend npm run build:web
 }
 
@@ -182,11 +254,12 @@ schema_version() {
 # Restarts the unit and runs the checks of docs/setup.md section 7.1. Sets WHY on failure.
 check_service() {
     local since deadline found lines
-    since=$(date +%s)
     run "restarting $UNIT" systemctl --user restart "$UNIT" || {
         WHY="systemctl --user restart $UNIT failed"
         return 1
     }
+    # Taken when the restart has returned, so the old process's last lines (its shutdown) are not scanned.
+    since=$(date +%s.%N)
     say "waiting up to ${HEALTH_WAIT_S}s for $HEALTH_URL ..."
     deadline=$((SECONDS + HEALTH_WAIT_S))
     until curl -fsS --max-time 2 "$HEALTH_URL" >>"$LOG" 2>&1; do
@@ -209,7 +282,6 @@ check_service() {
         WHY="its journal since the restart has these lines:"$'\n'"$found"
         return 1
     fi
-    # Step 0's query: four lines, each with |1| (the columns are NOT NULL).
     lines=$(sqlite3 -init /dev/null -batch -readonly -cmd '.timeout 30000' "$DB" \
         "SELECT name, \"notnull\", dflt_value FROM pragma_table_info('ring_decode_state') WHERE name IN ('collided_by_chunk','undated_windows','far_windows','redecode_requests') ORDER BY name;" \
         2>>"$LOG") || {
@@ -222,45 +294,82 @@ check_service() {
     fi
 }
 
-# A failure after the pull: back to the commit noted at the start, rebuilt and restarted. Never returns.
+record_deployed() {
+    git -C "$REPO" update-ref -m "deploy/update.sh" "$DEPLOYED_REF" "$1" 2>>"$LOG" ||
+        say "warning: could not record $(short "$1") in $DEPLOYED_REF; the next run takes HEAD as the way back."
+}
+
+# The marker that makes every later run refuse until the owner, when asked, removes it.
+write_marker() {
+    {
+        printf 'stopped at %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
+        printf 'deployed commit (the way back): %s\n' "$OLD"
+        printf 'new commit: %s\n' "$NEW"
+        printf 'checked out now: %s\n' "$(git -C "$REPO" rev-parse HEAD)"
+        printf 'backup taken before the restart: %s\n' "${BACKUP_FILE:-none}"
+        printf 'log: %s\n' "$LOG"
+    } >"$MARKER" || say "warning: could not write $MARKER"
+}
+
+# A failure after the pull: back to the deployed commit, rebuilt and restarted. Never returns.
 go_back() {
-    local old=$1 why=$2
+    local why=$1 restarted=""
     printf '%s: FAILED: %s\n' "$PROG" "$why" >&2
-    say "going back to $(short "$old") ..."
-    if run "git checkout $(short "$old")" git -C "$REPO" checkout -q --detach "$old" && rebuild && check_service; then
-        printf '%s: ROLLED BACK: the service runs %s (%s) again (health OK, journal clean, schema query OK).\n' \
-            "$PROG" "$(short "$old")" "$(git -C "$REPO" log --format=%s -1)" >&2
-        printf '%s: the checkout is on that commit, detached from %s. Once a fix is pushed: git -C %q checkout %q, then run update.sh again.\n' \
-            "$PROG" "$BRANCH" "$REPO" "$BRANCH" >&2
-        [ -z "$BACKUP_FILE" ] || printf '%s: the backup taken before the restart: %s\n' "$PROG" "$BACKUP_FILE" >&2
-        printf '%s: log: %s\n' "$PROG" "$LOG" >&2
-        exit 1
+    say "going back to $(short "$OLD") ..."
+    # A rollback leaves HEAD detached; the next run returns to this branch.
+    git -C "$REPO" symbolic-ref "$BRANCH_REF" "refs/heads/$BRANCH" 2>>"$LOG" || true
+    if ! run "git checkout $(short "$OLD")" git -C "$REPO" checkout -q --detach "$OLD"; then
+        WHY="git checkout $(short "$OLD") failed"
+    elif ! rebuild; then
+        WHY="the rebuild of $(short "$OLD") failed ($STEP)"
+    else
+        restarted=1
+        if check_service; then
+            record_deployed "$OLD"
+            printf '%s: ROLLED BACK: the service runs %s (%s) again (health OK, journal clean, schema query OK).\n' \
+                "$PROG" "$(short "$OLD")" "$(git -C "$REPO" log --format=%s -1)" >&2
+            printf '%s: the checkout is on that commit, detached; %s was left where the pull put it. Once a fix is pushed, run deploy/update.sh again.\n' \
+                "$PROG" "$BRANCH" >&2
+            [ -z "$BACKUP_FILE" ] || printf '%s: the backup taken before the restart: %s\n' "$PROG" "$BACKUP_FILE" >&2
+            printf '%s: log: %s\n' "$PROG" "$LOG" >&2
+            exit 1
+        fi
     fi
     printf '%s: THE ROLLBACK FAILED TOO: %s\n' "$PROG" "$WHY" >&2
-    printf '%s: the service may be down. Go back by hand as docs/setup.md section 7.1 says (commit %s).\n' \
-        "$PROG" "$old" >&2
+    if [ -n "$restarted" ]; then
+        printf '%s: the service may be down: it was restarted on %s and failed the checks.\n' "$PROG" "$(short "$OLD")" >&2
+    else
+        printf '%s: the service %s.\n' "$PROG" "$SERVICE" >&2
+    fi
+    printf '%s: Do nothing else: send this output and ask.\n' "$PROG" >&2
+    printf '%s: going back by hand is docs/setup.md section 7.1 (deployed commit %s), only when asked.\n' "$PROG" "$OLD" >&2
     [ -z "$BACKUP_FILE" ] || printf '%s: the backup taken before the restart: %s\n' "$PROG" "$BACKUP_FILE" >&2
+    write_marker "the rollback failed: $WHY"
+    printf '%s: update.sh refuses to run until %s is removed (only when asked).\n' "$PROG" "$MARKER" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2
     exit 3
 }
 
-# The new code changed the schema version and then failed: the old code may not read what the migration
-# wrote, so nothing is rolled back. Never returns.
+# The new code failed and the schema version changed (or cannot be read): the deployed commit may not read
+# what the migration wrote, so nothing is rolled back. Never returns.
 stop_after_migration() {
-    local old=$1 new=$2 why=$3 before=$4 after=$5
+    local why=$1 before=$2 after=$3
     printf '%s: FAILED: %s\n' "$PROG" "$why" >&2
     if [ "$after" = unreadable ]; then
-        printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version cannot be read now, so a migration may have run. The old commit\n' \
+        printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version cannot be read now, so a migration may have run.\n' \
             "$PROG" >&2
     else
-        printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version went from %s to %s, so a migration ran. The old commit\n' \
+        printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version went from %s to %s, so a migration ran.\n' \
             "$PROG" "$before" "$after" >&2
     fi
-    printf '%s: may not read what it wrote. The checkout stays on %s; the service was not restarted again.\n' \
-        "$PROG" "$(short "$new")" >&2
+    printf '%s: the deployed commit %s may not read what the new code wrote. The service %s; the checkout stays on %s.\n' \
+        "$PROG" "$(short "$OLD")" "$SERVICE" "$(short "$NEW")" >&2
     printf '%s: the backup taken before the restart (before the migration): %s\n' "$PROG" "$BACKUP_FILE" >&2
-    printf '%s: to go back, restore it as docs/disaster-restore.md says, then check out %s.\n' \
-        "$PROG" "$(short "$old")" >&2
+    printf '%s: Do nothing else: send this output and ask.\n' "$PROG" >&2
+    printf '%s: going back, only when asked, in this order: stop the service (systemctl --user stop %s); check out %s and rebuild it (docs/setup.md section 7.1, by hand); restore that backup (docs/disaster-restore.md); start the service (systemctl --user start %s). Restoring first would start the NEW code on the restored database.\n' \
+        "$PROG" "$UNIT" "$(short "$OLD")" "$UNIT" >&2
+    write_marker "a migration may have run: schema version $before, now $after; $why"
+    printf '%s: update.sh refuses to run until %s is removed (only when asked).\n' "$PROG" "$MARKER" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2
     exit 3
 }

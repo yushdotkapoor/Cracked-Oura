@@ -16,12 +16,13 @@
 # resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies and
 # the age of its last upload (36 hours at most).
 #
-# Read-only: it writes no file, starts, stops or reloads nothing, and never runs sudo. What it cannot check
-# without root it says so, with the command to run. It prints no secret: no password, token, key or
-# certificate content (the ring serial is printed, as `cli ring status` prints it). The backend CLI runs only
-# when it would change nothing: when its files exist (it creates oura_config.json, oura_dashboard.json and the
-# database when they do not) and have the modes it sets (0700 for the data directory, 0600 for the database),
-# and without writing bytecode. The DNS check connects from this machine: a router that cannot loop a
+# Read-only: it changes no file's content or mode, starts, stops or reloads nothing, and never runs sudo.
+# (Loading the backend's database module chmods the database to the 0600 it already has, which updates its
+# ctime.) What it cannot check without root it says so, with the command to run. It prints no secret: no
+# password, token, key or certificate content (the ring serial is printed, as `cli ring status` prints it).
+# The backend CLI runs only when it would change nothing: when the database and the role marker exist (it
+# creates the database when they do not) and have the modes it sets (0700 for the data directory, 0600 for the
+# database), and without writing bytecode. The DNS check connects from this machine: a router that cannot loop a
 # connection back to its own public address fails it even when phones get through.
 #
 # Overrides. The defaults are the real server's; the tests point them at scratch copies:
@@ -94,7 +95,7 @@ if [ ! -d "$DATA_DIR" ]; then
     cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="systemctl --user start $UNIT"
 elif [ ! -x "$PY" ]; then
     cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see README.md, \"Headless server\""
-elif [ "$(stat -c %a -- "$DATA_DIR")" != 700 ]; then
+elif [ "$(stat -L -c %a -- "$DATA_DIR")" != 700 ]; then
     cli_blocked="can't check: the data directory is not private, and the CLI would change that" cli_next="chmod 700 $(q "$DATA_DIR")"
 fi
 if [ -n "$cli_blocked" ]; then
@@ -159,14 +160,28 @@ fi
 
 # --- The instance role --------------------------------------------------------------------------------------
 
-role=""
-[ -f "$DATA_DIR/instance_role" ] && role=$(head -c 64 -- "$DATA_DIR/instance_role" | tr -d ' \t\r\n')
-case $role in
-    live) done_ role "the instance role is live" ;;
-    scratch) todo role "this data directory has the role scratch (a rehearsal one, for good)" \
-        "unset CRACKED_OURA_DATA_DIR, then run deploy/doctor.sh again" ;;
-    *) todo role "no instance role (permanent once set: docs/setup.md section 5.1)" "$(in_repo "$CLI ring init-role live")" ;;
-esac
+# As ring/role.py reads the marker: at most 64 bytes, ASCII whitespace around the word ignored.
+role="" marker=$DATA_DIR/instance_role
+if [ -e "$marker" ] || [ -L "$marker" ]; then
+    if raw=$(head -c 65 -- "$marker" 2>/dev/null) && [ -r "$marker" ]; then
+        role=${raw#"${raw%%[![:space:]]*}"}
+        role=${role%"${role##*[![:space:]]}"}
+        ((${#raw} <= 64)) || role="(more than 64 bytes)"
+        holds="holds '$(printf '%s' "${role:0:40}" | tr -c '[:alnum:] ._()-' '?')'"
+    else
+        role="" holds="cannot be read"
+    fi
+    if [ "$role" = live ]; then
+        done_ role "the instance role is live"
+    elif [ -n "${CRACKED_OURA_DATA_DIR-}" ]; then
+        todo role "the role marker of $DATA_DIR $holds, not live; that is CRACKED_OURA_DATA_DIR's directory" \
+            "unset CRACKED_OURA_DATA_DIR and run deploy/doctor.sh again; if this is the live data directory, see docs/setup.md section 5.1"
+    else
+        todo role "the role marker of $DATA_DIR $holds, not live (it is permanent)" "see docs/setup.md section 5.1; do not run init-role"
+    fi
+else
+    todo role "no instance role (permanent once set: docs/setup.md section 5.1)" "$(in_repo "$CLI ring init-role live")"
+fi
 
 # --- Backups (deploy/backup-data.sh, docs/backup.md) --------------------------------------------------------
 
@@ -260,9 +275,10 @@ answers() { timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null
 if [ -z "$HOST" ]; then
     todo "remote address" "needs access.env first" "$access_init"
 else
-    addr=$(getent hosts "$HOST" 2>/dev/null | awk '{ print $1; exit }') || addr=""
+    # IPv4 only: the nginx site listens on IPv4.
+    addr=$(getent ahostsv4 "$HOST" 2>/dev/null | awk '{ print $1; exit }') || addr=""
     if [ -z "$addr" ]; then
-        todo "remote address" "$HOST does not resolve" "point $HOST at this network's public address (the router's dynamic DNS), then: getent hosts $HOST"
+        todo "remote address" "$HOST does not resolve" "point $HOST at this network's public IPv4 address (the router's dynamic DNS), then: getent ahostsv4 $HOST"
     elif answers "$addr" "$PORT"; then
         done_ "remote address" "$HOST resolves and port $PORT answers"
     else
@@ -274,7 +290,7 @@ fi
 # --- The ring (cli ring status) -----------------------------------------------------------------------------
 
 ring_missing=""
-for f in oura_database.db instance_role oura_config.json oura_dashboard.json; do
+for f in oura_database.db instance_role; do
     [ -f "$DATA_DIR/$f" ] || ring_missing="$ring_missing $f"
 done
 if [ -n "$cli_blocked" ]; then
@@ -286,7 +302,7 @@ elif [ "$role" != live ]; then
 elif [ -n "$ring_missing" ]; then
     todo ring "the data directory has no${ring_missing} yet (the service writes them)" "systemctl --user start $UNIT"
     todo "last upload" "no ring status" "systemctl --user start $UNIT"
-elif [ "$(stat -c %a -- "$DATA_DIR/oura_database.db")" != 600 ]; then
+elif [ "$(stat -L -c %a -- "$DATA_DIR/oura_database.db")" != 600 ]; then
     todo ring "can't check: the database is not private, and the CLI would change that" "chmod 600 $(q "$DATA_DIR/oura_database.db")"
     todo "last upload" "no ring status" "chmod 600 $(q "$DATA_DIR/oura_database.db")"
 elif ! ring_status=$(cli ring status); then

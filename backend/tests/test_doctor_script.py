@@ -3,7 +3,7 @@ deploy/doctor.sh: every line done and not done, and nothing written (WP-DOCTOR).
 
 A server where every item is done is built once per test process, under pytest's temporary directory:
 - a data directory made by the real backend: its database (init_db), the role live, a password (set-password)
-  and the two files `ring status` writes when they are missing;
+  and the two files the sync service writes when it loads;
 - backup.conf and backup_status.json;
 - a pki/ directory made by the real oura-access.sh (init for oura.example.test, add-device iphone);
 - an nginx directory holding what `oura-access.sh render` makes, enabled;
@@ -51,9 +51,13 @@ pytestmark = pytest.mark.skipif(not shutil.which("bash") or not OPENSSL, reason=
 # backend/venv/bin/python of the throwaway tree: refuses a data directory or HOME outside the sandbox, notes the
 # call and the environment doctor.sh gave it, then runs the real CLI (or prints the canned ring status).
 PYTHON_WRAPPER = r'''#!/usr/bin/env bash
-case $CRACKED_OURA_DATA_DIR/ in "$FAKE_SANDBOX"/*) ;; *) exit 97 ;; esac
+case ${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}/ in "$FAKE_SANDBOX"/*) ;; *) exit 97 ;; esac
 case $HOME/ in "$FAKE_SANDBOX"/*) ;; *) exit 97 ;; esac
 printf 'python PYTHONDONTWRITEBYTECODE=%s TZ=%s %s\n' "${PYTHONDONTWRITEBYTECODE-}" "${TZ-}" "$*" >> "$FAKE_LOG"
+if [ "$*" = "-m backend.src.cli ring status" ] && [ -n "${FAKE_RING_FAIL-}" ]; then
+    echo "Error: The database stayed busy for 30 seconds; try again." >&2
+    exit 1
+fi
 if [ "$*" = "-m backend.src.cli ring status" ] && [ -n "${FAKE_RING_STATUS-}" ]; then
     cat -- "$FAKE_RING_STATUS"
     exit 0
@@ -81,8 +85,9 @@ echo "$FAKE_LINGER"
 
 FAKE_GETENT = r'''#!/usr/bin/env bash
 printf 'getent %s\n' "$*" >> "$FAKE_LOG"
-[ "$1 $2" = "hosts HOST" ] && [ -n "$FAKE_ADDR" ] || exit 2
-echo "$FAKE_ADDR      HOST"
+[ "$1 $2" = "ahostsv4 HOST" ] && [ -n "$FAKE_ADDR" ] || exit 2
+echo "$FAKE_ADDR      STREAM HOST"
+echo "$FAKE_ADDR      DGRAM"
 '''.replace("HOST", HOST)
 
 FAKE_SUDO = '#!/bin/sh\necho FORBIDDEN sudo "$@" >> "$FAKE_LOG"\nexit 99\n'
@@ -142,7 +147,8 @@ class Golden:
         real(sys.executable, "-c", "from backend.src import database; database.init_db()")
         real(sys.executable, "-m", "backend.src.cli", "ring", "init-role", "live")
         real(sys.executable, "-m", "backend.src.cli", "set-password", "--stdin", stdin=PASSWORD + "\n")
-        real(sys.executable, "-m", "backend.src.cli", "ring", "status")  # writes oura_config.json, oura_dashboard.json
+        # oura_config.json and oura_dashboard.json, as the service writes them when it loads the sync service.
+        real(sys.executable, "-c", "from backend.src import sync")
         (self.data / "backup.conf").write_text("RECIPIENT=" + "0" * 40 + "\n")
         (self.data / "backup.conf").chmod(0o600)
         real("bash", str(ACCESS), "init", HOST, str(self.port))
@@ -179,6 +185,7 @@ def _when_utc(ms):
 
 
 def _ring_status(monkeypatch, state="registered", escrowed=True, offline=True, verified=True, upload_age_s=3600):
+    """escrowed=None: ring_keys.json could not be read (service.UNKNOWN_KEY_BLOCK)."""
     """What `cli ring status` prints for one ring, made by the CLI's own _status_lines."""
     from backend.src import cli
 
@@ -190,7 +197,8 @@ def _ring_status(monkeypatch, state="registered", escrowed=True, offline=True, v
         "last_upload": None if upload_age_s is None else
         {"at_ms": now_ms - upload_age_s * 1000, "device": "iphone", "records": 3},
         "key": {"escrowed": escrowed, "fingerprint": "0123456789abcdef", "verified": verified,
-                "offline_copy_confirmed": offline, "confirmed_copies": int(escrowed) + int(offline), "warning": None},
+                "offline_copy_confirmed": offline, "confirmed_copies": int(bool(escrowed)) + int(offline),
+                "warning": None},
     }
     status = {"role": "live", "server_time_ms": now_ms, "backup": {"last_ok_at_ms": now_ms}, "rings": [ring],
               "import_retry": None}
@@ -257,6 +265,7 @@ class Box:
             "FAKE_ADDR": "127.0.0.1",
         }
         env.update(fake)
+        env = {k: v for k, v in env.items() if v is not None}  # None: not set at all
         before = self.snapshot()
         result = subprocess.run(["bash", str(self.golden.tree / "deploy" / "doctor.sh")], env=env,
                                 capture_output=True, text=True, timeout=120)
@@ -272,6 +281,7 @@ class Box:
             assert match, f"not a checklist line: {line!r}"
             reason, _, next_step = match.group(3).partition(" → next: ")
             assert (match.group(1) == "done") == (next_step == ""), line
+            assert match.group(2) not in lines, f"printed twice: {line!r}"
             lines[match.group(2)] = (match.group(1) == "done", reason, next_step)
         return result.returncode, lines, output
 
@@ -323,7 +333,10 @@ CASES = [
     ("nginx-site-unreadable", lambda b: b.site.chmod(0), {}, {}, {"nginx site"}, "nginx site", "| sudo diff - "),
     ("no-devices", _write("pki/devices.map", ""), {}, {}, {"devices"}, "devices", "oura-access.sh add-device <name>"),
     ("role-scratch", _write("instance_role", "scratch\n"), {}, {}, {"role", "ring", "last upload"}, "role",
-     "unset CRACKED_OURA_DATA_DIR"),
+     "unset CRACKED_OURA_DATA_DIR and run deploy/doctor.sh again; if this is the live data directory, see "
+     "docs/setup.md section 5.1"),
+    ("role-unreadable", _chmod("instance_role", 0), {}, {}, {"role", "ring", "last upload"}, "role",
+     "docs/setup.md section 5.1"),
     ("role-missing", _rm("instance_role"), {}, {}, {"role", "ring", "last upload"}, "role", "ring init-role live"),
     ("backup-conf-missing", _rm("backup.conf"), {}, {}, {"backup.conf"}, "backup.conf", "One-time setup"),
     ("timer-disabled", None, {"FAKE_TIMER": "disabled"}, {}, {"backup timer"}, "backup timer",
@@ -338,7 +351,7 @@ CASES = [
     ("backup-same-disk-no-mac-pull", lambda b: b.backup_status(same_fs=True), {}, {}, {"backup disk"}, "backup disk",
      "on the Mac, run deploy/mac/pull-backups.sh --install, then add the line it prints to ~/.ssh/authorized_keys"),
     ("dns-does-not-resolve", None, {"FAKE_ADDR": ""}, {}, {"remote address"}, "remote address",
-     f"getent hosts {HOST}"),
+     f"getent ahostsv4 {HOST}"),
     ("port-does-not-answer", None, {"FAKE_ADDR": "127.0.0.2"}, {}, {"remote address"}, "remote address",
      "forward TCP"),
     ("ring-authorised-only", None, {}, {"state": "authorised"}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
@@ -350,6 +363,14 @@ CASES = [
      "finish the wizard"),
     ("upload-3-days-old", None, {}, {"upload_age_s": 3 * 86400}, {f"last upload {SERIAL}"}, f"last upload {SERIAL}",
      "sync the ring"),
+    ("upload-37-hours-old", None, {}, {"upload_age_s": 37 * 3600}, {f"last upload {SERIAL}"},
+     f"last upload {SERIAL}", "sync the ring"),
+    ("backup-49-hours-old", lambda b: b.backup_status(age_s=49 * 3600), {}, {}, {"last backup"}, "last backup",
+     "deploy/backup-data.sh"),
+    ("key-file-unreadable", None, {}, {"escrowed": None, "offline": False}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
+     "docs/disaster-restore.md"),
+    ("ring-status-fails", None, {"FAKE_RING_FAIL": "1"}, {}, {"ring", "last upload"}, "ring",
+     "-m backend.src.cli ring status"),
     ("upload-none", None, {}, {"upload_age_s": None}, {f"last upload {SERIAL}"}, f"last upload {SERIAL}",
      "sync the ring"),
     ("no-ring-real-cli", None, {}, None, {"ring", "last upload"}, "ring", "-m backend.src.cli ring authorise <serial>"),
@@ -378,6 +399,8 @@ def test_each_item_not_done_says_why_and_what_comes_next(box, monkeypatch, chang
         expected_done -= {f"last upload {SERIAL}"}
     assert {label for label, (done, _, _) in lines.items() if done} == expected_done, output
     assert next_step in lines[item][2], output
+    if item == "role" and "init-role" not in next_step:  # a marker exists: init-role would not change it
+        assert "init-role" not in lines[item][2], output
     if item == "nginx site" and next_step.startswith("| sudo"):
         assert "can't check without sudo" in lines[item][1]
 
@@ -417,3 +440,81 @@ def test_same_disk_is_done_when_the_mac_pulls_the_archives(box, monkeypatch, key
     else:
         assert rc == 1 and not done, output
         assert "not found" in reason and "pull-backups.sh --install" in next_step
+
+
+@pytest.mark.parametrize("ring, backup_age_h, item, done", [
+    ({"upload_age_s": 35 * 3600}, 1, f"last upload {SERIAL}", True),
+    ({"upload_age_s": 37 * 3600}, 1, f"last upload {SERIAL}", False),
+    ({}, 47, "last backup", True),
+    ({}, 49, "last backup", False),
+    ({"state": "ended"}, 1, f"ring {SERIAL}", True),
+], ids=["upload-35h", "upload-37h", "backup-47h", "backup-49h", "ring-ended"])
+def test_thresholds_and_an_ended_ring(box, monkeypatch, ring, backup_age_h, item, done):
+    box.backup_status(age_s=backup_age_h * 3600)
+    rc, lines, output = box.run(_ring_status(monkeypatch, **ring))
+    assert lines[item][0] is done, output
+    assert rc == (0 if done else 1), output
+    if ring.get("state") == "ended":
+        assert f"last upload {SERIAL}" not in lines  # an ended ring takes no uploads
+
+
+@pytest.mark.parametrize("marker", ["scratch\n", None], ids=["scratch", "unreadable"])
+def test_a_role_marker_that_is_not_live_never_suggests_init_role(box, monkeypatch, marker):
+    """With CRACKED_OURA_DATA_DIR unset (the data in HOME's default place) there is nothing to unset."""
+    default = box.home / ".local" / "share" / "CrackedOura"
+    default.parent.mkdir(parents=True)
+    box.data.rename(default)
+    box.data = default
+    if marker is None:
+        (default / "instance_role").chmod(0)
+    else:
+        (default / "instance_role").write_text(marker)
+    rc, lines, output = box.run(_ring_status(monkeypatch), CRACKED_OURA_DATA_DIR=None)
+    done, reason, next_step = lines["role"]
+    assert rc == 1 and not done, output
+    assert ("holds 'scratch'" if marker else "cannot be read") in reason
+    assert next_step == "see docs/setup.md section 5.1; do not run init-role"
+    assert "init-role live" not in output and "unset" not in output
+
+
+def test_a_data_directory_and_database_behind_links_are_judged_by_their_targets(box, monkeypatch):
+    """A link's own mode is 0777; the directory and the database it points at are 0700 and 0600."""
+    (box.data / "oura_database.db").rename(box.data / "store.db")
+    (box.data / "oura_database.db").symlink_to("store.db")
+    link = box.base / "data-link"
+    link.symlink_to(box.data)
+    rc, lines, output = box.run(_ring_status(monkeypatch), CRACKED_OURA_DATA_DIR=str(link))
+    assert rc == 0 and set(lines) == DONE_LABELS, output
+
+
+@pytest.mark.parametrize("config", ["missing", "partial-0644"])
+def test_the_real_cli_changes_no_config_file(box, config):
+    """
+    `cli ring status` and `cli status` themselves, on a data directory whose oura_config.json is missing, or
+    lacks a DEFAULT_CONFIG key with both JSON files 0644 (ConfigManager would add the key and chmod both). The
+    snapshot of Box.run compares content and mode.
+    """
+    if config == "missing":
+        (box.data / "oura_config.json").unlink()
+    else:
+        from backend.src.config import DEFAULT_CONFIG
+
+        saved = json.loads((box.data / "oura_config.json").read_text())
+        dropped = next(key for key in DEFAULT_CONFIG if key in saved)
+        del saved[dropped]
+        (box.data / "oura_config.json").write_text(json.dumps(saved))
+        for name in ("oura_config.json", "oura_dashboard.json"):
+            (box.data / name).chmod(0o644)
+    rc, lines, output = box.run(None)
+    assert lines["password"][0], output
+    assert lines["ring"][1] == "no ring is authorised", output
+    assert "python PYTHONDONTWRITEBYTECODE=1 TZ=UTC -m backend.src.cli ring status" in box.log.read_text()
+
+
+def test_the_cli_reads_kept_imports_without_loading_sync(tmp_path):
+    """The CLI's fallback for a status without retryable_age_s reads the copies through import_retry, not sync."""
+    code = ("import sys; from backend.src import cli; "
+            "cli._retryable_age_s({'retryable_sha256': 'x', 'retryable_age_s': None}, 0); "
+            "assert 'backend.src.sync' not in sys.modules, 'sync was loaded'")
+    env = dict(os.environ, CRACKED_OURA_DATA_DIR=str(tmp_path), HOME=str(tmp_path), PYTHONDONTWRITEBYTECODE="1")
+    subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env, check=True, timeout=60)
