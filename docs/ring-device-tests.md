@@ -67,17 +67,21 @@ line, with your bundle id and team replaced by `<bundle id>` and `<team>`.
 
 ## J1 to J4: one run
 
-1. Put the ring on its charger, next to the iPhone.
-2. Open **Ring J test** and tap **Run J1 to J4**.
-3. The first time, iOS asks to use Bluetooth: tap **Allow**. If you need more than a minute for
+1. Take every other Oura ring (someone else's, an old one) to another room, out of Bluetooth
+   range. The J build connects to the first Oura ring it finds.
+2. Put the ring on its charger, next to the iPhone.
+3. Open **Ring J test** and tap **Run J1 to J4**.
+4. The first time, iOS asks to use Bluetooth: tap **Allow**. If you need more than a minute for
    that, the run says "no ring within 60 s": tap **Run** again.
-4. If iOS ever shows a **Bluetooth Pairing Request**, tap **Cancel**, stop the tests and report
+5. If iOS ever shows a **Bluetooth Pairing Request**, tap **Cancel**, stop the tests and report
    it. The phone already pairs with this ring for the Oura app, so a request means something is
    not as the design expects. Cancel changes nothing.
-5. Keep the app open. The run takes about 20 seconds, then it disconnects and shows the report.
-6. Above the report the page shows the ring's **serial**. Write it down for `cli ring authorise`
+6. Keep the app open. The run takes about 20 seconds, then it disconnects and shows the report.
+7. Above the report the page shows the ring's **serial**. Write it down for `cli ring authorise`
    in the switch-over steps. It is **not** in the report. Do not paste it anywhere public.
-7. Tap **Copy the report** and paste it back to the Project Agent. Before you paste, check that
+8. Check that the reply under `J1 hardware id` reads `text "COR_08"` and that the serial on the
+   page is your ring's. If not, the run reached another ring: discard it and run again.
+9. Tap **Copy the report** and paste it back to the Project Agent. Before you paste, check that
    the serial shown on the page appears nowhere in it.
 
 If the report says `connect: failed`, `no ring within 60 s` or `the link was lost`:

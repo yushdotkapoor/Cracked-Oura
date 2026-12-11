@@ -316,11 +316,16 @@ final class PairingEvidenceTests: XCTestCase {
     }
 
     /// The serial read at R5 must equal the wizard's: another ring stops before the probe and the question.
+    /// The stop says what to do with the other ring, and that the owner's own ring is reset and unpaired; P5
+    /// asked for no other Oura ring near the phone.
     func testAnotherRingsSerialStopsAtR5() {
         let w = PairingWorld()
         w.ring.reportedSerial = "RING0002"
         guard case .stopped(.r5, let reason) = w.run() else { return XCTFail() }
-        XCTAssertTrue(reason.contains("not the ring this pairing is for"))
+        XCTAssertEqual(reason, "This is not the ring this pairing is for (its serial differs). Nothing more was sent to it. If another Oura ring is near the phone, take it to another room, then tap Retry. Your own ring is reset and not paired, so it stays open to any phone in range: finish the pairing now, or set the ring up again with the Oura app.")
+        XCTAssertEqual(w.wizard?.ownerResetConfirmed, true)
+        XCTAssertTrue(w.owner.message(.p5)?.contains("the Oura app on this phone, and no other Oura ring near the phone.") == true,
+                      w.owner.message(.p5) ?? "no P5")
         XCTAssertFalse(w.ring.writes.contains(Frames.probe))
         XCTAssertFalse(w.owner.asked.contains("pairingPromptSeen"))
         XCTAssertEqual(w.wizard?.promptSeen, false)

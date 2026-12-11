@@ -334,7 +334,8 @@ the app's pages; the step names (P1, R2, …) are the design's, and the app does
 
 **Before you start.** Every item of the STOP box at the top of this page holds (part 1, item 6, is
 done below). You need to be at home, with the ring, its charger, the iPhone charged, about an hour, and
-the Oura app still on the phone. Keep other Oura rings out of Bluetooth range. If the Oura app's
+the Oura app still on the phone. Keep every other Oura ring (someone else's, an old one) out of
+Bluetooth range, in another room, for the whole reset day. If the Oura app's
 Bluetooth access is still off from the J tests, turn it on again for R2's last sync: Settings > Privacy
 & Security > Bluetooth > **Oura**: on.
 
@@ -366,7 +367,8 @@ back. Tap P5's **Continue** only on reset day, once every item of the STOP box h
 
 From P5's **Continue** until R17, keep the app in front and the phone unlocked, except where R2 to R4
 send you to the Oura app or to Settings: the app turns auto-lock off on the pages where it talks to the
-ring. Put the ring on its charger next to the phone.
+ring. Put the ring on its charger next to the phone. Every other Oura ring stays in another room:
+at R5 the phone connects to the first Oura ring it finds.
 
 | step | the page shows | you do |
 |---|---|---|
@@ -413,7 +415,7 @@ refused-outright stop of that case.
   that it holds a key, so it is not reset." means the Oura app's reset did not happen; as the page
   says, tap **Start over** (it leads back to R2), turn the Oura app's Bluetooth access back on, reset
   the ring in the Oura app again, then repeat the steps. "This is not the ring this pairing is for (its
-  serial differs)." means another Oura ring answered: take it out of range and tap **Retry**. If you
+  serial differs)." means another Oura ring answered: take it to another room, then tap **Retry**. If you
   cannot finish today, tap **Abandon this pairing**; the start page then says "The pairing was
   abandoned. If the ring's reset took, …". Then turn the Oura app's Bluetooth access back on (Settings >
   Privacy & Security > Bluetooth > **Oura**) and set the ring up again with the Oura app.

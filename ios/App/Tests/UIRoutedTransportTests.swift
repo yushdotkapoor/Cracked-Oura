@@ -363,6 +363,9 @@ final class UIRoutedTransportTests: XCTestCase {
         await first.value
         XCTAssertEqual(screens.wizard.page.step, .r5)
         XCTAssertTrue(screens.wizard.page.text.contains("serial differs"), screens.wizard.page.text)
+        XCTAssertTrue(screens.wizard.page.text.contains("If another Oura ring is near the phone, take it to another room, then tap Retry."),
+                      screens.wizard.page.text)
+        XCTAssertEqual(screens.wizard.page.buttons.map(\.action), [.retry, .startOver, .abandon])
         XCTAssertNil(try w.services.state.read().wizard?.peripheralId, "the rejected ring is not recorded")
         let again = try XCTUnwrap(screens.wizard.page.button(.retry))
         let retry = Task { await screens.wizard.perform(again) }
