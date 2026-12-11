@@ -27,7 +27,7 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
 > app either: that does not lock you out, but it stops syncing until you open the app again.
 > Install every new build over the app instead, with the same team and bundle id: an update
 > keeps its data and Keychain. If Xcode offers to delete the app to install, refuse. The details:
-> [docs/mac-first-build.md](../docs/mac-first-build.md#keep-the-app-its-team-and-its-bundle-id).
+> [docs/setup.md](../docs/setup.md#keep-the-app-its-team-and-its-bundle-id).
 
 The team and the live bundle id live in the gitignored `ios/Local.xcconfig`, which
 `ios/Signing.xcconfig` reads (`DEVELOPMENT_TEAM` and `CRACKED_OURA_BUNDLE_ID`; the
@@ -67,7 +67,7 @@ looking for curl headers, the fix is:
 
 Build products go to `ios/RingCore/.build/`, which must stay untracked.
 
-The J test build's configuration (`RING_J_TEST`; `docs/ring-device-tests.md`)
+The J test build's configuration (`RING_J_TEST`; `docs/dev/ring-device-tests.md`)
 leaves out the wizard, the sync and every command outside the J set. Its tests
 are `Tests/RingCoreJTests`, in their own build directory:
 
@@ -186,7 +186,7 @@ target is built there only:
     xcodebuild -scheme OuraRing ...
 
 `ios/scripts/mac-check.sh` runs all of it on the Mac and writes a redacted
-summary to send back; see `docs/mac-first-build.md`. Its summarizer's test
+summary to send back; see `docs/dev/mac-first-build.md`. Its summarizer's test
 runs anywhere: `python3 -I ios/scripts/test_mac_summary.py`.
 
 ## Reinstalling the toolchain

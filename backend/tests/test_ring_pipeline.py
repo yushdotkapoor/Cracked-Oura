@@ -1755,10 +1755,10 @@ def test_a_record_dated_outside_the_interval_changes_no_row(env):
 
 def test_after_a_restore_from_before_registration_set_cutover_brings_the_held_records_back(env):
     """
-    docs/backup.md, "Made before the app registered the ring". The restored ring is authorised and has no start. The
-    app registers it again at R' with no verified time in the archive, so its start is R'. It then uploads what it
-    held, all dated before R': stored, counted outside the interval, nothing decoded. set_cutover back to the old
-    start decodes them and deletes no stored record. A start before the authorisation is refused (case A0).
+    docs/disaster-restore.md, "Made before the app registered the ring". The restored ring is authorised and has no
+    start. The app registers it again at R' with no verified time in the archive, so its start is R'. It then uploads
+    what it held, all dated before R': stored, counted outside the interval, nothing decoded. set_cutover back to the
+    old start decodes them and deletes no stored record. A start before the authorisation is refused (case A0).
     """
     authorised = WEEKS_CUT - DAY
     again = WEEKS_CUT + 3 * DAY                                  # R': the app registers the ring again

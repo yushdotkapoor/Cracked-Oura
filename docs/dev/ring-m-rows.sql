@@ -1,8 +1,8 @@
--- Device rows M 6, M 8, M 10 and M 24 from the server's raw store (docs/ring-device-tests.md, "The device
+-- Device rows M 6, M 8, M 10 and M 24 from the server's raw store (docs/dev/ring-device-tests.md, "The device
 -- measurements"). Adapted from the pre-reset audit's m-rows.sql (critic fu-server-m-row-queries). Every statement
 -- only reads. Run it from the checkout with the database opened read-only:
 --
---   sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
+--   sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/dev/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
 --
 -- One ring is assumed (add "AND ring_id = N" otherwise). Times are ms; ring_ms is the ring's own counter.
 -- Re-deliveries of a record are not stored (the raw store keeps the first copy), but each batch still counts them

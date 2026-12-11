@@ -304,7 +304,7 @@ read_settings() {
                 || die "$SETTINGS line $n: HOST is not a hostname (letters, digits, '.' and '-'); refusing to use it"
             [ "${#value}" -le 253 ] || die "$SETTINGS line $n: HOST is longer than 253 characters; refusing to use it"
             ! ip_host "$value" || die "$SETTINGS line $n: HOST $value is an IP address, $IP_HOST_WHY; run init with a" \
-                "DNS name and a new CRACKED_OURA_PKI_DIR (see docs/ring-live-setup.md step 6); refusing to use it"
+                "DNS name and a new CRACKED_OURA_PKI_DIR (see docs/setup.md step 2.1); refusing to use it"
         else
             [[ $value =~ ^0*[1-9][0-9]{0,4}$ ]] && [ "$value" -le 65535 ] \
                 || die "$SETTINGS line $n: $key is not a port number from 1 to 65535; refusing to use it"
@@ -336,7 +336,7 @@ cmd_init() {
     refuse_root init
     local host=${1:-} port=${2:-}
     [ -n "$host" ] || die "usage: oura-access.sh init <hostname> [port]"
-    ! ip_host "$host" || die "$host is an IP address, $IP_HOST_WHY; use a DNS name (see docs/ring-live-setup.md step 6)"
+    ! ip_host "$host" || die "$host is an IP address, $IP_HOST_WHY; use a DNS name (see docs/setup.md step 2.1)"
     valid_host "$host" || die "invalid hostname: $host"
     host=$(echo "$host" | tr 'A-Z' 'a-z')
 
@@ -738,7 +738,7 @@ cmd_add_app() {
     trap - EXIT INT TERM HUP PIPE
     exec 7>&- 8>&-
     echo "App device '$name' added. Its files:"
-    echo "  $bundle   the pairing bundle: copy it to a Mac (scp), AirDrop it from there to the iPhone and open it with the app (docs/ring-live-setup.md)"
+    echo "  $bundle   the pairing bundle: copy it to a Mac (scp), AirDrop it from there to the iPhone and open it with the app (docs/setup.md step 5)"
     echo "  $dir/$name.password       the password the app asks for when it imports the bundle"
     echo "Then run: sudo $SCRIPT_DIR/oura-access.sh install"
     printf 'Delete the bundle after the transfer: rm -r %q\n' "$ADD_APP_BUNDLE_DIR"

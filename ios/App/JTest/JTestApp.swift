@@ -1,4 +1,4 @@
-// The J test build's app (design v3 J; scheme "OuraRing (J test)"; docs/ring-device-tests.md): one page that
+// The J test build's app (design v3 J; scheme "OuraRing (J test)"; docs/dev/ring-device-tests.md): one page that
 // runs tests J1 to J4 on the ring once, disconnects, and shows a report to copy. Its RingCore is compiled into
 // this target with RING_J_TEST (ios/project.yml), so PairingFlow, DrainEngine and every command outside the
 // J set do not exist here; it has no key, no state, no server and no background work. Compiled only with

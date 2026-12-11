@@ -416,7 +416,7 @@ def test_the_kill_step_reads_23_batches_with_the_15_phone_batches_first(prepared
     """Audit gap-g2-1/2: ring-rehearsal.md's k-of-23 rule rests on this order at the default --nights 5."""
     synthetic, plan = rr.series(rr.local_view(prepared[1])["cutover_utc_ms"], 5)
     assert "".join("2" if rr.is_second_device(synthetic, p) else "P" for p in plan) == "P" * 15 + "2" * 8
-    doc = (REPO / "docs" / "ring-rehearsal.md").read_text()
+    doc = (REPO / "docs" / "dev" / "ring-rehearsal.md").read_text()
     for text in ("(k of 23)", "the first 15 are the phone's", "**k is 15 or more:**",
                  "cp -a /tmp/ring-scratch /tmp/ring-scratch-clean",
                  "rm -rf /tmp/ring-scratch-b && cp -a /tmp/ring-scratch-clean /tmp/ring-scratch-b"):

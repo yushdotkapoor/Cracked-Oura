@@ -3,7 +3,7 @@
 #   brew install xcodegen            # once, on the Mac
 #   cd ios && xcodegen generate
 #   xcodebuild -project OuraRing.xcodeproj -scheme OuraRing -destination 'generic/platform=iOS' build
-# ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/mac-first-build.md).
+# ios/scripts/mac-check.sh runs all of this and more, with a summary to paste (docs/dev/mac-first-build.md).
 #
 # The team and the live app's bundle id are not stored here: Signing.xcconfig (configFiles) reads them
 # from the owner's untracked Local.xcconfig, and every bundle id below derives from CRACKED_OURA_BUNDLE_ID
@@ -56,13 +56,13 @@ targets:
     dependencies:
       - package: RingCore
     preBuildScripts:
-      # The placeholder on a phone would install a second app beside the live one (docs/mac-first-build.md).
+      # The placeholder on a phone would install a second app beside the live one (docs/setup.md).
       - name: Refuse the placeholder bundle id on an iPhone
         basedOnDependencyAnalysis: false
         showEnvVars: false
         script: |
           if [ "$PLATFORM_NAME" = iphoneos ] && { [ -z "$CRACKED_OURA_BUNDLE_ID" ] || [ "$CRACKED_OURA_BUNDLE_ID" = org.crackedoura.ring ]; }; then
-            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)"
+            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/setup.md)"
             exit 1
           fi
     settings:
@@ -119,7 +119,7 @@ targets:
               public.filename-extension:
                 - ouraring
 
-  # The J test build (design v3 J; docs/ring-device-tests.md): probe-only, for the ring while it still holds
+  # The J test build (design v3 J; docs/dev/ring-device-tests.md): probe-only, for the ring while it still holds
   # the Oura app's key. Xcode passes no compile condition to a Swift package, so this target compiles RingCore's
   # sources itself, with RING_J_TEST: PairingFlow, DrainEngine and every command outside the J set are left
   # out, and the guard holds only the J set. It takes three of the app's files and its own page, nothing else:
@@ -142,7 +142,7 @@ targets:
         showEnvVars: false
         script: |
           if [ "$PLATFORM_NAME" = iphoneos ] && { [ -z "$CRACKED_OURA_BUNDLE_ID" ] || [ "$CRACKED_OURA_BUNDLE_ID" = org.crackedoura.ring ]; }; then
-            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/mac-first-build.md)"
+            echo "error: an iPhone build needs CRACKED_OURA_BUNDLE_ID in ios/Local.xcconfig (docs/setup.md)"
             exit 1
           fi
     settings:
@@ -200,7 +200,7 @@ schemes:
       config: Debug
       commandLineArguments:
         "-scriptedFakes": true
-  # The J test build (target OuraRingJTest; docs/ring-device-tests.md).
+  # The J test build (target OuraRingJTest; docs/dev/ring-device-tests.md).
   OuraRing (J test):
     build:
       targets:

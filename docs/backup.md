@@ -5,6 +5,9 @@ timer runs it once a day. It encrypts every archive to **your GPG public key**. 
 on your Mac, so this server can write backups but cannot read them back. (Ring design v3, work package
 WP-B and decision K 10.)
 
+Owners set this up with step 3 of [setup.md](setup.md), whose scripts (new) do the steps below. This
+page is the reference: what an archive holds, the same steps by hand, and what to do when it fails.
+
 ## What goes into an archive
 
 | File | What it is |
@@ -93,8 +96,19 @@ gpg --fingerprint "Cracked Oura backup"
 ```
 
 gpg asks for a passphrase. Pick a strong one and keep it in your password manager. The last command
-prints the fingerprint: 40 hex characters in groups of four. Below, `FPR` stands for those
-40 characters.
+prints the fingerprint: 40 hex characters in groups of four. Put them in the shell variable `FPR`:
+
+```sh
+FPR=$(gpg --with-colons --fingerprint "Cracked Oura backup" | awk -F: '$1 == "fpr" {print $10; exit}')
+gpg --with-colons --list-keys "Cracked Oura backup" | grep -c '^pub:'
+echo "$FPR" | grep -Ex '[0-9A-F]{40}'
+```
+
+The second line must print `1`: one key has that name. If it prints more, stop and ask. The third line
+must print the same 40 characters as `gpg --fingerprint`, without the spaces; if it prints nothing,
+`FPR` is not set. `FPR` holds only in this Terminal window: in a new one, run the first line again.
+Every later command writes it as `"${FPR:?}"`: while `FPR` is empty, that stops the line with
+`FPR: parameter null or not set` before anything is written.
 
 ### 2. Keep a copy of the private key off the Mac (Mac)
 
@@ -102,8 +116,12 @@ If the Mac is lost together with the key, no backup can ever be opened again. Ex
 once, store the file in your password manager or on an offline USB stick, then delete it from disk:
 
 ```sh
-( umask 077; gpg --armor --export-secret-keys FPR > cracked-oura-backup-SECRET.asc )
+( umask 077; gpg --armor --export-secret-keys "${FPR:?}" > cracked-oura-backup-SECRET.asc )
+head -1 cracked-oura-backup-SECRET.asc
 ```
+
+The second line must print `-----BEGIN PGP PRIVATE KEY BLOCK-----`. If it prints nothing, nothing was
+exported: check `FPR` (step 1).
 
 Store the file somewhere safe, then delete it:
 
@@ -117,14 +135,18 @@ Mac cannot read it while it is on disk.
 The code blocks for the Mac on this page hold no `# …` comments on purpose: zsh, the Mac's shell, does
 not take `#` as a comment where you type or paste commands, so a comment there breaks the line.
 
-Store `~/.gnupg/openpgp-revocs.d/FPR.rev` (the revocation certificate) the same way.
+Store the revocation certificate the same way. This prints its path:
+
+```sh
+ls ~/.gnupg/openpgp-revocs.d/"${FPR:?}".rev
+```
 
 ### 3. Copy the public key to the server and import it
 
 On the Mac:
 
 ```sh
-gpg --armor --export FPR > cracked-oura-backup.pub.asc
+gpg --armor --export "${FPR:?}" > cracked-oura-backup.pub.asc
 scp cracked-oura-backup.pub.asc <server>:
 ```
 
@@ -132,8 +154,10 @@ On the server:
 
 ```sh
 gpg --import ~/cracked-oura-backup.pub.asc
-gpg --fingerprint FPR          # must show the same 40 characters as on the Mac
-gpg --list-secret-keys FPR     # must print an error: there is no private key here
+FPR=$(gpg --with-colons --fingerprint "Cracked Oura backup" | awk -F: '$1 == "fpr" {print $10; exit}')
+gpg --with-colons --list-keys "Cracked Oura backup" | grep -c '^pub:'     # must print: 1
+gpg --fingerprint "${FPR:?}"          # must show the same 40 characters as on the Mac
+gpg --list-secret-keys "${FPR:?}"     # must print an error: there is no private key here
 rm ~/cracked-oura-backup.pub.asc
 ```
 
@@ -148,13 +172,13 @@ encrypted to that one key and no other. The key must be in this account's keyrin
 
 ```sh
 DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
-( umask 077; printf 'RECIPIENT=%s\nDEST=%s\n' FPR "$HOME/backups/cracked-oura" > "$DATA/backup.conf" )
+( umask 077; printf 'RECIPIENT=%s\nDEST=%s\n' "${FPR:?}" "$HOME/backups/cracked-oura" > "$DATA/backup.conf" )
 cd ~/Oura                            # the checkout the service runs from (~/Oura on this machine)
 deploy/backup-data.sh --check
 ```
 
-Replace `$HOME/backups/cracked-oura` with a directory on another disk if this machine has one (see
-"Same disk" above).
+`FPR` is the one set in step 3, in this terminal. Replace `$HOME/backups/cracked-oura` with a directory
+on another disk if this machine has one (see "Same disk" above).
 
 `backup.conf` holds up to three settings, one per line:
 
@@ -246,12 +270,11 @@ backend.src.cli ring status` on the server (`key             fingerprint <16 hex
 - Once `ring status` shows a `key fingerprint …` line, test an archive made after it. A missing
   `ring_keys.json`, a serial missing from the Python line's output, or another fingerprint is then a
   failed test: the archives do not hold the ring's key. Stop and ask.
-  [ring-live-setup.md](ring-live-setup.md) step 11 runs this test with the key lines after the
-  switch-over.
+  [setup.md](setup.md) step 6.10 runs this test with the key lines after the switch-over.
 
 **Last, the design's own check, `cli ring show-key`.** It prints the ring's key **in clear**: never
 paste, send or photograph its output; only compare it with your written copy. It needs the backend's
-venv on the Mac (the optional setup in [mac-first-build.md](mac-first-build.md) section 1); without it,
+venv on the Mac (the optional setup in [dev/mac-first-build.md](dev/mac-first-build.md) section 1); without it,
 it only prints that `backend/venv/bin/python` does not exist, and the Python line above is the check.
 Put the ring's serial in place of `<serial>`, and type it again when asked:
 
@@ -269,175 +292,9 @@ Then, whatever the lines above printed, delete the restored files, which are pla
 rm -rf "$R"
 ```
 
-## Restore onto the server (after losing its disk)
-
-```sh
-systemctl --user stop cracked-oura
-DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
-[ -e "$DATA" ] && mv "$DATA" "$DATA.old-$(date +%Y%m%d)"      # keep whatever is left
-mkdir -m 700 "$DATA"
-echo "$DATA"                                                    # the path to use on the Mac
-```
-
-Decrypt on the Mac and unpack over ssh, with `SERVER_DATA` set to the path the server printed:
-
-```sh
-SERVER_DATA=<the path printed by echo "$DATA" on the server>
-set -o pipefail
-gpg --decrypt cracked-oura-<time>.tar.gpg | ssh <server> "tar -x -f - -C '$SERVER_DATA'" && echo "both succeeded"
-```
-
-`set -o pipefail` (zsh, the Mac's shell, and bash both have it) makes the line fail when `gpg` fails as
-well as when `tar` does. **Pass:** it ends with `both succeeded`. If it doesn't, don't start the
-service: stop and send what `gpg` or `tar` printed.
-
-Then, on the server, from the checkout (`cd ~/Oura`). The first line sets `DATA` again, for a new
-ssh session:
-
-```sh
-DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
-chmod -R u=rwX,go= "$DATA"          # directories 0700, files 0600, as the script and oura-access.sh make them
-ls -A "$DATA" "$DATA/pki"           # pki/ is there when the archive has it (see below)
-test -s "$DATA/oura_database.db" && sqlite3 "$DATA/oura_database.db" "pragma integrity_check"     # must print: ok
-```
-
-If `integrity_check` prints anything but `ok`, or nothing, don't start the service: try the next older
-archive, never on top of this one. Move the failed restore aside first, so that the next archive goes
-into an empty directory:
-
-```sh
-mv "$DATA" "$DATA.failed-$(date +%Y%m%d-%H%M%S)" && mkdir -m 700 "$DATA" && ls -A "$DATA" && echo "empty again"
-```
-
-**Pass:** `empty again`, with no file listed before it. Then run the Mac line above again with the older
-archive, and this step again. Once a restore has passed, delete the failed ones, which hold plaintext
-health data: `rm -rf "$DATA".failed-*`.
-
-**Revoke again what you revoked after the archive was made.** The archive brings back `pki/devices.map`,
-`ring_devices.json` and `auth.json` as they were on its date. A phone or browser certificate you
-revoked after that date is on the list again, its ring token is active again, and `install` (below)
-would put that old list into nginx. Do this before you start the service and before any `install`:
-
-```sh
-deploy/remote-access/oura-access.sh list                       # the certificates nginx will accept
-backend/venv/bin/python -m backend.src.cli ring list-devices   # the ring device tokens: active or revoked
-```
-
-For each name on these lists that you revoked after the archive's date (your own notes; if the old data
-directory survived, `ls "$DATA.old-<date>/pki/devices/revoked"` shows every revoked certificate, with
-the time it was revoked at the end of its name):
-
-```sh
-deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it refuses to run as root
-```
-
-Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
-Then sign out every session the archive brought back. If you changed the dashboard password after the
-archive's date, the old one is back: set it again with `backend/venv/bin/python -m backend.src.cli
-set-password`, which signs out every session as well. Otherwise:
-
-```sh
-backend/venv/bin/python -m backend.src.cli revoke-sessions
-systemctl --user start cracked-oura
-```
-
-Write `backup.conf` again (step 4) and run a backup (step 5): `backup_status.json` is not in the archive,
-so until then the server reports no successful backup, and the ring app's pairing wizard stops at its
-first step. Sign in to Oura again in the dashboard. Settings and dashboards come back from the archive
-with everything else.
-
-**Remote access (`pki/`).** The archive brings back the CA that `oura-access.sh` made, with its private
-key, the device list and every device's certificate. **Do not run `oura-access.sh init` before `pki/` is
-back:** with no CA there, `init` makes a new one, and nginx then accepts none of your devices, nor the
-ring app, which pins the CA from its pairing bundle. With `pki/` restored, and the revocations above
-done:
-
-- if nginx on this machine survived (only the data disk was lost), there is nothing more to do: nginx
-  keeps its own copy of the newer list. The next `install` (after an `add-device`, for example) puts
-  the list from `pki/` in, which is why the revocations above come first;
-- if the machine was set up again, install nginx and run `sudo deploy/remote-access/oura-access.sh
-  install`: it copies the CA, the server certificate and `devices.map` from `pki/` into nginx.
-
-Archives made before `pki/` was added to the backup don't have it. Then, if `$DATA.old-<date>/pki`
-survived, copy it back before anything else: `cp -a "$DATA.old-<date>/pki" "$DATA/"`. If it is gone too,
-there is no way around a new CA: `oura-access.sh init`, a new key for every device (`add-device`), and a
-new pairing bundle for the ring app (`add-app` under a new name), imported on the app's Server tab.
-
-**Ring data newer than the archive is lost.** The phone deletes each batch as soon as the server has
-answered 200 for it. So the batches the server stored after the archive was made are in neither the
-archive nor the phone, and the restored server never sees them. Only the ring may still hold those
-records, and the app cannot fetch them again: it keeps its own place in the ring's history and only
-moves forward. A way for the app to resume from what the server has (re-adopting the ring, planned as
-WP-R) does not exist yet. Count the records between the archive's time and the loss as gone, and
-restore the newest archive you have. If the phone changed time zone during the lost stretch, later
-readings may show in the old zone's local time until the phone's next zone change.
-
-With an archive from before the app registered the ring (such as the one from
-[ring-live-setup.md](ring-live-setup.md) step 10), that is every ring reading the server had, not only
-those after the archive: the server stores nothing for a ring before its registration. That is why step
-11 there takes a backup right after the first sync. The time zones go the other way here: the restored
-server knows no zone of the ring until the app registers it again, and then takes the phone's zone at
-that moment for the readings from before it too. So a reading the phone took in another zone before
-that registration shows in the later zone's local time.
-
-An archive older than part of the ring setup needs more. `cli` below is `backend/venv/bin/python -m
-backend.src.cli`, run from the checkout. The step numbers are those of
-[ring-live-setup.md](ring-live-setup.md).
-
-- **Made before `ring init-role` (step 4):** every ring request gets 503 `role_not_set`, and `cli ring
-  authorise` refuses: it says the data directory has no instance role and to run `ring init-role live`
-  first. Run `cli ring init-role live` (never `scratch`) before anything below.
-- **Made before `cli ring authorise` (step 5):** uploads get 403 `ring_not_authorised` and the app pauses
-  them. Run `cli ring authorise <SERIAL>` again at once, then tap **Try again** on the app's line
-  "Uploads to your server are paused". Authorising sets the ring's authorisation time to now, and no
-  command can put the ring's start before it: what the phone held from before it is stored but can
-  never be shown. The registration bullet below then applies too.
-- **Made before `add-app` (step 6):** the server does not know the app's device token (uploads get 401
-  and the app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know
-  its certificate either. Give the app a new bundle, as in steps 6, 7 and 9:
-  `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
-  deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
-  import puts the new credentials in force and lifts the app's upload pause. **Never delete or
-  reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
-  nothing can take the ring over again yet ([mac-first-build.md](mac-first-build.md)).
-- **Made before the wizard stored the ring's key on the server:** the server has no copy of the key.
-  Decoding does not need it, but the server is one of the key's three copies. Run `cli ring set-key
-  <SERIAL>`: if it says `A key is already stored`, the archive has the key and nothing changed;
-  otherwise type the key from your written copy.
-- **Made before the app registered the ring** (such as the step 10 archive): uploads get 403
-  `ring_not_registered`. The app shows "Registration pending", keeps reading the ring and keeps the data
-  on the phone. After its next session with the ring, or at its next launch, it registers the ring
-  again, which lifts the pause. The server then gives the ring a new start, the moment of this
-  registration, because the archive does not say when the ring took its key. Everything the phone
-  uploads from before that moment is stored but not shown: `cli ring status` says `… records are dated
-  outside this ring's interval and are not decoded`, and the ring card on the dashboard says they are
-  not shown. To show them:
-  1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`.
-  2. Import again any Oura export you had imported after the archive's date. Do it first: the next
-     command checks the new start against the Oura readings that are there when it runs.
-  3. Run `cli ring set-cutover <SERIAL> '<start>' --force` and type the serial when asked. `<start>` is
-     the `start` line you wrote down in step 11 with its UTC offset, for example
-     `'2027-01-15T07:00:00-05:00'`. Without that note, use the time you started the reset-day wizard,
-     with its offset. The command deletes nothing. It moves the start and asks for a re-decode, after
-     which the readings show. The date where the baselines switch from Oura's readings to the ring's
-     moves with the start.
-  4. If it refuses with `The start would be before the newest reading imported from Oura.`, the message
-     goes on with that reading's time and a start after it, with the ring's UTC offset, for example
-     `A start after it, in the ring's time zone, is 2027-01-15T07:40:13-05:00`. Run step 3 again with
-     that time: `'2027-01-15T07:40:13-05:00'`. Don't add `--allow-overlap`.
-
-  `cli ring status` then keeps saying `The key is not yet proven on the ring.`: the app reports that
-  proof only once, during the wizard. That line changes nothing else. It may also keep saying `Fewer
-  than two confirmed copies of this ring's key exist.`, because the archive is older than the app's
-  report that your written copy was confirmed. Run `cli ring confirm-key <SERIAL>` and type the key
-  from your written copy: once it matches, that warning goes. If `start` already shows the
-  start you wrote down (an archive taken during the wizard can give that), there is nothing to do.
-- **Made before you ended an earlier ring's ownership:** the registration gets 409
-  `another_ring_active` and uploads stay paused. Run `cli ring end-ownership <old serial> --at <time>`
-  again, with the end it had.
-
-Take a backup right after any change to the ring setup ([ring-live-setup.md](ring-live-setup.md)
-does).
+**Setup ends here.** Nothing below is a setup step. Restoring onto the server is on its own page,
+[disaster-restore.md](disaster-restore.md), and only for after losing the server's disk: never as a
+test.
 
 ## Old archives
 
@@ -541,7 +398,7 @@ Run these on the server after setup, from the checkout the service runs from (`~
 
 3. **A restore, on the Mac.** Follow "Test a restore" above: `both succeeded`, then `ok`. Once the
    wizard has saved a key, also the key lines: the fingerprint matches the `key` line of `cli ring
-   status` ([ring-live-setup.md](ring-live-setup.md) step 11).
+   status` ([setup.md](setup.md) step 6.10).
 
 ## When it fails
 

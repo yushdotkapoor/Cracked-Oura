@@ -1731,7 +1731,7 @@ _IP_WHY = ("which the app can never reach: nginx serves this site only by its na
 
 
 def _ip_refused(host: str) -> str:
-    return f"error: {host} is an IP address, {_IP_WHY}; use a DNS name (see docs/ring-live-setup.md step 6)\n"
+    return f"error: {host} is an IP address, {_IP_WHY}; use a DNS name (see docs/setup.md step 2.1)\n"
 
 
 @pytest.mark.parametrize("host", ["1.2.3.4", "192.168.1.20", "0.0.0.0", "::1", "[::1]", "2001:db8::7",
@@ -1762,7 +1762,7 @@ def test_every_command_refuses_an_ip_address_an_older_init_wrote(box, host):
     env.write_text(f"HOST={host}\n{_REST}")
     before = _state(box)
     refused = (f"error: {env} line 1: HOST {host} is an IP address, {_IP_WHY}; run init with a DNS name and a new "
-               "CRACKED_OURA_PKI_DIR (see docs/ring-live-setup.md step 6); refusing to use it\n")
+               "CRACKED_OURA_PKI_DIR (see docs/setup.md step 2.1); refusing to use it\n")
     for args, extra in ((("add-app", "test1"), {}), (("init", HOST), {}), (("add-device", "ipad"), {}),
                         (("revoke-device", "mac"), {}), (("list",), {}), (("icon-profile",), {}),
                         (("render", "1", "/x"), {}), (("install",), {"PATH": box.fake_root()})):

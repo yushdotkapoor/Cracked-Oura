@@ -302,7 +302,7 @@ def test_set_cutover_later_requests_from_the_old_start_and_never_raises_a_reques
 
 def test_the_start_line_noted_with_its_offset_gives_the_old_start_back_after_a_restore(env, capsys, monkeypatch):
     """
-    docs/ring-live-setup.md step 11 and docs/backup.md: the owner notes the `start` line of `ring status` with the
+    docs/setup.md step 6.9 and docs/disaster-restore.md: the owner notes the `start` line of `ring status` with the
     zone's UTC offset. After a restore from an archive taken before registration, the app registers the ring again
     and its start is that moment; `set-cutover <serial> <noted start> --force` with the typed serial puts it back.
     """
@@ -433,10 +433,10 @@ def _export_reading_and_its_neighbours(ring_id: int, newest_in: str, newest: dat
 def test_set_cutover_refusal_names_the_newest_export_reading_and_a_start_after_it(
         env, capsys, monkeypatch, newest_in, newest, suggested, short, berlin_from):
     """
-    WP-O items 17, 19 and 20: backup.md says to start just after the newest Oura reading, so the refusal names it
-    (the value the check compares against, the newest of both tables, to the second, local time without an offset:
-    the export has none) and a start after it in the ring's zone, which the same check takes. Typed back, that start
-    is accepted; the reading's own time, or a second later in a DST gap, is not.
+    WP-O items 17, 19 and 20: disaster-restore.md says to start just after the newest Oura reading, so the refusal names
+    it (the value the check compares against, the newest of both tables, to the second, local time without an offset:
+    the export has none) and a start after it in the ring's zone, which the same check takes. Typed back, that start is
+    accepted; the reading's own time, or a second later in a DST gap, is not.
     """
     ring_id = registered()
     if berlin_from is not None:

@@ -1,100 +1,37 @@
-# The iPhone app's first build on the Mac
+# The iPhone app's first build on the Mac (developer notes)
+
+> **Project research, done once. Owners skip this.** The owner's steps for the app (Xcode, the team and
+> the bundle id, the first install, updates) are step 4 of [setup.md](../setup.md). Read its box
+> ["Keep the app, its team and its bundle id"](../setup.md#keep-the-app-its-team-and-its-bundle-id)
+> before any build goes on the phone: the first install fixes the team and the bundle id for good.
 
 The iPhone app (`ios/`) was written and tested on Linux. Its Apple-only parts (the SwiftUI
-screens, the app delegate, Bluetooth, Keychain) have never been compiled. One script on the
+screens, the app delegate, Bluetooth, Keychain) were first compiled on the Mac. One script on the
 Mac builds and tests everything, then writes a short, redacted summary to send back. One run
 should surface every problem at once.
 
-## Keep the app, its team and its bundle id
-
-> [!CAUTION]
-> **After the switch-over (reset day, once this app has put its key on the ring), the app's
-> data cannot be rebuilt yet.** The ring's entry, its sync position and its key live only in
-> the app's data and Keychain on this iPhone. If they are lost, the app cannot sync this ring
-> again: **Start** stops at its first step with "This ring is registered on your server, not
-> authorised for a new pairing.", while the ring's memory fills up and overwrites its oldest
-> data. A way to take the ring over again is planned (WP-R), but it does not exist yet.
->
-> Until it does, **never**:
->
-> - **delete the app** from the iPhone (and so never reinstall it);
-> - **change the team or the bundle id** in `ios/Local.xcconfig`. Both are fixed from the
->   first install on the phone: iOS ties the app's data and Keychain to them. With another
->   bundle id, Xcode installs a second, empty app beside it. With another team and the same
->   bundle id, iOS refuses the install ("the application-identifier entitlement does not
->   match that of the installed application") and Xcode offers to delete the app and
->   install again: **do not accept**;
-> - **restore the iPhone from a backup or move to a new iPhone** and expect the app to carry
->   on: its ring data is left out of backups;
-> - **tap Forget This Device for the ring** in iOS Settings > Bluetooth: the phone loses its
->   bond with a ring that already holds the key, and this build cannot pair it again;
-> - **reset the iPhone's settings or erase it:** Settings > General > Transfer or Reset iPhone >
->   Reset > **Reset All Settings** or **Reset Network Settings**, and Transfer or Reset iPhone >
->   **Erase All Content and Settings**. Each of them drops the phone's Bluetooth pairings, as
->   Forget This Device does, so the phone loses the ring in the same way. **Never try any of them
->   on this phone** to see whether the pairing survives: if it does not, there is no way back;
-> - **run `cli ring end-ownership`** for the ring: an ended ring cannot be authorised again;
-> - **give the Oura app Bluetooth access again** (Settings > Privacy & Security > Bluetooth >
->   **Oura** stays off; on a new install of the Oura app, tap **Don't Allow**): with it, the Oura
->   app could replace the ring's key with its own.
->
-> Also don't force-quit the app (swipe it away in the app switcher): that does not lock you out, but
-> iOS stops waking it for the ring, so it stops syncing until you open it again.
->
-> **What to do instead:** install every new build *over* the app, from Xcode (Run) with the
-> same team and bundle id. An update keeps the app's data and Keychain; so does the yearly
-> renewal in section 1. If something seems to call for one of the steps above, stop and ask.
-
 ## 1. One-time setup
+
+Set up the Mac as in step 4 of [setup.md](../setup.md) (Xcode, XcodeGen, the paid team and
+`ios/Local.xcconfig`, Developer Mode). For development, also:
 
 - **Xcode 16.0 or later.** Both packages declare `swift-tools-version:6.0`, which Xcode 16
   introduced. The app targets iOS 17.0, which Xcode 15 already supports. The newest Xcode you
-  have is best, because the code was developed with Swift 6.4. Open Xcode once to accept the
-  licence. If `xcode-select -p` does not point into `Xcode.app`, run
-  `sudo xcode-select -s /Applications/Xcode.app`.
+  have is best, because the code was developed with Swift 6.4.
 - **An iOS simulator runtime:** Xcode > Settings > Components, or
   `xcodebuild -downloadPlatform iOS`.
 - **macOS 15 or later**, if you can. On macOS 14 the wizard's simulation tests skip, because
   they need `TaskExecutor`. The summary lists every skipped test.
-- **XcodeGen:** `brew install xcodegen`. It writes `ios/OuraRing.xcodeproj` from
-  `ios/project.yml`. The generated project is not committed.
-- **For the iPhone build only: a paid team and the app's bundle id.**
-  - **A paid Apple Developer Program team.** A free Personal Team's profile lasts 7 days.
-    After that iOS no longer starts the app, not even in the background, so the syncs stop
-    without a warning. Never use a Personal Team for this app, not even once: a bundle id
-    once registered to a Personal Team may then be refused to every other team.
-  - Create `ios/Local.xcconfig` with two lines (these values are placeholders):
-
-        DEVELOPMENT_TEAM = ABCDE12345
-        CRACKED_OURA_BUNDLE_ID = com.example.ring
-
-    `DEVELOPMENT_TEAM` is your paid team's id, from Xcode > Settings > Accounts > your team,
-    or from developer.apple.com > Membership details. `CRACKED_OURA_BUNDLE_ID` is the live
-    app's bundle id, the one you were given. The repository's neutral id,
-    `org.crackedoura.ring`, is for the simulator only: a build for an iPhone refuses it, as
-    it would install a second app. The app's test bundle gets the same id plus `.tests`, and
-    the J test build ([ring-device-tests.md](ring-device-tests.md)) plus `.jtest`.
-    (Before that refusal, Xcode's Run may already have registered `org.crackedoura.ring` as
-    an App ID in your team. That is harmless: nothing is installed.)
-  - **Settle both before the first install on the phone, then never change them** (see
-    "Keep the app, its team and its bundle id" above). Keep both values in your password
-    manager as well: this gitignored file is their only other copy, and a new Mac or a fresh
-    clone needs exactly these two.
-  - The file is gitignored. The script never prints either value, and the summary removes
-    them. Xcode reads the file through `ios/Signing.xcconfig`, so `xcodegen generate` keeps
-    the team and the bundle id. Do not choose a team in Xcode's Signing & Capabilities; the
-    next `xcodegen generate` drops that choice anyway.
+- **XcodeGen** writes `ios/OuraRing.xcodeproj` from `ios/project.yml`. The generated project is
+  not committed.
+- **About `ios/Local.xcconfig`** (setup.md step 4.2): the app's test bundle gets the live bundle id
+  plus `.tests`, and the J test build ([ring-device-tests.md](ring-device-tests.md)) plus `.jtest`.
+  (Before the refusal of the neutral id `org.crackedoura.ring` on an iPhone, Xcode's Run may already
+  have registered it as an App ID in your team. That is harmless: nothing is installed.) The script
+  never prints either value, and the summary removes them.
   - If you made `ios/Local.env` earlier, move its team into `ios/Local.xcconfig` (in the
-    form above: no `export`, no quotes), then delete `ios/Local.env`. Xcode does not read
-    it, and the script says so while it holds a team that `ios/Local.xcconfig` lacks.
-  - Sign Xcode in with the Apple ID of that team (Xcode > Settings > Accounts).
-  - **Once a year:** the paid team's development profile, and the membership itself, last a
-    year. Before the profile runs out, connect the iPhone, open the project in Xcode, pick
-    the scheme **OuraRing** and your iPhone, and press Run. Xcode renews the profile and
-    installs the new build over the app, which keeps its data. If the profile has already
-    run out, the app does not start until you do this. Never delete the app to fix a
-    profile. Note the date of the first install on the phone, and set a reminder for a month
-    before a year has passed.
+    form of setup.md step 4.2: no `export`, no quotes), then delete `ios/Local.env`. Xcode does not
+    read it, and the script says so while it holds a team that `ios/Local.xcconfig` lacks.
 - **Optional: the backend's Python, for 5 cross-check tests.** Without it, these tests skip:
   1 in RingCore, `CodecWireCrossCheckTests` (1), and 4 in the app, `UploadWireCrossCheckTests`
   (1), `ServerContractCrossCheckTests` (1) and `BundleCLICrossCheckTests` (2). The summary
@@ -133,7 +70,7 @@ directory.
 | xcode-sim-release | Builds the `OuraRing` scheme in Release for the iOS Simulator: the app as it ships, without the fakes |
 | xcode-sim-fakes | Builds the `OuraRing (scripted fakes)` scheme in Debug for the iOS Simulator |
 | xcode-sim-tests | `build-for-testing`: compiles the app's test bundle for the simulator |
-| xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/ring-device-tests.md |
+| xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/dev/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
 | xcode-device-jtest (`--device`) | The same for the `OuraRing (J test)` scheme: the J build as it goes on the phone, with the bundle id plus `.jtest`, which it registers with your team. Installs nothing. |
 | sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
@@ -250,44 +187,35 @@ neither is a difference to report.
 Report the number of the first page that differs, and what you saw there: its text, its
 buttons, or a crash.
 
-## 4. Installing on the iPhone
+## 4. The scripted fakes on the iPhone
 
-> **Do not pair the real ring yet.** In the live build, do not tap **Start** on the Ring tab
-> and do not import a pairing bundle. Leave the ring with the Oura app as it is. The device
-> tests have their own plan, [ring-device-tests.md](ring-device-tests.md); they never pair. The
-> first real pairing is the reset day of [ring-live-setup.md](ring-live-setup.md).
+> **Do not pair the real ring from here.** In the live build, do not tap **Start** on the Ring tab
+> and do not import a pairing bundle as part of these checks. The device tests have their own plan,
+> [ring-device-tests.md](ring-device-tests.md); they never pair. The real pairing is step 6 of
+> [setup.md](../setup.md).
 
-Read "Keep the app, its team and its bundle id" at the top first: the first install fixes
-the team and the bundle id for good.
+The scripted fakes are the same app as the live one, with the same team and bundle id. If they are
+the first build on the phone, they are the app's first install: read "Keep the app, its team and its
+bundle id" in [setup.md](../setup.md#keep-the-app-its-team-and-its-bundle-id) first.
 
-1. Connect the iPhone to the Mac, tap **Trust**, and open Xcode once with the iPhone
-   connected. Then, on the iPhone, turn on Settings > Privacy & Security > Developer Mode (the
-   switch appears only after that) and restart when asked.
-2. Check `ios/Local.xcconfig` (section 1): your paid team and the live bundle id. Then open
-   `ios/OuraRing.xcodeproj` in Xcode and pick your iPhone as the run destination. Target
-   **OuraRing** > Signing & Capabilities shows that team and bundle id; do not change them
-   there. If it offers **Register Device**, press it: a team's profile only covers the
-   devices registered to it.
-3. Run `ios/scripts/mac-check.sh --device`. The steps `xcode-device` and `xcode-device-jtest`
-   should pass. The second signs the J test build for an iPhone, so it registers the bundle id
-   plus `.jtest` with your team; it installs nothing. If either reports "no devices" or "No
-   profiles", step 2 has not registered the iPhone yet. (A run with `--sim-run --sim-test
-   --device` has 14 steps.)
-4. Pick the scheme **OuraRing (scripted fakes)** and your iPhone, then press Run. If iOS says
+1. Do steps 4.3 and 4.4 of [setup.md](../setup.md): Developer Mode, the registered iPhone, and
+   `ios/scripts/mac-check.sh --device`. The steps `xcode-device` and `xcode-device-jtest` should
+   pass. The second signs the J test build for an iPhone, so it registers the bundle id plus
+   `.jtest` with your team; it installs nothing. (A run with `--sim-run --sim-test --device` has 14
+   steps.)
+2. Pick the scheme **OuraRing (scripted fakes)** and your iPhone, then press Run. If iOS says
    "Untrusted Developer", go to Settings > General > VPN & Device Management, open your
    developer app entry and tap **Trust**. Then go through section 3 on the phone. As in the
    Simulator, only Xcode's Run starts the fakes; the home-screen icon starts the live app.
-   This is the app's first install: from here on its team and bundle id stay as they are, and
-   every build goes over this app (the box at the top).
-5. Pick the scheme **OuraRing** (the live app) and press Run. The Status tab should say "No
-   server is set up on this phone. Import a pairing bundle on the Server screen."
+   From the first install on, the app's team and bundle id stay as they are, and every build goes
+   over this app.
+3. The live app is step 4.5 of [setup.md](../setup.md).
    - **Bluetooth permission:** the live app asks for it on the wizard's page P5, "Ready for
-     reset day. …", before the reset, together with the notifications. Nothing in this step
-     reaches P5, so no Bluetooth prompt should appear now. If one appears anyway, report it
-     and tap **Allow**. At P5, tap **Allow** for both
-     ([ring-live-setup.md](ring-live-setup.md), "Reset day"). If you ever tap **Don't Allow**,
-     turn it on before reset day in Settings > Privacy & Security > Bluetooth > **Ring Sync**:
-     the wizard finds a refusal only at R5, after the ring has been reset.
+     reset day. …", before the reset, together with the notifications. Nothing before P5 asks,
+     so no Bluetooth prompt should appear earlier. If one appears anyway, report it and tap
+     **Allow**. At P5, tap **Allow** for both ([setup.md](../setup.md) step 6.3). If you ever tap
+     **Don't Allow**, turn it on before reset day in Settings > Privacy & Security > Bluetooth >
+     **Ring Sync**: the wizard finds a refusal only at R5, after the ring has been reset.
    - The text of that prompt is "Reads your ring's recorded data.". The J test build asks
      with its own text, and the device tests answer **Allow** there too.
 
