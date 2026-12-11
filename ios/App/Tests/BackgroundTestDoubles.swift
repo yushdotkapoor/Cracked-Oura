@@ -281,6 +281,8 @@ final class OkSession: RingSession, @unchecked Sendable {
         }
         return .ok
     }
+
+    func finishSoon() -> Bool { false }
 }
 
 struct TestZone: TimeZoneProvider {

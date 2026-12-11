@@ -533,6 +533,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
                 sink.sealed(batchId: id)
                 return .ok
             }
+            func finishSoon() -> Bool { false }
         }
         let w = try W()
         try w.addRing("RINGA")
@@ -614,6 +615,33 @@ final class BackgroundCoordinatorTests: XCTestCase {
         session.release()
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin 1", "end 1", "retry RINGA"])
+    }
+
+    /// WP-D2 review: an expiry after this task's session returned, here during the upload, asks no session to
+    /// finish (the ring's engine, shared with the wizard and other tasks, may run another one). The task is ended
+    /// once, and not again when the upload returns.
+    func testAnExpiryAfterTheSessionAsksNoSessionToFinish() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let order = CallList()
+        let calls = await FakeTaskCalls(order: order)
+        let upload = HeldUpload()
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
+            sessions: { _ in OrderedSession(order: order) },
+            runTime: { onExpiry in await RunTime.begin(calls, onExpiry: onExpiry) },
+            retryPending: { serial in order.add("retry \(serial)") },
+            upload: { order.add("upload"); await upload.run() }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await waitUntil("the upload to run") { upload.isHeld }
+        await calls.expire()
+        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1"], "no finishSoon")
+        XCTAssertEqual(w.log.lines.filter { $0.contains("expiry") }, ["[background] expiry: no session was running"])
+        upload.release()
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1"], "no second end")
     }
 
     func testStartRegistersOneObserver() async throws {
@@ -713,6 +741,12 @@ final class OrderedSession: RingSession, @unchecked Sendable {
         order.add("session \(serial)")
         return outcome
     }
+
+    /// True, as the ring's shared engine answers while another session of it runs.
+    func finishSoon() -> Bool {
+        order.add("finishSoon")
+        return true
+    }
 }
 
 /// The first call holds until `release()` (in flight, not registered with the gate); later calls are
@@ -746,5 +780,33 @@ final class HoldFirstSession: RingSession, @unchecked Sendable {
             lock.withLock { held = continuation }
         }
         return .ok
+    }
+}
+
+/// An upload pass that holds until `release()`.
+final class HeldUpload: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    var isHeld: Bool { lock.withLock { held != nil } }
+
+    func run() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let go: Bool = lock.withLock {
+                if !released { held = continuation }
+                return released
+            }
+            if go { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
+            released = true
+            defer { held = nil }
+            return held
+        }
+        waiting?.resume()
     }
 }

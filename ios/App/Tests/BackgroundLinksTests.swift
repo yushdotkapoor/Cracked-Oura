@@ -24,6 +24,8 @@ final class BackgroundLinksTests: XCTestCase {
             await transport.disconnect()
             return .ok
         }
+
+        func finishSoon() -> Bool { false }
     }
 
     private struct Setup {

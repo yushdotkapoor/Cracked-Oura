@@ -144,14 +144,19 @@ final class DrainOracleTests: XCTestCase {
         w.ring.logsClock = { $0 % 2 == 1 }
         w.ring.add(500)
         var tallies: [String] = []
+        var ends: [SessionEnd?] = []
         for _ in 0 ..< 6 {
             let start = w.now
             w.ring.add(125)
             let t = sessionTally(w)
             tallies.append("\(t.sealed) \(t.rebases) \(t.anchor ? "A" : "-")")
+            ends.append(w.lastEnd)
             w.pass(start + 3 * hour - w.now)
         }
-        XCTAssertEqual(tallies, ["626 0 A", "125 0 A", "126 0 A", "125 0 A", "126 0 A", "125 0 A"])
+        // The even sessions' own 0x42 is not logged: with the ring known to log the clock, each ends with no anchor
+        // (WP-D2 rulings R3, where session 2 sets `own_clock_missed`, and R3b').
+        XCTAssertEqual(tallies, ["626 0 A", "125 0 -", "126 0 A", "125 0 -", "126 0 A", "125 0 -"])
+        XCTAssertEqual(ends, [.caughtUp, .stoppedShort, .caughtUp, .stoppedShort, .caughtUp, .stoppedShort])
     }
 
     /// Amendment 14 G-2 (H8): a rebased session followed by an empty fetch does not re-deliver its records.

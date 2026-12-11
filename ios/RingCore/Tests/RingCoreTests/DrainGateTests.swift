@@ -455,11 +455,15 @@ final class DrainGateTests: XCTestCase {
         return entered
     }
 
-    /// Starts a background session; the box gets its outcome.
-    private func start(_ w: DrainWorld) -> ResultBox<SessionOutcome> {
+    /// Starts a background session; the box gets its outcome, and `end` how it ended.
+    private func start(_ w: DrainWorld, end: ResultBox<SessionEnd>? = nil) -> ResultBox<SessionOutcome> {
         let engine = w.engine, serial = w.serial
         let outcome = ResultBox<SessionOutcome>()
-        w.sim.spawn { outcome.set(await engine.runSession(serial: serial)) }
+        w.sim.spawn {
+            let ended = await engine.runSessionEnded(serial: serial)
+            end?.set(ended.end)
+            outcome.set(ended.outcome)
+        }
         return outcome
     }
 
@@ -476,9 +480,11 @@ final class DrainGateTests: XCTestCase {
             w.ring.fetchMode = { _, _ in .slow(ms: 200) }
             let engine = w.engine, serial = w.serial, gate = w.gate, clock = w.sim.clock
             let outcome = ResultBox<SessionOutcome>()
-            let ended = ResultBox<UInt64>()
+            let ended = ResultBox<UInt64>(), end = ResultBox<SessionEnd>()
             w.sim.spawn {
-                outcome.set(await engine.runSession(serial: serial))
+                let result = await engine.runSessionEnded(serial: serial)
+                end.set(result.end)
+                outcome.set(result.outcome)
                 ended.set(clock.nowMs())
             }
             // Each fetch has its own FLUSH first: one more FLUSH than fetches means a FLUSH is in flight.
@@ -505,6 +511,7 @@ final class DrainGateTests: XCTestCase {
             let label = askInFlush ? "asked in a FLUSH" : "asked in a fetch"
             let fetches = w.ring.fetchStarts.count
             XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(end.value, .yield, label)
             XCTAssertEqual(fetches, fetchesAtAsk, "no fetch is written after the ask; " + label)
             XCTAssertEqual(flushes(), flushesAtAsk, "no FLUSH starts after the ask; " + label)
             XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
@@ -547,12 +554,14 @@ final class DrainGateTests: XCTestCase {
             w.ring.add(50)
             if phase == "PREP, battery silent" { w.ring.batteryMode = .silence }
             let before = TableState(w.ringState)
-            let outcome = start(w)
+            let end = ResultBox<SessionEnd>()
+            let outcome = start(w, end: end)
             step(w) { w.ring.events.contains(duringAuth ? auth : battery) }   // its reply comes 20 ms later
             XCTAssertEqual(w.ring.clockCommands, duringAuth ? 0 : 1, label)
             let entered = ask(w)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(end.value, .yield, label)
             XCTAssertFalse(w.ring.events.contains(flush), "no FLUSH; " + label)
             XCTAssertEqual(w.ring.fetchStarts, [], "no fetch; " + label)
             XCTAssertEqual(w.ring.clockCommands, duringAuth ? 0 : 1, label)
@@ -589,11 +598,13 @@ final class DrainGateTests: XCTestCase {
             let mode = c.mode
             w.ring.fetchMode = { _, _ in mode }
             let before = TableState(w.ringState)
-            let outcome = start(w)
+            let end = ResultBox<SessionEnd>()
+            let outcome = start(w, end: end)
             step(w) { w.ring.fetchStarts.count == c.fetches.count }
             let entered = ask(w)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertEqual(outcome.value, .ok, c.row)
+            XCTAssertEqual(end.value, .yield, c.row)
             XCTAssertEqual(w.ring.fetchStarts, c.fetches, "no fetch after the ask; " + c.row)
             XCTAssertEqual(w.log.count(containing: c.skipped), 0, "the row's action is not performed; " + c.row)
             XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, c.row)
@@ -632,11 +643,13 @@ final class DrainGateTests: XCTestCase {
             w.setRing { $0.replaying = replaying }
             w.noteSealed()
             let before = TableState(w.ringState), fetchesBefore = w.ring.fetchStarts.count, sealedBefore = w.batches().count
-            let outcome = start(w)
+            let end = ResultBox<SessionEnd>()
+            let outcome = start(w, end: end)
             step(w) { w.ring.fetchStarts.count == fetchesBefore + 1 }
             let entered = ask(w)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertEqual(outcome.value, .ok, label)
+            XCTAssertEqual(end.value, .yield, label)
             XCTAssertEqual(w.ring.fetchStarts.count, fetchesBefore + 1, "no fetch after the ask; " + label)
             XCTAssertEqual(w.log.count(containing: "drain: rebase"), 0, "no REBASE; " + label)
             XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, label)
@@ -687,7 +700,8 @@ final class DrainGateTests: XCTestCase {
         w.ring.logsClock = { _ in false }
         XCTAssertFalse(w.ringState.replaying)
         let fetchesBefore = w.ring.fetchStarts.count, sealedBefore = w.batches().count
-        let outcome = start(w)
+        let end = ResultBox<SessionEnd>()
+        let outcome = start(w, end: end)
         step(w) { w.ring.fetchStarts.count == fetchesBefore + 2 }
         XCTAssertEqual(w.ring.fetchStarts.last, 0, "the REBASE's re-read")
         XCTAssertEqual(w.log.count(containing: "drain: rebase: own clock record missing"), 1)
@@ -695,6 +709,7 @@ final class DrainGateTests: XCTestCase {
         _ = ask(w)
         w.sim.runUntil(ms: w.now + 3_600_000)
         XCTAssertEqual(outcome.value, .ok)
+        XCTAssertEqual(end.value, .yield)
         XCTAssertEqual(w.ring.fetchStarts.count, fetchesBefore + 2, "no fetch after the ask")
         XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1)
         XCTAssertTrue(w.ringState.replaying, "a yielding FINAL never clears replaying")
@@ -786,11 +801,13 @@ final class DrainGateTests: XCTestCase {
                 ring.fetchMode = { n, _ in n == 1 ? .normal : .ff }   // ff at every back-off after the accepted fetch
             }
             let fetchesAtAsk = row == "repeat" ? 1 : 4
-            let outcome = start(w)
+            let end = ResultBox<SessionEnd>()
+            let outcome = start(w, end: end)
             step(w) { ring.fetchStarts.count == fetchesAtAsk }
             let entered = ask(w)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertEqual(outcome.value, .ok, row)
+            XCTAssertEqual(end.value, .yield, row)
             XCTAssertEqual(ring.fetchStarts.count, fetchesAtAsk, "no fetch after the ask; " + row)
             XCTAssertEqual(w.log.count(containing: "fetching again"), 0, row)
             XCTAssertEqual(w.log.count(containing: "fetching the marker's record again"), 0, row)

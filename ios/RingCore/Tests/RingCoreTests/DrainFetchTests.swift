@@ -151,7 +151,8 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// A bad envelope is damage. A jump of more than 180 days is not (WP-D): the fetch is repeated once at the
-    /// same start, and what the repeat skips too is left out (DrainFarFutureTests has the rest).
+    /// same start, and what the repeat skips too is left out (DrainFarFutureTests has the rest). A later start that
+    /// skips only what was left out is not repeated (WP-D2 ruling R4).
     func testABadEnvelopeIsDamageAndA180DayJumpIsSkipped() {
         let w = DrainWorld()
         w.ring.add(3)
@@ -163,10 +164,12 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(v.session(), .ok)
         XCTAssertEqual(v.ringState.damagedStreak, 0)
         let c = v.ringState.cursorMs
-        XCTAssertEqual(v.ring.fetchStarts, [0, 0, c, c], "each fetch with the jump is repeated once")
+        // The second start skips only what both reads at 0 skipped, left out for good: a third read learns nothing.
+        XCTAssertEqual(v.ring.fetchStarts, [0, 0, c], "the first start's fetch is repeated once, not the second")
         // A genuine idle gap of more than 180 days loses the first envelope after it (an accepted cost of the WP-D
         // review): here the record that jumped and the own 0x42, a delta from it in the same envelope.
         XCTAssertEqual(v.log.count(containing: "fetch: 2 skipped, more than 180 days above the records before"), 2)
+        XCTAssertEqual(v.log.count(containing: "fetching again"), 1)
         XCTAssertEqual(v.sealedRecords().map { SimRing.uid(ofBody: $0.body) }, [1])
     }
 
@@ -399,6 +402,7 @@ final class DrainFetchTests: XCTestCase {
         w.ring.logsClock = { _ in false }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(w.ring.fetchStarts, [0])
+        XCTAssertEqual(w.lastEnd, .stoppedShort, "WP-D2 ruling R5: one ff from a ring with no marker is no top")
         XCTAssertEqual(w.batches().count, 1)
         XCTAssertTrue(w.batches()[0].isFinal)
         XCTAssertNil(w.batches()[0].anchor)

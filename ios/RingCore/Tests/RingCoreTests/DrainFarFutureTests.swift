@@ -761,6 +761,7 @@ final class DrainFarFutureTests: XCTestCase {
             XCTAssertTrue(w.ringState.replaying, label)
             XCTAssertEqual(w.log.count(containing: "not delivered again"), 1, label)
             XCTAssertEqual(Self.anchors(w), [], label)
+            XCTAssertEqual(w.lastEnd, .stoppedShort, label)
             ring.fetchMode = { _, _ in .normal }
             w.pass(Self.hour)
             XCTAssertEqual(w.session(), .ok, label)
@@ -1192,6 +1193,7 @@ final class DrainFarFutureTests: XCTestCase {
         XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1)
         XCTAssertEqual(w.ringState.cursorMs, markerMs)
         XCTAssertTrue(w.ringState.replaying, "not at the top")
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
         w.upload()
         ring.fetchMode = { _, _ in .normal }
         w.pass(Self.hour)
@@ -1237,7 +1239,7 @@ final class DrainFarFutureTests: XCTestCase {
     /// Runs `count` sessions an hour apart, adding `adding` records before each (before the first too when
     /// `addFirst`): per session the outcome, the fetch count, `ff_at_top` after it, and the FINAL anchor.
     private static func sessions(_ w: DrainWorld, _ count: Int, adding: Int, addFirst: Bool = false)
-        -> [(outcome: SessionOutcome, fetches: Int, ffAtTop: Bool, anchor: UInt64?)] {
+        -> [(outcome: SessionOutcome, fetches: Int, ffAtTop: Bool, anchor: UInt64?, end: SessionEnd?)] {
         (1 ... count).map { n in
             if n > 1 || addFirst {
                 w.pass(Self.hour)
@@ -1247,7 +1249,7 @@ final class DrainFarFutureTests: XCTestCase {
             let outcome = w.session()
             w.upload()
             let anchor = (w.batches().last?.anchor?["ring_ms"] as? NSNumber)?.uint64Value
-            return (outcome, w.ring.fetchStarts.count - before, w.ringState.ffAtTop, anchor)
+            return (outcome, w.ring.fetchStarts.count - before, w.ringState.ffAtTop, anchor, w.lastEnd)
         }
     }
 
@@ -1268,6 +1270,7 @@ final class DrainFarFutureTests: XCTestCase {
                 XCTAssertEqual(runs.map(\.outcome), Array(repeating: .ok, count: 6), label)
                 XCTAssertTrue(runs[0].ffAtTop, label)
                 XCTAssertTrue(runs.allSatisfy { $0.anchor != nil }, "\(label): \(runs.map(\.anchor))")
+                XCTAssertEqual(runs.map(\.end), Array(repeating: .caughtUp, count: 6), label)
                 // Flat: never more than the session before after the first, and equal from the third (the second
                 // also reads the own 0x42 records the first left within 1 s of its top; base WP-D does the same).
                 let fetches = runs.map(\.fetches)
@@ -1370,6 +1373,7 @@ final class DrainFarFutureTests: XCTestCase {
             ring.fetchMode = Self.storedFar(ring, bad, at: ring.store.count, repeatFetch: 2, [victim: 200 * 86_400_000])
             XCTAssertEqual(w.session(), .ok, "\(order)")
             XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, "\(order)")
+            XCTAssertEqual(w.lastEnd, .caughtUp, "the session reads on past the cut; \(order)")
             w.upload()
             for _ in 0 ..< 3 {
                 w.pass(Self.hour)
@@ -1401,6 +1405,7 @@ final class DrainFarFutureTests: XCTestCase {
             w.pass(Self.hour)
             XCTAssertEqual(w.session(), .ok, "\(order)")
             XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, "\(order)")
+            XCTAssertEqual(w.lastEnd, .stoppedShort, "\(order)")
             w.upload()
             for _ in 0 ..< 3 {
                 w.pass(Self.hour)

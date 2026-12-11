@@ -73,9 +73,9 @@ final class DrainTailTests: XCTestCase {
         XCTAssertNotNil(w.batches().last!.anchor)
     }
 
-    /// `bytes_left` above 0, or 32 records in a fetch, is no tail: such a ring runs to the pass cap as before.
+    /// `bytes_left` above 0, or 32 records past the marker, is no tail: such a ring runs to the pass cap as before.
     func testATailNeedsBytesLeft0AndFewerThan32Records() {
-        for (per, mode) in [(4, SimRing.FetchMode.bytesLeft(16)), (31, .normal)] {
+        for (per, mode) in [(4, SimRing.FetchMode.bytesLeft(16)), (32, .normal)] {
             let label = "per \(per), \(mode)"
             let w = DrainWorld()
             w.ring.add(10)
@@ -224,6 +224,8 @@ final class DrainTailTests: XCTestCase {
             XCTAssertNil(w.batches().last!.anchor, label)
             XCTAssertEqual(finalLines(w), ["drain: final: replay no, replaying off, confirmation none, anchor none (the last fetch gives none)"],
                            label)
+            // WP-D2 ruling R2: the second fetch, from the marker, brings nothing but says bytes are left: no top.
+            XCTAssertEqual(w.lastEnd, capped == 2 ? .stoppedShort : .caughtUp, label)
         }
     }
 
@@ -287,5 +289,236 @@ final class DrainTailTests: XCTestCase {
                           label)
             XCTAssertEqual(Set(w.neverUploaded.map(\.uid)), [s.uid, x2.uid], label)
         }
+    }
+
+    // MARK: Review round 1: rulings R1 to R4, and the rule T conditions no test held
+
+    /// An answer delivering `records`, with `bytes_left` 0.
+    private func answer(_ ring: SimRing, _ records: [SimRing.Stored]) -> SimRing.FetchMode {
+        let n = records.count
+        return .notifications(SimRing.chunks(records, size: ring.chunkBytes)
+                              + [[0x2f, 0x0a, 0x42, UInt8(n & 0xff), UInt8(n >> 8), 100, 0, 0, 0, 0, 0x00, 0x00]])
+    }
+
+    /// Ruling R1 (seeds 484 and 1922): with `fetch_back_ms` at 1000 every fetch also brings a second of ring time
+    /// below the marker. Counted, those replays took every tail fetch to 32 records or more and the session to the
+    /// pass limit; only the records past the marker count.
+    func testATailClosesWithFetchBackAt1000() {
+        let w = DrainWorld()
+        w.ring.add(30, step: 10)   // all within a second below the marker
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000 }
+        w.pass(hour)
+        w.ring.tailPerFlush = 9
+        let before = w.ring.fetchStarts.count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts.count - before, 3, "two tail fetches, the closing one")
+        let fetches = Array(fetchLines(w).suffix(3))
+        XCTAssertTrue(fetches.allSatisfy { $0.contains("back 1000,") }, "\(fetches)")
+        XCTAssertTrue(fetches[0].contains("records 41, new 10,"), "the second below the marker: \(fetches)")
+        XCTAssertTrue(fetches[2].contains("records 59, new 0,"), "every tail record so far is in the window: \(fetches)")
+        XCTAssertEqual(w.log.count(containing: "drain: tail: 9 new left for the next session"), 1)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.count, 9)
+    }
+
+    /// Ruling R2: a fetch the ring capped (`bytes_left` above 0) whose window ends at the marker brings nothing new
+    /// but is no top: stopped short, `replaying` kept, no anchor. The 6-hour rule reads on.
+    func testACappedFetchEndingAtTheMarkerIsNoTop() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(20, step: 10)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000; $0.replaying = true }
+        ring.perFetch = 20
+        ring.add(5, step: 10)
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        let fetch = fetchLines(w).last!
+        XCTAssertTrue(fetch.contains("back 1000, result 00, n 20, left 80, envelopes 1, records 20, new 0,"), fetch)
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        XCTAssertTrue(w.ringState.replaying)
+        XCTAssertEqual(finalLines(w).last, "drain: final: replay yes, replaying kept, confirmation none, anchor none (nothing accepted)")
+        w.pass(6 * hour)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "rebase: nothing for 6 hours"), 1)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Rulings R3 and R3b' (the review's P7): rule T leaves records above the marker. After a counter restart the
+    /// next session accepts them first, which keeps FRESH's own-clock rebase from running. It then anchored an old
+    /// boot's ring_ms ahead of the counter and ended caught up with the new boot unread. Now it ends stopped short
+    /// with no anchor, and so does every session whose own 0x42 is not delivered while `own_clock_missed` is set:
+    /// the one an hour later reads nothing new either. The 6-hour rule's rebase reads the new boot and its own 0x42.
+    func testACounterRestartAfterARuleTSessionIsNotCaughtUp() {
+        let w = DrainWorld()
+        let ring = w.ring   // filter order, logs every clock command
+        ring.add(20)
+        ring.tailPerFlush = 4
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        XCTAssertTrue(w.ringState.clockRecordKnown)
+        w.upload()
+        ring.tailPerFlush = 0
+        w.pass(hour)
+        ring.reboot()
+        ring.add(3)
+        let anchors = w.batches().compactMap(\.anchor).count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(fetchLines(w).suffix(2).map { $0.contains("records 5, new 4,") || $0.contains("records 1, new 0,") }), [true, true],
+                       "the rule T leftovers, then nothing: \(fetchLines(w).suffix(2))")
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors, "no anchor on an old boot's ring_ms")
+        XCTAssertTrue(w.ringState.ownClockMissed)
+        XCTAssertEqual(w.log.count(containing: "own clock record missed: no anchor, stopped below the top"), 1)
+        w.upload()
+        let newBoot = ring.store.filter { $0.ringMs < 10_000 && w.serverUids[$0.uid] == nil }
+        XCTAssertEqual(newBoot.count, 4, "three records and the own 0x42, below the cursor")
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.lastEnd, .stoppedShort, "its own 0x42 lies below the cursor too")
+        XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors)
+        w.upload()
+        XCTAssertEqual(newBoot.filter { w.serverUids[$0.uid] == nil }.count, 4, "not read an hour later")
+        w.pass(6 * hour)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "rebase: nothing for 6 hours"), 1)
+        XCTAssertEqual(w.lastEnd, .caughtUp, "the re-read delivers the own 0x42")
+        XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors, "none from a replay")
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors + 1)
+    }
+
+    /// Ruling R4 (the review's F4): a record stored 200 days ahead. In sorted order every fetch from the marker
+    /// skipped it: each was repeated and none was a tail fetch, so every session ran 400 fetches to the pass limit.
+    /// Now what both reads of a repeat skipped is left out for the rest of the session: no repeat for it again, and
+    /// rule T ignores it. Filter and storage order deliver it before the marker, a replay.
+    func testAStoredFarFutureRecordDoesNotHoldOffRuleT() {
+        for order in [SimRing.Order.sorted, .filter, .storageOrder] {
+            let label = "\(order)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.order = order
+            ring.add(20)
+            let far = ring.addStored(ringMs: ring.store.last!.ringMs + 200 * day)
+            ring.tailPerFlush = 4
+            var fetches: [Int] = []
+            for _ in 0 ..< 2 {
+                let before = ring.fetchStarts.count
+                XCTAssertEqual(w.session(), .ok, label)
+                XCTAssertEqual(w.lastEnd, .caughtUp, label)
+                fetches.append(ring.fetchStarts.count - before)
+                w.upload()
+                w.pass(hour)
+            }
+            XCTAssertEqual(fetches, order == .sorted ? [5, 5] : [5, 3], label)
+            XCTAssertEqual(w.log.count(containing: "drain: tail: 4 new left"), 2, label)
+            XCTAssertEqual(w.neverUploaded.filter { $0.uid != far.uid }.count, 4, "the closing fetch's tail; " + label)
+        }
+    }
+
+    /// Rule T counts tail fetches in a row (the review's mutant T6): a fetch that is none, here one that says bytes
+    /// are left, ends the row, and three more are needed.
+    func testAFetchThatIsNoTailFetchEndsTheRow() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        w.ring.tailPerFlush = 4
+        w.ring.fetchMode = { k, _ in k == 4 ? .bytesLeft(16) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts.count, 7, "the backlog, two tail fetches, one that says bytes are left, three tail fetches")
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+    }
+
+    /// Rule T and a skip (the review's mutant T3): a record stored 200 days ahead appears past the marker at the
+    /// third tail fetch, which is repeated and so ends the row. The repeat skips it too and leaves it out, but is no
+    /// tail fetch: rule T ignores only what an earlier fetch left out.
+    func testARepeatThatSkipsIsNoTailFetch() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.add(10)
+        ring.tailPerFlush = 4
+        let day = self.day
+        var far: SimRing.Stored?
+        ring.fetchMode = { k, _ in
+            if k == 4 { far = ring.addStored(ringMs: ring.store.last!.ringMs + 200 * day) }
+            return .normal
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts.count, 8, "the backlog, two tail fetches, the skip and its repeat, three tail fetches")
+        XCTAssertEqual(w.log.count(containing: "fetching again"), 1)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.filter { $0.uid != far?.uid }.count, 4)
+    }
+
+    /// Rule T needs the fetch's last record to be new (the review's mutants T4 and T5): here the third tail fetch
+    /// ends with the marker's record delivered again, so it is no tail fetch and the row starts again.
+    func testATailFetchsLastRecordMustBeNew() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.add(10)
+        ring.tailPerFlush = 4
+        ring.fetchMode = { [self] k, start in
+            guard k == 4 else { return .normal }
+            let records = ring.selected(from: start)
+            return answer(ring, records + [records[0]])
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts.count, 7)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.count, 4)
+    }
+
+    /// The closing tail fetch goes through FRESH (the review's mutant T11): on a ring known to log the clock whose
+    /// own 0x42 never came, FRESH sets `own_clock_missed`, and the session ends stopped short with no anchor (R3).
+    func testTheClosingTailFetchGoesThroughFresh() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        w.ring.tailPerFlush = 4
+        w.ring.logsClock = { _ in false }
+        w.setRing { $0.clockRecordKnown = true }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "drain: tail: 4 new left for the next session"), 1)
+        XCTAssertTrue(w.ringState.ownClockMissed)
+        XCTAssertEqual(w.log.count(containing: "own clock record missed: no anchor, stopped below the top"), 1)
+        XCTAssertNil(w.batches().last!.anchor)
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+    }
+
+    /// drain-6 by tag (the review's mutant D6e): the reference starts at the marker's own record, not at an earlier
+    /// one with its ring_ms. In storage order the re-read from the marker B brings A (another tag, B's ring_ms), a
+    /// record S stored 200 days ahead, then B, its last record and accepted before. S lies before the marker, a
+    /// replay, and is not skipped: one fetch, no repeat.
+    func testTheReferenceStartsAtTheMarkersRecordByTag() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.order = .storageOrder
+        ring.logsClock = { _ in false }
+        ring.add(5)
+        ring.add(1, tag: 0x61)
+        let s = ring.addStored(ringMs: ring.store.last!.ringMs + 200 * day)
+        ring.add(1, step: 0)
+        let b = ring.store.last!
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.marker, w.marker(of: b))
+        w.pass(hour)
+        let before = ring.fetchStarts.count
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts.count - before, 1, "no repeat")
+        let fetch = fetchLines(w).last!
+        XCTAssertTrue(fetch.contains("records 3, new 0, far ahead 0,"), fetch)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [s.uid])
     }
 }

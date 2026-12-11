@@ -33,12 +33,9 @@ import RingCore
 /// One ring's sync session: the ring's `DrainEngine` in the app.
 public protocol RingSession: Sendable {
     func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome
-    /// Asks the session that runs to end at its next safe point (WP-D2 rule E); false when none runs.
+    /// Asks the session that runs to end at its next safe point (WP-D2 rule E); false when none runs. No default:
+    /// a drift of DrainEngine's signature must not compile into one that asks nothing.
     func finishSoon() -> Bool
-}
-
-extension RingSession {
-    public func finishSoon() -> Bool { false }
 }
 
 extension DrainEngine: RingSession {}
@@ -89,7 +86,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
     private let upload: @Sendable () async -> Void
-    /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
+    /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links', the
+    /// engine's (`finishSoon`).
     private let lock = NSLock()
     // All below is guarded by `lock`.
     private var inFlight: [String: Int] = [:]
@@ -99,6 +97,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                                          sessionsFailed: 0)
     private var tasks: [Int: Task<Void, Never>] = [:]
     private var nextTask = 0
+    /// The tasks whose `runSession` call has not returned: only theirs may be asked to finish on expiry.
+    private var sessionTasks: Set<Int> = []
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
@@ -172,6 +172,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             inFlight[serial, default: 0] += 1
             nextTask += 1
             let id = nextTask
+            sessionTasks.insert(id)   // until its `runSession` returns
             tasks[id] = Task { await self.session(serial, task: id) }
         }
         log.note("background", "connected: session started")
@@ -203,21 +204,23 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// the session starts (C3-G5; WP6d review finding 3) and is ended after them, whatever the outcome.
     private func session(_ serial: String, task id: Int) async {
         let session = sessions(serial)
-        // Rule E (WP-D2): on expiry the session ends at its next safe point, not mid-fetch with an error.
-        let endRunTime = await runTime { [log] in
-            let running = session?.finishSoon() ?? false
+        // Rule E (WP-D2): on expiry the session ends at its next safe point, not mid-fetch with an error. Only this
+        // task's own session: the ring's engine is shared with the wizard and other tasks.
+        let endRunTime = await runTime { [self] in
+            let running = lock.withLock { sessionTasks.contains(id) && session?.finishSoon() == true }
             log.note("background", running ? "expiry: the session will finish at the next safe point" : "expiry: no session was running")
         }
-        await runOnce(serial, session)
+        await runOnce(serial, session, task: id)
         await upload()
         await endRunTime()
         lock.withLock { tasks[id] = nil }
     }
 
-    private func runOnce(_ serial: String, _ session: RingSession?) async {
+    private func runOnce(_ serial: String, _ session: RingSession?, task id: Int) async {
         if session == nil { log.note("background", "skipped: no drain engine for this ring") }
         let outcome = await session?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
         let cancelled: Bool = lock.withLock {
+            sessionTasks.remove(id)
             inFlight[serial, default: 1] -= 1
             if inFlight[serial] == 0 { inFlight[serial] = nil }
             switch outcome {

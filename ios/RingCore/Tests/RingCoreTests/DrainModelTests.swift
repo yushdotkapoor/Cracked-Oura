@@ -19,7 +19,9 @@
 // - without a reboot, every FINAL anchor is a record the ring wrote, and no record written before the anchor's
 //   phone time lies above it (WP-D2);
 // - without a reboot, a ring with a live tail and at least 32 records per fetch never ends a session at the pass
-//   limit (WP-D2 rule T).
+//   limit (WP-D2 rule T);
+// - without a reboot, an ok session that ends caught up leaves at most the closing fetch's tail (`tailPerFlush`)
+//   unsealed above the cursor (WP-D2 ruling R6: the recovery design's CR4 trusts caught up before a ring reset).
 //
 // WP-D2 adds, on a second generator so that a seed keeps its stock faults: R16's live tail (1-6 records at every
 // flush, 60% of seeds), filter, storage and sorted order (a third each), reboots on 30% of seeds only, a buffer
@@ -47,11 +49,13 @@ final class DrainModelTests: XCTestCase {
     private let hour: UInt64 = 3_600_000
 
     func testRandomRingsAndServersKeepTheInvariants() {
-        // WP5B_SEEDS=n runs seeds 1...n (default 40); WP5B_TRACE=seed runs one seed and prints each session.
+        // WP5B_SEEDS=n runs seeds 1...n (default 40), from WP5B_FIRST if set (to run chunks side by side);
+        // WP5B_TRACE=seed runs one seed and prints each session.
         let env = ProcessInfo.processInfo.environment
         let only = env["WP5B_TRACE"].flatMap(UInt64.init)
         let seeds = env["WP5B_SEEDS"].flatMap(UInt64.init) ?? 40
-        for seed in only.map({ $0 ... $0 }) ?? 1 ... seeds {
+        let first = env["WP5B_FIRST"].flatMap(UInt64.init) ?? 1
+        for seed in only.map({ $0 ... $0 }) ?? first ... seeds {
             runModel(seed: seed, sessions: 50)
         }
     }
@@ -209,6 +213,10 @@ final class DrainModelTests: XCTestCase {
                 }
                 if ring.tailPerFlush > 0 && ring.perFetch >= 32 {
                     XCTAssertNotEqual(w.lastEnd, .passLimit, "a tail ran to the pass limit: \(context)")
+                }
+                if outcome == .ok, w.lastEnd == .caughtUp, let cursor = (try? w.store.read())?.rings[w.serial]?.cursorMs {
+                    let left = ring.store.filter { $0.ringMs > cursor && sealedTimes[$0.uid] == nil }
+                    XCTAssertLessThanOrEqual(left.count, ring.tailPerFlush, "caught up with \(left.count) records unsealed above the cursor: \(context)")
                 }
             }
 

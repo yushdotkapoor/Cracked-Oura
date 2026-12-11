@@ -261,12 +261,17 @@ public final class DrainEngine: @unchecked Sendable {
         var flushes = 0
         /// The yield was the background task's expiry, not a waiting wizard (for the FINAL line).
         var expired = false
+        /// FRESH found this session's own 0x42 missing on a ring that logs the clock (rulings R3, R3b').
+        var ownClockNotSeen = false
         /// How FINAL ended the session.
         var end = SessionEnd.caughtUp
         var firstFetchStart: UInt64?
         /// The latest fetch start that skipped records, and the records it skipped: the ACCEPT of a repeat at that
         /// start stops before a record only the repeat skips (WP-D round 3). An earlier start is forgotten.
         var skipRepeat: (start: UInt64, skipped: Set<RecordKey>)?
+        /// Records a repeat skipped on both reads, left out for good, from any start of this session (WP-D2 ruling
+        /// R4): a later fetch that skips only these is not repeated, and rule T ignores them.
+        var leftOut = Set<RecordKey>()
         /// The marker an ACCEPT of this session took from a record only that fetch delivered (WP-D, cursor-3).
         var unconfirmed: Unconfirmed?
         /// The one fetch again from that ACCEPT's start, in flight.
@@ -676,15 +681,17 @@ public final class DrainEngine: @unchecked Sendable {
         var cut = false
         let tails = s.tailFetches   // rule T counts tail fetches in a row: every other fetch ends the row
         s.tailFetches = 0
+        let leftOut = s.leftOut   // as earlier fetches left it (R4): the repeat below adds to it after rule T
         if !damaged, !parse.skipped.isEmpty {
             let skipped = Set(parse.skipped.map(RecordKey.init))
             if let first = s.skipRepeat, first.start == start {
+                s.leftOut.formUnion(skipped.intersection(first.skipped))
                 if let i = parse.skipped.firstIndex(where: { !first.skipped.contains(RecordKey($0)) }) {
                     keep = parse.skippedAt[i]
                     cut = true
                     deps.log.note("drain", "fetch: stopping before a record only the repeat skipped")
                 }
-            } else {
+            } else if !skipped.isSubset(of: leftOut) {   // R4: what both reads of a repeat skipped needs no third
                 if let yield = yieldPoint(s) { return yield }
                 s.skipRepeat = (start, skipped)
                 deps.log.note("drain", "fetch: \(parse.skipped.count) more than 180 days above the records before; fetching again")
@@ -764,18 +771,20 @@ public final class DrainEngine: @unchecked Sendable {
         if result == 0x00, let marker, let position = position(of: marker, in: records) {
             let kept = Array(records.prefix(max(keep, position + 1)))
             let new = kept[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) }
-            // Rule T (WP-D2 ruling 1): a fetch at the top (`bytes_left` 0, under 32 records, nothing skipped) whose
-            // last record is new is the ring's live tail, which R16 showed never ends. The third in a row leaves its
-            // new records on the ring for the next session and ends as a fetch with nothing new: the marker stays on
-            // the record the fetch before accepted last and this one delivered again, so FRESH runs, FINAL anchors on
-            // a record delivered twice, and `replaying` may clear.
-            if parse.skipped.isEmpty, summary.bytesLeft == 0, records.count < Self.tailRecords, let last = new.last,
-               last == records.last {
+            // Rule T (WP-D2 ruling 1): a fetch at the top (`bytes_left` 0, under 32 records past the marker, not cut,
+            // nothing skipped but what an earlier fetch left out for good) whose last record is new is the ring's
+            // live tail, which R16 showed never ends. Replays before the marker do not count (R1): `fetch_back_ms` at
+            // 1000 holds a second of tail. The third in a row leaves its new records on the ring for the next
+            // session and ends as a fetch with nothing new: the marker stays on the record the fetch before
+            // accepted last and this one delivered again, so FRESH runs, FINAL anchors on a record delivered twice,
+            // and `replaying` may clear.
+            if !cut, summary.bytesLeft == 0, records.count - position - 1 < Self.tailRecords,
+               parse.skipped.allSatisfy({ leftOut.contains(RecordKey($0)) }), let last = new.last, last == records.last {
                 if tails + 1 >= Self.tailFetches {
                     deps.log.note("drain", "tail: \(new.count) new left for the next session")
                     return accept(s, new: [], fetched: Array(records.prefix(position + 1)), markerFound: true,
-                                  reachedTop: true, skipped: false, cut: false, summary: summary, start: start,
-                                  summaryAtMs: summaryAtMs)
+                                  reachedTop: true, skipped: !parse.skipped.isEmpty, cut: false, summary: summary,
+                                  start: start, summaryAtMs: summaryAtMs)
                 }
                 s.tailFetches = tails + 1
             }
@@ -835,12 +844,12 @@ public final class DrainEngine: @unchecked Sendable {
                 return .fetch
             }
             s.hadOkFetch = true   // an empty buffer
-            // Deviation (conservative; reported): not `fresh_after_empty` while a replay is in progress. After a
-            // rebase or a cursor reset the ring held records, so ff at 0 does not show that the re-read is done;
-            // clearing `replaying` would let the next session take the whole buffer as new data (found by the
-            // model test with one refused start during a re-read). A ring that is really empty clears it later,
-            // at the first empty fetch at the top.
-            s.freshAfterEmpty = !s.ring.replaying
+            // Not `fresh_after_empty` (WP-D2 ruling R5): one ff from a ring with no marker may be a fault, so the
+            // session ends stopped short, never caught up. Nor would it clear `replaying`: after a rebase or a cursor
+            // reset the ring held records, so ff at 0 does not show that the re-read is done (found by the model
+            // test with one refused start during a re-read). A ring that is really empty clears it later, at the
+            // first empty fetch at the top.
+            s.freshAfterEmpty = false
             return .fresh
         }
         return .end(.error(reason: "fetch result \(Self.hexByte(result))"))
@@ -918,8 +927,9 @@ public final class DrainEngine: @unchecked Sendable {
             // FINAL then would let the next session deliver the records this session accepted after that
             // fetch's last record again as new data, with an anchor on an old record (found by the model test
             // with a ring that delivers in storage order after a counter restart). `replaying` stays set until
-            // an empty fetch at the top.
-            s.freshAfterEmpty = reachedTop
+            // an empty fetch at the top. Nor when the ring said bytes are left (WP-D2 ruling R2): a capped fetch that
+            // ends at the marker is no top, so it ends stopped short and keeps `replaying`.
+            s.freshAfterEmpty = reachedTop && summary.bytesLeft == 0
             if summary.bytesLeft > 0 { deps.log.note("drain", "bytes left with nothing delivered") }
             // Round 4 item 18: a fetch that skipped records need not have ended at the top, so an earlier fetch's
             // pair (cut at the event cap, perhaps) is no anchor; the next clean session anchors. Nor does one the
@@ -1025,7 +1035,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if r.clockRecordKnown, !r.ownClockMissed {
             if let end = persist(s, { $0.ownClockMissed = true }) { return end }
-            return .final(.normal)
+            return ownClockNotSeen(s)
         }
         let now = deps.clock.nowMs()
         if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
@@ -1034,6 +1044,18 @@ public final class DrainEngine: @unchecked Sendable {
             deps.log.note("drain", "rebase: nothing for 6 hours")
             return rebase(s, restartSignal: true)
         }
+        return r.clockRecordKnown && r.ownClockMissed ? ownClockNotSeen(s) : .final(.normal)
+    }
+
+    /// WP-D2 rulings R3 and R3b': a ring that logs the clock did not deliver this session's own 0x42. After a
+    /// counter restart it lies below the cursor, and what this session accepted (rule T's leftovers, say) kept the
+    /// rebase from running, or `own_clock_missed` (sticky) already did. No anchor (it would be an old boot's
+    /// ring_ms) and not caught up; `replaying` clears as before, at a fetch at the top. A ring that logged its clock
+    /// once and never again stays here for good: no ring reset trusts it (fails safe).
+    private func ownClockNotSeen(_ s: Session) -> Next {
+        s.ownClockNotSeen = true
+        s.lastAccepted = nil
+        deps.log.note("drain", "own clock record missed: no anchor, stopped below the top")
         return .final(.normal)
     }
 
@@ -1058,7 +1080,7 @@ public final class DrainEngine: @unchecked Sendable {
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
         s.end = entered == .passLimit ? .passLimit : entered == .yield ? (s.expired ? .expiry : .yield)
-            : s.freshAfterEmpty ? .caughtUp : .stoppedShort
+            : s.freshAfterEmpty && !s.ownClockNotSeen ? .caughtUp : .stoppedShort
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }

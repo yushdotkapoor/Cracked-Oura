@@ -304,6 +304,10 @@ final class DrainAcceptTests: XCTestCase {
         XCTAssertEqual(final.session["cursor_start_ms"] as? Int, 0)
         XCTAssertEqual(final.session["cursor_end_ms"] as? UInt64, w.ringState.cursorMs)
         XCTAssertEqual(w.ringState.lastDrainMs, w.now)
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+        w.pass(3_600_000)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.lastEnd, .caughtUp, "an idle session at the top")
     }
 
     func testReplayingClearsOnlyAtAFinalAfterAnEmptyFetch() {
