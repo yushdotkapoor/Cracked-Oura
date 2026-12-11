@@ -153,7 +153,7 @@ struct ScriptedFakes {
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),
             clock: clock, zone: SystemTimeZone(), ids: SystemIDSource(), notifier: LoggedNotifier(log: log), log: log,
             appInfo: (app: "scripted", os: "scripted", model: "scripted"),
-            central: BLECentral(driver: ScriptedRingDriver(ring: ring, run: run)), runTime: { {} })
+            central: BLECentral(driver: ScriptedRingDriver(ring: ring, run: run)), runTime: { _ in {} })
         parts.keyedProbeReply = .refused   // the scripted ring's reply to a keyed probe (as J3 would measure it)
         self.parts = parts
     }

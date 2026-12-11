@@ -15,7 +15,16 @@
 //   one skipped by a START row (`.skipped(.other)`) exactly one, a disconnect (ruling S1); a session that
 //   is not `ok` seals no final batch, an `ok` one exactly one;
 // - at the end, after a quiet period: every sealed batch reached the server exactly once, and (without a
-//   reboot) every record the ring wrote did.
+//   reboot) every record the ring still holds did;
+// - without a reboot, every FINAL anchor is a record the ring wrote, and no record written before the anchor's
+//   phone time lies above it (WP-D2);
+// - without a reboot, a ring with a live tail and at least 32 records per fetch never ends a session at the pass
+//   limit (WP-D2 rule T).
+//
+// WP-D2 adds, on a second generator so that a seed keeps its stock faults: R16's live tail (1-6 records at every
+// flush, 60% of seeds), filter, storage and sorted order (a third each), reboots on 30% of seeds only, a buffer
+// above one fetch (4%) and an overwriting buffer (25%). WP5B_REPORT_REBOOT=1 prints what each rebooted seed lost
+// (the restart handling, PKG-7, is deferred).
 
 import XCTest
 @testable import RingCore
@@ -42,22 +51,33 @@ final class DrainModelTests: XCTestCase {
         let env = ProcessInfo.processInfo.environment
         let only = env["WP5B_TRACE"].flatMap(UInt64.init)
         let seeds = env["WP5B_SEEDS"].flatMap(UInt64.init) ?? 40
-        for seed in UInt64(1) ... seeds where only == nil || only == seed {
+        for seed in only.map({ $0 ... $0 }) ?? 1 ... seeds {
             runModel(seed: seed, sessions: 50)
         }
     }
 
     private func runModel(seed: UInt64, sessions: Int) {
         var rng = SplitMix64(seed: seed)
+        var extra = SplitMix64(seed: seed ^ 0x5eed_d2d2)   // WP-D2's draws, so that `rng` keeps its sequence
         let label = "seed \(seed)"
         let w = DrainWorld()
         let ring = w.ring
         ring.perFetch = [8, 32, 128, 4096][rng.int(0 ... 3)]   // 2 per fetch and the 200-pass limit: DrainAcceptTests
-        ring.order = rng.chance(80) ? .filter : .storageOrder
+        _ = rng.chance(80)
+        ring.order = [.filter, .storageOrder, .sorted][extra.int(0 ... 2)]
         ring.emptyIsFF = rng.chance(30)
         let logs: [@Sendable (Int) -> Bool] = [{ _ in true }, { $0 % 2 == 1 }, { $0 == 1 }, { _ in false }, { $0 % 3 == 0 }]
         ring.logsClock = logs[rng.int(0 ... logs.count - 1)]
-        ring.add(rng.chance(20) ? 0 : rng.int(1 ... 200))
+        let initial = rng.chance(20) ? 0 : rng.int(1 ... 200)
+        if extra.chance(60) { ring.tailPerFlush = extra.int(1 ... 6) }
+        let reboots = extra.chance(30)
+        if extra.chance(4) {
+            ring.perFetch = 4096
+            ring.add(extra.int(4097 ... 6000))
+        } else {
+            if extra.chance(25) { ring.capacity = extra.int(300 ... 2000) }
+            ring.add(initial)
+        }
 
         var sealedTimes: [UInt32: Int] = [:]
         var sealedCopies = Set<[UInt64]>()   // (uid, ring_ms) of every record sealed
@@ -68,7 +88,7 @@ final class DrainModelTests: XCTestCase {
             sessionNumber += 1
             let thisSession = sessionNumber
             // The ring between sessions.
-            if rng.chance(5) {
+            if rng.chance(5) && reboots {
                 ring.reboot()
                 rebooted = true
             }
@@ -136,7 +156,7 @@ final class DrainModelTests: XCTestCase {
             let outcome = w.session()
             if ProcessInfo.processInfo.environment["WP5B_TRACE"] == "\(seed)" {
                 let sealedNow = w.batches(since: sealedBefore).flatMap(\.records).map { SimRing.uid(ofBody: $0.body) }
-                print("TRACE s\(thisSession) fault=\(fault) out=\(outcome) cursor \(cursorBefore)->\(w.ringState.cursorMs) fetches=\(Array(ring.fetchStarts[fetchBefore...])) sealed=\(sealedNow.first.map { "\($0)" } ?? "-")...\(sealedNow.last.map { "\($0)" } ?? "-") n=\(sealedNow.count) replaying \(replayingBefore)->\(w.ringState.replaying) rebooted=\(rebooted) order=\(ring.order) per=\(ring.perFetch) store=\(ring.store.count) log=\(Array(w.log.lines[logBefore...]).filter { !$0.contains("flush:") })")
+                print("TRACE s\(thisSession) fault=\(fault) out=\(outcome) cursor \(cursorBefore)->\(w.ringState.cursorMs) fetches=\(Array(ring.fetchStarts[fetchBefore...])) sealed=\(sealedNow.first.map { "\($0)" } ?? "-")...\(sealedNow.last.map { "\($0)" } ?? "-") n=\(sealedNow.count) replaying \(replayingBefore)->\(w.ringState.replaying) rebooted=\(rebooted) order=\(ring.order) per=\(ring.perFetch) tail=\(ring.tailPerFlush) cap=\(ring.capacity.map(String.init) ?? "-") store=\(ring.store.count) log=\(Array(w.log.lines[logBefore...]).filter { !$0.contains("flush:") })")
             }
             let context = "\(label), session \(thisSession), fault \(fault), outcome \(outcome)"
 
@@ -179,6 +199,18 @@ final class DrainModelTests: XCTestCase {
                 let passed = ring.store.filter { $0.ringMs < r.cursorMs && sealedTimes[$0.uid] == nil }
                 XCTAssertEqual(passed.map(\.uid), [], "the cursor passed unsealed records: \(context)")
             }
+            if !rebooted {
+                for anchor in batches.compactMap(\.anchor) {
+                    let ms = anchor["ring_ms"] as! UInt64, at = UInt64(anchor["unix_ms"] as! Int)
+                    XCTAssertTrue(ring.written.contains { $0.ringMs == ms }, "an anchor on no record the ring wrote: \(context)")
+                    // Strictly before: the next flush, sent the instant the summary arrives, writes at `at`.
+                    let above = ring.written.first { $0.atMs < at && $0.ringMs > ms }
+                    XCTAssertNil(above, "a stale anchor (\(ms) at \(at)): \(context)")
+                }
+                if ring.tailPerFlush > 0 && ring.perFetch >= 32 {
+                    XCTAssertFalse(lines.contains { $0.contains("anchor none (the pass limit)") }, "a tail ran to the pass limit: \(context)")
+                }
+            }
 
             // The server, from the A3 table in random order.
             let answers: [UploadAction] = [
@@ -198,7 +230,8 @@ final class DrainModelTests: XCTestCase {
             w.pass(UInt64(rng.int(1 ... 8)) * hour)
         }
 
-        // A quiet end: the owner clears everything, the ring behaves, the server answers 200.
+        // A quiet end: the owner clears everything, the ring behaves (and stops writing), the server answers 200.
+        ring.tailPerFlush = 0
         try? w.store.clearUploadPause()
         try? w.store.clearDrainPause()
         try? w.store.clearLatch()
@@ -222,6 +255,9 @@ final class DrainModelTests: XCTestCase {
         XCTAssertEqual(((try? w.files.list(w.store.rejectedDirectory)) ?? []).count, 0, label)
         for id in w.sealOrder {
             XCTAssertEqual(w.serverBatches[id], 1, "\(label): batch \(id) reached the server \(w.serverBatches[id] ?? 0) times")
+        }
+        if rebooted, ProcessInfo.processInfo.environment["WP5B_REPORT_REBOOT"] == "1" {
+            print("REBOOT \(label) order \(ring.order) per \(ring.perFetch) lost \(w.neverUploaded.count) of \(ring.store.count)")
         }
         if !rebooted {
             XCTAssertEqual(w.neverUploaded.map(\.uid), [], "\(label): records lost")

@@ -58,6 +58,10 @@ public final class DrainEngine: @unchecked Sendable {
     static let flushBoundMs: UInt64 = 60_000
     static let collectBoundMs: UInt64 = 60_000
     static let maxPasses = 200
+    /// WP-D2 ruling 1 (rule T): a fetch at the top with fewer records than this is the ring's live tail, and the
+    /// third such fetch in a row ends the session.
+    static let tailRecords = 32
+    static let tailFetches = 3
     /// a14 G-2: a fetch whose chunk payloads exceed this is discarded (also the parser's memory bound,
     /// Project Agent ruling on the WP5a review).
     static let maxFetchBytes = 16_777_216
@@ -75,6 +79,8 @@ public final class DrainEngine: @unchecked Sendable {
     let sender: CommandSender
     private let lock = NSLock()
     private var running = false
+    /// Set by `finishSoon()` while a session runs; the next session clears it.
+    private var finishAsked = false
     private var hookAfterGateDecision: (@Sendable () async -> Void)?
     /// Every command of a session is sent outside the wizard (amendment 14 G-6).
     private let context = SendContext(inPairing: false, wizard: nil)
@@ -89,6 +95,15 @@ public final class DrainEngine: @unchecked Sendable {
     var afterGateDecision: (@Sendable () async -> Void)? {
         get { lock.withLock { hookAfterGateDecision } }
         set { lock.withLock { hookAfterGateDecision = newValue } }
+    }
+
+    /// The background task's expiry (WP-D2 ruling 2): the running session, unless `fromPairing`, ends at its next
+    /// yield point as for a waiting wizard; the fetch in flight is still sealed. False when no session runs.
+    public func finishSoon() -> Bool {
+        lock.withLock {
+            if running { finishAsked = true }
+            return running
+        }
     }
 
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
@@ -119,6 +134,7 @@ public final class DrainEngine: @unchecked Sendable {
         let free: Bool = lock.withLock {
             if running { return false }
             running = true
+            finishAsked = false
             return true
         }
         guard free else {
@@ -223,6 +239,11 @@ public final class DrainEngine: @unchecked Sendable {
         var accepted = Set<RecordKey>()
         /// The last accepted record's ring_ms and the phone time at its fetch's summary: the anchor.
         var lastAccepted: (ringMs: UInt64, summaryAtMs: UInt64)?
+        /// Tail fetches in a row (rule T), and flushes sent (for the END line).
+        var tailFetches = 0
+        var flushes = 0
+        /// The yield was the background task's expiry, not a waiting wizard (for the FINAL line).
+        var expired = false
         var firstFetchStart: UInt64?
         /// The latest fetch start that skipped records, and the records it skipped: the ACCEPT of a repeat at that
         /// start stops before a record only the repeat skips (WP-D round 3). An earlier start is forgotten.
@@ -301,8 +322,15 @@ public final class DrainEngine: @unchecked Sendable {
     /// takes FINAL instead and its action is not performed: no REBASE, no cursor reset, no back-off step. The
     /// one exception, the ACCEPT row "new is not empty", seals first. So no fetch is sent after the call
     /// beyond the one already in flight. Each such row asks this before its action; nil: the row goes on.
-    private func yieldToWizard(_ s: Session) -> Next? {
-        guard !s.fromPairing, deps.gate.pairingWaits else { return nil }
+    /// `finishSoon()` yields the same way (WP-D2 ruling 2).
+    private func yieldPoint(_ s: Session) -> Next? {
+        guard !s.fromPairing else { return nil }
+        if lock.withLock({ finishAsked }) {
+            s.expired = true
+            deps.log.note("drain", "yield: the background time ran out")
+            return .final(.yield)
+        }
+        guard deps.gate.pairingWaits else { return nil }
         deps.log.note("drain", "yield: the wizard is waiting")
         return .final(.yield)
     }
@@ -318,8 +346,9 @@ public final class DrainEngine: @unchecked Sendable {
             case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
-                if s.releasedCount > 0 {   // [M 9]: two numbers, no record bytes
-                    deps.log.note("drain", "flush: \(s.releasedCount) released, \(s.releasedFetched) also fetched")
+                // [M 9] and WP-D2 ruling 3: counts only, no record bytes; whether the flush hands over the tail.
+                if s.flushes > 0 {
+                    deps.log.note("drain", "flush: \(s.flushes) sent, \(s.releasedCount) released, \(s.releasedFetched) also fetched")
                 }
                 return outcome
             }
@@ -449,7 +478,7 @@ public final class DrainEngine: @unchecked Sendable {
 
     private func prep(_ s: Session, _ link: RingLink) async -> Next {
         // PREP's row leads to FLUSH: asked before it, no clock and no battery command is sent.
-        if let yield = yieldToWizard(s) { return yield }
+        if let yield = yieldPoint(s) { return yield }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
         if let end = await send(.setClock(unixSeconds: s.sentClockS, tzByte: 0), s) { return end }
@@ -477,11 +506,11 @@ public final class DrainEngine: @unchecked Sendable {
                     if let battery = Replies.battery(frame, atMs: deps.clock.nowMs()) {
                         s.battery = battery
                         link.disarm(wait)
-                        return yieldToWizard(s) ?? .flush
+                        return yieldPoint(s) ?? .flush
                     }
                 }
                 s.ignored += max(frames.count, 1)
-            case .timeout(let id) where id == wait: return yieldToWizard(s) ?? .flush   // battery null
+            case .timeout(let id) where id == wait: return yieldPoint(s) ?? .flush   // battery null
             case .lost: return .end(.error(reason: "link lost"))
             default: continue
             }
@@ -492,6 +521,7 @@ public final class DrainEngine: @unchecked Sendable {
 
     private func flush(_ s: Session, _ link: RingLink) async -> Next {
         if let end = await send(.flush, s) { return end }
+        s.flushes += 1
         var quiet = link.arm(afterMs: Self.quietMs)
         let bound = link.arm(afterMs: Self.flushBoundMs)
         defer { link.disarm(bound) }
@@ -505,7 +535,7 @@ public final class DrainEngine: @unchecked Sendable {
                 for frame in frames {
                     if frame.tag == 0x29 {
                         link.disarm(quiet)
-                        return yieldToWizard(s) ?? .fetch
+                        return yieldPoint(s) ?? .fetch
                     }
                     if frame.tag >= 0x41 {   // counted, not stored; kept to compare with what the fetch delivers [M 9]
                         s.releasedCount += 1
@@ -531,7 +561,9 @@ public final class DrainEngine: @unchecked Sendable {
             ?? (s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs)
         let back = s.confirming != nil ? "again" : s.ring.marker != nil ? String(s.fetchBackMs) : "none"
         if s.firstFetchStart == nil { s.firstFetchStart = start }
-        var parser = EnvelopeParser()
+        // drain-6: the 180-day reference from the marker's record on, except in the confirmation's re-read, whose
+        // records are searched for a marker only EVAL knows.
+        var parser = EnvelopeParser(referenceFrom: s.confirming == nil ? s.ring.marker.map { ($0.tag, $0.ringMs) } : nil)
         var chunkBytes = 0
         var damaged = false
         link.dropNotifications()
@@ -547,12 +579,13 @@ public final class DrainEngine: @unchecked Sendable {
             let records = parse.records
             let result = summary.map { Self.hexByte($0.result) } ?? "none"
             let n = summary.map { String($0.count) } ?? "none"
+            let left = summary.map { String($0.bytesLeft) } ?? "none"   // rule T reads it (WP-D2 ruling 1)
             let below = records.filter { $0.ringMs < start }.count
             let descents = zip(records, records.dropFirst()).filter { $1.ringMs < $0.ringMs }.count
             let far = parse.skipped.count
             let doneMs = doneAtMs ?? deps.clock.nowMs()
             let ms = doneMs >= sentAtMs ? doneMs - sentAtMs : 0   // the wall clock may step back
-            deps.log.note("drain", "fetch: back \(back), result \(result), n \(n), envelopes \(parser.envelopes), records \(records.count), new \(s.fetchNew), far ahead \(far), below start \(below), descents \(descents), \(chunkBytes) bytes, \(ms) ms")
+            deps.log.note("drain", "fetch: back \(back), result \(result), n \(n), left \(left), envelopes \(parser.envelopes), records \(records.count), new \(s.fetchNew), far ahead \(far), below start \(below), descents \(descents), \(chunkBytes) bytes, \(ms) ms")
         }
         var quiet = link.arm(afterMs: Self.quietMs)
         var bound = link.arm(afterMs: Self.collectBoundMs)
@@ -622,6 +655,8 @@ public final class DrainEngine: @unchecked Sendable {
         // it, so the cursor never passes it, and a later fetch reads it again.
         var keep = parse.records.count
         var cut = false
+        let tails = s.tailFetches   // rule T counts tail fetches in a row: every other fetch ends the row
+        s.tailFetches = 0
         if !damaged, !parse.skipped.isEmpty {
             let skipped = Set(parse.skipped.map(RecordKey.init))
             if let first = s.skipRepeat, first.start == start {
@@ -631,7 +666,7 @@ public final class DrainEngine: @unchecked Sendable {
                     deps.log.note("drain", "fetch: stopping before a record only the repeat skipped")
                 }
             } else {
-                if let yield = yieldToWizard(s) { return yield }
+                if let yield = yieldPoint(s) { return yield }
                 s.skipRepeat = (start, skipped)
                 deps.log.note("drain", "fetch: \(parse.skipped.count) more than 180 days above the records before; fetching again")
                 return .fetch
@@ -671,36 +706,30 @@ public final class DrainEngine: @unchecked Sendable {
         if let c = s.confirming {
             s.confirming = nil
             if records.contains(where: { RecordKey($0) == c.key }) {
-                // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
                 s.confirmation = "delivered"
-                if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
-                deps.log.note("drain", "ff at the top: the marker's record was delivered again")
-            } else if records.isEmpty, summary.result == 0xff {   // ff: the ff row below, as designed
-                s.confirmation = "ff empty"
-                if let end = persist(s, { $0.ffAtTop = true }) { return end }
-                s.freshAfterEmpty = true
-                return .fresh
-            } else if !records.isEmpty || summary.result == 0x00 {
+                if summary.bytesLeft > 0 {
+                    // WP-D2 (drain-3): a re-read the ring cut at its cap proves the record, not that the ff before was
+                    // at the top. No `ff_at_top`; no top for FRESH's rules, `replaying` or the anchor: FINAL as after
+                    // a cut, unless the re-read brought new records; the next session reads on from the marker.
+                    cut = true
+                    deps.log.note("drain", "ff at the top: the marker's record was delivered again, below the cap")
+                } else {
+                    // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
+                    if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
+                    deps.log.note("drain", "ff at the top: the marker's record was delivered again")
+                }
+            } else if !records.isEmpty || summary.result == 0x00 || summary.result == 0xff {
                 // The marker's record was damaged in transit: back to the marker before it, read from this fetch.
                 // 00 with nothing (round 4 item 14) proves nothing either way: no `ff_at_top`, but back all the same,
-                // so a spurious marker never holds the cursor; the next session reads from the marker before.
+                // so a spurious marker never holds the cursor; the next session reads from the marker before. So does
+                // ff with nothing (WP-D2, drain-8): the ring delivered records from that start before, so one of the
+                // two answers was a fault; keeping the marker kept a shifted one, its anchor and `ff_at_top`.
                 // No anchor: that ACCEPT took it from the damaged record, and an earlier fetch's is none (item 8).
                 // `replaying` until a marker past the rollback is committed (item 10): if that commit fails, the
                 // next session reads the records the rolled-back ACCEPT sealed as a replay, with no evidence and
                 // no anchor from them.
-                let setReplaying = !s.ring.replaying
                 s.confirmation = "rolled back"
-                if let end = persist(s, { ring in
-                    ring.marker = c.marker
-                    ring.cursorMs = c.cursorMs
-                    ring.replaying = true
-                    ring.lastNewDataMs = c.lastNewDataMs
-                    ring.lastEvidenceMs = c.lastEvidenceMs
-                    ring.unreachableSuspected = c.unreachableSuspected
-                }) { return end }
-                if setReplaying { s.replayingByRollback = true }
-                s.lastAccepted = nil
-                s.acceptedAny = c.acceptedAny
+                if let end = rollBack(s, to: c) { return end }
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
                 if records.isEmpty { return .fresh }
             }
@@ -715,13 +744,28 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if result == 0x00, let marker, let position = position(of: marker, in: records) {
             let kept = Array(records.prefix(max(keep, position + 1)))
-            return accept(s, new: kept[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) },
-                          fetched: kept, markerFound: true, reachedTop: !cut && position == records.count - 1,
+            let new = kept[(position + 1)...].filter { !s.accepted.contains(RecordKey($0)) }
+            // Rule T (WP-D2 ruling 1): a fetch at the top (`bytes_left` 0, under 32 records, nothing skipped) whose
+            // last record is new is the ring's live tail, which R16 showed never ends. The third in a row leaves its
+            // new records on the ring for the next session and ends as a fetch with nothing new: the marker stays on
+            // the record the fetch before accepted last and this one delivered again, so FRESH runs, FINAL anchors on
+            // a record delivered twice, and `replaying` may clear.
+            if parse.skipped.isEmpty, summary.bytesLeft == 0, records.count < Self.tailRecords, let last = new.last,
+               last == records.last {
+                if tails + 1 >= Self.tailFetches {
+                    deps.log.note("drain", "tail: \(new.count) new left for the next session")
+                    return accept(s, new: [], fetched: Array(records.prefix(position + 1)), markerFound: true,
+                                  reachedTop: true, skipped: false, cut: false, summary: summary, start: start,
+                                  summaryAtMs: summaryAtMs)
+                }
+                s.tailFetches = tails + 1
+            }
+            return accept(s, new: new, fetched: kept, markerFound: true, reachedTop: !cut && position == records.count - 1,
                           skipped: !parse.skipped.isEmpty, cut: cut, summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if marker != nil, result == 0x00 || result == 0xff {
             if s.fetchBackMs < 1000 {
-                if let yield = yieldToWizard(s) { return yield }
+                if let yield = yieldPoint(s) { return yield }
                 s.fetchBackMs = s.fetchBackMs < 100 ? 100 : 1000   // in memory until a fetch is accepted
                 return .fetch
             }
@@ -733,7 +777,7 @@ public final class DrainEngine: @unchecked Sendable {
                 // `ff_at_top` and later `own_clock_missed` for good. That fetch is made once again, without a
                 // rebase, on a ring that learned `ff_at_top` too: EVAL learns if it delivers the record again.
                 if let u = s.unconfirmed {
-                    if let yield = yieldToWizard(s) { return yield }
+                    if let yield = yieldPoint(s) { return yield }
                     s.unconfirmed = nil
                     s.confirming = u
                     deps.log.note("drain", "ff at the top: fetching the marker's record again")
@@ -745,9 +789,16 @@ public final class DrainEngine: @unchecked Sendable {
                 return .fresh
             }
             if !s.rebaseUsed {
-                if let yield = yieldToWizard(s) { return yield }
+                if let yield = yieldPoint(s) { return yield }
                 deps.log.note("drain", "rebase: marker lost")
                 return rebase(s, restartSignal: false)
+            }
+            // WP-D2 (drain-5): the marker this session took from a record one fetch delivered, maybe shifted in
+            // transit, is taken back, so that the cursor does not wait above the data for a later complete session.
+            if let u = s.unconfirmed {
+                s.unconfirmed = nil
+                if let end = rollBack(s, to: u) { return end }
+                deps.log.note("drain", "marker lost: the marker this session took is taken back")
             }
             return .end(.error(reason: "marker lost"))
         }
@@ -755,7 +806,7 @@ public final class DrainEngine: @unchecked Sendable {
             // Unreachable today: no marker comes with cursor 0 on every path that writes them (WP-D choice (a),
             // checked by DrainWorld.session). A resume cursor (WP-R) would reach it: see Envelope.swift's jump check.
             if s.ring.cursorMs > 0 {
-                if let yield = yieldToWizard(s) { return yield }
+                if let yield = yieldPoint(s) { return yield }
                 deps.log.note("drain", "cursor reset: ff without a marker")
                 if let end = persist(s, { ring in
                     ring.cursorMs = 0
@@ -774,6 +825,25 @@ public final class DrainEngine: @unchecked Sendable {
             return .fresh
         }
         return .end(.error(reason: "fetch result \(Self.hexByte(result))"))
+    }
+
+    /// Takes back the ACCEPT that took the marker from `c`'s record: marker, cursor and evidence as before it, no
+    /// anchor (item 8), and `replaying` until a marker past the rollback is committed (item 10): if that commit
+    /// fails, the next session reads the records the rolled-back ACCEPT sealed as a replay.
+    private func rollBack(_ s: Session, to c: Unconfirmed) -> Next? {
+        let setReplaying = !s.ring.replaying
+        if let end = persist(s, { ring in
+            ring.marker = c.marker
+            ring.cursorMs = c.cursorMs
+            ring.replaying = true
+            ring.lastNewDataMs = c.lastNewDataMs
+            ring.lastEvidenceMs = c.lastEvidenceMs
+            ring.unreachableSuspected = c.unreachableSuspected
+        }) { return end }
+        if setReplaying { s.replayingByRollback = true }
+        s.lastAccepted = nil
+        s.acceptedAny = c.acceptedAny
+        return nil
     }
 
     /// REBASE: cursor 0, no marker, no back-off, `replaying`; on a restart signal also `unreachable_suspected`
@@ -833,8 +903,9 @@ public final class DrainEngine: @unchecked Sendable {
             s.freshAfterEmpty = reachedTop
             if summary.bytesLeft > 0 { deps.log.note("drain", "bytes left with nothing delivered") }
             // Round 4 item 18: a fetch that skipped records need not have ended at the top, so an earlier fetch's
-            // pair (cut at the event cap, perhaps) is no anchor; the next clean session anchors.
-            if skipped { s.lastAccepted = nil }
+            // pair (cut at the event cap, perhaps) is no anchor; the next clean session anchors. Nor does one the
+            // ring cut at its cap (WP-D2, drain-3).
+            if skipped || summary.bytesLeft > 0 { s.lastAccepted = nil }
             // Round 4 item 19: after a cut a record above is still to be read, so this is no top. None of FRESH's
             // rules (its own 0x42 may lie above the cut) and no third read: the next session reads from here.
             if cut { return .final(.normal) }
@@ -912,12 +983,14 @@ public final class DrainEngine: @unchecked Sendable {
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
         // may share its corrupt clock. Round 3 item 8: only the session's last accepting fetch gives the anchor, so
         // one that gives none clears an earlier fetch's (cut at the event cap, its last record may lie hours below
-        // its summary time). So does a later fetch with nothing new that skipped (round 4 item 18, above).
-        s.lastAccepted = !skipped && (new.count > 1 || new.last != fetched.first) ? (new.last!.ringMs, summaryAtMs) : nil
+        // its summary time). So does a later fetch with nothing new that skipped (round 4 item 18, above), and a fetch
+        // the ring cut at its cap, whose last record may lie hours below its summary time (WP-D2, drain-3).
+        s.lastAccepted = !skipped && summary.bytesLeft == 0 && (new.count > 1 || new.last != fetched.first)
+            ? (new.last!.ringMs, summaryAtMs) : nil
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
         if s.passes >= Self.maxPasses { return .final(.passLimit) }
-        return yieldToWizard(s) ?? .flush   // the records are sealed first
+        return yieldPoint(s) ?? .flush   // the records are sealed first
     }
 
     // MARK: FRESH
@@ -927,7 +1000,7 @@ public final class DrainEngine: @unchecked Sendable {
         let r = s.ring
         if s.ownClockSeen { return .final(.normal) }
         if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
-            if let yield = yieldToWizard(s) { return yield }   // not `own_clock_missed`, no REBASE
+            if let yield = yieldPoint(s) { return yield }   // not `own_clock_missed`, no REBASE
             deps.log.note("drain", "rebase: own clock record missing")
             return rebase(s, restartSignal: true, setOwnClockMissed: true)
         }
@@ -938,7 +1011,7 @@ public final class DrainEngine: @unchecked Sendable {
         let now = deps.clock.nowMs()
         if !s.acceptedAny, now >= r.lastEvidenceMs, now - r.lastEvidenceMs >= Self.restartQuietMs, !s.rebaseUsed,
            !r.unreachableSuspected {
-            if let yield = yieldToWizard(s) { return yield }   // no REBASE, no `unreachable_suspected`
+            if let yield = yieldPoint(s) { return yield }   // no REBASE, no `unreachable_suspected`
             deps.log.note("drain", "rebase: nothing for 6 hours")
             return rebase(s, restartSignal: true)
         }
@@ -983,7 +1056,7 @@ public final class DrainEngine: @unchecked Sendable {
         let replay = s.replayed ? "yes" : "no"
         let replaying = !ring.replaying ? "off" : clearReplaying ? "cleared" : "kept"
         let why = !s.acceptedAny ? "nothing accepted" : s.replayed ? "a replay" : entered == .passLimit ? "the pass limit"
-            : entered == .yield ? "the wizard waits" : "the last fetch gives none"
+            : entered == .yield ? (s.expired ? "the background time ran out" : "the wizard waits") : "the last fetch gives none"
         let anchorNote = anchor != nil ? "sent" : "none (\(why))"
         deps.log.note("drain", "final: replay \(replay), replaying \(replaying), confirmation \(s.confirmation), anchor \(anchorNote)")
         return .end(.ok)

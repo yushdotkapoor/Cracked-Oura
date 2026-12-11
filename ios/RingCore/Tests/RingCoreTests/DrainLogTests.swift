@@ -10,7 +10,7 @@ final class DrainLogTests: XCTestCase {
 
     /// The fields of one `fetch:` line, in order; nil when the line has another form.
     private static let fetchLine = try! NSRegularExpression(pattern:
-        #"^drain: fetch: back (none|again|0|100|1000), result (none|[0-9a-f]{2}), n (none|\d+), envelopes (\d+), "#
+        #"^drain: fetch: back (none|again|0|100|1000), result (none|[0-9a-f]{2}), n (none|\d+), left (none|\d+), envelopes (\d+), "#
         + #"records (\d+), new (\d+), far ahead (\d+), below start (\d+), descents (\d+), (\d+) bytes, (\d+) ms$"#)
 
     private struct Fetch {
@@ -25,8 +25,8 @@ final class DrainLogTests: XCTestCase {
                 return Fetch(back: "", result: "", records: -1, new: -1, below: -1, descents: -1, bytes: -1)
             }
             func field(_ i: Int) -> String { String(line[Range(m.range(at: i), in: line)!]) }
-            return Fetch(back: field(1), result: field(2), records: Int(field(5))!, new: Int(field(6))!,
-                         below: Int(field(8))!, descents: Int(field(9))!, bytes: Int(field(10))!)
+            return Fetch(back: field(1), result: field(2), records: Int(field(6))!, new: Int(field(7))!,
+                         below: Int(field(9))!, descents: Int(field(10))!, bytes: Int(field(11))!)
         }
     }
 
@@ -81,12 +81,14 @@ final class DrainLogTests: XCTestCase {
                 // The re-read from 0 is a replay: the line says so, and why no anchor was sent (gap-g4-3).
                 XCTAssertEqual(finals, ["drain: final: replay yes, replaying cleared, confirmation none, anchor none (a replay)"],
                                label)
+            case .sorted:
+                XCTFail("not run")
             }
         }
     }
 
     /// gap-g4-3: the confirmation fetch answered ff with nothing leaves its own `fetch:` line (back "again") and
-    /// its outcome on the FINAL line.
+    /// its outcome on the FINAL line: since WP-D2 (drain-8) a rollback, with no anchor.
     func testTheFFEmptyConfirmationLeavesALine() {
         let w = DrainWorld()
         let ring = w.ring
@@ -99,7 +101,7 @@ final class DrainLogTests: XCTestCase {
         XCTAssertEqual(fetches.map(\.result), ["00", "ff", "ff", "ff", "ff"])
         XCTAssertEqual(fetches.map(\.records), [6, 0, 0, 0, 0])
         XCTAssertEqual(w.log.lines.filter { $0.hasPrefix("drain: final: ") },
-                       ["drain: final: replay no, replaying off, confirmation ff empty, anchor sent"])
+                       ["drain: final: replay no, replaying kept, confirmation rolled back, anchor none (the last fetch gives none)"])
         XCTAssertEqual(w.log.count(containing: "clock record known"), 0)
     }
 

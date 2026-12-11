@@ -39,7 +39,7 @@ final class UIAppScreensTests: XCTestCase {
                 identities: FakeIdentityKeychain(), connections: FakeConnections(transport), cipher: AESCipher(),
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
-                central: BLECentral(driver: driver), runTime: { {} })
+                central: BLECentral(driver: driver), runTime: { _ in {} })
             if let keyedProbeReply { parts.keyedProbeReply = keyedProbeReply }
             services = AppServices(parts)
             screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),

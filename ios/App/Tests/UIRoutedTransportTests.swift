@@ -92,7 +92,7 @@ final class UIRoutedTransportTests: XCTestCase {
                 identities: FakeIdentityKeychain(), connections: FakeConnections(nil), cipher: AESCipher(),
                 digest: CryptoKitDigest(), clock: SystemClock(), zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
-                central: BLECentral(driver: driver), runTime: { {} }))
+                central: BLECentral(driver: driver), runTime: { _ in {} }))
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }

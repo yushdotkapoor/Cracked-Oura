@@ -33,6 +33,12 @@ import RingCore
 /// One ring's sync session: the ring's `DrainEngine` in the app.
 public protocol RingSession: Sendable {
     func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome
+    /// Asks the session that runs to end at its next safe point (WP-D2 rule E); false when none runs.
+    func finishSoon() -> Bool
+}
+
+extension RingSession {
+    public func finishSoon() -> Bool { false }
 }
 
 extension DrainEngine: RingSession {}
@@ -80,7 +86,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let clock: RingClock
     private let log: Log
     private let wake: Wake
-    private let runTime: @Sendable () async -> @Sendable () async -> Void
+    private let runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
     private let upload: @Sendable () async -> Void
     /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
@@ -95,13 +101,14 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private var nextTask = 0
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
-    /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`).
+    /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
+    /// `onExpiry` runs if the task's time runs out first.
     /// `retryPending` is `PairingFlow.retryPending` (R11 and R15 retries), run after each session that was
     /// not skipped. `upload` is one upload pass (`Uploader.uploadPass`), run after them in the same background
     /// task. `wake` defaults to a task sleeping on `clock`.
     public init(state: StateStore, gate: SessionGate, links: RingLinks, clock: RingClock, log: Log,
                 sessions: @escaping @Sendable (String) -> RingSession?,
-                runTime: @escaping @Sendable () async -> @Sendable () async -> Void = { {} },
+                runTime: @escaping @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void = { _ in {} },
                 retryPending: @escaping @Sendable (String) async -> Void = { _ in },
                 upload: @escaping @Sendable () async -> Void = {},
                 wake: Wake? = nil) {
@@ -195,15 +202,19 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// One session, its `retryPending` and an upload pass, inside a background task that has begun before
     /// the session starts (C3-G5; WP6d review finding 3) and is ended after them, whatever the outcome.
     private func session(_ serial: String, task id: Int) async {
-        let endRunTime = await runTime()
-        await runOnce(serial)
+        let session = sessions(serial)
+        // Rule E (WP-D2): on expiry the session ends at its next safe point, not mid-fetch with an error.
+        let endRunTime = await runTime { [log] in
+            let running = session?.finishSoon() ?? false
+            log.note("background", running ? "expiry: the session will finish at the next safe point" : "expiry: no session was running")
+        }
+        await runOnce(serial, session)
         await upload()
         await endRunTime()
         lock.withLock { tasks[id] = nil }
     }
 
-    private func runOnce(_ serial: String) async {
-        let session = sessions(serial)
+    private func runOnce(_ serial: String, _ session: RingSession?) async {
         if session == nil { log.note("background", "skipped: no drain engine for this ring") }
         let outcome = await session?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
         let cancelled: Bool = lock.withLock {
@@ -318,11 +329,15 @@ public final class BackgroundCoordinator: @unchecked Sendable {
 
     private init(_ calls: BackgroundTaskCalls) { self.calls = calls }
 
-    /// Begins the task and returns its end.
-    public nonisolated static func begin(_ calls: BackgroundTaskCalls) async -> @Sendable () async -> Void {
+    /// Begins the task and returns its end. `onExpiry` runs, before the task is ended, if its time runs out.
+    public nonisolated static func begin(_ calls: BackgroundTaskCalls,
+                                         onExpiry: @escaping @Sendable () -> Void = {}) async -> @Sendable () async -> Void {
         let task = await MainActor.run { () -> RunTime in
             let task = RunTime(calls)
-            task.id = calls.beginTask { task.end() }
+            task.id = calls.beginTask {
+                if task.id != nil { onExpiry() }
+                task.end()
+            }
             return task
         }
         return { await task.end() }
@@ -670,7 +685,7 @@ public final class AppServices: @unchecked Sendable {
         public var appInfo: (app: String, os: String, model: String)
         public var central: BLECentral
         /// Begins a background task and returns, once it has begun, its end (`RunTime.begin`).
-        public var runTime: @Sendable () async -> @Sendable () async -> Void
+        public var runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
         /// The wizard's `KEYED_PROBE_REPLY`: the shipped value, but the scripted ring's (`-scriptedFakes`).
         public var keyedProbeReply = KEYED_PROBE_REPLY
 
@@ -678,7 +693,7 @@ public final class AppServices: @unchecked Sendable {
                     identities: IdentityKeychain, connections: ConnectionFactory, cipher: BlockCipher,
                     digest: RingDigest, clock: RingClock, zone: TimeZoneProvider, ids: IDSource, notifier: Notifier,
                     log: Log, appInfo: (app: String, os: String, model: String), central: BLECentral,
-                    runTime: @escaping @Sendable () async -> @Sendable () async -> Void) {
+                    runTime: @escaping @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void) {
             self.files = files
             self.directory = directory
             self.keychain = keychain

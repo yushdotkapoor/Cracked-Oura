@@ -50,7 +50,7 @@ public final class AppScreens: @unchecked Sendable {
                                  parts.central.prepare()   // iOS asks for Bluetooth here, before the reset (ios-app-flow-3)
                                  askPermissions()
                              },
-                             duringRun: parts.runTime, screenOn: keepScreenOn)
+                             duringRun: { await parts.runTime({}) }, screenOn: keepScreenOn)
         let expiry = CertificateExpiry(), credentials = services.credentials
         let server = CurrentServerAPI(credentials: credentials, connections: parts.connections, expiry: expiry)
         let report: @Sendable () async -> ServerReport

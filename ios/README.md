@@ -101,7 +101,8 @@ session task's executor; an unstructured `Task {}` in RingCore would escape it.
 - `DrainModelTests` runs random rings and server answers and checks the
   invariants listed in its header. `WP5B_SEEDS=500 swift test --filter
   DrainModelTests` runs more seeds than the default 40; `WP5B_TRACE=<seed>`
-  runs one seed and prints every session.
+  runs one seed and prints every session; `WP5B_REPORT_REBOOT=1` prints what
+  each seed whose ring rebooted lost (restart handling is still open).
 
 What the app's implementations (WP6a) must do for RingCore:
 

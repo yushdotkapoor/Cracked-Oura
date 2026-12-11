@@ -282,13 +282,14 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// WP-D (critic-far-future-record-cursor-3): the marker came from one fetch, so that fetch is made once again
-    /// (start 0 here), with no rebase; this ring answers it ff too, so the ff is learned as designed. A corrupt
-    /// last record is not delivered again: DrainFarFutureTests.
+    /// (start 0 here), with no rebase; it delivers the marker's record again, so the ff is learned as designed. A
+    /// corrupt last record is not delivered again, and an ff to the fetch made again goes back too (WP-D2, audit
+    /// drain-8): DrainFarFutureTests.
     func testFFAtEveryBackOffAfterAnAcceptedFetchIsTheTopOfTheBuffer() {
         let w = DrainWorld()
         w.ring.add(5)
         w.ring.logsClock = { _ in false }   // so that FRESH's clock rows do not apply
-        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        w.ring.fetchMode = { n, start in n >= 2 && start > 0 ? .ff : .normal }
         XCTAssertEqual(w.session(), .ok)
         let c = w.ringState.cursorMs
         guard c >= 1000 else { return XCTFail("cursor \(c)") }
@@ -329,7 +330,7 @@ final class DrainFetchTests: XCTestCase {
         let w = DrainWorld()
         w.ring.add(5)
         w.ring.logsClock = { _ in false }
-        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        w.ring.fetchMode = { n, start in n >= 2 && start > 0 ? .ff : .normal }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertTrue(w.ringState.ffAtTop)
         let c = w.ringState.cursorMs

@@ -502,7 +502,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         let session = OrderedSession(order: order)
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
-            runTime: { order.add("begin"); return { order.add("end") } },
+            runTime: { _ in order.add("begin"); return { order.add("end") } },
             retryPending: { serial in order.add("retry \(serial)") }, upload: { order.add("upload") }, wake: w.timers.wake)
         w.links.coordinator = coordinator
         coordinator.start()
@@ -544,7 +544,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         let session = SealingSession(order: order, sink: uploader, id: id)
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
-            runTime: { order.add("begin"); return { order.add("end") } },
+            runTime: { _ in order.add("begin"); return { order.add("end") } },
             upload: { _ = await uploader.uploadPass() }, wake: w.timers.wake)
         w.links.coordinator = coordinator
         coordinator.start()
@@ -565,7 +565,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
             sessions: { _ in OrderedSession(order: order) },
-            runTime: {
+            runTime: { _ in
                 asked.set()
                 return await RunTime.begin(calls)
             },
@@ -590,7 +590,8 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "end 1"])
     }
 
-    /// Expiry ends the task at once, on the main actor; the session's end later does not end it again.
+    /// Expiry asks the session to finish at its next safe point (WP-D2 rule E) and ends the task at once, on the
+    /// main actor; the session's end later does not end it again, and a second expiry does nothing.
     func testAnExpiredBackgroundTaskIsEndedOnce() async throws {
         let w = try W()
         try w.addRing("RINGA")
@@ -599,14 +600,17 @@ final class BackgroundCoordinatorTests: XCTestCase {
         let session = HoldFirstSession()
         let coordinator = BackgroundCoordinator(
             state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log, sessions: { _ in session },
-            runTime: { await RunTime.begin(calls) }, retryPending: { serial in order.add("retry \(serial)") },
+            runTime: { onExpiry in await RunTime.begin(calls, onExpiry: onExpiry) }, retryPending: { serial in order.add("retry \(serial)") },
             wake: w.timers.wake)
         w.links.coordinator = coordinator
         coordinator.start()
         w.links.seen("RINGA")
         await waitUntil("the session to run") { session.isHeld }
         await calls.expire()
+        await calls.expire()
         XCTAssertEqual(order.all, ["begin 1", "end 1"])
+        XCTAssertEqual(session.finishAsked, 1)
+        XCTAssertEqual(w.log.lines.filter { $0.contains("expiry") }, ["[background] expiry: the session will finish at the next safe point"])
         session.release()
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin 1", "end 1", "retry RINGA"])
@@ -719,6 +723,10 @@ final class HoldFirstSession: RingSession, @unchecked Sendable {
     private var held: CheckedContinuation<Void, Never>?
 
     var isHeld: Bool { lock.withLock { held != nil } }
+    private var asked = 0
+    var finishAsked: Int { lock.withLock { asked } }
+
+    func finishSoon() -> Bool { lock.withLock { asked += 1; return held != nil } }
 
     func release() {
         let waiting: CheckedContinuation<Void, Never>? = lock.withLock {

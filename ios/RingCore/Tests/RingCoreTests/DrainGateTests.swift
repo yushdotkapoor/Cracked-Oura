@@ -763,6 +763,47 @@ final class DrainGateTests: XCTestCase {
         XCTAssertEqual(entered.value, true)
     }
 
+    /// Audit mutation-2: amendment 20 rule 7 at the two FETCH rows WP-D added. The wizard asks while the fetch
+    /// whose EVAL takes the row is in flight: a far-future record's repeat fetch and the confirmation's fetch made
+    /// again are not written, and the session ends at FINAL with no anchor.
+    func testTheRepeatAndTheConfirmationRowsYield() {
+        let day: UInt64 = 86_400_000
+        for row in ["repeat", "confirmation"] {
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.logsClock = { _ in false }
+            ring.add(5, step: 1_200_000)
+            if row == "repeat" {
+                // The first fetch ends with a record more than 180 days above the others.
+                ring.fetchMode = { _, start in
+                    var recs = ring.selected(from: start)
+                    recs.append(SimRing.Stored(ringMs: recs.last!.ringMs + 200 * day, tag: 0x60, uid: 0x7fff_0000,
+                                               body: [0xbb] + littleEndianBytes(0x7fff_0000, count: 4)))
+                    let n = UInt8(recs.count)
+                    return .notifications(SimRing.chunks(recs, size: 240) + [[0x2f, 0x0a, 0x42, n, 0, 100, 0, 0, 0, 0, 0x00, 0x00]])
+                }
+            } else {
+                ring.fetchMode = { n, _ in n == 1 ? .normal : .ff }   // ff at every back-off after the accepted fetch
+            }
+            let fetchesAtAsk = row == "repeat" ? 1 : 4
+            let outcome = start(w)
+            step(w) { ring.fetchStarts.count == fetchesAtAsk }
+            let entered = ask(w)
+            w.sim.runUntil(ms: w.now + 3_600_000)
+            XCTAssertEqual(outcome.value, .ok, row)
+            XCTAssertEqual(ring.fetchStarts.count, fetchesAtAsk, "no fetch after the ask; " + row)
+            XCTAssertEqual(w.log.count(containing: "fetching again"), 0, row)
+            XCTAssertEqual(w.log.count(containing: "fetching the marker's record again"), 0, row)
+            XCTAssertEqual(w.log.count(containing: "yield: the wizard is waiting"), 1, row)
+            w.noteSealed()
+            XCTAssertTrue(w.batches().last!.isFinal, row)
+            XCTAssertNil(w.batches().last!.anchor, row)
+            XCTAssertEqual(w.sealedRecords().count, row == "repeat" ? 0 : 5, "the accepted fetch is sealed first; " + row)
+            XCTAssertFalse(w.ringState.ffAtTop, row)
+            XCTAssertNotNil(entered.value, row)
+        }
+    }
+
     /// T G-5 rule 6: `PairingFlow.run` sets `pairingSerial` when it takes the connection and
     /// clears it at the hand-over; `enterPairing()` leaves it alone and `leavePairing()` clears it.
     func testPairingSerialIsTheWizardsToSet() {

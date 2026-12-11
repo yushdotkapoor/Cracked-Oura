@@ -61,11 +61,18 @@ public struct EnvelopeParser {
     private var skipped: [RingRecord] = []
     private var skippedAt: [Int] = []
     private var highestMs: UInt64?             // skipped ones included; a max, so only a far-past FIRST record can hide the next envelope
+    /// The marker's (tag, ring_ms): records before its record are no reference (WP-D2, drain-6).
+    private var referenceFrom: (tag: UInt8, ringMs: UInt64)?
     private var damaged = false
     /// Length prefixes read, empty envelopes included: for the drain's per-fetch log line only [M 5].
     public private(set) var envelopes = 0
 
-    public init() {}
+    /// `referenceFrom`: the marker of a fetch from it. Records delivered before the marker's record are replays,
+    /// dropped anyway; they neither raise the 180-day reference nor are skipped, so that a stored far-future
+    /// record before the marker cannot let another far one after it through (audit drain-6).
+    public init(referenceFrom: (tag: UInt8, ringMs: UInt64)? = nil) {
+        self.referenceFrom = referenceFrom
+    }
 
     public mutating func push(chunkPayload: [UInt8]) {
         guard !damaged else { return }
@@ -139,7 +146,9 @@ public struct EnvelopeParser {
             // The first record of a fetch is checked against nothing: a fetch with no marker starts at 0 today.
             // WP-R requirement: a fetch with no marker that starts above 0 seeds `highestMs` with its start; never
             // with start 0, or a re-read from 0 skips the first record of every ring counting past 180 days.
-            if let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
+            if let marker = referenceFrom, tag == marker.tag, ringMs == marker.ringMs { referenceFrom = nil }
+            let reference = referenceFrom == nil
+            if reference, let highest = highestMs, ringMs > highest, ringMs - highest > Self.maxForwardJumpMs { skip = true }
             let record = RingRecord(ringMs: ringMs, tag: tag, ctl: ctl, body: Array(envelope[(extStart + used) ..< extEnd]))
             if skip {
                 skipped.append(record)
@@ -147,7 +156,7 @@ public struct EnvelopeParser {
             } else {
                 records.append(record)
             }
-            highestMs = max(highestMs ?? 0, ringMs)
+            if reference { highestMs = max(highestMs ?? 0, ringMs) }
             previousInEnvelope = ringMs
             previousSkipped = skip
             index = extEnd
