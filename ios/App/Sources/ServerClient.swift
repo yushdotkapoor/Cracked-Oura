@@ -267,8 +267,10 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
                displayStyle: .struct)
     }
 
-    /// The URLRequest the real transport sends: no cache, no cookies, the body from memory.
-    public func urlRequest() -> URLRequest {
+    /// The URLRequest the real transport sends: no cache, no cookies, the body from memory. Nil unless the
+    /// scheme is https: Info.plist lets every load past ATS (project.yml), so nothing else refuses plain http.
+    public func urlRequest() -> URLRequest? {
+        guard url.scheme?.lowercased() == "https" else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
                                  timeoutInterval: timeoutSeconds)
         request.httpMethod = method
@@ -729,7 +731,7 @@ public final class PinnedURLSessionTransport: HTTPTransport, @unchecked Sendable
     deinit { session.invalidateAndCancel() }
 
     public func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
-        let urlRequest = request.urlRequest()
+        guard let urlRequest = request.urlRequest() else { return .failure(.network) }   // not https: not sent
         let holder = TaskHolder()
         let delegate = self.delegate
         let session = self.session

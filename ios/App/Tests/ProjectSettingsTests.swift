@@ -138,7 +138,22 @@ final class ProjectSettingsTests: XCTestCase {
         let modes = ["- audio", "- location", "- voip", "- remote-notification", "- processing",
                      "- bluetooth-peripheral", "- external-accessory"]
         XCTAssertFalse(lines.contains { modes.contains($0) })
-        XCTAssertFalse(lines.contains { $0.contains("NSAllowsArbitraryLoads") })
+    }
+
+    /// ATS refused the server's private CA after the pinned delegate had accepted it (-9802): the app's Info.plist
+    /// lets every load through, and the app alone holds https and the pin. Only that key, only on the app.
+    func testTheAppTargetLetsThePinnedSessionPastATS() throws {
+        let lines = try projectLines()
+        let targets = try XCTUnwrap(lines.firstIndex(of: "targets:"))
+        let app = try XCTUnwrap(lines[targets...].firstIndex(of: "OuraRing:"))
+        let end = try XCTUnwrap(lines[app...].firstIndex(of: "OuraRingJTest:"))
+        let properties = try XCTUnwrap(lines[app ..< end].firstIndex(of: "properties:"))
+        let ats = try XCTUnwrap(lines[properties ..< end].firstIndex(of: "NSAppTransportSecurity:"),
+                                "the app's info properties lack NSAppTransportSecurity")
+        XCTAssertEqual(lines[ats + 1], "NSAllowsArbitraryLoads: true")
+        XCTAssertEqual(lines.filter { $0.contains("NSAppTransportSecurity") }, ["NSAppTransportSecurity:"])
+        XCTAssertEqual(lines.filter { $0.contains("NSAllows") }, ["NSAllowsArbitraryLoads: true"])
+        XCTAssertFalse(lines.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
     }
 
     /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in

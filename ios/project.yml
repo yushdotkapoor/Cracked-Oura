@@ -91,6 +91,12 @@ targets:
           UISceneConfigurations: {}
         NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.
         NSLocalNetworkUsageDescription: Connects to your own server on your home network.
+        # ATS checks server trust again against the system's roots after the pinned delegate accepted it, and
+        # refuses the server's private CA (-9802, then -1200); the host comes from the bundle at run time, so no
+        # NSExceptionDomains entry can name it. The app holds the line itself: https only (ServerAddress.parse,
+        # HTTPRequest.urlRequest), the bundle's CA pinned and its client certificate (TLSPolicy, AuthChallenge.classify).
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         UIBackgroundModes:
           - bluetooth-central
           - fetch
