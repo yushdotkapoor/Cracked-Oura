@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# A read-only checklist of the Cracked Oura server: what is set up and what is not.
+#
+#   deploy/doctor.sh        run it as the user the cracked-oura service runs as
+#
+# One line per item:
+#   [done] <item>: <reason>
+#   [not done] <item>: <reason> → next: <the command or step that comes next>
+# Exit code 0 when every item is done, 1 otherwise (2: refused to run).
+#
+# The items: the service is active; the dashboard password is set; access.env is there; the installed nginx
+# site is what `oura-access.sh render` makes and is enabled; the device list has a device; the instance role is
+# live; backup.conf is there; the backup timer is enabled; lingering is on; the last backup is under 48 hours
+# old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"); the DNS name in access.env
+# resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies and
+# the age of its last upload (36 hours at most).
+#
+# Read-only: it writes no file, starts, stops or reloads nothing, and never runs sudo. What it cannot check
+# without root it says so, with the command to run. It prints no secret: no password, token, key or
+# certificate content (the ring serial is printed, as `cli ring status` prints it). The backend CLI runs only
+# when it would change nothing: when its files exist (it creates oura_config.json, oura_dashboard.json and the
+# database when they do not) and have the modes it sets (0700 for the data directory, 0600 for the database),
+# and without writing bytecode. The DNS check connects from this machine: a router that cannot loop a
+# connection back to its own public address fails it even when phones get through.
+#
+# Overrides. The defaults are the real server's; the tests point them at scratch copies:
+#   CRACKED_OURA_UNIT       the systemd user unit (default cracked-oura; its timer is <unit>-backup.timer)
+#   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura)
+#   CRACKED_OURA_PKI_DIR    oura-access.sh's directory (default <data dir>/pki)
+#   CRACKED_OURA_NGINX_ETC  where nginx's sites-available/ and sites-enabled/ are (default /etc/nginx)
+#   CRACKED_OURA_NGINX_DIR  the certificate directory named in the site (default /etc/nginx/cracked-oura)
+#   Every command (systemctl, loginctl, getent, timeout) is taken from PATH.
+set -uo pipefail
+export LC_ALL=C
+
+REPO=$(dirname -- "$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")")
+UNIT=${CRACKED_OURA_UNIT:-cracked-oura}
+TIMER=$UNIT-backup.timer
+DATA_DIR=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
+PKI_DIR=${CRACKED_OURA_PKI_DIR:-$DATA_DIR/pki}
+NGINX_ETC=${CRACKED_OURA_NGINX_ETC:-/etc/nginx}
+NGINX_CONF_DIR=${CRACKED_OURA_NGINX_DIR:-/etc/nginx/cracked-oura}
+NGINX_SITE=$NGINX_ETC/sites-available/cracked-oura
+NGINX_LINK=$NGINX_ETC/sites-enabled/cracked-oura
+ACCESS=$REPO/deploy/remote-access/oura-access.sh
+PY=$REPO/backend/venv/bin/python
+BACKUP_MAX_AGE_S=$((48 * 3600))
+UPLOAD_MAX_AGE_S=$((36 * 3600))
+export CRACKED_OURA_PKI_DIR=$PKI_DIR
+
+if [ "$(id -u)" = 0 ]; then
+    echo "doctor: run it as the user the $UNIT service runs as, without sudo." >&2
+    exit 2
+fi
+
+FAILED=0
+done_() { printf '[done] %s: %s\n' "$1" "$2"; }
+todo() {
+    printf '[not done] %s: %s → next: %s\n' "$1" "$2" "$3"
+    FAILED=1
+}
+q() { printf '%q' "$1"; }
+# A command to run from the checkout, written so it can be pasted anywhere.
+in_repo() { printf '(cd %s && %s)' "$(q "$REPO")" "$1"; }
+CLI="backend/venv/bin/python -m backend.src.cli"
+now=$(date +%s)
+ago() {
+    local n unit
+    if (($1 < 3600)); then n=$(($1 / 60)) unit=minute; elif (($1 < 172800)); then n=$(($1 / 3600)) unit=hour; else n=$(($1 / 86400)) unit=day; fi
+    if ((n == 1)); then echo "1 $unit ago"; else echo "$n ${unit}s ago"; fi
+}
+
+# The backend CLI, from the checkout, read-only as far as it goes: no bytecode, times in UTC.
+cli() { (cd -- "$REPO" && PYTHONDONTWRITEBYTECODE=1 TZ=UTC "$PY" -m backend.src.cli "$@" 2>/dev/null); }
+
+# --- The service --------------------------------------------------------------------------------------------
+
+unit_install="mkdir -p ~/.config/systemd/user && sed \"s|@REPO@|\$PWD|g\" deploy/systemd/cracked-oura.service > ~/.config/systemd/user/$UNIT.service && systemctl --user daemon-reload && systemctl --user enable --now $UNIT"
+load=$(systemctl --user show -p LoadState --value "$UNIT" 2>/dev/null) || load=""
+if [ "$load" != loaded ]; then
+    todo service "the user unit $UNIT is not installed" "$(in_repo "$unit_install")"
+elif systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+    done_ service "$UNIT is active"
+else
+    todo service "$UNIT is $(systemctl --user is-active "$UNIT" 2>/dev/null || true)" "systemctl --user start $UNIT"
+fi
+
+# --- The dashboard password ---------------------------------------------------------------------------------
+
+# Why the backend CLI cannot run without changing something ("" when it can), and what to do about it.
+cli_blocked="" cli_next=""
+if [ ! -d "$DATA_DIR" ]; then
+    cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="systemctl --user start $UNIT"
+elif [ ! -x "$PY" ]; then
+    cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see README.md, \"Headless server\""
+elif [ "$(stat -c %a -- "$DATA_DIR")" != 700 ]; then
+    cli_blocked="can't check: the data directory is not private, and the CLI would change that" cli_next="chmod 700 $(q "$DATA_DIR")"
+fi
+if [ -n "$cli_blocked" ]; then
+    todo password "$cli_blocked" "$cli_next"
+else
+    status=$(cli status) || status=""
+    case $status in
+        *$'\n'"Password:         set ("*) done_ password "the dashboard password is set" ;;
+        *"Password:         UNREADABLE"*) todo password "auth.json cannot be read, so nobody can sign in" "$(in_repo "$CLI set-password")" ;;
+        *"Password:         not set"*) todo password "no password, so browsers and phones cannot sign in" "$(in_repo "$CLI set-password")" ;;
+        *) todo password "\`cli status\` failed" "$(in_repo "$CLI status")" ;;
+    esac
+fi
+
+# --- Remote access (deploy/remote-access/oura-access.sh) ----------------------------------------------------
+
+access_init="$(q "$ACCESS") init <hostname> 27443"
+install_cmd="sudo $(q "$ACCESS") install"
+HOST="" PORT=""
+if [ -f "$PKI_DIR/access.env" ]; then
+    HOST=$(sed -n 's/^HOST=\([A-Za-z0-9.-]*\)$/\1/p' "$PKI_DIR/access.env" | head -n 1)
+    PORT=$(sed -n 's/^PORT=0*\([1-9][0-9]\{0,4\}\)$/\1/p' "$PKI_DIR/access.env" | head -n 1)
+    if [ -n "$HOST" ] && [ -n "$PORT" ]; then
+        done_ access.env "remote access is set up for $HOST:$PORT"
+    else
+        todo access.env "$PKI_DIR/access.env has no valid HOST or PORT" "$(q "$ACCESS") list   # says what is wrong"
+        HOST="" PORT=""
+    fi
+else
+    todo access.env "no $PKI_DIR/access.env: remote access is not set up" "$access_init"
+fi
+
+if [ -z "$HOST" ]; then
+    todo "nginx site" "needs access.env first" "$access_init"
+elif ! rendered=$("$ACCESS" render "$PORT" "$NGINX_CONF_DIR" 2>/dev/null); then
+    todo "nginx site" "oura-access.sh render failed" "$(q "$ACCESS") render $PORT $(q "$NGINX_CONF_DIR")"
+elif [ ! -e "$NGINX_SITE" ]; then
+    todo "nginx site" "$NGINX_SITE is not installed" "$install_cmd"
+elif [ ! -r "$NGINX_SITE" ]; then
+    todo "nginx site" "can't check without sudo ($NGINX_SITE is not readable)" \
+        "$(q "$ACCESS") render $PORT $(q "$NGINX_CONF_DIR") | sudo diff - $(q "$NGINX_SITE")"
+elif [ "$(cat -- "$NGINX_SITE")" != "$rendered" ]; then
+    todo "nginx site" "$NGINX_SITE differs from what oura-access.sh render makes now" "$install_cmd"
+elif [ ! -e "$NGINX_LINK" ]; then
+    todo "nginx site" "the site is installed but not enabled ($NGINX_LINK is missing)" "$install_cmd"
+else
+    done_ "nginx site" "$NGINX_SITE matches oura-access.sh render and is enabled"
+fi
+
+if [ -z "$HOST" ]; then
+    todo devices "needs access.env first" "$access_init"
+else
+    # `list` prints "Devices:" and then one "  <name> (expires ...)" line per device, or "  (none)".
+    devices=$("$ACCESS" list 2>/dev/null | sed -n '/^Devices:$/,$p' | sed -n 's/^  \([a-z0-9][a-z0-9-]*\) (expires.*/\1/p' |
+        tr '\n' ' ')
+    if [ -n "$devices" ]; then
+        done_ devices "on the device list: ${devices% }"
+    else
+        todo devices "no device on the list, so nobody can connect" "$(q "$ACCESS") add-device <name>"
+    fi
+fi
+
+# --- The instance role --------------------------------------------------------------------------------------
+
+role=""
+[ -f "$DATA_DIR/instance_role" ] && role=$(head -c 64 -- "$DATA_DIR/instance_role" | tr -d ' \t\r\n')
+case $role in
+    live) done_ role "the instance role is live" ;;
+    scratch) todo role "this data directory has the role scratch (a rehearsal one, for good)" \
+        "unset CRACKED_OURA_DATA_DIR, then run deploy/doctor.sh again" ;;
+    *) todo role "no instance role (permanent once set: docs/ring-live-setup.md step 4)" "$(in_repo "$CLI ring init-role live")" ;;
+esac
+
+# --- Backups (deploy/backup-data.sh, docs/backup.md) --------------------------------------------------------
+
+if [ -f "$DATA_DIR/backup.conf" ]; then
+    done_ backup.conf "$DATA_DIR/backup.conf is there"
+else
+    todo backup.conf "no $DATA_DIR/backup.conf" "docs/backup.md, \"One-time setup\", steps 1 to 4"
+fi
+
+timer_install="mkdir -p ~/.config/systemd/user && for u in cracked-oura-backup.service cracked-oura-backup.timer; do sed \"s|@REPO@|\$PWD|g\" deploy/systemd/\$u > ~/.config/systemd/user/\$u; done && systemctl --user daemon-reload && systemctl --user enable --now $TIMER"
+enabled=$(systemctl --user is-enabled "$TIMER" 2>/dev/null) || true
+case $enabled in
+    enabled) done_ "backup timer" "$TIMER is enabled" ;;
+    "" | not-found) todo "backup timer" "$TIMER is not installed" "$(in_repo "$timer_install")" ;;
+    *) todo "backup timer" "$TIMER is $enabled" "systemctl --user enable --now $TIMER" ;;
+esac
+
+linger=$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null) || linger=""
+if [ "$linger" = yes ]; then
+    done_ linger "lingering is on: the service and the timer run while you are logged out"
+else
+    todo linger "lingering is off: systemd stops the service and the timer when your last session ends" \
+        "sudo loginctl enable-linger $(id -un)"
+fi
+
+backup_now="$(q "$REPO/deploy/backup-data.sh")"
+status_file=$DATA_DIR/backup_status.json
+last_ok=""
+[ -f "$status_file" ] && last_ok=$(sed -n 's/.*"last_ok_at_ms": *\([0-9]\{1,15\}\).*/\1/p' "$status_file" | head -n 1)
+if [ -z "$last_ok" ]; then
+    todo "last backup" "no successful backup is recorded" "$backup_now"
+    todo "backup disk" "no successful backup is recorded" "$backup_now"
+else
+    age=$((now - last_ok / 1000))
+    if ((age <= BACKUP_MAX_AGE_S)); then
+        done_ "last backup" "$(ago "$age")"
+    else
+        todo "last backup" "$(ago "$age"), more than 48 hours" "$backup_now   # then: journalctl --user -u ${TIMER%.timer}"
+    fi
+    if grep -q '"dest_same_filesystem": *false' "$status_file"; then
+        done_ "backup disk" "the archives are on another filesystem than the data"
+    else
+        todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both" \
+            "set DEST in backup.conf to another disk, or copy the archives off this machine (docs/backup.md step 6)"
+    fi
+fi
+
+# --- The address the phones use -----------------------------------------------------------------------------
+
+# True when a TCP connection to address $1, port $2 opens within 5 seconds. Nothing is sent.
+# shellcheck disable=SC2016 # $1 and $2 are the inner bash's own arguments
+answers() { timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null; }
+
+if [ -z "$HOST" ]; then
+    todo "remote address" "needs access.env first" "$access_init"
+else
+    addr=$(getent hosts "$HOST" 2>/dev/null | awk '{ print $1; exit }') || addr=""
+    if [ -z "$addr" ]; then
+        todo "remote address" "$HOST does not resolve" "point $HOST at this network's public address (the router's dynamic DNS), then: getent hosts $HOST"
+    elif answers "$addr" "$PORT"; then
+        done_ "remote address" "$HOST resolves and port $PORT answers"
+    else
+        todo "remote address" "$HOST resolves, but port $PORT does not answer from here" \
+            "forward TCP $PORT on the router to this machine and check nginx: systemctl status nginx"
+    fi
+fi
+
+# --- The ring (cli ring status) -----------------------------------------------------------------------------
+
+ring_missing=""
+for f in oura_database.db instance_role oura_config.json oura_dashboard.json; do
+    [ -f "$DATA_DIR/$f" ] || ring_missing="$ring_missing $f"
+done
+if [ -n "$cli_blocked" ]; then
+    todo ring "$cli_blocked" "$cli_next"
+    todo "last upload" "no ring status" "$cli_next"
+elif [ "$role" != live ]; then
+    todo ring "no ring status without the role live" "the role line above"
+    todo "last upload" "no ring status without the role live" "the role line above"
+elif [ -n "$ring_missing" ]; then
+    todo ring "the data directory has no${ring_missing} yet (the service writes them)" "systemctl --user start $UNIT"
+    todo "last upload" "no ring status" "systemctl --user start $UNIT"
+elif [ "$(stat -c %a -- "$DATA_DIR/oura_database.db")" != 600 ]; then
+    todo ring "can't check: the database is not private, and the CLI would change that" "chmod 600 $(q "$DATA_DIR/oura_database.db")"
+    todo "last upload" "no ring status" "chmod 600 $(q "$DATA_DIR/oura_database.db")"
+elif ! ring_status=$(cli ring status); then
+    todo ring "\`cli ring status\` failed" "$(in_repo "$CLI ring status")"
+    todo "last upload" "no ring status" "$(in_repo "$CLI ring status")"
+else
+    serial="" state="" key="" upload="" rings=0
+    # One ring block: "Ring <serial>: <state>", then indented lines, among them "  key ..." and "  last upload ...".
+    ring_lines() {
+        [ -n "$serial" ] || return 0
+        rings=$((rings + 1))
+        local label="ring $serial"
+        case $state in
+            ended*) done_ "$label" "ended (its uploads stay stored)"; return 0 ;;
+            authorised*) todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/ring-live-setup.md)" ;;
+            registered*)
+                case $key in
+                    *"2 of 2 copies confirmed"*"; proven on the ring")
+                        done_ "$label" "registered; key: 2 of 2 copies confirmed, proven on the ring" ;;
+                    *"of 2 copies confirmed (offline copy not confirmed)"*)
+                        todo "$label" "registered; the key's offline copy is not confirmed" "$(in_repo "$CLI ring confirm-key $serial")" ;;
+                    *"of 2 copies confirmed"*)
+                        todo "$label" "registered; the key is not yet proven on the ring" "sync the ring in the app; its next connection proves the key" ;;
+                    *unknown*)
+                        todo "$label" "registered; ring_keys.json cannot be read" "docs/backup.md, \"Restore onto the server\"" ;;
+                    *)
+                        todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/ring-live-setup.md)" ;;
+                esac ;;
+            *) todo "$label" "state unknown: ${state:0:40}" "$(in_repo "$CLI ring status")" ;;
+        esac
+        case $state in registered*) ;; *) return 0 ;; esac
+        local when at
+        when=${upload%% by *}
+        if [ "$upload" = none ] || ! at=$(date -d "$when" +%s 2>/dev/null); then
+            todo "last upload $serial" "none yet" "sync the ring in the app"
+        elif ((now - at <= UPLOAD_MAX_AGE_S)); then
+            done_ "last upload $serial" "$(ago "$((now - at))")"
+        else
+            todo "last upload $serial" "$(ago "$((now - at))"), more than 36 hours" "open the app and sync the ring"
+        fi
+    }
+    while IFS= read -r line; do
+        if [[ $line =~ ^Ring\ ([A-Za-z0-9]{1,32}):\ (.*)$ ]]; then
+            ring_lines
+            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload=""
+        elif [[ $line =~ ^\ \ key\ +(.*)$ ]]; then
+            key=${BASH_REMATCH[1]}
+        elif [[ $line =~ ^\ \ last\ upload\ +(.*)$ ]]; then
+            upload=${BASH_REMATCH[1]}
+        elif [[ $line =~ ^[^\ ] ]]; then
+            ring_lines
+            serial=""
+        fi
+    done <<<"$ring_status"
+    ring_lines
+    if [ "$rings" = 0 ]; then
+        todo ring "no ring is authorised" "$(in_repo "$CLI ring authorise <serial>")   # docs/ring-live-setup.md step 5"
+        todo "last upload" "no ring" "the ring line above"
+    fi
+fi
+
+exit "$FAILED"
