@@ -383,7 +383,7 @@ def _import_retry_status(now_ms: int) -> Dict[str, Any]:
     and `retryable_age_s` (the age in whole seconds of the newest kept copy, null when none is kept).
     The kept copies are read by sync.py only, never here.
     """
-    from .. import sync  # late import: sync builds the sync service, which ring tools do not need
+    from .. import import_retry as sync  # not sync itself: loading it rewrites oura_config.json (ConfigManager)
 
     return dict(sync.import_retry_status(now_ms))
 

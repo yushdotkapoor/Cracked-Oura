@@ -17,8 +17,8 @@ password, your team id or your bundle id into an issue, a commit or a chat that 
 
 Two kinds of pages are not part of this path:
 
-- [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost. Never run
-  it as a test.
+- [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you
+  are asked to after `deploy/update.sh` stopped with exit 3 (7.1). Never run it as a test.
 - [dev/](dev/) is project research. Its before-reset half (the J tests J1 to J4, the J3 result, the
   rehearsal) was done for an Oura Ring 5 on firmware 2.2.12, so an owner of that ring skips it. J5 and
   the after-reset measurements are still open on the first ring (see
@@ -400,7 +400,8 @@ the other lines say. Send the block, and only the block. Never send, paste or ph
 [backup.md](backup.md).
 
 Backups are done. Restoring onto the server is **not** part of setup:
-[disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost.
+[disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you are
+asked to after `deploy/update.sh` stopped with exit 3 (7.1).
 
 ## 4. The app on the phone
 
@@ -1067,79 +1068,97 @@ Setup is done.
 deploy/update.sh
 ```
 
-It notes the commit that runs now, pulls, updates the Python packages (with uv or pip, whichever made
-the venv) and the web UI, takes a backup, restarts the service and checks it: the health answer, the
-unit, the journal and the schema. If the check fails, it tries to go back to the noted commit. Its
-exit code says whether it did (`echo $?` prints it).
+Its way back is the **deployed commit**: the last one it updated to or rolled back to cleanly,
+recorded in `refs/cracked-oura/deployed`. The first run has no record yet and takes the commit the
+service last started on, when git still knows it. In this order, it:
 
-**Success:** exit code 0. Its summary names both commits and the backup, or it says the checkout is
-already up to date and changes nothing.
+1. refuses if, for example, another run holds its lock, a stop marker is there (below), the service
+   runs from another checkout, the checkout has changes, or `deploy/backup-data.sh --check` fails;
+2. pulls (`git pull --ff-only`). After a rollback, it first returns the checkout to `main` by itself;
+3. updates the Python packages (with uv or pip, whichever made the venv) and the web UI;
+4. takes a backup;
+5. restarts the service and checks it: the health answer, the unit, the journal (no `ERROR`,
+   `Traceback`, `Could not` or `Cannot add`) and the `ring_decode_state` schema;
+6. if anything from step 3 on fails: stops the service if it restarted it, then goes back to the
+   deployed commit, rebuilds it, restarts it and checks it again. It **never** goes back after a
+   migration (the deployed commit may not read what the new code wrote), nor when no way back is
+   known: then it stops with exit 3.
 
-**If it fails,** read its message and its exit code:
+Its exit code says what happened (`echo $?` prints it):
 
-- **2:** refused before anything changed, for example a checkout with changes, one not on a branch, or
-  a failed `deploy/backup-data.sh --check`. Fix what it names and run it again.
-- **1:** it failed and changed nothing, or it went back to the noted commit by itself and that commit
-  runs and passed the check again; the message says which. After going back the checkout is on the
-  old commit, not on a branch: once a fix is pushed, run the `git checkout` line it prints, then
+- **0:** updated. The summary names both commits and the backup, or it says nothing is new and
+  changes nothing.
+- **1:** it failed before the restart, and nothing was restarted (the message says where the checkout
+  is), or it failed and rolled back: the deployed commit runs again and passed the check. After a
+  rollback the checkout is on that commit, not on a branch; once a fix is pushed, just run
   `deploy/update.sh` again. Send its output.
-- **3:** it did **not** go back, because a migration ran or the way back failed too. The service may
-  be down. Do nothing else: send the output and ask. Restore nothing yourself.
+- **2:** refused before anything changed: for example changes in the checkout, a failed
+  `deploy/backup-data.sh --check`, another run under way, or a stop marker is present. Fix what it
+  names and run it again; for a stop marker, send its output and ask.
+- **3:** stopped **without** a rollback: a migration ran (or may have), no way back is known, the
+  rollback failed too, or the run was interrupted after it began the restart. The service may be
+  stopped or down. Do nothing else: send the output and ask. Restore nothing yourself.
 
-What it does, should you ever need it by hand:
+After exit 3, and after any run cut off from the restart on (a closed terminal, Ctrl-C), the stop
+marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
+Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
+
+**Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
+it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
+then start the service. Never start it before the restore: that would run the deployed commit on the
+migrated database. Never restore before the checkout: disaster-restore.md starts the service at its
+end, which would run the new code on the restored database.
+
+Run both blocks in the same terminal, from the checkout. First, the way back, as the stop marker
+records it (this changes nothing):
 
 ```sh
-git status --short
-OLD=$(git rev-parse HEAD)
-echo "$OLD"
-git pull --ff-only
+OLD=$(sed -n 's/^deployed commit (the way back): \([0-9a-f]\{40,\}\)$/\1/p' .git/cracked-oura-update.stopped)
+echo "${OLD:-none known}"
+```
+
+- It must print a long commit id that begins with the deployed commit the message names. If it prints
+  `none known`, or anything else, stop and ask, and run nothing below.
+
+Then stop the service, record the way back, check it out and rebuild it:
+
+```sh
+systemctl --user stop cracked-oura
+git update-ref refs/cracked-oura/deployed "$OLD"
+git symbolic-ref refs/cracked-oura/branch refs/heads/main
+git checkout --detach "$OLD"
 backend/venv/bin/python -m pip install -r backend/requirements.txt
 cd frontend
 npm ci --legacy-peer-deps
 npm run build:web
 cd ..
-deploy/backup-data.sh
-systemctl --user restart cracked-oura
-for _ in $(seq 60); do curl -fs http://127.0.0.1:27419/api/health && break; sleep 0.5; done; echo
-systemctl --user is-active cracked-oura
-journalctl --user -u cracked-oura --since "-5 min" --no-pager | grep -E 'Schema v|Rebuilt|Migration step|Could not|Cannot add|ERROR'
+test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura/deployed)" = "$OLD" && echo "on the deployed commit"
 ```
 
-- `git status --short` must print nothing. Write down what `echo "$OLD"` prints: it is the way back.
+- The last line must print exactly `on the deployed commit`. If it prints nothing, or a line before it
+  printed an error (`fatal:`, `error:`, `ERROR`, `npm ERR!`), stop and ask, and restore nothing: the
+  checkout may still hold the new code.
+- The `update-ref` and `symbolic-ref` lines let the next `deploy/update.sh` return to `main` by itself,
+  as after a rollback. With no schema version recorded for that commit, a later failed update stops
+  instead of rolling back.
 - With a venv that has no pip, use `uv pip install --python backend/venv/bin/python -r
   backend/requirements.txt` (1.2). Never `npm run build` (1.2).
-- **Pass:** `{"ok":true}` and `active`. Starting runs the migrations: missing tables, columns and
-  indexes are added, and the data is left as it is.
-- The journal line `Schema v… (was …): …` appears only when something was added; no such line is a
-  pass too. `Rebuilt ring_decode_state` is a repair the server makes at startup of a table that an
-  early branch build made wrong (nullable columns that would re-decode the whole ring history every 30
-  seconds); it is fine.
-- Stop and send the lines if you see an `ERROR` line, `Could not add column …`, `Could not create
-  index …` or `Cannot add primary key column …` (the last three are only warnings, and the service runs
-  on without that column or index).
-- Then this read-only query must print four lines, each with `|1|` in the middle:
+- If you are asked to restore a backup: restore the one you are asked to, now, with the service still
+  stopped. An archive `deploy/update.sh` just took is on the server only, until the Mac's next pull.
+  So first, on the Mac, pull at once as in 3.4:
 
   ```sh
-  sqlite3 -readonly ~/.local/share/CrackedOura/oura_database.db "SELECT name, \"notnull\", dflt_value FROM pragma_table_info('ring_decode_state') WHERE name IN ('collided_by_chunk','undated_windows','far_windows','redecode_requests') ORDER BY name;"
+  launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+  tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
   ```
 
-**Going back by hand:** only if `deploy/update.sh` asked you to, and only when no migration ran (in
-its output, no `STOPPED WITHOUT A ROLLBACK`; by hand, no `Schema v… (was …)` line in the journal).
-Type the commit to go back to when `read` waits: the one `deploy/update.sh` names, or what
-`echo "$OLD"` printed.
+  Run the `tail` line again until its last line is `<date> <time> ok`, with a time after your
+  `kickstart`. Then `ls ~/CrackedOuraBackups` must list the archive you are to restore. Then restore
+  it as [disaster-restore.md](disaster-restore.md) shows, from its first block on. That page starts
+  the service at its end; don't start it earlier.
+- Otherwise, start it: `systemctl --user start cracked-oura`.
 
-```sh
-read -r OLD
-git checkout "${OLD:?}"
-backend/venv/bin/python -m pip install -r backend/requirements.txt
-cd frontend
-npm ci --legacy-peer-deps
-npm run build:web
-cd ..
-systemctl --user restart cracked-oura
-```
-
-Then send what you saw. `git checkout main` brings the checkout back to `main` later.
+Then run `deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are asked.
 
 ### 7.2 Server: the doctor (new)
 
@@ -1170,7 +1189,8 @@ steps are not checked.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
 - Take a backup right after any change to the ring setup: `deploy/backup-data.sh`.
-- If the server's disk is lost, and only then: [disaster-restore.md](disaster-restore.md).
+- Only after the server's disk is lost, or when you are asked to after `deploy/update.sh` stopped with
+  exit 3 (7.1): [disaster-restore.md](disaster-restore.md).
 
 ### 7.4 Mac: app updates and the yearly profile (new)
 

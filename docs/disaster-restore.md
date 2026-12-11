@@ -1,8 +1,9 @@
 # Disaster restore: the server's disk is lost
 
 > [!CAUTION]
-> **STOP: only after losing the server's disk; never as a test.** The first block below stops the
-> service and moves the live data directory aside. Run nothing on this page as part of setup or to try
+> **STOP: only after the server's disk is lost, or when you are asked to after `deploy/update.sh`
+> stopped with exit 3; never as a test.** The first block below stops the service and moves the live
+> data directory aside. Run nothing on this page as part of setup or to try
 > a restore: the restore test is step 3.5 of [setup.md](setup.md), on the Mac, and touches nothing on
 > the server.
 

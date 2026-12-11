@@ -892,7 +892,7 @@ def _retryable_age_s(retry: Dict[str, Any], now_ms: int) -> Optional[int]:
     """
     if retry.get("retryable_age_s") is not None:
         return retry["retryable_age_s"]
-    from backend.src import sync
+    from backend.src import import_retry as sync  # not sync itself: loading it rewrites oura_config.json
 
     copies = sync.import_retry_copies(now_ms)  # oldest first
     return max(0, (now_ms - copies[-1]["made_at_ms"]) // 1000) if copies else None
