@@ -71,18 +71,23 @@ pull() {
     mkdir -p "$LOCAL_DIR" || return 1
     chmod 700 "$LOCAL_DIR" || return 1
     "$rsync_bin" -a --ignore-existing --exclude '.*' --include 'cracked-oura-*.tar.gpg' --exclude '*' \
-        -e "ssh -i '$KEY' -o IdentitiesOnly=yes -o PreferredAuthentications=publickey $3" \
+        -e "ssh -i '$KEY' -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o ControlPath=none $3" \
         "$server:./" "$LOCAL_DIR/"
 }
 
-# unrestricted <server> <more ssh options, or "">: true when the server runs a command of ours, so the
+# unrestricted <server> <more ssh options, or "">: 0 when the server runs a command of ours, so the
 # authorized_keys line is not in force: ssh got in with another key (an IdentityFile of ~/.ssh/config, say).
+# 1 when the line is in force (rrsync refused the command), 2 when ssh could not get in at all.
 # The marker is only in what a shell prints, not in the command, which an older rrsync repeats when it refuses.
+# ControlPath=none: never ride a connection ~/.ssh/config shares, which another key opened.
 unrestricted() {
     # shellcheck disable=SC2086 # $2 splits into ssh's options, or into none
-    out=$(ssh -n -i "$KEY" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey $2 "$1" \
+    out=$(ssh -n -i "$KEY" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o ControlPath=none $2 "$1" \
         printf cracked-oura-%s unrestricted 2>&1)
+    rc=$?
     case $out in *cracked-oura-unrestricted*) return 0 ;; esac
+    # ssh exits 255 when it cannot connect or log in; an older (perl) rrsync may too, but names itself.
+    case $rc:$out in 255:*rrsync*) return 1 ;; 255:*) return 2 ;; esac
     return 1
 }
 
@@ -190,15 +195,21 @@ run_job() {
     rsync_bin=$1 server=$2
     check_server "$server"
     echo "$(date '+%Y-%m-%d %H:%M:%S') pulling"
+    # The network may need a moment after the Mac wakes: 3 tries, each checking the key's line before it pulls.
     # BatchMode: never wait for a prompt; the host key must be known (--install's pull confirmed it).
-    if unrestricted "$server" "-o BatchMode=yes"; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S') STOPPED: the server ran a command for this key, so its authorized_keys line is not in force; nothing was pulled"
-        notify
-        exit 1
-    fi
-    # The network may need a moment after the Mac wakes.
     tries=1
-    until pull "$rsync_bin" "$server" "-o BatchMode=yes"; do
+    while :; do
+        probe=0
+        unrestricted "$server" "-o BatchMode=yes" || probe=$?
+        case $probe in
+        0)
+            echo "$(date '+%Y-%m-%d %H:%M:%S') STOPPED: the server ran a command for this key, so its authorized_keys line is not in force; nothing was pulled"
+            notify
+            exit 1
+            ;;
+        1) pull "$rsync_bin" "$server" "-o BatchMode=yes" && break ;;
+        *) echo "$(date '+%Y-%m-%d %H:%M:%S') could not reach the server: $out" ;;
+        esac
         if [ "$tries" -ge 3 ]; then
             echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED after $tries tries"
             notify

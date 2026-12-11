@@ -503,6 +503,12 @@ while i < len(args) and args[i].startswith("-"):
 host, command = args[i], " ".join(args[i + 1:])
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write("ssh " + " ".join(args) + "\n")
+down = os.environ["STUB_LOG"] + ".down"  # STUB_SSH_DOWN=n: the first n connections fail, as with no network
+failed = int(open(down).read()) if os.path.exists(down) else 0
+if failed < int(os.environ.get("STUB_SSH_DOWN", "0")):
+    open(down, "w").write(str(failed + 1))
+    sys.stderr.write("ssh: connect to host server.invalid port 22: Network is unreachable\n")
+    sys.exit(255)
 blob = open(key + ".pub").read().split()[1]
 server_home = os.environ["FAKE_SERVER_HOME"]
 for line in open(os.path.join(server_home, ".ssh", "authorized_keys")):
@@ -628,9 +634,13 @@ def test_pull_backups_install_prints_one_restricted_read_only_line_pulls_and_ins
     assert "-o BatchMode=yes owner@server.invalid printf cracked-oura-%s unrestricted\n" in pull.calls()
     # Unattended: never a prompt, and this key only.
     assert re.search(r"^ssh -i \S+/\.ssh/cracked-oura-backups -o IdentitiesOnly=yes "
-                     r"-o PreferredAuthentications=publickey -o BatchMode=yes "
+                     r"-o PreferredAuthentications=publickey -o ControlPath=none -o BatchMode=yes "
                      r"(-l owner server\.invalid|owner@server\.invalid) rsync --server --sender ",
                      pull.calls().splitlines()[-1]), pull.calls()
+    # Never a connection ~/.ssh/config shares: the probe and the pull, at --install and daily.
+    ours = [c for c in pull.calls().splitlines() if "-o PreferredAuthentications=publickey" in c]
+    assert sum("unrestricted" in c for c in ours) == 2 and sum("rsync --server" in c for c in ours) == 2, ours
+    assert all(" -o ControlPath=none " in c for c in ours), ours
     assert pull.local_files()["cracked-oura-20261203T043000Z.tar.gpg"] == b"new"
     assert pull.local_files()["cracked-oura-20261201T043000Z.tar.gpg"] == b"kept as it is"
     assert "osascript" not in pull.calls()
@@ -676,6 +686,44 @@ def test_pull_backups_daily_job_stops_when_ssh_gets_in_with_another_key(pull):
     assert "osascript -e display notification" in pull.calls()
     assert pull.local_files() == before  # nothing came over, not even archives
     assert "rsync --server" not in pull.calls().rsplit("printf cracked-oura-%s unrestricted", 1)[-1]
+
+
+@pytest.mark.parametrize("other_key", [False, True], ids=["healthy", "another-key"])
+def test_pull_backups_daily_job_checks_the_key_before_every_try(pull, other_key):
+    rc, out, err, _ = pull.install()
+    assert rc == 0, out + err
+    pull.log.unlink()
+    (pull.server_dir / "cracked-oura-20261203T043000Z.tar.gpg").write_bytes(b"new")
+    env = {**pull.env, "STUB_SSH_DOWN": "1"}  # no network yet when the Mac wakes
+    if other_key:
+        pull.authorized_keys.write_text("")
+        env["FAKE_OTHER_KEY"] = "1"
+    job = _run(["/bin/bash", pull.job, "--run", shutil.which("rsync"), "owner@server.invalid"], env)
+    steps = ["probe" if "unrestricted" in c else "pull" if "rsync --server" in c else c
+             for c in pull.calls().splitlines() if not c.startswith("osascript")]
+    assert "could not reach the server: ssh: connect to host" in job.stdout
+    if other_key:
+        assert job.returncode == 1 and "STOPPED" in job.stdout
+        assert steps == ["probe", "sleep 60", "probe"]
+        assert "cracked-oura-20261203T043000Z.tar.gpg" not in pull.local_files()
+    else:
+        assert job.returncode == 0, job.stdout + job.stderr
+        assert steps == ["probe", "sleep 60", "probe", "pull"]
+        assert pull.local_files()["cracked-oura-20261203T043000Z.tar.gpg"] == b"new"
+
+
+def test_pull_backups_daily_job_pulls_when_an_older_rrsync_refuses_the_check_with_255(pull):
+    rc, out, err, _ = pull.install()
+    assert rc == 0, out + err
+    # An older (perl) rrsync refuses with its name in the message and may exit 255, as ssh does when it fails.
+    pub = " ".join(pull.key.with_suffix(".pub").read_text().split()[:2])
+    pull.authorized_keys.write_text(
+        'restrict,command="case $SSH_ORIGINAL_COMMAND in rsync*) exec rrsync -ro ~/backups/cracked-oura ;; '
+        '*) echo rrsync: not rsync >&2; exit 255 ;; esac" ' + pub + "\n")
+    (pull.server_dir / "cracked-oura-20261203T043000Z.tar.gpg").write_bytes(b"new")
+    job = _run(["/bin/bash", pull.job, "--run", shutil.which("rsync"), "owner@server.invalid"], pull.env)
+    assert job.returncode == 0, job.stdout + job.stderr
+    assert pull.local_files()["cracked-oura-20261203T043000Z.tar.gpg"] == b"new"
 
 
 def test_pull_backups_install_stops_when_the_server_lets_the_key_run_commands(pull):

@@ -55,7 +55,8 @@ redact() {
     while IFS= read -r line || [ -n "$line" ]; do
         [ -z "$bundle" ] || line=${line//"$bundle"/<bundle id>}
         [ -z "$team" ] || line=${line//"$team"/<team>}
-        line=${line//"$repo/"/}
+        # "$repo"\/, not "$repo/": bash 3.2 takes a quoted / for the separator.
+        line=${line//"$repo"\//}
         [ -z "$HOME" ] || line=${line//"$HOME"/"$tilde"}
         printf '   %s\n' "$line"
     done
