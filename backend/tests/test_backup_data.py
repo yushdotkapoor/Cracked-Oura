@@ -1612,11 +1612,6 @@ MAC_BLOCKS = {  # the first line of every code block the owner runs on the Mac
                   "rsync -a --ignore-existing", "set -o pipefail\nR=$(mktemp -d)", 'CRACKED_OURA_DATA_DIR="$R"',
                   'rm -rf "$R"'),
     "disaster-restore.md": ("SERVER_DATA=",),
-    "setup.md": ("read -r SERVER\nmkdir -m 700 ~/oura-bundle\nscp",
-                 "read -r SERVER\nmkdir -m 700 ~/oura-bundle\nBUNDLE=",
-                 "deploy/mac/backup-key.sh", "deploy/mac/pull-backups.sh --install", "xcode-select -p",
-                 "touch ios/Local.xcconfig", "git pull\nios/scripts/mac-check.sh", "open ios/OuraRing.xcodeproj",
-                 "git pull\nios/scripts/update-phone.sh"),
 }
 
 
@@ -1627,6 +1622,30 @@ def test_no_block_run_on_the_mac_has_a_hash():
         for first in firsts:
             found = [b for b in blocks if b.startswith(first)]
             assert len(found) == 1 and "#" not in found[0], (name, first, found)
+
+
+def _setup_blocks_on_the_mac() -> list:
+    """Every code block of setup.md under a step whose place label names the Mac ("### 3.4 Mac and Server: ...")."""
+    found, mac, block = [], False, None
+    for line in (REPO / "docs" / "setup.md").read_text().splitlines():
+        if block is None and line.startswith("### "):
+            mac = re.match(r"### [\d.]+ [^:]*\bMac\b[^:]*:", line) is not None
+        elif line.strip().startswith("```"):
+            if block is not None and mac:
+                found.append("\n".join(block))
+            block = [] if block is None else None
+        elif block is not None:
+            block.append(line)
+    return found
+
+
+def test_no_block_run_on_the_mac_in_setup_md_has_a_hash():
+    """As above, for setup.md: its steps say where they run, so every block of a Mac step is pasted into zsh."""
+    blocks = _setup_blocks_on_the_mac()
+    for first in ("brew install gnupg", "read -r SERVER", "ios/scripts/update-phone.sh", "tail -3 ~/Library"):
+        assert any(b.lstrip().startswith(first) for b in blocks), first
+    assert not any("deploy/update.sh" in b for b in blocks)  # 7.1 is a Server step
+    assert not [b for b in blocks if "#" in b]
 
 
 def test_docs_say_which_files_in_dest_the_script_ever_deletes():

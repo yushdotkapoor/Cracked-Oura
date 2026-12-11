@@ -8,10 +8,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ROOTS = ("README.md", "ROADMAP.md", "docs", "deploy", "backend/src", "backend/tests", "ios")
-SKIP_DIRS = {".build", "mac-results", "__pycache__", "node_modules"}
+SKIP_DIRS = {".build", "mac-results", "mac-summaries", "__pycache__", "node_modules"}
 TEXT = {".md", ".py", ".sh", ".swift", ".yml", ".xcconfig", ".sql", ".service", ".timer", ".template"}
 DOC_PATH = re.compile(r"\bdocs/[A-Za-z0-9_./-]*\.(?:md|sql)\b")
 LINK = re.compile(r"\]\(([^)\s#]*)(?:#([^)\s]+))?\)")
+# "docs/setup.md step 6.1", "setup.md, section 7.1", "[docs/setup.md](docs/setup.md), step 4"; not ring-live-setup.md.
+STEP_REF = re.compile(r"(?<![\w-])setup\.md\)?,? (?:steps?|section) (\d+(?:\.\d+)?)")
 
 
 def _files():
@@ -54,3 +56,25 @@ def test_the_check_sees_the_app_text_and_a_moved_path():
     assert "docs/dev/ring-device-tests.md" in DOC_PATH.findall(pairing.read_text())
     assert DOC_PATH.findall("see docs/ring-device-tests.md.") == ["docs/ring-device-tests.md"]
     assert not (REPO / "docs/ring-device-tests.md").exists()
+
+
+def _setup_steps() -> set:
+    """The numbers setup.md's headings start with: "## 6. The ring" gives 6, "### 6.1 Server: ..." gives 6.1."""
+    return set(re.findall(r"^#{2,3} (\d+(?:\.\d+)?)\.? ", (REPO / "docs/setup.md").read_text(), flags=re.M))
+
+
+def test_every_setup_step_named_elsewhere_is_a_heading_of_setup_md():
+    """Scripts and docs cite setup.md by step number; renumbering a heading must not leave them pointing nowhere."""
+    steps = _setup_steps()
+    missing = [f"{f.relative_to(REPO)}: setup.md step {n}"
+               for f in _files() for n in STEP_REF.findall(f.read_text(errors="replace")) if n not in steps]
+    assert not missing, "\n".join(missing)
+
+
+def test_the_step_check_reads_the_forms_the_scripts_use():
+    assert {"3", "4.2", "5.1", "6", "6.1", "7.1"} <= _setup_steps()
+    assert "6.12" not in _setup_steps()
+    assert STEP_REF.findall("see docs/setup.md section 7.1.") == ["7.1"]
+    assert STEP_REF.findall("(docs/setup.md, step 4.2)") == ["4.2"]
+    assert STEP_REF.findall("[docs/setup.md](docs/setup.md), step 6") == ["6"]
+    assert STEP_REF.findall("docs/ring-live-setup.md step 3") == []

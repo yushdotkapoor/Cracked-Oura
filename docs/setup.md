@@ -19,13 +19,18 @@ Two kinds of pages are not part of this path:
 
 - [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost. Never run
   it as a test.
-- [dev/](dev/) is project research, done once. Owners skip it.
+- [dev/](dev/) is project research. Its before-reset half (the J tests J1 to J4, the J3 result, the
+  rehearsal) was done for an Oura Ring 5 on firmware 2.2.12, so an owner of that ring skips it. J5 and
+  the after-reset measurements are still open on the first ring (see
+  [First ring only, until measured](#first-ring-only-until-measured)). An owner with another model or
+  firmware follows those pages instead of skipping them (the STOP line of step 6).
 
 [backup.md](backup.md) is the reference behind step 3: what an archive holds, the same steps by hand,
 and a table of error messages.
 
-**Where am I?** On the server, `deploy/doctor.sh` (new) prints each step as done or not done, and the
-next command to run. It only reads, so run it whenever you like.
+**Where am I?** On the server, `deploy/doctor.sh` (new) prints each server-side item as done or not
+done, and the next command to run. It only reads, so run it whenever you like. It does not check the
+Mac or iPhone steps.
 
 ## What you need
 
@@ -33,7 +38,8 @@ next command to run. It only reads, so run it whenever you like.
   gpg and nginx, and `sudo` for you.
 - A DNS name that points at your home, such as your router's dynamic DNS name, and access to your
   router to forward one port.
-- A Mac with Homebrew, and room for Xcode.
+- A Mac with Homebrew, and room for Xcode. ssh from the Mac to the server must work: `ssh <name>`
+  logs you in, where `<name>` is what you type to reach the server.
 - A paid Apple Developer Program team (step 4). A free Personal Team will not do.
 - The iPhone, the Oura Ring 5 and its charger, and the Oura app still set up with the ring.
 - A password manager.
@@ -55,7 +61,8 @@ echo "${CRACKED_OURA_DATA_DIR-unset}"
 `~/.local/share/CrackedOura`, and so must every command in this guide. If it printed a path, open a
 new terminal without that variable.
 
-Every Server command below runs from `~/Oura`. In a new terminal, run `cd ~/Oura` first.
+Every Server command below runs from `~/Oura`. In a new terminal, run `cd ~/Oura` and
+`echo "${CRACKED_OURA_DATA_DIR-unset}"` first; the second must print `unset`.
 
 ### 1.2 Server: install the backend and the web UI
 
@@ -76,7 +83,11 @@ hidden browser for the Oura sign-in.
 
 **If it fails:**
 
-- `No module named pip`: the venv was made by uv, which leaves pip out. Install with uv instead:
+- `ensurepip is not available` at the venv line, or `No module named pip` with a venv that uv did not
+  make: the system lacks Python's venv module. Run `sudo apt install python3-venv`, then
+  `rm -rf backend/venv`, and run the block again.
+- `No module named pip` with a venv that uv made (`grep '^uv' backend/venv/pyvenv.cfg` prints a line):
+  uv leaves pip out. Install with uv instead:
 
   ```sh
   uv pip install --python backend/venv/bin/python -r backend/requirements.txt
@@ -181,6 +192,11 @@ sudo deploy/remote-access/oura-access.sh install
 **Success:** it ends with `Installed. Forward TCP <port> on your router to this machine, …`. Do that
 now, in your router's admin page: forward TCP 27443 to this machine.
 
+**Home Wi-Fi.** Some routers cannot loop a connection to their own public address back inside (no NAT
+loopback). Then the DNS name works over mobile data but fails on your home Wi-Fi. The fix is a local
+DNS record for the same name, in the router or a Pi-hole, pointing at the server's LAN address
+(`hostname -I` on the server prints it first).
+
 **If it fails:** if `nginx -t` refuses the site, the step puts the nginx files back as they were,
 does not reload, and says so: fix what `nginx -t` names and run the step again. If it fails or is
 interrupted after `nginx -t` passed (at the reload), it still puts the files back, but says:
@@ -229,7 +245,9 @@ with the password of 1.3. On the iPhone, **Add to Home Screen** shows a letter a
 real icon, run `deploy/remote-access/oura-access.sh icon-profile` on the server and install the
 profile it names the same way.
 
-**If it fails:** a closed connection means the device has no key, or the port is not forwarded.
+**If it fails:** a closed connection means the device has no key, or the port is not forwarded. If it
+works over mobile data but not on your home Wi-Fi, the router has no NAT loopback: add the local DNS
+record of 2.3.
 
 ### 2.5 Mac: sign in to Oura (the export automation)
 
@@ -260,18 +278,26 @@ Every Mac command below runs from `~/Oura`.
 ### 3.2 Mac: create the backup key (new)
 
 ```sh
+brew install gnupg
 deploy/mac/backup-key.sh
 ```
 
-It makes the GPG key "Cracked Oura backup" and puts what you must keep in one folder.
+It makes the GPG key "Cracked Oura backup" (or uses the one this Mac already has). gpg asks for a
+passphrase twice: once to make the key, once to export it. Pick a strong one and keep it in your
+password manager.
 
-- It asks for a passphrase. Pick a strong one and keep it in your password manager.
-- Store the private-key copy and the revocation certificate it made off the Mac: in your password
-  manager or on an offline USB stick. If the Mac is lost with the key and there is no other copy, no
-  backup can ever be opened again. Then delete them from the Mac's disk, as the script says.
+**Success:** it prints `The backup key "Cracked Oura backup", fingerprint:` and 40 hex characters, then
+the public key, from `-----BEGIN PGP PUBLIC KEY BLOCK-----` to `-----END PGP PUBLIC KEY BLOCK-----`.
+Keep this window open for 3.3.
 
-**Success:** it prints the key's fingerprint (40 hex characters) and the public key that 3.3 asks for.
-The same by hand: [backup.md](backup.md), steps 1 to 3.
+It also names a new folder, `~/cracked-oura-backup-key-<date>.…`, with `secret-key.asc` and
+`revocation-certificate.rev` in it. Move that folder into your password manager or onto a USB stick
+that stays offline, then run the `rm -rf` line it prints. If the Mac is lost with the key and there is
+no other copy, no backup can ever be opened again.
+
+**If it fails:** it says what went wrong and keeps no secret key. If it says `NO revocation
+certificate`, run the `gpg --output … --gen-revoke …` line it prints. If it finds more than one key
+named "Cracked Oura backup", stop and ask. The same by hand: [backup.md](backup.md), steps 1 to 3.
 
 ### 3.3 Server: set up the backup (new)
 
@@ -279,36 +305,78 @@ The same by hand: [backup.md](backup.md), steps 1 to 3.
 deploy/backup-setup.sh
 ```
 
-Paste the public key from 3.2 when it asks. It then takes the first backup and turns on the daily
-timer. Check:
+Paste the public key from 3.2, every line from `-----BEGIN` to `-----END`. Then press Enter and Ctrl-D.
+It imports the key, writes `backup.conf`, checks it, takes the first backup and turns on the daily
+timer.
+
+**Success:** the fingerprint it prints equals the one the Mac printed, and it ends with `Done. Next, on
+the Mac: deploy/mac/pull-backups.sh --install …`. Then:
 
 ```sh
-cat ~/.local/share/CrackedOura/backup_status.json
-systemctl --user list-timers cracked-oura-backup.timer
-gpg --fingerprint "Cracked Oura backup"
 gpg --list-secret-keys "Cracked Oura backup"
 ```
 
-**Success:** the status file names an archive; the timer shows its next run; the fingerprint is the
-one the Mac printed; and the last line prints an error. That error is what you want: the server must
-hold only the public key.
+This must print an error. That is what you want: the server holds only the public key.
 
-A warning `DEST (…) is on the same filesystem as the data directory` is expected: an archive on this
-disk dies with it. 3.4 copies every archive to the Mac.
+- If it says `Lingering is off`, run the `sudo loginctl enable-linger …` line it prints.
+- If it says `rrsync is not installed here`, install rsync 3.2.4 or later (it brings `rrsync`) before
+  3.4. 3.4 shows how to check.
+- A warning `DEST (…) is on the same filesystem as the data directory` is expected: an archive on this
+  disk dies with it. 3.4 copies every archive to the Mac.
 
-**If it fails:** find its message in the table at the end of [backup.md](backup.md). The same by hand:
-[backup.md](backup.md), steps 3 to 5.
+**If it fails:** `refused: … Nothing was imported or written.` means the paste held something else than
+one public key: paste only the public block of 3.2. For other messages, find them in the table at the
+end of [backup.md](backup.md). The same by hand: [backup.md](backup.md), steps 3 to 5.
 
-### 3.4 Mac: pull the archives every day (new)
+### 3.4 Mac and Server: pull the archives every day (new)
+
+The pull needs `rrsync` on the server. On the server:
 
 ```sh
-deploy/mac/pull-backups.sh --install
+command -v rrsync
 ```
 
-It installs a daily pull (launchd) with an rsync key that can only read the archives.
+It must print a path. If it prints nothing, install rsync 3.2.4 or later (it brings `rrsync`) and check
+again.
 
-**Success:** it says the pull is installed, and the newest archive is on the Mac. The same by hand:
-[backup.md](backup.md), step 6.
+On the Mac, type the server's ssh name (what you type after `ssh`) when `read` waits:
+
+```sh
+read -r SERVER
+deploy/mac/pull-backups.sh --install "$SERVER"
+```
+
+It makes a key that can only read the archives, then prints ONE line that starts with
+`restrict,command="rrsync -ro`. Add exactly that one line on the server, the
+`restrict,command="rrsync -ro …"` part included. Never use `ssh-copy-id` for this key: it would add
+the key without that part, and the key could then run any command on the server.
+
+On the server, run the two lines below, paste the printed line, then press Enter and Ctrl-D:
+
+```sh
+mkdir -p -m 700 ~/.ssh
+cat >> ~/.ssh/authorized_keys
+```
+
+Then press Enter on the Mac. ssh may ask you to confirm the server's host key.
+
+**Success:** `The pull worked: … archives in ~/CrackedOuraBackups.`, then `Installed: a pull daily at
+09:00 into ~/CrackedOuraBackups. A failure shows a notification.` The Mac pulls at 09:00, or when it
+wakes if it slept through that time.
+
+**If it fails:** `the server ran a command for this key` means the key works on the server without
+the `restrict,command=…` part. On the server, open `~/.ssh/authorized_keys`, delete the line that ends
+in `cracked-oura-backups`, and ask before you go on. The same by hand: [backup.md](backup.md),
+step 6.
+
+To pull at once, at any time, and see how it went:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
+```
+
+The log's last line reads `<date> <time> ok` once the pull is done (or `… FAILED after … tries`).
 
 ### 3.5 Mac: test a restore (new)
 
@@ -316,13 +384,17 @@ It installs a daily pull (launchd) with an rsync key that can only read the arch
 deploy/mac/restore-test.sh newest
 ```
 
-**Success:** one block that says PASS. Before the wizard's page P3 the archive holds no ring key; the
-block says so, and that is expected until then.
+It decrypts the newest archive in `~/CrackedOuraBackups` (gpg may ask for the passphrase) into a private
+temporary folder, checks it, and deletes it again.
 
-**If it fails:** anything but PASS is a fail, whatever the other lines say. A decrypt that failed can
-still end in `ok`: it does not count. Send the block, and only the block. Never send, paste or
-photograph the output of `cli ring show-key`: it is the ring's key in clear. The same by hand:
-"Test a restore" in [backup.md](backup.md).
+**Success:** one block that starts with `==== restore test: PASS ====`. Its `gpg and tar` line says
+`both succeeded` and its `integrity` line says `ok`. Before the wizard's page P3, its `ring keys` line says `none: the
+archive has no ring_keys.json`: that is expected until then.
+
+**If it fails:** `==== restore test: FAIL ====` means this archive does not count as restored, whatever
+the other lines say. Send the block, and only the block. Never send, paste or photograph the output of
+`cli ring show-key`: it is the ring's key in clear. The same by hand: "Test a restore" in
+[backup.md](backup.md).
 
 Backups are done. Restoring onto the server is **not** part of setup:
 [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost.
@@ -437,7 +509,8 @@ ios/scripts/mac-check.sh --device
 
 It builds and tests the app, then a signed build for the iPhone. It takes a while.
 
-**Success:** every step of its summary passes, `xcode-device` included.
+**Success:** every step of its summary passes, `xcode-device` included, and the summary's last line
+ends with `0 failed steps)`.
 
 **If it fails:** if a step reports "no devices" or "No profiles", the iPhone is not registered with
 your team yet. Open the project (`open ios/OuraRing.xcodeproj`), pick your iPhone as the run
@@ -476,14 +549,24 @@ pairing bundle on the Server screen."
 removes it. A server with the role `live` decodes ring data and takes ring uploads. Run it only on this
 server's data directory (`CRACKED_OURA_DATA_DIR` unset, 1.1), and only once steps 1 to 3 have passed.
 
+First, on its own:
+
+```sh
+echo "${CRACKED_OURA_DATA_DIR-unset}"
+```
+
+It must print `unset`. If it prints a path, stop: open a new terminal without that variable (1.1)
+and start again. Only then:
+
 ```sh
 backend/venv/bin/python -m backend.src.cli ring init-role live
 backend/venv/bin/python -m backend.src.cli ring status
 ```
 
-**Success:** `The data directory … has the role live. A running server uses it at once and starts
-decoding within a minute; no restart is needed.` Then `ring status` starts with `Instance role:
-live`.
+**Success:** `The data directory /home/<you>/.local/share/CrackedOura has the role live. A running
+server uses it at once and starts decoding within a minute; no restart is needed.` (with your user
+name for `<you>`; any other directory means the wrong one got the role: stop and ask). Then
+`ring status` starts with `Instance role: live`.
 
 **If it fails:** `This data directory already has the role scratch` means this directory is marked as a
 rehearsal one: stop.
@@ -664,6 +747,8 @@ successful backup less than 48 hours old; the daily timer keeps it fresh.
 >    Oura app". The readings that sync uploads reach Cracked Oura only through an export requested
 >    after it. Keep the membership and the automation until that export has arrived and been imported
 >    (6.10).
+> 8. On reset day, before P5's **Continue**: the Oura app (battery icon > **My Devices**) shows Ring 5
+>    and firmware 2.2.12. The firmware can change between part 1 and reset day.
 
 ### 6.3 iPhone: part 1 of the wizard, P1 to P5 (any day; nothing reaches the ring)
 
@@ -711,17 +796,30 @@ character. Don't go on to reset day with a copy that does not match.
 deploy/backup-data.sh
 ```
 
-Once the Mac has pulled this archive (3.4 pulls once a day), test it there:
+It ends with a `wrote` line; the archive's file name is its part after the last `/`, for example
+`cracked-oura-20270115T070000Z.tar.gpg`.
+
+Then, on the Mac, pull it at once:
 
 ```sh
-deploy/mac/restore-test.sh newest
+launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
 ```
 
-**Success:** PASS, and the block lists the ring's serial with the same fingerprint as the `key` line of
-`ring status`. That proves the key's backup before the reset; 6.10 does it again afterwards.
+Run the `tail` line again until its last line is `<date> <time> ok`, with a time after your
+`kickstart`. Then test that archive: type its file name when `read` waits.
 
-**If it fails:** no `ring_keys.json`, a missing serial or another fingerprint means the archives do not
-hold the ring's key. Stop and ask.
+```sh
+read -r NAME
+deploy/mac/restore-test.sh ~/CrackedOuraBackups/"${NAME:?}"
+```
+
+**Success:** `==== restore test: PASS ====`, and its `ring keys` line reads `<serial> fingerprint <16 hex
+characters>`, with the same fingerprint as the `key` line of `ring status`. That proves the key's
+backup before the reset; 6.10 does it again afterwards.
+
+**If it fails:** `none: the archive has no ring_keys.json`, a missing serial or another fingerprint
+means the archives do not hold the ring's key. Stop and ask.
 
 ### 6.6 iPhone: reset day, R1 to R17
 
@@ -732,6 +830,8 @@ it. Read the STOP box again first: every item must hold.
 
 - You need to be at home, with the ring, its charger, the iPhone charged, about an hour, and the Oura
   app still on the phone.
+- In the Oura app, tap the battery icon, then **My Devices**: it must show Ring 5 and firmware 2.2.12.
+  If not, do not tap P5's **Continue**: stop and ask.
 - Keep every other Oura ring (someone else's, an old one) out of Bluetooth range, in another room, for
   the whole reset day. At R5 the phone connects to the first Oura ring it finds.
 - The Oura app needs its Bluetooth access for R2's last sync: Settings > Privacy & Security >
@@ -744,7 +844,7 @@ ring. Put the ring on its charger next to the phone.
 | step | the page shows | you do |
 |---|---|---|
 | R1 | "Checking your server again before the ring is touched." | nothing |
-| R2 | "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. …" and "Done?" | In the Oura app, sync the ring and wait until the sync has finished. Then reset the ring in the Oura app (its factory reset), and note the time you reset it. Then tap **Done**. From here the ring takes the key of any phone in range: finish today |
+| R2 | "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. …" and "Done?" | In the Oura app, sync the ring and wait until the sync has finished. Before the reset, check **My Devices** again (battery icon > **My Devices**): Ring 5 and firmware 2.2.12. If the firmware is not 2.2.12, do not reset: tap **Not done**, then **Abandon this pairing**, and stop. Otherwise reset the ring in the Oura app (its factory reset), and note the time you reset it. Then tap **Done**. From here the ring takes the key of any phone in range: finish today |
 | R3 | "In iOS Settings, turn off Bluetooth for the Oura app, or delete the Oura app, …" and "Done?" | Settings > Privacy & Security > Bluetooth > **Oura**: off (or delete the Oura app). Then close the Oura app: swipe it away in the app switcher. A running Oura app can hold the ring's Bluetooth link, and then R5 cannot connect. **Done** |
 | R4 | "In iOS Settings, Bluetooth: tap the ring and choose Forget This Device. …" and "Done?" | Settings > Bluetooth, tap ⓘ next to the ring, **Forget This Device**. **Done**. Forget the ring only where the wizard asks you to, before the key is installed; never after |
 | R5 | "Connecting to the ring. If iOS asks to pair, tap Pair." then "Did iOS show a Bluetooth pairing request, and did you tap Pair?" | iOS shows a Bluetooth pairing request for the ring: tap **Pair**. Then answer **Yes**. If no pairing request appeared, answer **No**: the wizard stops before the install and says what to do. (After a **Start over** from R9 or later the phone is still paired, so iOS asks nothing: answer **No**, and the wizard goes on) |
@@ -821,7 +921,10 @@ You need the time you reset the ring at R2.
 
 1. On the iPhone, the Status tab must show `Batches waiting: 0.` and no `Rejected batches:` line.
    Until then some of R16's records have not reached the server. A `Rejected batches:` line means some
-   never will: stop and ask. If `Batches waiting` does not reach 0, stop and ask.
+   never will: stop and ask. If `Batches waiting` does not reach 0 and the phone is on your home
+   Wi-Fi, the router may lack NAT loopback (2.3): try over mobile data. If it still does not reach 0,
+   stop and ask. Do not tap **Sync now**, or anything else on the Status tab, until this check has
+   passed.
 2. On the server, run the read-only queries of
    [dev/ring-m-rows.sql](dev/ring-m-rows.sql) into a file, then show the part this check reads, Q8f:
 
@@ -852,7 +955,23 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 The full rule behind this check is in
 [dev/ring-device-tests.md](dev/ring-device-tests.md#m-8-from-the-servers-raw-store) (project research).
 
-### 6.9 Server: note the ring's start and back up
+### First ring only, until measured
+
+The first ring set up this way also finishes the research that needs a ring with our key. Each item
+links to its section, which says what to run and what to send back.
+
+- **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Ring Sync until
+  the morning, and do not force-quit it. In the morning, collect the night's log on the Mac:
+  [J5](dev/ring-device-tests.md#j5-background-connections-overnight-after-the-switch-over-with-the-normal-app).
+- **The sync log, within a day of R16.** The phone keeps it only about a day:
+  [Collect the sync log within a day](dev/ring-device-tests.md#collect-the-sync-log-within-a-day).
+  Keep the `.logarchive` on the Mac and never paste or upload it: it holds the whole phone's log.
+  Send back only the lines that section names.
+- **M 8 again after the first reboot that kept the ring's memory** (for example after its battery ran
+  flat): run 6.8 step 2 again and send the file
+  ([M 8](dev/ring-device-tests.md#m-8-from-the-servers-raw-store)).
+
+### 6.9 Server, then Mac: note the ring's start and back up
 
 Once the wizard has finished and its first reading (R16) has reached the server:
 
@@ -861,7 +980,12 @@ backend/venv/bin/python -m backend.src.cli ring status
 deploy/backup-data.sh
 ```
 
-**Success:** `Ring …: registered`, then its `start` line, and the backup's `wrote` line.
+**Success:** `Ring …: registered`, then its `start` line, and the backup's `wrote` line. Note the
+archive's file name from that line (its part after the last `/`) for 6.10.
+
+Right after the reset, `ring status` also says `… records are dated outside this ring's interval and
+are not decoded. …` and names `cli ring set-cutover`. That is expected: they are the ring's records
+from the minutes before it was registered. Do NOT run `set-cutover`.
 
 Write down the `start` line, for example `start           2027-01-15T07:00:00`, with the UTC offset the
 phone's time zone had that day added: `2027-01-15T07:00:00-05:00`. If the Mac is in the same time zone,
@@ -870,20 +994,37 @@ itself. After a restore from an archive older than this backup, the server gives
 start, and `cli ring set-cutover` needs this note to put the old one back
 ([disaster-restore.md](disaster-restore.md)). Keep it in your password manager.
 
+Then, on the Mac, pull that archive at once:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+```
+
+Start 6.10 once that pull has finished (6.10's `tail` line shows it).
+
 From here on the archives hold the ring's key and its registration.
 
 ### 6.10 Mac, then the dashboard: the restore test with the key, and the final Oura export
 
-1. Once the Mac has pulled the archive of 6.9 (3.4), test it:
+1. On the Mac, check that 6.9's pull has finished: run this until its last line is
+   `<date> <time> ok`, with a time after 6.9's `kickstart`.
 
    ```sh
-   deploy/mac/restore-test.sh newest
+   tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
+   ```
+
+   Then test the archive of 6.9: type the file name you noted there when `read` waits.
+
+   ```sh
+   read -r NAME
+   deploy/mac/restore-test.sh ~/CrackedOuraBackups/"${NAME:?}"
    ```
 
    **Pass:** the `key` line of `ring status` in 6.9 ends with `; proven on the ring` (not `not yet
-   proven on the ring`); the block says PASS; and it lists the ring's serial with the fingerprint of
-   that `key` line. If `ring_keys.json` is missing, the serial is not listed, or the fingerprint
-   differs, the archives do not hold the ring's key: stop and ask. Send only the lines of the restore
+   proven on the ring`); the block says `==== restore test: PASS ====`; and its `ring keys` line reads
+   `<serial> fingerprint <16 hex characters>` with the fingerprint of that `key` line. If it says
+   `none: the archive has no ring_keys.json`, the serial is not listed, or the fingerprint differs,
+   the archives do not hold the ring's key: stop and ask. Send only the lines of the restore
    block, never `show-key`'s output: it is the key in clear.
 2. Request the final Oura export now: let the dashboard's Oura export automation request it, or request
    it yourself at https://membership.ouraring.com/data-export. Any export requested from now on was
@@ -922,14 +1063,24 @@ Setup is done.
 deploy/update.sh
 ```
 
-It notes the commit that runs now, updates the checkout, takes a backup, restarts the service and
-checks it. If the check fails, it goes back to the noted commit by itself.
+It notes the commit that runs now, pulls, updates the Python packages (with uv or pip, whichever made
+the venv) and the web UI, takes a backup, restarts the service and checks it: the health answer, the
+unit, the journal and the schema. If the check fails, it tries to go back to the noted commit. Its
+exit code says whether it did (`echo $?` prints it).
 
-**Success:** it ends by saying the new commit runs and the check passed.
+**Success:** exit code 0. Its summary names both commits and the backup, or it says the checkout is
+already up to date and changes nothing.
 
-**If it fails:** if it says it went back, the old commit runs again on the migrated database, which is
-safe: the migrations only add tables, columns and indexes. Send its output. If the data itself is in
-doubt, the backup it took is there ([disaster-restore.md](disaster-restore.md)); ask first.
+**If it fails,** read its message and its exit code:
+
+- **2:** refused before anything changed, for example a checkout with changes, one not on a branch, or
+  a failed `deploy/backup-data.sh --check`. Fix what it names and run it again.
+- **1:** it failed and changed nothing, or it went back to the noted commit by itself and that commit
+  runs and passed the check again; the message says which. After going back the checkout is on the
+  old commit, not on a branch: once a fix is pushed, run the `git checkout` line it prints, then
+  `deploy/update.sh` again. Send its output.
+- **3:** it did **not** go back, because a migration ran or the way back failed too. The service may
+  be down. Do nothing else: send the output and ask. Restore nothing yourself.
 
 What it does, should you ever need it by hand:
 
@@ -968,11 +1119,14 @@ journalctl --user -u cracked-oura --since "-5 min" --no-pager | grep -E 'Schema 
   sqlite3 -readonly ~/.local/share/CrackedOura/oura_database.db "SELECT name, \"notnull\", dflt_value FROM pragma_table_info('ring_decode_state') WHERE name IN ('collided_by_chunk','undated_windows','far_windows','redecode_requests') ORDER BY name;"
   ```
 
-**Going back by hand** (the health line printed only an empty line, the service is not `active`, or
-the journal shows one of the lines above):
+**Going back by hand:** only if `deploy/update.sh` asked you to, and only when no migration ran (in
+its output, no `STOPPED WITHOUT A ROLLBACK`; by hand, no `Schema v… (was …)` line in the journal).
+Type the commit to go back to when `read` waits: the one `deploy/update.sh` names, or what
+`echo "$OLD"` printed.
 
 ```sh
-git checkout "$OLD"
+read -r OLD
+git checkout "${OLD:?}"
 backend/venv/bin/python -m pip install -r backend/requirements.txt
 cd frontend
 npm ci --legacy-peer-deps
@@ -989,13 +1143,25 @@ Then send what you saw. `git checkout main` brings the checkout back to `main` l
 deploy/doctor.sh
 ```
 
-It only reads. It prints each item of this guide as done or not done, and the next command to run.
-Run it after an update, after a chore, or whenever something seems off.
+It only reads. It prints one line per item, `[done] <item>: <reason>` or `[not done] <item>: <reason>
+→ next: <the command or step>`, and exits 0 when every item is done. Run it after an update, after a
+chore, or whenever something seems off. It checks the server-side items only: the Mac and iPhone
+steps are not checked.
+
+- **backup disk:** the archives sit on the server's own disk, so this item is `[done]` only once the
+  Mac's pull line is in the server's `~/.ssh/authorized_keys` (3.4). It then reminds you to check the
+  pull's last run on the Mac: `tail -3 ~/Library/Logs/cracked-oura-pull-backups.log`, whose last line
+  must be `<date> <time> ok`, dated today or yesterday.
+- **remote address:** it connects to your DNS name from the server itself. A router that cannot loop
+  a connection back to its own public address fails this check even when phones get through; the
+  local DNS record of 2.3 fixes that too, if the server uses that DNS. The import over mobile data
+  (5.6) and the phone's daily syncs are the real test.
 
 ### 7.3 Backups and restore tests
 
 - The server backs up once a day (04:30 plus up to 10 minutes) and keeps the newest 30 archives. The
-  Mac pulls them once a day (3.4).
+  Mac pulls them once a day at 09:00, or when it wakes (3.4). A pull that fails three times shows a
+  macOS notification; its log is `~/Library/Logs/cracked-oura-pull-backups.log`.
 - The app's Status tab and `cli ring status` warn when the last backup is more than 48 hours old.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
@@ -1004,14 +1170,38 @@ Run it after an update, after a chore, or whenever something seems off.
 
 ### 7.4 Mac: app updates and the yearly profile (new)
 
+With the iPhone connected (or paired over the network):
+
 ```sh
-git pull
 ios/scripts/update-phone.sh
 ```
 
-It builds the app and installs it over the one on the phone. It refuses to run if the team or the
-bundle id differs from the installed app's. Never work around that refusal, and never delete the app
-to make an install work (step 4).
+It pulls (no separate `git pull` needed), runs the quick checks, builds the app and installs it over
+the one on the phone. It refuses when the team or the bundle id differs from the values of its own
+last install.
+
+Its first run has no last install to compare with, so it asks `Type yes to go on:`. Before you answer,
+compare `ios/Local.xcconfig` with the two values you recorded in 4.2 (your password manager):
+
+```sh
+cat ios/Local.xcconfig
+```
+
+Type `yes` only if both match. If either differs, type `no` and ask.
+
+**Success:** exit code 0, the app is installed.
+
+**If it fails** (`echo $?` prints the code):
+
+- **3:** refused: the team or the bundle id differs from the installed app's. Never work around this
+  refusal: put back the values of the first install (from your password manager) and run it again.
+  Never delete the app to make an install work (step 4).
+- **4:** not installed, for example no paired iPhone was found: open Xcode and press Run (scheme
+  **OuraRing**, your iPhone), as in 4.5.
+- **1:** anything else; it says what.
+
+Its logs in `ios/mac-results/update-phone/` hold your team and bundle id: never paste them. Its own
+screen output replaces both, so send that instead.
 
 **Once a year:** the paid team's development profile, and the membership itself, last a year. Before
 the profile runs out, update the app as above (or press Run in Xcode, scheme **OuraRing**, with the

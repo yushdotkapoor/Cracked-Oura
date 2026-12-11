@@ -1,6 +1,10 @@
 # Ring device tests before the reset (the J tests)
 
 > **Project research, done once. Owners skip this.** The owner's guide is [setup.md](../setup.md).
+> The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
+> 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
+> setup.md lists them under "First ring only, until measured". An owner with another model or
+> firmware follows this page instead of skipping it.
 
 These tests run on the iPhone while the ring still belongs to the Oura app. They measure how the
 ring really answers before the switch-over day, when the ring is reset and our app installs its own
