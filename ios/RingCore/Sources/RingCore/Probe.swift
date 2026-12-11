@@ -34,7 +34,8 @@ public enum KeyedProbeReply: Sendable {
     case refused, battery, unknown
 }
 
-/// Set from test J3; `.unknown` until then. While it is not `.refused`, a battery reply to the probe cannot
+/// Set from test J3 on 2026-12-10: the owner's keyed Ring 5 (firmware 2.2.12) answered `0c 00` with
+/// `2f 02 2f 01`, both off the charger and on it. While it is not `.refused`, a battery reply to the probe cannot
 /// tell a keyed ring from a reset one: the wizard does not start its reset part, and one already past R2 stops
 /// at R6 on a battery reply (amendment 1 G1-1, WP-P).
-public let KEYED_PROBE_REPLY: KeyedProbeReply = .unknown
+public let KEYED_PROBE_REPLY: KeyedProbeReply = .refused

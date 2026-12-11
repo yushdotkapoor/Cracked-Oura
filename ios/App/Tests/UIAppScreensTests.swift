@@ -25,20 +25,23 @@ final class UIAppScreensTests: XCTestCase {
         let permissionAsks = Counter()
 
         /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed). `server`:
-        /// the wizard's server in place of the credentials' (AppScreens' `server`).
+        /// the wizard's server in place of the credentials' (AppScreens' `server`). `keyedProbeReply`: the
+        /// wizard's, in place of Parts' default (the shipped value).
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
-             server: ServerAPI? = nil,
+             server: ServerAPI? = nil, keyedProbeReply: KeyedProbeReply? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30]))) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
             keychain = KeychainStore(backend: backend ?? InMemoryKeychain())
             let accounts: KeychainAccountListing = backend ?? InMemoryKeychain()
-            services = AppServices(AppServices.Parts(
+            var parts = AppServices.Parts(
                 files: files, directory: files.root, keychain: keychain, accounts: accounts,
                 identities: FakeIdentityKeychain(), connections: FakeConnections(transport), cipher: AESCipher(),
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
-                central: BLECentral(driver: driver), runTime: { {} }))
+                central: BLECentral(driver: driver), runTime: { {} })
+            if let keyedProbeReply { parts.keyedProbeReply = keyedProbeReply }
+            services = AppServices(parts)
             screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
                                  server: server, askPermissions: { [permissionAsks] in permissionAsks.add() })
         }
@@ -110,18 +113,18 @@ final class UIAppScreensTests: XCTestCase {
     }
 
     #if DEBUG   // UIServer and WizardWorld's owner are the debug build's scripted fakes
-    /// WP-P B through the app's wiring: with Parts as AppDelegate builds them (the shipped KEYED_PROBE_REPLY)
-    /// and AppScreens' flow, a fresh serial passes P1-P5 (phone and server) and stops before R1, with no
-    /// Bluetooth connect and no write.
-    func testTheShippedKeyedProbeReplyStopsAFreshWizardBeforeTheReset() async throws {
-        try XCTSkipIf(KEYED_PROBE_REPLY == .refused, "a build that pairs: nothing to stop")
+    /// WP-P B through the app's wiring: with Parts as AppDelegate builds them, but `.unknown` (a build before
+    /// J3's `.refused`), and AppScreens' flow, a fresh serial passes P1-P5 (phone and server) and stops before
+    /// R1, with no Bluetooth connect and no write.
+    func testAKeyedProbeReplyOtherThanRefusedStopsAFreshWizardBeforeTheReset() async throws {
+        XCTAssertEqual(try World().services.parts.keyedProbeReply, KEYED_PROBE_REPLY, "Parts carry the shipped value")
         let fresh = "RING0009"
         let server = UIServer(clock: SystemClock())
         server.rings[fresh] = RingInfo(serial: fresh, state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
                                        keyEscrowed: false, keyFingerprint: nil, keyVerified: false, confirmedCopies: 0)
         server.backupLastOkMs = UIAppScreensTests.start
-        let w = try World(server: server)
-        XCTAssertEqual(w.services.parts.keyedProbeReply, KEYED_PROBE_REPLY)
+        let w = try World(server: server, keyedProbeReply: .unknown)
+        XCTAssertEqual(w.services.parts.keyedProbeReply, .unknown)
         let model = w.screens.wizard
         let run = Task { await model.start(serial: fresh) }
         var groups: [String] = [], answered: Int?

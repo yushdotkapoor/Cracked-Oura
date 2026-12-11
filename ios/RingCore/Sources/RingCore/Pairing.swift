@@ -715,7 +715,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// P5: the "Ready" page; part 2 is next.
     private func p5(_ serial: String) async throws -> WizardState {
-        try await show(.p5, "Ready for reset day. You need: to be at home, the ring's charger, about an hour, and the Oura app on this phone. After the key is installed the phone must reconnect to the ring. If it cannot, no way to reset a Ring 5 without a working connection is known. From the reset until the ring is set up, keep this app open and the phone unlocked.")
+        try await show(.p5, "Ready for reset day. You need: to be at home, the ring's charger, about an hour, the Oura app on this phone, and no other Oura ring near the phone. After the key is installed the phone must reconnect to the ring. If it cannot, no way to reset a Ring 5 without a working connection is known. From the reset until the ring is set up, keep this app open and the phone unlocked.")
         return try updateWizard(serial, at: .p5) { $0.part = Self.partReset }
     }
 
@@ -791,7 +791,9 @@ public final class PairingFlow: @unchecked Sendable {
               let ringSerial = Replies.productText(serialFrame)
         else { throw stop(.r5, "The ring did not answer the serial read. " + Self.resetNotPairedText) }
         guard ringSerial == serial else {
-            throw stop(.r5, "This is not the ring this pairing is for (its serial differs). Nothing more was sent to it.")
+            // R5 runs only after R2's reset, so the owner's own ring is reset and unpaired. While the flag is true
+            // §3.2 keeps the first three sentences and replaces the last ("set the ring up again").
+            throw stop(.r5, "This is not the ring this pairing is for (its serial differs). Nothing more was sent to it. If another Oura ring is near the phone, take it to another room, then tap Retry. Your own ring is reset and not paired, so it stays open to any phone in range: finish the pairing now, or set the ring up again with the Oura app.")
         }
         guard case .frame(let hwFrame) = try await exchange(.hardwareId, serial, at: .r5, accept: { $0.tag == 0x19 }),
               let hardwareId = Replies.productText(hwFrame)

@@ -671,8 +671,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// The app's executor hop given to every `PairingFlow` of this world (T rule 10).
     let onAppExecutor: PairingFlow.AppExecutorHop
 
-    /// `keyedProbeReply`: `.refused` unless a test needs another (the shipped `.unknown` stops every pairing
-    /// before R1, WP-O review); the world gives it to every flow explicitly.
+    /// `keyedProbeReply`: `.refused` (the shipped value) unless a test needs another (`.unknown` or `.battery`
+    /// stops every pairing before R1, WP-O review); the world gives it to every flow explicitly.
     init(keyedProbeReply: KeyedProbeReply = .refused, onAppExecutor: @escaping PairingFlow.AppExecutorHop = { $0() }) {
         PairingFlow.processEnded()   // each world is a new process: a run an earlier test left frozen is gone
         self.onAppExecutor = onAppExecutor   // T G-5 rule 10: the app executor hop
