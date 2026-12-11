@@ -20,6 +20,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -92,10 +93,14 @@ def health(value):
 
 
 if verb == "show":
-    if args[2:5] != ["-p", "WorkingDirectory", "--value"]:
+    if args[2:5] == ["-p", "WorkingDirectory", "--value"]:
+        path = state + "/workdir"
+        print(open(path).read().strip() if os.path.exists(path) else os.environ["FAKE_CHECKOUT"])
+    elif args[2:5] == ["-p", "ActiveEnterTimestamp", "--value"]:
+        path = state + "/started"
+        print(open(path).read().strip() if os.path.exists(path) else "")
+    else:
         sys.exit(98)
-    path = state + "/workdir"
-    print(open(path).read().strip() if os.path.exists(path) else os.environ["FAKE_CHECKOUT"])
     sys.exit(0)
 if verb in ("restart", "stop"):
     flush()
@@ -178,10 +183,10 @@ with open(state + "/journal") as f:
 '''
 
 # uv, npm and the venv's python: record the call; `npm ci` fails for a commit whose behaviour is npm-fails (or
-# for every commit with state/npm-always-fails); `npm run build:web` writes frontend/dist; the venv's python
-# has pip only when its pyvenv.cfg names no uv.
+# for every commit with state/npm-always-fails), and takes a minute for an `ok` one with state/npm-slow; `npm run
+# build:web` writes frontend/dist; the venv's python has pip only when its pyvenv.cfg names no uv.
 FAKE_TOOL = r'''#!{python}
-import json, os, sys
+import json, os, sys, time
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 state = os.environ["FAKE_STATE"]
@@ -193,8 +198,12 @@ if name == "python" and args[:2] == ["-m", "pip"]:
             sys.exit("No module named pip")
 if name == "npm" and args[:1] == ["ci"]:
     with open("../behaviour") as f:
-        if f.read().strip() == "npm-fails" or os.path.exists(state + "/npm-always-fails"):
-            sys.exit("npm ERR! code ERESOLVE")
+        behaviour = f.read().strip()
+    if behaviour == "npm-fails" or os.path.exists(state + "/npm-always-fails"):
+        sys.exit("npm ERR! code ERESOLVE")
+    if behaviour == "ok" and os.path.exists(state + "/npm-slow"):
+        open(state + "/npm-slow-started", "w").close()
+        time.sleep(60)
 if name == "npm" and args == ["run", "build:web"]:
     os.makedirs("dist", exist_ok=True)
     with open("dist/index.html", "w") as f:
@@ -210,6 +219,8 @@ if [ "${1-}" = --check ]; then
     echo "backup-data: ok: data directory $CRACKED_OURA_DATA_DIR"
     exit 0
 fi
+# A landing while the update runs: the commit fetched as origin/next is merged into the checkout.
+[ ! -e "$FAKE_STATE/land" ] || git -C "$FAKE_CHECKOUT" merge -q --ff-only origin/next
 n=$(find "$FAKE_SANDBOX/backups" -type f | wc -l)
 archive=$FAKE_SANDBOX/backups/cracked-oura-2026121${n}T000000Z.tar.gpg
 echo cipher > "$archive"
@@ -305,8 +316,12 @@ class Server:
         (self.dev / "frontend" / "package.json").write_text('{"name": "f"}\n')
         (self.dev / ".gitignore").write_text("venv/\nnode_modules/\ndist/\n")
         self.old = self.commit("ok", "first")
-        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.srv)], check=True, capture_output=True)
-        _git(self.srv, "update-ref", DEPLOYED, self.old)  # what an earlier update.sh deployed
+        # Cloned an hour ago: HEAD's reflog then names the first commit (see started()).
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.srv)], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_COMMITTER_DATE=f"{int(time.time()) - 3600} +0000"))
+        # What an earlier update.sh deployed, and the schema version it ran on.
+        _git(self.srv, "update-ref", DEPLOYED, self.old)
+        (self.srv / ".git" / "cracked-oura-deployed-schema").write_text("1\n")
         venv = self.srv / "backend" / "venv"
         _executable(venv / "bin" / "python", FAKE_TOOL.replace("{python}", python))
         (venv / "pyvenv.cfg").write_text("home = /usr/bin\n" + ("uv = 0.5.0\n" if uv else "") + "version_info = 3.12\n")
@@ -325,9 +340,8 @@ class Server:
         _git(self.dev, "push", "-q", "origin", "HEAD:main")
         return _git(self.dev, "rev-parse", "HEAD")
 
-    def run(self, *args: str, wait_s: int = 5) -> subprocess.CompletedProcess:
-        (self.state / "calls.log").write_text("")
-        env = {
+    def env(self, wait_s: int) -> dict:
+        return {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(self.base / "home"),
             "TMPDIR": str(self.base),
@@ -343,9 +357,29 @@ class Server:
             "FAKE_STATE": str(self.state),
             "FAKE_SANDBOX": str(self.base),
             "FAKE_CHECKOUT": str(self.srv),
+            # Not the zone of started(): git must read the zone systemd names in the timestamp.
+            "TZ": "JST-9",
         }
-        return subprocess.run(["bash", str(self.srv / "deploy" / "update.sh"), *args], env=env, capture_output=True,
-                              text=True, timeout=120)
+
+    def run(self, *args: str, wait_s: int = 5) -> subprocess.CompletedProcess:
+        (self.state / "calls.log").write_text("")
+        return subprocess.run(["bash", str(self.srv / "deploy" / "update.sh"), *args], env=self.env(wait_s),
+                              capture_output=True, text=True, timeout=120)
+
+    def start(self, wait_s: int = 5) -> subprocess.Popen:
+        """update.sh in its own process group, as a login shell's job: a hangup reaches all of it."""
+        (self.state / "calls.log").write_text("")
+        return subprocess.Popen(["bash", str(self.srv / "deploy" / "update.sh")], env=self.env(wait_s),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def started(self, epoch: float) -> None:
+        """The unit's ActiveEnterTimestamp, as systemd prints it (here in EST)."""
+        (self.state / "started").write_text(time.strftime("%a %Y-%m-%d %H:%M:%S EST", time.gmtime(epoch - 5 * 3600)))
+
+    def forget_deployed(self) -> None:
+        """No update.sh ran here yet."""
+        _git(self.srv, "update-ref", "-d", DEPLOYED)
+        (self.srv / ".git" / "cracked-oura-deployed-schema").unlink()
 
     def calls(self) -> list:
         return [json.loads(line) for line in (self.state / "calls.log").read_text().splitlines()]
@@ -451,22 +485,51 @@ def test_nothing_new_means_no_rebuild_and_no_restart(server):
 
 
 def test_the_first_run_rebuilds_and_restarts_even_when_nothing_is_new(server):
-    _git(server.srv, "update-ref", "-d", DEPLOYED)
+    server.forget_deployed()
     result = server.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "no deployed commit is recorded yet" in result.stdout
     names = _names(server.calls())
     assert names.count(RESTART) == 1 and names.count("npm run build:web") == 1
     assert server.deployed() == server.old
+    assert (server.srv / ".git" / "cracked-oura-deployed-schema").read_text() == "1\n"
 
 
-def test_a_first_run_that_rolls_back_records_the_way_back(server):
-    """Else the next run would refuse the detached HEAD the rollback left, as not the deployed commit."""
-    _git(server.srv, "update-ref", "-d", DEPLOYED)
+def test_a_first_run_goes_back_to_the_commit_the_unit_last_started_on(server):
+    """
+    No deployed commit is recorded and the checkout was fast-forwarded by hand: HEAD's reflog at the unit's
+    ActiveEnterTimestamp (systemd's format, in another zone than TZ) names the way back.
+    """
+    server.forget_deployed()
     server.commit("down", "broken")
+    _git(server.srv, "pull", "-q", "--ff-only")
+    server.started(time.time() - 1800)  # after the clone (an hour ago), before the pull
     result = server.run(wait_s=1)
     assert result.returncode == 1 and "ROLLED BACK" in result.stderr, result.stdout + result.stderr
-    assert server.deployed() == server.old
+    assert f"{server.old[:7]}, which HEAD's reflog names when {UNIT} last started" in result.stdout
+    assert server.head() == server.old and server.deployed() == server.old
+
+
+@pytest.mark.parametrize("started", ["before-the-reflog", "empty", "on-the-new-commit"])
+def test_a_first_run_with_no_way_back_stops_without_a_rollback(server, started):
+    server.forget_deployed()
+    new = server.commit("down", "broken")
+    _git(server.srv, "pull", "-q", "--ff-only")
+    if started == "before-the-reflog":  # git warns that the log only goes back to the clone, and names it
+        server.started(time.time() - 86400)
+    elif started == "empty":
+        (server.state / "started").write_text("")
+    else:  # the unit was restarted after the fast-forward: it ran the commit being deployed
+        server.started(time.time() + 60)
+    result = server.run(wait_s=1)
+    assert result.returncode == 3, result.stdout + result.stderr
+    err = result.stderr
+    assert "STOPPED WITHOUT A ROLLBACK: no earlier commit is known to go back to" in err
+    assert f"the service is stopped (systemctl --user stop {UNIT}); the checkout stays on {new[:7]}" in err
+    assert "Do nothing else: send this output and ask." in err and "ROLLED BACK" not in err
+    names = _names(server.calls())
+    assert names.count(RESTART) == 1 and names.count("npm ci --legacy-peer-deps") == 1
+    assert server.head() == new and "no way back" in server.marker.read_text()
 
 
 def test_a_checkout_fast_forwarded_by_hand_is_deployed(server):
@@ -754,3 +817,121 @@ def test_the_units_working_directory_must_be_this_checkout(server, workdir):
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "nothing to do" in result.stdout
+
+
+def _read_until(proc: subprocess.Popen, text: str) -> str:
+    """The run's stdout up to and including the first line with `text`."""
+    seen = []
+    for line in proc.stdout:
+        seen.append(line)
+        if text in line:
+            return "".join(seen)
+    proc.wait(timeout=60)
+    raise AssertionError(f"never printed {text!r}:\n" + "".join(seen) + proc.stderr.read())
+
+
+def _interrupt(proc: subprocess.Popen, sig: int, *, line: str = "", path: Path = None) -> tuple:
+    """Sends `sig` to the run's whole process group once its stdout shows `line`, or once `path` exists."""
+    out = _read_until(proc, line) if line else ""
+    deadline = time.time() + 60
+    while path is not None and not path.exists():
+        assert proc.poll() is None and time.time() < deadline, f"{path.name} never appeared"
+        time.sleep(0.05)
+    os.killpg(proc.pid, sig)
+    rest, err = proc.communicate(timeout=60)
+    return proc.returncode, out + rest, err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGINT, signal.SIGKILL], ids=["SIGHUP", "SIGINT", "SIGKILL"])
+def test_a_run_interrupted_during_the_health_wait_leaves_the_marker(server, sig):
+    """An ssh drop (SIGHUP), Ctrl-C (SIGINT) or a kill after the restart: the next run refuses."""
+    new = server.commit("down", "never answers")
+    rc, out, err = _interrupt(server.start(wait_s=60), sig, line="waiting up to")
+    if sig == signal.SIGKILL:
+        assert rc == -signal.SIGKILL  # no trap runs, but the marker was written before the restart
+    else:
+        assert rc == 3, out + err
+        assert (f"INTERRUPTED: the service may be stopped or running {new[:7]}. Do nothing else: send this output "
+                "and ask.") in err
+    assert f"interrupted: the run that restarted {new[:7]} did not finish" in server.marker.read_text()
+    assert server.deployed() == server.old
+    again = server.run()
+    assert again.returncode == 2 and "interrupted" in again.stderr, again.stdout + again.stderr
+    assert server.calls() == []
+
+
+def test_a_hangup_during_the_rollbacks_npm_ci_leaves_the_marker(server):
+    new = server.commit("down", "never answers")
+    (server.state / "npm-slow").write_text("")  # the deployed commit's npm ci, in the rollback
+    rc, out, err = _interrupt(server.start(wait_s=1), signal.SIGHUP, path=server.state / "npm-slow-started")
+    assert rc == 3, out + err
+    assert f"INTERRUPTED: the service may be stopped or running {new[:7]} or {server.old[:7]}." in err
+    assert server.marker.exists() and server.deployed() == server.old
+    assert server.run().returncode == 2
+
+
+def test_a_migration_interrupted_then_unmarked_is_never_rolled_back(server):
+    """
+    The run that migrated is cut off: the next run refuses. With the marker removed (when asked), the schema
+    version recorded with the deployed commit still keeps the rollback off the migrated database.
+    """
+    new = server.commit("migrate-down", "migrates and never answers")
+    rc, out, err = _interrupt(server.start(wait_s=60), signal.SIGHUP, line="waiting up to")
+    assert rc == 3 and server.schema_version() == "2", out + err
+    assert server.run().returncode == 2
+    server.marker.unlink()
+    third = server.run(wait_s=1)
+    assert third.returncode == 3, third.stdout + third.stderr
+    err = third.stderr
+    assert f"the schema version is 2, but the deployed commit {server.old[:7]} ran on 1" in err
+    assert "NOT the one this run took after that migration" in err
+    assert "ROLLED BACK" not in err and server.head() == new
+
+
+def test_a_schema_that_moved_since_the_deployed_commit_ran_is_never_rolled_back(server):
+    conn = sqlite3.connect(server.data / "oura_database.db")
+    conn.execute("UPDATE schema_meta SET value = '2' WHERE key = 'version'")
+    conn.commit()
+    conn.close()
+    new = server.commit("down", "never answers")
+    result = server.run(wait_s=1)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert f"the deployed commit {server.old[:7]} ran on 1" in result.stderr
+    assert "ROLLED BACK" not in result.stderr and server.head() == new
+    assert _names(server.calls()).count(RESTART) == 1
+
+
+def test_a_failed_pull_after_a_rollback_goes_back_to_the_deployed_commit(server):
+    """The branch's tip is the commit that was rolled back: the checkout must not stay on it."""
+    server.commit("down", "broken")
+    assert server.run(wait_s=1).returncode == 1
+    (server.base / "origin.git").rename(server.base / "origin-unreachable")
+    result = server.run()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "The checkout is back on the deployed commit" in result.stderr
+    assert server.head() == server.deployed() == server.old and server.branch() == ""
+    assert RESTART not in _names(server.calls())
+
+
+def test_a_landing_during_the_run_stops_before_the_restart(server):
+    server.commit("ok", "second")
+    # A third commit, fetched by the pull on another branch: the fake backup-data.sh lands it during the run.
+    (server.dev / "message").write_text("third\n")
+    _git(server.dev, "commit", "-q", "-am", "third")
+    _git(server.dev, "push", "-q", "origin", "HEAD:refs/heads/next")
+    (server.state / "land").write_text("")
+    result = server.run()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the checkout moved during the update; nothing was restarted; run deploy/update.sh again." in result.stderr
+    assert RESTART not in _names(server.calls()) and server.deployed() == server.old
+
+
+def test_an_outside_flock_on_the_lock_fails_while_an_update_runs(server):
+    """How a landing takes the lock: flock -n <git dir>/cracked-oura-update.lock git merge --ff-only ..."""
+    new = server.commit("slow", "starts slowly")
+    proc = server.start(wait_s=10)
+    _read_until(proc, "waiting up to")
+    outside = subprocess.run(["flock", "-n", str(server.srv / ".git" / "cracked-oura-update.lock"), "true"])
+    out, err = proc.communicate(timeout=60)
+    assert outside.returncode == 1
+    assert proc.returncode == 0 and server.deployed() == new, out + err

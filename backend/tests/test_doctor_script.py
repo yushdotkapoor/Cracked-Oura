@@ -349,7 +349,8 @@ CASES = [
     ("backup-never", _rm("backup_status.json"), {}, {}, {"last backup", "backup disk"}, "last backup",
      "deploy/backup-data.sh"),
     ("backup-same-disk-no-mac-pull", lambda b: b.backup_status(same_fs=True), {}, {}, {"backup disk"}, "backup disk",
-     "on the Mac, run deploy/mac/pull-backups.sh --install, then add the line it prints to ~/.ssh/authorized_keys"),
+     "on the Mac, run deploy/mac/pull-backups.sh --install <server>, then add the line it prints to "
+     "~/.ssh/authorized_keys"),
     ("dns-does-not-resolve", None, {"FAKE_ADDR": ""}, {}, {"remote address"}, "remote address",
      f"getent ahostsv4 {HOST}"),
     ("port-does-not-answer", None, {"FAKE_ADDR": "127.0.0.2"}, {}, {"remote address"}, "remote address",
@@ -439,7 +440,10 @@ def test_same_disk_is_done_when_the_mac_pulls_the_archives(box, monkeypatch, key
         assert "found" in reason and "check its last run on the Mac" in reason
     else:
         assert rc == 1 and not done, output
-        assert "not found" in reason and "pull-backups.sh --install" in next_step
+        assert "not found" in reason
+        # pull-backups.sh --install <server> [<backup dir on the server>]: the dir only when DEST is not its default
+        assert ("pull-backups.sh --install <server> \\~/b2, then" if dest == "~/b2"
+                else "pull-backups.sh --install <server>, then") in next_step, next_step
 
 
 @pytest.mark.parametrize("ring, backup_age_h, item, done", [
@@ -475,6 +479,32 @@ def test_a_role_marker_that_is_not_live_never_suggests_init_role(box, monkeypatc
     assert ("holds 'scratch'" if marker else "cannot be read") in reason
     assert next_step == "see docs/setup.md section 5.1; do not run init-role"
     assert "init-role live" not in output and "unset" not in output
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "65-bytes", "nul"])
+def test_a_role_marker_role_py_would_not_read_is_not_live(box, monkeypatch, kind):
+    """
+    As ring/role.py: a link to a file saying live, a FIFO (reading it would block: Box.run times out), 'live' and
+    61 newlines (65 bytes), and 'live' with a NUL are not live.
+    """
+    marker = box.data / "instance_role"
+    marker.unlink()
+    if kind == "symlink":
+        (box.data / "role-target").write_text("live\n")
+        marker.symlink_to("role-target")
+    elif kind == "fifo":
+        os.mkfifo(marker, 0o600)
+    else:
+        marker.write_bytes(b"live" + (b"\n" * 61 if kind == "65-bytes" else b"\0"))
+    rc, lines, output = box.run(_ring_status(monkeypatch))
+    done, reason, _ = lines["role"]
+    assert rc == 1 and not done, output
+    assert ("cannot be read" if kind in ("symlink", "fifo") else "is malformed") in reason, reason
+    read = subprocess.run([sys.executable, "-c", "from backend.src.ring.role import read_role; print(read_role())"],
+                          cwd=REPO, env=dict(os.environ, CRACKED_OURA_DATA_DIR=str(box.data), HOME=str(box.home),
+                                             PYTHONDONTWRITEBYTECODE="1"),
+                          capture_output=True, text=True, timeout=60)
+    assert read.stdout == "None\n", read.stdout + read.stderr
 
 
 def test_a_data_directory_and_database_behind_links_are_judged_by_their_targets(box, monkeypatch):

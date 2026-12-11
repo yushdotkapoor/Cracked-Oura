@@ -160,16 +160,20 @@ fi
 
 # --- The instance role --------------------------------------------------------------------------------------
 
-# As ring/role.py reads the marker: at most 64 bytes, ASCII whitespace around the word ignored.
-role="" marker=$DATA_DIR/instance_role
+# As ring/role.py reads the marker: a regular file (a symbolic link is refused, a FIFO would block the read) of
+# at most 64 bytes, no NUL, holding live or scratch with only ASCII whitespace around it.
+role="" marker=$DATA_DIR/instance_role ws=$' \t\n\r\v\f'
 if [ -e "$marker" ] || [ -L "$marker" ]; then
-    if raw=$(head -c 65 -- "$marker" 2>/dev/null) && [ -r "$marker" ]; then
-        role=${raw#"${raw%%[![:space:]]*}"}
-        role=${role%"${role##*[![:space:]]}"}
-        ((${#raw} <= 64)) || role="(more than 64 bytes)"
-        holds="holds '$(printf '%s' "${role:0:40}" | tr -c '[:alnum:] ._()-' '?')'"
+    if [ -L "$marker" ] || [ ! -f "$marker" ] || [ ! -r "$marker" ] || ! size=$(LC_ALL=C wc -c <"$marker" 2>/dev/null); then
+        holds="cannot be read"
+    elif ((size > 64)) || [ "$(LC_ALL=C tr -cd '\000' <"$marker" | wc -c)" != 0 ]; then
+        holds="is malformed (more than 64 bytes, or a NUL byte)"
     else
-        role="" holds="cannot be read"
+        raw=$(cat -- "$marker")
+        word=${raw#"${raw%%[!"$ws"]*}"}
+        word=${word%"${word##*[!"$ws"]}"}
+        if [[ $raw =~ ^[$ws]*(live|scratch)[$ws]*$ ]]; then role=${BASH_REMATCH[1]}; fi
+        holds="holds '$(printf '%s' "${word:0:40}" | tr -c '[:alnum:] ._()-' '?')'"
     fi
     if [ "$role" = live ]; then
         done_ role "the instance role is live"
@@ -217,17 +221,20 @@ norm_path() {
 
 # True when ~/.ssh/authorized_keys has the line deploy/mac/pull-backups.sh --install prints for this server: a key
 # with the option `restrict` and the forced command `rrsync -ro <DEST of backup.conf>`. Only reads; prints nothing,
-# so no key reaches the output.
+# so no key reaches the output. Sets PULL_ARG, what --install needs after <server>: nothing for the default DEST,
+# else " <DEST>".
 # shellcheck disable=SC2088 # backup-data.sh's default DEST, as text
 mac_pull_line() {
-    local keys=$HOME/.ssh/authorized_keys dest="~/backups/cracked-oura" line value options want
-    [ -f "$keys" ] && [ -r "$keys" ] || return 1
+    local keys=$HOME/.ssh/authorized_keys dest="~/backups/cracked-oura" line value="" options want
     if [ -r "$DATA_DIR/backup.conf" ]; then
         value=$(sed -n 's/^[[:space:]]*DEST[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$DATA_DIR/backup.conf" |
             head -n 1)
         if [[ $value =~ ^\"(.*)\"$ ]] || [[ $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
-        [ -z "$value" ] || dest=$value
     fi
+    PULL_ARG=""
+    [ -z "$value" ] || [ "$value" = "$dest" ] || PULL_ARG=" $(q "$value")"
+    [ -z "$value" ] || dest=$value
+    [ -f "$keys" ] && [ -r "$keys" ] || return 1
     want=$(norm_path "$dest") || return 1
     while IFS= read -r line || [ -n "$line" ]; do
         # <options> <key type> <key> [comment]: the options are what comes before the key type.
@@ -262,7 +269,7 @@ else
         done_ "backup disk" "same filesystem as the data, but the archives are copied off this machine by the Mac's daily pull (its line in ~/.ssh/authorized_keys: found); check its last run on the Mac"
     else
         todo "backup disk" "the archives are on the same filesystem as the data, so one disk failure loses both (the Mac's pull line in ~/.ssh/authorized_keys: not found)" \
-            "on the Mac, run deploy/mac/pull-backups.sh --install, then add the line it prints to ~/.ssh/authorized_keys on this server"
+            "on the Mac, run deploy/mac/pull-backups.sh --install <server>$PULL_ARG, then add the line it prints to ~/.ssh/authorized_keys on this server"
     fi
 fi
 
