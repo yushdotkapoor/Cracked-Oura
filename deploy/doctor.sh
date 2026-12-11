@@ -192,7 +192,7 @@ fi
 if [ -f "$DATA_DIR/backup.conf" ]; then
     done_ backup.conf "$DATA_DIR/backup.conf is there"
 else
-    todo backup.conf "no $DATA_DIR/backup.conf" "docs/backup.md, \"One-time setup\", steps 1 to 4"
+    todo backup.conf "no $DATA_DIR/backup.conf" "docs/setup.md step 3"
 fi
 
 timer_install="mkdir -p ~/.config/systemd/user && for u in cracked-oura-backup.service cracked-oura-backup.timer; do sed \"s|@REPO@|\$PWD|g\" deploy/systemd/\$u > ~/.config/systemd/user/\$u; done && systemctl --user daemon-reload && systemctl --user enable --now $TIMER"

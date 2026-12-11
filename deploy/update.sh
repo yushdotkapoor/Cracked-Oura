@@ -147,7 +147,7 @@ main() {
     say "data directory $DATA_DIR; service $UNIT; deployed commit $(short "$OLD"); branch $BRANCH"
     run "checking the backup setup (backup-data.sh --check)" "$REPO/deploy/backup-data.sh" --check ||
         refuse "deploy/backup-data.sh --check failed, so there would be no backup to go back to. Nothing changed." \
-            "See docs/backup.md, \"One-time setup\". Log: $LOG"
+            "See docs/setup.md step 3. Log: $LOG"
 
     # --- 2. Pull ----------------------------------------------------------------------------------------
     local before_pull remote

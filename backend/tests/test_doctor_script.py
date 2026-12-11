@@ -338,7 +338,7 @@ CASES = [
     ("role-unreadable", _chmod("instance_role", 0), {}, {}, {"role", "ring", "last upload"}, "role",
      "docs/setup.md section 5.1"),
     ("role-missing", _rm("instance_role"), {}, {}, {"role", "ring", "last upload"}, "role", "ring init-role live"),
-    ("backup-conf-missing", _rm("backup.conf"), {}, {}, {"backup.conf"}, "backup.conf", "One-time setup"),
+    ("backup-conf-missing", _rm("backup.conf"), {}, {}, {"backup.conf"}, "backup.conf", "docs/setup.md step 3"),
     ("timer-disabled", None, {"FAKE_TIMER": "disabled"}, {}, {"backup timer"}, "backup timer",
      f"systemctl --user enable --now {UNIT}-backup.timer"),
     ("timer-not-installed", None, {"FAKE_TIMER": "not-found"}, {}, {"backup timer"}, "backup timer",
