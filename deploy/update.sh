@@ -6,19 +6,23 @@
 #
 # This is the update procedure of docs/setup.md section 7.1 (update, check, go back), in order:
 #   1. refuses (exit 2, nothing changed) when: it is given an argument; it runs as root; another update.sh
-#      runs, or anything else holds its lock, <git dir>/cracked-oura-update.lock (`flock -n` on it); a stop
+#      run or a landing holds its lock, <git dir>/cracked-oura-update.lock (a landing takes it with
+#      `flock -n -o <git dir>/cracked-oura-update.lock git merge --ff-only ...`; without -o, the lock would pass
+#      to git and stay held by the `git gc --auto` it leaves running); a stop
 #      marker is present (<git dir>/cracked-oura-update.stopped, left by an earlier run that stopped without a
 #      rollback or was interrupted); the unit's WorkingDirectory is not this checkout; the checkout has changes
 #      (`git status --short` prints something); HEAD is detached anywhere but at the deployed commit; or
 #      `deploy/backup-data.sh --check` fails;
 #   2. the way back is the DEPLOYED commit, recorded in refs/cracked-oura/deployed by every successful update
-#      and rollback (with the schema version it ran on, in <git dir>/cracked-oura-deployed-schema), not HEAD:
-#      a checkout fast-forwarded by hand may hold code that never ran. With no record yet (the first run) it is
-#      the commit HEAD's reflog names at the moment the unit last started (its ActiveEnterTimestamp); when the
-#      reflog does not reach back that far, no way back is known, and the run says so;
-#   3. HEAD detached at the deployed commit is what a rollback leaves: it checks out the branch recorded in
-#      refs/cracked-oura/branch first (and back to the deployed commit if the pull then fails). Then
-#      `git pull --ff-only`. Only when HEAD is the deployed commit after the pull is there nothing to do (and
+#      and rollback (then, with the schema version it ran on, as "<commit> <version>" in
+#      <git dir>/cracked-oura-deployed-schema), not HEAD: a checkout fast-forwarded by hand may hold code that
+#      never ran. With no record yet (the first run) it is the commit HEAD's reflog names at the moment the
+#      unit last started (its ActiveEnterTimestamp); when the reflog does not reach back that far, no way back
+#      is known, and the run says so;
+#   3. `git pull --ff-only`. HEAD detached at the deployed commit is what a rollback leaves: then it fetches
+#      first, still detached, and only after that checks out the branch recorded in refs/cracked-oura/branch
+#      and fast-forwards it (`git merge --ff-only`); a failure or an interruption there goes back to the
+#      deployed commit, detached. Only when HEAD is the deployed commit after that is there nothing to do (and
 #      never on the first run);
 #   4. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
 #      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
@@ -86,9 +90,10 @@ main() {
         command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed (or not on PATH)."
     done
     git_dir=$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null) || refuse "$REPO is not a git checkout."
-    # A landing takes the same lock: flock -n <git dir>/cracked-oura-update.lock git merge --ff-only ...
+    # A landing takes the same lock: flock -n -o <git dir>/cracked-oura-update.lock git merge --ff-only ...
+    # (-o: else git's detached `git gc --auto` inherits the lock and holds it after the landing returned).
     exec 9>"$git_dir/cracked-oura-update.lock"
-    flock -n 9 || refuse "another update.sh is running."
+    flock -n 9 || refuse "another update.sh run or a landing holds the lock ($git_dir/cracked-oura-update.lock)."
     # The trap's stderr: a step run as a function (in_frontend) has the log on fd 2 while the trap fires.
     exec 8>&2
     MARKER=$git_dir/cracked-oura-update.stopped
@@ -145,29 +150,34 @@ main() {
             "See docs/backup.md, \"One-time setup\". Log: $LOG"
 
     # --- 2. Pull ----------------------------------------------------------------------------------------
+    local before_pull remote
     if [ -n "$return_to_branch" ]; then
-        run "back to $BRANCH (a rollback left the checkout on $(short "$head"))" git -C "$REPO" checkout -q "$BRANCH" ||
-            fail "git checkout $BRANCH failed (see the log). Nothing was rebuilt or restarted."
-    fi
-    local before_pull
-    before_pull=$(git -C "$REPO" rev-parse HEAD)
-    if ! run "git pull --ff-only" git -C "$REPO" pull --ff-only; then
-        if [ -n "$return_to_branch" ]; then
-            # The branch's tip is the commit that was rolled back: a restart or a reboot must not find it.
-            # The checkout was clean, so -f only drops what the failed pull changed.
-            run "back to $(short "$OLD"), detached" git -C "$REPO" checkout -q -f --detach "$OLD" ||
-                fail "git pull --ff-only failed, and so did going back to the deployed commit. Put the checkout" \
-                    "back with: git -C $(printf %q "$REPO") checkout -f --detach $OLD"
-            fail "git pull --ff-only failed (see the log). The checkout is back on the deployed commit" \
+        # The branch's tip is the commit that was rolled back. A fetch changes no file, so one that fails, hangs
+        # or is cut off leaves the checkout detached on the deployed commit; the checkout of the branch and its
+        # fast-forward come after, are local, and go back there on a failure or a signal.
+        remote=$(git -C "$REPO" config --get "branch.$BRANCH.remote") ||
+            fail "$BRANCH has no upstream (git config branch.$BRANCH.remote). The checkout is still on the" \
+                "deployed commit $(short "$OLD"), detached. Nothing was rebuilt or restarted."
+        run "git fetch $remote" git -C "$REPO" fetch "$remote" ||
+            fail "git fetch $remote failed (see the log). The checkout is still on the deployed commit" \
                 "$(short "$OLD"), detached. Nothing was rebuilt or restarted."
+        trap 'back_to_deployed "interrupted"' HUP INT TERM
+        run "back to $BRANCH (a rollback left the checkout on $(short "$head"))" git -C "$REPO" checkout -q "$BRANCH" ||
+            back_to_deployed "git checkout $BRANCH failed (see the log)"
+        run "git merge --ff-only $BRANCH@{upstream}" git -C "$REPO" merge -q --ff-only "$BRANCH@{upstream}" ||
+            back_to_deployed "git merge --ff-only $BRANCH@{upstream} failed (see the log)"
+        trap - HUP INT TERM
+    else
+        before_pull=$(git -C "$REPO" rev-parse HEAD)
+        if ! run "git pull --ff-only" git -C "$REPO" pull --ff-only; then
+            if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then
+                fail "git pull --ff-only failed and left the checkout half-updated (git status lists changes; it" \
+                    "was clean before). Nothing was rebuilt or restarted. Put the checkout back with:" \
+                    "git -C $(printf %q "$REPO") reset --hard $before_pull"
+            fi
+            fail "git pull --ff-only failed (see the log). Nothing was rebuilt or restarted: the service still" \
+                "runs what it ran before."
         fi
-        if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then
-            fail "git pull --ff-only failed and left the checkout half-updated (git status lists changes; it was" \
-                "clean before). Nothing was rebuilt or restarted. Put the checkout back with:" \
-                "git -C $(printf %q "$REPO") reset --hard $before_pull"
-        fi
-        fail "git pull --ff-only failed (see the log). Nothing was rebuilt or restarted: the service still runs" \
-            "what it ran before."
     fi
     NEW=$(git -C "$REPO" rev-parse HEAD)
     if [ -z "$first" ] && [ "$NEW" = "$OLD" ]; then
@@ -216,6 +226,17 @@ fail() {
     printf '%s: FAILED: %s Log: %s\n' "$PROG" "$*" "$LOG" >&2
     exit 1
 }
+# Back on the deployed commit, detached, as the rollback left it, after a failure or a signal between the
+# checkout of the branch and its fast-forward. The checkout was clean, so -f drops only what this run changed.
+back_to_deployed() {
+    trap - HUP INT TERM
+    if run "back to $(short "$OLD"), detached" git -C "$REPO" checkout -q -f --detach "$OLD"; then
+        fail "$1. The checkout is back on the deployed commit $(short "$OLD"), detached. Nothing was rebuilt or" \
+            "restarted."
+    fi
+    fail "$1, and going back to the deployed commit failed too. Put the checkout back with:" \
+        "git -C $(printf %q "$REPO") checkout -f --detach $OLD"
+}
 short() {
     if [ -n "$1" ]; then git -C "$REPO" rev-parse --short "$1"; else echo unknown; fi
 }
@@ -240,8 +261,9 @@ in_frontend() { (cd -- "$REPO/frontend" && "$@"); }
 # checked out after the start).
 started_on() {
     local started out
-    started=$(systemctl --user show -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
-    [[ $started =~ [0-9]{4}-[0-9]{2}-[0-9]{2} ]] || return 1
+    # @<seconds since 1970>: no time zone for git to read (systemd >= 248).
+    started=$(systemctl --user show --timestamp=unix -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
+    [[ $started =~ ^@[0-9]+$ ]] || return 1
     out=$(LC_ALL=C git -C "$REPO" rev-parse --verify "HEAD@{$started}" 2>&1) || return 1
     printf '\n=== HEAD@{%s}: %s\n' "$started" "$out" >>"$LOG"
     [[ $out =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
@@ -359,16 +381,23 @@ check_service() {
     fi
 }
 
-# The deployed commit, and the schema version it runs on (read after its checks passed).
+# The deployed commit, then "<commit> <schema version it runs on>" (read after its checks passed; "unreadable"
+# when it cannot be read, which stops a later rollback). The record changes only with the ref.
 record_deployed() {
-    local version
-    git -C "$REPO" update-ref -m "deploy/update.sh" "$DEPLOYED_REF" "$1" 2>>"$LOG" ||
-        say "warning: could not record $(short "$1") in $DEPLOYED_REF; the next run takes HEAD's reflog as the way back."
-    if version=$(schema_version); then
-        printf '%s\n' "$version" >"$SCHEMA_RECORD" || say "warning: could not write $SCHEMA_RECORD"
-    else
-        rm -f -- "$SCHEMA_RECORD"
+    local version current
+    if ! git -C "$REPO" update-ref -m "deploy/update.sh" "$DEPLOYED_REF" "$1" 2>>"$LOG"; then
+        if current=$(git -C "$REPO" rev-parse -q --verify "$DEPLOYED_REF^{commit}"); then
+            say "warning: could not record $(short "$1") in $DEPLOYED_REF, which still names $(short "$current"):" \
+                "the next run takes that as the way back."
+        else
+            say "warning: could not record $(short "$1") in $DEPLOYED_REF: the next run takes HEAD's reflog as the" \
+                "way back."
+        fi
+        return 0
     fi
+    version=$(schema_version) || version=unreadable
+    { printf '%s %s\n' "$1" "$version" >"$SCHEMA_RECORD.tmp" && mv -f -- "$SCHEMA_RECORD.tmp" "$SCHEMA_RECORD"; } ||
+        say "warning: could not write $SCHEMA_RECORD: a rollback to $(short "$1") will stop instead."
 }
 
 # The marker that makes every later run refuse until the owner, when asked, removes it.
@@ -388,9 +417,18 @@ write_marker() {
 go_back() {
     local why=$1 restarted="" now recorded
     [ -n "$OLD" ] && [ "$OLD" != "$NEW" ] || no_way_back "$why"
-    # The deployed commit may not read a database newer code migrated. Read with the service stopped.
+    # The deployed commit may not read a database newer code migrated. Read with the service stopped, and
+    # compared with the version before the restart and, once a deployed commit is recorded, with the version
+    # it ran on: "unknown" unless the record is "<OLD> <version>". A first run has only the first compare.
     now=$(schema_version) || now=unreadable
-    recorded=$(cat -- "$SCHEMA_RECORD" 2>/dev/null) || recorded=""
+    recorded=""
+    if git -C "$REPO" rev-parse -q --verify "$DEPLOYED_REF" >/dev/null; then
+        recorded=unknown
+        if [[ $(cat -- "$SCHEMA_RECORD" 2>/dev/null) =~ ^([0-9a-f]{40}|[0-9a-f]{64})\ ([0-9]+|none)$ ]] &&
+            [ "${BASH_REMATCH[1]}" = "$OLD" ]; then
+            recorded=${BASH_REMATCH[2]}
+        fi
+    fi
     if [ "$now" = unreadable ] || { [ -n "$VERSION_BEFORE" ] && [ "$now" != "$VERSION_BEFORE" ]; } ||
         { [ -n "$recorded" ] && [ "$now" != "$recorded" ]; }; then
         stop_after_migration "$why" "$now" "$recorded"
@@ -464,6 +502,10 @@ stop_after_migration() {
     elif [ -n "$VERSION_BEFORE" ] && [ "$now" != "$VERSION_BEFORE" ]; then
         printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version went from %s to %s, so a migration ran.\n' \
             "$PROG" "$VERSION_BEFORE" "$now" >&2
+    elif [ "$recorded" = unknown ]; then
+        printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version the deployed commit %s ran on is not known (%s is missing, malformed or names another commit), so it may not read this database (schema version %s).\n' \
+            "$PROG" "$(short "$OLD")" "$SCHEMA_RECORD" "$now" >&2
+        restore="restore a backup the deployed commit ran on, which this run's may not be (docs/disaster-restore.md)"
     else
         printf '%s: STOPPED WITHOUT A ROLLBACK: the schema version is %s, but the deployed commit %s ran on %s (%s), so a migration ran since it was deployed, before this run.\n' \
             "$PROG" "$now" "$(short "$OLD")" "$recorded" "$SCHEMA_RECORD" >&2

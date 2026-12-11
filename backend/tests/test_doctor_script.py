@@ -481,6 +481,18 @@ def test_a_role_marker_that_is_not_live_never_suggests_init_role(box, monkeypatc
     assert "init-role live" not in output and "unset" not in output
 
 
+@pytest.mark.parametrize("dest", ['"/srv/my backups"', "~/../elsewhere"], ids=["space", "dot-dot"])
+def test_a_dest_pull_backups_sh_would_refuse_gets_no_install_line(box, monkeypatch, dest):
+    """pull-backups.sh takes only letters, digits, . _ / ~ - and no '..' for the backup dir."""
+    box.backup_status(same_fs=True)
+    with open(box.data / "backup.conf", "a") as conf:
+        conf.write(f"DEST={dest}\n")
+    rc, lines, output = box.run(_ring_status(monkeypatch))
+    done, _, next_step = lines["backup disk"]
+    assert rc == 1 and not done, output
+    assert "plain path characters" in next_step and "--install" not in next_step, next_step
+
+
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "65-bytes", "nul"])
 def test_a_role_marker_role_py_would_not_read_is_not_live(box, monkeypatch, kind):
     """

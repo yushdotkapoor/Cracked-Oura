@@ -96,7 +96,7 @@ if verb == "show":
     if args[2:5] == ["-p", "WorkingDirectory", "--value"]:
         path = state + "/workdir"
         print(open(path).read().strip() if os.path.exists(path) else os.environ["FAKE_CHECKOUT"])
-    elif args[2:5] == ["-p", "ActiveEnterTimestamp", "--value"]:
+    elif args[2:6] == ["--timestamp=unix", "-p", "ActiveEnterTimestamp", "--value"]:  # any other form: 98
         path = state + "/started"
         print(open(path).read().strip() if os.path.exists(path) else "")
     else:
@@ -120,6 +120,10 @@ if verb == "restart":
         db = sqlite3.connect(db_path)
         db.executescript("DROP TABLE ring_decode_state; " + {table!r}.replace("{null}", ""))
         db.close()
+    if behaviour == "schema-meta-broken":
+        db = sqlite3.connect(db_path)
+        db.executescript("DROP TABLE schema_meta; CREATE TABLE schema_meta (key TEXT PRIMARY KEY);")
+        db.close()
     if behaviour == "corrupt-down":
         with open(db_path, "wb") as f:
             f.write(b"not a database " * 100)
@@ -136,7 +140,8 @@ if verb == "restart":
         health("up-after:%f" % (time.time() + 2))
     elif behaviour == "inactive":
         health("up-inactive")
-    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "schema-nullable") or behaviour.startswith("journal:"):
+    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "schema-nullable", "schema-meta-broken") or \
+            behaviour.startswith("journal:"):
         health("up")
     else:
         health("down")
@@ -227,10 +232,18 @@ echo cipher > "$archive"
 echo "backup-data: wrote $archive (7 bytes: oura_database.db)"
 '''
 
-# A git whose pull fast-forwards, then fails with a changed file: a pull cut off half way.
-HALF_PULL_GIT = r'''#!/bin/sh
+# A git whose {verb} runs, then fails with a changed tracked {file}: a pull or merge cut off half way.
+HALF_GIT = r'''#!/bin/sh
 case " $* " in
-*" pull "*) "{git}" "$@"; echo half >> "$FAKE_CHECKOUT/behaviour"; exit 1 ;;
+*" {verb} "*) "{git}" "$@"; echo half >> "$FAKE_CHECKOUT/{file}"; exit 1 ;;
+esac
+exec "{git}" "$@"
+'''
+
+# A git whose fetch hangs (a dead origin, or a prompt nobody answers).
+HANGING_FETCH_GIT = r'''#!/bin/sh
+case " $* " in
+*" fetch "*) : > "$FAKE_STATE/fetch-started"; exec sleep 60 ;;
 esac
 exec "{git}" "$@"
 '''
@@ -273,6 +286,10 @@ def _executable(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(0o755)
+
+
+def _half_git(verb: str, file: str) -> str:
+    return HALF_GIT.replace("{git}", shutil.which("git")).replace("{verb}", verb).replace("{file}", file)
 
 
 def _make_db(db: Path) -> None:
@@ -321,7 +338,8 @@ class Server:
                        env=dict(os.environ, GIT_COMMITTER_DATE=f"{int(time.time()) - 3600} +0000"))
         # What an earlier update.sh deployed, and the schema version it ran on.
         _git(self.srv, "update-ref", DEPLOYED, self.old)
-        (self.srv / ".git" / "cracked-oura-deployed-schema").write_text("1\n")
+        self.record = self.srv / ".git" / "cracked-oura-deployed-schema"
+        self.record.write_text(f"{self.old} 1\n")
         venv = self.srv / "backend" / "venv"
         _executable(venv / "bin" / "python", FAKE_TOOL.replace("{python}", python))
         (venv / "pyvenv.cfg").write_text("home = /usr/bin\n" + ("uv = 0.5.0\n" if uv else "") + "version_info = 3.12\n")
@@ -357,8 +375,6 @@ class Server:
             "FAKE_STATE": str(self.state),
             "FAKE_SANDBOX": str(self.base),
             "FAKE_CHECKOUT": str(self.srv),
-            # Not the zone of started(): git must read the zone systemd names in the timestamp.
-            "TZ": "JST-9",
         }
 
     def run(self, *args: str, wait_s: int = 5) -> subprocess.CompletedProcess:
@@ -373,13 +389,13 @@ class Server:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
 
     def started(self, epoch: float) -> None:
-        """The unit's ActiveEnterTimestamp, as systemd prints it (here in EST)."""
-        (self.state / "started").write_text(time.strftime("%a %Y-%m-%d %H:%M:%S EST", time.gmtime(epoch - 5 * 3600)))
+        """The unit's ActiveEnterTimestamp, as `systemctl show --timestamp=unix` prints it."""
+        (self.state / "started").write_text(f"@{int(epoch)}")
 
     def forget_deployed(self) -> None:
         """No update.sh ran here yet."""
         _git(self.srv, "update-ref", "-d", DEPLOYED)
-        (self.srv / ".git" / "cracked-oura-deployed-schema").unlink()
+        self.record.unlink()
 
     def calls(self) -> list:
         return [json.loads(line) for line in (self.state / "calls.log").read_text().splitlines()]
@@ -440,7 +456,7 @@ def test_happy_path_updates_backs_up_restarts_and_prints_the_summary(server):
     result = server.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert server.head() == new and server.branch() == "main"
-    assert server.deployed() == new
+    assert server.deployed() == new and server.record.read_text() == f"{new} 1\n"
     out = result.stdout
     assert f"done: {server.old[:7]}" in out and f"→ {new[:7]}" in out
     archive = server.archives()
@@ -492,13 +508,13 @@ def test_the_first_run_rebuilds_and_restarts_even_when_nothing_is_new(server):
     names = _names(server.calls())
     assert names.count(RESTART) == 1 and names.count("npm run build:web") == 1
     assert server.deployed() == server.old
-    assert (server.srv / ".git" / "cracked-oura-deployed-schema").read_text() == "1\n"
+    assert server.record.read_text() == f"{server.old} 1\n"
 
 
 def test_a_first_run_goes_back_to_the_commit_the_unit_last_started_on(server):
     """
     No deployed commit is recorded and the checkout was fast-forwarded by hand: HEAD's reflog at the unit's
-    ActiveEnterTimestamp (systemd's format, in another zone than TZ) names the way back.
+    ActiveEnterTimestamp (`systemctl show --timestamp=unix`: @<seconds>) names the way back.
     """
     server.forget_deployed()
     server.commit("down", "broken")
@@ -726,7 +742,7 @@ def test_a_failed_pull_changes_nothing(server):
 
 def test_a_pull_that_fails_half_way_says_how_to_put_the_checkout_back(server):
     server.commit("ok", "second")
-    _executable(server.bin / "git", HALF_PULL_GIT.replace("{git}", shutil.which("git")))
+    _executable(server.bin / "git", _half_git("pull", "behaviour"))
     result = server.run()
     assert result.returncode == 1, result.stdout + result.stderr
     assert "half-updated" in result.stderr and "Nothing changed" not in result.stderr
@@ -798,7 +814,7 @@ def test_a_second_update_is_refused_while_one_runs(server):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = server.run()
     assert result.returncode == 2, result.stdout + result.stderr
-    assert "another update.sh is running." in result.stderr
+    assert "another update.sh run or a landing holds the lock" in result.stderr
     assert server.head() == server.old and server.calls() == []
 
 
@@ -908,7 +924,7 @@ def test_a_failed_pull_after_a_rollback_goes_back_to_the_deployed_commit(server)
     (server.base / "origin.git").rename(server.base / "origin-unreachable")
     result = server.run()
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "The checkout is back on the deployed commit" in result.stderr
+    assert "The checkout is still on the deployed commit" in result.stderr
     assert server.head() == server.deployed() == server.old and server.branch() == ""
     assert RESTART not in _names(server.calls())
 
@@ -935,3 +951,82 @@ def test_an_outside_flock_on_the_lock_fails_while_an_update_runs(server):
     out, err = proc.communicate(timeout=60)
     assert outside.returncode == 1
     assert proc.returncode == 0 and server.deployed() == new, out + err
+
+
+def test_a_fetch_cut_off_after_a_rollback_leaves_the_deployed_commit_checked_out(server):
+    """The fetch runs while the checkout is still detached at the deployed commit: a hangup there changes nothing."""
+    server.commit("down", "broken")
+    assert server.run(wait_s=1).returncode == 1
+    _executable(server.bin / "git", HANGING_FETCH_GIT.replace("{git}", shutil.which("git")))
+    rc, out, err = _interrupt(server.start(), signal.SIGHUP, path=server.state / "fetch-started")
+    assert rc == -signal.SIGHUP, out + err
+    assert server.head() == server.old and server.branch() == "" and not server.marker.exists()
+    (server.bin / "git").unlink()
+    fix = server.commit("ok", "fix")
+    again = server.run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert server.head() == fix and server.branch() == "main" and server.deployed() == fix
+
+
+def test_a_fast_forward_cut_off_after_a_rollback_goes_back_to_the_deployed_commit(server):
+    """git merge --ff-only fails half way, with a tracked file changed that differs in the deployed commit."""
+    server.commit("down", "broken")
+    assert server.run(wait_s=1).returncode == 1
+    server.commit("ok", "fix")  # its `message` differs from the deployed commit's
+    _executable(server.bin / "git", _half_git("merge", "message"))
+    result = server.run()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "The checkout is back on the deployed commit" in result.stderr
+    assert server.head() == server.old and server.branch() == ""
+    assert _git(server.srv, "status", "--porcelain") == ""
+
+
+def test_a_stale_lock_on_the_deployed_ref_leaves_ref_and_record_as_they_were(server):
+    (server.srv / ".git" / "refs" / "cracked-oura" / "deployed.lock").write_text("")
+    server.commit("ok", "second")
+    result = server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"which still names {server.old[:7]}: the next run takes that as the way back." in result.stdout
+    assert server.deployed() == server.old and server.record.read_text() == f"{server.old} 1\n"
+
+
+def test_a_schema_version_unreadable_when_recorded_stops_a_later_rollback(server):
+    new = server.commit("schema-meta-broken", "leaves schema_meta without its value column")
+    assert server.run().returncode == 0
+    assert server.record.read_text() == f"{new} unreadable\n"
+    conn = sqlite3.connect(server.data / "oura_database.db")
+    conn.executescript("DROP TABLE schema_meta; CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT);"
+                       "INSERT INTO schema_meta VALUES ('version', '1');")
+    conn.close()
+    server.commit("down", "never answers")
+    result = server.run(wait_s=1)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert f"the schema version the deployed commit {new[:7]} ran on is not known" in result.stderr
+    assert "ROLLED BACK" not in result.stderr
+
+
+@pytest.mark.parametrize("record", ["garbage", "another-commit", "missing"])
+def test_a_record_that_does_not_name_the_deployed_commit_stops_a_rollback(server, record):
+    new = server.commit("down", "never answers")
+    if record == "garbage":
+        server.record.write_text("garbage\n")
+    elif record == "another-commit":
+        server.record.write_text(f"{new} 1\n")
+    else:
+        server.record.unlink()
+    result = server.run(wait_s=1)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert f"the schema version the deployed commit {server.old[:7]} ran on is not known" in result.stderr
+    assert "ROLLED BACK" not in result.stderr and server.head() == new
+
+
+def test_a_first_run_that_migrates_stops_without_a_rollback(server):
+    """No deployed commit and no record: the version before the restart is the only guard."""
+    server.forget_deployed()
+    new = server.commit("migrate-down", "migrates and breaks")
+    _git(server.srv, "pull", "-q", "--ff-only")
+    server.started(time.time() - 1800)
+    result = server.run(wait_s=1)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "from 1 to 2" in result.stderr and "ROLLED BACK" not in result.stderr
+    assert server.head() == new
