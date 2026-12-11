@@ -143,17 +143,22 @@ final class ProjectSettingsTests: XCTestCase {
     /// ATS refused the server's private CA after the pinned delegate had accepted it (-9802): the app's Info.plist
     /// lets every load through, and the app alone holds https and the pin. Only that key, only on the app.
     func testTheAppTargetLetsThePinnedSessionPastATS() throws {
-        let lines = try projectLines()
-        let targets = try XCTUnwrap(lines.firstIndex(of: "targets:"))
-        let app = try XCTUnwrap(lines[targets...].firstIndex(of: "OuraRing:"))
-        let end = try XCTUnwrap(lines[app...].firstIndex(of: "OuraRingJTest:"))
-        let properties = try XCTUnwrap(lines[app ..< end].firstIndex(of: "properties:"))
-        let ats = try XCTUnwrap(lines[properties ..< end].firstIndex(of: "NSAppTransportSecurity:"),
+        // Untrimmed: the depth is the meaning (a key of the info properties, not of a dict inside them).
+        let raw = try lines(of: "project.yml", trimmed: false)
+        func indent(_ line: String) -> Int { line.prefix { $0 == " " }.count }
+        let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
+        let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
+        let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
+        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        let keys = raw[(properties + 1) ..< end].prefix { indent($0) > 6 }
+        let ats = try XCTUnwrap(keys.firstIndex(of: "        NSAppTransportSecurity:"),
                                 "the app's info properties lack NSAppTransportSecurity")
-        XCTAssertEqual(lines[ats + 1], "NSAllowsArbitraryLoads: true")
-        XCTAssertEqual(lines.filter { $0.contains("NSAppTransportSecurity") }, ["NSAppTransportSecurity:"])
-        XCTAssertEqual(lines.filter { $0.contains("NSAllows") }, ["NSAllowsArbitraryLoads: true"])
-        XCTAssertFalse(lines.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
+        XCTAssertEqual(raw[ats + 1], "          NSAllowsArbitraryLoads: true")
+        XCTAssertLessThanOrEqual(indent(raw[ats + 2]), 8, "NSAllowsArbitraryLoads is NSAppTransportSecurity's one key")
+        XCTAssertEqual(raw.filter { $0.contains("NSAppTransportSecurity") }, ["        NSAppTransportSecurity:"])
+        XCTAssertEqual(raw.filter { $0.contains("NSAllows") }, ["          NSAllowsArbitraryLoads: true"],
+                       "No other NSAllows* key: with one, iOS ignores NSAllowsArbitraryLoads and ATS refuses the private CA again (-9802).")
+        XCTAssertFalse(raw.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
     }
 
     /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in

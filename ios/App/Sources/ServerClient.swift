@@ -707,7 +707,9 @@ public enum PinnedSession {
         configuration.timeoutIntervalForResource = 300
         #if canImport(Security)
         configuration.waitsForConnectivity = false
-        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        // TLS 1.3, the only version nginx allows (deploy/remote-access/nginx-site.conf.template); with ATS off
+        // (project.yml) it stands in for ATS's floor: forward secrecy and AEAD ciphers only.
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
         #endif
         return configuration
     }

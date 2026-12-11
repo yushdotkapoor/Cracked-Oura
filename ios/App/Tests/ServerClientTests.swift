@@ -36,6 +36,10 @@ import XCTest
 import FoundationNetworking
 #endif
 
+#if canImport(Security)
+import Security   // tls_protocol_version_t
+#endif
+
 final class ServerClientTests: XCTestCase {
     private var transport = ScriptedTransport()
     private var client: ServerClient!
@@ -488,6 +492,9 @@ final class ServerClientTests: XCTestCase {
         XCTAssertEqual(configuration.httpCookieAcceptPolicy, .never)
         XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
         XCTAssertNil(configuration.httpAdditionalHeaders)
+        #if canImport(Security)
+        XCTAssertEqual(configuration.tlsMinimumSupportedProtocolVersion, .TLSv13, "ATS is off: this is the floor")
+        #endif
     }
 
     // MARK: Helper
