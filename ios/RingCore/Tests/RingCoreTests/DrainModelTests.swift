@@ -27,6 +27,17 @@
 // flush, 60% of seeds), filter, storage and sorted order (a third each), reboots on 30% of seeds only, a buffer
 // above one fetch (4%) and an overwriting buffer (25%). WP5B_REPORT_REBOOT=1 prints what each rebooted seed lost
 // (the restart handling, PKG-7, is deferred).
+//
+// WP-D2 ruling R8' adds, with WP5B_SHORT=1 only and on a third generator (so a stock run is unchanged), the review's
+// short-answer fault in a quarter of the sessions with no other fault: `burst` records are written at fetch n, and
+// the answer after it contradicts an earlier one, so the R6 invariant covers R8' (a) and (b). The ff kind: fetch n,
+// after an accepted fetch, is a spurious ff, and the confirming fetch answers only up to the marker held before that
+// ACCEPT, which the rollback restores (result 00 or ff). The ff kind raises `fetch_back_ms` to 1000 for its session,
+// as if the ring had learned it (the confirming fetch needs it; few model rings learn it), and lowers it back after:
+// a raise that outlived its session opened the route of the carried item B (seed 1573: a re-read from 0 at
+// `fetch_back_ms` 100 crawls to the pass limit). The far kind: fetch n brings a record 200 days ahead (skipped, so
+// made again), and the repeat answers only up to the marker. WP5B_REPORT_SHORT=1 prints each session it was set for;
+// WP5B_REPORT_ENDS=1 prints how each seed's sessions ended.
 
 import XCTest
 @testable import RingCore
@@ -63,6 +74,9 @@ final class DrainModelTests: XCTestCase {
     private func runModel(seed: UInt64, sessions: Int) {
         var rng = SplitMix64(seed: seed)
         var extra = SplitMix64(seed: seed ^ 0x5eed_d2d2)   // WP-D2's draws, so that `rng` keeps its sequence
+        var short = SplitMix64(seed: seed ^ 0x5407_d2d2)   // the short-answer fault's draws (WP5B_SHORT=1)
+        let shortFault = ProcessInfo.processInfo.environment["WP5B_SHORT"] == "1"
+        var ends: [String: Int] = [:]
         let label = "seed \(seed)"
         let w = DrainWorld()
         let ring = w.ring
@@ -148,6 +162,49 @@ final class DrainModelTests: XCTestCase {
                 }
             default: break
             }
+            // The short-answer fault (WP5B_SHORT=1; see the top). It answers no fetch it cannot tell from the truth: the
+            // ff kind's ff needs a marker and `fetch_back_ms` 1000 (below it an ff widens the window: the stock ff fault's
+            // class), and only an answer that holds the marker is cut, at it.
+            var cut = false
+            var backBefore: UInt64?
+            if shortFault, fault == "none", short.chance(25) {
+                let n = fetchesSoFar + short.int(2 ... 4)
+                let burst = short.int(0 ... 40)
+                let far = short.chance(50)
+                let result: UInt8 = !far && short.chance(30) ? 0xff : 0x00
+                fault = "short: fetch \(n - fetchesSoFar): \(far ? "a far record, then a short repeat" : "ff, then a short confirming answer, result \(result)"), \(burst) written"
+                if !far {
+                    backBefore = w.ringState.fetchBackMs
+                    w.setRing { $0.fetchBackMs = 1000 }
+                }
+                var held: Marker?
+                var heldStart: UInt64?
+                ring.fetchMode = { k, start in
+                    func answer(_ recs: [SimRing.Stored]) -> SimRing.FetchMode {
+                        let c = recs.count
+                        return .notifications(SimRing.chunks(recs, size: ring.chunkBytes)
+                                              + [[0x2f, 0x0a, 0x42, UInt8(c & 0xff), UInt8(c >> 8 & 0xff), 100, 0, 0, 0, 0, 0x00, result]])
+                    }
+                    if k == (far ? n : n - 1) { held = w.ringState.marker; heldStart = start }
+                    if k == n {
+                        ring.add(burst)
+                        if !far { return held != nil && w.ringState.fetchBackMs >= 1000 ? .ff : .normal }
+                        let recs = ring.selected(from: start)
+                        guard held != nil, let last = recs.last else { return .normal }
+                        let record = SimRing.Stored(ringMs: last.ringMs + 200 * 86_400_000, tag: 0x60, uid: 0x7fff_0001,
+                                                    body: [0xdd] + littleEndianBytes(UInt64(0x7fff_0001), count: 4))
+                        return answer(recs + [record])
+                    }
+                    if k == n + 1, start == heldStart, let m = held {
+                        let recs = ring.selected(from: start)
+                        if let i = recs.firstIndex(where: { $0.tag == m.tag && $0.ringMs == m.ringMs }) {
+                            cut = true
+                            return answer(Array(recs[...i]))
+                        }
+                    }
+                    return .normal
+                }
+            }
 
             let replayingBefore = w.ringState.replaying
             let logBefore = w.log.lines.count
@@ -158,6 +215,9 @@ final class DrainModelTests: XCTestCase {
             let cursorBefore = w.ringState.cursorMs
             let fetchBefore = ring.fetchStarts.count
             let outcome = w.session()
+            let end = w.lastEnd.map { "\($0)" } ?? "-"
+            ends[end, default: 0] += 1
+            if fault == "none" { ends["none " + end, default: 0] += 1 }
             if ProcessInfo.processInfo.environment["WP5B_TRACE"] == "\(seed)" {
                 let sealedNow = w.batches(since: sealedBefore).flatMap(\.records).map { SimRing.uid(ofBody: $0.body) }
                 print("TRACE s\(thisSession) fault=\(fault) out=\(outcome) cursor \(cursorBefore)->\(w.ringState.cursorMs) fetches=\(Array(ring.fetchStarts[fetchBefore...])) sealed=\(sealedNow.first.map { "\($0)" } ?? "-")...\(sealedNow.last.map { "\($0)" } ?? "-") n=\(sealedNow.count) replaying \(replayingBefore)->\(w.ringState.replaying) rebooted=\(rebooted) order=\(ring.order) per=\(ring.perFetch) tail=\(ring.tailPerFlush) cap=\(ring.capacity.map(String.init) ?? "-") store=\(ring.store.count) log=\(Array(w.log.lines[logBefore...]).filter { !$0.contains("flush:") })")
@@ -174,6 +234,7 @@ final class DrainModelTests: XCTestCase {
             ring.batteryMode = .reply
             ring.connectMode = .ok
             w.gate.leavePairing()
+            if let back = backBefore { w.setRing { $0.fetchBackMs = min($0.fetchBackMs, back) } }
 
             // Invariants of the session.
             w.assertOutboxConsistent()
@@ -220,6 +281,13 @@ final class DrainModelTests: XCTestCase {
                 }
             }
 
+            if fault.hasPrefix("short"), ProcessInfo.processInfo.environment["WP5B_REPORT_SHORT"] == "1" {
+                let rolledBack = lines.contains { $0.contains("ff at the top: the marker's record was not delivered again") }
+                let cursor = (try? w.store.read())?.rings[w.serial]?.cursorMs ?? 0
+                let above = ring.store.filter { $0.ringMs > cursor && sealedTimes[$0.uid] == nil }.count
+                print("SHORTFAULT \(label) s\(thisSession) cut \(cut) rolled back \(rolledBack) end \(end) rebooted \(rebooted) tail \(ring.tailPerFlush) unsealed above \(above) (\(fault))")
+            }
+
             // The server, from the A3 table in random order.
             let answers: [UploadAction] = [
                 .done, .done, .done, .done, .reject(code: "bad_header"), .pauseUploads(code: "ring_not_authorised"),
@@ -247,8 +315,10 @@ final class DrainModelTests: XCTestCase {
         // Sessions an hour apart (no six-hour rebase) until one ends at the newest record; a ring whose counter
         // restarted may lose its marker for ever when it delivers in storage order, so only `ok` is required
         // only without a reboot.
+        var quiet = 0
         for _ in 0 ..< 40 {
             sessionNumber += 1
+            quiet += 1
             let outcome = w.session()
             if !rebooted { XCTAssertEqual(outcome, .ok, "\(label): quiet session") }
             w.upload()
@@ -263,6 +333,9 @@ final class DrainModelTests: XCTestCase {
         XCTAssertEqual(((try? w.files.list(w.store.rejectedDirectory)) ?? []).count, 0, label)
         for id in w.sealOrder {
             XCTAssertEqual(w.serverBatches[id], 1, "\(label): batch \(id) reached the server \(w.serverBatches[id] ?? 0) times")
+        }
+        if ProcessInfo.processInfo.environment["WP5B_REPORT_ENDS"] == "1" {
+            print("ENDS \(label) rebooted \(rebooted) quiet \(quiet) \(ends.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
         }
         if rebooted, ProcessInfo.processInfo.environment["WP5B_REPORT_REBOOT"] == "1" {
             print("REBOOT \(label) order \(ring.order) per \(ring.perFetch) lost \(w.neverUploaded.count) of \(ring.store.count)")

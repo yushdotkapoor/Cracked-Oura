@@ -257,8 +257,16 @@ final class DrainTailTests: XCTestCase {
             XCTAssertNil(w.batches().last!.anchor, label)
             XCTAssertEqual(finalLines(w), ["drain: final: replay no, replaying off, confirmation none, anchor none (the last fetch gives none)"],
                            label)
-            // WP-D2 ruling R2: the second fetch, from the marker, brings nothing but says bytes are left: no top.
-            XCTAssertEqual(w.lastEnd, capped == 2 ? .stoppedShort : .caughtUp, label)
+            // WP-D2 ruling R2: the second fetch, from the marker, brings nothing but says bytes are left: no top. Ruling
+            // R8' (c): after the first said bytes were left, a second that brings nothing new contradicts it: no top
+            // either, at the cost of one more session, which reads to the top.
+            XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+            w.upload()
+            w.pass(hour)
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.lastEnd, .caughtUp, label)
+            w.upload()
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
         }
     }
 
@@ -763,8 +771,9 @@ final class DrainTailTests: XCTestCase {
 
     /// Ruling R7a' (WP-D2 review round 2): the own 0x42 came only in a fetch that is then rolled back. An ff sends the
     /// confirming fetch, which ends at the marker the session started from: the rolled-back fetch's records, the own
-    /// 0x42 among them, are not delivered again. The rollback takes back `ownClockKept`, so the session, at that top,
-    /// is not caught up; FRESH still counts the delivery (`ownClockSeen`): no `own_clock_missed`. The next session
+    /// 0x42 among them, are not delivered again. The rollback takes back `ownClockKept`, and the fetch that rolled
+    /// back is no top (ruling R8' (a)): stopped short, for either reason (testAFetchAfterARollbackMayReachTheTop's P5
+    /// pins the restore alone). FRESH still counts the delivery (`ownClockSeen`): no `own_clock_missed`. The next session
     /// reads it all again, as a replay, and is caught up.
     func testAnOwnClockRecordOnlyARolledBackFetchDeliveredIsNotSeen() {
         let w = DrainWorld()
@@ -803,7 +812,8 @@ final class DrainTailTests: XCTestCase {
     /// Ruling R7a', the review's probe B: the confirming fetch delivers the own 0x42 again but not the tail record that
     /// was the marker. The re-delivery counts (`ownClockKept`), and no `own_clock_missed`. The session still ends
     /// stopped short, by ACCEPT's rule that a fetch whose records past the marker were all accepted earlier in this
-    /// session is no top: the marker moves to the fetch's last record, the own 0x42, and the next session reads on.
+    /// session is no top, and by ruling R8' (a) (that fetch rolled back): the marker moves to the fetch's last record, the
+    /// own 0x42, and the next session reads on.
     func testAnOwnClockRecordDeliveredAgainBelowAMissingMarkerIsNoTop() {
         let w = DrainWorld()
         let ring = w.ring
@@ -943,5 +953,452 @@ final class DrainTailTests: XCTestCase {
         }
         XCTAssertEqual(ends, [.caughtUp, .caughtUp, .caughtUp])
         XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    // MARK: Review rounds 3 and 4: rulings R8' and R9
+
+    /// A ring that logs the clock, in `order`, read once, then `fetch_back_ms` 1000, `add` records written an hour
+    /// later, and `tail` records at every flush: the review's probes start here.
+    private func readOnceRing(_ order: SimRing.Order, add: Int = 2, tail: Int = 3) -> DrainWorld {
+        let w = DrainWorld()
+        w.ring.order = order
+        w.ring.add(20)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000 }
+        w.pass(hour)
+        w.ring.add(add)
+        w.ring.tailPerFlush = tail
+        return w
+    }
+
+    /// After a session that stopped short: one more, an hour later, with the ring answering as usual, reads to the top.
+    private func nextSessionReadsEverything(_ w: DrainWorld, _ label: String, end: SessionEnd = .caughtUp) {
+        w.upload()
+        w.ring.fetchMode = { _, _ in .normal }
+        w.ring.tailPerFlush = 0
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok, label)
+        XCTAssertEqual(w.lastEnd, end, label)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+    }
+
+    /// Ruling R8' (a), the review's probe P4 (ReviewFixTests.testP4AFetchThatRollsBackIsNoTop, copied and adapted):
+    /// the fetch that rolls back an ACCEPT is never the top. Fetch 1 keeps the own 0x42; fetch 2 confirms it and is
+    /// accepted. Fetch 3 answers a spurious ff, after `burst` more records were written. The confirming fetch, from
+    /// fetch 2's start, ends at fetch 1's last record, so it omits all of fetch 2's records. The rollback puts the
+    /// marker back on that record, where the confirming fetch ends: stopped short, not caught up with the records
+    /// above unread. The confirming fetch answers 00 (the main ACCEPT) or ff with its records (the [M 7] row, which
+    /// learns no `ff_at_top` from it). The next session reads it all.
+    func testAFetchThatRollsBackIsNeverTheTop() {
+        for order in [SimRing.Order.filter, .storageOrder, .sorted] {
+            for burst in [0, 40] {
+                for result: UInt8 in [0x00, 0xff] {
+                    let label = "\(order), burst \(burst), result \(result)"
+                    let w = readOnceRing(order)
+                    let ring = w.ring
+                    let first = ring.fetchStarts.count
+                    var m1: UInt64 = 0
+                    var ownInFirst = false
+                    ring.fetchMode = { [self] k, start in
+                        switch k - first {
+                        case 1:
+                            m1 = ring.store.last!.ringMs
+                            ownInFirst = ring.selected(from: start).contains { $0.tag == 0x42 }
+                            return .normal
+                        case 3:
+                            ring.add(burst)
+                            return .ff
+                        case 4: return answer(ring, ring.selected(from: start).filter { $0.ringMs <= m1 }, result: result)
+                        default: return .normal
+                        }
+                    }
+                    XCTAssertEqual(w.session(), .ok, label)
+                    XCTAssertTrue(ownInFirst, label)
+                    XCTAssertEqual(ring.fetchStarts.count - first, 4, label)
+                    XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+                    XCTAssertEqual(w.ringState.cursorMs, m1, label)
+                    XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+                    XCTAssertTrue(w.ringState.replaying, label)
+                    XCTAssertFalse(w.ringState.ffAtTop, "nothing learned from it; " + label)
+                    w.upload()
+                    XCTAssertEqual(w.neverUploaded.count, burst + 3, "the burst and fetch 2's tail; " + label)
+                    nextSessionReadsEverything(w, label)
+                }
+            }
+        }
+    }
+
+    /// Ruling R8''s other side, the review's probes P2, P2b and P5 (ReviewR7aTests's
+    /// testP2ARollbackOfALaterFetchKeepsAnEarlierConfirmedOwnClock, ReviewR7a2Tests's testP2bOnlyTheRestoreVouches,
+    /// ReviewFixTests's testP5AnOwnClockRecordOnlyARolledBackFetchKeptIsNoVoucherAtALaterTop, copied and adapted): the
+    /// confirming fetch after a spurious ff omits the rolled-back fetch's last record and the own 0x42 but brings new
+    /// tail records, so the session reads on and later fetches reach the top as usual, by rule T. Rows:
+    /// - P2: fetch 2 rolled back; only the confirming fetch omits the own 0x42, later fetches deliver it again.
+    /// - P2b: fetch 2 rolled back; no answer after the ff delivers the own 0x42: only the rollback's restore vouches
+    ///   (fetch 1 kept it, fetch 2 confirmed fetch 1), so caught up. A restore to false ends it stopped short.
+    /// - P5: fetch 1, which kept the own 0x42, rolled back, and no later answer delivers it: the restore takes it
+    ///   back, so stopped short (with no restore it would stand). FRESH still counts it: no `own_clock_missed`.
+    /// - P2r: P2 with `replaying` set when the session starts. The rollback leaves `replaying_by_rollback` unset (it
+    ///   did not set `replaying`), so FINAL clears `replaying` at the top: every record this session sealed is then at
+    ///   or below the cursor.
+    func testAFetchAfterARollbackMayReachTheTop() {
+        for (row, rolled, everyAnswer, end) in [("P2", 2, false, SessionEnd.caughtUp), ("P2b", 2, true, .caughtUp),
+                                                ("P5", 1, true, .stoppedShort), ("P2r", 2, false, .caughtUp)] {
+            let w = readOnceRing(.filter)
+            let ring = w.ring
+            if row == "P2r" { w.setRing { $0.replaying = true } }
+            let first = ring.fetchStarts.count
+            let sealedBefore = w.sealOrder.count
+            var marker: UInt32?
+            var ownInFirst = false
+            ring.fetchMode = { [self] k, start in
+                let i = k - first
+                if i == 1 { ownInFirst = ring.selected(from: start).contains { $0.tag == 0x42 } }
+                if i == rolled { marker = ring.store.last!.uid }
+                if i == rolled + 1 { return .ff }
+                if i == rolled + 2 { return answer(ring, ring.selected(from: start).filter { $0.uid != marker && $0.tag != 0x42 }) }
+                if i > rolled + 2, everyAnswer { return answer(ring, ring.selected(from: start).filter { $0.tag != 0x42 }) }
+                return .normal
+            }
+            XCTAssertEqual(w.session(), .ok, row)
+            XCTAssertTrue(ownInFirst, row)
+            XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, row)
+            XCTAssertEqual(w.log.count(containing: "drain: tail:"), 1, row)
+            XCTAssertEqual(w.lastEnd, end, row)
+            XCTAssertFalse(w.ringState.ownClockMissed, row)
+            if row == "P2r" {
+                XCTAssertFalse(w.ringState.replaying, row)
+                let above = w.sealedRecords(since: sealedBefore).filter { $0.ringMs > w.ringState.cursorMs }
+                XCTAssertEqual(above.count, 0, "sealed this session above the cursor; " + row)
+            }
+            nextSessionReadsEverything(w, row)
+        }
+    }
+
+    /// Ruling R8' (b), the review's probe P6 (ReviewFixTests.testP6ASkipRepeatThatEndsAtTheMarkerIsTheTop, copied and
+    /// adapted): fetch 1 keeps the own 0x42; fetch 2 brings `burst` more records and a record 200 days ahead, skipped,
+    /// so it is made again; the repeat, from the same start, ends at fetch 1's last record: it lacks records the first
+    /// read delivered, so it is no top, answered 00 (the main ACCEPT) or ff (the [M 7] row). Stopped short; the next
+    /// session reads it all. With `confirming`, the read with the far record is the confirming fetch after a spurious
+    /// ff, and the repeat delivers the marker's record again: it teaches no `ff_at_top` either (the addendum).
+    func testASkipRepeatThatLacksARecordTheFirstReadDeliveredIsNeverTheTop() {
+        for order in [SimRing.Order.filter, .storageOrder, .sorted] {
+            for burst in [0, 40] {
+                for result: UInt8 in [0x00, 0xff] {
+                    for confirming in [false, true] {
+                        let label = "\(order), burst \(burst), result \(result), confirming \(confirming)"
+                        let w = readOnceRing(order)
+                        let ring = w.ring
+                        let first = ring.fetchStarts.count
+                        let skipAt = confirming ? 4 : 2
+                        var end: UInt64 = 0
+                        let day = self.day
+                        ring.fetchMode = { [self] k, start in
+                            switch k - first {
+                            case 1 where !confirming, 2 where confirming: end = ring.store.last!.ringMs; return .normal
+                            case 3 where confirming: return .ff
+                            case skipAt:
+                                ring.add(burst)
+                                let recs = ring.selected(from: start)
+                                let far = SimRing.Stored(ringMs: recs.last!.ringMs + 200 * day, tag: 0x60, uid: 0x7fff_0001,
+                                                         body: [0xdd] + littleEndianBytes(UInt64(0x7fff_0001), count: 4))
+                                return answer(ring, recs + [far])
+                            case skipAt + 1: return answer(ring, ring.selected(from: start).filter { $0.ringMs <= end }, result: result)
+                            default: return .normal
+                            }
+                        }
+                        XCTAssertEqual(w.session(), .ok, label)
+                        XCTAssertEqual(ring.fetchStarts.count - first, skipAt + 1, label)
+                        XCTAssertEqual(ring.fetchStarts[first + skipAt - 1], ring.fetchStarts[first + skipAt], "the repeat; " + label)
+                        XCTAssertEqual(w.log.count(containing: "more than 180 days above the records before; fetching again"), 1, label)
+                        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was delivered again"), confirming ? 1 : 0, label)
+                        XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+                        XCTAssertFalse(w.ringState.ffAtTop, "nothing learned from it; " + label)
+                        nextSessionReadsEverything(w, label)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ruling R8' (c), the review's probe P7 (ReviewFix2Tests.testP7AShortAnswerAfterACappedAcceptIsTheTop, copied and
+    /// adapted): fetch 2 is cut at the ring's cap, 20 records with bytes left; a later fetch, from its last record,
+    /// brings nothing new. It contradicts the cap: no top, stopped short with 31 records unread; the next session
+    /// reads them. Rows: that fetch right after the cap; or after a spurious ff, as the confirming fetch, which
+    /// delivers the marker again and answers 00 (the main ACCEPT) or ff (the [M 7] row). The ff between brings
+    /// nothing new, so it does not answer the cap: (c) holds until a fetch brings new records. No row learns
+    /// `ff_at_top` (the addendum), neither at the [M 7] row nor where the marker's record is delivered again.
+    func testANothingAnswerAfterACappedFetchIsNeverTheTop() {
+        for order in [SimRing.Order.filter, .storageOrder, .sorted] {
+            for (row, ff, result) in [("P7", false, UInt8(0x00)), ("P7 after an ff, 00", true, 0x00), ("P7 after an ff, ff", true, 0xff)] {
+                let label = "\(order), \(row)"
+                let w = readOnceRing(order)
+                let ring = w.ring
+                let first = ring.fetchStarts.count
+                var m2: UInt64 = 0
+                let linesBefore = fetchLines(w).count
+                ring.fetchMode = { [self] k, start in
+                    switch k - first {
+                    case 1: ring.perFetch = 20; return .normal
+                    case 2: ring.add(40); m2 = ring.selected(from: start).last!.ringMs; return .normal
+                    case 3 where ff: return .ff
+                    case 3, 4: return answer(ring, ring.selected(from: start).filter { $0.ringMs <= m2 }, result: result)
+                    default: return .normal
+                    }
+                }
+                XCTAssertEqual(w.session(), .ok, label)
+                XCTAssertEqual(ring.fetchStarts.count - first, ff ? 4 : 3, label)
+                XCTAssertFalse(fetchLines(w)[linesBefore + 1].contains("left 0,"), "the capped fetch; " + label)
+                XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was delivered again"), ff ? 1 : 0, label)
+                XCTAssertFalse(w.ringState.ffAtTop, "nothing learned from it; " + label)
+                XCTAssertEqual(w.ringState.cursorMs, m2, label)
+                XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+                ring.perFetch = 4096
+                nextSessionReadsEverything(w, label)
+            }
+        }
+    }
+
+    // MARK: Rulings R8' addenda 3 and 4: a fetch that contradicts by (b) or (c) teaches nothing
+
+    /// A record 200 days above `last`: skipped, so its fetch is made again.
+    private func farRecord(above last: SimRing.Stored) -> SimRing.Stored {
+        SimRing.Stored(ringMs: last.ringMs + 200 * day, tag: 0x60, uid: 0x7fff_0001,
+                       body: [0xdd] + littleEndianBytes(UInt64(0x7fff_0001), count: 4))
+    }
+
+    /// No `fetch_back_ms` widening is persisted by the ACCEPT of a contradicting fetch. (c): the cap, a spurious ff
+    /// at `fetch_back_ms` 0 (widened to 100 in memory), then nothing new (the ACCEPT with nothing new). (b): a
+    /// spurious ff at 0, the read with a far record at 100, and a repeat that ends at the second new record (the
+    /// ACCEPT with new records), then the link is lost: no evidence from that repeat either. "(b) nothing new": the
+    /// same, but the repeat ends at the marker (the ACCEPT with nothing new), and the session ends stopped short.
+    func testAContradictingFetchLearnsNoFetchBackOrEvidence() {
+        for row in ["(c)", "(b)", "(b) nothing new"] {
+            let w = readOnceRing(.filter, add: 5, tail: 0)
+            let ring = w.ring
+            w.setRing { $0.fetchBackMs = 0 }
+            let evidence = w.ringState.lastNewDataMs
+            let first = ring.fetchStarts.count
+            var m2 = w.ringState.cursorMs   // "(b) nothing new": the repeat ends at the marker
+            ring.fetchMode = { [self] k, start in
+                switch (row, k - first) {
+                case ("(c)", 1): ring.perFetch = 20; return .normal
+                case ("(c)", 2): ring.add(40); m2 = ring.selected(from: start).last!.ringMs; return .normal
+                case ("(c)", 3), ("(b)", 1), ("(b) nothing new", 1): return .ff
+                case ("(c)", 4), ("(b) nothing new", 3): return answer(ring, ring.selected(from: start).filter { $0.ringMs <= m2 })
+                case ("(b)", 2), ("(b) nothing new", 2):
+                    let recs = ring.selected(from: start)
+                    return answer(ring, recs + [farRecord(above: recs.last!)])
+                case ("(b)", 3): return answer(ring, Array(ring.selected(from: start).prefix(3)))   // the marker and two new
+                case ("(b)", 4): return .dropAfterChunks(1)
+                default: return .normal
+                }
+            }
+            let outcome = w.session()
+            XCTAssertEqual(ring.fetchStarts.count - first, row == "(b) nothing new" ? 3 : 4, row)
+            let ff = row == "(c)" ? 2 : 0
+            XCTAssertEqual(ring.fetchStarts[first + ff + 1] + 100, ring.fetchStarts[first + ff], "widened; " + row)
+            XCTAssertEqual(w.ringState.fetchBackMs, 0, "no widening learned; " + row)
+            if row == "(b)" {
+                guard case .error = outcome else { return XCTFail("the link was lost") }
+                XCTAssertEqual(w.log.count(containing: "fetching again"), 1, row)
+                XCTAssertFalse(fetchLines(w)[fetchLines(w).count - 2].contains(", new 0,"), "the repeat brought new records")
+                XCTAssertEqual(w.ringState.lastNewDataMs, evidence, "no evidence from the repeat; " + row)
+            } else {
+                XCTAssertEqual(w.lastEnd, .stoppedShort, row)
+                if row != "(c)" { XCTAssertEqual(w.log.count(containing: "fetching again"), 1, row) }
+            }
+            ring.perFetch = 4096
+            nextSessionReadsEverything(w, row)
+        }
+    }
+
+    /// No clock record is learned from a contradicting fetch: on a ring whose clock record is not known yet, a skip
+    /// repeat delivers this session's own 0x42 as new but not the tail records the first read delivered after it
+    /// (R8' (b)). The fetches after it are clean, but the 0x42 is not new to them: the next session learns it.
+    func testAShortRepeatLearnsNoClockRecord() {
+        let w = readOnceRing(.filter)
+        let ring = w.ring
+        w.setRing { $0.clockRecordKnown = false }
+        let first = ring.fetchStarts.count
+        ring.fetchMode = { [self] k, start in
+            switch k - first {
+            case 1: let recs = ring.selected(from: start); return answer(ring, recs + [farRecord(above: recs.last!)])
+            case 2:
+                let recs = ring.selected(from: start)
+                return answer(ring, Array(recs[...recs.lastIndex { $0.tag == 0x42 }!]))   // this session's own 0x42
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "fetching again"), 1)
+        XCTAssertFalse(fetchLines(w)[fetchLines(w).count - 2].contains(", new 0,"), "the repeat brought the 0x42 as new")
+        XCTAssertFalse(w.ringState.clockRecordKnown, "not learned from the repeat")
+        nextSessionReadsEverything(w, "next")
+        XCTAssertTrue(w.ringState.clockRecordKnown, "a clean fetch teaches it")
+    }
+
+    /// No anchor from a contradicting fetch. "repeat": a skip repeat that ends at the second new record (R8' (b)) is
+    /// accepted, and the fetch after it answers the same window; the repeat's anchor would be stale, as records the
+    /// first read delivered above it were written before its summary. "earlier fetch": fetch 1 is clean, then a far
+    /// record and a repeat that ends at the marker: the session ends on a contradicting fetch, so it sends no anchor
+    /// at all (FRESH would drop one on a ring whose own 0x42 went missing). On a ring whose clock record is not
+    /// known, so that FRESH itself keeps the anchor.
+    func testAShortRepeatGivesNoAnchor() {
+        for row in ["repeat", "earlier fetch"] {
+            let w = readOnceRing(.filter, add: 5, tail: 0)
+            let ring = w.ring
+            w.setRing { $0.clockRecordKnown = false }
+            ring.logsClock = { _ in false }
+            let first = ring.fetchStarts.count
+            var end: UInt64 = 0
+            let skipAt = row == "repeat" ? 1 : 2
+            ring.fetchMode = { [self] k, start in
+                switch k - first {
+                case skipAt:
+                    if row == "earlier fetch" { ring.add(3); end = w.ringState.cursorMs }
+                    let recs = ring.selected(from: start)
+                    return answer(ring, recs + [farRecord(above: recs.last!)])
+                case skipAt + 1 where row == "repeat":
+                    let recs = Array(ring.selected(from: start).prefix(3))
+                    end = recs.last!.ringMs
+                    return answer(ring, recs)
+                case skipAt + 1, 3: return answer(ring, ring.selected(from: start).filter { $0.ringMs <= end })
+                default: return .normal
+                }
+            }
+            XCTAssertEqual(w.session(), .ok, row)
+            XCTAssertEqual(ring.fetchStarts.count - first, 3, row)
+            if row == "earlier fetch" { XCTAssertTrue(fetchLines(w)[fetchLines(w).count - 3].contains("left 0,"), "an anchor fetch") }
+            XCTAssertNil(w.batches().last!.anchor, row)
+            nextSessionReadsEverything(w, row, end: .stoppedShort)   // R7: a ring that logs no clock is never caught up
+        }
+    }
+
+    /// No evidence from a contradicting fetch through a later rollback: a skip repeat that ends at the second new
+    /// record (R8' (b)) is accepted, then a spurious ff, and the confirming fetch omits that record, so the repeat's
+    /// ACCEPT is rolled back to the evidence it held without its last record. The repeat learned none, so none comes
+    /// back. On a ring whose clock record is not known.
+    func testARollbackOfAShortRepeatBringsBackNoEvidence() {
+        let w = readOnceRing(.filter, add: 5, tail: 0)
+        let ring = w.ring
+        w.setRing { $0.clockRecordKnown = false }
+        ring.logsClock = { _ in false }
+        let evidence = w.ringState.lastNewDataMs
+        let top = w.ringState.cursorMs
+        let first = ring.fetchStarts.count
+        var kept: [SimRing.Stored] = []
+        ring.fetchMode = { [self] k, start in
+            switch k - first {
+            case 1: let recs = ring.selected(from: start); return answer(ring, recs + [farRecord(above: recs.last!)])
+            case 2:
+                let recs = ring.selected(from: start)
+                kept = Array(recs[...(recs.firstIndex { $0.ringMs > top }! + 1)])   // up to the second new record
+                return answer(ring, kept)
+            case 3: return .ff
+            case 4: return answer(ring, Array(kept.dropLast()))
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(ring.fetchStarts.count - first, 4)
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertEqual(w.ringState.lastNewDataMs, evidence, "no evidence from the repeat")
+        nextSessionReadsEverything(w, "next", end: .stoppedShort)   // R7: a ring that logs no clock is never caught up
+    }
+
+    /// None of FRESH's rules after a contradicting fetch: it is no top, so this session's own 0x42 may lie above it.
+    /// (c): fetch 1 is cut at the cap below the own 0x42, and fetch 2 brings nothing new: no `own_clock_missed`.
+    /// (b): fetch 1 has a far record, and its repeat ends at the marker, so nothing was accepted: no restart rebase
+    /// ("own clock record missing"), no `own_clock_missed`, no `unreachable_suspected`. The next session reads it all.
+    func testFreshLearnsNothingAfterAContradictingFetch() {
+        for row in ["(c)", "(b)"] {
+            let w = readOnceRing(.filter, add: 40, tail: 0)
+            let ring = w.ring
+            XCTAssertTrue(w.ringState.clockRecordKnown, row)
+            let first = ring.fetchStarts.count
+            var m1 = w.ringState.cursorMs   // (b): the repeat ends at the marker
+            if row == "(c)" { ring.perFetch = 20 }
+            ring.fetchMode = { [self] k, start in
+                switch (row, k - first) {
+                case ("(c)", 1): m1 = ring.selected(from: start).last!.ringMs; return .normal
+                case ("(c)", 2): return answer(ring, ring.selected(from: start).filter { $0.ringMs <= m1 })
+                case ("(b)", 1): let recs = ring.selected(from: start); return answer(ring, recs + [farRecord(above: recs.last!)])
+                case ("(b)", 2): return answer(ring, ring.selected(from: start).filter { $0.ringMs <= m1 })
+                default: return .normal
+                }
+            }
+            XCTAssertEqual(w.session(), .ok, row)
+            XCTAssertEqual(ring.fetchStarts.count - first, 2, row)
+            XCTAssertEqual(w.log.count(containing: "rebase:"), 0, row)
+            XCTAssertEqual(w.lastEnd, .stoppedShort, row)
+            XCTAssertFalse(w.ringState.ownClockMissed, row)
+            XCTAssertFalse(w.ringState.unreachableSuspected, row)
+            ring.perFetch = 4096
+            nextSessionReadsEverything(w, row)
+            XCTAssertFalse(w.ringState.ownClockMissed, row)
+        }
+    }
+
+    /// Ruling R9 (the implementer's probe ZZProbeReplay): one ff at a session's first fetch is never the top, also on
+    /// a ring that learned `ff_at_top`. Session 2 rolls back (`replaying` set, round 3 item 10); session 3's first
+    /// fetch gets a spurious ff: stopped short, sealing nothing, and `replaying` kept, so session 4 reads the
+    /// rolled-back records as a replay, with no evidence and no anchor from them and none sealed twice in it, and
+    /// session 5 seals none of them again. On a ring that logs no clock, and on one that does, with
+    /// `own_clock_missed` set (model seed 683).
+    func testAFirstFetchFFKeepsTheReplayARollbackLeft() {
+        for clock in [false, true] {
+            let label = "clock \(clock)"
+            let w = DrainWorld()
+            let ring = w.ring
+            if !clock { ring.logsClock = { _ in false } }
+            ring.add(20)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.setRing { $0.fetchBackMs = 1000; $0.ffAtTop = true; $0.ownClockMissed = clock }
+            let top = w.ringState.cursorMs
+            w.pass(hour)
+            ring.add(5)
+            var first = ring.fetchStarts.count
+            ring.fetchMode = { [self] k, start in
+                k == first + 2 ? .ff : k == first + 3 ? answer(ring, ring.selected(from: start).filter { $0.ringMs <= top }) : .normal
+            }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1, label)
+            XCTAssertTrue(w.ringState.replaying, label)
+            w.upload()
+            w.pass(hour)
+            first = ring.fetchStarts.count
+            let before3 = w.sealOrder.count
+            ring.fetchMode = { k, _ in k == first + 1 ? .ff : .normal }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(ring.fetchStarts.count - first, 1, label)
+            XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+            XCTAssertTrue(w.ringState.replaying, "a first-fetch ff is no top; " + label)
+            XCTAssertEqual(w.sealedRecords(since: before3).count, 0, label)
+            w.upload()
+            w.pass(hour)
+            let before4 = w.sealOrder.count
+            let earlier = Set(w.sealedRecords().map { SimRing.uid(ofBody: $0.body) })
+            let evidence = w.ringState.lastNewDataMs
+            ring.fetchMode = { _, _ in .normal }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertTrue(finalLines(w).last!.hasPrefix("drain: final: replay yes, replaying cleared"), finalLines(w).last!)
+            XCTAssertNil(w.batches().last!.anchor, label)
+            let replayed = w.sealedRecords(since: before4).map { SimRing.uid(ofBody: $0.body) }
+            XCTAssertEqual(Set(replayed).count, replayed.count, "sealed twice in the replay; " + label)
+            XCTAssertTrue(replayed.contains(where: earlier.contains), "the replay reads the rolled-back records; " + label)
+            XCTAssertEqual(w.ringState.lastNewDataMs, evidence, "no evidence from a replay; " + label)
+            w.upload()
+            XCTAssertEqual(w.neverUploaded.map(\.uid), [], label)
+            w.pass(hour)
+            let before5 = w.sealOrder.count
+            let sealed = Set(w.sealedRecords().map { SimRing.uid(ofBody: $0.body) })
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(w.sealedRecords(since: before5).map { SimRing.uid(ofBody: $0.body) }.filter(sealed.contains), [],
+                           "sealed again outside a replay; " + label)
+        }
     }
 }

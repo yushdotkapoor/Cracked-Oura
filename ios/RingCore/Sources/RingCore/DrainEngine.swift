@@ -264,9 +264,18 @@ public final class DrainEngine: @unchecked Sendable {
         /// How FINAL ended the session.
         var end = SessionEnd.caughtUp
         var firstFetchStart: UInt64?
-        /// The latest fetch start that skipped records, and the records it skipped: the ACCEPT of a repeat at that
-        /// start stops before a record only the repeat skips (WP-D round 3). An earlier start is forgotten.
-        var skipRepeat: (start: UInt64, skipped: Set<RecordKey>)?
+        /// The latest fetch start that skipped records, the records it skipped and those it delivered: the ACCEPT of a
+        /// repeat at that start stops before a record only the repeat skips (WP-D round 3), and a repeat that lacks a
+        /// delivered one is no top (WP-D2 ruling R8' (b)). An earlier start is forgotten.
+        var skipRepeat: (start: UInt64, skipped: Set<RecordKey>, delivered: Set<RecordKey>)?
+        /// A fetch of this session said bytes were left and none since brought anything new (ruling R8' (c)).
+        var capPending = false
+        /// The fetch in EVAL is a skip repeat that contradicts the first read whatever it brings (ruling R8' (b)), or
+        /// follows a cap no fetch answered, so contradicts it if it brings nothing new (R8' (c)). ACCEPT and FRESH learn
+        /// nothing from such a fetch (R8' addenda 3 and 4). A rollback (R8' (a)) is no top, but its own referee: it
+        /// takes back the suspect ACCEPT's learning, and FRESH reads `ownClockSeen`, which no rollback takes back.
+        var contradicts = false
+        var afterCap = false
         /// Records a repeat skipped on both reads, left out for good, from any start of this session (WP-D2 ruling
         /// R4): a later fetch that skips only these is not repeated, and rule T ignores them.
         var leftOut = Set<RecordKey>()
@@ -681,6 +690,19 @@ public final class DrainEngine: @unchecked Sendable {
         // it, so the cursor never passes it, and a later fetch reads it again.
         var keep = parse.records.count
         var cut = false
+        // WP-D2 ruling R8': a fetch that contradicts an earlier answer of this session is never the top and teaches
+        // nothing that rests on reaching the top or on absence: (a) it rolls back an ACCEPT; (b) it is a skip repeat
+        // that lacks a record the first read from its start delivered; (c) a fetch before it said bytes were left and
+        // none since brought anything new. The main ACCEPT and the [M 7] row check these, and no path learns `ff_at_top`
+        // from it; ACCEPT and FRESH check (b) and (c) through `s` (addendum 4). Rule T cannot fire on it: (a)
+        // and (b) follow a fetch that ended the row of tail fetches, and a tail fetch brings something new, which ends
+        // (c). The empty return after a rollback keeps the false the rolled-back ACCEPT set.
+        var rolledBack = false
+        let short = s.skipRepeat.map { $0.start == start && !$0.delivered.isSubset(of: Set(parse.records.map(RecordKey.init))) } ?? false
+        let afterCap = s.capPending
+        if summary.bytesLeft > 0 { s.capPending = true }
+        s.contradicts = short
+        s.afterCap = afterCap
         let tails = s.tailFetches   // rule T counts tail fetches in a row: every other fetch ends the row
         s.tailFetches = 0
         let leftOut = s.leftOut   // as earlier fetches left it (R4): the repeat below adds to it after rule T
@@ -695,7 +717,7 @@ public final class DrainEngine: @unchecked Sendable {
                 }
             } else if !skipped.isSubset(of: leftOut) {   // R4: what both reads of a repeat skipped needs no third
                 if let yield = yieldPoint(s) { return yield }
-                s.skipRepeat = (start, skipped)
+                s.skipRepeat = (start, skipped, Set(parse.records.map(RecordKey.init)))
                 deps.log.note("drain", "fetch: \(parse.skipped.count) more than 180 days above the records before; fetching again")
                 return .fetch
             }
@@ -742,8 +764,9 @@ public final class DrainEngine: @unchecked Sendable {
                     cut = true
                     deps.log.note("drain", "ff at the top: the marker's record was delivered again, below the cap")
                 } else {
-                    // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual.
-                    if !s.ring.ffAtTop, let end = persist(s, { $0.ffAtTop = true }) { return end }
+                    // Delivered again, so the ff before was the top [M 7]; the marker is found below as usual. Unless this
+                    // fetch contradicts an earlier answer (R8'): it teaches nothing (ruling R8' addendum).
+                    if !s.ring.ffAtTop, !short, !afterCap, let end = persist(s, { $0.ffAtTop = true }) { return end }
                     deps.log.note("drain", "ff at the top: the marker's record was delivered again")
                 }
             } else if !records.isEmpty || summary.result == 0x00 || summary.result == 0xff {
@@ -757,6 +780,7 @@ public final class DrainEngine: @unchecked Sendable {
                 // next session reads the records the rolled-back ACCEPT sealed as a replay, with no evidence and
                 // no anchor from them.
                 s.confirmation = "rolled back"
+                rolledBack = true
                 if let end = rollBack(s, to: c) { return end }
                 deps.log.note("drain", "ff at the top: the marker's record was not delivered again")
                 if records.isEmpty { return .fresh }
@@ -791,7 +815,7 @@ public final class DrainEngine: @unchecked Sendable {
                 }
                 s.tailFetches = tails + 1
             }
-            return accept(s, new: new, fetched: kept, markerFound: true, reachedTop: !cut && position == records.count - 1,
+            return accept(s, new: new, fetched: kept, markerFound: true, reachedTop: !cut && !rolledBack && !short && !afterCap && position == records.count - 1,
                           skipped: !parse.skipped.isEmpty, cut: cut, summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if marker != nil, result == 0x00 || result == 0xff {
@@ -814,9 +838,11 @@ public final class DrainEngine: @unchecked Sendable {
                     deps.log.note("drain", "ff at the top: fetching the marker's record again")
                     return .fetch
                 }
-                // [M 7]: the ring answers ff at the top of its buffer.
-                if let end = persist(s, { $0.ffAtTop = true }) { return end }
-                s.freshAfterEmpty = summary.bytesLeft == 0   // R2b: a capped ff is not the top
+                // [M 7]: the ring answers ff at the top of its buffer. Not a fetch that contradicts an earlier one (R8'),
+                // nor a capped ff (R2b), nor the session's first fetch (ruling R9: one ff there may be a fault, as R5's).
+                let contradicts = rolledBack || short || afterCap
+                if !contradicts, let end = persist(s, { $0.ffAtTop = true }) { return end }
+                s.freshAfterEmpty = !contradicts && s.hadOkFetch && summary.bytesLeft == 0
                 return .fresh
             }
             if !s.rebaseUsed {
@@ -921,7 +947,7 @@ public final class DrainEngine: @unchecked Sendable {
                 if let end = persist(s, { ring in
                     ring.marker = marker
                     ring.cursorMs = last.ringMs
-                    ring.fetchBackMs = s.fetchBackMs
+                    if !s.contradicts, !s.afterCap { ring.fetchBackMs = s.fetchBackMs }   // R8' addendum 3: no widening learned
                     if s.replayingByRollback, moved { ring.replaying = false }
                 }) { return end }
                 if moved { s.replayingByRollback = false }
@@ -974,20 +1000,24 @@ public final class DrainEngine: @unchecked Sendable {
             let state = try deps.state.update(sealing: batches) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
                 if s.replayingByRollback { ring.replaying = false }
-                without = (ring.lastNewDataMs, ring.lastEvidenceMs, ring.unreachableSuspected && !restOwn)
-                if !ring.replaying, markerFound, restNewData { without = (now, now, false) }
+                // R8' addenda 3 and 4: from a skip repeat that lacks a record the first read delivered, no widening,
+                // clock record, evidence or anchor is learned (it may be the wrong one of the two); a later fetch
+                // teaches them. New records answer a cap, so (c) does not apply here.
+                let learns = !s.contradicts
+                without = (ring.lastNewDataMs, ring.lastEvidenceMs, ring.unreachableSuspected && !(restOwn && learns))
+                if !ring.replaying, markerFound, restNewData, learns { without = (now, now, false) }
                 ring.marker = marker
                 ring.cursorMs = last.ringMs
-                ring.fetchBackMs = s.fetchBackMs
+                if learns { ring.fetchBackMs = s.fetchBackMs }
                 ring.damagedStreak = 0
-                if !own.isEmpty {
+                if !own.isEmpty, learns {
                     clockLearned = !ring.clockRecordKnown
                     ring.clockRecordKnown = true
                     ring.unreachableSuspected = false
                 }
                 // Evidence rule 2 (C3-G1, Y G-1): only a found marker, outside a replay, with a record other
                 // than the session's own 0x42; the own 0x42 alone moves neither time.
-                if !ring.replaying, markerFound, newData {
+                if !ring.replaying, markerFound, newData, learns {
                     ring.lastNewDataMs = now
                     ring.lastEvidenceMs = now
                     ring.unreachableSuspected = false
@@ -1001,6 +1031,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if clockLearned { deps.log.note("drain", "clock record known: the ring logs the clock command") }   // [M 10]
         s.fetchNew = new.count
+        s.capPending = summary.bytesLeft > 0   // R8' (c): new records answer an earlier cap
         s.replayingByRollback = false
         if !own.isEmpty { s.ownClockSeen = true }
         s.acceptedAny = true
@@ -1020,7 +1051,7 @@ public final class DrainEngine: @unchecked Sendable {
         // one that gives none clears an earlier fetch's (cut at the event cap, its last record may lie hours below
         // its summary time). So does a later fetch with nothing new that skipped (round 4 item 18, above), and a fetch
         // the ring cut at its cap, whose last record may lie hours below its summary time (WP-D2, drain-3).
-        s.lastAccepted = !skipped && summary.bytesLeft == 0 && (new.count > 1 || new.last != fetched.first)
+        s.lastAccepted = !s.contradicts && !skipped && summary.bytesLeft == 0 && (new.count > 1 || new.last != fetched.first)
             ? (new.last!.ringMs, summaryAtMs) : nil
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
         s.passes += 1
@@ -1034,6 +1065,13 @@ public final class DrainEngine: @unchecked Sendable {
         if let end = refreshRing(s) { return end }
         let r = s.ring
         if s.ownClockSeen { return .final(.normal) }
+        // R8' addenda 3 and 4: after a fetch that contradicts an earlier answer ((b), or (c)), none of the rules below.
+        // It is no top, so this session's own 0x42 may lie above it, and a ring that answered so is not quiet: no
+        // `own_clock_missed`, no restart rebase, and no anchor (it may be an old boot's). The next session reads on.
+        if s.contradicts || s.afterCap {
+            s.lastAccepted = nil
+            return .final(.normal)
+        }
         if r.clockRecordKnown, !r.ownClockMissed, !s.acceptedAny, !s.rebaseUsed, !r.unreachableSuspected {
             if let yield = yieldPoint(s) { return yield }   // not `own_clock_missed`, no REBASE
             deps.log.note("drain", "rebase: own clock record missing")

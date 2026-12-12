@@ -328,8 +328,9 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// ff at the top of the buffer is an empty fetch at the top: FINAL ends a replay (C3-G2: "fresh_after_empty
-    /// = true").
-    func testFFAtTheTopEndsAReplay() {
+    /// = true"), but only after an ok fetch in the session (WP-D2 ruling R9): here every start gets ff, so the replay
+    /// is kept, and the next session that reads to the top ends it.
+    func testFFAtTheTopEndsAReplayOnlyAfterAnOkFetch() {
         let w = DrainWorld()
         w.ring.add(5)
         w.ring.logsClock = { _ in false }
@@ -341,8 +342,11 @@ final class DrainFetchTests: XCTestCase {
         w.setRing { $0.replaying = true }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(Array(w.ring.fetchStarts.suffix(3)), [c, c - 100, c - 1000])
-        XCTAssertFalse(w.ringState.replaying, "ended at FINAL")
+        XCTAssertTrue(w.ringState.replaying, "R9: no ok fetch, so no top")
         XCTAssertNil(w.batches().last!.anchor)
+        w.ring.fetchMode = { _, _ in .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertFalse(w.ringState.replaying, "ended at FINAL")
     }
 
     func testFFAt1000WithNothingLearnedRebases() {
