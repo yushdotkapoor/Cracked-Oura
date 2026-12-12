@@ -107,6 +107,7 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(w.screens.wizard.page.kind, .stopped)
         XCTAssertEqual(w.screens.wizard.page.step, .syncWait)
         XCTAssertEqual(w.services.coordinator.debugCounters.armed, 1, "the re-check armed the due ring")
+        await waitUntil("the armed connect starts") { !w.driver.starts.isEmpty }   // arm's connect runs in its Task
         XCTAssertEqual(w.driver.starts.map(\.peripheralId), [BackgroundLinksTests.ringB])
         w.services.gate.endSession(serial: "OTHER")
         w.services.links.cancel(serial: serial)
