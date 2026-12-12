@@ -156,6 +156,24 @@ final class UIAdoptTests: XCTestCase {
         XCTAssertEqual(latched.ring.auths, 0)
     }
 
+    /// RA1's latch (review 8) stops before the wizard opens: once the owner clears the stop, the RA1 page
+    /// offers Retry (it closed no take-over), and the Retry takes over to RA9.
+    func testClearingRA1sLatchOffersRetry() throws {
+        let w = try world(entry: true, latched: true)
+        let stopped = takeOver(w)
+        XCTAssertEqual(stopped.kind, .latched)
+        XCTAssertEqual(stopped.step, .ra1)
+        XCTAssertNil(w.wizard)
+        let cleared = w.tap(.clearStop)
+        XCTAssertTrue(w.drive(until: { cleared.isSet }))
+        XCTAssertNil(w.state.syncLatch)
+        let page = w.look()
+        XCTAssertEqual(page.step, .ra1)
+        XCTAssertTrue(page.actions.contains(.retry), "\(page)")
+        XCTAssertEqual(w.run(.retry).step, .ra9)
+        XCTAssertTrue(w.steps.allSatisfy(PairingFlow.isTakeOver), "\(w.steps)")
+    }
+
     /// RA5 stops when the app did not record the ring's identifier, before any key-derived frame.
     func testRA5NeedsTheRecordedIdentifier() throws {
         let w = try world(entry: false)
@@ -363,6 +381,7 @@ final class UIAdoptScreensTests: XCTestCase {
         XCTAssertEqual(try w.services.state.read().wizard?.scan, true)
 
         w.services.links.arm(serial: serial, peripheralId: Self.i1)   // a background connect, pending
+        await waitUntil("the arm's connect starts") { w.driver.starts.count == 2 }   // arm's connect runs in its Task
         let retry = Task { await model.perform(try! XCTUnwrap(model.page.button(.retry))) }
         await drive(w, "RA4 scans") { w.driver.starts.count == 3 }
         XCTAssertEqual(w.driver.starts.last?.peripheralId ?? "scan", "scan", "the Retry's flow scans")
