@@ -1300,8 +1300,8 @@ On the **Ring** tab, type the ring's serial in "Ring serial" and tap **Take over
 already syncs the ring, it asks first: tap **Take over** only for a repair the docs name or device
 run 1, else **Cancel**.
 
-Every take-over page and stop but RA9's closing page ends with "Do not use Forget This Device."; the
-quotes below leave it out.
+Every take-over page and stop ends with "Do not use Forget This Device." except RA9's closing page and
+a stop because ring sync was already stopped when you tapped Take over; the quotes below leave it out.
 
 | step | the page shows | you do |
 |---|---|---|
@@ -1316,15 +1316,16 @@ quotes below leave it out.
 If it stops, read the page: it says what happened and what to do, and **Retry** goes on from there.
 Never use **Forget This Device** and never reset the ring to get past a stop. A stop that says the ring
 refused this phone lists the steps to take; follow them in order and stop and ask before anything they
-do not name. A stop at RA1 that says ring sync is paused: clear the pause on the **Status** tab first,
-then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for typos and
-tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server is older
-than this app has closed the take-over (the ring syncs as before): update the server (7.1), then tap
-**Take over** again.
+do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Status** tab
+first, then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for
+typos and tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server
+is older than this app has closed the take-over (the ring syncs as before): update the server (7.1),
+then tap **Change the serial** and **Take over** again.
 
 While a take-over is open, until RA6 has passed, the ring does not sync: the **Status** tab says "Take
 over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over
-closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an authentication had
-no result, Abandon is no longer offered, and only finishing the take-over ends it. If Ring Sync was
+closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an
+authentication had no result, Abandon is no longer offered: the take-over ends when it finishes, or when
+a second authentication has no result, which stops ring sync (then stop and ask). If Ring Sync was
 closed in between, the **Ring** tab shows **Continue** in place of **Take over**: it goes on with the
 same take-over (from RA1, or from RA7 once RA6 has passed).

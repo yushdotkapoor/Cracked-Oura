@@ -258,6 +258,7 @@ final class UIAdoptTests: XCTestCase {
         XCTAssertEqual(page.step, .ra2)
         XCTAssertEqual(page.text, PairingFlow.takeOverOldServerText + " " + PairingFlow.noForgetText)
         XCTAssertEqual(page.buttons.map(\.title), ["Change the serial"])
+        XCTAssertTrue(page.text.contains("tap Change the serial"), "the text names the page's button (review 7a11f2d5 Δ2)")
         XCTAssertNil(w.wizard)
         let lines = StatusLines.lines(state: try w.store.read(), rejected: 0, server: nil, nowMs: WizardWorld.start, time: { "t\($0)" })
         XCTAssertFalse(lines.contains { $0.text.hasPrefix("Take over is open") }, "\(lines)")

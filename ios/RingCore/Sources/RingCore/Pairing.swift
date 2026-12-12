@@ -214,7 +214,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// RA1's 404: a take-over needs a registered ring, so never the first pairing's `cli ring authorise` (audit 1 C-2).
     static let takeOverUnknownRingText = "Your server does not know this serial. Check it for typos and tap Change the serial. If it is right, stop and ask: a take-over needs a ring that is registered on your server."
     /// RA2's 400 `bad_body`: the server predates the take-over; the stop closes it, so syncs go on (audit 1 D-2).
-    static let takeOverOldServerText = "Your server is older than this app. Update the server (deploy/update.sh), then tap Take over again. Nothing was sent to the ring."
+    static let takeOverOldServerText = "Your server is older than this app. Update the server (deploy/update.sh), then tap Change the serial and Take over again. Nothing was sent to the ring."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
     /// The start of RA1's texts for a ring in another state than "registered".
     static let takeOverStatePrefix = "Your server lists this ring as "
