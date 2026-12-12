@@ -386,7 +386,8 @@ def mark_key_verified(device_id: str, serial: str, body: bytes) -> None:
     current key's (204 or 409 `key_mismatch`) and changes nothing. Otherwise a hash of the pending key, and
     not of the current one, promotes it: first the reset record is cleared in the database, then the
     pending key becomes the current key, verified now; a failure between the two leaves the pending key
-    for the retry. The database is written only on that branch.
+    for the retry. The database is written only on that branch. A hash that is no longer pending when the
+    write lock is held, or that a duplicate call promoted first, is answered as the plain verification.
     """
     current_role = _require_role()
     value = _json_object(body)
@@ -405,11 +406,20 @@ def mark_key_verified(device_id: str, serial: str, body: bytes) -> None:
             return
         if not keys.matches(serial, key_sha256) and keys.matches(serial, key_sha256, pending=True):
             with _transaction(write=True) as conn:
-                store.clear_reset(conn, serial)
-            keys.promote(serial, key_sha256, offline)
-            logger.info("The pending key of ring %s was reported verified by device %s; the reset record is "
-                        "cleared.", serial, device_id)
-            return
+                # Again under the write lock, which escrow_key holds while it stores a pending key: a replacement
+                # stored since the first check is seen here, and one after the commit finds no record (audit 1 F2).
+                promoting = keys.matches(serial, key_sha256, pending=True)
+                if promoting:
+                    store.clear_reset(conn, serial)
+            if promoting:
+                try:
+                    keys.promote(serial, key_sha256, offline)
+                except keys.KeyMismatch:
+                    pass  # a duplicate of this call promoted it first: the plain verification below answers
+                else:
+                    logger.info("The pending key of ring %s was reported verified by device %s; the reset record "
+                                "is cleared.", serial, device_id)
+                    return
         keys.mark_verified(serial, key_sha256, offline)
     except keys.KeyMismatch:
         raise RingError(409, "key_mismatch") from None

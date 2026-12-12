@@ -641,6 +641,68 @@ def test_a_key_file_failure_after_the_database_clear_is_finished_by_the_retry(t,
     assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
 
 
+def test_a_replacement_between_the_promotions_check_and_its_clear_keeps_the_record(t, monkeypatch):
+    """
+    Audit 1 F2, interleaving A: the repair phone stores another pending key right after the promotion's first check.
+    The promotion must not clear the record for a key that is no longer pending, so the key the ring holds can be
+    escrowed again and its proof still promotes it.
+    """
+    pending(t)
+    real_matches, landed = keys.matches, []
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending and not landed:
+            landed.append(True)
+            service.escrow_key(t.new_id, REAL, json.dumps({"key_hex": THIRD_KEY_HEX, "replacement": True}).encode())
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, "matches", matches)
+        assert_error(put_verified(t.old, NEW_SHA), 409, "key_mismatch")
+    assert landed and keys.summary(REAL).pending_fingerprint == THIRD_SHA[:16]
+    record = reset_state()
+    assert record["reset_at_ms"] is not None and record["repair_device_id"] == t.new_id
+    assert put_replacement(t.new).status_code == 204
+    assert put_verified(t.old, NEW_SHA).status_code == 204
+    assert reset_state() == NO_RESET
+    assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
+
+
+@pytest.mark.parametrize("where", ["after the first check", "between the clear and the key file"])
+def test_two_identical_promotions_in_flight_both_answer_204(t, monkeypatch, where):
+    """Audit 1 F2, interleaving B: a duplicate of the promotion finishes first; the later one finds its key current."""
+    pending(t)
+    real_matches, real_promote, twin = keys.matches, keys.promote, []
+    body = json.dumps({"key_sha256": NEW_SHA, "offline_copy_confirmed": True}).encode()
+
+    def run_twin():
+        if not twin:
+            twin.append("started")
+            service.mark_key_verified(t.new_id, REAL, body)
+            twin.append("done")
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending:
+            run_twin()
+        return result
+
+    def promote(*args):
+        run_twin()
+        return real_promote(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, *(("matches", matches) if where == "after the first check" else ("promote", promote)))
+        assert put_verified(t.old, NEW_SHA, offline=True).status_code == 204
+    assert twin == ["started", "done"]
+    assert reset_state() == NO_RESET
+    summary = keys.summary(REAL)
+    assert (summary.fingerprint, summary.verified, summary.offline_copy_confirmed, summary.pending_fingerprint) == (
+        NEW_SHA[:16], True, True, None)
+    assert [e["key_hex"] for e in keys.all_keys(REAL)] == [NEW_KEY_HEX, KEY_HEX]
+
+
 @pytest.mark.parametrize("check_only", [False, True])
 def test_the_pending_keys_public_fingerprint_with_a_wrong_tail_changes_nothing(t, check_only):
     """Only the full hash promotes: the 16 public characters plus a wrong tail never clear the record (R2-2)."""
