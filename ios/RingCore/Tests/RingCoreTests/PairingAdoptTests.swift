@@ -162,12 +162,14 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(w.state.rings[w.serial]?.cursorMs, 5_000_000, "RA6 committed nothing")
     }
 
-    /// Audit 1 item 5 (C-7): RA3 never tells the owner to delete "an older copy": only a second Ring Sync icon,
-    /// never the app in use.
+    /// Audit 1 items 5 and 13 (C-7): RA3 and RA4's scan stop never tell the owner to delete "an older copy":
+    /// only a second Ring Sync icon, never the app in use.
     func testRA3NamesOnlyASecondIconToDelete() {
-        let text = PairingFlow.takeOverPrepareText
-        XCTAssertTrue(text.contains("If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
-        XCTAssertFalse(text.contains("delete it now"), text)
+        for text in [PairingFlow.takeOverPrepareText, PairingFlow.takeOverScanText] {
+            XCTAssertTrue(text.contains("If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
+            XCTAssertFalse(text.contains("delete it now"), text)
+            XCTAssertFalse(text.contains("older copy"), text)
+        }
     }
 
     /// Test 2, case (c): a typed key with the server's fingerprint and a 204 from `check_only` goes into the

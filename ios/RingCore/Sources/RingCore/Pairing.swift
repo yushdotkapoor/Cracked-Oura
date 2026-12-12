@@ -224,11 +224,13 @@ public final class PairingFlow: @unchecked Sendable {
     /// RA1 under a drain pause other than `reset_sent` (audit 1 B-F2).
     static let takeOverPausedText = "Ring sync is paused (see the Status tab). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
-    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now. Keep any other Oura ring out of range. Do not use Forget This Device."
+    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. " + secondIconText + " Keep any other Oura ring out of range. Do not use Forget This Device."
     /// RA3's Not done: a stop before the ring is touched.
     static let takeOverCutOffText = "Nothing was sent to the ring. If another phone of yours still syncs this ring, tap Abandon this pairing and stop here. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
-    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher and delete any older copy of Ring Sync: their link can hide the ring. Then tap Retry."
+    /// The only Ring Sync to delete is a second icon, never the app in use (audit 1 C-7, item 13).
+    static let secondIconText = "If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
+    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Ring Sync. " + secondIconText + " Then tap Retry."
     static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
     static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
     static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."
