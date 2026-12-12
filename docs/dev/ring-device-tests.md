@@ -1,6 +1,7 @@
 # Ring device tests before the reset (the J tests)
 
-> **Project research, done once. Owners skip this.** The owner's guide is [setup.md](../setup.md).
+> **Project research, done once. Owners skip this,** except [Device run 1](#device-run-1-take-the-ring-over-on-this-phone-case-d)
+> at the end, the one allowed test of Take over. The owner's guide is [setup.md](../setup.md).
 > The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
 > 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
 > setup.md lists them under "First ring only, until measured". An owner with another model or
@@ -19,6 +20,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
+| Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
 
@@ -471,3 +473,253 @@ latched, no back-off is stepped, and the ring's key and its pairing with the pho
 are. Turning Bluetooth back on is itself a moment the app connects: the sync starts as soon as the
 ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
 Device to hold syncing: that removes the phone's pairing with the ring.
+
+## Device run 1: take the ring over on this phone (case d)
+
+> **An owner run.** This is the one allowed test of **Take over** ([setup.md](../setup.md) 8.4). Do it
+> once, as written, on the phone that syncs the ring.
+
+The phone keeps everything here: the app's data, the key in the Keychain, the Bluetooth pairing. The
+take-over goes through all its steps (RA1 to RA9) on the real ring without writing any key or setting to
+it. It reads the ring again from the start of its memory, and the server drops what it already has. A pass
+lifts nothing by itself: the never-list holds until these docs change.
+
+Marks: **[server]** the Linux server, in a terminal; **[Mac]** the Mac, in Terminal; **[phone]** the
+iPhone. Type each command line as shown, one line at a time. The only value you read off a screen is the
+ring's serial, on the phone.
+
+**Never, during this run:** tap Forget This Device; reset the ring; give the Oura app Bluetooth access;
+delete or reinstall Ring Sync; force-quit Ring Sync; run `cli ring mark-reset`, `allow-reset`, `set-key`
+or `end-ownership`. If a page or a step asks for anything this run does not name, stop and ask.
+
+### Part A. Before you start (the day before is fine)
+
+**A1 [phone]** Open Ring Sync, **Status** tab. Pull down to refresh. Note the line `Ring` followed by
+letters and digits: that is the ring's serial, which you type in D2. Note `Last sync: …` and
+`Batches waiting: …`.
+
+**Must hold:** no line starting `Ring sync is stopped`, `Ring sync is paused`, `Registration pending`,
+`Verification pending` or `Take over is open`; `Server: reachable.`; `Your server's last backup is under
+48 hours old.`; no line saying fewer than two copies of the key are confirmed. Otherwise stop and ask.
+
+**A2** At hand: the ring's charger, plugged in; your written copy of the ring key (you should not need
+it); the Mac with the iPhone's cable; about one hour; no other Oura ring in the house.
+
+### Part B. Update the server first
+
+The server must run the take-over's server side before the phone does: an older server answers the
+phone's key check with `bad_body`, and the take-over stops there.
+
+**B1 [server]** The state before:
+
+```sh
+cd ~/Oura
+deploy/doctor.sh
+backend/venv/bin/python -m backend.src.cli ring status
+```
+
+**Must see:** from the doctor, a line starting `[done] ring <SERIAL>: registered; key: 2 of 2 copies
+confirmed, proven on the ring`; from the status, `Ring <SERIAL>: registered` and a key line
+`key             fingerprint …; 2 of 2 copies confirmed (offline copy confirmed); proven on the ring`.
+Note its `records`, `last upload` and `newest reading` lines. Send both outputs back with the serial
+replaced by `<SERIAL>`.
+
+**B2 [server]** A backup before anything changes. `update.sh` takes its own too; this one is the copy the
+Mac pulls before the restart:
+
+```sh
+cd ~/Oura
+deploy/backup-data.sh; echo "exit $?"
+```
+
+**Must see:** a line `backup-data: wrote …` and `exit 0`. Otherwise stop and send the output.
+
+**B3 [Mac]** Copy that backup off the server now (setup.md 7.1's pull):
+
+```sh
+launchctl kickstart -k gui/$(id -u)/org.crackedoura.pull-backups
+tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
+```
+
+Run the `tail` line again until its last line is `<date> <time> ok` with a time after your `kickstart`.
+
+**B4 [server]** Update, once (the server's follow-up has landed with this run's code):
+
+```sh
+cd ~/Oura
+deploy/update.sh; echo "exit $?"
+```
+
+**Must see:** `exit 0`. Exit 1, 2 or 3: stop, send the whole output, and follow setup.md 7.1 for that code
+(never remove the stop marker, never restore anything yourself).
+
+**B5 [server]** Check the server before the phone is updated:
+
+```sh
+cd ~/Oura
+git merge-base --is-ancestor b582717 refs/cracked-oura/deployed && echo "the server runs the take-over"
+journalctl --user -u cracked-oura --since "-2 hours" | grep "Migrations"
+backend/venv/bin/python -m backend.src.cli ring status
+deploy/doctor.sh
+```
+
+**Must see:** `the server runs the take-over`; a line with `Schema v1 (was 1): 0 table(s), 6 column(s)` if
+this restart was the first on the take-over's code (if update.sh said nothing was new, no line is fine);
+`Ring <SERIAL>: registered` and the same key line, with its fingerprint, as in B1; from the doctor, the
+same `[done] ring …` and `[done] last upload …` lines as in B1. Anything else, or a new `[not done]`
+line: stop and send it. Update the phone only after this.
+
+Until the phone is updated, the old app keeps syncing as before.
+
+### Part C. Update the phone
+
+**C1 [Mac]** The iPhone connected by cable (or paired over the network), unlocked:
+
+```sh
+cd ~/Oura
+ios/scripts/update-phone.sh; echo "exit $?"
+git merge-base --is-ancestor 6151ed8 HEAD && echo "the Mac built the take-over"
+```
+
+**Must see:** `exit 0` and `the Mac built the take-over`. If it stops at `Type yes to go on:`, this is its
+first run: follow setup.md 7.4 exactly. Exit 1, 3 or 4: setup.md 7.4; never delete the app to make an
+install work. Send the script's screen output (not its log files).
+
+**C2 [phone]** Leave the phone next to the ring, locked, until the **Status** tab shows a `Last sync:` time
+later than the install (up to about 3 hours). This proves the new build's normal sync before the
+take-over. **Status** tab: the same as A1, no warning line.
+
+### Part D. The take-over
+
+**D1 [phone] Prepare.** Put the ring on its charger, next to the phone. Settings > Privacy & Security >
+Bluetooth > **Oura**: off (it already is). Close the Oura app in the app switcher (swipe it up). Do **not**
+close Ring Sync. There is one Ring Sync icon on the phone, the one you use: delete nothing. Ring Sync,
+**Status** tab, pull down to refresh: **no** line starting `Ring sync is paused` or `Ring sync is stopped`.
+If there is one, stop and ask.
+
+**D2 [phone]** Ring Sync, **Ring** tab. Type the serial from A1 into **Ring serial**. Tap **Take over**
+(not Start).
+
+**D3 [phone]** The page says "This phone already syncs this ring. Take over only to repair it: after a
+server restore, or when the docs say so. Do not use Forget This Device." For this run, tap **Take over**.
+If the page goes straight to "Checking your server." instead, the phone has no entry for that serial or a
+stop is set: tap nothing more, and go back to A1.
+
+**D4 [phone]** You may see, each only briefly, "Checking your server. …" and "Checking the ring's key. …".
+Nothing to do. If a page shows **two fingerprints** and asks you to type the key, do **not** type it: tap
+**Cancel**, then **Abandon this pairing**, and stop and ask.
+
+**D5 [phone] RA3.** The page starts with "Your server's last upload from this ring: …" (compare it with
+B5's `last upload` line), then "If another phone of yours still syncs this ring, tap Not done and stop
+here.", then "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura
+app, then close the Oura app in the app switcher. If a second Ring Sync icon is on this phone …", and
+asks **Done?** No other phone syncs the ring and you did the rest in D1: tap **Done**.
+
+**D6 [phone] RA4.** "Connecting to the ring. If iOS asks to pair, tap Pair. …" No pairing request is
+expected (the phone's pairing is kept). If iOS shows one, tap **Pair** and write that down: RA5 still checks
+that the ring holds this app's key.
+
+**D7 [phone] RA5 to RA7.** "Checking that the ring holds this app's key.", "Checking the key." (about 30
+seconds: the phone holds the link to prove it stays up), "Registering the ring with your server." Nothing
+to do. Keep the app open and the phone unlocked.
+
+**D8 [phone] RA8.** "Reading the ring. Keep this app open and the phone unlocked until this step is done."
+It reads the ring's whole memory again, so it can take several minutes. Keep the app in front.
+
+**D9 [phone] RA9.** "This phone now syncs the ring. …", then the never-list. **Write down the time.** Tap
+**Done**.
+
+**D10 [phone]** **Status** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
+`Take over is open`, no `Ring sync is stopped`; `Batches waiting:` going to `0` within minutes.
+`Registration pending` may show for a while if the server could not be reached at RA7: it retries by
+itself; send it if it is still there an hour later. Screenshot the tab.
+
+**D11 [server]** After the take-over:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring status
+journalctl --user -u cracked-oura --since "-3 hours" | grep -c "was checked by device"
+deploy/backup-data.sh; echo "exit $?"
+```
+
+**Must see:** the same `Ring <SERIAL>: registered`, `start` and key line as in B1 (the take-over changes
+none of them); `last upload` at about the D9 time; `records … stored` the same as in B1 or higher (the
+re-read adds no duplicate); the count `1` or more (the server logged RA2's key check);
+`backup-data: wrote …` and `exit 0`. Then B3's pull again.
+
+### Part E. The first background sync
+
+**E1 [phone]** Leave the phone next to the ring, locked, and do not open Ring Sync for at least 3 hours
+(overnight is best). Then open it, **Status** tab, pull down to refresh. **Must see:** `Last sync:` later
+than the D9 time: the background connected by the identifier RA5 recorded and synced on its own;
+`Batches waiting: 0`; the line `Background since launch: … sessions N ok …` with N at least 1 (if the
+app was not restarted); no warning line. Screenshot it.
+
+**E2 [server]** After that overnight sync:
+
+```sh
+cd ~/Oura
+deploy/doctor.sh
+backend/venv/bin/python -m backend.src.cli ring status
+date
+```
+
+**Must see:** from the doctor, `[done] ring <SERIAL>: registered; key: 2 of 2 copies confirmed, proven on
+the ring` and `[done] last upload <SERIAL>: …` with a time after D9. Compare the status's `newest reading` (the
+ring's local time) with the clock that `date` prints: it should be behind it by no more than the time
+since E1's `Last sync:`, plus an hour. If it lags more, stop and ask: the take-over read the ring again
+from the start of its memory, and this checks that the newest data came through.
+
+**E3 [Mac]** Within a day of D9, the iPhone connected:
+
+```sh
+cd ~
+sudo log collect --device --last 24h --output ring-run1.logarchive
+log show --archive ring-run1.logarchive --predicate 'subsystem == "org.crackedoura.ring"' > ring-run1.txt
+grep -E 'take-over|RA[0-9]|wizard: ' ring-run1.txt
+grep -E 'armed a connect|connected: session started|session ended|connect failed|latched|skipped' ring-run1.txt
+```
+
+**Send back** both `grep` outputs (they hold no serial or key; read them before you paste). Expected, in
+order: `take-over from ra1`; `RA4 reads done; insufficient security seen: …` (send the true or false);
+`RA5 probe: keyed`; `RA6 passed; ring entry set to read from cursor 0`; `RA7 registered`; `RA8 session:
+ok`; `take-over finished`; then, later, `armed a connect`, `connected: session started` and `session
+ended: ok (…)`. Then delete both files:
+
+```sh
+rm -r ~/ring-run1.logarchive ~/ring-run1.txt
+```
+
+### Pass
+
+All of: RA9's page was reached; D10, D11, E1 and E2 as stated; the log as in E3; whether iOS showed a
+pairing request at RA4 is written down. A pass is the case-(d) take-over that the never-list's lift waits
+for; it lifts nothing by itself.
+
+### If it stops
+
+The page says what happened. While the take-over is open (from D4 until RA6 has passed) **the ring does
+not sync**, and the **Status** tab says `Take over is open: …`. So never leave a stopped take-over open
+while you wait for an answer: tap **Abandon this pairing** when the page offers it, and the phone syncs as
+before (until RA6 the take-over changed nothing on the phone or the ring). If Ring Sync was closed
+meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-over.
+
+| The page says (start of the text) | Do |
+|---|---|
+| "Your server does not know this serial. …" | Tap **Change the serial**, type it again from A1, **Take over**. The same again: stop and ask |
+| "Ring sync is paused (see the Status tab). …" | Stop and ask (D1 found no pause) |
+| "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry**. A `bad_body` at RA2 means the server does not run the take-over yet: B4 and B5 |
+| "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |
+| "Your server holds no copy of this ring's key…" | Stop and ask (B1 said 2 of 2) |
+| two fingerprints, or "Your server holds another key than this one." | **Cancel** if asked for a key, **Abandon this pairing**, stop and ask |
+| "Nothing was sent to the ring. If another phone of yours still syncs this ring, …" (you tapped Not done) | Do D1 again, **Retry** |
+| "The ring did not answer at the address this phone knows…" | Ring on its charger next to the phone, **Retry** (the phone then searches for it) |
+| "The phone could not connect to the ring…" | Close the Oura app in the app switcher, **Retry**. Twice without luck: **Abandon this pairing**, stop and ask |
+| "Bluetooth is off, or this app is not allowed to use it…" | Turn it on or allow it for Ring Sync in Settings, **Retry** |
+| "This is not your ring (its serial differs)…" | Check that no other Oura ring is in the house, **Retry** once; again: **Abandon this pairing**, stop and ask |
+| "A device answered as a reset ring…" or "…with something this app does not know…" (RA5) | Do **not** reset anything and do not retry. **Abandon this pairing**, stop and ask |
+| "The link was lost while the key was checked…" (first time) | Ring on its charger, phone right next to it, **Retry** once. If it happens again the page latches (next row) |
+| "The ring refused this phone…", "The ring refused this key…", "The ring answered (…) as a reset ring…", or any page with **Clear the stop** | Stop and ask. Do not tap **Clear the stop**, do not follow the page's list beyond "keep it", never reset the ring |
+| "The first reading of the ring did not finish…" (RA8) | Ring on its charger, **Retry**. The ring also syncs by itself from here on |
+| "You left while a sync was finishing…" or "The pairing was interrupted…" | **Retry** |
