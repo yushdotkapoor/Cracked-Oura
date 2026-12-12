@@ -8,6 +8,7 @@ Every value is invented.
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import types
@@ -770,6 +771,42 @@ def test_a_file_whose_pending_key_is_its_current_key_shows_no_pending_key(t):
     assert "pending key" not in out and f"fingerprint {KEY_FINGERPRINT};" in out and "proven on the ring" in out
     assert put_verified(t.new, KEY_SHA256).status_code == 204  # the plain verification, never a promotion
     assert reset_state()["reset_at_ms"] is not None
+
+
+@pytest.mark.parametrize("error, hint", [
+    (sqlite3.OperationalError("no such column: reset_at_ms"), True),
+    (sqlite3.DatabaseError("file is not a database"), False),
+])
+def test_a_database_the_server_has_not_upgraded_yet_names_the_restart(t, monkeypatch, error, hint):
+    """Audit 1 F1: before the restart that adds the new columns, the CLI says how to get there; only for that kind."""
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(service, "status", fail)
+    r = t.cli("status")
+    assert r.code == 1 and r.err.startswith(f"Error: The database could not be used ({type(error).__name__}).")
+    assert ("\nIf the server's code was just updated, restart it with deploy/update.sh.\n" in r.err) == hint
+
+
+def test_the_restart_hint_on_a_database_without_the_new_columns(t, monkeypatch, tmp_path):
+    """
+    The state audit 1 F1 found: new code on a database the running (old) server has not upgraded yet. A copy of the
+    database without one of the new columns stands in for it; the session's database keeps its schema.
+    """
+    old = tmp_path / "old.db"
+    src, dst = db.connect(), sqlite3.connect(old)
+    try:
+        src.backup(dst)
+        dst.execute("ALTER TABLE ring_device DROP COLUMN reset_at_ms")
+        dst.commit()
+    finally:
+        src.close()
+        dst.close()
+    monkeypatch.setattr(db, "connect", lambda: sqlite3.connect(old, timeout=db.BUSY_TIMEOUT_S, isolation_level=None))
+    for argv in (("status",), ("mark-reset", REAL, "--clear")):
+        r = t.cli(*argv)
+        assert r.code == 1 and "could not be used (OperationalError)" in r.err, r.err
+        assert "If the server's code was just updated, restart it with deploy/update.sh." in r.err
 
 
 def test_status_shows_the_permission_the_record_and_a_pending_key(t):

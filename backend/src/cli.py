@@ -645,7 +645,10 @@ def _database_error(e: sqlite3.Error, changed: bool = True) -> int:
     if "no such table" in str(e):
         return _error("The database has no ring tables yet. Start the server once with this version, which "
                       f"creates them, then run the command again.{after}")
-    return _error(f"The database could not be used ({e.__class__.__name__}).{after}")
+    # A column this code reads but the running server has not added yet is an OperationalError (audit 1 F1).
+    hint = ("\nIf the server's code was just updated, restart it with deploy/update.sh."
+            if isinstance(e, sqlite3.OperationalError) else "")
+    return _error(f"The database could not be used ({e.__class__.__name__}).{after}{hint}")
 
 
 def _interval_refusal(e: Exception, after: str = "Nothing was changed.") -> int:
