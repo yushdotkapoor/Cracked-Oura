@@ -183,9 +183,10 @@ FROM ring_record r JOIN ring_upload_batch b ON b.id = r.batch_pk
 WHERE r.tag IN (0x42, 0x85) GROUP BY day, r.tag ORDER BY day, r.tag;
 
 -- M 10: the 0x42 records whose seconds (body[0..3], little-endian, the bytes Q8c matches) are no session's
--- clock_set.unix_s, each with the session whose clock_set.unix_s is nearest (the earlier session on a tie) and
--- diff_s = the record's seconds - that unix_s. A small diff_s is likely that session's own clock record with
--- other seconds than the phone sent, which the app's exact match misses. Null unix_s: a body under 4 bytes.
+-- clock_set.unix_s, each with the nearest clock_set.unix_s by value, across all sessions (a missed own 0x42 can
+-- arrive in a later session), diff_s = the record's seconds - that value, and the session that sent it (the
+-- earlier one on a tie). A small diff_s is likely that session's own clock record with other seconds than the
+-- phone sent, which the app's exact match misses. Null unix_s and nearest: a body under 4 bytes.
 .print '== Q10c 0x42 records that match no clock_set, with the nearest one (M 10)'
 WITH s AS (
   SELECT session_id, json_extract(header, '$.clock_set.unix_s') AS unix_s, MIN(id) AS first_id
@@ -198,11 +199,12 @@ d AS (
                          (8, 16777216))) END AS unix_s
   FROM (SELECT id, batch_pk, ring_ms, hex(substr(body, 1, 4)) AS h FROM ring_record WHERE tag = 0x42) x),
 n AS (
-  SELECT d.batch_pk, d.ring_ms, d.unix_s, s.session_id, d.unix_s - s.unix_s AS diff_s,
+  SELECT d.batch_pk, d.ring_ms, d.unix_s, s.unix_s AS nearest, s.session_id,
          ROW_NUMBER() OVER (PARTITION BY d.id ORDER BY abs(d.unix_s - s.unix_s), s.first_id) AS k
   FROM d LEFT JOIN s ON d.unix_s IS NOT NULL
   WHERE NOT EXISTS (SELECT 1 FROM s e WHERE e.unix_s = d.unix_s))
-SELECT n.batch_pk AS batch, n.ring_ms, n.unix_s, substr(n.session_id, -4) AS near_sess, n.diff_s
+SELECT n.batch_pk AS batch, n.ring_ms, n.unix_s, n.nearest AS nearest_clock_set_s, n.unix_s - n.nearest AS diff_s,
+       substr(n.session_id, -4) AS near_sess
 FROM n WHERE n.k = 1 ORDER BY n.batch_pk, n.ring_ms;
 
 -- M 24 (partly; the app's `fetch:` lines give records, bytes and ms exactly): per accepting fetch, its records
@@ -220,6 +222,7 @@ GROUP BY b.session_id, b.cursor_start_ms ORDER BY MIN(b.id);
 -- The live tail's tags: what the ring writes for each fetch. A tail fetch is an accepting fetch of a session (its
 -- non-final batches with one cursor_start_ms, as in Q24) other than the session's first (the one holding its
 -- lowest batch id), with at most 16 records, re-deliveries included (the first ring's tail fetches held 4 or 7).
+-- The app's rule (fewer than 32 records at `left` 0) cannot be used here: the server does not store `left`.
 -- Per session and tag, the rows those fetches stored (re-deliveries are not stored). Tags and counts only.
 .print '== Q25 tags of the tail fetches per session'
 WITH fetches AS (

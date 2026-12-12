@@ -77,6 +77,7 @@ def test_the_m_rows_file_prints_every_section_and_the_tail_and_clock_queries(rin
     sections = _sections(run.stdout)
     assert sections["Q25"] == ["sess|tag|n", "aaaa|42|1", "aaaa|43|1", "aaaa|48|5", "aaaa|6a|2",
                                "bbbb|42|2", "bbbb|5d|2"]
-    assert sections["Q10c"] == ["batch|ring_ms|unix_s|near_sess|diff_s", f"3|3003|{U_A + 5000}|aaaa|5000",
-                                f"8|6001|{U_A + 7}|aaaa|7", f"9|7003|{U_B - 3}|bbbb|-3", "10|7501|||"]
+    assert sections["Q10c"] == ["batch|ring_ms|unix_s|nearest_clock_set_s|diff_s|near_sess",
+                                f"3|3003|{U_A + 5000}|{U_A}|5000|aaaa", f"8|6001|{U_A + 7}|{U_A}|7|aaaa",
+                                f"9|7003|{U_B - 3}|{U_B}|-3|bbbb", "10|7501||||"]
     assert SECRET.hex() not in run.stdout.lower()
