@@ -53,15 +53,20 @@ public enum Allowlist {
         let inWizard = context.inPairing || context.wizard != nil
         switch bytes.count {
         case 19 where bytes.starts(with: [0x2f, 0x11, 0x2d]):
-            // Authenticate. In the wizard only when install_state is "acked" (a1 G3-1); in a sync always.
+            // Authenticate. In a sync always. In the wizard only when install_state is "acked" (a1 G3-1); in a
+            // take-over (part "adopt", amendment 29 §9.1, security:SEC-8) only once the server confirmed the key's
+            // full hash (`escrow_confirmed`) and this link's probe said "keyed", whatever install_state holds.
             guard inWizard else { return true }
-            return context.wizard?.installState == .acked
+            guard let w = context.wizard else { return false }
+            if w.part == "adopt" { return w.escrowConfirmed && w.probeClass == "keyed" }
+            return w.installState == .acked
         case 18 where bytes.starts(with: [0x24, 0x10]):
             // Install the key: only from PairingFlow, with every condition of the row. A second line of
             // defence (Project Agent ruling on the WP5a review): never after the ring refused an install
             // (`install_state` "refused"), because G1 allows no further install or authentication then; only
             // "Start over" clears that state.
-            guard context.inPairing, let w = context.wizard else { return false }
+            // Only in the reset part: a take-over never installs a key (amendment 29 §5.8, §9.1).
+            guard context.inPairing, let w = context.wizard, w.part == "reset" else { return false }
             let key = Array(bytes[2...])
             return w.installState != .refused
                 && w.escrowConfirmed
@@ -75,8 +80,8 @@ public enum Allowlist {
         case 14 where bytes.starts(with: [0x2f, 0x0c, 0x41, 0x00]) && bytes[12] == 0x00 && bytes[13] == 0x10:
             return true   // the extended fetch: buffer 0, at most 4096 events
         case 4 where bytes == [0x2f, 0x02, 0x03, 0x01]:
-            // Set bundling on: only from PairingFlow with bundling_approved.
-            return context.inPairing && context.wizard?.bundlingApproved == true
+            // Set bundling on: only from PairingFlow with bundling_approved, in the reset part (amendment 29 §9.1).
+            return context.inPairing && context.wizard?.bundlingApproved == true && context.wizard?.part == "reset"
         default:
             return false
         }

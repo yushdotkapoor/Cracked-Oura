@@ -16,11 +16,11 @@ Swift code for the ring bridge lives here and nowhere else in the repo.
 
 > [!CAUTION]
 > After the switch-over (once the app has put its key on the ring), the app's data cannot be
-> rebuilt yet: lose it and the app can never sync that ring again (a way back, WP-R, is
-> planned). Until these docs lift an item, **never** delete the app, change its team or
-> bundle id (both are fixed from the first install on the phone), count on a backup restore
-> or a new iPhone, tap Forget This Device for the ring in iOS Settings, reset or erase the
-> iPhone (Settings >
+> rebuilt yet: lose it and the app cannot sync that ring again by itself (Take over, step
+> 8.4 of docs/setup.md, is built but has not yet passed on a phone). Until these docs lift
+> an item, **never** delete the app, change its team or bundle id (both are fixed from the
+> first install on the phone), count on a backup restore or a new iPhone, tap Forget This
+> Device for the ring in iOS Settings, reset or erase the iPhone (Settings >
 > General > Transfer or Reset iPhone: Reset All Settings, Reset Network Settings, Erase All
 > Content and Settings; each drops the Bluetooth pairings as Forget This Device does, so never
 > try them on this phone), run `cli ring end-ownership`, or give the Oura app Bluetooth access

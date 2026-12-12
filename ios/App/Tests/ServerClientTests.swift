@@ -63,7 +63,8 @@ final class ServerClientTests: XCTestCase {
 
     static let ringInfo = RingInfo(serial: "SYNTHETIC0001", state: "registered", cutoverUtcMs: 1_800_000_000_000,
                                    resumeCursorMs: 1_221_433_268, recordsTotal: 1234, keyEscrowed: true,
-                                   keyFingerprint: "bdf60c75ce75c838", keyVerified: false, confirmedCopies: 1)
+                                   keyFingerprint: "bdf60c75ce75c838", keyVerified: false, confirmedCopies: 1,
+                                   hardwareId: "HW5TEST")
 
     private func assertAuthorised(_ request: HTTPRequest, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(request.headers["Authorization"], "Bearer " + testTokenText, file: file, line: line)
@@ -100,7 +101,8 @@ final class ServerClientTests: XCTestCase {
 
     func testTheServersUnknownKeyBlockDecodes() async throws {
         let unknown = RingInfo(serial: "MADEUP0007", state: "registered", cutoverUtcMs: 1_796_887_574_575, resumeCursorMs: 0,
-                               recordsTotal: 0, keyEscrowed: nil, keyFingerprint: nil, keyVerified: nil, confirmedCopies: 0)
+                               recordsTotal: 0, keyEscrowed: nil, keyFingerprint: nil, keyVerified: nil, confirmedCopies: 0,
+                               hardwareId: "HW5TEST")
         transport.then(json(200, Self.unknownKeyStatus))
         let status = try await client.status()
         XCTAssertEqual(status, ServerStatus(role: "live", serverTimeMs: 1_796_887_574_617, rings: [unknown], backupLastOkMs: nil))
@@ -252,6 +254,20 @@ final class ServerClientTests: XCTestCase {
         XCTAssertEqual(transport.requests[0].method, "PUT")
     }
 
+    /// Amendment 29 §6.2: `check_only` is sent only when true, so the old server (which takes exactly two
+    /// keys) still reads every other call.
+    func testCheckOnlyIsSentOnlyWhenTrue() async throws {
+        let hash = "bdf60c75ce75c838145176c02d80c213148a23fbea90f47c30a5404497f16a3f"
+        transport.then(plain(204))
+        transport.then(plain(204))
+        try await client.markKeyVerified(serial: "SYNTHETIC0001", keySha256: hash, offlineCopyConfirmed: false, checkOnly: true)
+        try await client.markKeyVerified(serial: "SYNTHETIC0001", keySha256: hash, offlineCopyConfirmed: false, checkOnly: false)
+        XCTAssertEqual(transport.requests.map { String(decoding: $0.body ?? [], as: UTF8.self) }, [
+            "{\"check_only\":true,\"key_sha256\":\"\(hash)\",\"offline_copy_confirmed\":false}",
+            "{\"key_sha256\":\"\(hash)\",\"offline_copy_confirmed\":false}",
+        ])
+    }
+
     // MARK: PUT rings/{serial}
 
     func testRegister() async throws {
@@ -272,6 +288,45 @@ final class ServerClientTests: XCTestCase {
         XCTAssertTrue(decoded?["bootloader"] is NSNull)
         XCTAssertEqual((decoded?["utc_offset_s"] as? NSNumber)?.intValue, -12600)
         XCTAssertLessThan(request.body?.count ?? 0, 4096)
+    }
+
+    /// Amendment 29 §6.2: `start_hint_ms` is sent only when the phone noted a cutover.
+    func testRegisterSendsTheHintOnlyWhenSet() async throws {
+        transport.then(json(200, Self.ringObject))
+        transport.then(json(200, Self.ringObject))
+        _ = try await client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
+                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: 1_700_000_000_000)
+        _ = try await client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
+                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: nil)
+        XCTAssertEqual(transport.requests.map { String(decoding: $0.body ?? [], as: UTF8.self) }, [
+            "{\"api\":null,\"bootloader\":null,\"firmware\":null,\"hardware_id\":null,"
+                + "\"start_hint_ms\":1700000000000,\"tz\":\"UTC\",\"utc_offset_s\":0}",
+            "{\"api\":null,\"bootloader\":null,\"firmware\":null,\"hardware_id\":null,\"tz\":\"UTC\",\"utc_offset_s\":0}",
+        ])
+    }
+
+    /// Amendment 29 §7.1: every new field of the ring object decodes; absent ones are nil (testRing).
+    func testTheTakeOverFieldsDecode() async throws {
+        let object = Self.ringObject
+            .replacingOccurrences(of: "\"last_upload\": null", with: "\"last_upload\": {\"at_ms\": 1800000000004, "
+                + "\"device\": \"old phone\", \"records\": 42}, \"reset_at_ms\": 1800000000001, "
+                + "\"reset_device\": \"phone a\", \"repair_device\": \"phone b\", \"reset_allowed_until_ms\": 1800000000002, "
+                + "\"reset_allowed_device\": \"phone c\", \"reset_allowed_to_device\": \"phone d\"")
+            .replacingOccurrences(of: "\"warning\": \"one copy\"", with: "\"warning\": \"one copy\", \"pending\": "
+                + "{\"fingerprint\": \"0123456789abcdef\", \"device\": \"phone e\", \"set_at_ms\": 1800000000003}")
+        XCTAssertNotEqual(object, Self.ringObject)
+        transport.then(json(200, object))
+        var expected = Self.ringInfo
+        expected.resetAtMs = 1_800_000_000_001
+        expected.resetDevice = "phone a"
+        expected.repairDevice = "phone b"
+        expected.resetAllowedUntilMs = 1_800_000_000_002
+        expected.resetAllowedDevice = "phone c"
+        expected.resetAllowedToDevice = "phone d"
+        expected.keyPending = RingInfo.PendingKey(fingerprint: "0123456789abcdef", device: "phone e", setAtMs: 1_800_000_000_003)
+        expected.lastUpload = RingInfo.LastUpload(atMs: 1_800_000_000_004, device: "old phone", records: 42)
+        let ring = try await client.ring(serial: "SYNTHETIC0001")
+        XCTAssertEqual(ring, expected)
     }
 
     func testRegisterRefused() async {

@@ -8,6 +8,8 @@
 //   ring waits in the outbox, or `last_evidence_ms` is 24 hours old or more (X G-1);
 // - registration pending (a1 G1-2's text) and verification pending (A28 minor 9's text);
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
+// - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
+//   syncs until then);
 // - the sync latch with its reason ("Clear the stop"), the upload pause ("Try again"), the drain pause
 //   ("Resume" for `damaged` only: `outbox_full` clears itself), rejected batches ("Retry rejected");
 // - from the server's `GET status`: unreachable (a failed secure connection, the way nginx refuses a
@@ -108,6 +110,8 @@ public enum StatusLines {
     static let evidenceWarnMs: UInt64 = 24 * 3_600_000
     static let backupWarnMs: UInt64 = 48 * 3_600_000
 
+    /// Amendment 29 §5.2.
+    static let takeOverOpenText = "Take over is open: the ring does not sync until it finishes or you abandon it."
     static let registrationPendingText = "Registration pending: the ring's data is being read and kept on this phone; the server will accept it once registration succeeds."
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
@@ -163,6 +167,7 @@ public enum StatusLines {
         if let w = state.wizard, w.installState == .acked, !w.reconnectOk {
             lines.append(StatusLine(.warning, "Pairing unfinished: reconnect test."))
         }
+        if let w = state.wizard, w.part == "adopt", !w.reconnectOk { lines.append(StatusLine(.warning, takeOverOpenText)) }
         for serial in state.rings.keys.sorted() {
             let ring = state.rings[serial]!
             lines.append(StatusLine(.info, "Ring \(serial)"))
@@ -269,9 +274,12 @@ public final class StatusModel: @unchecked Sendable {
                                  nowMs: clock.nowMs(), time: time)
     }
 
-    /// Asks the server again.
+    /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2).
     public func refresh() async {
         let answer = await server()
+        if case .status(let status) = answer, (try? state.noteCutovers(status.rings)) == nil {
+            log.note("upload", "status: the rings' cutovers could not be saved")
+        }
         lock.withLock { report = answer }
     }
 

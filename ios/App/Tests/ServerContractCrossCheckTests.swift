@@ -8,8 +8,12 @@
 //
 // Without RINGCORE_PYTHON it uses <repo>/backend/venv/bin/python when that exists, and is skipped otherwise.
 // The backend is this checkout's (the process runs in <repo>). Python runs with -E -s -B, with
-// CRACKED_OURA_DATA_DIR and HOME in a new temporary directory, which the script checks before it writes; the
-// key is made up and the directory is removed.
+// CRACKED_OURA_DATA_DIR, HOME and GNUPGHOME in a new temporary directory (GNUPGHOME beside HOME, not in it),
+// which the script checks before it writes; the key is made up and the directory is removed.
+//
+// Amendment 29 (WP-R5, WP-R6): the bodies ServerClient sends for `check_only` and the start hint go to the
+// backend as they are, and the ring object's new fields come back through the decoder. The answers to
+// `check_only`, the reset record and `key.pending` are WP-RS's.
 
 #if os(Linux) || os(macOS)
 import Foundation
@@ -60,27 +64,9 @@ final class ServerContractCrossCheckTests: XCTestCase {
         guard let python = CrossCheck.python() else {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
         }
-        let scratch = try CrossCheck.scratchDirectory("wpa1-contract")
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let data = scratch.appendingPathComponent("data"), home = scratch.appendingPathComponent("home")
-        for directory in [data, home] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-        }
-        let result = try CrossCheck.run(python, ["-E", "-s", "-B", "-c", Self.script],
-                                        environment: ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path,
-                                                      "GNUPGHOME": home.appendingPathComponent(".gnupg").path,
-                                                      "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
-                                        directory: CrossCheck.repo)
-        XCTAssertEqual(result.status, 0, result.output)
-        let line = try XCTUnwrap(result.output.split(separator: "\n").last { $0.hasPrefix("{") }, result.output)
-        let answers = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        let answers = try Self.backend(python, Self.script)
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
-        func client(_ answer: ScriptedTransport.Answer) -> ServerClient {
-            let transport = ScriptedTransport()
-            transport.then(answer)
-            return ServerClient(address: testAddress, token: testToken, transport: transport)
-        }
+        let client = Self.client
 
         // The ring as escrowed (A4): the server's fingerprint is the app's for the same key.
         let fingerprint = KeyHash.fingerprint(key: Array(0 ..< 16), digest: CryptoKitDigest())
@@ -140,6 +126,173 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let unknown = errors.first { $0["code"] as? String == "unknown_ring" }!
         let none = try await client(json(404, unknown["body"] as! String)).ring(serial: "MADEUP0007")
         XCTAssertNil(none)
+    }
+
+    /// Runs `script` on the backend in a new scratch directory, with `input` on its stdin, and returns the JSON
+    /// object of its last line.
+    static func backend(_ python: String, _ script: String, input: [UInt8]? = nil) throws -> [String: Any] {
+        let scratch = try CrossCheck.scratchDirectory("wpa1-contract")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let data = scratch.appendingPathComponent("data"), home = scratch.appendingPathComponent("home")
+        let gnupg = scratch.appendingPathComponent("gnupg")
+        for directory in [data, home, gnupg] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let result = try CrossCheck.run(python, ["-E", "-s", "-B", "-c", script],
+                                        environment: ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path,
+                                                      "GNUPGHOME": gnupg.path, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
+                                        directory: CrossCheck.repo, input: input)
+        XCTAssertEqual(result.status, 0, result.output)
+        let line = try XCTUnwrap(result.output.split(separator: "\n").last { $0.hasPrefix("{") }, result.output)
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+    }
+
+    static func client(_ answer: ScriptedTransport.Answer) -> ServerClient {
+        let transport = ScriptedTransport()
+        transport.then(answer)
+        return ServerClient(address: testAddress, token: testToken, transport: transport)
+    }
+
+    /// The body ServerClient sends for `call`, answered with `answer`.
+    static func sent(_ answer: ScriptedTransport.Answer = plain(204), _ call: (ServerClient) async throws -> Void) async -> String {
+        let transport = ScriptedTransport()
+        transport.then(answer)
+        try? await call(ServerClient(address: testAddress, token: testToken, transport: transport))
+        return String(decoding: transport.requests.last?.body ?? [], as: UTF8.self)
+    }
+
+    static let serial = "MADEUP0008"
+    static let key = Array(UInt8(0) ..< 16)
+    static let pendingKey = Array(UInt8(16) ..< 32)
+
+    /// Amendment 29: a ring registered with the app's body (start hint included), an upload batch written
+    /// straight into the database (`last_upload`), the app's `check_only` bodies for the right and a wrong
+    /// hash, and WP-RS's reset record and a pending key written straight into the database and ring_keys.json
+    /// as §7.1 names them.
+    static let takeOverScript = """
+    import json, os, sys
+    from pathlib import Path
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from backend.src.ring import db, keys, role, service, store
+    from backend.src.ring.errors import RingError
+    from starlette.responses import JSONResponse
+
+    def body(payload):
+        return JSONResponse(payload).body.decode()
+
+    def answer(call):
+        try:
+            call()
+            return {"status": 204}
+        except RingError as e:
+            return {"status": e.status, "code": e.code}
+
+    def write(sql, *args):
+        conn = db.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(sql, args)
+        conn.execute("COMMIT")
+        conn.close()
+
+    bodies = json.loads(sys.stdin.read())
+    role.write_role("live")
+    serial = "\(serial)"
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    store.authorise_ring(conn, serial, store.clock_ms())
+    conn.execute("COMMIT")
+    conn.close()
+    keys.escrow(serial, bytes(range(16)), "0000abcd")
+    assert "reset_at_ms" in service.get_ring(serial), "the backend has no reset record (WP-RS)"
+    out = {}
+    out["register"] = body(service.register("0000abcd", serial, bodies["register"].encode()))
+    write("INSERT INTO ring_upload_batch (batch_id, device_id, ring_id, session_id, session_seq, final, captured_at_ms, "
+          "received_at_ms, record_count, new_count, max_ring_ms, body_sha256, cursor_start_ms, cursor_end_ms, header) "
+          "SELECT 'b-1', '0000abcd', id, 's-1', 0, 1, 1, 1800000000000, 42, 42, NULL, ?, 0, 0, '{}' "
+          "FROM ring_device WHERE serial = ?", "0" * 64, serial)
+    out["ring_uploaded"] = body(service.get_ring(serial))
+    out["check_ok"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
+    out["check_bad"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_bad"].encode()))
+    out["ring_checked"] = body(service.get_ring(serial))
+    write("UPDATE ring_device SET reset_at_ms = 1800000000001, reset_device_id = '0000abcd', "
+          "repair_device_id = '0000abcd', reset_allowed_until_ms = 1800000000002, reset_allowed_device_id = '0000abcd', "
+          "reset_allowed_to_device_id = '0000abcd' WHERE serial = ?", serial)
+    path = Path(data) / keys.FILE_NAME
+    stored = json.loads(path.read_text())
+    stored["rings"][serial]["pending"] = {"key_hex": bytes(range(16, 32)).hex(), "set_at": keys._iso_from_ms(1800000000003),
+                                          "device_id": "0000abcd"}
+    path.write_text(json.dumps(stored))
+    out["ring_reset"] = body(service.get_ring(serial))
+    print(json.dumps(out))
+    """
+
+    /// The app's bodies for the take-over's calls, as ServerClient sends them.
+    static func takeOverBodies() async throws -> [UInt8] {
+        let digest = CryptoKitDigest()
+        let right = KeyHash.sha256Hex(key: key, digest: digest), wrong = KeyHash.sha256Hex(key: pendingKey, digest: digest)
+        let bodies: [String: String] = [
+            "check_ok": await sent { try await $0.markKeyVerified(serial: serial, keySha256: right, offlineCopyConfirmed: false, checkOnly: true) },
+            "check_bad": await sent { try await $0.markKeyVerified(serial: serial, keySha256: wrong, offlineCopyConfirmed: false, checkOnly: true) },
+            "register": await sent(json(200, "{}")) {
+                _ = try await $0.register(serial: serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
+            },
+        ]
+        XCTAssertTrue(bodies["check_ok"]!.contains("\"check_only\":true"), bodies["check_ok"]!)
+        XCTAssertTrue(bodies["register"]!.contains("\"start_hint_ms\":1700000000000"), bodies["register"]!)
+        return Array(try JSONSerialization.data(withJSONObject: bodies))
+    }
+
+    /// WP-R5/R6 against the backend as it is: the registration body with the start hint is accepted, and the
+    /// ring object's `hardware_id` and `last_upload` decode.
+    func testTheTakeOverRegistrationAndRingFieldsDecode() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let answers = try Self.backend(python, Self.takeOverScript, input: try await Self.takeOverBodies())
+        func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
+        let registered = try await Self.client(json(200, try text("register"))).register(
+            serial: Self.serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil, tz: "Europe/Berlin",
+            utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
+        XCTAssertEqual(registered.state, "registered")
+        XCTAssertEqual(registered.hardwareId, "HW5TEST")
+        XCTAssertNotNil(registered.cutoverUtcMs)
+        XCTAssertNil(registered.lastUpload)
+        let uploaded = try await Self.client(json(200, try text("ring_uploaded"))).ring(serial: Self.serial)
+        XCTAssertEqual(uploaded?.lastUpload, RingInfo.LastUpload(atMs: 1_800_000_000_000, device: "0000abcd", records: 42))
+        XCTAssertEqual(uploaded?.hardwareId, "HW5TEST")
+        XCTAssertNil(uploaded?.keyPending)
+    }
+
+    /// WP-RS's answers (amendment 29 §5.6, §7.1): `check_only` answers 204 for the full hash and 409
+    /// `key_mismatch` otherwise and changes nothing; the reset record and `key.pending` decode.
+    func testTheWPRSAnswersDecode() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let answers = try Self.backend(python, Self.takeOverScript, input: try await Self.takeOverBodies())
+        func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
+        let ok = try XCTUnwrap(answers["check_ok"] as? [String: Any])
+        let bad = try XCTUnwrap(answers["check_bad"] as? [String: Any])
+        XCTAssertEqual(ok["status"] as? Int, 204)
+        XCTAssertEqual(bad["status"] as? Int, 409)
+        XCTAssertEqual(bad["code"] as? String, "key_mismatch")
+        let checked = try await Self.client(json(200, try text("ring_checked"))).ring(serial: Self.serial)
+        XCTAssertEqual(checked?.keyVerified, false, "check_only changes nothing")
+        let resetRing = try await Self.client(json(200, try text("ring_reset"))).ring(serial: Self.serial)
+        let reset = try XCTUnwrap(resetRing)
+        XCTAssertEqual(reset.resetAtMs, 1_800_000_000_001)
+        XCTAssertEqual(reset.resetDevice, "0000abcd")
+        XCTAssertEqual(reset.repairDevice, "0000abcd")
+        XCTAssertEqual(reset.resetAllowedUntilMs, 1_800_000_000_002)
+        XCTAssertEqual(reset.resetAllowedDevice, "0000abcd")
+        XCTAssertEqual(reset.resetAllowedToDevice, "0000abcd")
+        XCTAssertEqual(reset.keyPending, RingInfo.PendingKey(fingerprint: KeyHash.fingerprint(key: Self.pendingKey, digest: CryptoKitDigest()),
+                                                            device: "0000abcd", setAtMs: 1_800_000_000_003))
     }
 }
 #endif

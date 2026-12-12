@@ -459,24 +459,50 @@ enum ErrorBody {
 /// `escrowed` and `verified` are null while the server cannot read its ring-key file (its
 /// `UNKNOWN_KEY_BLOCK`, m-D6): unknown, not a malformed answer.
 private struct KeyWire: Decodable {
+    /// Amendment 29 §7.1: a re-pair's escrowed key, not yet proven on the ring.
+    struct Pending: Decodable {
+        let fingerprint: String
+        let device: String?
+        let set_at_ms: UInt64?
+    }
     let escrowed: Bool?
     let fingerprint: String?
     let verified: Bool?
     let confirmed_copies: Int
+    let pending: Pending?
 }
 
+/// The fields of amendment 29 §7.1 are optional: a server from before them sends none.
 private struct RingWire: Decodable {
+    struct LastUpload: Decodable {
+        let at_ms: UInt64
+        let device: String?
+        let records: Int?
+    }
     let serial: String
     let state: String
     let cutover_utc_ms: UInt64?
     let resume_cursor_ms: UInt64
     let records_total: UInt64
     let key: KeyWire
+    let hardware_id: String?
+    let reset_at_ms: UInt64?
+    let reset_device: String?
+    let repair_device: String?
+    let reset_allowed_until_ms: UInt64?
+    let reset_allowed_device: String?
+    let reset_allowed_to_device: String?
+    let last_upload: LastUpload?
 
     var info: RingInfo {
         RingInfo(serial: serial, state: state, cutoverUtcMs: cutover_utc_ms, resumeCursorMs: resume_cursor_ms,
                  recordsTotal: records_total, keyEscrowed: key.escrowed, keyFingerprint: key.fingerprint,
-                 keyVerified: key.verified, confirmedCopies: key.confirmed_copies)
+                 keyVerified: key.verified, confirmedCopies: key.confirmed_copies, hardwareId: hardware_id,
+                 resetAtMs: reset_at_ms, resetDevice: reset_device, repairDevice: repair_device,
+                 resetAllowedUntilMs: reset_allowed_until_ms, resetAllowedDevice: reset_allowed_device,
+                 resetAllowedToDevice: reset_allowed_to_device,
+                 keyPending: key.pending.map { RingInfo.PendingKey(fingerprint: $0.fingerprint, device: $0.device, setAtMs: $0.set_at_ms) },
+                 lastUpload: last_upload.map { RingInfo.LastUpload(atMs: $0.at_ms, device: $0.device, records: $0.records) })
     }
 }
 
@@ -626,22 +652,29 @@ public struct ServerClient: ServerAPI {
         try await call("PUT", "/rings/" + serial + "/key", json: body, expect: 204) { _ in () }.get()
     }
 
-    public func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws {
+    /// `check_only` is sent only when true (amendment 29 §5.6): a server from before it refuses unknown keys
+    /// (`_exact_keys`), and the body of a report stays as it was.
+    public func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool = false) async throws {
         guard Self.isSerial(serial), Self.isLowerHex(keySha256, count: 64) else { throw Self.refusedLocally }
-        let body = JSONBody.object([("key_sha256", .string(keySha256)),
-                                    ("offline_copy_confirmed", .bool(offlineCopyConfirmed))])
+        var members: [(String, JSONBody.Value)] = [("key_sha256", .string(keySha256)),
+                                                   ("offline_copy_confirmed", .bool(offlineCopyConfirmed))]
+        if checkOnly { members.append(("check_only", .bool(true))) }
+        let body = JSONBody.object(members)
         try await call("PUT", "/rings/" + serial + "/key/verified", json: body, expect: 204) { _ in () }.get()
     }
 
-    /// `tz` is sent as given (amendment 14 G-4: the caller sanitises it).
+    /// `tz` is sent as given (amendment 14 G-4: the caller sanitises it). `start_hint_ms` only when set
+    /// (amendment 29 §6.1: the phone never sends null).
     public func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                         tz: String, utcOffsetSeconds: Int) async throws -> RingInfo {
-        guard Self.isSerial(serial) else { throw Self.refusedLocally }
+                         tz: String, utcOffsetSeconds: Int, startHintMs: UInt64? = nil) async throws -> RingInfo {
+        guard Self.isSerial(serial), startHintMs.map({ $0 <= UInt64(Int.max) }) ?? true else { throw Self.refusedLocally }
         func text(_ value: String?) -> JSONBody.Value { value.map { .string($0) } ?? .null }
-        let body = JSONBody.object([
+        var members: [(String, JSONBody.Value)] = [
             ("hardware_id", text(hardwareId)), ("firmware", text(firmware)), ("bootloader", text(bootloader)),
             ("api", text(api)), ("tz", .string(tz)), ("utc_offset_s", .int(utcOffsetSeconds)),
-        ])
+        ]
+        if let startHintMs { members.append(("start_hint_ms", .int(Int(startHintMs)))) }
+        let body = JSONBody.object(members)
         return try await call("PUT", "/rings/" + serial, json: body, expect: 200) { Self.ringInfo($0) }.get()
     }
 

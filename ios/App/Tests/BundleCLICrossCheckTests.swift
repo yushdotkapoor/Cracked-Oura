@@ -91,7 +91,10 @@ final class BundleCLICrossCheckTests: XCTestCase {
         let scratch = try CrossCheck.scratchDirectory("wp6b-url")
         defer { try? FileManager.default.removeItem(at: scratch) }
         let data = scratch.appendingPathComponent("data"), home = scratch.appendingPathComponent("home")
-        for directory in [data, home] {
+        // GNUPGHOME beside HOME, not in it: gpg takes <HOME>/.gnupg for its default home, whose agent socket is the
+        // real one's.
+        let gnupg = scratch.appendingPathComponent("gnupg")
+        for directory in [data, home, gnupg] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
@@ -121,7 +124,7 @@ final class BundleCLICrossCheckTests: XCTestCase {
         let input = try JSONSerialization.data(withJSONObject: ["urls": corpus, "v6": ipv6])
         let result = try CrossCheck.run(python, ["-E", "-s", "-B", "-c", check],
                                         environment: ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path,
-                                                      "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
+                                                      "GNUPGHOME": gnupg.path, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"],
                                         directory: root, input: [UInt8](input))
         XCTAssertEqual(result.status, 0, result.output)
         let line = try XCTUnwrap(result.output.split(separator: "\n").last)
@@ -162,12 +165,13 @@ final class BundleCLICrossCheckTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let data = scratch.appendingPathComponent("data"), home = scratch.appendingPathComponent("home")
         let inputs = scratch.appendingPathComponent("inputs"), out = scratch.appendingPathComponent("out")
-        for directory in [data, home, inputs, out] {
+        let gnupg = scratch.appendingPathComponent("gnupg")   // beside HOME, as above
+        for directory in [data, home, inputs, out, gnupg] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        let environment = ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path, "PATH": "/usr/bin:/bin",
-                           "LANG": "C.UTF-8"]
+        let environment = ["CRACKED_OURA_DATA_DIR": data.path, "HOME": home.path, "GNUPGHOME": gnupg.path,
+                           "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"]
         func cliRun(_ arguments: [String], input: [UInt8]? = nil) throws -> (status: Int32, output: String) {
             try CrossCheck.run(python, ["-E", "-s", "-B"] + arguments, environment: environment, directory: root, input: input)
         }
