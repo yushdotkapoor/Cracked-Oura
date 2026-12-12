@@ -599,7 +599,7 @@ def mark_reset(conn: sqlite3.Connection, serial: str, repair_device_id: str, now
     controlled path, so an open permission is consumed as a report consumes it: a later report cannot bring back a
     record the owner cleared.
     """
-    record_reset(conn, serial, "cli", repair_device_id, now_ms)
+    record_reset(conn, serial, devices.RESERVED_NAME, repair_device_id, now_ms)
 
 
 def clear_reset(conn: sqlite3.Connection, serial: str) -> bool:

@@ -61,7 +61,7 @@ VERSION = 1
 KEY_BYTES = 16
 FINGERPRINT_LENGTH = 16
 # The device id recorded for a key stored with `cli ring set-key` (a device id is 8 hex characters).
-CLI_DEVICE_ID = "cli"
+CLI_DEVICE_ID = devices.RESERVED_NAME
 
 SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
 _KEY_HEX_RE = re.compile(r"[0-9a-f]{32}")
