@@ -222,7 +222,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// RA1 under a drain pause other than `reset_sent` (audit 1 B-F2).
     static let takeOverPausedText = "Ring sync is paused (see the Status tab). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
-    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
+    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now. Keep any other Oura ring out of range. Do not use Forget This Device."
     /// RA3's Not done: a stop before the ring is touched.
     static let takeOverCutOffText = "Nothing was sent to the ring. If another phone of yours still syncs this ring, tap Abandon this pairing and stop here. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."

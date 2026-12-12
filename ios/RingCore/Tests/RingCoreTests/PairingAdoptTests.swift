@@ -147,6 +147,14 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.takeOverCutOffText.hasPrefix("Nothing was sent to the ring."))
     }
 
+    /// Audit 1 item 5 (C-7): RA3 never tells the owner to delete "an older copy": only a second Ring Sync icon,
+    /// never the app in use.
+    func testRA3NamesOnlyASecondIconToDelete() {
+        let text = PairingFlow.takeOverPrepareText
+        XCTAssertTrue(text.contains("If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
+        XCTAssertFalse(text.contains("delete it now"), text)
+    }
+
     /// Test 2, case (c): a typed key with the server's fingerprint and a 204 from `check_only` goes into the
     /// pending item; the serial's item is written at RA6's 00, before its commit.
     func testCaseCATypedKeyWaitsInThePendingItemUntilRA6() throws {
