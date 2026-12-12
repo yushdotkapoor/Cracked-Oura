@@ -688,17 +688,54 @@ grep -E 'armed a connect|connected: session started|session ended|connect failed
 order: `take-over from ra1`; `RA4 reads done; insufficient security seen: …` (send the true or false);
 `RA5 probe: keyed`; `RA6 passed; ring entry set to read from cursor 0`; `RA7 registered`; `RA8 session:
 ok`; `take-over finished`; then, later, `armed a connect`, `connected: session started` and `session
-ended: ok (…)`. Then delete both files (`log collect` ran as root, so its archive needs `sudo`):
+ended: ok (…)`. Keep both files for E4.
+
+**E4 [Mac] Read the first big drain.** RA8 read the ring again from the start of its memory: the largest
+drain this phone makes. Its lines show how many records the ring hands over per fetch, how fast, and in
+which order. The sessions after it show whether the drain stalls behind a record the ring stored ahead of
+its counter: nothing is lost while that lasts, but nothing new is uploaded. In the same Terminal:
+
+```sh
+cd ~
+sed -n '/RA6 passed; ring entry set to read from cursor 0/,/RA8 session: /p' ring-run1.txt | grep -E 'fetch: back|final: |rebase: |bytes left with nothing delivered|RA8 session: ' > ring-run1-ra8.txt
+sed -n '/RA8 session: /,$p' ring-run1.txt | grep -E 'connected: session started|fetch: back|final: |rebase: |bytes left with nothing delivered|session ended: ' > ring-run1-after.txt
+wc -l ring-run1-ra8.txt ring-run1-after.txt
+```
+
+**Send back** both files: `ring-run1-ra8.txt` is RA8's re-read, `ring-run1-after.txt` the sessions after
+it. They hold no serial or key; read them before you send, and if a serial shows anyway, replace it with
+`<SERIAL>`. If `ring-run1-ra8.txt` is empty, the log no longer holds the take-over: say so.
+
+**Stop and ask** if `ring-run1-after.txt` shows the stall: every session (each ends with a
+`session ended:` line) starts with the same `fetch: back` line, the same `n`, `records` and `left`, with
+`new 0`, `left` above 0 and `below start` above 0, often followed by `bytes left with nothing delivered`;
+and `rebase: nothing for 6 hours` comes about every 6 hours. E2's `newest reading` then lags too.
+
+What the files tell us (nothing for you to do; the fields are in
+[The drain's lines](#the-drains-lines-category-drain)):
+- Each `fetch: back` line of RA8's re-read gives `n`, `records`, `left` and `below start`.
+- A fetch with `left` above 0 and `records` below 4096 means the ring hands over fewer records per fetch
+  than the app asks for (4096). That cap, not 4096, sets how far ahead a stored record must lie to stall
+  the drain.
+- `below start` above 0 on any line means the ring delivers in storage order (M 8's rule, step 0).
+- A full fetch's (`left` above 0) `records`, `bytes` and `ms` give M 24's transfer rate.
+
+Then, on the server, run the M 8 queries once, as in
+[M 8 from the server's raw store](#m-8-from-the-servers-raw-store), and send the file. Q8a or Q8a2 with
+rows means storage order; a Q8f row with `above_own` above 0 is a record stored ahead of the ring's
+counter, which is what starts the stall.
+
+Then delete the files on the Mac (`log collect` ran as root, so its archive needs `sudo`):
 
 ```sh
 sudo rm -r ~/ring-run1.logarchive
-rm ~/ring-run1.txt
+rm ~/ring-run1.txt ~/ring-run1-ra8.txt ~/ring-run1-after.txt
 ```
 
 ### Pass
 
-All of: RA9's page was reached; D10, D11, E1 and E2 as stated; the log as in E3; whether iOS showed a
-pairing request at RA4 is written down. A pass is the case-(d) take-over that the never-list's lift waits
+All of: RA9's page was reached; D10, D11, E1 and E2 as stated; the log as in E3; E4's two files and the
+M 8 file sent, with no stall; whether iOS showed a pairing request at RA4 is written down. A pass is the case-(d) take-over that the never-list's lift waits
 for; it lifts nothing by itself.
 
 ### If it stops
