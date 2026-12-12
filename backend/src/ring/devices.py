@@ -68,6 +68,8 @@ DASHBOARD_PREFIX = "cod1_"
 DASHBOARD_SCOPE = "dashboard"
 DASHBOARD_SUFFIX = "-dash"
 _DASHBOARD_BASE_MAX = 32 - len(DASHBOARD_SUFFIX)  # names are capped at 32 (_NAME_RE)
+# What the command line records in a device's place (keys.CLI_DEVICE_ID, the reset record of `ring mark-reset`).
+RESERVED_NAME = "cli"
 
 _T = TypeVar("_T")
 
@@ -428,7 +430,7 @@ def create_device(name: str, cert_sha1: Optional[str] = None, with_dashboard: bo
     Adds a device and returns (id, token). This is the only time the token exists in clear.
 
     The name must be unique among all devices, revoked ones included, so `revoke_device(name)` is
-    never ambiguous, and must not end in '-dash' (the names of dashboard tokens). The instance role
+    never ambiguous, must not end in '-dash' (the names of dashboard tokens) and is not RESERVED_NAME. The instance role
     decides (A5): no marker refuses, "live" requires `cert_sha1`.
     Raises DeviceError (DeviceFileError when the file is unreadable) and then changes nothing.
 
@@ -438,6 +440,9 @@ def create_device(name: str, cert_sha1: Optional[str] = None, with_dashboard: bo
     name = _check_name(name)
     if name.endswith(DASHBOARD_SUFFIX):
         raise DeviceError(f"A device name may not end in {DASHBOARD_SUFFIX!r}: that is a dashboard token's name.")
+    if name == RESERVED_NAME:
+        raise DeviceError(f"The name {RESERVED_NAME!r} is reserved: it marks what the command line does, so a "
+                          "device by that name would read as the command line in `cli ring status`.")
     cert = _check_cert_sha1(cert_sha1)
     if with_dashboard:
         _check_dashboard_base(name)

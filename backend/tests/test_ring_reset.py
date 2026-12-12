@@ -8,8 +8,10 @@ Every value is invented.
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from backend.src.api import ring_routes
 from backend.src.ring import db, devices, keys, service, store
+from backend.src.ring.errors import RingError
 
 from test_ring_api import (BASE, KEY_FINGERPRINT, KEY_HEX, KEY_SHA256, NOW, OTHER_CERT, OTHER_KEY_HEX, REAL, REAL2,
                            SYNTH, api, assert_error, put_key, put_verified)
@@ -641,6 +644,108 @@ def test_a_key_file_failure_after_the_database_clear_is_finished_by_the_retry(t,
     assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
 
 
+def test_a_replacement_between_the_promotions_check_and_its_clear_keeps_the_record(t, monkeypatch):
+    """
+    Audit 1 F2, interleaving A: the repair phone stores another pending key right after the promotion's first check.
+    The promotion must not clear the record for a key that is no longer pending, so the key the ring holds can be
+    escrowed again and its proof still promotes it.
+    """
+    pending(t)
+    real_matches, landed = keys.matches, []
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending and not landed:
+            landed.append(True)
+            service.escrow_key(t.new_id, REAL, json.dumps({"key_hex": THIRD_KEY_HEX, "replacement": True}).encode())
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, "matches", matches)
+        assert_error(put_verified(t.old, NEW_SHA), 409, "key_mismatch")
+    assert landed and keys.summary(REAL).pending_fingerprint == THIRD_SHA[:16]
+    record = reset_state()
+    assert record["reset_at_ms"] is not None and record["repair_device_id"] == t.new_id
+    # The record still stands, so the key the ring holds can be stored again and its proof promotes it.
+    assert put_replacement(t.new).status_code == 204
+    assert put_verified(t.old, NEW_SHA).status_code == 204
+    assert reset_state() == NO_RESET
+    assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
+
+
+@pytest.mark.parametrize("where", ["after the first check", "between the clear and the key file"])
+def test_two_identical_promotions_in_flight_both_answer_204(t, monkeypatch, where):
+    """Audit 1 F2, interleaving B: a duplicate of the promotion finishes first; the later one finds its key current."""
+    pending(t)
+    real_matches, real_promote, twin = keys.matches, keys.promote, []
+    body = json.dumps({"key_sha256": NEW_SHA, "offline_copy_confirmed": True}).encode()
+
+    def run_twin():
+        if not twin:
+            twin.append("started")
+            try:
+                service.mark_key_verified(t.new_id, REAL, body)
+                twin.append(204)  # the route answers 204 when the service returns
+            except RingError as e:
+                twin.append((e.status, e.code))
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending:
+            run_twin()
+        return result
+
+    def promote(*args):
+        run_twin()
+        return real_promote(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, *(("matches", matches) if where == "after the first check" else ("promote", promote)))
+        assert put_verified(t.old, NEW_SHA, offline=True).status_code == 204
+    assert twin == ["started", 204]
+    assert reset_state() == NO_RESET
+    summary = keys.summary(REAL)
+    assert (summary.fingerprint, summary.verified, summary.offline_copy_confirmed, summary.pending_fingerprint) == (
+        NEW_SHA[:16], True, True, None)
+    assert [e["key_hex"] for e in keys.all_keys(REAL)] == [NEW_KEY_HEX, KEY_HEX]
+
+
+def test_a_replacement_sent_after_the_check_under_the_lock_waits_and_finds_no_record(t, monkeypatch):
+    """
+    Audit 1 F2: the promotion checks the pending key again while it holds the database write lock. A replacement
+    escrow sent right after that check waits for the lock, so the promotion clears the record and promotes the key
+    it checked; the escrow then finds no record and is refused (409 not_repair_device).
+    """
+    pending(t)
+    real_matches, checks, escrow = keys.matches, [], {}
+    body = json.dumps({"key_hex": THIRD_KEY_HEX, "replacement": True}).encode()
+
+    def send_escrow():
+        try:
+            service.escrow_key(t.new_id, REAL, body)
+            escrow["answer"] = 204
+        except RingError as e:
+            escrow["answer"] = (e.status, e.code)
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending:
+            checks.append(result)
+            if len(checks) == 2:  # the check made just before the record is cleared
+                escrow["thread"] = threading.Thread(target=send_escrow)
+                escrow["thread"].start()
+                escrow["thread"].join(timeout=3)  # done by now, unless the promotion holds the write lock
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, "matches", matches)
+        assert put_verified(t.old, NEW_SHA).status_code == 204
+    escrow["thread"].join()
+    assert checks == [True, True] and escrow["answer"] == (409, "not_repair_device")
+    assert reset_state() == NO_RESET
+    assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
+
+
 @pytest.mark.parametrize("check_only", [False, True])
 def test_the_pending_keys_public_fingerprint_with_a_wrong_tail_changes_nothing(t, check_only):
     """Only the full hash promotes: the 16 public characters plus a wrong tail never clear the record (R2-2)."""
@@ -682,6 +787,70 @@ def test_set_key_replace_keeps_the_pending_key(t):
         THIRD_SHA[:16], False, NEW_SHA[:16])
 
 
+def test_set_key_replace_with_the_pending_key_drops_it(t):
+    """Audit 1 F3: a pending key that becomes the current key has no purpose left; nothing then reads as pending."""
+    pending(t)
+    keys.replace(REAL, bytes.fromhex(NEW_KEY_HEX))
+    entry = json.loads(key_file(t.data_dir))["rings"][REAL]
+    assert entry["key_hex"] == NEW_KEY_HEX and "pending" not in entry
+    assert keys.summary(REAL).pending_fingerprint is None
+    assert "pending key" not in t.cli("status").out
+
+
+def test_a_file_whose_pending_key_is_its_current_key_shows_no_pending_key(t):
+    """Audit 1 F3: a file written before the fix may hold the current key as pending too; `ring status` must not say
+    the key is proven and, of the same fingerprint, that it is not."""
+    pending(t)
+    path = Path(t.data_dir) / keys.FILE_NAME
+    data = json.loads(path.read_text())
+    entry = data["rings"][REAL]
+    entry["pending"] = {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "device_id": t.new_id}
+    path.write_text(json.dumps(data))
+    assert keys.summary(REAL).pending_fingerprint is None
+    assert ring(t.new)["key"]["pending"] is None
+    assert [e["pending"] for e in keys.all_keys(REAL)] == [False]
+    out = t.cli("status").out
+    assert "pending key" not in out and f"fingerprint {KEY_FINGERPRINT};" in out and "proven on the ring" in out
+    assert put_verified(t.new, KEY_SHA256).status_code == 204  # the plain verification, never a promotion
+    assert reset_state()["reset_at_ms"] is not None
+
+
+@pytest.mark.parametrize("error, hint", [
+    (sqlite3.OperationalError("no such column: reset_at_ms"), True),
+    (sqlite3.DatabaseError("file is not a database"), False),
+])
+def test_a_database_the_server_has_not_upgraded_yet_names_the_restart(t, monkeypatch, error, hint):
+    """Audit 1 F1: before the restart that adds the new columns, the CLI says how to get there; only for that kind."""
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(service, "status", fail)
+    r = t.cli("status")
+    assert r.code == 1 and r.err.startswith(f"Error: The database could not be used ({type(error).__name__}).")
+    assert ("\nIf the server's code was just updated, restart it with deploy/update.sh.\n" in r.err) == hint
+
+
+def test_the_restart_hint_on_a_database_without_the_new_columns(t, monkeypatch, tmp_path):
+    """
+    The state audit 1 F1 found: new code on a database the running (old) server has not upgraded yet. A copy of the
+    database without one of the new columns stands in for it; the session's database keeps its schema.
+    """
+    old = tmp_path / "old.db"
+    src, dst = db.connect(), sqlite3.connect(old)
+    try:
+        src.backup(dst)
+        dst.execute("ALTER TABLE ring_device DROP COLUMN reset_at_ms")
+        dst.commit()
+    finally:
+        src.close()
+        dst.close()
+    monkeypatch.setattr(db, "connect", lambda: sqlite3.connect(old, timeout=db.BUSY_TIMEOUT_S, isolation_level=None))
+    for argv in (("status",), ("mark-reset", REAL, "--clear")):
+        r = t.cli(*argv)
+        assert r.code == 1 and "could not be used (OperationalError)" in r.err, r.err
+        assert "If the server's code was just updated, restart it with deploy/update.sh." in r.err
+
+
 def test_status_shows_the_permission_the_record_and_a_pending_key(t):
     allow(t, "old", "new")
     out = t.cli("status").out
@@ -697,6 +866,25 @@ def test_status_shows_the_permission_the_record_and_a_pending_key(t):
     assert "reset allowed" not in out
     assert t.cli("mark-reset", REAL, "--to", "new").code == 0
     assert "Ring reset reported by `cli ring mark-reset` at" in t.cli("status").out
+
+
+def test_status_says_when_the_permission_has_passed_and_when_it_has_expired(t):
+    """N3: past its 30 minutes the permission still takes a report for 24 h from issue; after that it has expired."""
+    from backend.src import cli
+    allow(t, "old", "new")
+    what = f"for old until {cli._when(NOW + 30 * MIN)}, then set up again on new"
+    for at, line in ((NOW + 30 * MIN - 1, what),
+                     (NOW + 30 * MIN, f"{what}; that time has passed, but a reset made by then can be reported until "
+                                      f"{cli._when(NOW + DAY)}"),
+                     (NOW + DAY - 1, f"{what}; that time has passed, but a reset made by then can be reported until "
+                                     f"{cli._when(NOW + DAY)}"),
+                     (NOW + DAY, f"expired, unused (it was {what})")):
+        t.clock.now = at
+        lines = [x for x in t.cli("status").out.splitlines() if x.startswith("  reset allowed ")]
+        assert lines == [f"  reset allowed   {line}"], at - NOW
+    assert_error(put_reset(t.old), 409, "reset_not_allowed")  # what the status calls expired, the server refuses
+    t.clock.now = NOW + DAY - 1
+    assert put_reset(t.old).status_code == 204  # and a moment earlier it took the report
 
 
 def test_the_ring_object_is_the_same_for_every_caller(t):

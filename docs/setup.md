@@ -399,6 +399,9 @@ the other lines say. Send the block, and only the block. Never send, paste or ph
 `cli ring show-key`: it is the ring's key in clear. The same by hand: "Test a restore" in
 [backup.md](backup.md).
 
+In this guide, `cli` is short for `backend/venv/bin/python -m backend.src.cli`, run on the Server from
+`~/Oura`: `cli ring status` is `backend/venv/bin/python -m backend.src.cli ring status`.
+
 Backups are done. Restoring onto the server is **not** part of setup:
 [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you are
 asked to after `deploy/update.sh` stopped with exit 3 (7.1).
@@ -1066,6 +1069,7 @@ Setup is done.
 ### 7.1 Server: updates (new)
 
 ```sh
+cd ~/Oura
 deploy/update.sh
 ```
 
@@ -1114,6 +1118,7 @@ Run both blocks in the same terminal, from the checkout. First, the way back, as
 records it (this changes nothing):
 
 ```sh
+cd ~/Oura
 OLD=$(sed -n 's/^deployed commit (the way back): \([0-9a-f]\{40,\}\)$/\1/p' .git/cracked-oura-update.stopped)
 echo "${OLD:-none known}"
 ```
@@ -1124,6 +1129,7 @@ echo "${OLD:-none known}"
 Then stop the service, record the way back, check it out and rebuild it:
 
 ```sh
+cd ~/Oura
 systemctl --user stop cracked-oura
 git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
@@ -1159,11 +1165,13 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
   the service at its end; don't start it earlier.
 - Otherwise, start it: `systemctl --user start cracked-oura`.
 
-Then run `deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are asked.
+Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
+asked.
 
 ### 7.2 Server: the doctor (new)
 
 ```sh
+cd ~/Oura
 deploy/doctor.sh
 ```
 
@@ -1189,7 +1197,8 @@ steps are not checked.
 - The app's Status tab and `cli ring status` warn when the last backup is more than 48 hours old.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
-- Take a backup right after any change to the ring setup: `deploy/backup-data.sh`.
+- Take a backup right after any change to the ring setup, on the Server: `cd ~/Oura &&
+  deploy/backup-data.sh`.
 - Only after the server's disk is lost, or when you are asked to after `deploy/update.sh` stopped with
   exit 3 (7.1): [disaster-restore.md](disaster-restore.md).
 

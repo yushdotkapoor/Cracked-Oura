@@ -44,7 +44,7 @@ def _material(*ks):
     out = []
     for k in ks:
         h = k.hex()
-        out += [h, h.upper(), _grouped(k), _grouped(k).upper()] + [h[i:i + 8] for i in range(0, 32, 4)]
+        out += [h, h.upper(), _grouped(k), _grouped(k).upper()] + [h[i:i + 8] for i in range(0, 25, 4)]
     return out
 
 

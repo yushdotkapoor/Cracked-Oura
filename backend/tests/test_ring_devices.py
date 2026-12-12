@@ -82,6 +82,32 @@ def test_invalid_names_are_refused_and_nothing_is_written(scratch, name):
     assert not _file(scratch).exists()
 
 
+def test_the_command_lines_name_is_reserved(env):
+    """N1: a device named "cli" would read as the command line in a reset record (`ring status`, reset_device)."""
+    from backend.src.ring import keys
+    assert devices.RESERVED_NAME == keys.CLI_DEVICE_ID == "cli"
+    for role, cert in (("scratch", None), ("live", CERT)):
+        env.set_role(role)
+        for with_dashboard in (False, True):
+            with pytest.raises(devices.DeviceError, match="'cli' is reserved"):
+                devices.create_device("cli", cert_sha1=CERT if with_dashboard else cert, with_dashboard=with_dashboard)
+            assert not _file(env).exists()
+    for name in ("cli2", "cli-phone", "my-cli", "clii"):
+        devices.create_device(name, cert_sha1=CERT)
+
+
+def test_a_device_already_named_cli_keeps_working(scratch):
+    """A file written before N1 may hold a device named "cli": it still loads, lists and revokes."""
+    device_id, token = devices.create_device("clx")
+    data = _read(scratch)
+    data["devices"][device_id]["name"] = "cli"
+    _file(scratch).write_text(json.dumps(data), encoding="utf-8")
+    assert [d["name"] for d in devices.list_devices()] == ["cli"]
+    assert devices.verify(token, None) == device_id
+    assert devices.revoke_device("cli") is True and devices.list_devices()[0]["revoked"]
+    assert devices.verify(token, None) is None
+
+
 def test_name_is_unique_among_all_devices_revoked_included(scratch):
     devices.create_device("phone")
     before = _file(scratch).read_bytes()

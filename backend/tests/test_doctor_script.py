@@ -387,8 +387,8 @@ CASES = [
      "finish setting it up on new-phone (Ring tab)"),
     ("ring-reset-marked-by-cli", None, {}, {"reset": ("cli", "new-phone")}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
      f"-m backend.src.cli ring mark-reset {SERIAL} --clear"),
-    ("ring-key-pending", None, {}, {"pending": "new-phone"}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
-     "finish setting it up on new-phone (Ring tab)"),
+    ("ring-key-pending-left-over", None, {}, {"pending": "new-phone", "offline": False}, {f"ring {SERIAL}"},
+     f"ring {SERIAL}", f"-m backend.src.cli ring confirm-key {SERIAL}"),  # the key decides; the left-over is a note
     ("ring-authorised-with-a-reset", None, {}, {"state": "authorised", "reset": ("cli", "new-phone")},
      {f"ring {SERIAL}"}, f"ring {SERIAL}", "finish setting it up on new-phone (Ring tab)"),
     ("no-ring-real-cli", None, {}, None, {"ring", "last upload"}, "ring", "-m backend.src.cli ring authorise <serial>"),
@@ -428,20 +428,160 @@ def test_each_item_not_done_says_why_and_what_comes_next(box, monkeypatch, chang
     (("old-phone", "new-phone"), None, "registered; in a re-pair: a reset is recorded, to be set up again on new-phone",
      "finish setting it up on new-phone (Ring tab); only if the record is wrong: (cd {repo} && "
      "backend/venv/bin/python -m backend.src.cli ring mark-reset " + SERIAL + " --clear)"),
-    (None, "new-phone", "registered; in a re-pair: a new key escrowed by new-phone is not proven on the ring yet",
-     "finish setting it up on new-phone (Ring tab)"),
+    (None, "new-phone", "registered; key: 2 of 2 copies confirmed, proven on the ring; a left-over pending key "
+     "(fingerprint fedcba9876543210) stays until the next re-pair replaces it", ""),
     (("cli", "new-phone"), "other-phone", "registered; in a re-pair: a reset is recorded, to be set up again on "
      "new-phone; a new key escrowed by other-phone is not proven on the ring yet",
      "finish setting it up on new-phone (Ring tab); only if the record is wrong: (cd {repo} && "
      "backend/venv/bin/python -m backend.src.cli ring mark-reset " + SERIAL + " --clear)"),
 ])
-def test_a_reset_record_or_a_pending_key_is_never_a_done_key(box, monkeypatch, reset, pending, reason, next_step):
-    """Amendment 29 section 7.1: while either stands the ring is in a re-pair; the key is not reported as fine."""
+def test_a_reset_record_is_never_a_done_key(box, monkeypatch, reset, pending, reason, next_step):
+    """
+    Amendment 29 section 7.1: while a reset record stands the ring is in a re-pair; the key is not reported as fine.
+    A pending key without one is a left-over (audit 1 F3): the key is judged as usual, with a note.
+    """
     rc, lines, output = box.run(_ring_status(monkeypatch, reset=reset, pending=pending))
     done, got_reason, got_next = lines[f"ring {SERIAL}"]
     assert (done, got_reason) == (next_step == "", reason), output
     assert got_next == next_step.replace("{repo}", shlex.quote(os.path.realpath(box.golden.tree))), output
     assert rc == (0 if done else 1) and lines[f"last upload {SERIAL}"][0], output
+
+
+CLEAR = "; only if the record is wrong: (cd {repo} && backend/venv/bin/python -m backend.src.cli ring mark-reset " \
+    + SERIAL + " --clear)"
+SOMEWHERE = "finish setting it up on the phone that `cli ring status` names (Ring tab)"
+
+
+@pytest.mark.parametrize("reset, pending, edit, reason, next_step", [
+    (("old-phone", "New.Phone"), None, None, "registered; in a re-pair: a reset is recorded", SOMEWHERE + CLEAR),
+    (("old-phone", "new-phone"), None, ("Ring reset reported by", "Reset noted from"),
+     "registered; in a re-pair: a reset is recorded, to be set up again on new-phone",
+     "finish setting it up on new-phone (Ring tab)" + CLEAR),
+    (("old-phone", "new-phone"), None, ("to be set up again on", "next phone:"),
+     "registered; in a re-pair: a reset is recorded", SOMEWHERE + CLEAR),
+    (("old-phone", "new-phone"), "new-phone", ("A new key escrowed by", "Escrowed by"),
+     "registered; in a re-pair: a reset is recorded, to be set up again on new-phone; a new key is not proven on the "
+     "ring yet", "finish setting it up on new-phone (Ring tab)" + CLEAR),
+    (("old-phone", "New.Phone"), "new-phone", None, "registered; in a re-pair: a reset is recorded; a new key escrowed "
+     "by new-phone is not proven on the ring yet", "finish setting it up on new-phone (Ring tab)" + CLEAR),
+], ids=["odd-repair-name", "reworded-start", "reworded-phone", "reworded-pending", "odd-repair-name-pending-parses"])
+def test_a_re_pair_line_that_does_not_parse_is_still_a_re_pair(
+        box, monkeypatch, reset, pending, edit, reason, next_step):
+    """N2: only the line's label decides; a sentence that drifts, or a name outside [a-z0-9-], never fails open."""
+    status = _ring_status(monkeypatch, reset=reset, pending=pending)
+    if edit:
+        assert edit[0] in status
+        status = status.replace(*edit)
+    rc, lines, output = box.run(status)
+    assert lines[f"ring {SERIAL}"] == (False, reason, next_step.replace(
+        "{repo}", shlex.quote(os.path.realpath(box.golden.tree)))), output
+    assert rc == 1
+
+
+LEFT_OVER = "; a left-over pending key{} stays until the next re-pair replaces it"
+FP = " (fingerprint fedcba9876543210)"
+
+
+@pytest.mark.parametrize("offline, edit, reason, next_step", [
+    (True, None, "registered; key: 2 of 2 copies confirmed, proven on the ring" + LEFT_OVER.format(FP), ""),
+    (False, None, "registered; the key's offline copy is not confirmed" + LEFT_OVER.format(FP),
+     "(cd {repo} && backend/venv/bin/python -m backend.src.cli ring confirm-key " + SERIAL + ")"),
+    (True, ("(fingerprint ", "(fp "), "registered; key: 2 of 2 copies confirmed, proven on the ring"
+     + LEFT_OVER.format(""), ""),
+    (True, ("A new key escrowed by New Phone", "Escrowed by someone"), "registered; key: 2 of 2 copies confirmed, "
+     "proven on the ring" + LEFT_OVER.format(FP), ""),
+], ids=["done-key", "offline-copy-not-confirmed", "reworded-fingerprint", "reworded-sentence"])
+def test_a_pending_key_without_a_reset_record_is_a_note(box, monkeypatch, offline, edit, reason, next_step):
+    """Audit 1 F3: no re-pair stands, so the key line decides as usual; the left-over pending key is only noted."""
+    status = _ring_status(monkeypatch, pending="New Phone", offline=offline)
+    if edit:
+        assert edit[0] in status
+        status = status.replace(*edit)
+    rc, lines, output = box.run(status)
+    assert lines[f"ring {SERIAL}"] == (next_step == "", reason, next_step.replace(
+        "{repo}", shlex.quote(os.path.realpath(box.golden.tree)))), output
+
+
+# Builds a real ring state in a box's data directory with the backend itself (audit 1 F3), for the real CLI.
+RING_STATE = r"""
+import json, sys, time
+from pathlib import Path
+from backend.src.ring import db, devices, keys, store
+serial, state = sys.argv[1:3]
+k0, k1 = bytes.fromhex("00112233445566778899aabbccddeeff"), bytes.fromhex("ffeeddccbbaa99887766554433221100")
+phone, _ = devices.create_device("phone", cert_sha1="ab" * 20)
+now = int(time.time() * 1000)
+
+
+def tx(fn, *args):
+    conn = db.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fn(conn, *args)
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+
+
+tx(store.authorise_ring, serial, now - 7_200_000)
+tx(store.register_ring, serial, {}, "UTC", now - 3_600_000)
+keys.escrow(serial, k0, phone)
+keys.mark_verified(serial, keys.key_sha256(k0), state != "left_over_offline_unconfirmed")
+tx(store.record_reset, serial, phone, phone, now)              # a reset reported, phone to set it up again
+keys.escrow_pending(serial, k1, phone)                         # its re-pair escrowed k1
+tx(store.clear_reset, serial)                                  # then `mark-reset --clear`: k1 is left over
+if state.startswith("set_key") or state.startswith("pending_equals"):
+    keys.replace(serial, k1)                                   # disaster-restore step 2 with k1, the newest key
+if state == "pending_equals_current_file":                     # a file written before the fix
+    path = Path(keys._path())
+    data = json.loads(path.read_text())
+    entry = data["rings"][serial]
+    entry["pending"] = {"key_hex": k1.hex(), "set_at": entry["set_at"], "device_id": phone}
+    path.write_text(json.dumps(data))
+"""
+K1_FP = "811407f10d6c0f49"
+
+
+@pytest.mark.parametrize("state, reason, next_step", [
+    ("pending_left_over", "registered; key: 2 of 2 copies confirmed, proven on the ring; a left-over pending key "
+     f"(fingerprint {K1_FP}) stays until the next re-pair replaces it", ""),
+    ("left_over_offline_unconfirmed", "registered; the key's offline copy is not confirmed; a left-over pending key "
+     f"(fingerprint {K1_FP}) stays until the next re-pair replaces it",
+     f"(cd {{repo}} && backend/venv/bin/python -m backend.src.cli ring confirm-key {SERIAL})"),
+    ("set_key_same_as_pending", "registered; the key's offline copy is not confirmed",
+     f"(cd {{repo}} && backend/venv/bin/python -m backend.src.cli ring confirm-key {SERIAL})"),
+    ("pending_equals_current_file", "registered; the key's offline copy is not confirmed",
+     f"(cd {{repo}} && backend/venv/bin/python -m backend.src.cli ring confirm-key {SERIAL})"),
+])
+def test_a_left_over_pending_key_with_the_real_cli(box, state, reason, next_step):
+    """
+    Audit 1 F3, with the real `cli ring status`: a pending key left over after `mark-reset --clear` is a note; set-key
+    --replace with that key drops it, and a file that still has it as the current key shows no pending key at all.
+    """
+    env = dict(os.environ, HOME=str(box.home), CRACKED_OURA_DATA_DIR=str(box.data), PYTHONDONTWRITEBYTECODE="1")
+    made = subprocess.run([sys.executable, "-c", RING_STATE, SERIAL, state], cwd=REPO, env=env, capture_output=True,
+                          text=True, timeout=120)
+    assert made.returncode == 0, made.stderr
+    status = subprocess.run([sys.executable, "-m", "backend.src.cli", "ring", "status"], cwd=REPO, env=env,
+                            check=True, capture_output=True, text=True, timeout=120).stdout
+    left_over = state in ("pending_left_over", "left_over_offline_unconfirmed")
+    assert ("  pending key " in status) == left_over, status
+    if not left_over:
+        assert f"  key             fingerprint {K1_FP};" in status, status
+    rc, lines, output = box.run(None)
+    assert lines[f"ring {SERIAL}"] == (next_step == "", reason, next_step.replace(
+        "{repo}", shlex.quote(os.path.realpath(box.golden.tree)))), output
+
+
+def test_a_reset_permission_alone_is_not_a_re_pair(box, monkeypatch):
+    """The "reset allowed" line shares the "reset" prefix; a permission is not a reset, so the key stays done."""
+    status = _ring_status(monkeypatch)
+    permission = "  reset allowed   for old-phone until 2026-12-12 10:00 UTC, then set up again on new-phone"
+    status = status.replace("\n\nDevice tokens:", f"\n{permission}\n\nDevice tokens:")
+    assert "  reset allowed   for old-phone" in status
+    rc, lines, output = box.run(status)
+    assert lines[f"ring {SERIAL}"] == (True, "registered; key: 2 of 2 copies confirmed, proven on the ring", ""), output
+    assert rc == 0, output
 
 
 # A made-up public key: never a real one, and never to be printed.
