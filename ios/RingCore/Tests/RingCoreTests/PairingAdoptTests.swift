@@ -150,6 +150,20 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.takeOverCutOffText.hasPrefix("Nothing was sent to the ring."))
     }
 
+    /// Review 7a11f2d5 finding 2: after an RA6 authentication with no result Abandon is refused, so Not done's
+    /// stop does not name it.
+    func testNotDoneAfterAnRA6WithNoResultDoesNotOfferAbandon() throws {
+        let w = world(entry: true)
+        w.ring.authMode = { _ in .silence }
+        guard case .stopped(.ra6, _) = w.run() else { return XCTFail("the first run did not stop at RA6") }
+        let open = try XCTUnwrap(w.wizard)
+        XCTAssertEqual(open.authNoResult, 1)
+        XCTAssertFalse(PairingFlow.abandonAllowed(open))
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffNoAbandonText))
+        XCTAssertFalse(PairingFlow.takeOverCutOffNoAbandonText.contains("Abandon this pairing"))
+    }
+
     /// Audit 1 item 6 (B-F5, mutant R32): RA5 stops when the app did not record the ring's identifier, after
     /// the keyed probe and before the nonce request or any authentication block; RA6 commits nothing.
     func testRA5StopsWhenTheAppDidNotRecordTheIdentifier() throws {

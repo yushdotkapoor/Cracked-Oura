@@ -1307,7 +1307,7 @@ quotes below leave it out.
 |---|---|---|
 | RA1 | "Checking your server.", then the server's last upload from this ring | nothing: RA3's page repeats it |
 | RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
-| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing**. Otherwise do what the page says (if a second Ring Sync icon is on this phone, delete that one, never the app you are using), then tap **Done** |
+| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Ring Sync icon is on this phone, delete that one, never the app you are using), then tap **Done** |
 | RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
 | RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
 | RA8 | "Reading the ring. …" | Keep the app open |

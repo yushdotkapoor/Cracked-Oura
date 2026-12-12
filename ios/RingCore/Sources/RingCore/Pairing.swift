@@ -227,6 +227,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. " + secondIconText + " Keep any other Oura ring out of range. Do not use Forget This Device."
     /// RA3's Not done: a stop before the ring is touched.
     static let takeOverCutOffText = "Nothing was sent to the ring. If another phone of yours still syncs this ring, tap Abandon this pairing and stop here. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
+    /// Not done once Abandon is refused (an RA6 with no result, `abandonAllowed`): the page offers no Abandon (review 7a11f2d5 finding 2).
+    static let takeOverCutOffNoAbandonText = "Nothing more was sent to the ring. If another phone of yours still syncs this ring, stop here and ask: this take-over can no longer be abandoned. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
     /// The only Ring Sync to delete is a second icon, never the app in use (audit 1 C-7, item 13).
     static let secondIconText = "If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
@@ -1570,7 +1572,10 @@ public final class PairingFlow: @unchecked Sendable {
     /// waits for Done, so it repeats RA1's last upload and the second-phone stop (audit 1 B-F1, A15: no RA1 tap).
     private func ra3(_ serial: String, _ info: RingInfo) async throws {
         try await show(.ra3, Self.lastUploadText(info.lastUpload) + " " + Self.takeOverIntroText + " " + Self.takeOverPrepareText)
-        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.ra3, Self.takeOverCutOffText) }
+        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else {
+            let abandonable = try current(at: .ra3).wizard.map(Self.abandonAllowed) ?? true
+            throw stop(.ra3, abandonable ? Self.takeOverCutOffText : Self.takeOverCutOffNoAbandonText)
+        }
     }
 
     /// RA4 to RA6 on one link (Rule LINK, §5.10). A failed connect by the entry's identifier sets `scan`, so
