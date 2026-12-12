@@ -1401,4 +1401,150 @@ final class DrainTailTests: XCTestCase {
                            "sealed again outside a replay; " + label)
         }
     }
+
+    // MARK: Ruling R10: a skip repeat that lacks a record past the marker
+
+    /// Ruling R10 (amended), the review's probe P8 (ReviewR5Tests.testP8AShortRepeatThatLacksARecordAboveTheMarker,
+    /// copied and adapted): the first read from S delivers the new records and a record 200 days ahead, skipped, so it
+    /// is made again. The repeat from S lacks one record X past the marker, with the far record again or not:
+    /// - "middle": X is the second new record; the repeat delivers the records after it.
+    /// - "last": X is the first read's last record, written just before it; three more are written between the reads,
+    ///   and the repeat delivers those, which the first read never had.
+    /// - "first": X is the first new record, so the cut keeps nothing new: FINAL, stopped short, and the next session
+    ///   reads X (no third fetch, so no repeat from S again).
+    /// The ACCEPT stops before the repeat's first record the first read did not deliver before X, so the cursor never
+    /// passes X and the session never ends caught up with X unread. Before R10, X was never read.
+    func testASkipRepeatThatLacksARecordPastTheMarkerStopsBeforeIt() {
+        for order in [SimRing.Order.filter, .storageOrder, .sorted] {
+            for variant in ["middle", "last", "first"] {
+                for farAgain in [true, false] {
+                    let label = "\(order), \(variant), far again \(farAgain)"
+                    let w = readOnceRing(order, add: 6, tail: 0)
+                    let ring = w.ring
+                    let top = w.ringState.cursorMs
+                    let first = ring.fetchStarts.count
+                    var lack: SimRing.Stored?
+                    ring.fetchMode = { [self] k, start in
+                        switch k - first {
+                        case 1:
+                            if variant == "last" { ring.add(1) }
+                            let recs = ring.selected(from: start)
+                            let new = recs.filter { $0.ringMs > top && $0.tag != 0x42 }
+                            lack = variant == "middle" ? new[1] : variant == "first" ? new[0] : recs.last!
+                            return answer(ring, recs + [farRecord(above: recs.last!)])
+                        case 2:
+                            if variant == "last" { ring.add(3) }
+                            let recs = ring.selected(from: start)
+                            let rest = recs.filter { $0.uid != lack!.uid }
+                            return answer(ring, farAgain ? rest + [farRecord(above: recs.last!)] : rest)
+                        default: return .normal
+                        }
+                    }
+                    XCTAssertEqual(w.session(), .ok, label)
+                    let x = lack!
+                    XCTAssertEqual(ring.fetchStarts[first], ring.fetchStarts[first + 1], "the repeat; " + label)
+                    XCTAssertEqual(w.log.count(containing: "fetch: stopping before a record the first read did not deliver before one the repeat lacks"),
+                                   1, label)
+                    w.upload()
+                    let xRead = !w.neverUploaded.contains { $0.uid == x.uid }
+                    XCTAssertFalse(w.lastEnd == .caughtUp && !xRead, "caught up with X unread; " + label)
+                    if variant == "first" {
+                        XCTAssertEqual(ring.fetchStarts.count - first, 2, "FINAL after the cut; " + label)
+                        XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+                        XCTAssertEqual(w.ringState.cursorMs, top, label)
+                        XCTAssertFalse(xRead, label)
+                    } else {
+                        XCTAssertLessThanOrEqual(ring.fetchStarts[first + 2], x.ringMs, "the next fetch reads X; " + label)
+                        XCTAssertEqual(w.lastEnd, .caughtUp, label)
+                        XCTAssertTrue(xRead, label)
+                    }
+                    nextSessionReadsEverything(w, label)
+                }
+            }
+        }
+    }
+
+    // MARK: Review round 5: probes P9 and P10, guards no test pinned
+
+    /// The review's probe P9 (ReviewR5bTests.testP9ARepeatThatContradictsTheFirstReadsCapIsNoTop, copied and adapted):
+    /// R8' (c) is set at EVAL, also by a skip first read, which returns at once. Session 2's first read brings the
+    /// records up to the marker and a record 200 days ahead, and says bytes are left, though 30 records lie above the
+    /// marker. The repeat brings the same records (so it is not `short`) and says none are left. Nothing new after a
+    /// cap no fetch answered is no top, so none of FRESH's rules run, and the own 0x42 lies above. No restart rebase, no
+    /// `own_clock_missed`, and stopped short; the next session reads it all.
+    func testARepeatThatContradictsTheFirstReadsCapIsNoTop() {
+        for order in [SimRing.Order.filter, .storageOrder, .sorted] {
+            let label = "\(order)"
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.order = order
+            ring.add(20)
+            XCTAssertEqual(w.session(), .ok, label)
+            w.upload()
+            w.setRing { $0.fetchBackMs = 1000 }
+            w.pass(hour)
+            let m = w.ringState.marker!
+            let first = ring.fetchStarts.count
+            ring.fetchMode = { [self] k, start in
+                guard k - first <= 2 else { return .normal }
+                if k - first == 1 { ring.add(30) }
+                let upTo = ring.selected(from: start).filter { $0.ringMs <= m.ringMs }
+                return answer(ring, upTo + [farRecord(above: upTo.last!)], left: k - first == 1 ? 448 : 0)
+            }
+            XCTAssertEqual(w.session(), .ok, label)
+            XCTAssertEqual(ring.fetchStarts.count - first, 2, label)
+            XCTAssertEqual(w.log.count(containing: "fetching again"), 1, label)
+            XCTAssertEqual(w.log.count(containing: "rebase"), 0, label)
+            XCTAssertFalse(w.ringState.ownClockMissed, label)
+            XCTAssertEqual(w.lastEnd, .stoppedShort, label)
+            nextSessionReadsEverything(w, label)
+        }
+    }
+
+    /// The review's probe P10 (ReviewR5bTests.testP10ARollbackOfAShortRepeatKeepsUnreachableSuspected, adapted to R10):
+    /// on a ring with `unreachable_suspected` set, session 2's first read brings the new records (the own 0x42 among
+    /// them, two records written after it) and a record 200 days ahead. The repeat lacks the first read's last record,
+    /// so it is `short`; no record follows it, so R10 does not cut. It is accepted with the own 0x42 before its last
+    /// record. A spurious ff follows, and the confirming fetch omits the repeat's last record, so the repeat's ACCEPT is
+    /// rolled back to the state it held without that record. The repeat learned nothing (R8' addendum 3), so the
+    /// rollback does not clear `unreachable_suspected` on the strength of its own 0x42.
+    func testARollbackOfAShortRepeatKeepsUnreachableSuspected() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.add(20)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000; $0.unreachableSuspected = true }
+        w.pass(hour)
+        ring.add(4)
+        let first = ring.fetchStarts.count
+        var lack: UInt32 = 0
+        var lastOfRepeat: UInt32 = 0
+        var ownBeforeLast = false
+        ring.fetchMode = { [self] k, start in
+            switch k - first {
+            case 1:
+                ring.add(2)
+                let recs = ring.selected(from: start)
+                lack = recs.last!.uid
+                return answer(ring, recs + [farRecord(above: recs.last!)])
+            case 2:
+                let recs = ring.selected(from: start).filter { $0.uid != lack }
+                lastOfRepeat = recs.last!.uid
+                ownBeforeLast = recs.dropLast().contains { $0.tag == 0x42 }
+                return answer(ring, recs)
+            case 3: return .ff
+            case 4:
+                XCTAssertEqual(start, ring.fetchStarts[first + 1], "the confirming fetch, from the repeat's start")
+                return answer(ring, ring.selected(from: start).filter { $0.uid != lastOfRepeat })
+            default: return .normal
+            }
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertTrue(ownBeforeLast)
+        XCTAssertEqual(w.log.count(containing: "fetching again"), 1)
+        XCTAssertEqual(w.log.count(containing: "stopping before a record the first read did not deliver"), 0, "no R10 cut")
+        XCTAssertEqual(w.log.count(containing: "ff at the top: the marker's record was not delivered again"), 1)
+        XCTAssertTrue(w.ringState.unreachableSuspected, "the rollback learned unreachable_suspected = false from a short repeat")
+    }
 }

@@ -264,10 +264,12 @@ public final class DrainEngine: @unchecked Sendable {
         /// How FINAL ended the session.
         var end = SessionEnd.caughtUp
         var firstFetchStart: UInt64?
-        /// The latest fetch start that skipped records, the records it skipped and those it delivered: the ACCEPT of a
-        /// repeat at that start stops before a record only the repeat skips (WP-D round 3), and a repeat that lacks a
-        /// delivered one is no top (WP-D2 ruling R8' (b)). An earlier start is forgotten.
-        var skipRepeat: (start: UInt64, skipped: Set<RecordKey>, delivered: Set<RecordKey>)?
+        /// The latest fetch start that skipped records, the records it skipped, and those it delivered (as a set, and in
+        /// its order): the ACCEPT of a repeat at that start stops before a record only the repeat skips (WP-D round 3); a
+        /// repeat that lacks a delivered one is no top (WP-D2 ruling R8' (b)), and if it lacks one past the marker, it
+        /// stops before its first record the first read did not deliver before that one (R10). An earlier start is
+        /// forgotten.
+        var skipRepeat: (start: UInt64, skipped: Set<RecordKey>, delivered: Set<RecordKey>, records: [RingRecord])?
         /// A fetch of this session said bytes were left and none since brought anything new (ruling R8' (c)).
         var capPending = false
         /// The fetch in EVAL is a skip repeat that contradicts the first read whatever it brings (ruling R8' (b)), or
@@ -717,9 +719,28 @@ public final class DrainEngine: @unchecked Sendable {
                 }
             } else if !skipped.isSubset(of: leftOut) {   // R4: what both reads of a repeat skipped needs no third
                 if let yield = yieldPoint(s) { return yield }
-                s.skipRepeat = (start, skipped, Set(parse.records.map(RecordKey.init)))
+                s.skipRepeat = (start, skipped, Set(parse.records.map(RecordKey.init)), parse.records)
                 deps.log.note("drain", "fetch: \(parse.skipped.count) more than 180 days above the records before; fetching again")
                 return .fetch
+            }
+        }
+        // WP-D2 ruling R10 (amended): a repeat that lacks a record X its first read delivered past the marker, and this
+        // session has not accepted (R8' (b)), stops before its first record the first read did not deliver before X:
+        // one placed after X, or one written between the reads. So the cursor never passes X. A record before the
+        // marker is a replay the ACCEPT would not take (drain-6): no cut for it. A cut is no top. The next fetch starts
+        // above S (the cursor moved), or FINAL ends the session (nothing new kept), so no repeat from S recurs, and the
+        // pass limit bounds the rest.
+        if !damaged, short, let first = s.skipRepeat {
+            let keys = Set(parse.records.map(RecordKey.init))
+            let order = first.records.map(RecordKey.init)
+            let past = s.ring.marker.flatMap { position(of: $0, in: first.records) }.map { $0 + 1 } ?? 0   // all, if none
+            if let x = order[past...].firstIndex(where: { !keys.contains($0) && !s.accepted.contains($0) }) {
+                let before = Set(order[..<x])
+                if let i = parse.records.firstIndex(where: { !before.contains(RecordKey($0)) }), i < keep {
+                    keep = i
+                    cut = true
+                    deps.log.note("drain", "fetch: stopping before a record the first read did not deliver before one the repeat lacks")
+                }
             }
         }
         if damaged {

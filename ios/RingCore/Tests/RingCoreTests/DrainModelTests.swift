@@ -36,7 +36,9 @@
 // as if the ring had learned it (the confirming fetch needs it; few model rings learn it), and lowers it back after:
 // a raise that outlived its session opened the route of the carried item B (seed 1573: a re-read from 0 at
 // `fetch_back_ms` 100 crawls to the pass limit). The far kind: fetch n brings a record 200 days ahead (skipped, so
-// made again), and the repeat answers only up to the marker. WP5B_REPORT_SHORT=1 prints each session it was set for;
+// made again), and the repeat answers only up to the marker, or (half of them, WP-D2 ruling R10) lacks one record past
+// the marker: a middle one, with a later one after it, or the first read's last one while the ring writes 1-3 more
+// between the reads. WP5B_REPORT_SHORT=1 prints each session it was set for;
 // WP5B_REPORT_ENDS=1 prints how each seed's sessions ended.
 
 import XCTest
@@ -164,7 +166,7 @@ final class DrainModelTests: XCTestCase {
             }
             // The short-answer fault (WP5B_SHORT=1; see the top). It answers no fetch it cannot tell from the truth: the
             // ff kind's ff needs a marker and `fetch_back_ms` 1000 (below it an ff widens the window: the stock ff fault's
-            // class), and only an answer that holds the marker is cut, at it.
+            // class), and only an answer that holds the marker is cut, at it, or (R10) lacks one record past it.
             var cut = false
             var backBefore: UInt64?
             if shortFault, fault == "none", short.chance(25) {
@@ -172,13 +174,21 @@ final class DrainModelTests: XCTestCase {
                 let burst = short.int(0 ... 40)
                 let far = short.chance(50)
                 let result: UInt8 = !far && short.chance(30) ? 0xff : 0x00
-                fault = "short: fetch \(n - fetchesSoFar): \(far ? "a far record, then a short repeat" : "ff, then a short confirming answer, result \(result)"), \(burst) written"
+                let omit = far && short.chance(50)   // R10: the repeat lacks a record past the marker instead
+                let last = omit && short.chance(50)   // the first read's last one, and more written between the reads
+                let pick = omit && !last ? short.int(0 ... 999) : 0
+                let between = last ? short.int(1 ... 3) : 0
+                let kind = last ? "a far record, then a repeat without the last record, \(between) written between"
+                    : omit ? "a far record, then a repeat without a middle record" : far ? "a far record, then a short repeat"
+                    : "ff, then a short confirming answer, result \(result)"
+                fault = "short: fetch \(n - fetchesSoFar): \(kind), \(burst) written"
                 if !far {
                     backBefore = w.ringState.fetchBackMs
                     w.setRing { $0.fetchBackMs = 1000 }
                 }
                 var held: Marker?
                 var heldStart: UInt64?
+                var firstLast: SimRing.Stored?
                 ring.fetchMode = { k, start in
                     func answer(_ recs: [SimRing.Stored]) -> SimRing.FetchMode {
                         let c = recs.count
@@ -190,14 +200,31 @@ final class DrainModelTests: XCTestCase {
                         ring.add(burst)
                         if !far { return held != nil && w.ringState.fetchBackMs >= 1000 ? .ff : .normal }
                         let recs = ring.selected(from: start)
-                        guard held != nil, let last = recs.last else { return .normal }
-                        let record = SimRing.Stored(ringMs: last.ringMs + 200 * 86_400_000, tag: 0x60, uid: 0x7fff_0001,
+                        guard held != nil, let lastRecord = recs.last else { return .normal }
+                        firstLast = lastRecord
+                        let record = SimRing.Stored(ringMs: lastRecord.ringMs + 200 * 86_400_000, tag: 0x60, uid: 0x7fff_0001,
                                                     body: [0xdd] + littleEndianBytes(UInt64(0x7fff_0001), count: 4))
                         return answer(recs + [record])
                     }
                     if k == n + 1, start == heldStart, let m = held {
+                        if last { ring.add(between) }
                         let recs = ring.selected(from: start)
                         if let i = recs.firstIndex(where: { $0.tag == m.tag && $0.ringMs == m.ringMs }) {
+                            if last {
+                                guard let x = firstLast, let j = recs.firstIndex(of: x), j > i else { return .normal }
+                                cut = true
+                                var rest = recs
+                                rest.remove(at: j)
+                                return answer(rest)
+                            }
+                            if omit {
+                                let middle = recs.count - i - 2   // past the marker, with a later record after it
+                                guard middle > 0 else { return .normal }
+                                cut = true
+                                var rest = recs
+                                rest.remove(at: i + 1 + pick % middle)
+                                return answer(rest)
+                            }
                             cut = true
                             return answer(Array(recs[...i]))
                         }
