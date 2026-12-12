@@ -184,7 +184,8 @@ public final class StateStore: @unchecked Sendable {
     /// - reject(code): the file moves to `Outbox/rejected/` and the entry is removed; the third rejection in a
     ///   row sets `upload_pause` with that code;
     /// - pauseUploads(code), stopAuth(code): the file stays; `upload_pause` is set with the code; for
-    ///   `ring_not_registered` the ring's `registration_pending` is set too, so that it is registered again;
+    ///   `ring_not_registered` the ring's `registration_pending` and `verification_pending` are set too, so that
+    ///   it is registered again and its key proven again (amendment 29 §6.2);
     /// - retryAfter(seconds): the file stays; the next try waits that long, clamped to 1 to 3,600 seconds;
     /// - backoff, showBug: the file stays; the next try waits 1, 5, 15, 60 minutes, then 6 hours.
     /// An unknown batch id changes nothing. A file is never removed except on `done`.
@@ -227,7 +228,12 @@ public final class StateStore: @unchecked Sendable {
                 if state.uploadPause == nil { state.uploadPause = Pause(reason: code, atMs: nowMs) }
                 // The server no longer knows the registration (restored from an older archive): register
                 // again, as R15's retry does (ios-core-state-3).
-                if code == "ring_not_registered" { state.rings[entry.serial]?.registrationPending = true }
+                // Amendment 29 §6.2 (data:D4): the restored server may hold the key unverified; the phone's key is
+                // the one the ring accepts, so it proves it again.
+                if code == "ring_not_registered" {
+                    state.rings[entry.serial]?.registrationPending = true
+                    state.rings[entry.serial]?.verificationPending = true
+                }
             case .retryAfter(let seconds):
                 state.outbox[index].attempts = Self.bumped(entry.attempts)
                 state.outbox[index].nextTryMs = saturatingAdd(nowMs, Self.retryAfterMs(seconds))
@@ -318,6 +324,18 @@ public final class StateStore: @unchecked Sendable {
             if let shown, state.syncLatch != shown { throw GuardError.notAllowed }
             state.syncLatch = nil
             for serial in state.rings.keys { state.rings[serial]!.authFailStreak = 0 }
+        }
+    }
+
+    /// Amendment 29 §6.2: each ring entry takes the cutover of the server's ring object for its serial while
+    /// that ring is "registered" and the value is not null; a null never overwrites it (the restore case).
+    /// Writes only when an entry changes.
+    public func noteCutovers(_ rings: [RingInfo]) throws {
+        try change { state in
+            for ring in rings where ring.state == "registered" {
+                guard let cutover = ring.cutoverUtcMs, state.rings[ring.serial] != nil else { continue }
+                state.rings[ring.serial]!.cutoverUtcMs = cutover
+            }
         }
     }
 

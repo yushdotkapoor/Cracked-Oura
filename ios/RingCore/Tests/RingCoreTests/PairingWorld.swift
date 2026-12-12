@@ -118,6 +118,15 @@ final class WizRing: RingTransport, @unchecked Sendable {
     private(set) var firstBlockSeen: Bool?
     /// Reads the store's `install_sent_before`; set by the world.
     var flagSetNow: () -> Bool = { false }
+    /// Amendment 29 §5.8: for each authentication block, the transport's tag that wrote it, and whether on that
+    /// link the serial read was answered with this ring's serial, the probe answered "keyed", and the server
+    /// had confirmed a key's full hash (`keyCheckedNow`, set by the world).
+    private(set) var authWrites: [(tag: String?, serialMatched: Bool, keyedProbe: Bool, keyChecked: Bool)] = []
+    var keyCheckedNow: () -> Bool = { false }
+    /// The tag of the transport whose write is in flight (set by `Tagged`).
+    var writerTag: String?
+    private var linkSerialMatched = false
+    private var linkKeyedProbe = false
     /// A write for which this is true never returns, and its bytes are neither recorded nor answered.
     var hangBeforeWrite: ([UInt8]) -> Bool = { _ in false }
     private(set) var hungAtWrite = false
@@ -196,13 +205,18 @@ final class WizRing: RingTransport, @unchecked Sendable {
     }
 
     func write(_ bytes: [UInt8]) async throws {
+        let tag = writerTag   // read before any wait: another transport may write meanwhile
+        writerTag = nil
         if hangBeforeWrite(bytes) {
             hungAtWrite = true
             await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }   // never resumed: the app is killed here
         }
         let hold = writeHoldMs(writes.count + 1)
         if hold > 0 { await after(hold) }
-        if firstBlockSeen == nil, bytes.count == 19, bytes.starts(with: [0x2f, 0x11, 0x2d]) { firstBlockSeen = flagSetNow() }
+        if bytes.count == 19, bytes.starts(with: [0x2f, 0x11, 0x2d]) {
+            if firstBlockSeen == nil { firstBlockSeen = flagSetNow() }
+            authWrites.append((tag, connected && linkSerialMatched, connected && linkKeyedProbe, keyCheckedNow()))
+        }
         writes.append(bytes)
         trace.add("\(name) write \(Self.hex(Array(bytes.prefix(3))))")
         onWrite?(bytes)
@@ -233,6 +247,8 @@ final class WizRing: RingTransport, @unchecked Sendable {
         self.continuation = continuation
         connected = true
         authenticated = false
+        linkSerialMatched = false
+        linkKeyedProbe = false
         consumersPerConnection.append(0)
         trace.add("\(name) connected")
         if let ms = dropAfterOpen(connections) {
@@ -282,6 +298,7 @@ final class WizRing: RingTransport, @unchecked Sendable {
                 deliver([[0x09, 0x12, 2, 0, 0, 3, 4, 3, 1, 0, 1, 1, 2, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]])
             }
         } else if b == [0x18, 0x03, 0x08, 0x00, 0x10] {
+            linkSerialMatched = reportedSerial == nil || reportedSerial == serial
             deliver([Self.productText(reportedSerial ?? serial)])
         } else if b == [0x18, 0x03, 0x18, 0x00, 0x10] {
             deliver([Self.productText(hardwareId)])
@@ -290,7 +307,9 @@ final class WizRing: RingTransport, @unchecked Sendable {
                 answer(batteryAfterAuth)
             } else {
                 probes += 1
-                answer(probeAnswer(probes) ?? (key == nil ? resetProbe : keyedProbe))
+                let probe = probeAnswer(probes) ?? (key == nil ? resetProbe : keyedProbe)
+                if case .status(let x) = probe, x == 0x01 || x == 0x03 { linkKeyedProbe = true }
+                answer(probe)
             }
         } else if b == [0x2f, 0x01, 0x2b] {
             nonceRequests += 1
@@ -430,6 +449,7 @@ final class Tagged: RingTransport, @unchecked Sendable {
 
     func write(_ bytes: [UInt8]) async throws {
         note("write")
+        base.writerTag = tag
         try await base.write(bytes)
     }
 
@@ -463,6 +483,10 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
     private(set) var calls: [String] = []
     private(set) var registrations: [(tz: String, utcOffsetSeconds: Int, hardwareId: String?, firmware: String?, bootloader: String?, api: String?)] = []
     private(set) var verified: [(keySha256: String, offline: Bool)] = []
+    /// The hashes `check_only` answered 204 for (amendment 29 §5.6).
+    private(set) var checks: [String] = []
+    /// The `start_hint_ms` of each registration.
+    private(set) var hints: [UInt64?] = []
 
     var clock: SimClock {
         get { lock.withLock { _clock } }
@@ -517,23 +541,29 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
         holdKey(bytes, serial: serial)
     }
 
-    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws {
-        try await enter("markKeyVerified")
+    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws {
+        try await enter(checkOnly ? "checkKey" : "markKeyVerified")
         guard let hex = keyHex[serial], KeyHash.sha256Hex(key: PairingFlow.parseKey(hex)!, digest: digest) == keySha256 else {
             throw ServerError(status: 409, code: "key_mismatch", retryAfter: nil)
+        }
+        if checkOnly {
+            checks.append(keySha256)
+            trace.add("server key checked")
+            return
         }
         verified.append((keySha256, offlineCopyConfirmed))
         rings[serial]?.keyVerified = true
     }
 
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
         try await enter("register")
         guard var ring = rings[serial] else { throw ServerError(status: 403, code: "ring_not_authorised", retryAfter: nil) }
         if rings.values.contains(where: { $0.serial != serial && $0.state == "registered" }) {
             throw ServerError(status: 409, code: "another_ring_active", retryAfter: nil)
         }
         registrations.append((tz, utcOffsetSeconds, hardwareId, firmware, bootloader, api))
+        hints.append(startHintMs)
         if ring.cutoverUtcMs == nil { ring.cutoverUtcMs = clock.nowMs() }
         ring.state = "registered"
         rings[serial] = ring
@@ -642,7 +672,10 @@ final class ScriptedOwner: OwnerPrompt, @unchecked Sendable {
 final class PairingWorld: @unchecked Sendable {   // every task runs on the test thread
     static let start: UInt64 = 1_800_000_000_000
     let serial = "RING0001"
-    let peripheralId = "PERIPHERAL-1"
+    /// The identifier the app records at R5 or RA5 (a test may change it: a new bond's identifier).
+    var peripheralId = "PERIPHERAL-1"
+    /// `run`, `start` and `crash` run a take-over (amendment 29 §5), and the oracle is part adopt's (§5.8).
+    var takeOver = false
     /// Given to the flow of each launch: set before `relaunch()` (or `crash`) for the next process's flow.
     var keyedProbeReply: KeyedProbeReply
     private(set) var sim: Sim
@@ -695,11 +728,12 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
                            log: log, gate: gate, keyedProbeReply: keyedProbeReply, onAppExecutor: onAppExecutor)
         owner.clock = sim.clock
         owner.onShow = { [unowned self] step in
-            if step == .r5, appRecordsPeripheral {
+            if step == .r5 || step == .ra5, appRecordsPeripheral {
                 try! store.update { $0.wizard?.peripheralId = self.peripheralId }
             }
         }
         ring.flagSetNow = { [unowned self] in self.wizard?.installSentBefore == true }
+        ring.keyCheckedNow = { [unowned self] in !self.server.checks.isEmpty }
         owner.flagNow = ring.flagSetNow
     }
 
@@ -764,8 +798,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// Runs `flow.run` to its end and checks what must hold after every run.
     @discardableResult
     func run(file: StaticString = #filePath, line: UInt = #line) -> PairingOutcome {
-        let flow = self.flow, serial = self.serial
-        guard let outcome = sim.run({ await flow.run(serial: serial) }) else {
+        let flow = self.flow, serial = self.serial, takeOver = self.takeOver
+        guard let outcome = sim.run({ await flow.run(serial: serial, takeOver: takeOver) }) else {
             XCTFail("run never ended", file: file, line: line)
             return .stopped(at: .p1, reason: "deadlock")
         }
@@ -814,9 +848,9 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
 
     /// Starts `flow.run` without waiting for it; `advance(until:)` drives it.
     func start() -> ResultBox<PairingOutcome> {
-        let flow = self.flow, serial = self.serial
+        let flow = self.flow, serial = self.serial, takeOver = self.takeOver
         let box = ResultBox<PairingOutcome>()
-        sim.spawn { box.set(await flow.run(serial: serial)) }
+        sim.spawn { box.set(await flow.run(serial: serial, takeOver: takeOver)) }
         return box
     }
 
@@ -856,7 +890,19 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     }
 
     /// No frame derived from the key (the authentication block) is written before the first install frame.
+    /// In a take-over (amendment 29 §5.8, rule RA-0): no install or bundling frame at all, and each of the
+    /// wizard's authentication blocks follows, on its link, the serial match and a "keyed" probe, and the
+    /// server's confirmation of the key's full hash.
     func assertNoKeyFrameBeforeInstall(file: StaticString = #filePath, line: UInt = #line) {
+        if takeOver {
+            XCTAssertFalse(ring.writes.contains { $0.first == 0x24 || $0.starts(with: [0x2f, 0x02, 0x03]) },
+                           "an install or bundling frame in a take-over", file: file, line: line)
+            for block in ring.authWrites where block.tag == "wizard" {
+                XCTAssertTrue(block.serialMatched && block.keyedProbe && block.keyChecked,
+                              "an authentication block before RA-0's three checks: \(block)", file: file, line: line)
+            }
+            return
+        }
         // v3:1602 as amendment 28 §7.6 reads it: no frame derived from the key before the install frame or its
         // "sent" persist (which sets install_sent_before).
         guard let auth = ring.firstWrite([0x2f, 0x11, 0x2d], count: 19), ring.firstBlockSeen != true else { return }

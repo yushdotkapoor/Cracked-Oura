@@ -412,12 +412,13 @@ Read this before the first install. The first install fixes the team and the bun
 > [!CAUTION]
 > **After the switch-over (reset day, once this app has put its key on the ring), the app's data
 > cannot be rebuilt yet.** The ring's entry, its sync position and its key live only in the app's data
-> and Keychain on this iPhone. If they are lost, the app cannot sync this ring again: **Start** stops
-> at its first step with "This ring is registered on your server, not authorised for a new pairing.",
-> while the ring's memory fills up and overwrites its oldest data. A way to take the ring over again is
-> planned (WP-R), but it does not exist yet.
+> and Keychain on this iPhone. If they are lost, the app cannot sync this ring again by itself: **Start**
+> stops at its first step with "This ring is already set up and registered on your server. If this
+> phone synced it before and lost its data, use Take over.", while the ring's memory fills up and
+> overwrites its oldest data. **Take over** (8.4) is built for that, but it has not yet passed on a
+> phone, so it is no safety net yet.
 >
-> Until it does, **never**:
+> Until these docs lift an item, **never**:
 >
 > - **delete the app** from the iPhone (and so never reinstall it);
 > - **change the team or the bundle id** in `ios/Local.xcconfig`. Both are fixed from the first
@@ -1039,8 +1040,8 @@ From here on the archives hold the ring's key and its registration.
 
 ### 6.11 From now on, never
 
-Until the app can take the ring over again (WP-R), every rule of "Keep the app, its team and its
-bundle id" (step 4) holds. **Never:**
+Until these docs lift an item (Take over, 8.4, must first pass on this phone), every rule of "Keep the
+app, its team and its bundle id" (step 4) holds. **Never:**
 
 - delete the app from the iPhone, or reinstall it;
 - change the team or the bundle id in `ios/Local.xcconfig`;
@@ -1282,3 +1283,33 @@ Stop and ask before you start: this guide has not been run for a second ring yet
 `cli ring end-ownership` for the old ring with the time it stopped (this cannot be undone, so never for
 a ring that still syncs), then 6.1 with the new ring's serial, and the wizard of step 6 with every
 item of the STOP box.
+
+### 8.4 iPhone: take the ring over (only when these docs say so)
+
+Take over lets this app sync a ring that already holds its key, without resetting the ring: after a
+server restore ([disaster-restore.md](disaster-restore.md)), or, once these docs lift never-list item 1,
+after the app lost its data. It never puts a key on the ring. Never use it to test, and never on
+another phone while one still syncs the ring.
+
+Before you start: the server is reachable and `cli ring status` shows `Ring <SERIAL>: registered` with
+its key fingerprint; your written key is at hand; no other Oura ring is near; the Oura app has no
+Bluetooth access and is closed in the app switcher.
+
+On the **Ring** tab, type the ring's serial in "Ring serial" and tap **Take over**. If this phone
+already syncs the ring, it asks first: tap **Take over** only for a repair the docs name, else
+**Cancel**.
+
+| step | the page shows | you do |
+|---|---|---|
+| RA1 | "Checking your server.", then the server's last upload from this ring | If another phone of yours still syncs this ring, stop here. Otherwise go on |
+| RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
+| RA3 | "Put the ring on its charger next to this phone. …", then a question whether the Oura app is cut off | Do what the page says, then tap **Yes** |
+| RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
+| RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
+| RA8 | "Reading the ring. …" | Keep the app open |
+| RA9 | "This phone now syncs the ring. …" | Tap **Done**, then take a backup (7.3) |
+
+If it stops, read the page: it says what happened and what to do, and **Retry** goes on from there.
+Never use **Forget This Device** and never reset the ring to get past a stop. A stop that says the ring
+refused this phone lists the steps to take; follow them in order and stop and ask before anything they
+do not name.

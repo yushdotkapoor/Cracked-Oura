@@ -209,7 +209,7 @@ final class UIAppScreensTests: XCTestCase {
 
     /// WP-P review, fix 1: R5's "no" clears the wizard's identifier. The next flow scans, and when the scan
     /// finds the same ring its transport becomes the ring's (before: `ringHasTransport` on every Retry, as the
-    /// earlier flow's idle link kept the old transport). A link with a pending connect is never let go.
+    /// earlier flow's idle link kept the old transport). Amendment 29 §5.10: a pending connect is cancelled too.
     func testAfterTheIdentifierIsClearedTheScanFindsTheSameRingAgain() async throws {
         let w = try World()
         let ring = BackgroundLinksTests.ringA
@@ -240,12 +240,12 @@ final class UIAppScreensTests: XCTestCase {
                       "one transport for the ring")
         await transport.disconnect()
 
-        // A pending connect keeps its link: a flow made meanwhile does not drop it.
+        // Amendment 29 §5.10 item 3: a flow with no identifier releases the ring first, so its scan can adopt the
+        // ring: `releaseRing` cancels a pending connect (before: `dropIdle` alone kept it).
         w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB)
         XCTAssertEqual(w.services.links.pending, ["RING0002"])
         _ = AppScreens.flow(serial: "RING0002", services: w.services, owner: w.screens.prompt)
-        XCTAssertEqual(w.services.links.pending, ["RING0002"])
-        w.services.links.cancel(serial: "RING0002")
+        XCTAssertEqual(w.services.links.pending, [])
     }
 
     /// With no credentials, a server call fails as one with no answer; the status screen says so.

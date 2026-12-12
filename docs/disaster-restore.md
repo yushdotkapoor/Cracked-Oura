@@ -106,14 +106,27 @@ survived, copy it back before anything else: `cp -a "$DATA.old-<date>/pki" "$DAT
 there is no way around a new CA: `oura-access.sh init`, a new key for every device (`add-device`), and a
 new pairing bundle for the ring app (`add-app` under a new name), imported on the app's Server tab.
 
-**Ring data newer than the archive is lost.** The phone deletes each batch as soon as the server has
-answered 200 for it. So the batches the server stored after the archive was made are in neither the
-archive nor the phone, and the restored server never sees them. Only the ring may still hold those
-records, and the app cannot fetch them again: it keeps its own place in the ring's history and only
-moves forward. A way for the app to resume from what the server has (re-adopting the ring, planned as
-WP-R) does not exist yet. Count the records between the archive's time and the loss as gone, and
-restore the newest archive you have. If the phone changed time zone during the lost stretch, later
-readings may show in the old zone's local time until the phone's next zone change.
+**Ring data newer than the archive.** The phone deletes each batch as soon as the server has answered
+200 for it. So the batches the server stored after the archive was made are in neither the archive nor
+the phone. Only the ring may still hold those records, and a take-over reads the ring's whole memory
+again from its start, so it brings back what the ring still holds. Restore the newest archive you have,
+then:
+
+1. **Let the phone sync once.** Its upload gets 403 `ring_not_registered`; the app then registers the
+   ring again, with the start it noted from the server. Until then `cli ring status` shows the ring as
+   `authorised`, and Take over says to wait.
+2. **Compare the key fingerprints.** `cli ring status` shows the server's (`key fingerprint <16 hex
+   characters>`). Take over's key page shows both fingerprints when this phone's key differs from the
+   server's. If they differ, the archive is older than the last re-pair: run `cli ring set-key --replace
+   <SERIAL>` with the newest written key, and `cli ring mark-reset --clear <SERIAL>` if `cli ring
+   status` shows a reset.
+3. **Take over** on the phone ([setup.md](setup.md) 8.4). It accepts the server's key while it is not
+   yet proven, proves it on the ring, and then marks it verified on the server.
+4. **Take a backup** and copy it off ([backup.md](backup.md)).
+
+Records the ring has overwritten since the archive was made are gone. If the phone changed time zone
+during the lost stretch, later readings may show in the old zone's local time until the phone's next
+zone change.
 
 With an archive from before the app registered the ring (such as the ones from
 [setup.md](setup.md) steps 6.2 and 6.5), that is every ring reading the server had, not only
@@ -142,7 +155,7 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
   import puts the new credentials in force and lifts the app's upload pause. **Never delete or
   reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
-  nothing can take the ring over again yet ([setup.md](setup.md#keep-the-app-its-team-and-its-bundle-id)).
+  Take over has not yet passed on a phone ([setup.md](setup.md#keep-the-app-its-team-and-its-bundle-id)).
 - **Made before the wizard stored the ring's key on the server:** the server has no copy of the key.
   Decoding does not need it, but the server is one of the key's three copies. Run `cli ring set-key
   <SERIAL>`: if it says `A key is already stored`, the archive has the key and nothing changed;

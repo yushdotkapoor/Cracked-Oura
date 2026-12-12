@@ -767,6 +767,15 @@ public final class AppServices: @unchecked Sendable {
         links.report(to: coordinator)
     }
 
+    /// Rule LINK item 3 (amendment 29 §5.10): before a wizard's flow scans for `serial`, the ring's armed
+    /// connect is cancelled, its idle link let go and its engine forgotten, so that the scan can adopt the old
+    /// identifier. A link with a connection (a session in flight) stays; the scan's connect then fails.
+    public func releaseRing(serial: String) {
+        links.cancel(serial: serial)
+        links.dropIdle(serial: serial)
+        lock.withLock { engines[serial] = nil }
+    }
+
     /// The ring's drain engine (one per ring and transport, a14 G-4): the background's, and `PairingFlow`'s
     /// `drain` for R16. Nil while the ring has no entry.
     public func engine(serial: String) -> DrainEngine? {

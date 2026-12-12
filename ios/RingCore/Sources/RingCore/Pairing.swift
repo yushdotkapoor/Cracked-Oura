@@ -136,6 +136,12 @@ public final class PairingFlow: @unchecked Sendable {
 
     static let partPrepare = "prepare"
     static let partReset = "reset"
+    /// A take-over of a ring that holds our key (amendment 29 §5).
+    static let partAdopt = "adopt"
+    /// The Keychain account of a typed key until RA6's 00 (amendment 29 §5.6 point 3).
+    static func pendingKeyAccount(_ serial: String) -> String { serial + ".pending" }
+    /// WP-CR's drain pause after a controlled reset; RA6's commit clears it (amendment 29 §5.3).
+    static let resetSentPause = "reset_sent"
 
     /// R12's failure page (v3:1000).
     public static let reconnectFailureText = "The key is installed and saved on this phone, on the server and in your written copy. The phone could not reconnect to the ring. Do not use Forget This Device. Put the ring on its charger next to the phone and tap Retry. If this keeps failing, the ring may no longer accept this phone, and no way to reset a Ring 5 without a working connection is known."
@@ -198,7 +204,33 @@ public final class PairingFlow: @unchecked Sendable {
     /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
     static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on. " + noForgetText
     /// R17's closing page, with the actions that cut this phone off from the keyed ring (audit runbook-2/3).
-    static let r17Text = "The ring is set up. Its key is saved on this phone, on your server and in your written copy. Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if the phone loses its pairing with the ring. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone, and its Reset menu); delete this app; or build it with another team or bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."
+    static let r17Text = "The ring is set up. Its key is saved on this phone, on your server and in your written copy. " + neverListText
+    /// The never-list in force (amendment 29 §11: no item lifts in WP-R5), on R17's and RA9's closing pages.
+    static let neverListText = "Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if the phone loses its pairing with the ring. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone, and its Reset menu); delete this app; or build it with another team or bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."
+
+    // Take over (amendment 29 §5.5; WP-R5's interim texts).
+    /// RA1's page, after the last upload.
+    static let takeOverIntroText = "If another phone of yours still syncs this ring, stop here."
+    static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
+    static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/backup.md."
+    static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/backup.md). Nothing was sent to the ring."
+    static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
+    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
+    static let takeOverCutOffText = "Turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
+    static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
+    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher and delete any older copy of Ring Sync: their link can hide the ring. Then tap Retry."
+    static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
+    static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
+    static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."
+    static let takeOverDrainText = "The first reading of the ring did not finish. Put the ring on its charger next to this phone and tap Retry."
+    static let takeOverDoneText = "This phone now syncs the ring. If another phone synced it, keep that phone, untouched, until this one has synced overnight in the background and shows Batches waiting: 0."
+    /// P1 for a ring the server lists as registered (§7.2's interim text).
+    static let registeredAtP1Text = "This ring is already set up and registered on your server. If this phone synced it before and lost its data, use Take over."
+    static let doNotResetText = "Do not reset the ring: this version cannot set a reset ring up again. Stop and ask."
+    /// Recovery list A (the ring refused this phone), as WP-R5 words it.
+    static let recoveryListA = "What to do: 0. If a phone that synced this ring is lost or out of your hands, revoke it first: `cli ring revoke-device <that phone>`. 1. The phone that set the ring up still syncs it: keep it. 2. Pair again on the powered charger, with Bluetooth turned off and on. At most twice. 3. " + doNotResetText + " 4. If nothing works, the data up to the last sync is safe on the server. Set up a new ring."
+    /// Recovery list B (the ring holds another key), as WP-R5 words it.
+    static let recoveryListB = "What to do: revoke any device you do not hold (`cli ring revoke-device <name>`). " + doNotResetText
     /// Said on the pages where the app must stay in front (ios-app-flow-4).
     static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 
@@ -288,7 +320,10 @@ public final class PairingFlow: @unchecked Sendable {
     /// (a latch, the no-result count); the next run reads it from there. A call while a wizard runs in this
     /// process, on this `PairingFlow` or another, returns at
     /// once and leaves the gate as it found it.
-    public func run(serial: String) async -> PairingOutcome {
+    ///
+    /// `takeOver` (amendment 29 §5): with no wizard open, the run opens part "adopt" (RA1) instead of P1. An
+    /// open wizard resumes in its own part either way.
+    public func run(serial: String, takeOver: Bool = false) async -> PairingOutcome {
         guard Self.slot.take() else { return .stopped(at: .p1, reason: "The pairing wizard is already running.") }
         defer { Self.slot.release() }
         // One wizard at a time (state.json holds one). Checked before the gate, so that a refused call leaves
@@ -296,7 +331,9 @@ public final class PairingFlow: @unchecked Sendable {
         if let open = try? state.read().wizard, open.serial != serial {
             return .stopped(at: .p1, reason: "A pairing for another ring is open. Finish it first.")
         }
-        guard await enterGate() == .entered else { return warnedAgainstForget(.stopped(at: .syncWait, reason: Self.leftText), serial) }
+        guard await enterGate() == .entered else {
+            return warnedAgainstForget(.stopped(at: .syncWait, reason: Self.leftText), serial, takeOver: takeOver)
+        }
         lock.withLock {
             entered = true
             lastShown = nil
@@ -306,7 +343,7 @@ public final class PairingFlow: @unchecked Sendable {
         defer { leaveGate() }
         var outcome: PairingOutcome
         do {
-            outcome = try await flow(serial)
+            outcome = try await flow(serial, takeOver: takeOver)
         } catch let halt as Halt {
             await leaveConnection(linkClosed: halt.linkClosed)
             outcome = halt.outcome
@@ -318,21 +355,30 @@ public final class PairingFlow: @unchecked Sendable {
         // set just before it, which stays persisted).
         if Task.isCancelled, outcome != .finished { outcome = interrupted.outcome }
         if outcome != .finished { log.note("pairing", "ended: \(Self.describe(outcome))") }
-        return warnedAgainstForget(outcome, serial)
+        return warnedAgainstForget(outcome, serial, takeOver: takeOver)
     }
 
     /// Our key may be on the ring: an install of this wizard was sent, acknowledged, or authenticated (audit
     /// wizard-2), unless every install was refused outright (wizard-1's stop says the key is not there).
-    /// Losing the phone's bond then may lock the owner out (v3:938, A28 §9).
+    /// Losing the phone's bond then may lock the owner out (v3:938, A28 §9). Always in a take-over: the ring
+    /// holds our key (amendment 29 §5.5).
     public static func keyMayBeOnTheRing(_ w: WizardState) -> Bool {
-        (anInstallWasSent(w) || w.installState == .acked || w.authOk) && !everyInstallRefused(w)
+        if w.part == partAdopt { return true }
+        return (anInstallWasSent(w) || w.installState == .acked || w.authOk) && !everyInstallRefused(w)
+    }
+
+    /// The steps of a take-over (amendment 29 §5.3).
+    static func isTakeOver(_ step: PairingStep) -> Bool {
+        [.ra1, .ra2, .ra3, .ra4, .ra5, .ra6, .ra7, .ra8, .ra9].contains(step)
     }
 
     /// wizard-2: every stop of `serial`'s wizard while `keyMayBeOnTheRing` ends with `noForgetText`, unless it
     /// names Forget This Device already (§3.2's text, R12's failure text). A state that cannot be read counts
-    /// as yes, as in `withoutResetAdvice`. Read only, so also after a cancel (A28 §7.10).
-    private func warnedAgainstForget(_ outcome: PairingOutcome, _ serial: String) -> PairingOutcome {
+    /// as yes, as in `withoutResetAdvice`. Read only, so also after a cancel (A28 §7.10). So does every stop of
+    /// a take-over, also once its wizard was cleared (amendment 29 §5.5).
+    private func warnedAgainstForget(_ outcome: PairingOutcome, _ serial: String, takeOver: Bool) -> PairingOutcome {
         guard case .stopped(let step, let reason) = outcome, !reason.contains("Forget This Device") else { return outcome }
+        if takeOver || Self.isTakeOver(step) { return .stopped(at: step, reason: reason + " " + Self.noForgetText) }
         if let s = try? state.read() {
             guard let w = s.wizard, w.serial == serial, Self.keyMayBeOnTheRing(w) else { return outcome }
         }
@@ -417,10 +463,12 @@ public final class PairingFlow: @unchecked Sendable {
     /// (`install_sent_before`, A25 §2 as A28 §4 changes it: only a result 01 or 03, a ring keyed by another
     /// host, clears it) false. A wizard that ever sent an install keeps it until that result, and a Start over
     /// to R2 then sets the counters to 0 (a1:395). Or every install of it was refused outright
-    /// (`everyInstallRefused`).
+    /// (`everyInstallRefused`). In a take-over also only while `auth_no_result` is 0, so that only A28 §6.2's
+    /// latch resets the count (amendment 29 §5.7).
     public static func abandonAllowed(_ w: WizardState) -> Bool {
-        (!w.installSentBefore && w.installState == .none && w.installAttempts == 0 && !w.authOk && !w.reconnectOk)
-            || everyInstallRefused(w)
+        ((!w.installSentBefore && w.installState == .none && w.installAttempts == 0 && !w.authOk && !w.reconnectOk)
+            || everyInstallRefused(w))
+            && (w.part != partAdopt || w.authNoResult == 0)
     }
 
     /// Audit wizard-1 (the PA's ruling): after the owner's reset, every install of this wizard was refused
@@ -498,8 +546,13 @@ public final class PairingFlow: @unchecked Sendable {
         case refusedAfterAnEarlierInstall
     }
 
-    private func flow(_ serial: String) async throws -> PairingOutcome {
+    private func flow(_ serial: String, takeOver: Bool) async throws -> PairingOutcome {
         var wizard = try openWizard(serial, at: .p1)
+        if let open = wizard, open.part == Self.partAdopt { return try await adopt(serial, open) }
+        if takeOver {
+            guard wizard == nil else { throw stop(.ra1, "A pairing of this ring is open. Finish it or abandon it first.") }
+            return try await adopt(serial, nil)
+        }
         if wizard == nil { wizard = try await p1(serial) }
         guard var w = wizard else { throw stop(.p1, Self.saveFailedText) }
         if w.part == Self.partPrepare {
@@ -644,14 +697,14 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// The key the server holds: the Keychain's if its fingerprint is the server's, else the owner's copy,
     /// checked against that fingerprint. The app never mints one here.
-    private func escrowedKey(_ info: RingInfo, stored: [UInt8]?) async throws -> [UInt8] {
-        guard let fingerprint = info.keyFingerprint else { throw stop(.p2, "Your server holds a key for this ring but reports no fingerprint.") }
+    private func escrowedKey(_ info: RingInfo, stored: [UInt8]?, at step: PairingStep = .p2) async throws -> [UInt8] {
+        guard let fingerprint = info.keyFingerprint else { throw stop(step, "Your server holds a key for this ring but reports no fingerprint.") }
         if let stored, KeyHash.fingerprint(key: stored, digest: digest) == fingerprint { return stored }
         let answer = await owner.ask(.enterExistingKey(fingerprint: fingerprint))
-        guard case .text(let text) = answer else { throw stop(.p2, "No key was entered.") }
-        guard let entered = Self.parseKey(text) else { throw stop(.p2, "That is not a key: it must be 32 hex characters.") }
+        guard case .text(let text) = answer else { throw stop(step, "No key was entered.") }
+        guard let entered = Self.parseKey(text) else { throw stop(step, "That is not a key: it must be 32 hex characters.") }
         guard KeyHash.fingerprint(key: entered, digest: digest) == fingerprint else {
-            throw stop(.p2, "That key is not the one your server holds (its fingerprint differs).")
+            throw stop(step, "That key is not the one your server holds (its fingerprint differs).")
         }
         return entered
     }
@@ -1113,7 +1166,7 @@ public final class PairingFlow: @unchecked Sendable {
         let w = try wizard(serial, at: .r11)
         if !w.verifiedReported, let hash = w.keySha256 {
             do {
-                try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: w.offlineCopyConfirmed)
+                try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: w.offlineCopyConfirmed, checkOnly: false)
                 try commit(at: .r11) { s in Self.markVerified(&s, serial: serial) }
             } catch let halt as Halt {
                 throw halt
@@ -1258,16 +1311,19 @@ public final class PairingFlow: @unchecked Sendable {
         }
     }
 
-    /// R15 (and its retry): `PUT rings/{serial}` with the ring's attributes and the sanitised zone. A 200
-    /// clears `registration_pending`, and an upload pause set by `ring_not_registered` (no other); any failure
-    /// leaves them set (a1 G1-2). False when not registered.
+    /// R15, RA7 (and their retry): `PUT rings/{serial}` with the ring's attributes and the sanitised zone, and
+    /// the entry's cutover as the start hint when it holds one (amendment 29 §6.2). A 200 clears
+    /// `registration_pending`, and an upload pause set by `ring_not_registered` (no other), and stores the
+    /// response's cutover; any failure leaves them set (a1 G1-2). False when not registered.
     private func register(_ serial: String, at step: PairingStep) async throws -> Bool {
         guard let ring = try current(at: step).rings[serial] else { return false }
         let zone = zone.current()
+        let info: RingInfo
         do {
-            _ = try await server.register(serial: serial, hardwareId: ring.hardwareId, firmware: ring.firmware,
-                                          bootloader: ring.bootloader, api: ring.api,
-                                          tz: ZoneName.sanitised(zone.name), utcOffsetSeconds: zone.utcOffsetSeconds)
+            info = try await server.register(serial: serial, hardwareId: ring.hardwareId, firmware: ring.firmware,
+                                             bootloader: ring.bootloader, api: ring.api,
+                                             tz: ZoneName.sanitised(zone.name), utcOffsetSeconds: zone.utcOffsetSeconds,
+                                             startHintMs: ring.cutoverUtcMs)
         } catch {
             log.note("pairing", "registration failed (\(Self.describeServer(error)))")
             return false
@@ -1275,6 +1331,7 @@ public final class PairingFlow: @unchecked Sendable {
         try commit(at: step) { s in
             guard var r = s.rings[serial] else { return }
             r.registrationPending = false
+            if info.state == "registered", let cutover = info.cutoverUtcMs { r.cutoverUtcMs = cutover }
             s.rings[serial] = r
             if s.uploadPause?.reason == "ring_not_registered" { s.uploadPause = nil }
         }
@@ -1326,8 +1383,335 @@ public final class PairingFlow: @unchecked Sendable {
         return .finished
     }
 
+    // MARK: Take over (amendment 29 §5): RA1-RA9
+
+    /// Part "adopt" from its persisted state (§5.7): before RA6's commit (`auth_ok`), from RA1; after it, RA7
+    /// (which does nothing unless registration or verification is pending), RA8 and RA9. The take-over never
+    /// installs a key (rule RA-0).
+    private func adopt(_ serial: String, _ open: WizardState?) async throws -> PairingOutcome {
+        if open?.authOk != true {
+            log.note("pairing", "take-over from ra1")
+            // Rule LINK item 4: the factory made this run's flow on the entry's identifier.
+            let hasEntry = try current(at: .ra1).rings[serial] != nil
+            let byEntry = open?.peripheralId == nil && open?.scan != true && hasEntry
+            do {
+                let info = try await ra1(serial, open)
+                try await ra2(serial, info)
+                try await ra3(serial)
+                try await ra4to6(serial, info, byEntry: byEntry)
+            } catch let halt as Halt {
+                if case .stopped = halt.outcome { forgetLink(serial) }
+                throw halt
+            }
+        }
+        try await ra7(serial)
+        try await ra8(serial)
+        return try await ra9(serial)
+    }
+
+    /// §5.5: every stop before RA6's commit clears what belonged to its link, in its own commit, so that a
+    /// Retry never connects by an identifier that answered as a reset ring (protocol:P4-1). `scan` stays.
+    /// Nothing after a cancel (A28 §7.10); a failed save leaves it to RA1's resume.
+    private func forgetLink(_ serial: String) {
+        guard !Task.isCancelled else { return }
+        _ = try? state.update { s in
+            guard var w = s.wizard, w.serial == serial, w.part == Self.partAdopt, !w.authOk,
+                  w.peripheralId != nil || w.probeClass != nil else { return }
+            Self.clearLink(&w)
+            s.wizard = w
+        }
+    }
+
+    /// The fields of one link (v3:991's reason): the identifier, the probe and the attributes.
+    private static func clearLink(_ w: inout WizardState) {
+        w.peripheralId = nil
+        w.probeClass = nil
+        w.hardwareId = nil
+        w.firmware = nil
+        w.bootloader = nil
+        w.api = nil
+    }
+
+    /// RA1: the server only, no ring traffic. Opens the wizard; on a resume clears the last link's fields and
+    /// `escrow_confirmed` (RA2 confirms the key again), keeping `scan` and `auth_no_result` (§5.7).
+    private func ra1(_ serial: String, _ open: WizardState?) async throws -> RingInfo {
+        try await show(.ra1, "Checking your server.")
+        let status: ServerStatus
+        let found: RingInfo?
+        do {
+            status = try await server.status()
+            found = try await server.ring(serial: serial)
+        } catch {
+            throw stop(.ra1, Self.serverText(error))
+        }
+        guard status.role == "live" else { throw stop(.ra1, "This server is not your live server (its role is \(status.role)).") }
+        guard let ring = found else { throw try closeTakeOver(serial, Self.unknownRingText) }
+        switch ring.state {
+        case "registered": break
+        case "ended": throw try closeTakeOver(serial, Self.takeOverEndedText)
+        case "authorised": throw try closeTakeOver(serial, Self.takeOverAuthorisedText)
+        default: throw try closeTakeOver(serial, "This ring is \(ring.state) on your server; it cannot be taken over.")
+        }
+        if let resetAt = ring.resetAtMs {
+            throw try closeTakeOver(serial, "Your server records that this ring was reset (\(Self.utcText(resetAt)), by \(ring.resetDevice ?? "an unknown device")). This version cannot set a reset ring up again: do not reset it again, and stop and ask.")
+        }
+        guard let escrowed = ring.keyEscrowed else { throw stop(.ra1, Self.keyFileUnreadableText) }
+        guard escrowed else { throw stop(.ra1, Self.takeOverNoEscrowText) }
+        do {
+            try state.noteCutovers([ring])
+        } catch {
+            throw stop(.ra1, Self.saveFailedText)
+        }
+        let unverified = ring.keyVerified != true
+        try commit(at: .ra1) { s in
+            guard var w = s.wizard else {
+                s.wizard = WizardState(serial: serial, part: Self.partAdopt, keySha256: nil, escrowConfirmed: false,
+                                       offlineCopyConfirmed: false, ownerResetConfirmed: false, peripheralId: nil,
+                                       hardwareId: nil, firmware: nil, bootloader: nil, api: nil, promptSeen: false,
+                                       probeClass: nil, bondProven: false, resetEvidence: nil, installState: .none,
+                                       installAttempts: 0, installAckInferred: false, authOk: false, verifiedReported: false,
+                                       reconnectOk: false, bundlingApproved: false, keyUnverified: unverified)
+                return
+            }
+            guard w.serial == serial, w.part == Self.partAdopt, !w.authOk else {
+                throw self.stop(.ra1, "A pairing of this ring is open. Finish it or abandon it first.")
+            }
+            Self.clearLink(&w)
+            w.escrowConfirmed = false
+            w.keyUnverified = unverified
+            s.wizard = w
+        }
+        try await show(.ra1, Self.lastUploadText(ring.lastUpload) + " " + Self.takeOverIntroText)
+        return ring
+    }
+
+    /// An RA1 stop that closes an open take-over of `serial` (§5.5's "cleared"), so that Start or Take over can
+    /// open a new wizard.
+    private func closeTakeOver(_ serial: String, _ text: String) throws -> Halt {
+        try commit(at: .ra1) { s in
+            if let w = s.wizard, w.serial == serial, w.part == Self.partAdopt, !w.authOk { s.wizard = nil }
+        }
+        return stop(.ra1, text)
+    }
+
+    static func lastUploadText(_ upload: RingInfo.LastUpload?) -> String {
+        guard let upload else { return "Your server holds no upload from this ring." }
+        let device = upload.device.map { " from \($0)" } ?? ""
+        let records = upload.records.map { ", \($0) records" } ?? ""
+        return "Your server's last upload from this ring: \(utcText(upload.atMs))\(device)\(records)."
+    }
+
+    /// A server time as ISO 8601 in UTC.
+    static func utcText(_ ms: UInt64) -> String {
+        ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000))
+    }
+
+    /// RA2 (rule RA-K, §5.6): the Keychain's key when its fingerprint is the server's, else a typed key checked
+    /// against it; then the server checks the full hash (`check_only`, which changes nothing). Only the hash
+    /// leaves the phone. A typed key waits in the pending item until RA6's 00.
+    private func ra2(_ serial: String, _ info: RingInfo) async throws {
+        try await show(.ra2, "Checking the ring's key.")
+        let stored = try storedKey(serial, at: .ra2)
+        if let stored, let fingerprint = info.keyFingerprint, KeyHash.fingerprint(key: stored, digest: digest) != fingerprint {
+            try await show(.ra2, "This phone holds a key with fingerprint \(KeyHash.fingerprint(key: stored, digest: digest)); your server holds \(fingerprint). If you restored your server, stop: docs/backup.md. Otherwise type the ring's key from your written copy.")
+        }
+        let key = try await escrowedKey(info, stored: stored, at: .ra2)
+        let hash = KeyHash.sha256Hex(key: key, digest: digest)
+        try checkNotCancelled()
+        do {
+            try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: false, checkOnly: true)
+        } catch let error as ServerError where error.status == 409 && error.code == "key_mismatch" {
+            throw stop(.ra2, Self.takeOverKeyMismatchText)
+        } catch {
+            throw stop(.ra2, Self.serverText(error))
+        }
+        if key != stored {
+            try checkNotCancelled()
+            do {
+                try keys.store(key: key, serial: Self.pendingKeyAccount(serial))
+            } catch {
+                throw stop(.ra2, "The key could not be stored on this phone.")
+            }
+        }
+        try updateWizard(serial, at: .ra2) { w in
+            w.keySha256 = hash
+            w.escrowConfirmed = true
+        }
+    }
+
+    /// RA3: the owner's page (the app asks for Bluetooth permission as it shows) and the Oura app cut off.
+    private func ra3(_ serial: String) async throws {
+        try await show(.ra3, Self.takeOverPrepareText)
+        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.ra3, Self.takeOverCutOffText) }
+    }
+
+    /// RA4 to RA6 on one link (Rule LINK, §5.10). A failed connect by the entry's identifier sets `scan`, so
+    /// that the next run's flow searches for the ring (item 4).
+    private func ra4to6(_ serial: String, _ info: RingInfo, byEntry: Bool) async throws {
+        try await show(.ra4, "Connecting to the ring. If iOS asks to pair, tap Pair.")
+        guard try await onLink(.ra4, serial, { link in try await self.ra4to6(serial, info, link) }) != nil else {
+            guard byEntry else { throw stopAfterLink(.ra4, Self.takeOverScanText) }
+            try updateWizard(serial, at: .ra4) { $0.scan = true }
+            throw stopAfterLink(.ra4, Self.takeOverIdentifierText)
+        }
+    }
+
+    /// RA4's reads and checks, RA5's keyless probe, RA6's one authentication with its battery reply and hold,
+    /// then RA6's one commit (§5.3, §5.4). Nothing derived from the key is sent before the serial matched, RA2's
+    /// 204 and a `.keyed` probe on this link (rule RA-0).
+    private func ra4to6(_ serial: String, _ info: RingInfo, _ link: RingLink) async throws -> Bool {
+        let silent = "The ring did not answer. Put it on its charger next to this phone and tap Retry."
+        guard case .frame(let fwFrame) = try await exchange(.firmware, serial, at: .ra4, accept: { $0.tag == 0x09 }),
+              let firmware = Replies.firmware(fwFrame)
+        else { throw stop(.ra4, silent) }
+        guard case .frame(let serialFrame) = try await exchange(.serial, serial, at: .ra4, accept: { $0.tag == 0x19 }),
+              let ringSerial = Replies.productText(serialFrame)
+        else { throw stop(.ra4, silent) }
+        guard ringSerial == serial else { throw stop(.ra4, Self.takeOverNotYourRingText) }
+        guard case .frame(let hwFrame) = try await exchange(.hardwareId, serial, at: .ra4, accept: { $0.tag == 0x19 }),
+              let hardwareId = Replies.productText(hwFrame)
+        else { throw stop(.ra4, silent) }
+        // An accident check only: a hardware id proves nothing about the device (§5.3).
+        if let expected = info.hardwareId, expected != hardwareId { throw stop(.ra4, Self.takeOverNotYourRingText) }
+        log.note("pairing", "RA4 reads done; insufficient security seen: \(transport.lastAttErrorWasInsufficientSecurity)")
+        try updateWizard(serial, at: .ra4) { w in
+            w.hardwareId = hardwareId
+            w.firmware = firmware.firmware
+            w.bootloader = firmware.bootloader
+            w.api = firmware.api
+        }
+
+        try await show(.ra5, "Checking that the ring holds this app's key.")   // the app records peripheral_id here
+        guard case .frame(let frame) = try await exchange(.battery, serial, at: .ra5, accept: Self.probeReply) else {
+            throw stop(.ra5, silent)
+        }
+        let probe = ProbeClass.classify(frame)
+        log.note("pairing", "RA5 probe: \(probe.rawValue)")
+        switch probe {
+        case .keyed: break
+        case .r02, .battery: throw stop(.ra5, Self.takeOverResetAnswerText)
+        case .other:
+            throw stop(.ra5, "The ring answered the key check with something this app does not know (\(Self.hex(frame.encoded()))). Nothing more was sent to the ring.")
+        }
+        guard try updateWizard(serial, at: .ra5, { $0.probeClass = probe.rawValue }).peripheralId != nil else {
+            throw stop(.ra5, "This app did not record which Bluetooth device the ring is. Nothing more was sent to the ring.")
+        }
+
+        try await show(.ra6, "Checking the key.")
+        let chosen = try chosenKey(serial, at: .ra6)
+        try await authenticate(serial, at: .ra6, failureText: Self.takeOverLostText)
+        switch try await exchange(.battery, serial, at: .ra6, accept: Self.batteryReply) {
+        case .frame(let frame):
+            try latchOnRefusal(frame, serial, at: .ra6)
+            guard Replies.battery(frame, atMs: clock.nowMs()) != nil else { throw stop(.ra6, Self.takeOverLostText) }
+        case .timeout, .lost:
+            throw stop(.ra6, Self.takeOverLostText)
+        }
+        guard try await quiet(serial, link, ms: Self.holdMs, at: .ra6) else { throw stop(.ra6, Self.takeOverLostText) }
+        if chosen.pending {
+            // §5.6 point 3: the serial's item, then the commit. A kill between the two resumes at RA1 with the
+            // same key in both items.
+            try checkNotCancelled()
+            do {
+                try keys.store(key: chosen.key, serial: serial)
+            } catch {
+                throw stop(.ra6, "The key could not be stored on this phone.")
+            }
+        }
+        let now = clock.nowMs()
+        try commit(at: .ra6) { s in
+            guard var w = s.wizard, w.serial == serial, let peripheralId = w.peripheralId else {
+                throw self.stop(.ra6, Self.saveFailedText)
+            }
+            if var r = s.rings[serial] {
+                // §5.4, an entry exists: cursor 0 reads the ring's buffer again; `peripheralId` changes at RA9.
+                r.cursorMs = 0
+                r.marker = nil
+                r.fetchBackMs = 0
+                r.authFailStreak = 0
+                r.registrationPending = true
+                s.rings[serial] = r
+            } else {
+                s.rings[serial] = RingState(
+                    peripheralId: peripheralId, hardwareId: w.hardwareId, firmware: w.firmware, bootloader: w.bootloader,
+                    api: w.api, cursorMs: 0, marker: nil, fetchBackMs: 0, ffAtTop: false, clockRecordKnown: false,
+                    ownClockMissed: false, replaying: false, unreachableSuspected: false, lastEvidenceMs: now,
+                    lastNewDataMs: 0, lastDrainMs: 0, nextAttemptMs: 0, retryStep: 0, damagedStreak: 0,
+                    authFailStreak: 0, registrationPending: true, verificationPending: false,
+                    cutoverUtcMs: info.cutoverUtcMs)
+            }
+            w.authOk = true
+            w.reconnectOk = true
+            // RA7 reports an unverified key; a verified one has nothing to report.
+            w.verifiedReported = !w.keyUnverified
+            s.wizard = w
+            if s.drainPause?.reason == Self.resetSentPause { s.drainPause = nil }
+        }
+        log.note("pairing", "RA6 passed; ring entry set to read from cursor 0")
+        return true
+    }
+
+    /// RA7: registration (attributes and the start hint), then, for a key that was unverified, `PUT
+    /// key/verified` with `offline_copy_confirmed` false. Failures leave them pending, retried as R15's and
+    /// R11's are. Nothing when neither is pending (a resume, §5.7).
+    private func ra7(_ serial: String) async throws {
+        let s = try current(at: .ra7)
+        guard let w = s.wizard, w.serial == serial else { throw stop(.ra7, "The pairing was closed.") }
+        let unreported = w.keyUnverified && !w.verifiedReported
+        guard s.rings[serial]?.registrationPending == true || s.rings[serial]?.verificationPending == true || unreported else { return }
+        try await show(.ra7, "Registering the ring with your server.")
+        if s.rings[serial]?.registrationPending == true {
+            let registered = try await register(serial, at: .ra7)
+            log.note("pairing", registered ? "RA7 registered" : "RA7 not registered; registration pending")
+        }
+        guard unreported || s.rings[serial]?.verificationPending == true, let hash = w.keySha256 else { return }
+        try checkNotCancelled()
+        do {
+            try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: false, checkOnly: false)
+            try commit(at: .ra7) { s in Self.markVerified(&s, serial: serial) }
+            log.note("pairing", "RA7 key verified")
+        } catch let halt as Halt {
+            throw halt
+        } catch {
+            log.note("pairing", "RA7 not verified (\(Self.describeServer(error))); verification pending")
+            try commit(at: .ra7) { s in s.rings[serial]?.verificationPending = true }
+        }
+    }
+
+    /// RA8: the first drain, as R16's (no connection of the wizard's; the gate released at once after it), on
+    /// the flow's drain (Rule LINK item 2).
+    private func ra8(_ serial: String) async throws {
+        await handOver()
+        if let latch = try current(at: .ra8).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        try await show(.ra8, "Reading the ring. " + Self.keepOpenText)
+        try checkNotCancelled()
+        let outcome = await drain.runSession(serial: serial, fromPairing: true)
+        leaveGate()
+        log.note("pairing", "RA8 session: \(DrainEngine.describe(outcome))")
+        switch outcome {
+        case .ok: return
+        case .latched(let reason): throw Halt(.latched(reason: reason))
+        case .skipped, .error: throw stop(.ra8, Self.takeOverDrainText)
+        }
+    }
+
+    /// RA9: one commit (the entry's identifier becomes the wizard's; the wizard closes), then the closing page.
+    private func ra9(_ serial: String) async throws -> PairingOutcome {
+        leaveGate()
+        try commit(at: .ra9) { s in
+            guard let w = s.wizard, w.serial == serial, w.part == Self.partAdopt else { return }
+            if let peripheralId = w.peripheralId { s.rings[serial]?.peripheralId = peripheralId }
+            s.wizard = nil
+        }
+        log.note("pairing", "take-over finished")
+        try? await show(.ra9, Self.takeOverDoneText + " " + Self.neverListText)   // committed: a cancel now changes nothing
+        return .finished
+    }
+
     // MARK: Retries without the ring
 
+    /// Registers before it verifies (amendment 29 §6.2): a server restored from an older archive answers
+    /// `ring_not_registered` until the ring is registered again.
     private func retryPendingNow(_ serial: String) async {
         guard let s = try? state.read() else { return }
         let open = s.wizard?.serial == serial ? s.wizard : nil
@@ -1338,6 +1722,11 @@ public final class PairingFlow: @unchecked Sendable {
             log.note("pairing", "pending retries skipped: the pairing of this ring has not passed R12")
             return
         }
+        if s.rings[serial]?.registrationPending == true {
+            _ = try? await register(serial, at: .r15)
+        }
+        // Given up (the 10 s bound cancelled this task): no new server call.
+        if Task.isCancelled { return }
         if open.map({ $0.authOk && !$0.verifiedReported }) == true || s.rings[serial]?.verificationPending == true {
             let hash: String? = open?.keySha256 ?? (try? keys.key(serial: serial)).flatMap { key in
                 key.map { KeyHash.sha256Hex(key: $0, digest: digest) }
@@ -1345,18 +1734,14 @@ public final class PairingFlow: @unchecked Sendable {
             if let hash {
                 do {
                     // The offline copy is confirmed before any install (P4), so a ring entry implies it.
-                    try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: open?.offlineCopyConfirmed ?? true)
+                    try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: open?.offlineCopyConfirmed ?? true,
+                                                     checkOnly: false)
                     _ = try? state.update { s in Self.markVerified(&s, serial: serial) }
                     log.note("pairing", "verification confirmed")
                 } catch {
                     log.note("pairing", "verification still pending (\(Self.describeServer(error)))")
                 }
             }
-        }
-        // Given up (the 10 s bound cancelled this task): no new server call.
-        if Task.isCancelled { return }
-        if (try? state.read().rings[serial]?.registrationPending) == true {
-            _ = try? await register(serial, at: .r15)
         }
     }
 
@@ -1389,9 +1774,11 @@ public final class PairingFlow: @unchecked Sendable {
     /// with `failureText`. A nonce request with no reply at all stops and is not counted.
     private func authenticate(_ serial: String, at step: PairingStep, failureText: String) async throws {
         let key = try ringKey(serial, at: step)
+        let takeOver = step == .ra6   // its latches clear the wizard and show a page (amendment 29 §5.5)
         if try wizard(serial, at: step).authNoResult >= Self.authFailuresToLatch {
             log.note("pairing", "\(step.rawValue) authentication: two without a result before it, nothing written")
-            throw latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0)
+            let halt = latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0, clearWizard: takeOver)
+            throw takeOver ? try await latchPage(halt, at: step) : halt
         }
         guard case .frame(let nonceFrame) = try await exchange(.nonce, serial, at: step, accept: Self.replyTagged(0x2c)) else {
             throw stop(step, failureText)
@@ -1400,14 +1787,16 @@ public final class PairingFlow: @unchecked Sendable {
         if p.count == 2, p[0] == 0x2f, p[1] != 0x00 {
             log.note("pairing", "\(step.rawValue) nonce request refused, code \(Self.hexByte(p[1]))")
             throw try await latchPage(latch(serial, at: step, reason: "the ring refused the nonce request (2f 02 2f \(Self.hexByte(p[1])))",
-                                            refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1])), at: step)
+                                            refuseInstall: step == .r10, clearInstallSentBefore: Self.clearsTheFlag(p[1]), clearWizard: takeOver),
+                                      at: step, takeOverText: "The ring refused this phone before any key was used (2f 02 2f \(Self.hexByte(p[1]))). This app never installs a key here. " + Self.recoveryListA)
         }
         guard p.count == 16, p[0] == 0x2c else {
             log.note("pairing", "\(step.rawValue) nonce request: a reply of \(p.count) bytes, no nonce")
             // The reply arrived, so it counts even with a cancel pending (A26 §1, §6.2); run then stops for the cancel.
             let n = try wizard(serial, at: step).authNoResult + 1
             if n < Self.authFailuresToLatch { try updateWizard(serial, at: step, evenIfCancelled: true) { $0.authNoResult = n } }
-            throw noResult(serial, at: step, count: n, failureText: failureText)
+            let halt = noResult(serial, at: step, count: n, failureText: failureText)
+            throw takeOver ? try await latchPage(halt, at: step) : halt
         }
         let block: [UInt8]
         do {
@@ -1424,14 +1813,16 @@ public final class PairingFlow: @unchecked Sendable {
             // A wait the cancel ended is no result of the ring's (A28 §7.10): nothing more is persisted or
             // notified; the +1 persisted before the block stays.
             if Task.isCancelled { throw interrupted }
-            throw noResult(serial, at: step, count: counted, failureText: failureText)
+            let halt = noResult(serial, at: step, count: counted, failureText: failureText)
+            throw takeOver ? try await latchPage(halt, at: step) : halt
         }
         let result = frame.payload[1]
         guard result == 0x00 else {
             log.note("pairing", "\(step.rawValue) authentication refused (result \(Self.hexByte(result)))")
             throw try await latchPage(latch(serial, at: step, reason: "authentication refused (result \(Self.hexByte(result)))",
                                             refuseInstall: step == .r10, noResult: counted - 1,
-                                            clearInstallSentBefore: Self.clearsTheFlag(result)), at: step)
+                                            clearInstallSentBefore: Self.clearsTheFlag(result), clearWizard: takeOver),
+                                      at: step, takeOverText: Self.takeOverRefusedText(result))
         }
         try updateWizard(serial, at: step) { $0.authNoResult = 0 }
     }
@@ -1443,12 +1834,21 @@ public final class PairingFlow: @unchecked Sendable {
     /// stored late can still land: it and every other byte keep the flag (§4.2).
     static func clearsTheFlag(_ result: UInt8) -> Bool { result == 0x01 || result == 0x03 }
 
+    /// RA6's latch page for an authentication result other than 00 (amendment 29 §5.5).
+    static func takeOverRefusedText(_ result: UInt8) -> String {
+        switch result {
+        case 0x03: return "The ring refused this phone (03: not the device that set it up). This app never installs a key here. " + recoveryListA
+        case 0x01: return "The ring refused this key (01): it holds another key, usually the Oura app's. " + recoveryListB
+        default: return "The ring answered (\(hexByte(result))) as a reset ring. Nothing more was sent."
+        }
+    }
+
     /// An authentication without a result, `count` being `auth_no_result` with it (persisted when below 2):
     /// at 2 or more it latches, and the count goes back to 0 in the latch's commit (amendment 28 §6.2).
     private func noResult(_ serial: String, at step: PairingStep, count: Int, failureText: String) -> Halt {
         log.note("pairing", "\(step.rawValue) authentication: no result (\(count) in a row)")
         if count >= Self.authFailuresToLatch {
-            return latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0)
+            return latch(serial, at: step, reason: Self.noResultLatchReason, noResult: 0, clearWizard: step == .ra6)
         }
         return stop(step, failureText)
     }
@@ -1535,9 +1935,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// Sets the sync latch in one commit with the wizard's changes that go with it (`install_state` "refused"
     /// for a failed R10; `auth_no_result` set to `noResult`: 0 when two authentications without a result latch,
     /// or the 1 taken off for a result, amendment 28 §6.2; `install_sent_before` cleared by a result 01 or 03,
-    /// §4), and notifies.
+    /// §4), and notifies. `clearWizard`: RA6's latches close the take-over (amendment 29 §5.5).
     private func latch(_ serial: String, at step: PairingStep, reason: String, refuseInstall: Bool = false,
-                       noResult: Int? = nil, clearInstallSentBefore: Bool = false) -> Halt {
+                       noResult: Int? = nil, clearInstallSentBefore: Bool = false, clearWizard: Bool = false) -> Halt {
         let now = clock.nowMs()
         do {
             try state.update { s in
@@ -1549,7 +1949,7 @@ public final class PairingFlow: @unchecked Sendable {
                     }
                     if let noResult { w.authNoResult = noResult }
                     if clearInstallSentBefore { w.installSentBefore = false }
-                    s.wizard = w
+                    s.wizard = clearWizard ? nil : w
                 }
             }
         } catch {
@@ -1649,19 +2049,31 @@ public final class PairingFlow: @unchecked Sendable {
         return w
     }
 
-    /// The key in the Keychain for `serial`: 16 bytes whose SHA-256 is the wizard's `key_sha256`.
+    /// The key in the Keychain for `serial`: 16 bytes whose SHA-256 is the wizard's `key_sha256`. In a take-over
+    /// the pending item's when its key hashes so, else the serial's (amendment 29 §5.6 point 4).
     private func ringKey(_ serial: String, at step: PairingStep) throws -> [UInt8] {
+        try chosenKey(serial, at: step).key
+    }
+
+    /// `ringKey`, and whether it came from the pending item.
+    private func chosenKey(_ serial: String, at step: PairingStep) throws -> (key: [UInt8], pending: Bool) {
         let w = try wizard(serial, at: step)
-        let key: [UInt8]?
+        let matches: ([UInt8]?) -> Bool = { key in
+            guard let key, key.count == 16 else { return false }
+            return w.keySha256 == KeyHash.sha256Hex(key: key, digest: self.digest)
+        }
         do {
-            key = try keys.key(serial: serial)
+            if w.part == Self.partAdopt, let pending = try? keys.key(serial: Self.pendingKeyAccount(serial)), matches(pending) {
+                return (pending, true)
+            }
+            let key = try keys.key(serial: serial)
+            guard matches(key), let key else { throw stop(step, "The key on this phone is not the one chosen for this ring.") }
+            return (key, false)
+        } catch let halt as Halt {
+            throw halt
         } catch {
             throw stop(step, "The key store on this phone cannot be read now. Unlock the phone and try again.")
         }
-        guard let key, key.count == 16, w.keySha256 == KeyHash.sha256Hex(key: key, digest: digest) else {
-            throw stop(step, "The key on this phone is not the one chosen for this ring.")
-        }
-        return key
     }
 
     // MARK: Server checks
@@ -1694,6 +2106,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(step, Self.serverText(error))
         }
         guard let ring else { throw stop(step, Self.unknownRingText) }
+        if step == .p1 && ring.state == "registered" { throw stop(step, Self.registeredAtP1Text) }
         guard ring.state == "authorised" else {
             throw stop(step, "This ring is \(ring.state) on your server, not authorised for a new pairing.")
         }
@@ -1813,14 +2226,16 @@ public final class PairingFlow: @unchecked Sendable {
         log.note("pairing", "left the gate")
     }
 
-    /// A page of the run, after the grant. Once the task is cancelled nothing more is shown (A28 §7.10).
+    /// A page of the run, after the grant. Once the task is cancelled nothing more is shown (A28 §7.10). A
+    /// take-over's page ends with `noForgetText` unless it names Forget This Device (amendment 29 §5.5).
     private func show(_ step: PairingStep, _ message: String) async throws {
         try checkNotCancelled()
         lock.withLock {
             lastShown = step
             closedSincePage = false
         }
-        await owner.show(step: step, message: message)
+        let warned = Self.isTakeOver(step) && !message.contains("Forget This Device")
+        await owner.show(step: step, message: warned ? message.trimmingCharacters(in: .whitespaces) + " " + Self.noForgetText : message)
     }
 
     /// A28 §7.10: once `run`'s task is cancelled after the grant, the wizard shows, persists, connects and
@@ -1882,8 +2297,14 @@ public final class PairingFlow: @unchecked Sendable {
     /// latched form while the flag is kept; a1:390's text in its latched form, `latchedStartOverToR2Text`,
     /// once a result 01 or 03 cleared it: the PA's ruling 3), and at R12 or
     /// R13 R12's failure text (v3:1000), which offers no Start over: `startOver()` is refused there.
-    private func latchPage(_ halt: Halt, at step: PairingStep) async throws -> Halt {
-        guard case .latched(let reason) = halt.outcome, let w = try current(at: step).wizard else { return halt }
+    /// At RA6 the page is the take-over's (amendment 29 §5.5), with `takeOverText`; its wizard is gone.
+    private func latchPage(_ halt: Halt, at step: PairingStep, takeOverText: String = "") async throws -> Halt {
+        guard case .latched(let reason) = halt.outcome else { return halt }
+        if step == .ra6 {
+            try await show(step, "The ring's sync is stopped: \(reason). " + takeOverText)
+            return halt
+        }
+        guard let w = try current(at: step).wizard else { return halt }
         let advice: String
         switch step {
         case .r10 where w.installState == .refused: advice = w.installSentBefore ? Self.flagLatchedText : Self.latchedStartOverToR2Text

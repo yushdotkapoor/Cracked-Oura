@@ -33,9 +33,51 @@ public struct RingInfo: Equatable, Sendable {
     /// Nil when unknown, as `keyEscrowed`.
     public var keyVerified: Bool?
     public var confirmedCopies: Int
+    // Amendment 29 §7.1 (consistency:C3-10): every field of the ring object a take-over, a re-pair or a
+    // controlled reset reads, nil when the server sends none (a server from before them).
+    public var hardwareId: String?
+    /// The reset record (WP-RS): when, by which device ("cli" for `mark-reset`), and the repair device.
+    public var resetAtMs: UInt64?
+    public var resetDevice: String?
+    public var repairDevice: String?
+    /// The permission to reset (WP-RS): until when, for which device, and the repair device it names.
+    public var resetAllowedUntilMs: UInt64?
+    public var resetAllowedDevice: String?
+    public var resetAllowedToDevice: String?
+    /// `key.pending`: a re-pair's new key, escrowed and not yet proven on the ring.
+    public var keyPending: PendingKey?
+    public var lastUpload: LastUpload?
+
+    public struct PendingKey: Equatable, Sendable {
+        public var fingerprint: String
+        public var device: String?
+        public var setAtMs: UInt64?
+
+        public init(fingerprint: String, device: String?, setAtMs: UInt64?) {
+            self.fingerprint = fingerprint
+            self.device = device
+            self.setAtMs = setAtMs
+        }
+    }
+
+    /// The ring's newest batch on the server (store.py `last_upload`).
+    public struct LastUpload: Equatable, Sendable {
+        public var atMs: UInt64
+        public var device: String?
+        public var records: Int?
+
+        public init(atMs: UInt64, device: String?, records: Int?) {
+            self.atMs = atMs
+            self.device = device
+            self.records = records
+        }
+    }
 
     public init(serial: String, state: String, cutoverUtcMs: UInt64?, resumeCursorMs: UInt64, recordsTotal: UInt64,
-                keyEscrowed: Bool?, keyFingerprint: String?, keyVerified: Bool?, confirmedCopies: Int) {
+                keyEscrowed: Bool?, keyFingerprint: String?, keyVerified: Bool?, confirmedCopies: Int,
+                hardwareId: String? = nil, resetAtMs: UInt64? = nil, resetDevice: String? = nil,
+                repairDevice: String? = nil, resetAllowedUntilMs: UInt64? = nil, resetAllowedDevice: String? = nil,
+                resetAllowedToDevice: String? = nil, keyPending: PendingKey? = nil, lastUpload: LastUpload? = nil) {
         self.serial = serial
         self.state = state
         self.cutoverUtcMs = cutoverUtcMs
@@ -45,6 +87,15 @@ public struct RingInfo: Equatable, Sendable {
         self.keyFingerprint = keyFingerprint
         self.keyVerified = keyVerified
         self.confirmedCopies = confirmedCopies
+        self.hardwareId = hardwareId
+        self.resetAtMs = resetAtMs
+        self.resetDevice = resetDevice
+        self.repairDevice = repairDevice
+        self.resetAllowedUntilMs = resetAllowedUntilMs
+        self.resetAllowedDevice = resetAllowedDevice
+        self.resetAllowedToDevice = resetAllowedToDevice
+        self.keyPending = keyPending
+        self.lastUpload = lastUpload
     }
 }
 
@@ -70,8 +121,11 @@ public protocol ServerAPI: Sendable {
     /// Nil on 404 `unknown_ring`.
     func ring(serial: String) async throws -> RingInfo?
     func escrowKey(serial: String, keyHex: String) async throws
-    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws
-    /// `tz` is sent as given; the caller passes `ZoneName.sanitised(...)` (amendment 14 G-4).
+    /// `checkOnly` (amendment 29 §5.6): the server only compares the full hash (204, or 409 `key_mismatch`) and
+    /// changes nothing.
+    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws
+    /// `tz` is sent as given; the caller passes `ZoneName.sanitised(...)` (amendment 14 G-4). `startHintMs`, when
+    /// not nil, is sent as `start_hint_ms` (amendment 29 §6.1).
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int) async throws -> RingInfo
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo
 }

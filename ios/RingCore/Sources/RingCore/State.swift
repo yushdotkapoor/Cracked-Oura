@@ -99,6 +99,10 @@ public struct RingState: Codable, Equatable, Sendable {
     /// status line); nil until a session reads it. Absent from a state.json written before them.
     public var batteryPercent: Int?
     public var batteryAtMs: UInt64?
+    /// The server's cutover for the ring (amendment 29 §6.2): set from every ring object the app reads while
+    /// the ring is "registered" and the value is not null, never overwritten with null; sent as the start hint
+    /// when the phone registers again. Absent from a state.json written before it.
+    public var cutoverUtcMs: UInt64?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
@@ -106,7 +110,7 @@ public struct RingState: Codable, Equatable, Sendable {
                 lastEvidenceMs: UInt64, lastNewDataMs: UInt64, lastDrainMs: UInt64, nextAttemptMs: UInt64,
                 retryStep: Int, damagedStreak: Int, authFailStreak: Int,
                 registrationPending: Bool, verificationPending: Bool,
-                batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil) {
+                batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil, cutoverUtcMs: UInt64? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -131,6 +135,7 @@ public struct RingState: Codable, Equatable, Sendable {
         self.verificationPending = verificationPending
         self.batteryPercent = batteryPercent
         self.batteryAtMs = batteryAtMs
+        self.cutoverUtcMs = cutoverUtcMs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -142,7 +147,7 @@ public struct RingState: Codable, Equatable, Sendable {
         case lastDrainMs = "last_drain_ms", nextAttemptMs = "next_attempt_ms", retryStep = "retry_step"
         case damagedStreak = "damaged_streak", authFailStreak = "auth_fail_streak"
         case registrationPending = "registration_pending", verificationPending = "verification_pending"
-        case batteryPercent = "battery_percent", batteryAtMs = "battery_at_ms"
+        case batteryPercent = "battery_percent", batteryAtMs = "battery_at_ms", cutoverUtcMs = "cutover_utc_ms"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -171,6 +176,7 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(verificationPending, forKey: .verificationPending)
         try c.encode(batteryPercent, forKey: .batteryPercent)
         try c.encode(batteryAtMs, forKey: .batteryAtMs)
+        try c.encode(cutoverUtcMs, forKey: .cutoverUtcMs)
     }
 }
 
@@ -224,7 +230,7 @@ public enum InstallState: String, Codable, Sendable {
 /// The pairing wizard's persisted progress.
 public struct WizardState: Codable, Equatable, Sendable {
     public var serial: String
-    /// "prepare" or "reset".
+    /// "prepare" or "reset"; "adopt" for a take-over (amendment 29 §5).
     public var part: String
     public var keySha256: String?
     public var escrowConfirmed: Bool
@@ -262,6 +268,12 @@ public struct WizardState: Codable, Equatable, Sendable {
     /// both again).
     public var ouraAppCutOffConfirmed: Bool
     public var forgottenConfirmed: Bool
+    /// Part "adopt" (amendment 29 §5.3 RA1): the server's key was not yet verified when the take-over began,
+    /// so RA7 proves it after RA6's 00. False when absent.
+    public var keyUnverified: Bool
+    /// Amendment 29 §5.10 item 4: a connect by the ring entry's identifier failed, so the next run's flow
+    /// scans for the ring. False when absent.
+    public var scan: Bool
 
     public init(serial: String, part: String, keySha256: String?,
                 escrowConfirmed: Bool, offlineCopyConfirmed: Bool, ownerResetConfirmed: Bool,
@@ -270,7 +282,8 @@ public struct WizardState: Codable, Equatable, Sendable {
                 installState: InstallState, installAttempts: Int, installAckInferred: Bool,
                 authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool,
                 authNoResult: Int = 0, installSentBefore: Bool = false,
-                ouraAppCutOffConfirmed: Bool = false, forgottenConfirmed: Bool = false, installRefusedOnly: Bool = false) {
+                ouraAppCutOffConfirmed: Bool = false, forgottenConfirmed: Bool = false, installRefusedOnly: Bool = false,
+                keyUnverified: Bool = false, scan: Bool = false) {
         self.serial = serial
         self.part = part
         self.keySha256 = keySha256
@@ -298,6 +311,8 @@ public struct WizardState: Codable, Equatable, Sendable {
         self.ouraAppCutOffConfirmed = ouraAppCutOffConfirmed
         self.forgottenConfirmed = forgottenConfirmed
         self.installRefusedOnly = installRefusedOnly
+        self.keyUnverified = keyUnverified
+        self.scan = scan
     }
 
     enum CodingKeys: String, CodingKey {
@@ -312,9 +327,11 @@ public struct WizardState: Codable, Equatable, Sendable {
         case authNoResult = "auth_no_result", installSentBefore = "install_sent_before"
         case ouraAppCutOffConfirmed = "oura_app_cut_off_confirmed", forgottenConfirmed = "forgotten_confirmed"
         case installRefusedOnly = "install_refused_only"
+        case keyUnverified = "key_unverified", scan
     }
 
-    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25, ios-app-flow-2, wizard-1)
+    /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25, ios-app-flow-2, wizard-1,
+    /// amendment 29)
     /// default when absent, so a record written by an earlier build still decodes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -345,6 +362,8 @@ public struct WizardState: Codable, Equatable, Sendable {
         ouraAppCutOffConfirmed = try c.decodeIfPresent(Bool.self, forKey: .ouraAppCutOffConfirmed) ?? false
         forgottenConfirmed = try c.decodeIfPresent(Bool.self, forKey: .forgottenConfirmed) ?? false
         installRefusedOnly = try c.decodeIfPresent(Bool.self, forKey: .installRefusedOnly) ?? false
+        keyUnverified = try c.decodeIfPresent(Bool.self, forKey: .keyUnverified) ?? false
+        scan = try c.decodeIfPresent(Bool.self, forKey: .scan) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -376,6 +395,8 @@ public struct WizardState: Codable, Equatable, Sendable {
         try c.encode(ouraAppCutOffConfirmed, forKey: .ouraAppCutOffConfirmed)
         try c.encode(forgottenConfirmed, forKey: .forgottenConfirmed)
         try c.encode(installRefusedOnly, forKey: .installRefusedOnly)
+        try c.encode(keyUnverified, forKey: .keyUnverified)
+        try c.encode(scan, forKey: .scan)
     }
 }
 

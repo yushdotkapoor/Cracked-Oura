@@ -354,4 +354,29 @@ final class CodecAllowlistTests: XCTestCase {
         assertRefused(frame, Self.pairing(nil), "with no wizard state")
         assertRefused(frame, Self.sync, "in a sync")
     }
+
+    /// Amendment 29 §5.9 test 11 (§9.1): in part "adopt", `24 10 <key>` and `2f 02 03 01` are refused in every
+    /// state, and `2f 11 2d` is allowed only with `escrow_confirmed` and `probe_class` "keyed", whatever the
+    /// install state.
+    func testTheTakeOverRows() {
+        let auth = hex("2f112d") + [UInt8](repeating: 0x5a, count: 16)
+        for state in [InstallState.none, .sent, .acked, .refused, .unknown] {
+            for escrow in [false, true] {
+                for probe in [nil, "keyed", "r02", "battery", "other"] {
+                    for approved in [false, true] {
+                        var wizard = Self.readyWizard()
+                        wizard.part = "adopt"
+                        wizard.installState = state
+                        wizard.escrowConfirmed = escrow
+                        wizard.probeClass = probe
+                        wizard.bundlingApproved = approved
+                        let name = "\(state) \(escrow) \(probe ?? "nil") \(approved)"
+                        assertRefused(hex("2410") + Self.key, Self.pairing(wizard), "install: \(name)")
+                        assertRefused(hex("2f020301"), Self.pairing(wizard), "bundling: \(name)")
+                        XCTAssertEqual(allowed(auth, Self.pairing(wizard)), escrow && probe == "keyed", "auth: \(name)")
+                    }
+                }
+            }
+        }
+    }
 }
