@@ -182,23 +182,28 @@ SELECT date(b.received_at_ms / 1000, 'unixepoch') AS day, printf('%02x', r.tag) 
 FROM ring_record r JOIN ring_upload_batch b ON b.id = r.batch_pk
 WHERE r.tag IN (0x42, 0x85) GROUP BY day, r.tag ORDER BY day, r.tag;
 
--- M 10: the 0x42 records whose seconds (body[0..3], little-endian) are no session's clock_set.unix_s. unix_ms is
--- those seconds and offset_ms = unix_ms - ring_ms, as in Q8c: an offset_ms near Q8c's at that time is the ring's
--- own clock record with other seconds than the phone sent (which the app's exact match misses). unix_ms is null
--- for a body shorter than 4 bytes.
-.print '== Q10c 0x42 records that match no clock_set (M 10)'
-WITH d AS (
-  SELECT x.batch_pk, x.ring_ms,
+-- M 10: the 0x42 records whose seconds (body[0..3], little-endian, the bytes Q8c matches) are no session's
+-- clock_set.unix_s, each with the session whose clock_set.unix_s is nearest (the earlier session on a tie) and
+-- diff_s = the record's seconds - that unix_s. A small diff_s is likely that session's own clock record with
+-- other seconds than the phone sent, which the app's exact match misses. Null unix_s: a body under 4 bytes.
+.print '== Q10c 0x42 records that match no clock_set, with the nearest one (M 10)'
+WITH s AS (
+  SELECT session_id, json_extract(header, '$.clock_set.unix_s') AS unix_s, MIN(id) AS first_id
+  FROM ring_upload_batch WHERE json_extract(header, '$.clock_set') IS NOT NULL GROUP BY session_id, unix_s),
+d AS (
+  SELECT x.id, x.batch_pk, x.ring_ms,
          CASE WHEN length(x.h) = 8 THEN  -- each hex digit times its weight in the little-endian u32
            (SELECT SUM((instr('0123456789ABCDEF', substr(x.h, column1, 1)) - 1) * column2)
             FROM (VALUES (1, 16), (2, 1), (3, 4096), (4, 256), (5, 1048576), (6, 65536), (7, 268435456),
                          (8, 16777216))) END AS unix_s
-  FROM (SELECT batch_pk, ring_ms, hex(substr(body, 1, 4)) AS h FROM ring_record WHERE tag = 0x42) x)
-SELECT d.batch_pk AS batch, d.ring_ms, d.unix_s * 1000 AS unix_ms, d.unix_s * 1000 - d.ring_ms AS offset_ms
-FROM d
-WHERE NOT EXISTS (SELECT 1 FROM ring_upload_batch b
-                  WHERE json_extract(b.header, '$.clock_set.unix_s') = d.unix_s)
-ORDER BY d.batch_pk, d.ring_ms;
+  FROM (SELECT id, batch_pk, ring_ms, hex(substr(body, 1, 4)) AS h FROM ring_record WHERE tag = 0x42) x),
+n AS (
+  SELECT d.batch_pk, d.ring_ms, d.unix_s, s.session_id, d.unix_s - s.unix_s AS diff_s,
+         ROW_NUMBER() OVER (PARTITION BY d.id ORDER BY abs(d.unix_s - s.unix_s), s.first_id) AS k
+  FROM d LEFT JOIN s ON d.unix_s IS NOT NULL
+  WHERE NOT EXISTS (SELECT 1 FROM s e WHERE e.unix_s = d.unix_s))
+SELECT n.batch_pk AS batch, n.ring_ms, n.unix_s, substr(n.session_id, -4) AS near_sess, n.diff_s
+FROM n WHERE n.k = 1 ORDER BY n.batch_pk, n.ring_ms;
 
 -- M 24 (partly; the app's `fetch:` lines give records, bytes and ms exactly): per accepting fetch, its records
 -- (duplicates included), the inserted rows' batch-file bytes (12 + body), and the summary time.
