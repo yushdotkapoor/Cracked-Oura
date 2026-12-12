@@ -499,7 +499,7 @@ final class PairingAdoptTests: XCTestCase {
         let page = w.owner.pages.first { $0.step == .ra2 && $0.message.hasPrefix("This phone holds a key with fingerprint") }?.message ?? ""
         XCTAssertTrue(page.contains(KeyHash.fingerprint(key: old, digest: TestSHA256())), page)
         XCTAssertTrue(page.contains(KeyHash.fingerprint(key: Self.key, digest: TestSHA256())), page)
-        XCTAssertTrue(page.contains("docs/backup.md"))
+        XCTAssertTrue(page.contains("docs/disaster-restore.md"))
         XCTAssertEqual(w.key, old)
         XCTAssertEqual(pending(w), Self.key)
         XCTAssertEqual(w.ring.writes.auths, 1)

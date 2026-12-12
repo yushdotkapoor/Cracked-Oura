@@ -212,8 +212,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// RA1's page, after the last upload.
     static let takeOverIntroText = "If another phone of yours still syncs this ring, stop here."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
-    static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/backup.md."
-    static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/backup.md). Nothing was sent to the ring."
+    static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/disaster-restore.md."
+    static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
     static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
     static let takeOverCutOffText = "Turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
@@ -1513,7 +1513,7 @@ public final class PairingFlow: @unchecked Sendable {
         try await show(.ra2, "Checking the ring's key.")
         let stored = try storedKey(serial, at: .ra2)
         if let stored, let fingerprint = info.keyFingerprint, KeyHash.fingerprint(key: stored, digest: digest) != fingerprint {
-            try await show(.ra2, "This phone holds a key with fingerprint \(KeyHash.fingerprint(key: stored, digest: digest)); your server holds \(fingerprint). If you restored your server, stop: docs/backup.md. Otherwise type the ring's key from your written copy.")
+            try await show(.ra2, "This phone holds a key with fingerprint \(KeyHash.fingerprint(key: stored, digest: digest)); your server holds \(fingerprint). If you restored your server, stop: docs/disaster-restore.md. Otherwise type the ring's key from your written copy.")
         }
         let key = try await escrowedKey(info, stored: stored, at: .ra2)
         let hash = KeyHash.sha256Hex(key: key, digest: digest)
