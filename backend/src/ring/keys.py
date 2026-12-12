@@ -268,9 +268,15 @@ def _parse_file(path: Path) -> Dict[str, Any]:
     return _parse_bytes(raw, path)
 
 
+def _pending_of(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The pending key, unless it is the current key (a file written before audit 1 F3): then nothing is pending."""
+    pending = entry.get("pending")
+    return None if pending is None or _same_key(pending["key_hex"], entry["key_hex"]) else pending
+
+
 def _summary_of(entry: Dict[str, Any]) -> KeySummary:
     verified_at = entry["verified_at"]
-    pending = entry.get("pending")
+    pending = _pending_of(entry)
     return KeySummary(
         escrowed=True,
         fingerprint=_hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH],
@@ -397,7 +403,8 @@ def replace(serial: str, key: bytes) -> Optional[str]:
     """
     For `cli ring set-key --replace` only. Stores `key` for `serial`; a different key stored before
     moves to "previous" with its set_at and the time it was replaced. The new key starts unverified
-    and without a confirmed offline copy. The same key again changes nothing.
+    and without a confirmed offline copy. The same key again changes nothing. A pending key stays,
+    unless it is the new key.
 
     Returns the fingerprint of the key moved to "previous", or None when none was (no key was stored,
     or it was this key).
@@ -417,8 +424,10 @@ def replace(serial: str, key: bytes) -> Optional[str]:
         new["previous"] = list(entry["previous"]) + [
             {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "replaced_at": _iso_from_ms(now_ms)},
         ]
-        if entry.get("pending") is not None:  # a pending key goes only by promotion or the next escrow_pending
-            new["pending"] = entry["pending"]
+        pending = entry.get("pending")
+        # A pending key goes by promotion, the next escrow_pending, or here when it is the new key (audit 1 F3).
+        if pending is not None and not _same_key(pending["key_hex"], key_hex):
+            new["pending"] = pending
         data["rings"][serial] = new
         return (True, _hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH]), True
 
@@ -592,7 +601,7 @@ def all_keys(serial: str) -> List[Dict[str, Any]]:
         "verified_at": entry["verified_at"],
         "offline_copy_confirmed_at": entry["offline_copy_confirmed_at"],
     }]
-    pending = entry.get("pending")
+    pending = _pending_of(entry)
     if pending is not None:
         out.append({
             "current": False,

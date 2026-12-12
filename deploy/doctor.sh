@@ -14,8 +14,8 @@
 # old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"), or ~/.ssh/authorized_keys has
 # the Mac's read-only pull line for DEST (deploy/mac/pull-backups.sh --install); the DNS name in access.env
 # resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies (not
-# done while a reset record or a pending key stands: the ring is in a re-pair) and the age of its last upload
-# (36 hours at most).
+# done while a reset record stands: the ring is in a re-pair; a pending key without one is a left-over, noted)
+# and the age of its last upload (36 hours at most).
 #
 # Read-only: it changes no file's content or mode, starts, stops or reloads nothing, and never runs sudo.
 # (Loading the backend's database module chmods the database to the 0600 it already has, which updates its
@@ -323,41 +323,45 @@ elif ! ring_status=$(cli ring status); then
     todo ring "\`cli ring status\` failed" "$(in_repo "$CLI ring status")"
     todo "last upload" "no ring status" "$(in_repo "$CLI ring status")"
 else
-    serial="" state="" key="" upload="" reset="" repair="" pending="" escrowed_by="" rings=0
+    serial="" state="" key="" upload="" reset="" repair="" pending="" escrowed_by="" pending_fp="" rings=0
     # A reset record and a pending key (amendment 29 section 7.1) are found by their line's label alone, so a
-    # change in the sentence never hides a re-pair; the phone named in it is used only when it parses.
+    # change in the sentence never hides a re-pair; the phone and fingerprint named in it are used only when they
+    # parse.
     repair_re='to be set up again on ([a-z0-9][a-z0-9-]*); not yet confirmed'
     escrowed_re='^  pending key +A new key escrowed by ([a-z0-9][a-z0-9-]*) at '
+    pending_fp_re='\(fingerprint ([0-9a-f]{16})\)'
     # One ring block: "Ring <serial>: <state>", then indented lines, among them "  key ...", "  last upload ...",
     # and, in a re-pair, "  reset ..." and "  pending key ...".
     ring_lines() {
         [ -n "$serial" ] || return 0
         rings=$((rings + 1))
-        local label="ring $serial" why=""
+        local label="ring $serial" why="" note=""
+        # A pending key without a reset record is a left-over (audit 1 F3): the key is judged as usual, with a note.
+        [ -n "$pending" ] && note="; a left-over pending key${pending_fp:+ (fingerprint $pending_fp)} stays until the next re-pair replaces it"
         case $state in
             ended*) done_ "$label" "ended (its uploads stay stored)"; return 0 ;;
             authorised* | registered*)
-                if [ -n "$reset$pending" ]; then
-                    # A reset record or a pending key: the ring is in a re-pair, so its key is never reported as fine.
+                if [ -n "$reset" ]; then
+                    # A reset record: the ring is in a re-pair, so its key is never reported as fine.
                     local phone=${repair:-$escrowed_by}
-                    [ -n "$reset" ] && why="a reset is recorded${repair:+, to be set up again on $repair}"
-                    [ -n "$pending" ] && why="${why:+$why; }a new key${escrowed_by:+ escrowed by $escrowed_by} is not proven on the ring yet"
+                    why="a reset is recorded${repair:+, to be set up again on $repair}"
+                    [ -n "$pending" ] && why="$why; a new key${escrowed_by:+ escrowed by $escrowed_by} is not proven on the ring yet"
                     todo "$label" "${state%%[ ,]*}; in a re-pair: $why" \
                         "finish setting it up on ${phone:-the phone that \`cli ring status\` names} (Ring tab)${reset:+; only if the record is wrong: $(in_repo "$CLI ring mark-reset $serial --clear")}"
                 elif [[ $state == authorised* ]]; then
-                    todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/setup.md step 6)"
+                    todo "$label" "authorised, not registered yet$note" "run the wizard on the app's Ring tab (docs/setup.md step 6)"
                 else
                     case $key in
                         *"2 of 2 copies confirmed"*"; proven on the ring")
-                            done_ "$label" "registered; key: 2 of 2 copies confirmed, proven on the ring" ;;
+                            done_ "$label" "registered; key: 2 of 2 copies confirmed, proven on the ring$note" ;;
                         *"of 2 copies confirmed (offline copy not confirmed)"*)
-                            todo "$label" "registered; the key's offline copy is not confirmed" "$(in_repo "$CLI ring confirm-key $serial")" ;;
+                            todo "$label" "registered; the key's offline copy is not confirmed$note" "$(in_repo "$CLI ring confirm-key $serial")" ;;
                         *"of 2 copies confirmed"*)
-                            todo "$label" "registered; the key is not yet proven on the ring" "sync the ring in the app; its next connection proves the key" ;;
+                            todo "$label" "registered; the key is not yet proven on the ring$note" "sync the ring in the app; its next connection proves the key" ;;
                         *unknown*)
-                            todo "$label" "registered; ring_keys.json cannot be read" "docs/disaster-restore.md" ;;
+                            todo "$label" "registered; ring_keys.json cannot be read$note" "docs/disaster-restore.md" ;;
                         *)
-                            todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
+                            todo "$label" "registered; no key is stored on this server$note" "finish the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
                     esac
                 fi ;;
             *) todo "$label" "state unknown: ${state:0:40}" "$(in_repo "$CLI ring status")" ;;
@@ -376,15 +380,16 @@ else
     while IFS= read -r line; do
         if [[ $line =~ ^Ring\ ([A-Za-z0-9]{1,32}):\ (.*)$ ]]; then
             ring_lines
-            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload="" reset="" repair="" pending="" escrowed_by=""
+            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload="" reset="" repair="" pending="" escrowed_by="" pending_fp=""
         elif [[ $line =~ ^\ \ reset\ allowed\  ]]; then
             :  # a reset permission: the ring is not reset yet
         elif [[ $line =~ ^\ \ reset\  ]]; then
             reset=1 repair=""
             [[ $line =~ $repair_re ]] && repair=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ pending\ key\  ]]; then
-            pending=1 escrowed_by=""
+            pending=1 escrowed_by="" pending_fp=""
             [[ $line =~ $escrowed_re ]] && escrowed_by=${BASH_REMATCH[1]}
+            [[ $line =~ $pending_fp_re ]] && pending_fp=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ key\ +(.*)$ ]]; then
             key=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ last\ upload\ +(.*)$ ]]; then

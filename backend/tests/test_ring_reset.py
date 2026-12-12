@@ -744,6 +744,34 @@ def test_set_key_replace_keeps_the_pending_key(t):
         THIRD_SHA[:16], False, NEW_SHA[:16])
 
 
+def test_set_key_replace_with_the_pending_key_drops_it(t):
+    """Audit 1 F3: a pending key that becomes the current key has no purpose left; nothing then reads as pending."""
+    pending(t)
+    keys.replace(REAL, bytes.fromhex(NEW_KEY_HEX))
+    entry = json.loads(key_file(t.data_dir))["rings"][REAL]
+    assert entry["key_hex"] == NEW_KEY_HEX and "pending" not in entry
+    assert keys.summary(REAL).pending_fingerprint is None
+    assert "pending key" not in t.cli("status").out
+
+
+def test_a_file_whose_pending_key_is_its_current_key_shows_no_pending_key(t):
+    """Audit 1 F3: a file written before the fix may hold the current key as pending too; `ring status` must not say
+    the key is proven and, of the same fingerprint, that it is not."""
+    pending(t)
+    path = Path(t.data_dir) / keys.FILE_NAME
+    data = json.loads(path.read_text())
+    entry = data["rings"][REAL]
+    entry["pending"] = {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "device_id": t.new_id}
+    path.write_text(json.dumps(data))
+    assert keys.summary(REAL).pending_fingerprint is None
+    assert ring(t.new)["key"]["pending"] is None
+    assert [e["pending"] for e in keys.all_keys(REAL)] == [False]
+    out = t.cli("status").out
+    assert "pending key" not in out and f"fingerprint {KEY_FINGERPRINT};" in out and "proven on the ring" in out
+    assert put_verified(t.new, KEY_SHA256).status_code == 204  # the plain verification, never a promotion
+    assert reset_state()["reset_at_ms"] is not None
+
+
 def test_status_shows_the_permission_the_record_and_a_pending_key(t):
     allow(t, "old", "new")
     out = t.cli("status").out
