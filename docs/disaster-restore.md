@@ -119,7 +119,8 @@ the restart can stay hidden. Restore the newest archive you have, then (`cli` is
 1. **Let the phone sync once.** If the archive is from before the ring's registration, its upload gets
    403 `ring_not_registered`; the app then registers the ring again, with the start it noted from the
    server. Until then `cli ring status` shows the ring as `authorised`, and Take over says to wait.
-   Otherwise its uploads simply go on.
+   Otherwise its uploads simply go on. If no phone of yours that synced this ring is left to sync it,
+   stop and ask: do not tap **Start**, which leads to the pages that reset the ring.
 2. **Compare the key fingerprints.** `cli ring status` shows the server's on its key line:
    `key             fingerprint <16 hex characters>; <N> of 2 copies confirmed (offline copy …); …`.
    Take over's key page shows both fingerprints when this phone's key differs from the server's. If they
