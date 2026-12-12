@@ -417,7 +417,7 @@ Read this before the first install. The first install fixes the team and the bun
 > while the ring's memory fills up and overwrites its oldest data. A way to take the ring over again is
 > planned (WP-R), but it does not exist yet.
 >
-> Until it does, **never**:
+> Until these docs lift an item, **never**:
 >
 > - **delete the app** from the iPhone (and so never reinstall it);
 > - **change the team or the bundle id** in `ios/Local.xcconfig`. Both are fixed from the first
@@ -1039,8 +1039,8 @@ From here on the archives hold the ring's key and its registration.
 
 ### 6.11 From now on, never
 
-Until the app can take the ring over again (WP-R), every rule of "Keep the app, its team and its
-bundle id" (step 4) holds. **Never:**
+Until these docs lift an item, every rule of "Keep the app, its team and its bundle id" (step 4)
+holds. **Never:**
 
 - delete the app from the iPhone, or reinstall it;
 - change the team or the bundle id in `ios/Local.xcconfig`;
