@@ -399,6 +399,9 @@ the other lines say. Send the block, and only the block. Never send, paste or ph
 `cli ring show-key`: it is the ring's key in clear. The same by hand: "Test a restore" in
 [backup.md](backup.md).
 
+In this guide, `cli` is short for `backend/venv/bin/python -m backend.src.cli`, run on the Server from
+`~/Oura`: `cli ring status` is `backend/venv/bin/python -m backend.src.cli ring status`.
+
 Backups are done. Restoring onto the server is **not** part of setup:
 [disaster-restore.md](disaster-restore.md) is only for after the server's disk is lost, or when you are
 asked to after `deploy/update.sh` stopped with exit 3 (7.1).
