@@ -235,10 +235,11 @@ public final class PairingFlow: @unchecked Sendable {
     /// P1 for a ring the server lists as registered (§7.2's interim text).
     static let registeredAtP1Text = "This ring is already set up and registered on your server. If this phone synced it before and lost its data, use Take over."
     static let doNotResetText = "Do not reset the ring: this version cannot set a reset ring up again. Stop and ask."
-    /// Recovery list A (the ring refused this phone), as WP-R5 words it.
-    static let recoveryListA = "What to do: 0. If a phone that synced this ring is lost or out of your hands, revoke it first: `cli ring revoke-device <that phone>`. 1. The phone that set the ring up still syncs it: keep it. 2. Pair again on the powered charger, with Bluetooth turned off and on. At most twice. 3. " + doNotResetText + " 4. If nothing works, the data up to the last sync is safe on the server. Set up a new ring."
+    /// Recovery list A (the ring refused this phone), as WP-R5 words it, with audit 1's B-F3/C-8 wording: the
+    /// retirement setup.md 8.2 gives (certificate and ring token), and the buttons a take-over has.
+    static let recoveryListA = "What to do: 0. If a phone that synced this ring is lost or out of your hands, retire it first as docs/setup.md 8.2 says. 1. The phone that set the ring up still syncs it: keep it. 2. Clear the stop, then tap Take over again, on the powered charger, with Bluetooth turned off and on. At most twice. 3. " + doNotResetText + " 4. If nothing works, the data up to the last sync is safe on the server. Set up a new ring."
     /// Recovery list B (the ring holds another key), as WP-R5 words it.
-    static let recoveryListB = "What to do: revoke any device you do not hold (`cli ring revoke-device <name>`). " + doNotResetText
+    static let recoveryListB = "What to do: retire any device you do not hold as docs/setup.md 8.2 says. " + doNotResetText
     /// Said on the pages where the app must stay in front (ios-app-flow-4).
     static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 

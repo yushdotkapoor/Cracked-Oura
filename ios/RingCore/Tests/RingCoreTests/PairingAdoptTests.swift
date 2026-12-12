@@ -339,6 +339,13 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x03).contains(PairingFlow.recoveryListA))
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x01).contains(PairingFlow.recoveryListB))
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x02).contains("as a reset ring"))
+        // Audit 1 item 4: no placeholder command, no "Pair again" (it reads as an iOS re-pair).
+        for list in [PairingFlow.recoveryListA, PairingFlow.recoveryListB] {
+            XCTAssertTrue(list.contains("retire") && list.contains("as docs/setup.md 8.2 says"), list)
+            XCTAssertFalse(list.contains("revoke-device") || list.contains("<"), list)
+            XCTAssertFalse(list.contains("Pair again"), list)
+        }
+        XCTAssertTrue(PairingFlow.recoveryListA.contains("2. Clear the stop, then tap Take over again, on the powered charger, with Bluetooth turned off and on. At most twice."))
     }
 
     /// Test 8 (A28 §6.2 tests 1 and 2 in part adopt): no result twice latches, with two blocks at most; after the
