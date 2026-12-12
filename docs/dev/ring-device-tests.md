@@ -542,6 +542,13 @@ tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
 
 Run the `tail` line again until its last line is `<date> <time> ok` with a time after your `kickstart`.
 
+If `launchctl` says `Could not find service "org.crackedoura.pull-backups"` and `tail` finds no log file,
+the Mac's pull was never set up (the doctor may then show `[not done] backup disk`). This is not a stop:
+write it down and go on, since B2's backup and the one B4's update.sh takes cover this run. If you stop
+later (B4, D11 or [If it stops](#if-it-stops)), say that B3 found no pull: the restore needs the archive
+on the Mac, so you would first get the steps to copy it there. Set the pull up after the run (setup.md
+3.4, the doctor's next step for `backup disk`); until then skip the later "B3's pull again".
+
 **B4 [server]** Update, once (the server's follow-up has landed with this run's code):
 
 ```sh
@@ -575,10 +582,20 @@ Until the phone is updated, the old app keeps syncing as before.
 
 ### Part C. Update the phone
 
-**C1 [Mac]** The iPhone connected by cable (or paired over the network), unlocked:
+**C1 [Mac]** Run this in your Mac's checkout of the repo: the folder that holds
+`ios/scripts/update-phone.sh`. That is not `~/Oura` (the server's path) unless you cloned it there. To
+find it:
 
 ```sh
-cd ~/Oura
+find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
+```
+
+It prints the script's path: `cd` into the part before `/ios/scripts/update-phone.sh`, in double quotes
+if the path holds a space. If it prints nothing, allow Terminal's access prompt or raise the 6. If it
+prints more than one path, use the one you update the phone from. Then, with the iPhone connected by
+cable (or paired over the network), unlocked:
+
+```sh
 ios/scripts/update-phone.sh; echo "exit $?"
 git merge-base --is-ancestor 77c9dc9 HEAD && echo "the Mac built the take-over"
 ```
@@ -649,7 +666,7 @@ deploy/backup-data.sh; echo "exit $?"
 **Must see:** the same `Ring <SERIAL>: registered`, `start` and key line as in B5 (the take-over changes
 none of them); `last upload` at about the D9 time; `records … stored` the same as in B5 or higher (the
 re-read adds no duplicate); the count `1` or more (the server logged RA2's key check);
-`backup-data: wrote …` and `exit 0`. Then B3's pull again.
+`backup-data: wrote …` and `exit 0`. Then B3's pull again, if B3 found it set up.
 
 ### Part E. The first background sync
 
@@ -688,7 +705,9 @@ grep -E 'armed a connect|connected: session started|session ended|connect failed
 order: `take-over from ra1`; `RA4 reads done; insufficient security seen: …` (send the true or false);
 `RA5 probe: keyed`; `RA6 passed; ring entry set to read from cursor 0`; `RA7 registered`; `RA8 session:
 ok`; `take-over finished`; then, later, `armed a connect`, `connected: session started` and `session
-ended: ok (…)`. Keep both files for E4.
+ended: ok (…)`. A session that ends `ok (stopped below the top)`, with `own clock record missed: no
+anchor, stopped below the top` before it, is normal: the ring did not send back that session's own clock
+record (on the first ring 4 of 8 sessions). It is not a warning and not a stop. Keep both files for E4.
 
 **E4 [Mac] Read the first big drain.** RA8 read the ring again from the start of its memory: the largest
 drain this phone makes. Its lines show how many records the ring hands over per fetch, how fast, and in
@@ -697,8 +716,8 @@ its counter: nothing is lost while that lasts, but nothing new is uploaded. In t
 
 ```sh
 cd ~
-sed -n '/RA6 passed; ring entry set to read from cursor 0/,/RA8 session: /p' ring-run1.txt | grep -E 'fetch: back|final: |rebase: |bytes left with nothing delivered|RA8 session: ' > ring-run1-ra8.txt
-sed -n '/RA8 session: /,$p' ring-run1.txt | grep -E 'connected: session started|fetch: back|final: |rebase: |bytes left with nothing delivered|session ended: ' > ring-run1-after.txt
+sed -n '/RA6 passed; ring entry set to read from cursor 0/,/RA8 session: /p' ring-run1.txt | grep -E 'fetch: back|final: |rebase: |bytes left with nothing delivered|tail: [0-9]+ new left for the next session|own clock record missed: no anchor, stopped below the top|RA8 session: ' > ring-run1-ra8.txt
+sed -n '/RA8 session: /,$p' ring-run1.txt | grep -E 'connected: session started|fetch: back|final: |rebase: |bytes left with nothing delivered|tail: [0-9]+ new left for the next session|own clock record missed: no anchor, stopped below the top|session ended: ' > ring-run1-after.txt
 wc -l ring-run1-ra8.txt ring-run1-after.txt
 ```
 
@@ -706,7 +725,8 @@ wc -l ring-run1-ra8.txt ring-run1-after.txt
 it. They hold no serial or key; read them before you send, and if a serial shows anyway, replace it with
 `<SERIAL>`. If `ring-run1-ra8.txt` is empty, the log no longer holds the take-over: say so. If
 `ring-run1-ra8.txt` has no `RA8 session:` line, or `ring-run1-after.txt` is empty, say so when you send
-them.
+them. Sessions that end `ok (the pass limit)` put about 200 `fetch: back` lines each into
+`ring-run1-after.txt`: that is expected, send it anyway.
 
 **Stop and ask** if `ring-run1-after.txt` shows the stall: every session (each ends with a
 `session ended:` line) starts with a `fetch: back` line with the same `n` and `records`, `new 0`, `left`
@@ -717,11 +737,13 @@ hours. E2's `newest reading` then lags too.
 What the files tell us (nothing for you to do; the fields are in
 [The drain's lines](#the-drains-lines-category-drain)):
 - Each `fetch: back` line of RA8's re-read gives `n`, `records`, `left` and `below start`.
-- A fetch with `left` above 0 and `records` below 4096 means the ring hands over fewer records per fetch
-  than the app asks for (4096). That cap, not 4096, sets how far ahead a stored record must lie to stall
-  the drain.
+- A full fetch holds 4095 records: the app asks for 4096 events, and the first ring's full fetches
+  held 4095. A fetch with `left` above 0 and `records` below 4095 means the ring hands over fewer records
+  per fetch. That cap, not 4095, sets how far ahead a stored record must lie to stall the drain.
 - `below start` above 0 on any line means the ring delivers in storage order (M 8's rule, step 0).
 - A full fetch's (`left` above 0) `records`, `bytes` and `ms` give M 24's transfer rate.
+- A session that ends `ok (caught up)` after a `tail:` line: the ring's tail fetches report `left` 0, so
+  the third one ended the session (the live tail). One that ends `ok (the pass limit)`: they do not.
 
 Then, on the server, run the M 8 queries once, as in
 [M 8 from the server's raw store](#m-8-from-the-servers-raw-store), and send the file. Q8a or Q8a2 with

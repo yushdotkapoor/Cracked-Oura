@@ -273,7 +273,16 @@ git clone <the address> ~/Oura
 cd ~/Oura
 ```
 
-Every Mac command below runs from `~/Oura`.
+Every Mac command below runs from this checkout. If you cloned it somewhere else, use that folder: the
+one that holds `ios/scripts/update-phone.sh`. This finds it (`cd` into the part before
+`/ios/scripts/update-phone.sh`, in double quotes if the path holds a space):
+
+```sh
+find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
+```
+
+If it prints nothing, allow Terminal's access prompt or raise the 6. If it prints more than one path, use
+the one you update the phone from.
 
 ### 3.2 Mac: create the backup key (new)
 
@@ -1203,6 +1212,9 @@ steps are not checked.
   exit 3 (7.1): [disaster-restore.md](disaster-restore.md).
 
 ### 7.4 Mac: app updates and the yearly profile (new)
+
+Run the commands below in the Mac's checkout of the repo (3.1: the folder that holds
+`ios/scripts/update-phone.sh`, not the server's `~/Oura`).
 
 `ios/scripts/update-phone.sh` pulls (no separate `git pull` needed), runs the quick checks, builds the
 app and installs it over the one on the phone. It refuses when the team or the bundle id differs from the values of its own
