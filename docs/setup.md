@@ -1069,6 +1069,7 @@ Setup is done.
 ### 7.1 Server: updates (new)
 
 ```sh
+cd ~/Oura
 deploy/update.sh
 ```
 
@@ -1117,6 +1118,7 @@ Run both blocks in the same terminal, from the checkout. First, the way back, as
 records it (this changes nothing):
 
 ```sh
+cd ~/Oura
 OLD=$(sed -n 's/^deployed commit (the way back): \([0-9a-f]\{40,\}\)$/\1/p' .git/cracked-oura-update.stopped)
 echo "${OLD:-none known}"
 ```
@@ -1127,6 +1129,7 @@ echo "${OLD:-none known}"
 Then stop the service, record the way back, check it out and rebuild it:
 
 ```sh
+cd ~/Oura
 systemctl --user stop cracked-oura
 git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
@@ -1167,6 +1170,7 @@ Then run `deploy/doctor.sh` and send what you saw. Leave the stop marker alone u
 ### 7.2 Server: the doctor (new)
 
 ```sh
+cd ~/Oura
 deploy/doctor.sh
 ```
 
@@ -1192,7 +1196,8 @@ steps are not checked.
 - The app's Status tab and `cli ring status` warn when the last backup is more than 48 hours old.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
-- Take a backup right after any change to the ring setup: `deploy/backup-data.sh`.
+- Take a backup right after any change to the ring setup, on the Server: `cd ~/Oura &&
+  deploy/backup-data.sh`.
 - Only after the server's disk is lost, or when you are asked to after `deploy/update.sh` stopped with
   exit 3 (7.1): [disaster-restore.md](disaster-restore.md).
 
