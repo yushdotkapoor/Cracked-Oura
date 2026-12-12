@@ -281,8 +281,9 @@ one that holds `ios/scripts/update-phone.sh`. This finds it (`cd` into the part 
 find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
 ```
 
-If it prints nothing, allow Terminal's access prompt or raise the 6. If it prints more than one path, use
-the one you update the phone from.
+If it prints nothing, allow Terminal's access prompt or raise the 6. If you refused that prompt earlier,
+macOS won't ask again: allow Terminal under System Settings > Privacy & Security > Files and Folders. If it
+prints more than one path, use the one you update the phone from.
 
 ### 3.2 Mac: create the backup key (new)
 

@@ -376,7 +376,7 @@ How the lines answer the rows:
   itself hands the tail over.
 - **M 10:** `clock record known` once, in the first session after R16, on a ring that logs the
   clock command. The server's Q10a and Q10b give each session's own 0x42 and how often 0x42 and
-  0x85 appear.
+  0x85 appear. Q10c lists 0x42 records that match no clock_set, with the nearest one.
 - **M 24:** R16's first drain is its `back none` fetches; each line gives its records, bytes and
   ms. A full fetch holds about 4096 records. The server's Q24 gives the same, partly.
 
@@ -591,9 +591,10 @@ find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
 ```
 
 It prints the script's path: `cd` into the part before `/ios/scripts/update-phone.sh`, in double quotes
-if the path holds a space. If it prints nothing, allow Terminal's access prompt or raise the 6. If it
-prints more than one path, use the one you update the phone from. Then, with the iPhone connected by
-cable (or paired over the network), unlocked:
+if the path holds a space. If it prints nothing, allow Terminal's access prompt or raise the 6. If you
+refused that prompt earlier, macOS won't ask again: allow Terminal under System Settings > Privacy &
+Security > Files and Folders. If it prints more than one path, use the one you update the phone from.
+Then, with the iPhone connected by cable (or paired over the network), unlocked:
 
 ```sh
 ios/scripts/update-phone.sh; echo "exit $?"
