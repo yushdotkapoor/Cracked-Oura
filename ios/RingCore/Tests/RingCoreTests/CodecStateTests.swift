@@ -11,7 +11,7 @@ final class CodecStateTests: XCTestCase {
         "ff_at_top", "clock_record_known", "own_clock_missed", "replaying", "unreachable_suspected",
         "last_evidence_ms", "last_new_data_ms", "last_drain_ms", "next_attempt_ms", "retry_step",
         "damaged_streak", "auth_fail_streak", "registration_pending", "verification_pending", "battery_percent",
-        "battery_at_ms",
+        "battery_at_ms", "cutover_utc_ms", "offline_copy_confirmed",
     ]
     static let outboxKeys: Set<String> = [
         "batch_id", "serial", "file", "attempts", "next_try_ms", "fetched_at_ms", "own_clock_records", "tz_at_ms",
@@ -22,6 +22,7 @@ final class CodecStateTests: XCTestCase {
         "bond_proven", "reset_evidence", "install_state", "install_attempts", "install_ack_inferred",
         "auth_ok", "verified_reported", "reconnect_ok", "bundling_approved", "auth_no_result",
         "install_sent_before", "oura_app_cut_off_confirmed", "forgotten_confirmed", "install_refused_only",
+        "key_unverified", "scan",
     ]
     static let appKeys: Set<String> = [
         "v", "rings", "outbox", "tz_log", "last_tz", "rejections_in_a_row", "sync_latch", "upload_pause",
@@ -254,5 +255,32 @@ final class CodecStateTests: XCTestCase {
         let decoded = try JSONDecoder().decode(RingState.self, from: JSONSerialization.data(withJSONObject: ring))
         XCTAssertEqual(decoded, Self.bareRing())
         XCTAssertNil(decoded.batteryPercent)
+    }
+
+    /// Amendment 29: `cutover_utc_ms` (§6.2), `key_unverified` and `scan` (§5.3, §5.10) are written, and a
+    /// record from before them decodes with nil and false.
+    func testTheTakeOverKeysRoundTripAndDecodeWhenAbsent() throws {
+        var ring = Self.bareRing()
+        ring.cutoverUtcMs = 1_798_000_000_000
+        ring.offlineCopyConfirmed = false
+        XCTAssertEqual(try JSONDecoder().decode(RingState.self, from: JSONEncoder().encode(ring)), ring)
+        var ringObject = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(ring)) as? [String: Any])
+        XCTAssertEqual(ringObject.removeValue(forKey: "cutover_utc_ms") as? Int, 1_798_000_000_000)
+        XCTAssertEqual(ringObject.removeValue(forKey: "offline_copy_confirmed") as? Bool, false)
+        let bare = try JSONDecoder().decode(RingState.self, from: JSONSerialization.data(withJSONObject: ringObject))
+        XCTAssertNil(bare.cutoverUtcMs)
+        XCTAssertNil(bare.offlineCopyConfirmed)
+
+        var wizard = Self.bareWizard()
+        wizard.part = "adopt"
+        wizard.keyUnverified = true
+        wizard.scan = true
+        XCTAssertEqual(try JSONDecoder().decode(WizardState.self, from: JSONEncoder().encode(wizard)), wizard)
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(wizard)) as? [String: Any])
+        XCTAssertEqual(object.removeValue(forKey: "key_unverified") as? Bool, true)
+        XCTAssertEqual(object.removeValue(forKey: "scan") as? Bool, true)
+        let decoded = try JSONDecoder().decode(WizardState.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertFalse(decoded.keyUnverified)
+        XCTAssertFalse(decoded.scan)
     }
 }

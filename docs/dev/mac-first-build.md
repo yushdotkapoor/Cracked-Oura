@@ -32,10 +32,10 @@ Set up the Mac as in step 4 of [setup.md](../setup.md) (Xcode, XcodeGen, the pai
   - If you made `ios/Local.env` earlier, move its team into `ios/Local.xcconfig` (in the
     form of setup.md step 4.2: no `export`, no quotes), then delete `ios/Local.env`. Xcode does not
     read it, and the script says so while it holds a team that `ios/Local.xcconfig` lacks.
-- **Optional: the backend's Python, for 5 cross-check tests.** Without it, these tests skip:
-  1 in RingCore, `CodecWireCrossCheckTests` (1), and 4 in the app, `UploadWireCrossCheckTests`
-  (1), `ServerContractCrossCheckTests` (1) and `BundleCLICrossCheckTests` (2). The summary
-  shows them as 1 skip in ringcore-test and 4 in app-test. They feed what Swift writes to the
+- **Optional: the backend's Python, for 7 cross-check tests.** Without it, these tests skip:
+  1 in RingCore, `CodecWireCrossCheckTests` (1), and 6 in the app, `UploadWireCrossCheckTests`
+  (1), `ServerContractCrossCheckTests` (3) and `BundleCLICrossCheckTests` (2). The summary
+  shows them as 1 skip in ringcore-test and 6 in app-test. They feed what Swift writes to the
   server's own parser and CLI, and what the server answers to Swift's decoder. The backend
   needs Python 3.11 or later; the Command Line Tools' `python3` is 3.9.
   From the repository root:

@@ -8,7 +8,7 @@ import XCTest
 
 #if DEBUG   // the scripted fakes (Sources/UI/Debug) exist in debug builds only (review item 18)
 final class UILogTests: XCTestCase {
-    static let steps = ["p1", "p2", "p3", "p4", "p5"] + (1 ... 17).map { "r\($0)" } + ["syncWait"]
+    static let steps = ["p1", "p2", "p3", "p4", "p5"] + (1 ... 17).map { "r\($0)" } + (1 ... 9).map { "ra\($0)" } + ["syncWait"]
 
     /// The messages, as the real paths write them (review item 13, M20): each path is driven and its lines
     /// are taken from the log, so a message changed at its call site is the one checked.
@@ -95,7 +95,7 @@ final class UILogTests: XCTestCase {
         for line in Set(lines) { XCTAssertEqual(LogScrubber.scrub(line), line) }
         // `describe` is what "run ended" names: every step's stop, and a stop's reason is never in it.
         let steps = Self.steps.map { PairingStep(rawValue: $0)! }
-        XCTAssertEqual(steps.count, 23)
+        XCTAssertEqual(steps.count, 32)
         let reason = "The ring refused the key (25 01 02). No authentication is attempted."
         for outcome in steps.map({ PairingOutcome.stopped(at: $0, reason: reason) }) {
             let line = "wizard: run ended (\(WizardModel.describe(outcome)))"

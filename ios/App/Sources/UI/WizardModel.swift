@@ -34,7 +34,11 @@
 //   to starts once the stop is cleared (A28 §3.2).
 // - A stop is not retried by the wizard itself: WP6d's connect already waits for a background cleanup.
 // - R5 records the ring's Bluetooth identifier in the wizard state (v3 R5's `peripheral_id`; R8 and R12 need
-//   it) when bond question 1 is asked: by then R5 has connected and checked the serial.
+//   it) when bond question 1 is asked: by then R5 has connected and checked the serial. A take-over records it
+//   at RA5's page (amendment 29 §5.10 item 6), and RA3's page asks for the Bluetooth permission as P5's does.
+// - Take over (amendment 29 §5.2): the start page offers it while no wizard is open, for the serial typed
+//   there; for a ring this phone already syncs (an entry and no sync latch) only after a confirmation page.
+//   Retry of a take-over's stop takes over again.
 //
 // Logged (category "pairing"): starts, ends by kind and step, the owner's leaving and the latch cleared.
 // Never a serial, a key or an identifier.
@@ -58,6 +62,8 @@ public struct WizardPage: Equatable, Sendable {
 
     public enum Action: Equatable, Sendable {
         case start, yes, no, submit, cancel, retry, startOver, clearStop, done, abandon
+        /// Amendment 29 §5.2: the start page's Take over, and its confirmation for a ring this phone syncs.
+        case takeOver, confirmTakeOver
     }
 
     /// What the owner types or reads on the page.
@@ -134,8 +140,9 @@ public struct WizardFlow: Sendable {
     /// False once the flow's transport has reached a ring the wizard did not record (R5 refused its serial):
     /// the next run gets a new flow, which scans again. Called with the model's lock held, as `makeFlow`.
     public let reusable: @Sendable () -> Bool
-    /// The flow's transport, when AppScreens made it (tests).
+    /// The flow's transport and first drain's engine, when AppScreens made it (tests).
     var transport: RingTransport?
+    var drain: DrainEngine?
 
     public init(flow: PairingFlow, peripheralId: @escaping @Sendable () -> String?,
                 reusable: @escaping @Sendable () -> Bool = { true }) {
@@ -170,7 +177,11 @@ public final class WizardModel: @unchecked Sendable {
     /// The last run's outcome, until the next start or Done; its page is made from it and the state at each
     /// read, so a stop cleared elsewhere (the status screen) is gone from it too. `startedOver`: Start over
     /// was tapped on this page while the latch was set, so clearing the stop runs (A28 §3.2: either order).
-    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, startedOver: Bool)?
+    /// `takeOver`: the run was a take-over, and so is its Retry.
+    private var result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?, startedOver: Bool,
+                         takeOver: Bool)?
+    /// The serial of a take-over waiting for the owner's confirmation (amendment 29 §5.2).
+    private var confirming: String?
     /// What `PairingFlow.abandon` said, on the start page until the next run (audit wizard-3).
     private var notice: String?
     /// `retryPending` calls in flight, and the start waiting for them to return (A23 §2: one flow, one use).
@@ -209,13 +220,18 @@ public final class WizardModel: @unchecked Sendable {
             if case .pairingPromptSeen = question { self?.recordPeripheral() }
         }
         prompt.beforeShowing { [weak self] step in
-            if step == .p5 { readyPage() }
+            if step == .p5 || step == .ra3 { readyPage() }
+            if step == .ra5 { self?.recordPeripheral() }
             await self?.stepTime(step)
         }
     }
 
     /// The ring's steps: a background task of their own at each page, and auto-lock off while one is up.
-    static let ringSteps: Set<PairingStep> = [.r5, .r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15, .r16]
+    static let ringSteps: Set<PairingStep> = [.r5, .r6, .r7, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15, .r16,
+                                              .ra4, .ra5, .ra6, .ra7, .ra8]
+
+    /// Amendment 29 §5.2: the page before a take-over of a ring this phone already syncs.
+    static let confirmTakeOverText = "This phone already syncs this ring. Take over only to repair it: after a server restore, or when the docs say so."
 
     /// Auto-lock is off only while a run is in flight at one of the ring's steps (R5-R16). On P1-P5 (the key's
     /// pages included), the start, stop and finished pages, and once the run has ended, it is on.
@@ -255,7 +271,9 @@ public final class WizardModel: @unchecked Sendable {
     /// The page, its buttons stamped with what it was built from: the epoch, its question and the latch.
     func page(nowMs: UInt64) -> WizardPage {
         // `self.`: Swift 6.3 resolves a name in a `let`'s own initializer to that `let`, not the property.
-        let (running, result, epoch, notice) = lock.withLock { (self.running, self.result, self.epoch, self.notice) }
+        let (running, result, epoch, notice, confirming) = lock.withLock {
+            (self.running, self.result, self.epoch, self.notice, self.confirming)
+        }
         var page: WizardPage
         var latch: Pause?
         if running {
@@ -265,6 +283,11 @@ public final class WizardModel: @unchecked Sendable {
             latch = now?.syncLatch
             page = Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: now,
                                     startedOver: result.startedOver)
+        } else if let confirming {
+            page = WizardPage(kind: .question, text: Self.confirmTakeOverText,
+                              buttons: [WizardPage.Button(action: .confirmTakeOver, title: "Take over"),
+                                        WizardPage.Button(action: .done, title: "Cancel")],
+                              serial: confirming)
         } else {
             page = startPage()
             page.text = notice ?? ""
@@ -291,9 +314,9 @@ public final class WizardModel: @unchecked Sendable {
 
     private func startPage() -> WizardPage {
         let open = (try? state.read())?.wizard?.serial
-        return WizardPage(kind: .start, entry: .serial,
-                          buttons: [WizardPage.Button(action: .start, title: open == nil ? "Start" : "Continue")],
-                          serial: open)
+        var buttons = [WizardPage.Button(action: .start, title: open == nil ? "Start" : "Continue")]
+        if open == nil { buttons.append(WizardPage.Button(action: .takeOver, title: "Take over")) }
+        return WizardPage(kind: .start, entry: .serial, buttons: buttons, serial: open)
     }
 
     static func questionPage(_ open: OwnerPromptAdapter.Open, text: String) -> WizardPage {
@@ -342,7 +365,9 @@ public final class WizardModel: @unchecked Sendable {
         var page: WizardPage
         switch outcome {
         case .finished:
-            page = WizardPage(kind: .finished, step: .r17, text: lastShown?.step == .r17 ? lastShown?.message ?? "" : "")
+            // R17's closing page, or a take-over's (RA9).
+            let closing = lastShown.flatMap { [.r17, .ra9].contains($0.step) ? $0 : nil }
+            page = WizardPage(kind: .finished, step: closing?.step ?? .r17, text: closing?.message ?? "")
             page.buttons = [WizardPage.Button(action: .done, title: "Done")]
             return page
         case .stopped(let step, let reason):
@@ -362,6 +387,15 @@ public final class WizardModel: @unchecked Sendable {
         // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
         let latched = page.latchReason != nil
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
+        // Amendment 29 §5.5: a take-over whose stop closed its wizard (RA1's closing stops, RA6's latches) offers
+        // no Retry; an RA1 stop before the wizard opened keeps it.
+        if !latched, let step = page.step, PairingFlow.isTakeOver(step),
+           state?.wizard.map({ $0.serial == serial && $0.part == "adopt" }) != true {
+            var closed = true
+            if step == .ra1 { closed = false }
+            if case .stopped(.ra1, let reason) = outcome { closed = PairingFlow.closesTakeOver(.ra1, reason) }
+            if closed { page.buttons = [] }
+        }
         // P1's key restore (a P2 stop with no wizard of this ring) sends nothing to the ring, so it keeps Retry
         // while the latch is set where Retry can change the outcome (a mistyped key, no server, no escrow yet):
         // not once the key is back, nor while R11's report is pending (WP-P C).
@@ -410,9 +444,16 @@ public final class WizardModel: @unchecked Sendable {
             prompt.answer(questionId, answer)
         case .start:
             await start(serial: text.trimmingCharacters(in: .whitespaces), epoch: mine, tapped: .start)
+        case .takeOver:
+            await takeOver(serial: text.trimmingCharacters(in: .whitespaces), epoch: mine)
+        case .confirmTakeOver:
+            guard let serial = lock.withLock({ epoch == mine ? confirming : nil }) else { return }
+            await start(serial: serial, epoch: mine, tapped: .confirmTakeOver, takeOver: true)
         case .retry:
-            guard let serial = lock.withLock({ epoch == mine ? result?.serial : nil }) else { return }
-            await start(serial: serial, epoch: mine, tapped: .retry)
+            // A run that stopped in a take-over retries as one, so a Retry never enters P1 (amendment 29 §5.5).
+            guard let (serial, takeOver) = lock.withLock({ epoch == mine ? result.map { ($0.serial, $0.takeOver || Self.inTakeOver($0)) } : nil })
+            else { return }
+            await start(serial: serial, epoch: mine, tapped: .retry, takeOver: takeOver)
         case .startOver:
             await startOver(epoch: mine)
         case .abandon:
@@ -423,6 +464,7 @@ public final class WizardModel: @unchecked Sendable {
             lock.withLock {
                 guard epoch == mine, offered(.done) else { return }
                 result = nil
+                confirming = nil
                 epoch += 1
             }
             notify()
@@ -445,15 +487,39 @@ public final class WizardModel: @unchecked Sendable {
     /// `makeFlow`, it reads the state (the store never calls the model).
     private func offered(_ action: WizardPage.Action) -> Bool {
         guard !running else { return false }
-        guard let result else { return action == .start }
+        if result == nil, confirming != nil { return action == .confirmTakeOver || action == .done }
+        guard let result else { return action == .start || (action == .takeOver && (try? state.read())?.wizard == nil) }
         return Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: try? state.read(),
                                 startedOver: result.startedOver).actions.contains(action)
     }
 
+    private static func inTakeOver(_ result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?,
+                                              startedOver: Bool, takeOver: Bool)) -> Bool {
+        if case .stopped(let step, _) = result.outcome { return PairingFlow.isTakeOver(step) }
+        return result.lastShown.map { PairingFlow.isTakeOver($0.step) } ?? false
+    }
+
+    /// Take over (amendment 29 §5.2): at once, unless this phone already syncs the ring (an entry and no sync
+    /// latch); then the confirmation page first.
+    private func takeOver(serial: String, epoch mine: Int) async {
+        guard ServerClient.isSerial(serial) else { return }
+        let now = try? state.read()
+        guard now?.rings[serial] != nil, now?.syncLatch == nil else {
+            return await start(serial: serial, epoch: mine, tapped: .takeOver, takeOver: true)
+        }
+        let asked: Bool = lock.withLock {
+            guard epoch == mine, offered(.takeOver) else { return false }
+            confirming = serial
+            epoch += 1
+            return true
+        }
+        if asked { notify() }
+    }
+
     /// One `run` for `serial`, unless one is in flight or, for an owner's action, its page's `epoch` has
     /// moved on or the page no longer offers the `tapped` button. Returns once it has returned and its
-    /// page is up.
-    func start(serial: String, epoch from: Int? = nil, tapped: WizardPage.Action? = nil) async {
+    /// page is up. `takeOver`: the run opens a take-over when no wizard is open.
+    func start(serial: String, epoch from: Int? = nil, tapped: WizardPage.Action? = nil, takeOver: Bool = false) async {
         guard ServerClient.isSerial(serial) else { return }
         var stale = false
         let leave: Leave? = lock.withLock {
@@ -468,6 +534,7 @@ public final class WizardModel: @unchecked Sendable {
             runSerial = serial
             result = nil
             notice = nil
+            confirming = nil
             prompt.clear()
             let leave = Leave()
             leaving = leave
@@ -488,7 +555,7 @@ public final class WizardModel: @unchecked Sendable {
         log.note("pairing", "wizard: run started")
         let endRun = await duringRun()
         let outcome = await withTaskGroup(of: PairingOutcome?.self) { group -> PairingOutcome in
-            group.addTask { await run.run(serial: serial) }
+            group.addTask { await run.run(serial: serial, takeOver: takeOver) }
             group.addTask {
                 await leave.wait()
                 return nil
@@ -514,7 +581,7 @@ public final class WizardModel: @unchecked Sendable {
         if case .stopped(at: .syncWait, _) = outcome { recheckArming() }
         let shown = prompt.lastShown
         lock.withLock {   // `running` kept every other writer out since the claim: this run's epoch is current
-            result = (serial, outcome, shown, false)
+            result = (serial, outcome, shown, false, takeOver)
             epoch += 1
             leaving = nil
             running = false

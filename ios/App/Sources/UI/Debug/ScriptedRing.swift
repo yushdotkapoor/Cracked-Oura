@@ -459,13 +459,23 @@ final class UIServer: ServerAPI, @unchecked Sendable {
                 serial: serial)
     }
 
-    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws {
-        try await enter("markKeyVerified")
+    /// `checkOnly` (amendment 29 §5.6) compares the full hash and changes nothing.
+    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws {
+        try await enter(checkOnly ? "checkKey" : "markKeyVerified")
+        if checkOnly {
+            let held = lock.withLock { keyHex[serial] }.map { hex in
+                KeyHash.sha256Hex(key: stride(from: 0, to: hex.count - 1, by: 2).compactMap {
+                    UInt8(String(Array(hex)[$0 ... $0 + 1]), radix: 16)
+                }, digest: digest)
+            }
+            guard held == keySha256 else { throw ServerError(status: 409, code: "key_mismatch", retryAfter: nil) }
+            return
+        }
         lock.withLock { _rings[serial]?.keyVerified = true }
     }
 
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
         try await enter("register")
         return try lock.withLock {
             guard var ring = _rings[serial] else { throw ServerError(status: 403, code: "ring_not_authorised", retryAfter: nil) }

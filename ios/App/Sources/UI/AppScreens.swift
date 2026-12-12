@@ -95,26 +95,29 @@ public final class AppScreens: @unchecked Sendable {
         return Task { for serial in serials { await wizard.retryPending(serial: serial) } }
     }
 
-    /// A flow for `serial` over the ring's one transport when its identifier is known (the ring's entry, or
-    /// the wizard's record), else the scanning one; R16 drains through the background's engine when the ring
-    /// has an entry, else through one of its own on the flow's transport.
+    /// A flow for `serial` by Rule LINK (amendment 29 §5.10): over the ring's one transport for the wizard's
+    /// recorded identifier, else the entry's unless the wizard scans; else the scanning one, after
+    /// `releaseRing`. The first drain runs on the background's engine only when the flow's identifier is the
+    /// entry's, else on one of the flow's own on its transport.
     static func flow(serial: String, services: AppServices, owner: OwnerPrompt, server: ServerAPI? = nil) -> WizardFlow {
         let parts = services.parts
         let state = try? services.state.read()
-        let known = state?.rings[serial]?.peripheralId ?? state?.wizard.flatMap { $0.serial == serial ? $0.peripheralId : nil }
+        let wizard = state?.wizard.flatMap { $0.serial == serial ? $0 : nil }
+        let entryId = state?.rings[serial]?.peripheralId
+        let known = wizard?.peripheralId ?? (wizard?.scan == true ? nil : entryId)
         let transport: RingTransport
         let ble: BLETransport
         if let known {
             let linked = services.links.transport(serial: serial, peripheralId: known)
             (transport, ble) = (linked, linked.base)
         } else {
-            // A cleared identifier (R5's "no", Abandon): the idle link of the old one would keep the scan from
-            // adopting the same ring again (WP-P review).
-            services.links.dropIdle(serial: serial)
+            // A cleared identifier (R5's "no", Abandon, a take-over's scan): the old link would keep the scan
+            // from adopting the same ring again (WP-P review).
+            services.releaseRing(serial: serial)
             let scanning = parts.central.transport(peripheralId: nil, log: parts.log)
             (transport, ble) = (RoutedTransport(serial: serial, scanning: scanning, links: services.links, log: parts.log), scanning)
         }
-        let drain = services.engine(serial: serial) ?? DrainEngine(DrainDependencies(
+        let drain = (known != nil && known == entryId ? services.engine(serial: serial) : nil) ?? DrainEngine(DrainDependencies(
             transport: transport, cipher: parts.cipher, digest: parts.digest, clock: parts.clock, zone: parts.zone,
             ids: parts.ids, state: services.state, keys: parts.keychain, sink: services.uploader,
             notifier: parts.notifier, log: parts.log, appInfo: parts.appInfo, gate: services.gate))
@@ -124,16 +127,20 @@ public final class AppScreens: @unchecked Sendable {
                                keys: parts.keychain, owner: owner, state: services.state, drain: drain,
                                notifier: parts.notifier, log: parts.log, gate: services.gate,
                                keyedProbeReply: parts.keyedProbeReply)
-        // Kept for the next run only while its transport has reached no ring, or the one the state records:
-        // a ring R5 refused (another serial) is never recorded, and a new flow scans again.
+        // Kept for the next run only while its transport has reached no ring, or the one the state records
+        // (item 7: the wizard's, else the entry's while it does not scan): a ring R5 refused (another serial)
+        // is never recorded, and a new flow scans again. A flow that reached nothing while the wizard scans is
+        // not kept, so that Retry releases the ring again (protocol:P4-3).
         let store = services.state
         var made = WizardFlow(flow: flow, peripheralId: { ble.peripheralId }, reusable: {
-            guard let reached = ble.peripheralId?.lowercased() else { return true }
             let now = try? store.read()
-            let recorded = now?.rings[serial]?.peripheralId ?? now?.wizard.flatMap { $0.serial == serial ? $0.peripheralId : nil }
+            let w = now?.wizard.flatMap { $0.serial == serial ? $0 : nil }
+            guard let reached = ble.peripheralId?.lowercased() else { return w?.scan != true }
+            let recorded = w?.peripheralId ?? (w?.scan == true ? nil : now?.rings[serial]?.peripheralId)
             return recorded?.lowercased() == reached
         })
         made.transport = transport
+        made.drain = drain
         return made
     }
 }
@@ -251,12 +258,13 @@ struct CurrentServerAPI: ServerAPI {
     func status() async throws -> ServerStatus { try await client().status() }
     func ring(serial: String) async throws -> RingInfo? { try await client().ring(serial: serial) }
     func escrowKey(serial: String, keyHex: String) async throws { try await client().escrowKey(serial: serial, keyHex: keyHex) }
-    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool) async throws {
-        try await client().markKeyVerified(serial: serial, keySha256: keySha256, offlineCopyConfirmed: offlineCopyConfirmed)
+    func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws {
+        try await client().markKeyVerified(serial: serial, keySha256: keySha256, offlineCopyConfirmed: offlineCopyConfirmed,
+                                           checkOnly: checkOnly)
     }
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
         try await client().register(serial: serial, hardwareId: hardwareId, firmware: firmware, bootloader: bootloader,
-                                    api: api, tz: tz, utcOffsetSeconds: utcOffsetSeconds)
+                                    api: api, tz: tz, utcOffsetSeconds: utcOffsetSeconds, startHintMs: startHintMs)
     }
 }

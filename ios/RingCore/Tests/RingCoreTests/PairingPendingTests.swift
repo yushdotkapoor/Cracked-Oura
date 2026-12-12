@@ -95,6 +95,7 @@ final class PairingPendingTests: XCTestCase {
         retryPending(w)
         XCTAssertFalse(w.state.rings[w.serial]!.verificationPending)
         XCTAssertEqual(w.server.verified.map(\.keySha256), [KeyHash.sha256Hex(key: w.key!, digest: TestSHA256())])
+        XCTAssertNil(w.state.rings[w.serial]!.offlineCopyConfirmed, "a first pairing's entry: P4 confirmed the copy")
         XCTAssertEqual(w.server.verified.map(\.offline), [true])
         XCTAssertEqual(Array(w.server.calls.dropFirst(serverCalls)), ["markKeyVerified"])
         XCTAssertEqual(w.ring.totalCalls, ringCalls)
@@ -178,32 +179,48 @@ final class PairingPendingTests: XCTestCase {
     }
 
     /// A server that never answers: `retryPending` returns after 10 s, the call in flight cancelled, the flag
-    /// still set, and nothing left sleeping.
+    /// still set, and nothing left sleeping. It registers before it verifies (amendment 29 §6.2).
     func testRetryPendingGivesUpAfter10Seconds() {
         let w = PairingWorld()
         w.server.unreachable = ["register", "markKeyVerified"]
         XCTAssertEqual(w.run(), .finished)
         w.server.unreachable = []
-        w.server.hang = ["markKeyVerified"]
+        w.server.hang = ["register"]
         let start = w.now
+        let calls = w.server.calls.count
         retryPending(w)
         XCTAssertEqual(w.now - start, PairingFlow.retryPendingBoundMs)
-        XCTAssertTrue(w.state.rings[w.serial]!.verificationPending)
-        XCTAssertTrue(w.state.rings[w.serial]!.registrationPending, "the registration after it never started")
+        XCTAssertTrue(w.state.rings[w.serial]!.registrationPending)
+        XCTAssertTrue(w.state.rings[w.serial]!.verificationPending, "the verification after it never started")
         XCTAssertEqual(w.sim.clock.sleeping, 0)
         XCTAssertEqual(w.log.count(containing: "pending retries gave up after 10 s"), 1)
-        XCTAssertFalse(w.server.calls.suffix(1).contains("register"), "no call starts after giving up")
+        XCTAssertEqual(Array(w.server.calls.dropFirst(calls)), ["register"], "no call starts after giving up")
 
-        // The registration itself hangs.
+        // The verification itself hangs, after the registration's 200.
         let v = PairingWorld()
-        v.server.unreachable = ["register"]
+        v.server.unreachable = ["register", "markKeyVerified"]
         XCTAssertEqual(v.run(), .finished)
         v.server.unreachable = []
-        v.server.hang = ["register"]
+        v.server.hang = ["markKeyVerified"]
         let vStart = v.now
         retryPending(v)
         XCTAssertEqual(v.now - vStart, PairingFlow.retryPendingBoundMs)
-        XCTAssertTrue(v.state.rings[v.serial]!.registrationPending)
+        XCTAssertFalse(v.state.rings[v.serial]!.registrationPending)
+        XCTAssertTrue(v.state.rings[v.serial]!.verificationPending)
         XCTAssertEqual(v.sim.clock.sleeping, 0)
+    }
+
+    /// Amendment 29 §6.2: with both pending, `retryPending` registers first, then verifies: verifying first
+    /// would set the server's `verified_at` and void the start hint.
+    func testRetryPendingRegistersBeforeItVerifies() {
+        let w = PairingWorld()
+        w.server.unreachable = ["register", "markKeyVerified"]
+        XCTAssertEqual(w.run(), .finished)
+        w.server.unreachable = []
+        let calls = w.server.calls.count
+        retryPending(w)
+        XCTAssertEqual(Array(w.server.calls.dropFirst(calls)), ["register", "markKeyVerified"])
+        XCTAssertFalse(w.state.rings[w.serial]!.registrationPending)
+        XCTAssertFalse(w.state.rings[w.serial]!.verificationPending)
     }
 }

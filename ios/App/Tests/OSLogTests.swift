@@ -1438,7 +1438,7 @@ final class OSLogTests: XCTestCase {
             (0 ... 255).map { b in (0 ..< n).map { "byte\($0)=\(bytes[($0 * 37 + b) % 256])" }.joined(separator: " ") }
         }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
-        let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + ["syncWait"]
+        let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + (1 ... 9).map { "ra\($0)" } + ["syncWait"]
         // Samples by `<file>: <expression>`, or by the expression in any file.
         var values: [String: [String]] = [
             // BLETransport: an ATT error code is one byte.

@@ -100,6 +100,8 @@ public enum OwnerAnswer: Sendable {
 public enum PairingStep: String, Sendable {
     case p1, p2, p3, p4, p5
     case r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17
+    /// Take over a ring that holds our key (amendment 29 §5.3), the wizard's part "adopt".
+    case ra1, ra2, ra3, ra4, ra5, ra6, ra7, ra8, ra9
     /// The waiting page while `SessionGate.enterPairing()` waits for a session (amendment 22 item 5). Never
     /// persisted; the app tells the page by this step, never by its text.
     case syncWait
