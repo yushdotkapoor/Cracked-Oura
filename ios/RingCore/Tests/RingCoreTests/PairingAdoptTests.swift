@@ -11,7 +11,7 @@ final class PairingAdoptTests: XCTestCase {
     static let key: [UInt8] = Array(0x40 ..< 0x50)
     static let cutover: UInt64 = PairingWorld.start - 86_400_000
     static let warn = PairingFlow.noForgetText
-    static var hash: String { KeyHash.sha256Hex(key: key, digest: TestSHA256()) }
+    static var keyHash: String { KeyHash.sha256Hex(key: key, digest: TestSHA256()) }
 
     /// The server's one registered ring, its key escrowed (verified or not) and on the ring. With `keychain` the
     /// phone's Keychain holds the key; with `entry` the phone has the ring's entry (identifier I1, cursor C,
@@ -119,7 +119,7 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(Array(fetch[4 ..< 12]), [UInt8](repeating: 0, count: 8), "RA8's session starts at 0")
         XCTAssertEqual(w.shown(), [.ra1, .ra1, .ra2, .ra3, .ra4, .ra5, .ra6, .ra7, .ra8, .ra9])
         XCTAssertEqual(w.server.hints, [Self.cutover])
-        XCTAssertEqual(w.server.checks, [Self.hash])
+        XCTAssertEqual(w.server.checks, [Self.keyHash])
         XCTAssertTrue(w.server.verified.isEmpty, "a verified key: nothing to report")
         XCTAssertNil(w.wizard)
         XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
@@ -199,7 +199,7 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(atRA7.value?.wizard?.authOk, true)
         XCTAssertEqual(w.key, Self.key)
         XCTAssertEqual(pending(w), Self.key)
-        XCTAssertEqual(w.server.checks, [Self.hash])
+        XCTAssertEqual(w.server.checks, [Self.keyHash])
         XCTAssertEqual(w.owner.asked, ["enterExistingKey", "confirmOuraAppCutOff"])
     }
 
@@ -596,8 +596,8 @@ final class PairingAdoptTests: XCTestCase {
             XCTAssertEqual(w.run(), .finished)
             XCTAssertEqual(atRA6.value?.wizard?.keyUnverified, true)
             XCTAssertEqual(verifiedAtRA6, false, "RA2's check verifies nothing")
-            XCTAssertEqual(w.server.checks, [Self.hash])
-            XCTAssertEqual(w.server.verified.map(\.keySha256), [Self.hash])
+            XCTAssertEqual(w.server.checks, [Self.keyHash])
+            XCTAssertEqual(w.server.verified.map(\.keySha256), [Self.keyHash])
             XCTAssertEqual(w.server.verified.map(\.offline), [false])
             let block = w.trace.firstIndex("ring write 2f 11 2d")
             let report = w.trace.firstIndex("server markKeyVerified")
@@ -629,7 +629,7 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(ended, true)
         XCTAssertEqual(Array(w.server.calls.dropFirst(calls)), ["register", "markKeyVerified"])
         XCTAssertEqual(w.state.rings[w.serial]?.verificationPending, false)
-        XCTAssertEqual(w.server.verified.map(\.keySha256), [Self.hash])
+        XCTAssertEqual(w.server.verified.map(\.keySha256), [Self.keyHash])
         XCTAssertEqual(w.server.verified.map(\.offline), [false])
     }
 
