@@ -68,7 +68,7 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(w.wizard)
         XCTAssertEqual(w.ring.connectCalls, 0)
         XCTAssertEqual(w.ring.writes, [])
-        XCTAssertEqual(w.server.checks, [])
+        XCTAssertEqual(w.server.calls, [], "the server was asked nothing (review 7a11f2d5 item 7)")
         XCTAssertEqual(w.owner.asked, [])
         try w.store.update { $0.drainPause = nil }
         XCTAssertEqual(w.run(), .finished)
