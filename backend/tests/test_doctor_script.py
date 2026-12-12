@@ -526,11 +526,11 @@ def tx(fn, *args):
 tx(store.authorise_ring, serial, now - 7_200_000)
 tx(store.register_ring, serial, {}, "UTC", now - 3_600_000)
 keys.escrow(serial, k0, phone)
-keys.mark_verified(serial, keys.key_sha256(k0), True)
+keys.mark_verified(serial, keys.key_sha256(k0), state != "left_over_offline_unconfirmed")
 tx(store.record_reset, serial, phone, phone, now)              # a reset reported, phone to set it up again
 keys.escrow_pending(serial, k1, phone)                         # its re-pair escrowed k1
 tx(store.clear_reset, serial)                                  # then `mark-reset --clear`: k1 is left over
-if state != "pending_left_over":
+if state.startswith("set_key") or state.startswith("pending_equals"):
     keys.replace(serial, k1)                                   # disaster-restore step 2 with k1, the newest key
 if state == "pending_equals_current_file":                     # a file written before the fix
     path = Path(keys._path())
@@ -545,6 +545,9 @@ K1_FP = "811407f10d6c0f49"
 @pytest.mark.parametrize("state, reason, next_step", [
     ("pending_left_over", "registered; key: 2 of 2 copies confirmed, proven on the ring; a left-over pending key "
      f"(fingerprint {K1_FP}) stays until the next re-pair replaces it", ""),
+    ("left_over_offline_unconfirmed", "registered; the key's offline copy is not confirmed; a left-over pending key "
+     f"(fingerprint {K1_FP}) stays until the next re-pair replaces it",
+     f"(cd {{repo}} && backend/venv/bin/python -m backend.src.cli ring confirm-key {SERIAL})"),
     ("set_key_same_as_pending", "registered; the key's offline copy is not confirmed",
      f"(cd {{repo}} && backend/venv/bin/python -m backend.src.cli ring confirm-key {SERIAL})"),
     ("pending_equals_current_file", "registered; the key's offline copy is not confirmed",
@@ -561,8 +564,9 @@ def test_a_left_over_pending_key_with_the_real_cli(box, state, reason, next_step
     assert made.returncode == 0, made.stderr
     status = subprocess.run([sys.executable, "-m", "backend.src.cli", "ring", "status"], cwd=REPO, env=env,
                             check=True, capture_output=True, text=True, timeout=120).stdout
-    assert ("  pending key " in status) == (state == "pending_left_over"), status
-    if state != "pending_left_over":
+    left_over = state in ("pending_left_over", "left_over_offline_unconfirmed")
+    assert ("  pending key " in status) == left_over, status
+    if not left_over:
         assert f"  key             fingerprint {K1_FP};" in status, status
     rc, lines, output = box.run(None)
     assert lines[f"ring {SERIAL}"] == (next_step == "", reason, next_step.replace(
