@@ -8,10 +8,17 @@ the fingerprint is the first 16 of them.
 
     {"version": 1, "rings": {"<serial>": {"key_hex": 32 lowercase hex, "set_at": ISO UTC, "device_id": str,
         "verified_at": ISO UTC|null, "offline_copy_confirmed_at": ISO UTC|null,
-        "previous": [{"key_hex", "set_at", "replaced_at"}]}}}
+        "previous": [{"key_hex", "set_at", "replaced_at"}],
+        "pending": {"key_hex", "set_at", "device_id"}}}}      # optional (amendment 29 section 7.1)
 
 Times are written with millisecond precision, so `verified_at_ms` (the V of the cutover rule, C3-A4)
 is exact. `verified_at` and `offline_copy_confirmed_at` are set once and never changed afterwards.
+
+`pending` is a re-pair's new key, escrowed by the repair device after a recorded reset and not yet
+proven on the ring. Absent means none, so a file written before it existed loads unchanged (and an
+older server loads a file that has one: it only checks that the required keys are present). It
+becomes the current key only by `promote`, with its full hash, and goes only by that or by the next
+`escrow_pending`; `replace` keeps it.
 
 **Key material is a secret.** This module never logs it and never puts it in an exception message.
 The stat cache holds summaries only, never a key. `all_keys` (for `cli ring show-key`) is the only
@@ -62,6 +69,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _DEVICE_ID_RE = re.compile(r"[0-9a-f]{8}")
 _ENTRY_KEYS = frozenset({"key_hex", "set_at", "device_id", "verified_at", "offline_copy_confirmed_at", "previous"})
 _PREVIOUS_KEYS = frozenset({"key_hex", "set_at", "replaced_at"})
+_PENDING_KEYS = frozenset({"key_hex", "set_at", "device_id"})
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ONE_MS = timedelta(milliseconds=1)
 
@@ -104,6 +112,10 @@ class KeySummary:
     verified: bool
     offline_copy_confirmed: bool
     verified_at_ms: Optional[int] = None
+    # The pending key (amendment 29 section 7.1); all three None when there is none.
+    pending_fingerprint: Optional[str] = None
+    pending_device_id: Optional[str] = None
+    pending_set_at_ms: Optional[int] = None
 
 
 _NO_KEY = KeySummary(escrowed=False, fingerprint=None, verified=False, offline_copy_confirmed=False,
@@ -207,6 +219,13 @@ def _valid_entry(entry: Any) -> bool:
             return False
         if not _is_key_hex(old["key_hex"]) or not _is_time(old["set_at"]) or not _is_time(old["replaced_at"]):
             return False
+    pending = entry.get("pending")
+    if pending is not None:
+        if not isinstance(pending, dict) or not _PENDING_KEYS <= pending.keys():
+            return False
+        if not _is_key_hex(pending["key_hex"]) or not _is_time(pending["set_at"]) or not isinstance(
+                pending["device_id"], str):
+            return False
     return True
 
 
@@ -251,12 +270,16 @@ def _parse_file(path: Path) -> Dict[str, Any]:
 
 def _summary_of(entry: Dict[str, Any]) -> KeySummary:
     verified_at = entry["verified_at"]
+    pending = entry.get("pending")
     return KeySummary(
         escrowed=True,
         fingerprint=_hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH],
         verified=verified_at is not None,
         offline_copy_confirmed=entry["offline_copy_confirmed_at"] is not None,
         verified_at_ms=_ms_from_iso(verified_at) if verified_at is not None else None,
+        pending_fingerprint=_hash_of_hex(pending["key_hex"])[:FINGERPRINT_LENGTH] if pending else None,
+        pending_device_id=pending["device_id"] if pending else None,
+        pending_set_at_ms=_ms_from_iso(pending["set_at"]) if pending else None,
     )
 
 
@@ -394,6 +417,8 @@ def replace(serial: str, key: bytes) -> Optional[str]:
         new["previous"] = list(entry["previous"]) + [
             {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "replaced_at": _iso_from_ms(now_ms)},
         ]
+        if entry.get("pending") is not None:  # a pending key goes only by promotion or the next escrow_pending
+            new["pending"] = entry["pending"]
         data["rings"][serial] = new
         return (True, _hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH]), True
 
@@ -434,6 +459,82 @@ def mark_verified(serial: str, key_sha256: str, offline_copy_confirmed: bool) ->
     _mutate(apply)
 
 
+def escrow_pending(serial: str, key: bytes, device_id: str) -> None:
+    """
+    Stores `key` as the pending key of `serial` (amendment 29 section 7.1, a re-pair's `PUT key` with
+    `"replacement": true`; the service has checked that a reset record names `device_id` as the repair
+    device). The current key is not touched. A pending key stored before is replaced; the same key again
+    changes nothing. NoKey, and nothing changes, when no current key is stored: there is nothing to replace.
+    """
+    serial = _check_serial(serial)
+    key_hex = _key_hex(key)
+    device_id = _check_device_id(device_id)
+
+    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+        entry = data["rings"].get(serial)
+        if entry is None:
+            raise NoKey(f"No key is stored for ring {serial}.")
+        pending = entry.get("pending")
+        if pending is not None and _same_key(pending["key_hex"], key_hex):
+            return False, False
+        entry["pending"] = {"key_hex": key_hex, "set_at": _iso_from_ms(_now_ms()), "device_id": device_id}
+        return True, True
+
+    if _mutate(apply):
+        logger.info("A pending key was stored for ring %s by %s (fingerprint %s); its key is unchanged.", serial,
+                    device_id, _hash_of_hex(key_hex)[:FINGERPRINT_LENGTH])
+
+
+def promote(serial: str, key_sha256: str, offline_copy_confirmed: bool) -> None:
+    """
+    The ring accepted the pending key whose hash is `key_sha256` (amendment 29 section 7.1, endpoint 5): it
+    becomes the current key, with its own set_at and device, verified now and, when `offline_copy_confirmed`
+    is true, with its offline copy confirmed now. The key it replaces moves to "previous" as `replace` moves
+    it. Otherwise raises KeyMismatch (NoKey when no key is stored) and changes nothing.
+    """
+    serial = _check_serial(serial)
+    if not isinstance(offline_copy_confirmed, bool):
+        raise KeyStoreError("offline_copy_confirmed is true or false.")
+
+    def apply(data: Dict[str, Any]) -> Tuple[None, bool]:
+        entry = data["rings"].get(serial)
+        if entry is None:
+            raise NoKey(f"No key is stored for ring {serial}.")
+        pending = entry.get("pending")
+        if pending is None or not _matches(pending, key_sha256):
+            raise KeyMismatch(f"The hash does not match the pending key of ring {serial}.")
+        now_iso = _iso_from_ms(_now_ms())
+        data["rings"][serial] = {
+            "key_hex": pending["key_hex"],
+            "set_at": pending["set_at"],
+            "device_id": pending["device_id"],
+            "verified_at": now_iso,
+            "offline_copy_confirmed_at": now_iso if offline_copy_confirmed else None,
+            "previous": list(entry["previous"]) + [
+                {"key_hex": entry["key_hex"], "set_at": entry["set_at"], "replaced_at": now_iso},
+            ],
+        }
+        return None, True
+
+    _mutate(apply)
+    logger.info("The pending key of ring %s was proven on the ring and is now its key (fingerprint %s).", serial,
+                key_sha256[:FINGERPRINT_LENGTH])
+
+
+def matches(serial: str, key_sha256: Any, pending: bool = False) -> bool:
+    """
+    True when `key_sha256` (64 lowercase hex) is the hash of the current key of `serial` or, with
+    `pending`, of its pending key; False when there is no such key. The 64 characters are compared in
+    constant time (hmac.compare_digest). Reads the file itself, never the cache. KeyFileError when it
+    cannot be read.
+    """
+    serial = _check_serial(serial)
+    entry = _parse_file(_path())["rings"].get(serial)
+    if entry is not None and pending:
+        entry = entry.get("pending")
+    return entry is not None and _matches(entry, key_sha256)
+
+
 def mark_offline_confirmed(serial: str, key_sha256: Optional[str] = None) -> None:
     """
     The owner re-entered the whole key and it matched (`cli ring confirm-key`): sets
@@ -470,11 +571,11 @@ def summary(serial: str) -> KeySummary:
 
 def all_keys(serial: str) -> List[Dict[str, Any]]:
     """
-    For `cli ring show-key` only: every key held for `serial`, the current one first, then the
-    previous ones from the most recently replaced. Each is a dict with `current`, `key_hex`,
-    `fingerprint`, `set_at`, `replaced_at`, `device_id`, `verified_at` and `offline_copy_confirmed_at`
-    (the last three are null for a previous key). Empty when no key is stored. Reads the file itself,
-    never the cache.
+    For `cli ring show-key` only: every key held for `serial`, the current one first, then the pending
+    one if there is one, then the previous ones from the most recently replaced. Each is a dict with
+    `current`, `pending`, `key_hex`, `fingerprint`, `set_at`, `replaced_at`, `device_id`, `verified_at`
+    and `offline_copy_confirmed_at` (the last three are null for a previous key, and the last two for
+    the pending key). Empty when no key is stored. Reads the file itself, never the cache.
     """
     serial = _check_serial(serial)
     entry = _parse_file(_path())["rings"].get(serial)
@@ -482,6 +583,7 @@ def all_keys(serial: str) -> List[Dict[str, Any]]:
         return []
     out = [{
         "current": True,
+        "pending": False,
         "key_hex": entry["key_hex"],
         "fingerprint": _hash_of_hex(entry["key_hex"])[:FINGERPRINT_LENGTH],
         "set_at": entry["set_at"],
@@ -490,9 +592,23 @@ def all_keys(serial: str) -> List[Dict[str, Any]]:
         "verified_at": entry["verified_at"],
         "offline_copy_confirmed_at": entry["offline_copy_confirmed_at"],
     }]
+    pending = entry.get("pending")
+    if pending is not None:
+        out.append({
+            "current": False,
+            "pending": True,
+            "key_hex": pending["key_hex"],
+            "fingerprint": _hash_of_hex(pending["key_hex"])[:FINGERPRINT_LENGTH],
+            "set_at": pending["set_at"],
+            "replaced_at": None,
+            "device_id": pending["device_id"],
+            "verified_at": None,
+            "offline_copy_confirmed_at": None,
+        })
     for old in reversed(entry["previous"]):
         out.append({
             "current": False,
+            "pending": False,
             "key_hex": old["key_hex"],
             "fingerprint": _hash_of_hex(old["key_hex"])[:FINGERPRINT_LENGTH],
             "set_at": old["set_at"],

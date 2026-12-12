@@ -24,6 +24,10 @@ Ring upload (design B1, C and A5):
     python -m backend.src.cli ring redecode [--serial S] [--from YYYY-MM-DD]
                                                          Ask the decoder to decode again; clears failed chunks
     python -m backend.src.cli ring status                      The ring status, the backup time and the warnings
+    python -m backend.src.cli ring allow-reset <serial> --device NAME [--to NAME]
+                                                         Allow one controlled reset from that phone (30 minutes)
+    python -m backend.src.cli ring mark-reset <serial> [--to NAME | --clear]
+                                                         Record a reset ring for one phone to set up again
 
 Failed imports kept for retry (through the running service):
     python -m backend.src.cli import-retry [<sha256> | --newest] [--url URL] [--password-stdin]
@@ -449,10 +453,14 @@ def _cmd_ring_show_key(args: argparse.Namespace) -> int:
         return _error(f"No key is stored for ring {serial}.")
     print(f"Ring {serial}: {len(listed)} key{'s' if len(listed) != 1 else ''}, the current one first.")
     for entry in listed:
+        label = "current key" if entry["current"] else "pending key" if entry["pending"] else "previous key"
         print()
-        print(f"{'current key' if entry['current'] else 'previous key':14}{_grouped(entry['key_hex'])}")
+        print(f"{label:14}{_grouped(entry['key_hex'])}")
         print(f"  fingerprint {entry['fingerprint']}")
-        if entry["current"]:
+        if entry["pending"]:
+            print(f"  set         {entry['set_at']} by device {entry['device_id']}")
+            print("  pending, not proven on the ring")
+        elif entry["current"]:
             source = ("from the command line" if entry["device_id"] == ring_keys.CLI_DEVICE_ID
                       else f"by device {entry['device_id']}")
             print(f"  set         {entry['set_at']} {source}")
@@ -859,6 +867,125 @@ def _cmd_ring_redecode(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- The controlled reset and the re-pair (amendment 29 sections 7.1 and 8.6) -------------------------------------
+#
+# Only the owner, on the server, gives the permission and sets, rebinds or clears the record: a device token never
+# can (R2-2). Neither command asks for the typed serial; both refuse to run as root.
+
+def _unrevoked_phones() -> Dict[str, str]:
+    """Name -> id of every unrevoked ring device (dashboard tokens are not phones). DeviceFileError when unreadable."""
+    return {d["name"]: d["id"] for d in ring_devices.list_devices()
+            if d["scope"] == ring_devices.SCOPE and not d["revoked"]}
+
+
+def _require_live_role() -> None:
+    """Both reset commands, both forms: a controlled reset and its record exist on a live instance only (A5)."""
+    current = ring_role.read_role()
+    if current is None:
+        raise _Refused("This data directory has no instance role, so the ring endpoints are off. Run "
+                       "`ring init-role live` first.")
+    if current != "live":
+        raise _Refused(f"This is a {current} instance: a controlled reset and its record exist on a live "
+                       "instance only.")
+
+
+def _phone_id(phones: Dict[str, str], name: str, option: str) -> str:
+    if name not in phones:
+        raise _Refused(f"{option} {name!r} is not an unrevoked device (`ring list-devices` lists them).")
+    return phones[name]
+
+
+def _cmd_ring_allow_reset(args: argparse.Namespace) -> int:
+    if _refuse_root("allow-reset"):
+        return 1
+    serial = args.serial
+    from backend.src.ring import service, store
+
+    now_ms = store.clock_ms()
+    try:
+        _check_serial(serial)
+        _require_live_role()
+        phones = _unrevoked_phones()
+        device_id = _phone_id(phones, args.device, "--device")
+        to_name = args.device if args.to is None else args.to
+        to_id = _phone_id(phones, to_name, "--to")
+        key = ring_keys.summary(serial)
+        if not (key.escrowed and key.verified and key.offline_copy_confirmed):
+            raise _Refused(f"The key of ring {serial} must be stored, proven on the ring and its offline copy "
+                           "confirmed (`ring status` shows which is missing).")
+        backup_ms = service._backup_last_ok_at_ms()
+        if backup_ms is None or now_ms - backup_ms >= BACKUP_WARNING_MS:  # under 48 h: a destructive step follows
+            raise _Refused("The last successful backup must be less than 48 hours old: run one first "
+                           "(docs/backup.md).")
+        with _ring_transaction(commit=True) as conn:
+            record = store.reset_state(conn, serial)
+            if record is None or record["state"] != "registered":
+                raise _Refused(f"Ring {serial} is not registered on this server.")
+            if record["reset_at_ms"] is not None:
+                raise _Refused(f"A reset of ring {serial} is already recorded (`ring status`).")
+            replaced = record["reset_allowed_until_ms"] is not None
+            until = store.allow_reset(conn, serial, device_id, to_id, now_ms)
+    except _Refused as e:
+        return _error(f"{e} Nothing was changed.")
+    except (ring_devices.DeviceError, ring_keys.KeyStoreError) as e:
+        return _error(f"{e} Nothing was changed.")
+    except sqlite3.Error as e:
+        return _database_error(e)
+    print(f"{args.device} may now send ring {serial} one reset, until {_when(until)} (30 minutes)."
+          + (" The earlier permission is replaced." if replaced else ""))
+    print(f"On {args.device}, use Reset the ring. It syncs first, then erases the ring's key, its pairings and its "
+          "memory: records the ring made after that last sync are lost. Until it is set up again, the ring is open "
+          f"to any phone in range, so set it up right after with Start on {to_name}, which makes a new key.")
+    return 0
+
+
+def _cmd_ring_mark_reset(args: argparse.Namespace) -> int:
+    if _refuse_root("mark-reset"):
+        return 1
+    serial = args.serial
+    from backend.src.ring import store
+
+    try:
+        _check_serial(serial)
+        _require_live_role()
+        if args.clear:
+            with _ring_transaction(commit=True) as conn:
+                if store.reset_state(conn, serial) is None:
+                    raise _Refused(f"Ring {serial} is not authorised on this server.")
+                cleared = store.clear_reset(conn, serial)
+            print(f"The reset record of ring {serial} is cleared." if cleared
+                  else f"No reset of ring {serial} is recorded; nothing changed.")
+            return 0
+        if not ring_keys.summary(serial).escrowed:
+            raise _Refused(f"No key of ring {serial} is stored on this server, so there is no key to replace: a "
+                           "reset ring without one is set up by a first pairing (Start).")
+        phones = _unrevoked_phones()
+        if args.to is not None:
+            to_name = args.to
+            to_id = _phone_id(phones, to_name, "--to")
+        elif len(phones) == 1:
+            (to_name, to_id), = phones.items()
+        else:
+            listed = ", ".join(sorted(phones)) or "none"
+            raise _Refused(f"Name the phone that sets the ring up again with --to (unrevoked devices: {listed}).")
+        with _ring_transaction(commit=True) as conn:
+            record = store.reset_state(conn, serial)
+            if record is None or record["state"] == "ended":
+                raise _Refused(f"Ring {serial} is not authorised or registered on this server.")
+            withdrawn = record["reset_allowed_until_ms"] is not None
+            store.mark_reset(conn, serial, to_id, store.clock_ms())
+    except _Refused as e:
+        return _error(f"{e} Nothing was changed.")
+    except (ring_devices.DeviceError, ring_keys.KeyStoreError) as e:
+        return _error(f"{e} Nothing was changed.")
+    except sqlite3.Error as e:
+        return _database_error(e)
+    print(f"Ring {serial} is recorded as reset. Only {to_name} may set it up again: tap Start there, which makes a "
+          f"new key. `ring mark-reset --clear {serial}` takes the record back."
+          + (" The open reset permission is withdrawn." if withdrawn else ""))
+    return 0
+
+
 # `ring status`: what `GET /api/ring/v1/status` returns (A4), with the lines of design C, amendment 1 A4-1 and
 # C-1, amendment 3 C3-A4, amendment 10 F-4, amendment 14 A-4 and P-2, amendment 15 A-4 and D-1 point 7.
 
@@ -990,7 +1117,27 @@ def _ring_lines(ring: Dict[str, Any]) -> List[str]:
         lines.append("  key             unknown (key file unreadable)")
     else:
         lines.append("  key             none stored on this server")
+    lines += _reset_lines(ring)
     lines += [f"  Warning: {warning}" for warning in _ring_warnings(ring)]
+    return lines
+
+
+def _reset_lines(ring: Dict[str, Any]) -> List[str]:
+    """Amendment 29 sections 7.1 and 8.6: the reset permission, the reset record and a pending key, when there are."""
+    lines = []
+    pending = (ring.get("key") or {}).get("pending")
+    if pending:
+        lines.append(f"  pending key     A new key escrowed by {pending['device']} at {_when(pending['set_at_ms'])}, "
+                     f"not proven on the ring (fingerprint {pending['fingerprint']}).")
+    if ring.get("reset_at_ms") is not None:
+        by = ring.get("reset_device")
+        by = "`cli ring mark-reset`" if by == ring_keys.CLI_DEVICE_ID else by
+        lines.append(f"  reset           Ring reset reported by {by} at {_when(ring['reset_at_ms'])}, "
+                     f"to be set up again on {ring.get('repair_device')}; not yet confirmed by a new pairing.")
+    until = ring.get("reset_allowed_until_ms")
+    if until is not None:
+        lines.append(f"  reset allowed   for {ring.get('reset_allowed_device')} until {_when(until)}, "
+                     f"then set up again on {ring.get('reset_allowed_to_device')}")
     return lines
 
 
@@ -1415,6 +1562,23 @@ def _add_ring_commands(commands) -> None:
     status = ring_commands.add_parser(
         "status", help="the ring status (no reading values), the backup time and the warnings")
     status.set_defaults(func=_cmd_ring_status)
+
+    allow_reset = ring_commands.add_parser(
+        "allow-reset", help="allow one phone to send the ring one controlled reset within 30 minutes")
+    allow_reset.add_argument("serial")
+    allow_reset.add_argument("--device", required=True, metavar="NAME", help="the phone that sends the reset")
+    allow_reset.add_argument("--to", metavar="NAME",
+                             help="the phone that sets the ring up again (default: the sending phone)")
+    allow_reset.set_defaults(func=_cmd_ring_allow_reset)
+
+    mark_reset = ring_commands.add_parser(
+        "mark-reset", help="record that the ring was reset, so that one phone may set it up again with a new key")
+    mark_reset.add_argument("serial")
+    which = mark_reset.add_mutually_exclusive_group()
+    which.add_argument("--to", metavar="NAME",
+                       help="the phone that sets the ring up again (default: the only unrevoked device)")
+    which.add_argument("--clear", action="store_true", help="take the record back (a pending key is kept)")
+    mark_reset.set_defaults(func=_cmd_ring_mark_reset)
 
 
 def _add_import_retry_command(commands) -> None:

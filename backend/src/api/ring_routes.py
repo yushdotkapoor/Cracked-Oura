@@ -7,6 +7,8 @@ The ring upload API, /api/ring/v1/ (design v3 A1 and A3).
     4  PUT  /rings/{serial}/key            key escrow                device token   4,096 bytes
     5  PUT  /rings/{serial}/key/verified   key proven on the ring    device token   4,096 bytes
     6  GET  /status                        app screen, dashboard     any credential
+       PUT  /rings/{serial}/reset          reset report (a29 8.6)    device token   4,096 bytes
+       DELETE /rings/{serial}/reset        its withdrawal            device token   no body read
 
 Rules for every route here:
 
@@ -46,7 +48,7 @@ logger = logging.getLogger("RingAPI")
 
 PREFIX = "/api/ring/v1"
 MAX_BATCH_BYTES = wire.MAX_BODY_BYTES            # endpoint 1
-MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4 and 5
+MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4 and 5, and the reset report
 RATE_MAX_REQUESTS = 300                          # per device token ...
 RATE_WINDOW_S = 600                              # ... in any 10 minutes, then 429 `rate`
 BYTE_BUDGET_PER_DAY = 256 * 1024 * 1024          # per device token and UTC day, then 429 `byte_budget`
@@ -297,6 +299,25 @@ async def mark_key_verified(request: Request) -> Response:
     body = await _small_body(request, device_id)
     serial = _serial(request)
     await asyncio.to_thread(service.mark_key_verified, device_id, serial, body)
+    return Response(status_code=204)
+
+
+@router.put("/rings/{serial}/reset")
+@_guarded
+async def report_reset(request: Request) -> Response:
+    device_id = _device_only(request)
+    body = await _small_body(request, device_id)
+    serial = _serial(request)
+    await asyncio.to_thread(service.report_reset, device_id, serial, body)
+    return Response(status_code=204)
+
+
+@router.delete("/rings/{serial}/reset")
+@_guarded
+async def withdraw_reset(request: Request) -> Response:
+    device_id = _device_only(request)
+    serial = _serial(request)
+    await asyncio.to_thread(service.withdraw_reset, device_id, serial)
     return Response(status_code=204)
 
 

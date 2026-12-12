@@ -13,8 +13,9 @@
 # live; backup.conf is there; the backup timer is enabled; lingering is on; the last backup is under 48 hours
 # old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"), or ~/.ssh/authorized_keys has
 # the Mac's read-only pull line for DEST (deploy/mac/pull-backups.sh --install); the DNS name in access.env
-# resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies and
-# the age of its last upload (36 hours at most).
+# resolves and its port answers from here; and, per ring in `cli ring status`, its state and key copies (not
+# done while a reset record or a pending key stands: the ring is in a re-pair) and the age of its last upload
+# (36 hours at most).
 #
 # Read-only: it changes no file's content or mode, starts, stops or reloads nothing, and never runs sudo.
 # (Loading the backend's database module chmods the database to the 0600 it already has, which updates its
@@ -322,28 +323,41 @@ elif ! ring_status=$(cli ring status); then
     todo ring "\`cli ring status\` failed" "$(in_repo "$CLI ring status")"
     todo "last upload" "no ring status" "$(in_repo "$CLI ring status")"
 else
-    serial="" state="" key="" upload="" rings=0
-    # One ring block: "Ring <serial>: <state>", then indented lines, among them "  key ..." and "  last upload ...".
+    serial="" state="" key="" upload="" repair="" pending="" rings=0
+    # The lines of a reset record and of a pending key (amendment 29 section 7.1): the phone named in each.
+    reset_re='^  reset +Ring reset reported by .* to be set up again on ([a-z0-9][a-z0-9-]*); not yet confirmed'
+    pending_re='^  pending key +A new key escrowed by ([a-z0-9][a-z0-9-]*) at '
+    # One ring block: "Ring <serial>: <state>", then indented lines, among them "  key ...", "  last upload ...",
+    # and, in a re-pair, "  reset ..." and "  pending key ...".
     ring_lines() {
         [ -n "$serial" ] || return 0
         rings=$((rings + 1))
-        local label="ring $serial"
+        local label="ring $serial" why=""
         case $state in
             ended*) done_ "$label" "ended (its uploads stay stored)"; return 0 ;;
-            authorised*) todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
-            registered*)
-                case $key in
-                    *"2 of 2 copies confirmed"*"; proven on the ring")
-                        done_ "$label" "registered; key: 2 of 2 copies confirmed, proven on the ring" ;;
-                    *"of 2 copies confirmed (offline copy not confirmed)"*)
-                        todo "$label" "registered; the key's offline copy is not confirmed" "$(in_repo "$CLI ring confirm-key $serial")" ;;
-                    *"of 2 copies confirmed"*)
-                        todo "$label" "registered; the key is not yet proven on the ring" "sync the ring in the app; its next connection proves the key" ;;
-                    *unknown*)
-                        todo "$label" "registered; ring_keys.json cannot be read" "docs/disaster-restore.md" ;;
-                    *)
-                        todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
-                esac ;;
+            authorised* | registered*)
+                if [ -n "$repair$pending" ]; then
+                    # A reset record or a pending key: the ring is in a re-pair, so its key is never reported as fine.
+                    [ -n "$repair" ] && why="a reset is recorded, to be set up again on $repair"
+                    [ -n "$pending" ] && why="${why:+$why; }a new key escrowed by $pending is not proven on the ring yet"
+                    todo "$label" "${state%%[ ,]*}; in a re-pair: $why" \
+                        "finish setting it up on ${repair:-$pending} (Ring tab)${repair:+; only if the record is wrong: $(in_repo "$CLI ring mark-reset $serial --clear")}"
+                elif [[ $state == authorised* ]]; then
+                    todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/setup.md step 6)"
+                else
+                    case $key in
+                        *"2 of 2 copies confirmed"*"; proven on the ring")
+                            done_ "$label" "registered; key: 2 of 2 copies confirmed, proven on the ring" ;;
+                        *"of 2 copies confirmed (offline copy not confirmed)"*)
+                            todo "$label" "registered; the key's offline copy is not confirmed" "$(in_repo "$CLI ring confirm-key $serial")" ;;
+                        *"of 2 copies confirmed"*)
+                            todo "$label" "registered; the key is not yet proven on the ring" "sync the ring in the app; its next connection proves the key" ;;
+                        *unknown*)
+                            todo "$label" "registered; ring_keys.json cannot be read" "docs/disaster-restore.md" ;;
+                        *)
+                            todo "$label" "registered; no key is stored on this server" "finish the wizard on the app's Ring tab (docs/setup.md step 6)" ;;
+                    esac
+                fi ;;
             *) todo "$label" "state unknown: ${state:0:40}" "$(in_repo "$CLI ring status")" ;;
         esac
         case $state in registered*) ;; *) return 0 ;; esac
@@ -360,7 +374,11 @@ else
     while IFS= read -r line; do
         if [[ $line =~ ^Ring\ ([A-Za-z0-9]{1,32}):\ (.*)$ ]]; then
             ring_lines
-            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload=""
+            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload="" repair="" pending=""
+        elif [[ $line =~ $reset_re ]]; then
+            repair=${BASH_REMATCH[1]}
+        elif [[ $line =~ $pending_re ]]; then
+            pending=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ key\ +(.*)$ ]]; then
             key=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ last\ upload\ +(.*)$ ]]; then

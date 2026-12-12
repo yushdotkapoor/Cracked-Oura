@@ -22,6 +22,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -184,9 +185,13 @@ def _when_utc(ms):
     return "never" if ms is None else datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _ring_status(monkeypatch, state="registered", escrowed=True, offline=True, verified=True, upload_age_s=3600):
-    """escrowed=None: ring_keys.json could not be read (service.UNKNOWN_KEY_BLOCK)."""
-    """What `cli ring status` prints for one ring, made by the CLI's own _status_lines."""
+def _ring_status(monkeypatch, state="registered", escrowed=True, offline=True, verified=True, upload_age_s=3600,
+                 reset=None, pending=None):
+    """
+    What `cli ring status` prints for one ring, made by the CLI's own _status_lines. escrowed=None: ring_keys.json
+    could not be read (service.UNKNOWN_KEY_BLOCK). reset: (reporting device, repair device) of a reset record,
+    "cli" for `cli ring mark-reset`; pending: the device that escrowed a pending key (amendment 29 section 7.1).
+    """
     from backend.src import cli
 
     monkeypatch.setattr(cli, "_when", _when_utc)
@@ -198,8 +203,12 @@ def _ring_status(monkeypatch, state="registered", escrowed=True, offline=True, v
         {"at_ms": now_ms - upload_age_s * 1000, "device": "iphone", "records": 3},
         "key": {"escrowed": escrowed, "fingerprint": "0123456789abcdef", "verified": verified,
                 "offline_copy_confirmed": offline, "confirmed_copies": int(bool(escrowed)) + int(offline),
-                "warning": None},
+                "warning": None,
+                "pending": pending and {"fingerprint": "fedcba9876543210", "device": pending,
+                                        "set_at_ms": now_ms - 600_000}},
     }
+    if reset:
+        ring.update(reset_at_ms=now_ms - 3_600_000, reset_device=reset[0], repair_device=reset[1])
     status = {"role": "live", "server_time_ms": now_ms, "backup": {"last_ok_at_ms": now_ms}, "rings": [ring],
               "import_retry": None}
     return "\n".join(cli._status_lines(status) + ["", "Device tokens:   none"]) + "\n"
@@ -374,6 +383,14 @@ CASES = [
      "-m backend.src.cli ring status"),
     ("upload-none", None, {}, {"upload_age_s": None}, {f"last upload {SERIAL}"}, f"last upload {SERIAL}",
      "sync the ring"),
+    ("ring-reset-reported", None, {}, {"reset": ("old-phone", "new-phone")}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
+     "finish setting it up on new-phone (Ring tab)"),
+    ("ring-reset-marked-by-cli", None, {}, {"reset": ("cli", "new-phone")}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
+     f"-m backend.src.cli ring mark-reset {SERIAL} --clear"),
+    ("ring-key-pending", None, {}, {"pending": "new-phone"}, {f"ring {SERIAL}"}, f"ring {SERIAL}",
+     "finish setting it up on new-phone (Ring tab)"),
+    ("ring-authorised-with-a-reset", None, {}, {"state": "authorised", "reset": ("cli", "new-phone")},
+     {f"ring {SERIAL}"}, f"ring {SERIAL}", "finish setting it up on new-phone (Ring tab)"),
     ("no-ring-real-cli", None, {}, None, {"ring", "last upload"}, "ring", "-m backend.src.cli ring authorise <serial>"),
     ("data-dir-not-private", lambda b: b.data.chmod(0o750), {}, {}, {"password", "ring", "last upload"}, "password",
      "chmod 700 "),
@@ -404,6 +421,27 @@ def test_each_item_not_done_says_why_and_what_comes_next(box, monkeypatch, chang
         assert "init-role" not in lines[item][2], output
     if item == "nginx site" and next_step.startswith("| sudo"):
         assert "can't check without sudo" in lines[item][1]
+
+
+@pytest.mark.parametrize("reset, pending, reason, next_step", [
+    (None, None, "registered; key: 2 of 2 copies confirmed, proven on the ring", ""),
+    (("old-phone", "new-phone"), None, "registered; in a re-pair: a reset is recorded, to be set up again on new-phone",
+     "finish setting it up on new-phone (Ring tab); only if the record is wrong: (cd {repo} && "
+     "backend/venv/bin/python -m backend.src.cli ring mark-reset " + SERIAL + " --clear)"),
+    (None, "new-phone", "registered; in a re-pair: a new key escrowed by new-phone is not proven on the ring yet",
+     "finish setting it up on new-phone (Ring tab)"),
+    (("cli", "new-phone"), "other-phone", "registered; in a re-pair: a reset is recorded, to be set up again on "
+     "new-phone; a new key escrowed by other-phone is not proven on the ring yet",
+     "finish setting it up on new-phone (Ring tab); only if the record is wrong: (cd {repo} && "
+     "backend/venv/bin/python -m backend.src.cli ring mark-reset " + SERIAL + " --clear)"),
+])
+def test_a_reset_record_or_a_pending_key_is_never_a_done_key(box, monkeypatch, reset, pending, reason, next_step):
+    """Amendment 29 section 7.1: while either stands the ring is in a re-pair; the key is not reported as fine."""
+    rc, lines, output = box.run(_ring_status(monkeypatch, reset=reset, pending=pending))
+    done, got_reason, got_next = lines[f"ring {SERIAL}"]
+    assert (done, got_reason) == (next_step == "", reason), output
+    assert got_next == next_step.replace("{repo}", shlex.quote(os.path.realpath(box.golden.tree))), output
+    assert rc == (0 if done else 1) and lines[f"last upload {SERIAL}"][0], output
 
 
 # A made-up public key: never a real one, and never to be printed.

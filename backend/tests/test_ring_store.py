@@ -1082,6 +1082,9 @@ RING_OBJECT_KEYS = {
     "cutover_clamped_from_ms", "end_at", "end_utc_ms", "battery", "records_total", "resume_cursor_ms",
     "last_upload", "last_new_records_received_ms", "last_record_local", "records_24h", "volume_warning",
     "export_rows_after_cutover", "decode",
+    # Amendment 29 section 7.1: the reset permission and record, devices by name.
+    "reset_at_ms", "reset_device", "repair_device", "reset_allowed_until_ms", "reset_allowed_device",
+    "reset_allowed_to_device",
 }
 DECODE_KEYS = {
     "version", "pending", "last_ok_at_ms", "last_error", "undated_records", "outside_interval_records",
@@ -1106,6 +1109,8 @@ def test_ring_object_of_an_authorised_ring(env):
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,
                    "collided_rows": 0, "failed_records": 0, "failed_chunks": [], "undated_windows": 0,
                    "far_windows": 0},
+        "reset_at_ms": None, "reset_device": None, "repair_device": None, "reset_allowed_until_ms": None,
+        "reset_allowed_device": None, "reset_allowed_to_device": None,
     }
 
 
