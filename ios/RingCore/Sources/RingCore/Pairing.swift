@@ -209,31 +209,45 @@ public final class PairingFlow: @unchecked Sendable {
     static let neverListText = "Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if the phone loses its pairing with the ring. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone, and its Reset menu); delete this app; or build it with another team or bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."
 
     // Take over (amendment 29 §5.5; WP-R5's interim texts).
-    /// RA1's page, after the last upload.
-    static let takeOverIntroText = "If another phone of yours still syncs this ring, stop here."
+    /// RA3's page, after RA1's last-upload line (audit 1 B-F1: RA1's page does not wait, RA3's does).
+    static let takeOverIntroText = "If another phone of yours still syncs this ring, tap Not done and stop here."
+    /// RA1's 404: a take-over needs a registered ring, so never the first pairing's `cli ring authorise` (audit 1 C-2).
+    static let takeOverUnknownRingText = "Your server does not know this serial. Check it for typos and tap Change the serial. If it is right, stop and ask: a take-over needs a ring that is registered on your server."
+    /// RA2's 400 `bad_body`: the server predates the take-over; the stop closes it, so syncs go on (audit 1 D-2).
+    static let takeOverOldServerText = "Your server is older than this app. Update the server (deploy/update.sh), then tap Change the serial and Take over again. Nothing was sent to the ring."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
     /// The start of RA1's texts for a ring in another state than "registered".
     static let takeOverStatePrefix = "Your server lists this ring as "
     static let takeOverResetPrefix = "Your server records that this ring was reset ("
     static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/disaster-restore.md."
     static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
+    /// RA1 under a drain pause other than `reset_sent` (audit 1 B-F2).
+    static let takeOverPausedText = "Ring sync is paused (see the Status tab). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
-    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
-    static let takeOverCutOffText = "Turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
+    static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. " + secondIconText + " Keep any other Oura ring out of range. Do not use Forget This Device."
+    /// RA3's Not done: a stop before the ring is touched.
+    static let takeOverCutOffText = "Nothing was sent to the ring. If another phone of yours still syncs this ring, tap Abandon this pairing and stop here. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
+    /// Not done once Abandon is refused (an RA6 with no result, `abandonAllowed`): the page offers no Abandon (review 7a11f2d5 finding 2).
+    static let takeOverCutOffNoAbandonText = "Nothing more was sent to the ring. If another phone of yours still syncs this ring, stop here and ask: this take-over can no longer be abandoned. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
-    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher and delete any older copy of Ring Sync: their link can hide the ring. Then tap Retry."
+    /// The only Ring Sync to delete is a second icon, never the app in use (audit 1 C-7, item 13).
+    static let secondIconText = "If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
+    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Ring Sync. " + secondIconText + " Then tap Retry."
     static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
     static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
     static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."
     static let takeOverDrainText = "The first reading of the ring did not finish. Put the ring on its charger next to this phone and tap Retry."
+    /// RA8's session skipped on a drain pause (its START sets `outbox_full`, review 7a11f2d5 finding 3): the charger does not help.
+    static let takeOverDrainPausedText = "Ring sync is paused (see the Status tab). Clear the pause there: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing is lost."
     static let takeOverDoneText = "This phone now syncs the ring. If another phone synced it, keep that phone, untouched, until this one has synced overnight in the background and shows Batches waiting: 0."
     /// P1 for a ring the server lists as registered (§7.2's interim text).
     static let registeredAtP1Text = "This ring is already set up and registered on your server. If this phone synced it before and lost its data, use Take over."
     static let doNotResetText = "Do not reset the ring: this version cannot set a reset ring up again. Stop and ask."
-    /// Recovery list A (the ring refused this phone), as WP-R5 words it.
-    static let recoveryListA = "What to do: 0. If a phone that synced this ring is lost or out of your hands, revoke it first: `cli ring revoke-device <that phone>`. 1. The phone that set the ring up still syncs it: keep it. 2. Pair again on the powered charger, with Bluetooth turned off and on. At most twice. 3. " + doNotResetText + " 4. If nothing works, the data up to the last sync is safe on the server. Set up a new ring."
+    /// Recovery list A (the ring refused this phone), as WP-R5 words it, with audit 1's B-F3/C-8 wording: the
+    /// retirement setup.md 8.2 gives (certificate and ring token), and the buttons a take-over has.
+    static let recoveryListA = "What to do: 0. If a phone that synced this ring is lost or out of your hands, retire it first as docs/setup.md 8.2 says. 1. The phone that set the ring up still syncs it: keep it. 2. Clear the stop, then tap Take over again, on the powered charger, with Bluetooth turned off and on. At most twice. 3. " + doNotResetText + " 4. If nothing works, the data up to the last sync is safe on the server. Set up a new ring."
     /// Recovery list B (the ring holds another key), as WP-R5 words it.
-    static let recoveryListB = "What to do: revoke any device you do not hold (`cli ring revoke-device <name>`). " + doNotResetText
+    static let recoveryListB = "What to do: retire any device you do not hold as docs/setup.md 8.2 says. " + doNotResetText
     /// Said on the pages where the app must stay in front (ios-app-flow-4).
     static let keepOpenText = "Keep this app open and the phone unlocked until this step is done."
 
@@ -377,7 +391,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// RA1's stops that close the take-over (§5.5: Retry no, the wizard cleared), by their texts' starts.
     public static func closesTakeOver(_ step: PairingStep, _ reason: String) -> Bool {
-        let closing = [unknownRingText, takeOverEndedText, takeOverStatePrefix, takeOverResetPrefix]
+        let closing = [takeOverUnknownRingText, takeOverEndedText, takeOverStatePrefix, takeOverResetPrefix]
         return step == .ra1 && closing.contains { reason.hasPrefix($0) }
     }
 
@@ -1407,7 +1421,7 @@ public final class PairingFlow: @unchecked Sendable {
             do {
                 let info = try await ra1(serial, open)
                 try await ra2(serial, info)
-                try await ra3(serial)
+                try await ra3(serial, info)
                 try await ra4to6(serial, info, byEntry: byEntry)
             } catch let halt as Halt {
                 if case .stopped = halt.outcome { forgetLink(serial) }
@@ -1447,7 +1461,10 @@ public final class PairingFlow: @unchecked Sendable {
     private func ra1(_ serial: String, _ open: WizardState?) async throws -> RingInfo {
         try await show(.ra1, "Checking your server.")
         // RA4 could not connect while the latch is set: say so before the owner is asked for a key (review f).
-        if let latch = try current(at: .ra1).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        let now = try current(at: .ra1)
+        if let latch = now.syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        // RA8's session skips under any drain pause but the one RA6 clears (audit 1 B-F2): stop before the wizard.
+        if let pause = now.drainPause, pause.reason != Self.resetSentPause { throw stop(.ra1, Self.takeOverPausedText) }
         let status: ServerStatus
         let found: RingInfo?
         do {
@@ -1457,7 +1474,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(.ra1, Self.serverText(error))
         }
         guard status.role == "live" else { throw stop(.ra1, "This server is not your live server (its role is \(status.role)).") }
-        guard let ring = found else { throw try closeTakeOver(serial, Self.unknownRingText) }
+        guard let ring = found else { throw try closeTakeOver(serial, Self.takeOverUnknownRingText) }
         switch ring.state {
         case "registered": break
         case "ended": throw try closeTakeOver(serial, Self.takeOverEndedText)
@@ -1493,23 +1510,23 @@ public final class PairingFlow: @unchecked Sendable {
             w.keyUnverified = unverified
             s.wizard = w
         }
-        try await show(.ra1, Self.lastUploadText(ring.lastUpload) + " " + Self.takeOverIntroText)
+        try await show(.ra1, Self.lastUploadText(ring.lastUpload))
         return ring
     }
 
-    /// An RA1 stop that closes an open take-over of `serial` (§5.5's "cleared"), so that Start or Take over can
-    /// open a new wizard.
-    private func closeTakeOver(_ serial: String, _ text: String) throws -> Halt {
-        try commit(at: .ra1) { s in
+    /// An RA1 or RA2 stop that closes an open take-over of `serial` (§5.5's "cleared"), so that Start or Take
+    /// over can open a new wizard.
+    private func closeTakeOver(_ serial: String, _ text: String, at step: PairingStep = .ra1) throws -> Halt {
+        try commit(at: step) { s in
             if let w = s.wizard, w.serial == serial, w.part == Self.partAdopt, !w.authOk { s.wizard = nil }
         }
-        return stop(.ra1, text)
+        return stop(step, text)
     }
 
     static func lastUploadText(_ upload: RingInfo.LastUpload?) -> String {
         guard let upload else { return "Your server holds no upload from this ring." }
         let device = upload.device.map { " from \($0)" } ?? ""
-        let records = upload.records.map { ", \($0) records" } ?? ""
+        let records = upload.records.flatMap { $0 > 0 ? ", \($0) records" : nil } ?? ""   // the usual empty final batch: none (audit 1 N2)
         return "Your server's last upload from this ring: \(utcText(upload.atMs))\(device)\(records)."
     }
 
@@ -1534,6 +1551,8 @@ public final class PairingFlow: @unchecked Sendable {
             try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: false, checkOnly: true)
         } catch let error as ServerError where error.status == 409 && error.code == "key_mismatch" {
             throw stop(.ra2, Self.takeOverKeyMismatchText)
+        } catch let error as ServerError where error.status == 400 && error.code == "bad_body" {
+            throw try closeTakeOver(serial, Self.takeOverOldServerText, at: .ra2)
         } catch {
             throw stop(.ra2, Self.serverText(error))
         }
@@ -1551,10 +1570,14 @@ public final class PairingFlow: @unchecked Sendable {
         }
     }
 
-    /// RA3: the owner's page (the app asks for Bluetooth permission as it shows) and the Oura app cut off.
-    private func ra3(_ serial: String) async throws {
-        try await show(.ra3, Self.takeOverPrepareText)
-        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.ra3, Self.takeOverCutOffText) }
+    /// RA3: the owner's page (the app asks for Bluetooth permission as it shows) and the Oura app cut off. It
+    /// waits for Done, so it repeats RA1's last upload and the second-phone stop (audit 1 B-F1, A15: no RA1 tap).
+    private func ra3(_ serial: String, _ info: RingInfo) async throws {
+        try await show(.ra3, Self.lastUploadText(info.lastUpload) + " " + Self.takeOverIntroText + " " + Self.takeOverPrepareText)
+        guard case .yes = await owner.ask(.confirmOuraAppCutOff) else {
+            let abandonable = try current(at: .ra3).wizard.map(Self.abandonAllowed) ?? true
+            throw stop(.ra3, abandonable ? Self.takeOverCutOffText : Self.takeOverCutOffNoAbandonText)
+        }
     }
 
     /// RA4 to RA6 on one link (Rule LINK, §5.10). A failed connect by the entry's identifier sets `scan`, so
@@ -1708,6 +1731,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw Halt(.latched(reason: reason))
         case .skipped, .error:
             leaveGate()
+            if case .skipped = outcome, (try? state.read())?.drainPause != nil { throw stop(.ra8, Self.takeOverDrainPausedText) }
             throw stop(.ra8, Self.takeOverDrainText)
         }
     }
@@ -1752,7 +1776,8 @@ public final class PairingFlow: @unchecked Sendable {
             return
         }
         if s.rings[serial]?.registrationPending == true {
-            _ = try? await register(serial, at: .r15)
+            // A failed registration ends the retry: verifying now would set verified_at and void the hint (audit 1 D-1).
+            guard (try? await register(serial, at: .r15)) == true else { return }
         }
         // Given up (the 10 s bound cancelled this task): no new server call.
         if Task.isCancelled { return }

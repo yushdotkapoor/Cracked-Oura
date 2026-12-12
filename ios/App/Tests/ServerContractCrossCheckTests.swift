@@ -165,11 +165,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
     static let serial = "MADEUP0008"
     static let key = Array(UInt8(0) ..< 16)
     static let pendingKey = Array(UInt8(16) ..< 32)
+    /// The app's start hint, and the ring's `created_at_ms` a day before it: the hint lies inside the window.
+    static let hintMs: UInt64 = 1_700_000_000_000
+    static let createdAtMs: UInt64 = hintMs - 86_400_000
 
-    /// Amendment 29: a ring registered with the app's body (start hint included), an upload batch written
-    /// straight into the database (`last_upload`), the app's `check_only` bodies for the right and a wrong
-    /// hash, and WP-RS's reset record and a pending key written straight into the database and ring_keys.json
-    /// as §7.1 names them.
+    /// Amendment 29: a ring authorised before the app's start hint and registered with the app's body, an
+    /// upload batch written straight into the database (`last_upload`), the app's `check_only` bodies for the
+    /// right and a wrong hash, the app's verification and a `check_only` after it, and WP-RS's reset record and
+    /// a pending key written straight into the database and ring_keys.json as §7.1 names them, then a
+    /// `check_only` with the pending key's hash and the status (audit 1 D-3).
     static let takeOverScript = """
     import json, os, sys
     from pathlib import Path
@@ -203,7 +207,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
     serial = "\(serial)"
     conn = db.connect()
     conn.execute("BEGIN IMMEDIATE")
-    store.authorise_ring(conn, serial, store.clock_ms())
+    store.authorise_ring(conn, serial, \(createdAtMs))
     conn.execute("COMMIT")
     conn.close()
     keys.escrow(serial, bytes(range(16)), "0000abcd")
@@ -218,15 +222,21 @@ final class ServerContractCrossCheckTests: XCTestCase {
     out["check_ok"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
     out["check_bad"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_bad"].encode()))
     out["ring_checked"] = body(service.get_ring(serial))
+    path = Path(data) / keys.FILE_NAME
+    out["verify"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["verify"].encode()))
+    before = (body(service.get_ring(serial)), path.read_text())
+    out["check_verified"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
+    out["check_verified_changed_nothing"] = (body(service.get_ring(serial)), path.read_text()) == before
     write("UPDATE ring_device SET reset_at_ms = 1800000000001, reset_device_id = '0000abcd', "
           "repair_device_id = '0000abcd', reset_allowed_until_ms = 1800000000002, reset_allowed_device_id = '0000abcd', "
           "reset_allowed_to_device_id = '0000abcd' WHERE serial = ?", serial)
-    path = Path(data) / keys.FILE_NAME
     stored = json.loads(path.read_text())
     stored["rings"][serial]["pending"] = {"key_hex": bytes(range(16, 32)).hex(), "set_at": keys._iso_from_ms(1800000000003),
                                           "device_id": "0000abcd"}
     path.write_text(json.dumps(stored))
     out["ring_reset"] = body(service.get_ring(serial))
+    out["check_pending"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_bad"].encode()))
+    out["status_reset"] = body(service.status(False))
     print(json.dumps(out))
     """
 
@@ -237,9 +247,10 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let bodies: [String: String] = [
             "check_ok": await sent { try await $0.markKeyVerified(serial: serial, keySha256: right, offlineCopyConfirmed: false, checkOnly: true) },
             "check_bad": await sent { try await $0.markKeyVerified(serial: serial, keySha256: wrong, offlineCopyConfirmed: false, checkOnly: true) },
+            "verify": await sent { try await $0.markKeyVerified(serial: serial, keySha256: right, offlineCopyConfirmed: false, checkOnly: false) },
             "register": await sent(json(200, "{}")) {
                 _ = try await $0.register(serial: serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
-                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: hintMs)
             },
         ]
         XCTAssertTrue(bodies["check_ok"]!.contains("\"check_only\":true"), bodies["check_ok"]!)
@@ -260,7 +271,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
             utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
         XCTAssertEqual(registered.state, "registered")
         XCTAssertEqual(registered.hardwareId, "HW5TEST")
-        XCTAssertNotNil(registered.cutoverUtcMs)
+        XCTAssertEqual(registered.cutoverUtcMs, Self.hintMs, "a hint above created_at_ms is the start")
         XCTAssertNil(registered.lastUpload)
         let uploaded = try await Self.client(json(200, try text("ring_uploaded"))).ring(serial: Self.serial)
         XCTAssertEqual(uploaded?.lastUpload, RingInfo.LastUpload(atMs: 1_800_000_000_000, device: "0000abcd", records: 42))
@@ -268,8 +279,9 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertNil(uploaded?.keyPending)
     }
 
-    /// WP-RS's answers (amendment 29 §5.6, §7.1): `check_only` answers 204 for the full hash and 409
-    /// `key_mismatch` otherwise and changes nothing; the reset record and `key.pending` decode.
+    /// WP-RS's answers (amendment 29 §5.6, §7.1): `check_only` answers 204 for the full hash, also once the key
+    /// is verified, and 409 `key_mismatch` otherwise, also for the pending key's hash, and changes nothing; the
+    /// reset record and `key.pending` decode, in the ring object and in the status (audit 1 D-3).
     func testTheWPRSAnswersDecode() async throws {
         guard let python = CrossCheck.python() else {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
@@ -283,6 +295,12 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertEqual(bad["code"] as? String, "key_mismatch")
         let checked = try await Self.client(json(200, try text("ring_checked"))).ring(serial: Self.serial)
         XCTAssertEqual(checked?.keyVerified, false, "check_only changes nothing")
+        XCTAssertEqual((answers["verify"] as? [String: Any])?["status"] as? Int, 204)
+        XCTAssertEqual((answers["check_verified"] as? [String: Any])?["status"] as? Int, 204)
+        XCTAssertEqual(answers["check_verified_changed_nothing"] as? Bool, true, "check_only of a verified key changes nothing")
+        let pending = try XCTUnwrap(answers["check_pending"] as? [String: Any])
+        XCTAssertEqual(pending["status"] as? Int, 409)
+        XCTAssertEqual(pending["code"] as? String, "key_mismatch")
         let resetRing = try await Self.client(json(200, try text("ring_reset"))).ring(serial: Self.serial)
         let reset = try XCTUnwrap(resetRing)
         XCTAssertEqual(reset.resetAtMs, 1_800_000_000_001)
@@ -293,6 +311,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertEqual(reset.resetAllowedToDevice, "0000abcd")
         XCTAssertEqual(reset.keyPending, RingInfo.PendingKey(fingerprint: KeyHash.fingerprint(key: Self.pendingKey, digest: CryptoKitDigest()),
                                                             device: "0000abcd", setAtMs: 1_800_000_000_003))
+        let status = try await Self.client(json(200, try text("status_reset"))).status()
+        XCTAssertEqual(status.rings.first { $0.serial == Self.serial }, reset, "the status's ring object is the ring's")
     }
 }
 #endif

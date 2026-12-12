@@ -39,11 +39,15 @@ final class UIAdoptStatusTests: XCTestCase {
     func testTheOpenTakeOverLineShowsUntilRA6sCommit() {
         var s = AppState(v: 1, rings: [serial: entry("p")], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
                          syncLatch: nil, uploadPause: nil, drainPause: nil, wizard: adoptWizard(serial, peripheralId: nil))
-        func shown() -> Bool {
+        func shown(_ text: String = StatusLines.takeOverOpenText) -> Bool {
             StatusLines.lines(state: s, rejected: 0, server: nil, nowMs: Self.now, time: { "t\($0)" })
-                .contains(StatusLine(.warning, StatusLines.takeOverOpenText))
+                .contains(StatusLine(.warning, text))
         }
         XCTAssertTrue(shown())
+        s.wizard?.authNoResult = 1   // Abandon is refused from here (audit 1 N3): the line does not offer it
+        XCTAssertTrue(shown(StatusLines.takeOverOpenNoAbandonText))
+        XCTAssertFalse(shown())
+        s.wizard?.authNoResult = 0
         s.wizard = adoptWizard(serial, peripheralId: "p", past: true)
         XCTAssertFalse(shown(), "after RA6's commit the ring syncs")
         s.wizard?.part = "reset"
@@ -117,6 +121,7 @@ final class UIAdoptTests: XCTestCase {
         var page = w.look()
         XCTAssertEqual(page.kind, .question)
         XCTAssertEqual(page.text, WizardModel.confirmTakeOverText)
+        XCTAssertTrue(page.text.hasSuffix(" " + PairingFlow.noForgetText), "a take-over page (audit 1 N3)")
         XCTAssertEqual(page.actions, [.confirmTakeOver, .done])
         XCTAssertEqual(page.serial, w.serial)
         XCTAssertTrue(w.flows.isEmpty, "nothing ran")
@@ -174,6 +179,33 @@ final class UIAdoptTests: XCTestCase {
         XCTAssertTrue(w.steps.allSatisfy(PairingFlow.isTakeOver), "\(w.steps)")
     }
 
+    /// Audit 1 item 1 (B-F1, C-3): RA3's page, the first that waits, shows RA1's last upload and the
+    /// second-phone stop as the owner sees it; Not done stops there with nothing sent to the ring.
+    func testRA3sVisiblePageCarriesTheLastUploadAndNotDoneStops() throws {
+        let w = try world(entry: true)
+        w.server.rings[w.serial]?.lastUpload = RingInfo.LastUpload(atMs: WizardWorld.start - 3_600_000, device: "old phone", records: 42)
+        let lastUpload = PairingFlow.lastUploadText(w.server.rings[w.serial]?.lastUpload)
+        let seen = WizardEngineTests.Box<WizardPage>()
+        w.tap(.takeOver, text: w.serial)
+        let done = w.tap(.confirmTakeOver)
+        XCTAssertTrue(w.drive(until: { done.isSet }, owner: { page in
+            guard page.step == .ra3 else { return nil }
+            seen.value = page
+            return (.no, "")
+        }))
+        let ra3 = try XCTUnwrap(seen.value)
+        XCTAssertEqual(ra3.text, lastUpload + " " + PairingFlow.takeOverIntroText + " " + PairingFlow.takeOverPrepareText)
+        XCTAssertTrue(ra3.text.contains("old phone, 42 records"), ra3.text)
+        XCTAssertEqual(ra3.buttons.map(\.title), ["Done", "Not done"])
+        let stopped = w.model.page
+        XCTAssertEqual(stopped.kind, .stopped)
+        XCTAssertEqual(stopped.step, .ra3)
+        XCTAssertEqual(stopped.text, PairingFlow.takeOverCutOffText)
+        XCTAssertEqual(stopped.actions, [.retry, .abandon])
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+    }
+
     /// RA5 stops when the app did not record the ring's identifier, before any key-derived frame.
     func testRA5NeedsTheRecordedIdentifier() throws {
         let w = try world(entry: false)
@@ -211,6 +243,27 @@ final class UIAdoptTests: XCTestCase {
             XCTAssertEqual(w.model.runsStarted, runs, name)
             XCTAssertTrue(w.steps.allSatisfy(PairingFlow.isTakeOver), "\(name): \(w.steps)")
         }
+    }
+
+    /// Audit 1 D-2: an older server's 400 `bad_body` at RA2 closes the take-over: no Retry, Change the serial,
+    /// and the Status tab no longer says the take-over is open.
+    func testAnOlderServersBadBodyAtRA2ClosesTheTakeOver() throws {
+        let w = try world(entry: true)
+        w.server.failures["checkKey"] = ServerError(status: 400, code: "bad_body", retryAfter: nil)
+        w.tap(.takeOver, text: w.serial)
+        let done = w.tap(.confirmTakeOver)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        let page = w.model.page
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .ra2)
+        XCTAssertEqual(page.text, PairingFlow.takeOverOldServerText + " " + PairingFlow.noForgetText)
+        XCTAssertEqual(page.buttons.map(\.title), ["Change the serial"])
+        XCTAssertTrue(page.text.contains("tap Change the serial"), "the text names the page's button (review 7a11f2d5 Δ2)")
+        XCTAssertNil(w.wizard)
+        let lines = StatusLines.lines(state: try w.store.read(), rejected: 0, server: nil, nowMs: WizardWorld.start, time: { "t\($0)" })
+        XCTAssertFalse(lines.contains { $0.text.hasPrefix("Take over is open") }, "\(lines)")
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
     }
 
     /// Review 1 (b): a Retry after an RA stop whose wizard vanished between the page and the run (another

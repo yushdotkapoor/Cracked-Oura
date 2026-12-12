@@ -413,6 +413,8 @@ final class UIServer: ServerAPI, @unchecked Sendable {
     var role = "live"
     var backupLastOkMs: UInt64?
     var unreachable: Set<String> = []
+    /// Calls that answer with this error, by name.
+    var failures: [String: ServerError] = [:]
     /// Calls that take this long on the clock before they answer, by name.
     var delayMs: [String: UInt64] = [:]
     // Guarded by `lock`: what the calls change.
@@ -438,6 +440,7 @@ final class UIServer: ServerAPI, @unchecked Sendable {
     private func enter(_ name: String) async throws {
         if let ms = delayMs[name] { await clock.sleep(ms: ms) }
         if unreachable.contains(name) { throw ServerError(status: nil, code: nil, retryAfter: nil) }
+        if let error = failures[name] { throw error }
     }
 
     func status() async throws -> ServerStatus {

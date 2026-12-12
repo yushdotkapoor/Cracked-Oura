@@ -1298,21 +1298,25 @@ item of the STOP box.
 Take over lets this app sync a ring that already holds its key, without resetting the ring: after a
 server restore ([disaster-restore.md](disaster-restore.md)), or, once these docs lift never-list item 1,
 after the app lost its data. It never puts a key on the ring. Never use it to test, and never on
-another phone while one still syncs the ring.
+another phone while one still syncs the ring. The one allowed test of Take over is device run 1 in
+[dev/ring-device-tests.md](dev/ring-device-tests.md).
 
 Before you start: the server is reachable and `cli ring status` shows `Ring <SERIAL>: registered` with
 its key fingerprint; your written key is at hand; no other Oura ring is near; the Oura app has no
 Bluetooth access and is closed in the app switcher.
 
 On the **Ring** tab, type the ring's serial in "Ring serial" and tap **Take over**. If this phone
-already syncs the ring, it asks first: tap **Take over** only for a repair the docs name, else
-**Cancel**.
+already syncs the ring, it asks first: tap **Take over** only for a repair the docs name or device
+run 1, else **Cancel**.
+
+Every take-over page and stop ends with "Do not use Forget This Device." except RA9's closing page and
+a stop because ring sync was already stopped when you tapped Take over; the quotes below leave it out.
 
 | step | the page shows | you do |
 |---|---|---|
-| RA1 | "Checking your server.", then the server's last upload from this ring | If another phone of yours still syncs this ring, stop here. Otherwise go on |
+| RA1 | "Checking your server.", then the server's last upload from this ring | nothing: RA3's page repeats it |
 | RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
-| RA3 | "Put the ring on its charger next to this phone. …", then a question whether the Oura app is cut off | Do what the page says, then tap **Done** |
+| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Ring Sync icon is on this phone, delete that one, never the app you are using), then tap **Done** |
 | RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
 | RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
 | RA8 | "Reading the ring. …" | Keep the app open |
@@ -1321,4 +1325,16 @@ already syncs the ring, it asks first: tap **Take over** only for a repair the d
 If it stops, read the page: it says what happened and what to do, and **Retry** goes on from there.
 Never use **Forget This Device** and never reset the ring to get past a stop. A stop that says the ring
 refused this phone lists the steps to take; follow them in order and stop and ask before anything they
-do not name.
+do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Status** tab
+first, then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for
+typos and tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server
+is older than this app has closed the take-over (the ring syncs as before): update the server (7.1),
+then tap **Change the serial** and **Take over** again.
+
+While a take-over is open, until RA6 has passed, the ring does not sync: the **Status** tab says "Take
+over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over
+closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an
+authentication had no result, Abandon is no longer offered: the take-over ends when it finishes, or when
+a second authentication has no result, which stops ring sync (then stop and ask). If Ring Sync was
+closed in between, the **Ring** tab shows **Continue** in place of **Take over**: it goes on with the
+same take-over (from RA1, or from RA7 once RA6 has passed).

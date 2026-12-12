@@ -112,6 +112,8 @@ public enum StatusLines {
 
     /// Amendment 29 §5.2.
     static let takeOverOpenText = "Take over is open: the ring does not sync until it finishes or you abandon it."
+    /// Once Abandon is refused (an authentication without a result, §5.7): only finishing ends it (audit 1 N3).
+    static let takeOverOpenNoAbandonText = "Take over is open: the ring does not sync until it finishes."
     static let registrationPendingText = "Registration pending: the ring's data is being read and kept on this phone; the server will accept it once registration succeeds."
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
@@ -167,7 +169,9 @@ public enum StatusLines {
         if let w = state.wizard, w.installState == .acked, !w.reconnectOk {
             lines.append(StatusLine(.warning, "Pairing unfinished: reconnect test."))
         }
-        if let w = state.wizard, w.part == "adopt", !w.reconnectOk { lines.append(StatusLine(.warning, takeOverOpenText)) }
+        if let w = state.wizard, w.part == "adopt", !w.reconnectOk {
+            lines.append(StatusLine(.warning, PairingFlow.abandonAllowed(w) ? takeOverOpenText : takeOverOpenNoAbandonText))
+        }
         for serial in state.rings.keys.sorted() {
             let ring = state.rings[serial]!
             lines.append(StatusLine(.info, "Ring \(serial)"))
@@ -189,7 +193,8 @@ public enum StatusLines {
             }
             lines.append(StatusLine(.info, "Batches waiting: \(waiting)."))
             if ring.registrationPending { lines.append(StatusLine(.warning, registrationPendingText)) }
-            if ring.verificationPending { lines.append(StatusLine(.warning, verificationPendingText)) }
+            // A verification waits for the registration (audit 1 D-1): it is not sent yet, so no key_mismatch advice.
+            if ring.verificationPending, !ring.registrationPending { lines.append(StatusLine(.warning, verificationPendingText)) }
         }
         if !state.rings.isEmpty, state.syncLatch == nil, state.drainPause == nil {
             lines.append(StatusLine(.info, "The ring syncs about every 3 hours while it is near this phone.", .syncNow))

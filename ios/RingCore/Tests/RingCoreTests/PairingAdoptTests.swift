@@ -59,7 +59,25 @@ final class PairingAdoptTests: XCTestCase {
 
     // MARK: Cases (a) to (d)
 
-    /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause stays.
+    /// Audit 1 item 2 (B-F2): a drain pause other than `reset_sent` stops at RA1, before the wizard opens and
+    /// before the server, the owner or the ring is asked anything; once it is cleared, Take over runs to RA9.
+    func testADrainPauseStopsAtRA1BeforeTheWizardOpens() throws {
+        let w = world(entry: true)
+        try w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
+        XCTAssertEqual(w.run(), .stopped(at: .ra1, reason: PairingFlow.takeOverPausedText + " " + Self.warn))
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+        XCTAssertEqual(w.server.calls, [], "the server was asked nothing (review 7a11f2d5 item 7)")
+        XCTAssertEqual(w.owner.asked, [])
+        try w.store.update { $0.drainPause = nil }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
+    }
+
+    /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause, set after
+    /// RA1 (which stops on one, audit 1 item 2), stays.
     func testRA6ClearsAResetSentDrainPause() throws {
         let w = world(entry: true)
         try w.store.update { $0.drainPause = Pause(reason: PairingFlow.resetSentPause, atMs: 1) }
@@ -69,7 +87,11 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(w.state.drainPause)
 
         let other = world(entry: true)
-        try other.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
+        let base = other.owner.onShow
+        other.owner.onShow = { [unowned other] step in
+            base?(step)
+            if step == .ra4 { _ = try? other.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) } }
+        }
         let kept = sight(other, .ra7)
         _ = other.run()
         XCTAssertEqual(kept.value?.drainPause?.reason, "damaged")
@@ -102,9 +124,66 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(w.wizard)
         XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
         XCTAssertNil(pending(w))
-        XCTAssertTrue(w.owner.message(.ra1)?.contains("old phone, 42 records") == true)
-        XCTAssertTrue(w.owner.message(.ra1)?.contains(PairingFlow.takeOverIntroText) == true)
+        let lastUpload = PairingFlow.lastUploadText(w.server.rings[w.serial]?.lastUpload)
+        XCTAssertTrue(lastUpload.contains("old phone, 42 records"), lastUpload)
+        let empty = PairingFlow.lastUploadText(RingInfo.LastUpload(atMs: PairingWorld.start, device: "old phone", records: 0))
+        XCTAssertEqual(empty, "Your server's last upload from this ring: \(PairingFlow.utcText(PairingWorld.start)) from old phone.",
+                       "no \", 0 records\" for the usual empty final batch (audit 1 N2)")
+        XCTAssertEqual(w.owner.message(.ra1), lastUpload + " " + Self.warn)
+        XCTAssertEqual(w.owner.message(.ra3), lastUpload + " " + PairingFlow.takeOverIntroText + " " + PairingFlow.takeOverPrepareText,
+                       "RA3's page, which waits for Done, carries RA1's last upload and the second-phone stop (audit 1 B-F1)")
         XCTAssertEqual(w.owner.asked, ["confirmOuraAppCutOff"])
+    }
+
+    /// Audit 1 item 1: RA3's Not done is a stop before the ring is touched: no connect, no write; the wizard
+    /// stays open with Retry and Abandon.
+    func testNotDoneAtRA3StopsWithNothingSentToTheRing() throws {
+        let w = world(entry: true)
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffText))
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+        let open = try XCTUnwrap(w.wizard)
+        XCTAssertEqual(open.part, PairingFlow.partAdopt)
+        XCTAssertTrue(PairingFlow.abandonAllowed(open))
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, "I1", "the entry is unchanged")
+        XCTAssertTrue(PairingFlow.takeOverCutOffText.hasPrefix("Nothing was sent to the ring."))
+    }
+
+    /// Review 7a11f2d5 finding 2: after an RA6 authentication with no result Abandon is refused, so Not done's
+    /// stop does not name it.
+    func testNotDoneAfterAnRA6WithNoResultDoesNotOfferAbandon() throws {
+        let w = world(entry: true)
+        w.ring.authMode = { _ in .silence }
+        guard case .stopped(.ra6, _) = w.run() else { return XCTFail("the first run did not stop at RA6") }
+        let open = try XCTUnwrap(w.wizard)
+        XCTAssertEqual(open.authNoResult, 1)
+        XCTAssertFalse(PairingFlow.abandonAllowed(open))
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffNoAbandonText))
+        XCTAssertFalse(PairingFlow.takeOverCutOffNoAbandonText.contains("Abandon this pairing"))
+    }
+
+    /// Audit 1 item 6 (B-F5, mutant R32): RA5 stops when the app did not record the ring's identifier, after
+    /// the keyed probe and before the nonce request or any authentication block; RA6 commits nothing.
+    func testRA5StopsWhenTheAppDidNotRecordTheIdentifier() throws {
+        let w = world(entry: true)
+        w.appRecordsPeripheral = false
+        XCTAssertEqual(w.run(), .stopped(at: .ra5, reason: "This app did not record which Bluetooth device the ring is. Nothing more was sent to the ring. " + Self.warn))
+        XCTAssertEqual(w.ring.nonceRequests, 0)
+        XCTAssertEqual(wizardBlocks(w), 0)
+        XCTAssertEqual(w.wizard?.authOk, false)
+        XCTAssertEqual(w.state.rings[w.serial]?.cursorMs, 5_000_000, "RA6 committed nothing")
+    }
+
+    /// Audit 1 items 5 and 13 (C-7): RA3 and RA4's scan stop never tell the owner to delete "an older copy":
+    /// only a second Ring Sync icon, never the app in use.
+    func testRA3NamesOnlyASecondIconToDelete() {
+        for text in [PairingFlow.takeOverPrepareText, PairingFlow.takeOverScanText] {
+            XCTAssertTrue(text.contains("If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
+            XCTAssertFalse(text.contains("delete it now"), text)
+            XCTAssertFalse(text.contains("older copy"), text)
+        }
     }
 
     /// Test 2, case (c): a typed key with the server's fingerprint and a 204 from `check_only` goes into the
@@ -299,6 +378,13 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x03).contains(PairingFlow.recoveryListA))
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x01).contains(PairingFlow.recoveryListB))
         XCTAssertTrue(PairingFlow.takeOverRefusedText(0x02).contains("as a reset ring"))
+        // Audit 1 item 4: no placeholder command, no "Pair again" (it reads as an iOS re-pair).
+        for list in [PairingFlow.recoveryListA, PairingFlow.recoveryListB] {
+            XCTAssertTrue(list.contains("retire") && list.contains("as docs/setup.md 8.2 says"), list)
+            XCTAssertFalse(list.contains("revoke-device") || list.contains("<"), list)
+            XCTAssertFalse(list.contains("Pair again"), list)
+        }
+        XCTAssertTrue(PairingFlow.recoveryListA.contains("2. Clear the stop, then tap Take over again, on the powered charger, with Bluetooth turned off and on. At most twice."))
     }
 
     /// Test 8 (A28 §6.2 tests 1 and 2 in part adopt): no result twice latches, with two blocks at most; after the
@@ -435,6 +521,47 @@ final class PairingAdoptTests: XCTestCase {
             XCTAssertEqual(w.ring.connectCalls, 0, name)
         }
         XCTAssertTrue(PairingFlow.utcText(resetAt).hasSuffix("Z"))
+    }
+
+    /// Audit 1 item 3 (C-2): a serial the server does not know stops at RA1 with the take-over's own text (a
+    /// typo, or stop and ask), never the first pairing's `cli ring authorise`; it closes an open take-over.
+    func testAnUnknownSerialStopsAtRA1WithoutInvitingAnAuthorise() throws {
+        let w = world(entry: true)
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffText))
+        XCTAssertNotNil(w.wizard)
+        w.server.rings[w.serial] = nil
+        XCTAssertEqual(w.run(), .stopped(at: .ra1, reason: PairingFlow.takeOverUnknownRingText + " " + Self.warn))
+        XCTAssertFalse(PairingFlow.takeOverUnknownRingText.contains("authorise"))
+        XCTAssertTrue(PairingFlow.closesTakeOver(.ra1, PairingFlow.takeOverUnknownRingText + " " + Self.warn))
+        XCTAssertNil(w.wizard, "the closing stop cleared the take-over")
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+    }
+
+    /// Audit 1 D-2: an older server's 400 `bad_body` at RA2 closes the take-over, so that the ring syncs again
+    /// with no Abandon, and writes no key, with the Keychain's key or a typed one. Retry is not offered.
+    func testAnOlderServersBadBodyAtRA2ClosesTheTakeOver() throws {
+        for keychain in [true, false] {
+            let w = world(keychain: keychain, entry: true)
+            if !keychain { w.owner.existingKey = lowercaseHex(Self.key) }
+            w.server.failures["checkKey"] = ServerError(status: 400, code: "bad_body", retryAfter: nil)
+            let open = sight(w, .ra2)
+            XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: PairingFlow.takeOverOldServerText + " " + Self.warn))
+            XCTAssertEqual(open.value?.wizard?.part, "adopt", "the take-over was open at RA2")
+            XCTAssertFalse(open.value.map { Schedule.paired($0, serial: w.serial) } ?? true, "it held the ring's syncs")
+            XCTAssertNil(w.wizard, "the stop closed it")
+            XCTAssertTrue(Schedule.paired(w.state, serial: w.serial), "the ring syncs again")
+            XCTAssertEqual(w.key, keychain ? Self.key : nil)
+            XCTAssertNil(pending(w))
+            XCTAssertEqual(w.ring.connectCalls, 0)
+            XCTAssertEqual(w.ring.writes, [])
+        }
+        // Every other RA2 server error keeps the wizard as before.
+        let w = world(entry: true)
+        w.server.failures["checkKey"] = ServerError(status: 400, code: "other", retryAfter: nil)
+        XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: "Your server answered 400 (other). Nothing was sent to the ring; try again. " + Self.warn))
+        XCTAssertNotNil(w.wizard)
     }
 
     /// RA1: no escrow, or the key file unreadable, stops and keeps the wizard; a server failure too.
@@ -703,6 +830,7 @@ final class PairingAdoptTests: XCTestCase {
     /// session's error, skip and latch, and a cancel on RA8's page.
     func testEveryRA8StopLeavesTheGate() throws {
         let drainStop = PairingOutcome.stopped(at: .ra8, reason: PairingFlow.takeOverDrainText + " " + Self.warn)
+        let pausedStop = PairingOutcome.stopped(at: .ra8, reason: PairingFlow.takeOverDrainPausedText + " " + Self.warn)
         func check(_ w: PairingWorld, _ ended: PairingOutcome?, _ expected: PairingOutcome, line: UInt = #line) {
             XCTAssertEqual(ended, expected, line: line)
             XCTAssertEqual(w.shown().last, .ra8, line: line)
@@ -721,9 +849,16 @@ final class PairingAdoptTests: XCTestCase {
         error.ring.dropOnFetch = { _ in true }
         check(error, error.run(), drainStop)
 
-        let skipped = world(entry: true)
-        try skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
-        check(skipped, skipped.run(), drainStop)
+        let skipped = world(entry: true)   // a pause set after RA1, which stops on one (audit 1 item 2)
+        atRA8(skipped) { [unowned skipped] in _ = try? skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) } }
+        check(skipped, skipped.run(), pausedStop)
+
+        // Review 7a11f2d5 finding 3: RA8's own START finds the outbox full, sets `outbox_full` and skips.
+        let full = world(entry: true)
+        atRA8(full) { [unowned full] in full.files.seed("/app/Outbox/full.orb", size: Int(StateStore.outboxLimitBytes)) }
+        check(full, full.run(), pausedStop)
+        XCTAssertEqual(full.state.drainPause?.reason, StateStore.pauseOutboxFull)
+        XCTAssertFalse(PairingFlow.takeOverDrainPausedText.contains("charger"))
 
         let latched = world(entry: true)
         atRA8(latched) { [unowned latched] in latched.keys.remove(serial: latched.serial) }
