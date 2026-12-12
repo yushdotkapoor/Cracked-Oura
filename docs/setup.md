@@ -1318,7 +1318,9 @@ Never use **Forget This Device** and never reset the ring to get past a stop. A 
 refused this phone lists the steps to take; follow them in order and stop and ask before anything they
 do not name. A stop at RA1 that says ring sync is paused: clear the pause on the **Status** tab first,
 then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for typos and
-tap **Change the serial**; if it is right, stop and ask.
+tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server is older
+than this app has closed the take-over (the ring syncs as before): update the server (7.1), then tap
+**Take over** again.
 
 While a take-over is open, until RA6 has passed, the ring does not sync: the **Status** tab says "Take
 over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over

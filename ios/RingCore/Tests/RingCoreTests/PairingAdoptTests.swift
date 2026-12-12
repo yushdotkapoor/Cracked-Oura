@@ -523,6 +523,31 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(w.ring.writes, [])
     }
 
+    /// Audit 1 D-2: an older server's 400 `bad_body` at RA2 closes the take-over, so that the ring syncs again
+    /// with no Abandon, and writes no key, with the Keychain's key or a typed one. Retry is not offered.
+    func testAnOlderServersBadBodyAtRA2ClosesTheTakeOver() throws {
+        for keychain in [true, false] {
+            let w = world(keychain: keychain, entry: true)
+            if !keychain { w.owner.existingKey = lowercaseHex(Self.key) }
+            w.server.failures["checkKey"] = ServerError(status: 400, code: "bad_body", retryAfter: nil)
+            let open = sight(w, .ra2)
+            XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: PairingFlow.takeOverOldServerText + " " + Self.warn))
+            XCTAssertEqual(open.value?.wizard?.part, "adopt", "the take-over was open at RA2")
+            XCTAssertFalse(open.value.map { Schedule.paired($0, serial: w.serial) } ?? true, "it held the ring's syncs")
+            XCTAssertNil(w.wizard, "the stop closed it")
+            XCTAssertTrue(Schedule.paired(w.state, serial: w.serial), "the ring syncs again")
+            XCTAssertEqual(w.key, keychain ? Self.key : nil)
+            XCTAssertNil(pending(w))
+            XCTAssertEqual(w.ring.connectCalls, 0)
+            XCTAssertEqual(w.ring.writes, [])
+        }
+        // Every other RA2 server error keeps the wizard as before.
+        let w = world(entry: true)
+        w.server.failures["checkKey"] = ServerError(status: 400, code: "other", retryAfter: nil)
+        XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: "Your server answered 400 (other). Nothing was sent to the ring; try again. " + Self.warn))
+        XCTAssertNotNil(w.wizard)
+    }
+
     /// RA1: no escrow, or the key file unreadable, stops and keeps the wizard; a server failure too.
     func testNoEscrowOrAServerFailureKeepsTheWizard() {
         let w = world()

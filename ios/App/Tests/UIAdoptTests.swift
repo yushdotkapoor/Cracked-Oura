@@ -245,6 +245,26 @@ final class UIAdoptTests: XCTestCase {
         }
     }
 
+    /// Audit 1 D-2: an older server's 400 `bad_body` at RA2 closes the take-over: no Retry, Change the serial,
+    /// and the Status tab no longer says the take-over is open.
+    func testAnOlderServersBadBodyAtRA2ClosesTheTakeOver() throws {
+        let w = try world(entry: true)
+        w.server.failures["checkKey"] = ServerError(status: 400, code: "bad_body", retryAfter: nil)
+        w.tap(.takeOver, text: w.serial)
+        let done = w.tap(.confirmTakeOver)
+        XCTAssertTrue(w.drive(until: { done.isSet }))
+        let page = w.model.page
+        XCTAssertEqual(page.kind, .stopped)
+        XCTAssertEqual(page.step, .ra2)
+        XCTAssertEqual(page.text, PairingFlow.takeOverOldServerText + " " + PairingFlow.noForgetText)
+        XCTAssertEqual(page.buttons.map(\.title), ["Change the serial"])
+        XCTAssertNil(w.wizard)
+        let lines = StatusLines.lines(state: try w.store.read(), rejected: 0, server: nil, nowMs: WizardWorld.start, time: { "t\($0)" })
+        XCTAssertFalse(lines.contains { $0.text.hasPrefix("Take over is open") }, "\(lines)")
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+    }
+
     /// Review 1 (b): a Retry after an RA stop whose wizard vanished between the page and the run (another
     /// writer, between Retry's claim and the run's first read) takes over again; it never enters P1.
     func testARetryAfterATakeOverStopNeverEntersP1() throws {

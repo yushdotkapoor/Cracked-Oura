@@ -213,6 +213,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverIntroText = "If another phone of yours still syncs this ring, tap Not done and stop here."
     /// RA1's 404: a take-over needs a registered ring, so never the first pairing's `cli ring authorise` (audit 1 C-2).
     static let takeOverUnknownRingText = "Your server does not know this serial. Check it for typos and tap Change the serial. If it is right, stop and ask: a take-over needs a ring that is registered on your server."
+    /// RA2's 400 `bad_body`: the server predates the take-over; the stop closes it, so syncs go on (audit 1 D-2).
+    static let takeOverOldServerText = "Your server is older than this app. Update the server (deploy/update.sh), then tap Take over again. Nothing was sent to the ring."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
     /// The start of RA1's texts for a ring in another state than "registered".
     static let takeOverStatePrefix = "Your server lists this ring as "
@@ -1506,13 +1508,13 @@ public final class PairingFlow: @unchecked Sendable {
         return ring
     }
 
-    /// An RA1 stop that closes an open take-over of `serial` (§5.5's "cleared"), so that Start or Take over can
-    /// open a new wizard.
-    private func closeTakeOver(_ serial: String, _ text: String) throws -> Halt {
-        try commit(at: .ra1) { s in
+    /// An RA1 or RA2 stop that closes an open take-over of `serial` (§5.5's "cleared"), so that Start or Take
+    /// over can open a new wizard.
+    private func closeTakeOver(_ serial: String, _ text: String, at step: PairingStep = .ra1) throws -> Halt {
+        try commit(at: step) { s in
             if let w = s.wizard, w.serial == serial, w.part == Self.partAdopt, !w.authOk { s.wizard = nil }
         }
-        return stop(.ra1, text)
+        return stop(step, text)
     }
 
     static func lastUploadText(_ upload: RingInfo.LastUpload?) -> String {
@@ -1543,6 +1545,8 @@ public final class PairingFlow: @unchecked Sendable {
             try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: false, checkOnly: true)
         } catch let error as ServerError where error.status == 409 && error.code == "key_mismatch" {
             throw stop(.ra2, Self.takeOverKeyMismatchText)
+        } catch let error as ServerError where error.status == 400 && error.code == "bad_body" {
+            throw try closeTakeOver(serial, Self.takeOverOldServerText, at: .ra2)
         } catch {
             throw stop(.ra2, Self.serverText(error))
         }
