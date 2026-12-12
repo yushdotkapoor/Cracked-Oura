@@ -668,8 +668,8 @@ backend/venv/bin/python -m backend.src.cli ring status
 date
 ```
 
-**Must see:** from the doctor, `[done] ring <SERIAL>: registered; key: 2 of 2 copies confirmed, proven on
-the ring` and `[done] last upload <SERIAL>: …` with a time after D9. Compare the status's `newest reading` (the
+**Must see:** from the doctor, the same `[done] ring <SERIAL>: …` line as in B5, and
+`[done] last upload <SERIAL>: …` with a time after D9. Compare the status's `newest reading` (the
 ring's local time) with the clock that `date` prints: it should be behind it by no more than the time
 since E1's `Last sync:`, plus an hour. If it lags more, stop and ask: the take-over read the ring again
 from the start of its memory, and this checks that the newest data came through.
