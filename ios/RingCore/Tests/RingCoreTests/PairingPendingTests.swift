@@ -223,4 +223,27 @@ final class PairingPendingTests: XCTestCase {
         XCTAssertFalse(w.state.rings[w.serial]!.registrationPending)
         XCTAssertFalse(w.state.rings[w.serial]!.verificationPending)
     }
+
+    /// Audit 1 D-1: a registration that fails in the retry (no answer, 409, 503) stops the retry before it
+    /// verifies, so the server's `verified_at` stays unset and the next registration's start hint still counts.
+    func testRetryPendingDoesNotVerifyAfterAFailedRegistration() {
+        let cases: [(String, (FakeServer) -> Void)] = [
+            ("unreachable", { $0.unreachable = ["register"] }),
+            ("409 another_ring_active", { $0.failures["register"] = ServerError(status: 409, code: "another_ring_active", retryAfter: nil) }),
+            ("503 busy", { $0.failures["register"] = ServerError(status: 503, code: "busy", retryAfter: nil) }),
+        ]
+        for (name, fail) in cases {
+            let w = PairingWorld()
+            w.server.unreachable = ["register", "markKeyVerified"]
+            XCTAssertEqual(w.run(), .finished, name)
+            w.server.unreachable = []
+            fail(w.server)
+            let calls = w.server.calls.count
+            retryPending(w)
+            XCTAssertEqual(Array(w.server.calls.dropFirst(calls)), ["register"], name)
+            XCTAssertTrue(w.state.rings[w.serial]!.registrationPending, name)
+            XCTAssertTrue(w.state.rings[w.serial]!.verificationPending, name)
+            XCTAssertTrue(w.server.verified.isEmpty, name)
+        }
+    }
 }

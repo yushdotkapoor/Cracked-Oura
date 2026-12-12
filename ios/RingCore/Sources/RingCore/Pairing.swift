@@ -1762,7 +1762,8 @@ public final class PairingFlow: @unchecked Sendable {
             return
         }
         if s.rings[serial]?.registrationPending == true {
-            _ = try? await register(serial, at: .r15)
+            // A failed registration ends the retry: verifying now would set verified_at and void the hint (audit 1 D-1).
+            guard (try? await register(serial, at: .r15)) == true else { return }
         }
         // Given up (the 10 s bound cancelled this task): no new server call.
         if Task.isCancelled { return }
