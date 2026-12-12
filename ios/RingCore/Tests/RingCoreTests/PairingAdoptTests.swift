@@ -62,6 +62,22 @@ final class PairingAdoptTests: XCTestCase {
     /// Test 1, case (a): an empty state, the Keychain's key, a registered and verified ring. One authentication
     /// of the wizard, no install or bundling frame; the entry starts at cursor 0 with no marker, the server's
     /// cutover and `reconnect_ok`; RA8's fetch starts at 0; RA7 sends the hint.
+    /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause stays.
+    func testRA6ClearsAResetSentDrainPause() throws {
+        let w = world(entry: true)
+        try w.store.update { $0.drainPause = Pause(reason: PairingFlow.resetSentPause, atMs: 1) }
+        let atRA7 = sight(w, .ra7)
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertNil(atRA7.value?.drainPause)
+        XCTAssertNil(w.state.drainPause)
+
+        let other = world(entry: true)
+        try other.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
+        let kept = sight(other, .ra7)
+        _ = other.run()
+        XCTAssertEqual(kept.value?.drainPause?.reason, "damaged")
+    }
+
     func testCaseAEmptyStateWithTheKeychainKey() throws {
         let w = world()
         let atRA7 = sight(w, .ra7)
