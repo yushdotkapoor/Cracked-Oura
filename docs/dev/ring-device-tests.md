@@ -184,7 +184,7 @@ and its real sync. It does not block the reset.
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
    | `connected: session started` | the ring was in range and a sync session began |
-   | `session ended: ok` | that session drained the ring (other endings: `error (…)` and `latched (…)`) |
+   | `session ended: ok (…)` | that session ended cleanly; how: `caught up` (it drained the ring to the top), `stopped below the top` (the next session reads on), `the pass limit`, `the wizard waits` or `the background time ran out` (other endings: `error (…)` and `latched (…)`) |
    | `skipped: …` | the session was refused before it began (for example `skipped: a session of this ring is running`; `skipped: no drain engine for this ring` comes from the coordinator) |
    | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
    | `link cancelled after a skipped session` | a skipped session's link was dropped |
@@ -321,7 +321,10 @@ files on the Mac and delete them once the lines are sent.
 
 | Line | Meaning |
 |---|---|
-| `fetch: back B, result R, n N, envelopes E, records C, new K, far ahead F, below start S, descents D, X bytes, T ms` | one per fetch, written after the drain has decided what to do with it; the lines just before it (such as `rebase: marker lost`) are that decision |
+| `fetch: back B, result R, n N, left L, envelopes E, records C, new K, far ahead F, below start S, descents D, X bytes, T ms` | one per fetch, written after the drain has decided what to do with it; the lines just before it (such as `rebase: marker lost`) are that decision |
+| `tail: K new left for the next session` | the third fetch in a row that brought only the ring's live tail (below): the session ends there, and the next one fetches those K records |
+| `flush: F sent, N released, M also fetched` | once per session that sent a flush: the flushes, the frames they released, and how many of those a fetch also delivered |
+| `yield: the background time ran out` | iOS ended the app's background time; the session stopped before its next command (with `background: expiry: the session will finish at the next safe point` just before) |
 | `final: replay P, replaying Q, confirmation C, anchor A` | one per session that ends `ok` |
 | `clock record known: the ring logs the clock command` | the first time the ring's own 0x42 came back (M 10) |
 
@@ -331,22 +334,28 @@ The fields of `fetch:`:
   confirm the top (M 7).
 - `result`: the summary's result byte, `00` or `ff`; `none` when no summary came (the session then
   ends with an error).
-- `n`: the count the summary states. `envelopes`: the envelopes the fetch held. `records`: the
+- `n`: the count the summary states. `left`: the summary's bytes left (above 0 when the ring held more than
+  the fetch could carry; `none` with no summary). `envelopes`: the envelopes the fetch held. `records`: the
   records read. `new`: the records sealed for the server. `far ahead`: records set aside as more
   than 180 days above the ones before them.
 - `below start`: records whose ring_ms is below the fetch's start. `descents`: places where a
   record's ring_ms is below the one before it. The line holds no ring_ms itself.
 - `X bytes` and `T ms`: the fetch's chunk bytes, and the time from sending it to its summary.
 
+The live tail: while worn, the ring writes a few records between two fetches (R16: about 4 each, 0.15 to 0.4 s
+apart), so a fetch from the top never comes back empty. A fetch with `left 0`, fewer than 32 records, no record
+set aside and a new last record is a tail fetch; the third in a row ends the session as if it found nothing new,
+and its records are fetched first next session (WP-D2). A session at the top so ends after three such fetches,
+not at the 200-fetch limit.
+
 The fields of `final:`:
 - `replay yes`: the session re-read from 0 (after a rebase or a cursor reset) or went on with a
   re-read. `replaying` is `cleared` when the re-read reached the top, `kept` when it goes on next
   session, and `off` otherwise.
 - `confirmation`: the fetch made again (M 7). `none`; `delivered` (the marker's record came again,
-  so the ff was the top); `ff empty` (ff again, with nothing); or `rolled back` (the marker's record
-  did not come again).
+  so the ff was the top); or `rolled back` (the marker's record did not come again, or nothing came).
 - `anchor sent`, or `anchor none (…)` with the reason: `nothing accepted`, `a replay`, `the pass
-  limit`, `the wizard waits`, or `the last fetch gives none`.
+  limit`, `the wizard waits`, `the background time ran out`, or `the last fetch gives none`.
 
 How the lines answer the rows:
 - **M 6:** the first session with a marker starts its first fetch at `back 0`. When the start is
@@ -361,7 +370,8 @@ How the lines answer the rows:
   `confirmation` on `final:` gives its outcome.
 - **M 8:** the next section.
 - **M 9:** `n` against `records` plus `far ahead` on every `fetch:` line, and the session's
-  `flush: N released, M also fetched`.
+  `flush: F sent, N released, M also fetched`: N and M near the tail per fetch times F mean the flush
+  itself hands the tail over.
 - **M 10:** `clock record known` once, in the first session after R16, on a ring that logs the
   clock command. The server's Q10a and Q10b give each session's own 0x42 and how often 0x42 and
   0x85 appear.

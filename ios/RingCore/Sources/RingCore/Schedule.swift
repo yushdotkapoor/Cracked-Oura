@@ -14,6 +14,30 @@ public enum SessionOutcome: Equatable, Sendable {
     case error(reason: String)
 }
 
+/// How a session ended (WP-D2; the recovery design's CR4 check reads it): `DrainEngine.runSessionEnded`.
+public enum SessionEnd: Equatable, Sendable {
+    /// `ok` at the top of the ring's buffer: rule T closed the session, or a fetch at the top had nothing new and
+    /// contradicted no earlier answer of the session (WP-D2 ruling R8': it rolled back no ACCEPT, lacked no record
+    /// the first read from its start delivered, and followed no fetch that said bytes were left), and an ff there
+    /// came after an `ok` fetch (ruling R9); and this session's own clock record (0x42) was delivered by a fetch no
+    /// rollback took back (rulings R7, R7a'), so a ring that never logs the clock never ends caught up.
+    case caughtUp
+    /// `ok` below the top: a fetch was cut before a record to read again, or the fetch that ended the session
+    /// contradicted an earlier answer (R8'), or was an ff at the session's first fetch (R9); or at a top this
+    /// session's own clock record did not vouch for (R7). The next session reads on.
+    case stoppedShort
+    /// `ok` at the 200-pass limit.
+    case passLimit
+    /// `ok`, yielding to the wizard that waits (amendment 20 section 2).
+    case yield
+    /// `ok`, yielding because the background time ran out (WP-D2 rule E).
+    case expiry
+    /// `skipped`.
+    case skipped
+    /// `error` or `latched`.
+    case error
+}
+
 /// Why a session was skipped (amendment 18 G-5 (d)). No rule reads it: it is for the log and the tests.
 public enum SkipReason: Equatable, Sendable {
     /// The wizard holds the gate. `beginSession` refused: no transport call, no state change (amendment 17

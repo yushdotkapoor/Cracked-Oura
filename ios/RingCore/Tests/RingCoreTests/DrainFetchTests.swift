@@ -151,7 +151,8 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// A bad envelope is damage. A jump of more than 180 days is not (WP-D): the fetch is repeated once at the
-    /// same start, and what the repeat skips too is left out (DrainFarFutureTests has the rest).
+    /// same start, and what the repeat skips too is left out (DrainFarFutureTests has the rest). A later start that
+    /// skips only what was left out is not repeated (WP-D2 ruling R4).
     func testABadEnvelopeIsDamageAndA180DayJumpIsSkipped() {
         let w = DrainWorld()
         w.ring.add(3)
@@ -163,10 +164,12 @@ final class DrainFetchTests: XCTestCase {
         XCTAssertEqual(v.session(), .ok)
         XCTAssertEqual(v.ringState.damagedStreak, 0)
         let c = v.ringState.cursorMs
-        XCTAssertEqual(v.ring.fetchStarts, [0, 0, c, c], "each fetch with the jump is repeated once")
+        // The second start skips only what both reads at 0 skipped, left out for good: a third read learns nothing.
+        XCTAssertEqual(v.ring.fetchStarts, [0, 0, c], "the first start's fetch is repeated once, not the second")
         // A genuine idle gap of more than 180 days loses the first envelope after it (an accepted cost of the WP-D
         // review): here the record that jumped and the own 0x42, a delta from it in the same envelope.
         XCTAssertEqual(v.log.count(containing: "fetch: 2 skipped, more than 180 days above the records before"), 2)
+        XCTAssertEqual(v.log.count(containing: "fetching again"), 1)
         XCTAssertEqual(v.sealedRecords().map { SimRing.uid(ofBody: $0.body) }, [1])
     }
 
@@ -282,13 +285,14 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// WP-D (critic-far-future-record-cursor-3): the marker came from one fetch, so that fetch is made once again
-    /// (start 0 here), with no rebase; this ring answers it ff too, so the ff is learned as designed. A corrupt
-    /// last record is not delivered again: DrainFarFutureTests.
+    /// (start 0 here), with no rebase; it delivers the marker's record again, so the ff is learned as designed. A
+    /// corrupt last record is not delivered again, and an ff to the fetch made again goes back too (WP-D2, audit
+    /// drain-8): DrainFarFutureTests.
     func testFFAtEveryBackOffAfterAnAcceptedFetchIsTheTopOfTheBuffer() {
         let w = DrainWorld()
         w.ring.add(5)
         w.ring.logsClock = { _ in false }   // so that FRESH's clock rows do not apply
-        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        w.ring.fetchMode = { n, start in n >= 2 && start > 0 ? .ff : .normal }
         XCTAssertEqual(w.session(), .ok)
         let c = w.ringState.cursorMs
         guard c >= 1000 else { return XCTFail("cursor \(c)") }
@@ -324,12 +328,13 @@ final class DrainFetchTests: XCTestCase {
     }
 
     /// ff at the top of the buffer is an empty fetch at the top: FINAL ends a replay (C3-G2: "fresh_after_empty
-    /// = true").
-    func testFFAtTheTopEndsAReplay() {
+    /// = true"), but only after an ok fetch in the session (WP-D2 ruling R9): here every start gets ff, so the replay
+    /// is kept, and the next session that reads to the top ends it.
+    func testFFAtTheTopEndsAReplayOnlyAfterAnOkFetch() {
         let w = DrainWorld()
         w.ring.add(5)
         w.ring.logsClock = { _ in false }
-        w.ring.fetchMode = { n, _ in n >= 2 ? .ff : .normal }
+        w.ring.fetchMode = { n, start in n >= 2 && start > 0 ? .ff : .normal }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertTrue(w.ringState.ffAtTop)
         let c = w.ringState.cursorMs
@@ -337,8 +342,11 @@ final class DrainFetchTests: XCTestCase {
         w.setRing { $0.replaying = true }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(Array(w.ring.fetchStarts.suffix(3)), [c, c - 100, c - 1000])
-        XCTAssertFalse(w.ringState.replaying, "ended at FINAL")
+        XCTAssertTrue(w.ringState.replaying, "R9: no ok fetch, so no top")
         XCTAssertNil(w.batches().last!.anchor)
+        w.ring.fetchMode = { _, _ in .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertFalse(w.ringState.replaying, "ended at FINAL")
     }
 
     func testFFAt1000WithNothingLearnedRebases() {
@@ -393,14 +401,20 @@ final class DrainFetchTests: XCTestCase {
     }
 
     func testFFOnAnEmptyRingAtCursor0() {
-        let w = DrainWorld()
-        w.ring.emptyIsFF = true
-        w.ring.logsClock = { _ in false }
-        XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.ring.fetchStarts, [0])
-        XCTAssertEqual(w.batches().count, 1)
-        XCTAssertTrue(w.batches()[0].isFinal)
-        XCTAssertNil(w.batches()[0].anchor)
+        // The second row (the review's mutant F1): a ring that learned ff at the top, with a re-read from 0 pending.
+        for (ffAtTop, replaying) in [(false, false), (true, true)] {
+            let w = DrainWorld()
+            w.ring.emptyIsFF = true
+            w.ring.logsClock = { _ in false }
+            w.setRing { $0.ffAtTop = ffAtTop; $0.replaying = replaying }
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.ring.fetchStarts, [0])
+            XCTAssertEqual(w.lastEnd, .stoppedShort, "WP-D2 ruling R5: one ff from a ring with no marker is no top")
+            XCTAssertEqual(w.ringState.replaying, replaying, "kept: R7 alone ends this clock-less ring stopped short")
+            XCTAssertEqual(w.batches().count, 1)
+            XCTAssertTrue(w.batches()[0].isFinal)
+            XCTAssertNil(w.batches()[0].anchor)
+        }
     }
 
     /// Found by the model test: a re-read after a rebase whose fetch at 0 is refused once (ff). C3-G2's

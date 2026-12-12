@@ -279,7 +279,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
         /// (each with its 0x43) add up to exactly `total` bytes.
         case padded(total: Int)
     }
-    enum Order { case filter, storageOrder }
+    /// `sorted`: filtered by start, then a stable sort by ring_ms (WP-D2; audit critic-sorted).
+    enum Order { case filter, storageOrder, sorted }
 
     struct Stored: Equatable {
         let ringMs: UInt64
@@ -322,6 +323,15 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var strayAfterWrite: Int?
     /// Added to the record count that every summary states (v3 G1 "Summary": `n`).
     var summaryCountDelta = 0
+    /// The live tail of R16 (WP-D2): at every flush the counter catches up with the phone's clock since the
+    /// last command and the ring writes this many records, so every fetch from the top brings a few new ones.
+    var tailPerFlush = 0
+    /// An overwriting buffer: the ring keeps only this many records, dropping the oldest.
+    var capacity: Int?
+    /// Every record written, dropped or not: its ring_ms and the phone time it was written at.
+    private(set) var written: [(ringMs: UInt64, atMs: UInt64)] = []
+    /// The phone time of the last command, for the counter's catch-up.
+    private var lastCommandMs: UInt64?
 
     // The ring's data.
     private(set) var store: [Stored] = []
@@ -372,9 +382,21 @@ final class SimRing: RingTransport, @unchecked Sendable {
     /// A counter restart with the buffer kept.
     func reboot() { ms = 0 }
 
+    /// A record stored at `ringMs` (a corrupt timestamp kept in the buffer); the counter is unchanged.
+    @discardableResult
+    func addStored(ringMs: UInt64) -> Stored {
+        let counter = ms
+        ms = ringMs
+        append(tag: 0x60, prefix: [0xcc])
+        ms = counter
+        return store.last!
+    }
+
     private func append(tag: UInt8, prefix: [UInt8]) {
         uid += 1
         store.append(Stored(ringMs: ms, tag: tag, uid: uid, body: prefix + littleEndianBytes(UInt64(uid), count: 4)))
+        written.append((ms, clock.nowMs()))
+        if let capacity, store.count > capacity { store.removeFirst(store.count - capacity) }
     }
 
     static func uid(ofBody body: [UInt8]) -> UInt32 {
@@ -507,6 +529,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     // MARK: The protocol
 
     private func respond(to bytes: [UInt8]) {
+        defer { lastCommandMs = clock.nowMs() }
         if bytes == [0x2f, 0x01, 0x2b] {
             switch nonceMode {
             case .ok:
@@ -544,6 +567,14 @@ final class SimRing: RingTransport, @unchecked Sendable {
             case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
         } else if bytes == [0x28, 0x01, 0x00] {
+            if tailPerFlush > 0 {
+                let now = clock.nowMs()
+                ms += now - (lastCommandMs ?? now)
+                for _ in 0 ..< tailPerFlush {
+                    ms += 1
+                    append(tag: 0x60, prefix: [0xbb])
+                }
+            }
             switch flushMode {
             case .reply(let live):
                 deliver([[UInt8]](repeating: [0x46, 0x02, 0x01, 0x02], count: live) + [[0x29, 0x01, 0x00]])
@@ -581,25 +612,37 @@ final class SimRing: RingTransport, @unchecked Sendable {
     }
 
     func selected(from start: UInt64) -> [Stored] {
+        Array(available(from: start).prefix(perFetch))
+    }
+
+    /// Everything a fetch from `start` would deliver without the event cap.
+    func available(from start: UInt64) -> [Stored] {
         switch order {
         case .filter:
-            return Array(store.filter { $0.ringMs >= start }.prefix(perFetch))
+            return store.filter { $0.ringMs >= start }
         case .storageOrder:
             guard let first = store.firstIndex(where: { $0.ringMs >= start }) else { return [] }
-            return Array(store[first...].prefix(perFetch))
+            return Array(store[first...])
+        case .sorted:
+            return store.enumerated().filter { $0.element.ringMs >= start }
+                .sorted { ($0.element.ringMs, $0.offset) < ($1.element.ringMs, $1.offset) }.map(\.element)
         }
     }
 
     private func fetch(start: UInt64, mode: FetchMode) {
-        let records = selected(from: start)
-        func summary(_ result: UInt8, count records: Int, bytesLeft: UInt32 = 0) -> [UInt8] {
-            let count = max(records + summaryCountDelta, 0)
+        let all = available(from: start)
+        let records = Array(all.prefix(perFetch))
+        // A fetch the cap cut reports the bytes it held back, as a ring that cuts at its cap would (WP-D2).
+        let heldBack = UInt32(clamping: (all.count - records.count) * 16)
+        func summary(_ result: UInt8, count n: Int, bytesLeft: UInt32? = nil) -> [UInt8] {
+            let left = bytesLeft ?? (n == records.count ? heldBack : 0)
+            let count = max(n + summaryCountDelta, 0)
             return [0x2f, 0x0a, 0x42, UInt8(count & 0xff), UInt8(count >> 8 & 0xff), 100]
-                + littleEndianBytes(UInt64(bytesLeft), count: 4) + [0x00, result]
+                + littleEndianBytes(UInt64(left), count: 4) + [0x00, result]
         }
         switch mode {
         case .normal, .bytesLeft:
-            var left: UInt32 = 0
+            var left = heldBack
             if case .bytesLeft(let n) = mode { left = n }
             if records.isEmpty && emptyIsFF {
                 deliver([summary(0xff, count: 0)])

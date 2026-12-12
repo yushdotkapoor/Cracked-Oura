@@ -99,7 +99,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             notifier: LocalNotifier(), log: SystemLog(),
             appInfo: (app: version, os: "iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", model: model),
             central: BLECentral.shared,
-            runTime: { await RunTime.begin(UIApplication.shared) })
+            runTime: { onExpiry in await RunTime.begin(UIApplication.shared, onExpiry: onExpiry) })
     }
 }
 

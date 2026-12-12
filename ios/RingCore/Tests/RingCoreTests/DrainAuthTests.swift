@@ -212,14 +212,20 @@ final class DrainAuthTests: XCTestCase {
     // MARK: FLUSH, FLUSH_WAIT
 
     /// Counted, not stored, and logged once at the end of the session with how many a fetch also delivered
-    /// (ios-protocol-safety-2, [M 9]).
+    /// (ios-protocol-safety-2, [M 9]) and how many flushes were sent (WP-D2 ruling 3).
     func testFlushFramesAreCountedNotStored() {
         let w = DrainWorld()
         w.ring.add(2)
         w.ring.flushMode = .reply(live: 3)
         XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.log.count(containing: "flush: 6 released, 0 also fetched"), 1, "two flushes of 3")
+        XCTAssertEqual(w.log.count(containing: "flush: 2 sent, 6 released, 0 also fetched"), 1, "two flushes of 3")
         XCTAssertFalse(w.sealedRecords().contains { $0.tag == 0x46 })
+        // WP-D2 ruling 3: also when the flush releases nothing, so that the next device run shows it either way.
+        let quiet = DrainWorld()
+        quiet.ring.add(2)
+        quiet.ring.flushMode = .reply(live: 0)
+        XCTAssertEqual(quiet.session(), .ok)
+        XCTAssertEqual(quiet.log.count(containing: "flush: 2 sent, 0 released, 0 also fetched"), 1)
     }
 
     /// A released frame is "also fetched" when a fetch of the session delivers a record with its tag and with
@@ -232,7 +238,7 @@ final class DrainAuthTests: XCTestCase {
         let never: [UInt8] = [0x60, 0x06, 1, 2, 3, 4, 0xee, 0xee]
         w.ring.flushMode = .releasing([again, never, again])
         XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.log.count(containing: "flush: 6 released, 2 also fetched"), 1, "two flushes of 3, one record")
+        XCTAssertEqual(w.log.count(containing: "flush: 2 sent, 6 released, 2 also fetched"), 1, "two flushes of 3, one record")
         XCTAssertEqual(w.sealedRecords().filter { $0 == RingRecord(ringMs: first.ringMs, tag: first.tag, ctl: 0x11, body: first.body) }.count, 1)
     }
 
@@ -246,7 +252,7 @@ final class DrainAuthTests: XCTestCase {
         let summary: [UInt8] = [0x2f, 0x0a, 0x42, 1, 0, 100, 0, 0, 0, 0, 0x00, 0x00]
         w.ring.fetchMode = { _, _ in .notifications(SimRing.chunks([empty], size: 240) + [summary]) }
         XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.log.count(containing: "flush: 2 released, 0 also fetched"), 1, "two flushes of 1")
+        XCTAssertEqual(w.log.count(containing: "flush: 2 sent, 2 released, 0 also fetched"), 1, "two flushes of 1")
     }
 
     func testFlushSilenceOf6Seconds() {
@@ -264,7 +270,7 @@ final class DrainAuthTests: XCTestCase {
         w.ring.flushMode = .trickle(live: 3, everyMs: 4000)
         XCTAssertEqual(w.session(), .error(reason: "flush timed out"))
         XCTAssertEqual(w.now - w.ring.writeTimes[4], 20 + 8000 + 6000, "the last frame at 8020 ms")
-        XCTAssertEqual(w.log.count(containing: "flush: 3 released, 0 also fetched"), 1, "logged at END(error) too")
+        XCTAssertEqual(w.log.count(containing: "flush: 1 sent, 3 released, 0 also fetched"), 1, "logged at END(error) too")
     }
 
     func testFlushBoundOf60Seconds() {

@@ -261,7 +261,7 @@ final class OkSession: RingSession, @unchecked Sendable {
         waiting?.resume()
     }
 
-    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+    func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome {
         let wait: Bool = lock.withLock {
             _runs.append(clock.nowMs())
             return holding

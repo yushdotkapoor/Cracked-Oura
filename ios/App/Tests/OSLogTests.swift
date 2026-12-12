@@ -1486,12 +1486,13 @@ final class OSLogTests: XCTestCase {
             "DrainEngine.swift: result": ["none", "00", "ff", "2f"], "DrainEngine.swift: n": ["none", "0", "65535"],
             "DrainEngine.swift: parser.envelopes": ["0", "4096"], "DrainEngine.swift: records.count": ["0", "4096"],
             "DrainEngine.swift: s.fetchNew": ["0", "4096"], "DrainEngine.swift: far": ["0", "12"],
+            "DrainEngine.swift: left": ["none", "0", "16777216"], "DrainEngine.swift: new.count": counts, "s.flushes": counts,
             "DrainEngine.swift: below": ["0", "4096"], "DrainEngine.swift: descents": ["0", "4095"],
             "DrainEngine.swift: chunkBytes": ["0", "16777216"], "DrainEngine.swift: ms": ["0", "120000"],
             "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared"],
-            "DrainEngine.swift: s.confirmation": ["none", "delivered", "ff empty", "rolled back"],
+            "DrainEngine.swift: s.confirmation": ["none", "delivered", "rolled back"],
             "DrainEngine.swift: anchorNote": ["sent"] + ["nothing accepted", "a replay", "the pass limit", "the wizard waits",
-                                                         "the last fetch gives none"].map { "none (\($0))" },
+                                                         "the background time ran out", "the last fetch gives none"].map { "none (\($0))" },
             // The background refresh task's length (gap-g4-4).
             "AppDelegate.swift: ms": durations,
             // The app's screens (WP6c): a status action that could not be saved, a run's end on the wizard, and
@@ -1531,6 +1532,9 @@ final class OSLogTests: XCTestCase {
         let drainOutcomes = ["ok"] + ["gateHeld", "pairingWaits", "alreadyRunning", "other"].map { "skipped (\($0))" }
             + reasons.sorted().flatMap { ["latched (\($0))", "error (\($0))"] }
         values["DrainEngine.swift: Self.describe(outcome)"] = drainOutcomes
+        values["DrainEngine.swift: Self.describe(outcome, okEnd)"] = drainOutcomes
+            + ["caught up", "stopped below the top", "the pass limit", "the wizard waits", "the background time ran out"]
+            .map { "ok (\($0))" }
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
@@ -1609,9 +1613,13 @@ final class OSLogTests: XCTestCase {
                            "link cancelled after a skipped session", "skipped: no drain engine for this ring",
                            "gate set: 0 pending connects cancelled",
                            "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02",
-                           "fetch: back 100, result ff, n 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
-                           "fetch: back none, result 00, n 65535, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
-                           "final: replay yes, replaying kept, confirmation ff empty, anchor none (a replay)",
+                           "fetch: back 100, result ff, n 0, left 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
+                           "fetch: back none, result 00, n 65535, left 16777216, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
+                           "final: replay yes, replaying kept, confirmation rolled back, anchor none (a replay)",
+                           "session ended: ok (caught up)", "session ended: ok (the pass limit)",
+                           "tail: 3 new left for the next session", "flush: 3 sent, 7 released, 0 also fetched",
+                           "yield: the background time ran out", "expiry: the session will finish at the next safe point",
+                           "final: replay no, replaying kept, confirmation none, anchor none (the background time ran out)",
                            "clock record known: the ring logs the clock command", "refresh task: expired",
                            "refresh task: completed after 146435 ms"])
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
