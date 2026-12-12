@@ -378,7 +378,8 @@ def test_summary_never_contains_key_material(env):
     keys.replace(SERIAL, KEY_B)
     s = keys.summary(SERIAL)
     assert {f.name for f in dataclasses.fields(s)} == {
-        "escrowed", "fingerprint", "verified", "offline_copy_confirmed", "verified_at_ms"}
+        "escrowed", "fingerprint", "verified", "offline_copy_confirmed", "verified_at_ms", "pending_fingerprint",
+        "pending_device_id", "pending_set_at_ms"}
     for text in (repr(s), str(s), json.dumps(dataclasses.asdict(s))):
         _assert_no_material(text, KEY_A, KEY_B)
     # The cache holds summaries only.
@@ -429,8 +430,9 @@ def test_all_keys_lists_the_current_key_then_the_previous_ones(env, clock):
     assert listed[1]["replaced_at"] == "2027-01-15T08:02:00.123+00:00"
     assert listed[2]["replaced_at"] == "2027-01-15T08:01:00.123+00:00"
     for k in listed:
-        assert set(k) == {"current", "key_hex", "fingerprint", "set_at", "replaced_at", "device_id",
+        assert set(k) == {"current", "pending", "key_hex", "fingerprint", "set_at", "replaced_at", "device_id",
                           "verified_at", "offline_copy_confirmed_at"}
+        assert k["pending"] is False
     assert keys.all_keys("OTHER") == []
 
 
@@ -877,3 +879,85 @@ def test_replace_returns_the_fingerprint_of_the_key_it_moved(env):
     assert keys.replace(SERIAL, KEY_A) is None          # the same key: nothing moved
     assert keys.replace(SERIAL, KEY_B) == keys.fingerprint(KEY_A)
     assert [k["key_hex"] for k in keys.all_keys(SERIAL)] == [KEY_B.hex(), KEY_A.hex()]
+
+
+# --- The pending key (amendment 29 section 7.1) -------------------------------------------------------------
+
+def test_escrow_pending_needs_a_current_key_and_keeps_it(env):
+    with pytest.raises(keys.NoKey):
+        keys.escrow_pending(SERIAL, KEY_B, DEVICE)
+    assert not _file(env).exists()
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    keys.escrow_pending(SERIAL, KEY_B, "bcde2345")
+    entry = json.loads(_file(env).read_text())["rings"][SERIAL]
+    assert entry["key_hex"] == KEY_A.hex() and set(entry["pending"]) == {"key_hex", "set_at", "device_id"}
+    assert (entry["pending"]["key_hex"], entry["pending"]["device_id"]) == (KEY_B.hex(), "bcde2345")
+    summary = keys.summary(SERIAL)
+    assert (summary.fingerprint, summary.pending_fingerprint, summary.pending_device_id) == (
+        keys.fingerprint(KEY_A), keys.fingerprint(KEY_B), "bcde2345")
+    before = _file(env).read_bytes()
+    keys.escrow_pending(SERIAL, KEY_B, DEVICE)                                # the same key: nothing changes
+    assert _file(env).read_bytes() == before
+    keys.escrow_pending(SERIAL, KEY_C, DEVICE)
+    assert keys.summary(SERIAL).pending_fingerprint == keys.fingerprint(KEY_C)
+
+
+def test_promote_needs_the_pending_keys_hash(env):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    with pytest.raises(keys.KeyMismatch):
+        keys.promote(SERIAL, keys.key_sha256(KEY_B), True)                    # nothing pending
+    keys.escrow_pending(SERIAL, KEY_B, "bcde2345")
+    before = _file(env).read_bytes()
+    for sha in (keys.key_sha256(KEY_A), keys.key_sha256(KEY_C), keys.key_sha256(KEY_B).upper(), None):
+        with pytest.raises(keys.KeyMismatch):
+            keys.promote(SERIAL, sha, True)
+    assert _file(env).read_bytes() == before
+    keys.promote(SERIAL, keys.key_sha256(KEY_B), False)
+    summary = keys.summary(SERIAL)
+    assert (summary.fingerprint, summary.verified, summary.offline_copy_confirmed, summary.pending_fingerprint) == (
+        keys.fingerprint(KEY_B), True, False, None)
+    entry = json.loads(_file(env).read_text())["rings"][SERIAL]
+    assert "pending" not in entry and entry["device_id"] == "bcde2345"
+    assert [p["key_hex"] for p in entry["previous"]] == [KEY_A.hex()]
+    with pytest.raises(keys.NoKey):
+        keys.promote("RING0002", keys.key_sha256(KEY_B), False)
+
+
+def test_matches_compares_the_current_or_the_pending_key_in_constant_time(env, monkeypatch):
+    sha_a, sha_b = keys.key_sha256(KEY_A), keys.key_sha256(KEY_B)
+    assert keys.matches(SERIAL, sha_a) is False and keys.matches(SERIAL, sha_a, pending=True) is False
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    assert keys.matches(SERIAL, sha_b, pending=True) is False
+    keys.escrow_pending(SERIAL, KEY_B, DEVICE)
+    calls = []
+    real = keys.hmac.compare_digest
+    monkeypatch.setattr(keys.hmac, "compare_digest", lambda a, b: calls.append((a, b)) or real(a, b))
+    assert [keys.matches(SERIAL, sha_a), keys.matches(SERIAL, sha_b), keys.matches(SERIAL, sha_b, pending=True),
+            keys.matches(SERIAL, sha_a, pending=True)] == [True, False, True, False]
+    assert calls == [(sha_a.encode(), sha_a.encode()), (sha_a.encode(), sha_b.encode()),
+                     (sha_b.encode(), sha_b.encode()), (sha_b.encode(), sha_a.encode())]
+    for bad in (sha_a.upper(), sha_a[:63], None, 1, bytes.fromhex(sha_a)):
+        assert keys.matches(SERIAL, bad) is False
+    keys.promote(SERIAL, sha_b, False)
+    assert calls[-1] == (sha_b.encode(), sha_b.encode())
+    _file(env).write_text("{")
+    with pytest.raises(keys.KeyFileError):
+        keys.matches(SERIAL, sha_a)
+
+
+def test_a_malformed_pending_entry_is_a_malformed_file(env):
+    keys.escrow(SERIAL, KEY_A, DEVICE)
+    good = json.loads(_file(env).read_text())
+    for bad in ({"key_hex": KEY_B.hex(), "set_at": "2027-01-01T00:00:00.000Z"}, "x", [],
+                {"key_hex": "zz", "set_at": "2027-01-01T00:00:00.000Z", "device_id": DEVICE},
+                {"key_hex": KEY_B.hex(), "set_at": "yesterday", "device_id": DEVICE},
+                {"key_hex": KEY_B.hex(), "set_at": "2027-01-01T00:00:00.000Z", "device_id": 7}):
+        data = json.loads(json.dumps(good))
+        data["rings"][SERIAL]["pending"] = bad
+        _file(env).write_text(json.dumps(data))
+        with pytest.raises(keys.KeyFileError):
+            keys.summary(SERIAL)
+    data = json.loads(json.dumps(good))
+    data["rings"][SERIAL]["pending"] = None                                    # null is absent
+    _file(env).write_text(json.dumps(data))
+    assert keys.summary(SERIAL).pending_fingerprint is None

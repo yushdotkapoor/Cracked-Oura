@@ -109,8 +109,9 @@ _MAIN_ROWS = (
 )
 
 
-# D1 and the columns added since (a1 D1-1, C3-D1, amendment 10 F-4 and section P item 2, and the Project
-# Agent's redecode_requests from finding H1), written out from the design (not from models.py):
+# D1 and the columns added since (a1 D1-1, C3-D1, amendment 10 F-4 and section P item 2, the Project
+# Agent's redecode_requests from finding H1, and amendment 29 section 7.1's six reset columns), written out
+# from the design (not from models.py):
 # column -> (type, NOT NULL, default, pk),
 # and every index as (unique, columns in order).
 _N, _NN = 0, 1
@@ -124,6 +125,9 @@ D1_COLUMNS = {
         "cutover_clamped_from_ms": ("BIGINT", _N, None, 0),
         "end_utc_ms": ("BIGINT", _N, None, 0), "end_at": ("DATETIME", _N, None, 0),
         "battery_percent": ("INTEGER", _N, None, 0), "battery_at_ms": ("BIGINT", _N, None, 0),
+        "reset_allowed_until_ms": ("BIGINT", _N, None, 0), "reset_allowed_device_id": ("VARCHAR", _N, None, 0),
+        "reset_allowed_to_device_id": ("VARCHAR", _N, None, 0), "reset_at_ms": ("BIGINT", _N, None, 0),
+        "reset_device_id": ("VARCHAR", _N, None, 0), "repair_device_id": ("VARCHAR", _N, None, 0),
     },
     "ring_upload_batch": {
         "id": ("INTEGER", _NN, None, 1), "batch_id": ("VARCHAR(36)", _NN, None, 0),
@@ -355,8 +359,8 @@ OLDER_WP1A_ROWS = (
 )
 
 
-# The eight columns added to WP1a's tables since v3 (amendment 14 section 2), as the design declares them:
-# column -> (type, NOT NULL, default as PRAGMA table_info shows it).
+# The eight columns added to WP1a's tables since v3 (amendment 14 section 2), and amendment 29 section 7.1's
+# six reset columns, as the design declares them: column -> (type, NOT NULL, default as PRAGMA table_info shows it).
 LATER_COLUMNS = {
     "ring_decode_state.ambiguous_records": ("INTEGER", 1, "'0'"),
     "ring_decode_state.lock_stops": ("INTEGER", 1, "'0'"),
@@ -366,8 +370,14 @@ LATER_COLUMNS = {
     "ring_decode_state.far_windows": ("INTEGER", 1, "'0'"),
     "ring_decode_state.redecode_requests": ("INTEGER", 1, "'0'"),
     "ring_device.cutover_clamped_from_ms": ("BIGINT", 0, None),
+    "ring_device.reset_allowed_until_ms": ("BIGINT", 0, None),
+    "ring_device.reset_allowed_device_id": ("VARCHAR", 0, None),
+    "ring_device.reset_allowed_to_device_id": ("VARCHAR", 0, None),
+    "ring_device.reset_at_ms": ("BIGINT", 0, None),
+    "ring_device.reset_device_id": ("VARCHAR", 0, None),
+    "ring_device.repair_device_id": ("VARCHAR", 0, None),
 }
-# 401bfc8 already had the two counters of amendment 1 D1-1; a build to v3 alone had none of the eight.
+# 401bfc8 already had the two counters of amendment 1 D1-1; a build to v3 alone had none of the later columns.
 _A1_COUNTERS = {"ring_decode_state.ambiguous_records", "ring_decode_state.lock_stops"}
 OLDER_BUILDS = {"401bfc8": set(LATER_COLUMNS) - _A1_COUNTERS, "v3": set(LATER_COLUMNS)}
 
@@ -1121,7 +1131,8 @@ def test_ring_error_every_code():
         "bad_container": 400, "bad_header": 400, "bad_record": 400, "bad_body": 400, "no_credentials": 401,
         "bad_token": 401, "scope": 403, "ring_not_authorised": 403, "ring_not_registered": 403,
         "synthetic_serial": 403, "role_mismatch": 403, "unknown_ring": 404, "not_found": 404, "batch_conflict": 409,
-        "key_exists": 409, "key_mismatch": 409, "another_ring_active": 409, "length_required": 411,
+        "key_exists": 409, "key_mismatch": 409, "another_ring_active": 409, "not_repair_device": 409,
+        "reset_not_allowed": 409, "length_required": 411,
         "too_large": 413, "bad_media_type": 415, "rate": 429, "byte_budget": 429, "busy": 503, "role_not_set": 503,
         "disk_low": 507,
     }

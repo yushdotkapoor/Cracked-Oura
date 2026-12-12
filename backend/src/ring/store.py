@@ -41,6 +41,11 @@ TZ_PAST_LIMIT_MS = DAY_MS                 # D2: so is one before the ring's crea
 VOLUME_WARNING_RECORDS = 400_000          # amendment 1 A4-1: ten times a normal day
 CUTOVER_BOUND_MARGIN_MS = 1_000           # amendment 3 C3-A4: one second after the newest export reading
 OWN_CLOCK_TAG = 0x42                      # the session's own clock record; it is not new data (T S)
+RESET_ALLOWED_MS = 30 * 60_000            # amendment 29 8.6: `cli ring allow-reset` allows one reset within 30 min,
+RESET_REPORT_MS = DAY_MS                  # and its report is accepted up to 24 hours after the permission was issued
+# Amendment 29 7.1: the permission, the reset record and the repair device (ring_device's six reset columns).
+RESET_COLUMNS = ("reset_allowed_until_ms", "reset_allowed_device_id", "reset_allowed_to_device_id", "reset_at_ms",
+                 "reset_device_id", "repair_device_id")
 
 SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
 ATTRIBUTES = ("hardware_id", "firmware", "bootloader", "api")
@@ -171,7 +176,8 @@ def _ring_row(conn: sqlite3.Connection, serial: str) -> Optional[Dict[str, Any]]
     cur = conn.execute(
         "SELECT id, serial, hardware_id, firmware_version, bootloader_version, api_version, created_at_ms, "
         "registered_at_ms, cutover_utc_ms, cutover_at, cutover_clamped_from_ms, end_utc_ms, end_at, "
-        "battery_percent, battery_at_ms FROM ring_device WHERE serial = ?", (serial,))
+        "battery_percent, battery_at_ms, " + ", ".join(RESET_COLUMNS) + " FROM ring_device WHERE serial = ?",
+        (serial,))
     row = cur.fetchone()
     if row is None:
         return None
@@ -288,9 +294,9 @@ def _update_attributes(conn: sqlite3.Connection, ring_id: int, attrs: Dict[str, 
 
 def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, now_ms: int,
                   verified_at_ms: Optional[int] = None, *, utc_offset_s: Optional[int] = None,
-                  device_id: str = "server") -> None:
+                  device_id: str = "server", start_hint_ms: Optional[int] = None) -> None:
     """
-    Registration (A4, rule 4 as replaced by amendment 3 C3-A4 and amendment 14 A-4).
+    Registration (A4, rule 4 as replaced by amendment 3 C3-A4, amendment 14 A-4 and amendment 29 6.1).
 
     1. The serial must be authorised: RingError 403 ring_not_authorised.
     2. A ring that already has a cutover only gets its device attributes updated; the cutover never moves.
@@ -300,6 +306,9 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
        c1 = the instant of the newest export reading's local time in the registration's zone, plus 1 s;
        cutover = min(now, max(c0, c1)); `cutover_clamped_from_ms` = c0 when the bound moved it.
        c0 is also never before the ring's `created_at_ms` (D2).
+       The phone's `start_hint_ms` takes V's place when created_at_ms <= hint <= now. The caller passes it
+       only on a live instance whose key for the serial was never verified (amendment 29 6.1); rules 2
+       and 3 come first, so a hint never moves a start and never bypasses the 409.
 
     `tz` is stored as sent; an unknown name is resolved by `utc_offset_s` (amendment 2 B-E2). The
     `ring_timezone` entry for the zone is stored at the cutover instant, for `device_id`.
@@ -317,6 +326,8 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
 
     zone = zone_for(tz, utc_offset_s if utc_offset_s is not None else 0)
     verified = now_ms if verified_at_ms is None else verified_at_ms
+    if start_hint_ms is not None and ring["created_at_ms"] <= start_hint_ms <= now_ms:
+        verified = start_hint_ms
     other_end = conn.execute("SELECT COALESCE(MAX(end_utc_ms), 0) FROM ring_device WHERE id != ?",
                              (ring_id,)).fetchone()[0]
     c0 = max(min(now_ms, verified), other_end, ring["created_at_ms"])
@@ -545,9 +556,70 @@ def end_ownership(conn: sqlite3.Connection, serial: str, end_utc_ms: int, now_ms
     request_redecode(conn, ring_id, min(cutover, end_utc_ms))
 
 
+# --- The reset permission and record (amendment 29 sections 7.1 and 8.6) -----------------------------
+#
+# The checks are the callers': ring.service for the device's report, withdrawal, escrow and promotion,
+# cli.py for the owner's allow-reset and mark-reset. These only read and write the six columns.
+
+def _state(ring: Dict[str, Any]) -> str:
+    if ring["cutover_utc_ms"] is None:
+        return "authorised"
+    return "registered" if ring["end_utc_ms"] is None else "ended"
+
+
+def reset_state(conn: sqlite3.Connection, serial: str) -> Optional[Dict[str, Any]]:
+    """The ring's state ("authorised", "registered" or "ended") and its six reset columns; None when not authorised."""
+    ring = _ring_row(conn, serial)
+    if ring is None:
+        return None
+    return {"state": _state(ring), **{name: ring[name] for name in RESET_COLUMNS}}
+
+
+def allow_reset(conn: sqlite3.Connection, serial: str, device_id: str, to_device_id: str, now_ms: int) -> int:
+    """The permission for one reset sent by `device_id`, replacing any earlier one; returns its end."""
+    until = now_ms + RESET_ALLOWED_MS
+    conn.execute("UPDATE ring_device SET reset_allowed_until_ms = ?, reset_allowed_device_id = ?, "
+                 "reset_allowed_to_device_id = ? WHERE serial = ?", (until, device_id, to_device_id, serial))
+    return until
+
+
+def record_reset(conn: sqlite3.Connection, serial: str, device_id: str, repair_device_id: str, now_ms: int) -> None:
+    """The reset record (by a device's report, or "cli"), bound to `repair_device_id`; any permission is consumed."""
+    conn.execute("UPDATE ring_device SET reset_at_ms = ?, reset_device_id = ?, repair_device_id = ?, "
+                 "reset_allowed_until_ms = NULL, reset_allowed_device_id = NULL, reset_allowed_to_device_id = NULL "
+                 "WHERE serial = ?", (now_ms, device_id, repair_device_id, serial))
+
+
+def mark_reset(conn: sqlite3.Connection, serial: str, repair_device_id: str, now_ms: int) -> None:
+    """`cli ring mark-reset`: the record made by "cli", bound to `repair_device_id`. A permission is left as it is."""
+    conn.execute("UPDATE ring_device SET reset_at_ms = ?, reset_device_id = 'cli', repair_device_id = ? "
+                 "WHERE serial = ?", (now_ms, repair_device_id, serial))
+
+
+def clear_reset(conn: sqlite3.Connection, serial: str) -> bool:
+    """Clears the record and its binding (promotion; `mark-reset --clear`). True when one stood."""
+    cur = conn.execute("UPDATE ring_device SET reset_at_ms = NULL, reset_device_id = NULL, repair_device_id = NULL "
+                       "WHERE serial = ? AND reset_at_ms IS NOT NULL", (serial,))
+    return cur.rowcount > 0
+
+
+def withdraw_reset(conn: sqlite3.Connection, serial: str, device_id: str) -> bool:
+    """
+    `DELETE rings/{serial}/reset`: closes a permission bound to `device_id` and withdraws a record `device_id`
+    reported. Nothing made for another device or by the CLI is touched. True when anything changed.
+    """
+    closed = conn.execute("UPDATE ring_device SET reset_allowed_until_ms = NULL, reset_allowed_device_id = NULL, "
+                          "reset_allowed_to_device_id = NULL WHERE serial = ? AND reset_allowed_device_id = ?",
+                          (serial, device_id)).rowcount
+    withdrawn = conn.execute("UPDATE ring_device SET reset_at_ms = NULL, reset_device_id = NULL, "
+                             "repair_device_id = NULL WHERE serial = ? AND reset_device_id = ?",
+                             (serial, device_id)).rowcount
+    return closed + withdrawn > 0
+
+
 # --- The ring object -------------------------------------------------------------------------------
 
-def _device_name(device_id: str) -> str:
+def device_name(device_id: str) -> str:
     """The name of a device in ring_devices.json; the id itself when it is not listed or unreadable."""
     try:
         for device in devices.list_devices():
@@ -651,7 +723,8 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     None when the serial is not authorised. It holds counts, times and states, never a reading value.
     `now_ms` (default: the server clock) bounds `records_24h`. `last_new_records_received_ms` is the field
     behind the card's 36-hour warning (amendment 19 section 2); `last_record_local` stays a displayed fact
-    only. `last_record_utc_ms` is withdrawn and not served (amendment 17 section S).
+    only. `last_record_utc_ms` is withdrawn and not served (amendment 17 section S). The reset permission
+    and record (amendment 29 section 7.1) are served as stored, devices by name, the same for every caller.
     """
     ring = _ring_row(conn, serial)
     if ring is None:
@@ -659,19 +732,17 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     ring_id = ring["id"]
     current_ms = clock_ms() if now_ms is None else now_ms
 
-    if ring["cutover_utc_ms"] is None:
-        state = "authorised"
-    elif ring["end_utc_ms"] is None:
-        state = "registered"
-    else:
-        state = "ended"
+    def name(device_id: Optional[str]) -> Optional[str]:
+        return None if device_id is None else device_name(device_id)
+
+    state = _state(ring)
     battery = None
     if ring["battery_percent"] is not None and ring["battery_at_ms"] is not None:
         battery = {"percent": ring["battery_percent"], "at_ms": ring["battery_at_ms"]}
     last = _last_upload_row(conn, ring_id)
     last_upload = None
     if last is not None:
-        last_upload = {"at_ms": last[0], "device": _device_name(last[1]), "records": last[2]}
+        last_upload = {"at_ms": last[0], "device": device_name(last[1]), "records": last[2]}
     records_24h = _records_24h(conn, ring_id, current_ms)
 
     return {
@@ -695,4 +766,10 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
         "volume_warning": records_24h > VOLUME_WARNING_RECORDS,
         "export_rows_after_cutover": _export_rows_after_cutover(conn, ring),
         "decode": _decode_object(conn, ring_id),
+        "reset_at_ms": ring["reset_at_ms"],
+        "reset_device": name(ring["reset_device_id"]),
+        "repair_device": name(ring["repair_device_id"]),
+        "reset_allowed_until_ms": ring["reset_allowed_until_ms"],
+        "reset_allowed_device": name(ring["reset_allowed_device_id"]),
+        "reset_allowed_to_device": name(ring["reset_allowed_to_device_id"]),
     }

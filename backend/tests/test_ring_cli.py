@@ -182,6 +182,11 @@ ROOT_REFUSED = [
     ("redecode",),
     ("redecode", "--serial", SERIAL, "--from", "2027-01-07"),
     ("status",),
+    ("allow-reset", SERIAL, "--device", "phone"),
+    ("allow-reset", SERIAL, "--device", "phone", "--to", "other"),
+    ("mark-reset", SERIAL),
+    ("mark-reset", SERIAL, "--to", "phone"),
+    ("mark-reset", SERIAL, "--clear"),
 ]
 
 

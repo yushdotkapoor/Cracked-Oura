@@ -310,6 +310,7 @@ def test_role_not_set_comes_after_authentication_and_before_everything_else(api)
     ("GET", f"/rings/{REAL}/key"), ("POST", f"/rings/{REAL}/key"), ("DELETE", f"/rings/{REAL}/key"),
     ("GET", f"/rings/{REAL}/key/verified"), ("PUT", f"/rings/{REAL}/key/verified/x"), ("GET", "/rings"),
     ("GET", "/rings/"), ("HEAD", "/status"), ("GET", f"/rings/{REAL}/"),
+    ("GET", f"/rings/{REAL}/reset"), ("POST", f"/rings/{REAL}/reset"), ("PUT", f"/rings/{REAL}/reset/x"),
     ("TRACE", "/status"), ("TRACE", "/nothing"),                       # final audit design-server-2
 ])
 def test_any_other_path_or_method_is_not_found(api, method, path):
@@ -599,7 +600,8 @@ def test_registration_answers_the_ring_object_and_ignores_extra_fields(api):
         REAL, "registered", NOW, NOW)   # the server's clock; the client's "cutover_utc_ms" is ignored
     assert (ring["hardware_id"], ring["firmware"], ring["end_utc_ms"]) == ("HW1", "1.2.3", None)
     assert ring["key"] == {"escrowed": False, "fingerprint": None, "verified": False,
-                           "offline_copy_confirmed": False, "confirmed_copies": 0, "warning": service.KEY_WARNING}
+                           "offline_copy_confirmed": False, "confirmed_copies": 0, "warning": service.KEY_WARNING,
+                           "pending": None}
     assert rows("SELECT at_ms, tz_name, utc_offset_s, device_id FROM ring_timezone") == [(NOW, LISBON, 0, device_id)]
     assert client.get(f"{BASE}/rings/{REAL}").json() == ring
 
@@ -710,7 +712,8 @@ def test_confirmed_copies_and_the_verified_endpoint(api):
     assert put_key(client).status_code == 204
     # a1 C-1: 1 after escrow alone; `verified` is separate and does not count.
     assert key_block() == {"escrowed": True, "fingerprint": KEY_FINGERPRINT, "verified": False,
-                           "offline_copy_confirmed": False, "confirmed_copies": 1, "warning": service.KEY_WARNING}
+                           "offline_copy_confirmed": False, "confirmed_copies": 1, "warning": service.KEY_WARNING,
+                           "pending": None}
     wrong = hashlib.sha256(bytes.fromhex(OTHER_KEY_HEX)).hexdigest()
     assert_error(put_verified(client, wrong, offline=True), 409, "key_mismatch", KEY_HEX)
     assert key_block()["verified"] is False and key_block()["confirmed_copies"] == 1
@@ -720,7 +723,7 @@ def test_confirmed_copies_and_the_verified_endpoint(api):
     # 2 with the offline copy, and the warning goes.
     assert put_verified(client, offline=True).status_code == 204
     assert key_block() == {"escrowed": True, "fingerprint": KEY_FINGERPRINT, "verified": True,
-                           "offline_copy_confirmed": True, "confirmed_copies": 2, "warning": None}
+                           "offline_copy_confirmed": True, "confirmed_copies": 2, "warning": None, "pending": None}
     assert keys.all_keys(REAL)[0]["key_hex"] == KEY_HEX                  # key material never changed
 
 
@@ -1565,7 +1568,7 @@ def test_main_takes_the_server_lock_before_uvicorn_starts(api, monkeypatch):
 def test_the_ring_routes_declare_no_model(api):
     """No ring route takes a body or parameter model, so FastAPI cannot answer 422 with the input in it."""
     ring_paths = list(ring_routes.router.routes)
-    assert len(ring_paths) == 7 and all(route.path.startswith(BASE) for route in ring_paths)
+    assert len(ring_paths) == 9 and all(route.path.startswith(BASE) for route in ring_paths)
     for route in ring_paths:
         assert route.body_field is None
         assert not route.dependant.query_params and not route.dependant.path_params
