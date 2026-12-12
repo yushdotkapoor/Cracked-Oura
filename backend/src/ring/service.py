@@ -445,10 +445,12 @@ def report_reset(device_id: str, serial: str, body: bytes) -> None:
             raise RingError(403, "ring_not_registered")
         if record["reset_at_ms"] is not None and record["reset_device_id"] == device_id:
             return
+        # Steps 2 and 3 come before the hash, so a token without a usable permission learns nothing about the key.
         until = record["reset_allowed_until_ms"]
-        allowed = (record["reset_allowed_device_id"] == device_id and until is not None
-                   and now_ms < until - store.RESET_ALLOWED_MS + store.RESET_REPORT_MS)
-        if not allowed or record["reset_at_ms"] is not None:
+        if not (record["reset_allowed_device_id"] == device_id and until is not None
+                and now_ms < until - store.RESET_ALLOWED_MS + store.RESET_REPORT_MS):
+            raise RingError(409, "reset_not_allowed")
+        if record["reset_at_ms"] is not None:
             raise RingError(409, "reset_not_allowed")
         if not keys.matches(serial, key_sha256):
             raise RingError(409, "key_mismatch")

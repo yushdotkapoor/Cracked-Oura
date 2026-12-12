@@ -43,8 +43,9 @@ CUTOVER_BOUND_MARGIN_MS = 1_000           # amendment 3 C3-A4: one second after 
 OWN_CLOCK_TAG = 0x42                      # the session's own clock record; it is not new data (T S)
 RESET_ALLOWED_MS = 30 * 60_000            # amendment 29 8.6: `cli ring allow-reset` allows one reset within 30 min,
 RESET_REPORT_MS = DAY_MS                  # and its report is accepted up to 24 hours after the permission was issued
-# The report's window is derived from the stored end (until - RESET_ALLOWED_MS + RESET_REPORT_MS): a later version
-# that changes RESET_ALLOWED_MS shifts the 24-hour window of permissions already issued.
+# The report's window is not stored: ring.service computes it at check time from the stored end, as
+# until - RESET_ALLOWED_MS + RESET_REPORT_MS. A change to RESET_ALLOWED_MS (or RESET_REPORT_MS) in a later version
+# therefore also shifts the windows of permissions already issued.
 # Amendment 29 7.1: the permission, the reset record and the repair device (ring_device's six reset columns).
 RESET_COLUMNS = ("reset_allowed_until_ms", "reset_allowed_device_id", "reset_allowed_to_device_id", "reset_at_ms",
                  "reset_device_id", "repair_device_id")

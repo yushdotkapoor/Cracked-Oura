@@ -242,6 +242,33 @@ def test_a_report_never_overwrites_another_devices_record(t):
     assert reset_state() == before and before["reset_device_id"] == t.new_id
 
 
+# Design 8.6's order: the permission (step 2) and another record (step 3) are checked before the hash (step 4), so a
+# token without a usable permission never learns whether a hash is the current key's. Each refusal below is for a
+# WRONG hash and must still be reset_not_allowed, never key_mismatch.
+
+def test_no_permission_and_a_wrong_hash_is_reset_not_allowed(t):
+    assert_error(put_reset(t.old, NEW_SHA), 409, "reset_not_allowed")
+    allow(t, "old", "new")                                                     # bound to old, not to new
+    assert_error(put_reset(t.new, NEW_SHA), 409, "reset_not_allowed")
+    assert reset_state()["reset_at_ms"] is None
+
+
+def test_a_standing_cli_record_with_an_unused_permission_and_a_wrong_hash_is_reset_not_allowed(t):
+    assert t.cli("mark-reset", REAL, "--to", "new").code == 0
+    with_conn(store.allow_reset, REAL, t.old_id, t.new_id, NOW)              # the CLI refuses this; the API holds
+    before = reset_state()
+    assert_error(put_reset(t.old, NEW_SHA), 409, "reset_not_allowed")
+    assert reset_state() == before
+
+
+def test_a_permission_past_its_24_hours_with_a_wrong_hash_is_reset_not_allowed(t):
+    allow(t, "old", "new")
+    before = reset_state()
+    t.clock.now = NOW + DAY
+    assert_error(put_reset(t.old, NEW_SHA), 409, "reset_not_allowed")
+    assert reset_state() == before
+
+
 def test_the_hash_is_compared_with_the_current_key_only(t):
     keys.escrow_pending(REAL, bytes.fromhex(NEW_KEY_HEX), t.new_id)
     allow(t, "old", "new")
