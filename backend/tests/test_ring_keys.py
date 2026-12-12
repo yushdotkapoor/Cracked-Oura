@@ -89,11 +89,14 @@ def _read(env) -> dict:
 
 
 def _material(*ks):
-    """Every 8-character piece of each key's hex: none of them may appear where a key must not."""
+    """
+    Each key's hex and its 8-character pieces at every 4th character: none of them may appear where a key must not.
+    Never a shorter piece: 4 hex digits such as "1100" turn up in the numbers of a stat (inode, mtime_ns).
+    """
     out = []
     for k in ks:
         h = k.hex()
-        out += [h] + [h[i:i + 8] for i in range(0, 32, 4)]
+        out += [h] + [h[i:i + 8] for i in range(0, 25, 4)]
     return out
 
 
