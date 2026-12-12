@@ -222,6 +222,16 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(added(s)?.text, "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`.")
     }
 
+    /// Review 7a11f2d5 Δ1: with both pending, the verification is not sent until the registration succeeds
+    /// (audit 1 D-1), so only the registration line shows.
+    func testBothPendingShowsOnlyTheRegistrationLine() {
+        let s = state {
+            $0.rings[serial]!.registrationPending = true
+            $0.rings[serial]!.verificationPending = true
+        }
+        XCTAssertEqual(added(s)?.text, StatusLines.registrationPendingText)
+    }
+
     func testAnUnfinishedPairingShowsTheReconnectTest() {
         func wizard(_ install: InstallState, reconnect: Bool) -> WizardState {
             WizardState(serial: "RING0002", part: "pair", keySha256: "00", escrowConfirmed: true, offlineCopyConfirmed: true,

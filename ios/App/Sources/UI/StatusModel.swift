@@ -193,7 +193,8 @@ public enum StatusLines {
             }
             lines.append(StatusLine(.info, "Batches waiting: \(waiting)."))
             if ring.registrationPending { lines.append(StatusLine(.warning, registrationPendingText)) }
-            if ring.verificationPending { lines.append(StatusLine(.warning, verificationPendingText)) }
+            // A verification waits for the registration (audit 1 D-1): it is not sent yet, so no key_mismatch advice.
+            if ring.verificationPending, !ring.registrationPending { lines.append(StatusLine(.warning, verificationPendingText)) }
         }
         if !state.rings.isEmpty, state.syncLatch == nil, state.drainPause == nil {
             lines.append(StatusLine(.info, "The ring syncs about every 3 hours while it is near this phone.", .syncNow))
