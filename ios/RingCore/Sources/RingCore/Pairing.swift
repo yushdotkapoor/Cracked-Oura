@@ -237,6 +237,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
     static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."
     static let takeOverDrainText = "The first reading of the ring did not finish. Put the ring on its charger next to this phone and tap Retry."
+    /// RA8's session skipped on a drain pause (its START sets `outbox_full`, review 7a11f2d5 finding 3): the charger does not help.
+    static let takeOverDrainPausedText = "Ring sync is paused (see the Status tab). Clear the pause there: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing is lost."
     static let takeOverDoneText = "This phone now syncs the ring. If another phone synced it, keep that phone, untouched, until this one has synced overnight in the background and shows Batches waiting: 0."
     /// P1 for a ring the server lists as registered (§7.2's interim text).
     static let registeredAtP1Text = "This ring is already set up and registered on your server. If this phone synced it before and lost its data, use Take over."
@@ -1729,6 +1731,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw Halt(.latched(reason: reason))
         case .skipped, .error:
             leaveGate()
+            if case .skipped = outcome, (try? state.read())?.drainPause != nil { throw stop(.ra8, Self.takeOverDrainPausedText) }
             throw stop(.ra8, Self.takeOverDrainText)
         }
     }

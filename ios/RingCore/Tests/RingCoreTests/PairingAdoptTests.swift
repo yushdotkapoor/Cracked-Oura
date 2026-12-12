@@ -830,6 +830,7 @@ final class PairingAdoptTests: XCTestCase {
     /// session's error, skip and latch, and a cancel on RA8's page.
     func testEveryRA8StopLeavesTheGate() throws {
         let drainStop = PairingOutcome.stopped(at: .ra8, reason: PairingFlow.takeOverDrainText + " " + Self.warn)
+        let pausedStop = PairingOutcome.stopped(at: .ra8, reason: PairingFlow.takeOverDrainPausedText + " " + Self.warn)
         func check(_ w: PairingWorld, _ ended: PairingOutcome?, _ expected: PairingOutcome, line: UInt = #line) {
             XCTAssertEqual(ended, expected, line: line)
             XCTAssertEqual(w.shown().last, .ra8, line: line)
@@ -850,7 +851,14 @@ final class PairingAdoptTests: XCTestCase {
 
         let skipped = world(entry: true)   // a pause set after RA1, which stops on one (audit 1 item 2)
         atRA8(skipped) { [unowned skipped] in _ = try? skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) } }
-        check(skipped, skipped.run(), drainStop)
+        check(skipped, skipped.run(), pausedStop)
+
+        // Review 7a11f2d5 finding 3: RA8's own START finds the outbox full, sets `outbox_full` and skips.
+        let full = world(entry: true)
+        atRA8(full) { [unowned full] in full.files.seed("/app/Outbox/full.orb", size: Int(StateStore.outboxLimitBytes)) }
+        check(full, full.run(), pausedStop)
+        XCTAssertEqual(full.state.drainPause?.reason, StateStore.pauseOutboxFull)
+        XCTAssertFalse(PairingFlow.takeOverDrainPausedText.contains("charger"))
 
         let latched = world(entry: true)
         atRA8(latched) { [unowned latched] in latched.keys.remove(serial: latched.serial) }
