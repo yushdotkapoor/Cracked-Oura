@@ -580,16 +580,17 @@ Until the phone is updated, the old app keeps syncing as before.
 ```sh
 cd ~/Oura
 ios/scripts/update-phone.sh; echo "exit $?"
-git merge-base --is-ancestor 9db54bc HEAD && echo "the Mac built the take-over"
+git merge-base --is-ancestor 77c9dc9 HEAD && echo "the Mac built the take-over"
 ```
 
 **Must see:** `exit 0` and `the Mac built the take-over`. If it stops at `Type yes to go on:`, this is its
 first run: follow setup.md 7.4 exactly. Exit 1, 3 or 4: setup.md 7.4; never delete the app to make an
 install work. Send the script's screen output (not its log files).
 
-**C2 [phone]** Leave the phone next to the ring, locked, until the **Status** tab shows a `Last sync:` time
-later than the install (up to about 3 hours). This proves the new build's normal sync before the
-take-over. **Status** tab: the same as A1, no warning line.
+**C2 [phone]** Open Ring Sync once and look at the **Status** tab: the same as A1, no warning line. Lock
+the phone, write down the time, and leave it next to the ring without opening Ring Sync for about 3
+hours. Then the **Status** tab must show a `Last sync:` time later than the one you wrote down: the new
+build's background sync works before the take-over.
 
 ### Part D. The take-over
 
@@ -687,10 +688,11 @@ grep -E 'armed a connect|connected: session started|session ended|connect failed
 order: `take-over from ra1`; `RA4 reads done; insufficient security seen: …` (send the true or false);
 `RA5 probe: keyed`; `RA6 passed; ring entry set to read from cursor 0`; `RA7 registered`; `RA8 session:
 ok`; `take-over finished`; then, later, `armed a connect`, `connected: session started` and `session
-ended: ok (…)`. Then delete both files:
+ended: ok (…)`. Then delete both files (`log collect` ran as root, so its archive needs `sudo`):
 
 ```sh
-rm -r ~/ring-run1.logarchive ~/ring-run1.txt
+sudo rm -r ~/ring-run1.logarchive
+rm ~/ring-run1.txt
 ```
 
 ### Pass
@@ -710,13 +712,13 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | The page says (start of the text) | Do |
 |---|---|
 | "Your server does not know this serial. …" | Tap **Change the serial**, type it again from A1, **Take over**. The same again: stop and ask |
-| "Ring sync is paused (see the Status tab). …" | Stop and ask (D1 found no pause) |
+| "Ring sync is paused (see the Status tab). …" (RA1 or RA8) | Stop and ask (D1 found no pause) |
 | "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry** |
 | "Your server is older than this app. …" (RA2) | The take-over is closed and the ring syncs as before. Stop and ask (B5 said the server runs the take-over) |
 | "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |
 | "Your server holds no copy of this ring's key…" | Stop and ask (B5 said 2 of 2) |
 | two fingerprints, or "Your server holds another key than this one." | **Cancel** if asked for a key, **Abandon this pairing**, stop and ask |
-| "Nothing was sent to the ring. If another phone of yours still syncs this ring, …" (you tapped Not done) | Do D1 again, **Retry** |
+| "Nothing was sent to the ring. If another phone of yours still syncs this ring, …" or "Nothing more was sent to the ring. If another phone …" (you tapped Not done) | Do D1 again, **Retry** |
 | "The ring did not answer at the address this phone knows…" | Ring on its charger next to the phone, **Retry** (the phone then searches for it) |
 | "The phone could not connect to the ring…" | Close the Oura app in the app switcher, **Retry**. Twice without luck: **Abandon this pairing**, stop and ask |
 | "Bluetooth is off, or this app is not allowed to use it…" | Turn it on or allow it for Ring Sync in Settings, **Retry** |
@@ -726,3 +728,4 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | "The ring refused this phone…", "The ring refused this key…", "The ring answered (…) as a reset ring…", or any page with **Clear the stop** | Stop and ask. Do not tap **Clear the stop**, do not follow the page's list beyond "keep it", never reset the ring |
 | "The first reading of the ring did not finish…" (RA8) | Ring on its charger, **Retry**. The ring also syncs by itself from here on |
 | "You left while a sync was finishing…" or "The pairing was interrupted…" | **Retry** |
+| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Status** tab |
