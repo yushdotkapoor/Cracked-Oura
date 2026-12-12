@@ -196,6 +196,19 @@ final class PairingRobustnessTests: XCTestCase {
         XCTAssertEqual(w.ring.writes.count, writes, "no frame written")
     }
 
+    /// Review 7a11f2d5 item 6 (mutants M13b, M13c): the first pairing's 404 text, which invites `cli ring
+    /// authorise`, stays at P2's restore and in serverText's 404; only the take-over's RA1 has its own.
+    func testP2AndServerTextsA404InviteTheAuthorise() throws {
+        let w = PairingWorld()
+        XCTAssertEqual(w.run(), .finished)
+        w.keys.remove(serial: w.serial)
+        w.server.rings[w.serial] = nil
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.unknownRingText))
+        XCTAssertNil(try w.keys.key(serial: w.serial))
+        XCTAssertEqual(PairingFlow.serverText(ServerError(status: 404, code: "unknown_ring", retryAfter: nil)), PairingFlow.unknownRingText)
+        XCTAssertTrue(PairingFlow.unknownRingText.contains("cli ring authorise"))
+    }
+
     /// While R11's verification is pending the server's key was never confirmed for this ring: no restore, no
     /// Keychain write and no `markKeyVerified`; the entry and the latch stay (WP-P D).
     func testNoRestoreWhileTheVerificationIsPending() throws {
