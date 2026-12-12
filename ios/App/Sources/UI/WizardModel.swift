@@ -231,7 +231,7 @@ public final class WizardModel: @unchecked Sendable {
                                               .ra4, .ra5, .ra6, .ra7, .ra8]
 
     /// Amendment 29 §5.2: the page before a take-over of a ring this phone already syncs.
-    static let confirmTakeOverText = "This phone already syncs this ring. Take over only to repair it: after a server restore, or when the docs say so."
+    static let confirmTakeOverText = "This phone already syncs this ring. Take over only to repair it: after a server restore, or when the docs say so. " + PairingFlow.noForgetText
 
     /// Auto-lock is off only while a run is in flight at one of the ring's steps (R5-R16). On P1-P5 (the key's
     /// pages included), the start, stop and finished pages, and once the run has ended, it is on.

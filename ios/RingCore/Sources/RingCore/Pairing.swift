@@ -1518,7 +1518,7 @@ public final class PairingFlow: @unchecked Sendable {
     static func lastUploadText(_ upload: RingInfo.LastUpload?) -> String {
         guard let upload else { return "Your server holds no upload from this ring." }
         let device = upload.device.map { " from \($0)" } ?? ""
-        let records = upload.records.map { ", \($0) records" } ?? ""
+        let records = upload.records.flatMap { $0 > 0 ? ", \($0) records" : nil } ?? ""   // the usual empty final batch: none (audit 1 N2)
         return "Your server's last upload from this ring: \(utcText(upload.atMs))\(device)\(records)."
     }
 

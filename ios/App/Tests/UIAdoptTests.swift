@@ -39,11 +39,15 @@ final class UIAdoptStatusTests: XCTestCase {
     func testTheOpenTakeOverLineShowsUntilRA6sCommit() {
         var s = AppState(v: 1, rings: [serial: entry("p")], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
                          syncLatch: nil, uploadPause: nil, drainPause: nil, wizard: adoptWizard(serial, peripheralId: nil))
-        func shown() -> Bool {
+        func shown(_ text: String = StatusLines.takeOverOpenText) -> Bool {
             StatusLines.lines(state: s, rejected: 0, server: nil, nowMs: Self.now, time: { "t\($0)" })
-                .contains(StatusLine(.warning, StatusLines.takeOverOpenText))
+                .contains(StatusLine(.warning, text))
         }
         XCTAssertTrue(shown())
+        s.wizard?.authNoResult = 1   // Abandon is refused from here (audit 1 N3): the line does not offer it
+        XCTAssertTrue(shown(StatusLines.takeOverOpenNoAbandonText))
+        XCTAssertFalse(shown())
+        s.wizard?.authNoResult = 0
         s.wizard = adoptWizard(serial, peripheralId: "p", past: true)
         XCTAssertFalse(shown(), "after RA6's commit the ring syncs")
         s.wizard?.part = "reset"
@@ -117,6 +121,7 @@ final class UIAdoptTests: XCTestCase {
         var page = w.look()
         XCTAssertEqual(page.kind, .question)
         XCTAssertEqual(page.text, WizardModel.confirmTakeOverText)
+        XCTAssertTrue(page.text.hasSuffix(" " + PairingFlow.noForgetText), "a take-over page (audit 1 N3)")
         XCTAssertEqual(page.actions, [.confirmTakeOver, .done])
         XCTAssertEqual(page.serial, w.serial)
         XCTAssertTrue(w.flows.isEmpty, "nothing ran")

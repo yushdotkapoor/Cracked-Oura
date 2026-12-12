@@ -126,6 +126,9 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(pending(w))
         let lastUpload = PairingFlow.lastUploadText(w.server.rings[w.serial]?.lastUpload)
         XCTAssertTrue(lastUpload.contains("old phone, 42 records"), lastUpload)
+        let empty = PairingFlow.lastUploadText(RingInfo.LastUpload(atMs: PairingWorld.start, device: "old phone", records: 0))
+        XCTAssertEqual(empty, "Your server's last upload from this ring: \(PairingFlow.utcText(PairingWorld.start)) from old phone.",
+                       "no \", 0 records\" for the usual empty final batch (audit 1 N2)")
         XCTAssertEqual(w.owner.message(.ra1), lastUpload + " " + Self.warn)
         XCTAssertEqual(w.owner.message(.ra3), lastUpload + " " + PairingFlow.takeOverIntroText + " " + PairingFlow.takeOverPrepareText,
                        "RA3's page, which waits for Done, carries RA1's last upload and the second-phone stop (audit 1 B-F1)")
