@@ -1367,14 +1367,13 @@ final class DrainFarFutureTests: XCTestCase {
             let w = DrainWorld()
             let ring = w.ring
             ring.order = order
-            ring.logsClock = { _ in false }
             ring.add(9, step: Self.step)
             let bad = Self.far(ring)
             let victim = ring.store[ring.store.count - 2].uid
             ring.fetchMode = Self.storedFar(ring, bad, at: ring.store.count, repeatFetch: 2, [victim: 200 * 86_400_000])
             XCTAssertEqual(w.session(), .ok, "\(order)")
             XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, "\(order)")
-            XCTAssertEqual(w.lastEnd, .stoppedShort, "R7: a ring that logs no clock never ends caught up; \(order)")
+            XCTAssertEqual(w.lastEnd, .caughtUp, "the session reads on past the cut; \(order)")
             w.upload()
             for _ in 0 ..< 3 {
                 w.pass(Self.hour)

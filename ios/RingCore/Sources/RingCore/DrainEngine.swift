@@ -238,6 +238,10 @@ public final class DrainEngine: @unchecked Sendable {
         var rebaseUsed = false
         var acceptedAny = false
         var ownClockSeen = false
+        /// An accepted fetch kept this session's own 0x42, new or delivered again, and no rollback took it back (WP-D2
+        /// rulings R7, R7a'): only FINAL's caught up reads it. FRESH reads `ownClockSeen`, never rolled back: a delivered
+        /// own 0x42 rules out a counter restart before this session's clock command (round 4 item 14).
+        var ownClockKept = false
         var hadOkFetch = false
         var replayed: Bool
         var freshAfterEmpty = false
@@ -297,7 +301,8 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     /// A marker one fetch delivered, with that fetch's start and the marker and cursor held before its ACCEPT, and
-    /// the evidence fields and `accepted_any` as that ACCEPT would have left them without the marker's record.
+    /// the evidence fields and `accepted_any` as that ACCEPT would have left them without the marker's record, and
+    /// `ownClockKept` before that fetch (WP-D2 ruling R7a').
     struct Unconfirmed {
         let key: RecordKey
         let start: UInt64
@@ -307,6 +312,7 @@ public final class DrainEngine: @unchecked Sendable {
         let lastEvidenceMs: UInt64
         let unreachableSuspected: Bool
         let acceptedAny: Bool
+        let ownClockKept: Bool
     }
 
     /// A record's identity, (tag, ring_ms, body); `ctl` is not part of it (v3 A1).
@@ -852,9 +858,9 @@ public final class DrainEngine: @unchecked Sendable {
         return .end(.error(reason: "fetch result \(Self.hexByte(result))"))
     }
 
-    /// Takes back the ACCEPT that took the marker from `c`'s record: marker, cursor and evidence as before it, no
-    /// anchor (item 8), and `replaying` until a marker past the rollback is committed (item 10): if that commit
-    /// fails, the next session reads the records the rolled-back ACCEPT sealed as a replay.
+    /// Takes back the ACCEPT that took the marker from `c`'s record: marker, cursor, evidence and `ownClockKept` as
+    /// before it, no anchor (item 8), and `replaying` until a marker past the rollback is committed (item 10): if that
+    /// commit fails, the next session reads the records the rolled-back ACCEPT sealed as a replay.
     private func rollBack(_ s: Session, to c: Unconfirmed) -> Next? {
         let setReplaying = !s.ring.replaying
         if let end = persist(s, { ring in
@@ -868,6 +874,7 @@ public final class DrainEngine: @unchecked Sendable {
         if setReplaying { s.replayingByRollback = true }
         s.lastAccepted = nil
         s.acceptedAny = c.acceptedAny
+        s.ownClockKept = c.ownClockKept   // R7a': an own 0x42 only the rolled-back fetch delivered vouches for nothing
         return nil
     }
 
@@ -903,6 +910,8 @@ public final class DrainEngine: @unchecked Sendable {
                         skipped: Bool, cut: Bool, summary: FetchSummary,
                         start: UInt64, summaryAtMs: UInt64) -> Next {
         let now = deps.clock.nowMs()
+        let keptBefore = s.ownClockKept
+        if fetched.contains(where: { isOwnClock($0, s) }) { s.ownClockKept = true }   // R7a': new, or delivered again
         guard let last = fetched.last, !new.isEmpty else {
             // New is empty: when the fetch held records, the marker moves to its last record (a14 G-2). That
             // record is the marker found or one accepted earlier in this session: delivered twice.
@@ -1003,7 +1012,7 @@ public final class DrainEngine: @unchecked Sendable {
                                                   lastNewDataMs: without.lastNewDataMs,
                                                   lastEvidenceMs: without.lastEvidenceMs,
                                                   unreachableSuspected: without.unreachableSuspected,
-                                                  acceptedAny: held.acceptedAny || !rest.isEmpty)
+                                                  acceptedAny: held.acceptedAny || !rest.isEmpty, ownClockKept: keptBefore)
         for record in new { s.accepted.insert(RecordKey(record)) }
         // The anchor never comes from the first record of a fetch, lone or not: nothing checks its ring_ms
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
@@ -1076,7 +1085,7 @@ public final class DrainEngine: @unchecked Sendable {
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
         s.end = entered == .passLimit ? .passLimit : entered == .yield ? (s.expired ? .expiry : .yield)
-            : s.freshAfterEmpty && s.ownClockSeen ? .caughtUp : .stoppedShort   // R7: no own 0x42, no top to trust
+            : s.freshAfterEmpty && s.ownClockKept ? .caughtUp : .stoppedShort   // R7: no own 0x42, no top to trust
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
