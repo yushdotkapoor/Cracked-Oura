@@ -103,6 +103,9 @@ public struct RingState: Codable, Equatable, Sendable {
     /// the ring is "registered" and the value is not null, never overwritten with null; sent as the start hint
     /// when the phone registers again. Absent from a state.json written before it.
     public var cutoverUtcMs: UInt64?
+    /// Whether the pairing that made this entry confirmed the written copy (P4): false after a take-over,
+    /// which never checks it. A pending verification's retry sends it. Nil (written before it): true.
+    public var offlineCopyConfirmed: Bool?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
@@ -110,7 +113,8 @@ public struct RingState: Codable, Equatable, Sendable {
                 lastEvidenceMs: UInt64, lastNewDataMs: UInt64, lastDrainMs: UInt64, nextAttemptMs: UInt64,
                 retryStep: Int, damagedStreak: Int, authFailStreak: Int,
                 registrationPending: Bool, verificationPending: Bool,
-                batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil, cutoverUtcMs: UInt64? = nil) {
+                batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil, cutoverUtcMs: UInt64? = nil,
+                offlineCopyConfirmed: Bool? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -136,6 +140,7 @@ public struct RingState: Codable, Equatable, Sendable {
         self.batteryPercent = batteryPercent
         self.batteryAtMs = batteryAtMs
         self.cutoverUtcMs = cutoverUtcMs
+        self.offlineCopyConfirmed = offlineCopyConfirmed
     }
 
     enum CodingKeys: String, CodingKey {
@@ -148,6 +153,7 @@ public struct RingState: Codable, Equatable, Sendable {
         case damagedStreak = "damaged_streak", authFailStreak = "auth_fail_streak"
         case registrationPending = "registration_pending", verificationPending = "verification_pending"
         case batteryPercent = "battery_percent", batteryAtMs = "battery_at_ms", cutoverUtcMs = "cutover_utc_ms"
+        case offlineCopyConfirmed = "offline_copy_confirmed"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -177,6 +183,7 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(batteryPercent, forKey: .batteryPercent)
         try c.encode(batteryAtMs, forKey: .batteryAtMs)
         try c.encode(cutoverUtcMs, forKey: .cutoverUtcMs)
+        try c.encode(offlineCopyConfirmed, forKey: .offlineCopyConfirmed)
     }
 }
 

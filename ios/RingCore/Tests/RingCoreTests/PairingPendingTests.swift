@@ -95,6 +95,7 @@ final class PairingPendingTests: XCTestCase {
         retryPending(w)
         XCTAssertFalse(w.state.rings[w.serial]!.verificationPending)
         XCTAssertEqual(w.server.verified.map(\.keySha256), [KeyHash.sha256Hex(key: w.key!, digest: TestSHA256())])
+        XCTAssertNil(w.state.rings[w.serial]!.offlineCopyConfirmed, "a first pairing's entry: P4 confirmed the copy")
         XCTAssertEqual(w.server.verified.map(\.offline), [true])
         XCTAssertEqual(Array(w.server.calls.dropFirst(serverCalls)), ["markKeyVerified"])
         XCTAssertEqual(w.ring.totalCalls, ringCalls)

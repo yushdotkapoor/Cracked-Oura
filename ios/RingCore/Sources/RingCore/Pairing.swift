@@ -1640,6 +1640,8 @@ public final class PairingFlow: @unchecked Sendable {
                     authFailStreak: 0, registrationPending: true, verificationPending: false,
                     cutoverUtcMs: info.cutoverUtcMs)
             }
+            // A take-over never checks the written copy: its verification, and every retry of it, says so.
+            s.rings[serial]?.offlineCopyConfirmed = false
             w.authOk = true
             w.reconnectOk = true
             // RA7 reports an unverified key; a verified one has nothing to report.
@@ -1733,8 +1735,10 @@ public final class PairingFlow: @unchecked Sendable {
             }
             if let hash {
                 do {
-                    // The offline copy is confirmed before any install (P4), so a ring entry implies it.
-                    try await server.markKeyVerified(serial: serial, keySha256: hash, offlineCopyConfirmed: open?.offlineCopyConfirmed ?? true,
+                    // The offline copy is confirmed before any install (P4), so a ring entry implies it, unless a
+                    // take-over made or reset the entry (amendment 29, PA ruling on deviation 4).
+                    try await server.markKeyVerified(serial: serial, keySha256: hash,
+                                                     offlineCopyConfirmed: open?.offlineCopyConfirmed ?? s.rings[serial]?.offlineCopyConfirmed ?? true,
                                                      checkOnly: false)
                     _ = try? state.update { s in Self.markVerified(&s, serial: serial) }
                     log.note("pairing", "verification confirmed")

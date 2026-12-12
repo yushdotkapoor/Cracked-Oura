@@ -466,14 +466,16 @@ final class PairingAdoptTests: XCTestCase {
     }
 
     /// Test 15 with RA7's report failing: verification stays pending on the entry, and `retryPending` reports it
-    /// after the registration (§6.2). Once RA9 closed the wizard the retry follows the entry's rule, as after
-    /// R17: a ring entry implies that P4 confirmed the offline copy when the ring was set up.
+    /// after the registration (§6.2). Once RA9 closed the wizard the retry still says what the take-over
+    /// confirmed: no offline copy (PA ruling on deviation 4; the server would keep a true "if null").
     func testAFailedRA7ReportStaysPendingAndIsRetried() {
         let w = world(verified: false)
         w.server.unreachable = ["markKeyVerified", "register"]
         XCTAssertEqual(w.run(), .finished)
         XCTAssertEqual(w.state.rings[w.serial]?.verificationPending, true)
         XCTAssertEqual(w.state.rings[w.serial]?.registrationPending, true)
+        XCTAssertEqual(w.state.rings[w.serial]?.offlineCopyConfirmed, false)
+        XCTAssertNil(w.state.wizard)
         w.server.unreachable = []
         let calls = w.server.calls.count
         let flow = w.flow, serial = w.serial
@@ -485,7 +487,7 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(Array(w.server.calls.dropFirst(calls)), ["register", "markKeyVerified"])
         XCTAssertEqual(w.state.rings[w.serial]?.verificationPending, false)
         XCTAssertEqual(w.server.verified.map(\.keySha256), [Self.hash])
-        XCTAssertEqual(w.server.verified.map(\.offline), [true])
+        XCTAssertEqual(w.server.verified.map(\.offline), [false])
     }
 
     /// Test 16 (data:D3-4): case (d) after a restore, the Keychain's key with another fingerprint. RA2 shows both;
