@@ -641,6 +641,19 @@ def test_a_key_file_failure_after_the_database_clear_is_finished_by_the_retry(t,
     assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
 
 
+@pytest.mark.parametrize("check_only", [False, True])
+def test_the_pending_keys_public_fingerprint_with_a_wrong_tail_changes_nothing(t, check_only):
+    """Only the full hash promotes: the 16 public characters plus a wrong tail never clear the record (R2-2)."""
+    pending(t)
+    before, record = key_file(t.data_dir), reset_state()
+    tail = "0" * 48 if NEW_SHA[16:] != "0" * 48 else "1" * 48
+    body = {"key_sha256": NEW_SHA[:16] + tail, "offline_copy_confirmed": True, "check_only": check_only}
+    res = t.new.put(f"{BASE}/rings/{REAL}/key/verified", content=json.dumps(body).encode())
+    assert_error(res, 409, "key_mismatch", NEW_SHA)
+    assert reset_state() == record and record["reset_at_ms"] is not None
+    assert key_file(t.data_dir) == before
+
+
 def test_the_current_keys_hash_changes_nothing_while_a_key_is_pending(t):
     pending(t)
     before, record = key_file(t.data_dir), reset_state()
