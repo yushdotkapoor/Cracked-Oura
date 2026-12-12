@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from backend.src.api import ring_routes
 from backend.src.ring import db, devices, keys, service, store
+from backend.src.ring.errors import RingError
 
 from test_ring_api import (BASE, KEY_FINGERPRINT, KEY_HEX, KEY_SHA256, NOW, OTHER_CERT, OTHER_KEY_HEX, REAL, REAL2,
                            SYNTH, api, assert_error, put_key, put_verified)
@@ -664,6 +666,7 @@ def test_a_replacement_between_the_promotions_check_and_its_clear_keeps_the_reco
     assert landed and keys.summary(REAL).pending_fingerprint == THIRD_SHA[:16]
     record = reset_state()
     assert record["reset_at_ms"] is not None and record["repair_device_id"] == t.new_id
+    # The record still stands, so the key the ring holds can be stored again and its proof promotes it.
     assert put_replacement(t.new).status_code == 204
     assert put_verified(t.old, NEW_SHA).status_code == 204
     assert reset_state() == NO_RESET
@@ -680,8 +683,11 @@ def test_two_identical_promotions_in_flight_both_answer_204(t, monkeypatch, wher
     def run_twin():
         if not twin:
             twin.append("started")
-            service.mark_key_verified(t.new_id, REAL, body)
-            twin.append("done")
+            try:
+                service.mark_key_verified(t.new_id, REAL, body)
+                twin.append(204)  # the route answers 204 when the service returns
+            except RingError as e:
+                twin.append((e.status, e.code))
 
     def matches(serial, sha, pending=False):
         result = real_matches(serial, sha, pending=pending)
@@ -696,12 +702,48 @@ def test_two_identical_promotions_in_flight_both_answer_204(t, monkeypatch, wher
     with monkeypatch.context() as m:
         m.setattr(keys, *(("matches", matches) if where == "after the first check" else ("promote", promote)))
         assert put_verified(t.old, NEW_SHA, offline=True).status_code == 204
-    assert twin == ["started", "done"]
+    assert twin == ["started", 204]
     assert reset_state() == NO_RESET
     summary = keys.summary(REAL)
     assert (summary.fingerprint, summary.verified, summary.offline_copy_confirmed, summary.pending_fingerprint) == (
         NEW_SHA[:16], True, True, None)
     assert [e["key_hex"] for e in keys.all_keys(REAL)] == [NEW_KEY_HEX, KEY_HEX]
+
+
+def test_a_replacement_sent_after_the_check_under_the_lock_waits_and_finds_no_record(t, monkeypatch):
+    """
+    Audit 1 F2: the promotion checks the pending key again while it holds the database write lock. A replacement
+    escrow sent right after that check waits for the lock, so the promotion clears the record and promotes the key
+    it checked; the escrow then finds no record and is refused (409 not_repair_device).
+    """
+    pending(t)
+    real_matches, checks, escrow = keys.matches, [], {}
+    body = json.dumps({"key_hex": THIRD_KEY_HEX, "replacement": True}).encode()
+
+    def send_escrow():
+        try:
+            service.escrow_key(t.new_id, REAL, body)
+            escrow["answer"] = 204
+        except RingError as e:
+            escrow["answer"] = (e.status, e.code)
+
+    def matches(serial, sha, pending=False):
+        result = real_matches(serial, sha, pending=pending)
+        if pending:
+            checks.append(result)
+            if len(checks) == 2:  # the check made just before the record is cleared
+                escrow["thread"] = threading.Thread(target=send_escrow)
+                escrow["thread"].start()
+                escrow["thread"].join(timeout=3)  # done by now, unless the promotion holds the write lock
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(keys, "matches", matches)
+        assert put_verified(t.old, NEW_SHA).status_code == 204
+    escrow["thread"].join()
+    assert checks == [True, True] and escrow["answer"] == (409, "not_repair_device")
+    assert reset_state() == NO_RESET
+    assert (keys.summary(REAL).fingerprint, keys.summary(REAL).pending_fingerprint) == (NEW_SHA[:16], None)
 
 
 @pytest.mark.parametrize("check_only", [False, True])
