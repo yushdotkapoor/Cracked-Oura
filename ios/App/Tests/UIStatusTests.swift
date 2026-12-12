@@ -223,13 +223,16 @@ final class UIStatusTests: XCTestCase {
     }
 
     /// Review 7a11f2d5 Δ1: with both pending, the verification is not sent until the registration succeeds
-    /// (audit 1 D-1), so only the registration line shows.
+    /// (audit 1 D-1), so only the registration line shows; once the registration succeeded, the verification
+    /// line is back.
     func testBothPendingShowsOnlyTheRegistrationLine() {
         let s = state {
             $0.rings[serial]!.registrationPending = true
             $0.rings[serial]!.verificationPending = true
         }
         XCTAssertEqual(added(s)?.text, StatusLines.registrationPendingText)
+        let registered = state { $0.rings[serial]!.verificationPending = true }
+        XCTAssertEqual(added(registered)?.text, StatusLines.verificationPendingText)
     }
 
     func testAnUnfinishedPairingShowsTheReconnectTest() {
