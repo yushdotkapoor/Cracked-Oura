@@ -1259,8 +1259,8 @@ sudo deploy/remote-access/oura-access.sh install
 
 Install its `.mobileconfig` on the device as in 2.4, with its password from `$DEVICE.password`.
 
-The ring itself stays with the one iPhone that holds its key. A second phone cannot take it over yet
-(WP-R).
+The ring itself stays with the one iPhone that holds its key. Never take it over (8.4) on a second
+phone while this one still syncs it.
 
 ### 8.2 Server: retire a device
 
