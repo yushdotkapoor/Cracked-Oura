@@ -13,8 +13,7 @@
 //
 // Amendment 29 (WP-R5, WP-R6): the bodies ServerClient sends for `check_only` and the start hint go to the
 // backend as they are, and the ring object's new fields come back through the decoder. The answers to
-// `check_only`, the reset record and `key.pending` are WP-RS's: that test is skipped while the backend's ring
-// object has no `reset_at_ms`.
+// `check_only`, the reset record and `key.pending` are WP-RS's.
 
 #if os(Linux) || os(macOS)
 import Foundation
@@ -169,8 +168,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
 
     /// Amendment 29: a ring registered with the app's body (start hint included), an upload batch written
     /// straight into the database (`last_upload`), the app's `check_only` bodies for the right and a wrong
-    /// hash, and, on a backend with WP-RS, the reset record and a pending key written straight into the
-    /// database and ring_keys.json as §7.1 names them.
+    /// hash, and WP-RS's reset record and a pending key written straight into the database and ring_keys.json
+    /// as §7.1 names them.
     static let takeOverScript = """
     import json, os, sys
     from pathlib import Path
@@ -208,7 +207,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
     conn.execute("COMMIT")
     conn.close()
     keys.escrow(serial, bytes(range(16)), "0000abcd")
-    out = {"wp_rs": "reset_at_ms" in service.get_ring(serial)}
+    assert "reset_at_ms" in service.get_ring(serial), "the backend has no reset record (WP-RS)"
+    out = {}
     out["register"] = body(service.register("0000abcd", serial, bodies["register"].encode()))
     write("INSERT INTO ring_upload_batch (batch_id, device_id, ring_id, session_id, session_seq, final, captured_at_ms, "
           "received_at_ms, record_count, new_count, max_ring_ms, body_sha256, cursor_start_ms, cursor_end_ms, header) "
@@ -218,16 +218,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
     out["check_ok"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
     out["check_bad"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_bad"].encode()))
     out["ring_checked"] = body(service.get_ring(serial))
-    if out["wp_rs"]:
-        write("UPDATE ring_device SET reset_at_ms = 1800000000001, reset_device_id = '0000abcd', "
-              "repair_device_id = '0000abcd', reset_allowed_until_ms = 1800000000002, reset_allowed_device_id = '0000abcd', "
-              "reset_allowed_to_device_id = '0000abcd' WHERE serial = ?", serial)
-        path = Path(data) / keys.FILE_NAME
-        stored = json.loads(path.read_text())
-        stored["rings"][serial]["pending"] = {"key_hex": bytes(range(16, 32)).hex(), "set_at": keys._iso_from_ms(1800000000003),
-                                              "device_id": "0000abcd"}
-        path.write_text(json.dumps(stored))
-        out["ring_reset"] = body(service.get_ring(serial))
+    write("UPDATE ring_device SET reset_at_ms = 1800000000001, reset_device_id = '0000abcd', "
+          "repair_device_id = '0000abcd', reset_allowed_until_ms = 1800000000002, reset_allowed_device_id = '0000abcd', "
+          "reset_allowed_to_device_id = '0000abcd' WHERE serial = ?", serial)
+    path = Path(data) / keys.FILE_NAME
+    stored = json.loads(path.read_text())
+    stored["rings"][serial]["pending"] = {"key_hex": bytes(range(16, 32)).hex(), "set_at": keys._iso_from_ms(1800000000003),
+                                          "device_id": "0000abcd"}
+    path.write_text(json.dumps(stored))
+    out["ring_reset"] = body(service.get_ring(serial))
     print(json.dumps(out))
     """
 
@@ -276,9 +275,6 @@ final class ServerContractCrossCheckTests: XCTestCase {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
         }
         let answers = try Self.backend(python, Self.takeOverScript, input: try await Self.takeOverBodies())
-        guard answers["wp_rs"] as? Bool == true else {
-            throw XCTSkip("the backend has no reset record yet (WP-RS): check_only, reset_* and key.pending are checked once it has")
-        }
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
         let ok = try XCTUnwrap(answers["check_ok"] as? [String: Any])
         let bad = try XCTUnwrap(answers["check_bad"] as? [String: Any])
