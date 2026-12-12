@@ -1165,7 +1165,8 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
   the service at its end; don't start it earlier.
 - Otherwise, start it: `systemctl --user start cracked-oura`.
 
-Then run `deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are asked.
+Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
+asked.
 
 ### 7.2 Server: the doctor (new)
 

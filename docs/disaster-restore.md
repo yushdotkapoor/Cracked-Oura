@@ -171,10 +171,11 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   on the phone. After its next session with the ring, or at its next launch, it registers the ring
   again, which lifts the pause. With it the app sends the start it noted from the server, and the server
   takes that start back while the ring's key is not yet proven on it. Otherwise (an app from before it
-  noted the start, or a key the archive already has as proven) the server gives the ring a new start, the
-  moment of this registration. Everything the phone uploads from before that moment is then stored but
-  not shown: `cli ring status` says `… records are dated outside this ring's interval and are not
-  decoded`, and the ring card on the dashboard says they are not shown.
+  noted the start, or a key the archive already has as proven) the server gives the ring a new start:
+  the time its key was proven, when the archive has it as proven, else the moment of this registration.
+  Everything the phone uploads from before that start is then stored but not shown: `cli ring status`
+  says `… records are dated outside this ring's interval and are not decoded`, and the ring card on the
+  dashboard says they are not shown.
   1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`. If its `start` line is the start
      you wrote down in step 6.9, stop here. Otherwise, to show those readings, steps 2 to 4.
   2. Import again any Oura export you had imported after the archive's date. Do it first: the next
