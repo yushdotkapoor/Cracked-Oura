@@ -972,6 +972,7 @@ def _cmd_ring_mark_reset(args: argparse.Namespace) -> int:
             record = store.reset_state(conn, serial)
             if record is None or record["state"] == "ended":
                 raise _Refused(f"Ring {serial} is not authorised or registered on this server.")
+            withdrawn = record["reset_allowed_until_ms"] is not None
             store.mark_reset(conn, serial, to_id, store.clock_ms())
     except _Refused as e:
         return _error(f"{e} Nothing was changed.")
@@ -980,7 +981,8 @@ def _cmd_ring_mark_reset(args: argparse.Namespace) -> int:
     except sqlite3.Error as e:
         return _database_error(e)
     print(f"Ring {serial} is recorded as reset. Only {to_name} may set it up again: tap Start there, which makes a "
-          f"new key. `ring mark-reset --clear {serial}` takes the record back.")
+          f"new key. `ring mark-reset --clear {serial}` takes the record back."
+          + (" The open reset permission is withdrawn." if withdrawn else ""))
     return 0
 
 

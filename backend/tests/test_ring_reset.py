@@ -212,12 +212,25 @@ def test_a_new_permission_replaces_the_earlier_one(t):
 
 
 def test_a_report_never_overwrites_the_clis_record(t):
-    allow(t, "old", "new")
-    assert t.cli("mark-reset", REAL, "--to", "new").code == 0                 # keeps the permission
+    assert t.cli("mark-reset", REAL, "--to", "new").code == 0
+    with_conn(store.allow_reset, REAL, t.old_id, t.old_id, NOW)              # the CLI refuses this; the API holds
     before = reset_state()
     assert before["reset_device_id"] == "cli" and before["reset_allowed_device_id"] == t.old_id
     assert_error(put_reset(t.old), 409, "reset_not_allowed")
     assert reset_state() == before
+
+
+def test_mark_reset_consumes_an_open_permission(t):
+    """The reviewer's probe: a report after mark-reset and --clear must not bring back the cleared record."""
+    allow(t, "old", "new")
+    r = t.cli("mark-reset", REAL, "--to", "new")
+    assert r.code == 0 and "The open reset permission is withdrawn." in r.out
+    assert reset_state() == {**NO_RESET, "reset_at_ms": NOW, "reset_device_id": "cli", "repair_device_id": t.new_id}
+    assert t.cli("mark-reset", REAL, "--clear").code == 0
+    t.clock.now = NOW + 40 * MIN
+    assert_error(put_reset(t.old), 409, "reset_not_allowed")
+    assert reset_state() == NO_RESET
+    assert "withdrawn" not in t.cli("mark-reset", REAL, "--to", "new").out    # no permission: nothing to say
 
 
 def test_a_report_never_overwrites_another_devices_record(t):
@@ -485,14 +498,23 @@ def test_mark_reset_accepts_an_authorised_ring(t):
 
 
 def test_mark_reset_clear_clears_the_record_and_never_the_permission(t):
+    allow(t, "old", "new")
     r = t.cli("mark-reset", REAL, "--clear")
     assert r.code == 0 and "nothing changed" in r.out
-    allow(t, "old", "new")
-    assert t.cli("mark-reset", REAL, "--to", "new").code == 0
+    permission = {**NO_RESET, "reset_allowed_until_ms": NOW + 30 * MIN, "reset_allowed_device_id": t.old_id,
+                  "reset_allowed_to_device_id": t.new_id}
+    assert reset_state() == permission
+    # A record and a permission together (another device's report, then a permission the API is given directly):
+    # --clear takes the record and leaves the permission, which stays usable.
+    with_conn(store.record_reset, REAL, t.new_id, t.new_id, NOW)
+    with_conn(store.allow_reset, REAL, t.old_id, t.new_id, NOW)
     r = t.cli("mark-reset", REAL, "--clear")
     assert r.code == 0 and "cleared" in r.out
-    assert reset_state() == {**NO_RESET, "reset_allowed_until_ms": NOW + 30 * MIN, "reset_allowed_device_id": t.old_id,
-                             "reset_allowed_to_device_id": t.new_id}
+    assert reset_state() == permission
+    t.clock.now = NOW + 40 * MIN
+    assert put_reset(t.old).status_code == 204
+    assert reset_state() == {**NO_RESET, "reset_at_ms": NOW + 40 * MIN, "reset_device_id": t.old_id,
+                             "repair_device_id": t.new_id}
 
 
 def test_mark_reset_options_exclude_each_other(t):
