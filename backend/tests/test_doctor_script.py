@@ -444,6 +444,49 @@ def test_a_reset_record_or_a_pending_key_is_never_a_done_key(box, monkeypatch, r
     assert rc == (0 if done else 1) and lines[f"last upload {SERIAL}"][0], output
 
 
+CLEAR = "; only if the record is wrong: (cd {repo} && backend/venv/bin/python -m backend.src.cli ring mark-reset " \
+    + SERIAL + " --clear)"
+SOMEWHERE = "finish setting it up on the phone that `cli ring status` names (Ring tab)"
+
+
+@pytest.mark.parametrize("reset, pending, edit, reason, next_step", [
+    (("old-phone", "New.Phone"), None, None, "registered; in a re-pair: a reset is recorded", SOMEWHERE + CLEAR),
+    (("old-phone", "new-phone"), None, ("Ring reset reported by", "Reset noted from"),
+     "registered; in a re-pair: a reset is recorded, to be set up again on new-phone",
+     "finish setting it up on new-phone (Ring tab)" + CLEAR),
+    (("old-phone", "new-phone"), None, ("to be set up again on", "next phone:"),
+     "registered; in a re-pair: a reset is recorded", SOMEWHERE + CLEAR),
+    (None, "New Phone", None, "registered; in a re-pair: a new key is not proven on the ring yet", SOMEWHERE),
+    (None, "new-phone", ("A new key escrowed by", "Escrowed by"),
+     "registered; in a re-pair: a new key is not proven on the ring yet", SOMEWHERE),
+    (("old-phone", "New.Phone"), "new-phone", None, "registered; in a re-pair: a reset is recorded; a new key escrowed "
+     "by new-phone is not proven on the ring yet", "finish setting it up on new-phone (Ring tab)" + CLEAR),
+], ids=["odd-repair-name", "reworded-start", "reworded-phone", "odd-pending-name", "reworded-pending",
+        "odd-repair-name-pending-parses"])
+def test_a_re_pair_line_that_does_not_parse_is_still_a_re_pair(
+        box, monkeypatch, reset, pending, edit, reason, next_step):
+    """N2: only the line's label decides; a sentence that drifts, or a name outside [a-z0-9-], never fails open."""
+    status = _ring_status(monkeypatch, reset=reset, pending=pending)
+    if edit:
+        assert edit[0] in status
+        status = status.replace(*edit)
+    rc, lines, output = box.run(status)
+    assert lines[f"ring {SERIAL}"] == (False, reason, next_step.replace(
+        "{repo}", shlex.quote(os.path.realpath(box.golden.tree)))), output
+    assert rc == 1
+
+
+def test_a_reset_permission_alone_is_not_a_re_pair(box, monkeypatch):
+    """The "reset allowed" line shares the "reset" prefix; a permission is not a reset, so the key stays done."""
+    status = _ring_status(monkeypatch)
+    permission = "  reset allowed   for old-phone until 2026-12-12 10:00 UTC, then set up again on new-phone"
+    status = status.replace("\n\nDevice tokens:", f"\n{permission}\n\nDevice tokens:")
+    assert "  reset allowed   for old-phone" in status
+    rc, lines, output = box.run(status)
+    assert lines[f"ring {SERIAL}"] == (True, "registered; key: 2 of 2 copies confirmed, proven on the ring", ""), output
+    assert rc == 0, output
+
+
 # A made-up public key: never a real one, and never to be printed.
 FAKE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWPOPSFAKEKEYNOTREAL0123456789abcdefghij wp-ops-test"
 MAC_PULL = 'restrict,command="rrsync -ro ~/backups/cracked-oura" ' + FAKE_KEY

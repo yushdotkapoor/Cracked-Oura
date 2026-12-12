@@ -323,10 +323,11 @@ elif ! ring_status=$(cli ring status); then
     todo ring "\`cli ring status\` failed" "$(in_repo "$CLI ring status")"
     todo "last upload" "no ring status" "$(in_repo "$CLI ring status")"
 else
-    serial="" state="" key="" upload="" repair="" pending="" rings=0
-    # The lines of a reset record and of a pending key (amendment 29 section 7.1): the phone named in each.
-    reset_re='^  reset +Ring reset reported by .* to be set up again on ([a-z0-9][a-z0-9-]*); not yet confirmed'
-    pending_re='^  pending key +A new key escrowed by ([a-z0-9][a-z0-9-]*) at '
+    serial="" state="" key="" upload="" reset="" repair="" pending="" escrowed_by="" rings=0
+    # A reset record and a pending key (amendment 29 section 7.1) are found by their line's label alone, so a
+    # change in the sentence never hides a re-pair; the phone named in it is used only when it parses.
+    repair_re='to be set up again on ([a-z0-9][a-z0-9-]*); not yet confirmed'
+    escrowed_re='^  pending key +A new key escrowed by ([a-z0-9][a-z0-9-]*) at '
     # One ring block: "Ring <serial>: <state>", then indented lines, among them "  key ...", "  last upload ...",
     # and, in a re-pair, "  reset ..." and "  pending key ...".
     ring_lines() {
@@ -336,12 +337,13 @@ else
         case $state in
             ended*) done_ "$label" "ended (its uploads stay stored)"; return 0 ;;
             authorised* | registered*)
-                if [ -n "$repair$pending" ]; then
+                if [ -n "$reset$pending" ]; then
                     # A reset record or a pending key: the ring is in a re-pair, so its key is never reported as fine.
-                    [ -n "$repair" ] && why="a reset is recorded, to be set up again on $repair"
-                    [ -n "$pending" ] && why="${why:+$why; }a new key escrowed by $pending is not proven on the ring yet"
+                    local phone=${repair:-$escrowed_by}
+                    [ -n "$reset" ] && why="a reset is recorded${repair:+, to be set up again on $repair}"
+                    [ -n "$pending" ] && why="${why:+$why; }a new key${escrowed_by:+ escrowed by $escrowed_by} is not proven on the ring yet"
                     todo "$label" "${state%%[ ,]*}; in a re-pair: $why" \
-                        "finish setting it up on ${repair:-$pending} (Ring tab)${repair:+; only if the record is wrong: $(in_repo "$CLI ring mark-reset $serial --clear")}"
+                        "finish setting it up on ${phone:-the phone that \`cli ring status\` names} (Ring tab)${reset:+; only if the record is wrong: $(in_repo "$CLI ring mark-reset $serial --clear")}"
                 elif [[ $state == authorised* ]]; then
                     todo "$label" "authorised, not registered yet" "run the wizard on the app's Ring tab (docs/setup.md step 6)"
                 else
@@ -374,11 +376,15 @@ else
     while IFS= read -r line; do
         if [[ $line =~ ^Ring\ ([A-Za-z0-9]{1,32}):\ (.*)$ ]]; then
             ring_lines
-            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload="" repair="" pending=""
-        elif [[ $line =~ $reset_re ]]; then
-            repair=${BASH_REMATCH[1]}
-        elif [[ $line =~ $pending_re ]]; then
-            pending=${BASH_REMATCH[1]}
+            serial=${BASH_REMATCH[1]} state=${BASH_REMATCH[2]} key="" upload="" reset="" repair="" pending="" escrowed_by=""
+        elif [[ $line =~ ^\ \ reset\ allowed\  ]]; then
+            :  # a reset permission: the ring is not reset yet
+        elif [[ $line =~ ^\ \ reset\  ]]; then
+            reset=1 repair=""
+            [[ $line =~ $repair_re ]] && repair=${BASH_REMATCH[1]}
+        elif [[ $line =~ ^\ \ pending\ key\  ]]; then
+            pending=1 escrowed_by=""
+            [[ $line =~ $escrowed_re ]] && escrowed_by=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ key\ +(.*)$ ]]; then
             key=${BASH_REMATCH[1]}
         elif [[ $line =~ ^\ \ last\ upload\ +(.*)$ ]]; then
