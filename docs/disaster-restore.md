@@ -116,9 +116,10 @@ without clearing its memory, the second fetch starts at an older record's time, 
 the restart can stay hidden. Restore the newest archive you have, then (`cli` is
 `backend/venv/bin/python -m backend.src.cli`, run from the checkout):
 
-1. **Let the phone sync once.** Its upload gets 403 `ring_not_registered`; the app then registers the
-   ring again, with the start it noted from the server. Until then `cli ring status` shows the ring as
-   `authorised`, and Take over says to wait.
+1. **Let the phone sync once.** If the archive is from before the ring's registration, its upload gets
+   403 `ring_not_registered`; the app then registers the ring again, with the start it noted from the
+   server. Until then `cli ring status` shows the ring as `authorised`, and Take over says to wait.
+   Otherwise its uploads simply go on.
 2. **Compare the key fingerprints.** `cli ring status` shows the server's on its key line:
    `key             fingerprint <16 hex characters>; <N> of 2 copies confirmed (offline copy …); …`.
    Take over's key page shows both fingerprints when this phone's key differs from the server's. If they
@@ -167,12 +168,14 @@ backend.src.cli`, run from the checkout. The step numbers are those of
 - **Made before the app registered the ring** (such as the archives of steps 6.2 and 6.5): uploads get 403
   `ring_not_registered`. The app shows "Registration pending", keeps reading the ring and keeps the data
   on the phone. After its next session with the ring, or at its next launch, it registers the ring
-  again, which lifts the pause. The server then gives the ring a new start, the moment of this
-  registration, because the archive does not say when the ring took its key. Everything the phone
-  uploads from before that moment is stored but not shown: `cli ring status` says `… records are dated
-  outside this ring's interval and are not decoded`, and the ring card on the dashboard says they are
-  not shown. To show them:
-  1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`.
+  again, which lifts the pause. With it the app sends the start it noted from the server, and the server
+  takes that start back while the ring's key is not yet proven on it. Otherwise (an app from before it
+  noted the start, or a key the archive already has as proven) the server gives the ring a new start, the
+  moment of this registration. Everything the phone uploads from before that moment is then stored but
+  not shown: `cli ring status` says `… records are dated outside this ring's interval and are not
+  decoded`, and the ring card on the dashboard says they are not shown.
+  1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`. If its `start` line is the start
+     you wrote down in step 6.9, stop here. Otherwise, to show those readings, steps 2 to 4.
   2. Import again any Oura export you had imported after the archive's date. Do it first: the next
      command checks the new start against the Oura readings that are there when it runs.
   3. Run `cli ring set-cutover <SERIAL> '<start>' --force` and type the serial when asked. `<start>` is
@@ -186,12 +189,11 @@ backend.src.cli`, run from the checkout. The step numbers are those of
      `A start after it, in the ring's time zone, is 2027-01-15T07:40:13-05:00`. Run step 3 again with
      that time: `'2027-01-15T07:40:13-05:00'`. Don't add `--allow-overlap`.
 
-  `cli ring status` then keeps saying `The key is not yet proven on the ring.`: the app reports that
-  proof only once, during the wizard. That line changes nothing else. It may also keep saying `Fewer
-  than two confirmed copies of this ring's key exist.`, because the archive is older than the app's
-  report that your written copy was confirmed. Run `cli ring confirm-key <SERIAL>` and type the key
-  from your written copy: once it matches, that warning goes. If `start` already shows the
-  start you wrote down (an archive taken during the wizard can give that), there is nothing to do.
+  `cli ring status` may say `The key is not yet proven on the ring.` for a while: the app proves the
+  key again after it registers the ring, at its next session with the ring. That line changes nothing
+  else. It may also keep saying `Fewer than two confirmed copies of this ring's key exist.`, because the
+  archive is older than the app's report that your written copy was confirmed. Run `cli ring
+  confirm-key <SERIAL>` and type the key from your written copy: once it matches, that warning goes.
 - **Made before you ended an earlier ring's ownership:** the registration gets 409
   `another_ring_active` and uploads stay paused. Run `cli ring end-ownership <old serial> --at <time>`
   again, with the end it had.
