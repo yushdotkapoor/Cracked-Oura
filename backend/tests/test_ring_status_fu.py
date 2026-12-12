@@ -31,9 +31,10 @@ UNKNOWN_KEY = {
     "escrowed": None, "fingerprint": None, "verified": None, "offline_copy_confirmed": None, "confirmed_copies": 0,
     "warning": "The ring-key file cannot be read, so the key's copies are unknown. Check ring_keys.json in the "
                "data folder; uploads still work.",
+    "pending": None,
 }
 GOOD_KEY = {"escrowed": True, "fingerprint": "bdf60c75ce75c838", "verified": True, "offline_copy_confirmed": True,
-            "confirmed_copies": 2, "warning": None}
+            "confirmed_copies": 2, "warning": None, "pending": None}
 
 
 def _damaged_keys(valid: bytes):

@@ -238,6 +238,16 @@ class RingDevice(Base):
     end_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # same instant, local
     battery_percent: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     battery_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    # Amendment 29 section 7.1: the owner's permission for one controlled reset (`cli ring allow-reset`), the
+    # reset record and the one device that may set the ring up again. Nullable without a default, so
+    # run_migrations adds them to an existing table as they are. Device ids are those of ring_devices.json;
+    # reset_device_id is "cli" for `cli ring mark-reset`.
+    reset_allowed_until_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    reset_allowed_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    reset_allowed_to_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    reset_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    reset_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    repair_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
 
 class RingUploadBatch(Base):

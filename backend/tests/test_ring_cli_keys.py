@@ -305,6 +305,28 @@ def test_show_key_prints_every_key_after_the_serial_is_typed(env, terminal, caps
     _assert_no_material(err, KEY_A, KEY_B, KEY_C)  # keys go to stdout only
 
 
+def test_show_key_prints_a_pending_key_labelled_not_proven(env, terminal, capsys):
+    """Amendment 29 section 7.1: a re-pair's key not yet proven on the ring, after the current one."""
+    prompts = terminal
+    keys.escrow(SERIAL, KEY_A, "abcd1234")
+    keys.mark_verified(SERIAL, keys.key_sha256(KEY_A), True)
+    keys.replace(SERIAL, KEY_B)
+    keys.escrow_pending(SERIAL, KEY_C, "bcde2345")
+    prompts.plain = [SERIAL]
+    code, out, err = _run(capsys, "show-key", SERIAL)
+    assert code == 0
+    lines = out.splitlines()
+    shown = [line for line in lines if line.startswith(("current key", "pending key", "previous key"))]
+    assert shown == [
+        f"current key   {_grouped(KEY_B)}", f"pending key   {_grouped(KEY_C)}", f"previous key  {_grouped(KEY_A)}",
+    ]
+    at = lines.index(f"pending key   {_grouped(KEY_C)}")
+    assert lines[at + 1] == f"  fingerprint {keys.fingerprint(KEY_C)}"
+    assert lines[at + 2].startswith("  set         ") and lines[at + 2].endswith(" by device bcde2345")
+    assert lines[at + 3] == "  pending, not proven on the ring"
+    _assert_no_material(err, KEY_A, KEY_B, KEY_C)
+
+
 @pytest.mark.parametrize("answer", ["", "ring0001", "RING0002", "yes", "y", None])
 def test_show_key_without_the_typed_serial_shows_nothing(env, terminal, capsys, answer):
     prompts = terminal

@@ -42,7 +42,7 @@ KEY_FILE_WARNING = ("The ring-key file cannot be read, so the key's copies are u
                     "Check ring_keys.json in the data folder; uploads still work.")
 UNKNOWN_KEY_BLOCK: Dict[str, Any] = {
     "escrowed": None, "fingerprint": None, "verified": None, "offline_copy_confirmed": None,
-    "confirmed_copies": 0, "warning": KEY_FILE_WARNING,
+    "confirmed_copies": 0, "warning": KEY_FILE_WARNING, "pending": None,
 }
 
 _KEY_HEX_RE = re.compile(r"[0-9a-f]{32}")
@@ -146,9 +146,17 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _exact_keys(value: Dict[str, Any], names: tuple) -> None:
-    if set(value) != set(names):
+def _exact_keys(value: Dict[str, Any], names: tuple, optional: tuple = ()) -> None:
+    if not set(names) <= set(value) <= set(names) | set(optional):
         raise RingError(400, "bad_body")
+
+
+def _optional_flag(value: Dict[str, Any], name: str) -> bool:
+    """An optional true/false field (amendment 29): absent or null is false, as for the other optional fields."""
+    flag = value.get(name)
+    if flag is not None and not isinstance(flag, bool):
+        raise RingError(400, "bad_body")
+    return flag is True
 
 
 # --- Files a read can do without -------------------------------------------------------------------
@@ -185,9 +193,10 @@ class _Unreadable:
 def _key_block(serial: str, unreadable: _Unreadable) -> Dict[str, Any]:
     """
     The `key` block of the ring object (A4; amendment 1 C-1): the confirmed copies are {server copy
-    escrowed, offline copy confirmed}; `verified` is separate. Never the key. While ring_keys.json cannot
-    be read, `UNKNOWN_KEY_BLOCK`, and the file is noted in `unreadable` (it is then not read again for
-    the other rings of the same call).
+    escrowed, offline copy confirmed}; `verified` is separate. `pending` is a re-pair's key not yet proven
+    on the ring (amendment 29 section 7.1): its fingerprint, the device that escrowed it and when, or null.
+    Never the key. While ring_keys.json cannot be read, `UNKNOWN_KEY_BLOCK`, and the file is noted in
+    `unreadable` (it is then not read again for the other rings of the same call).
     """
     if keys.FILE_NAME in unreadable.names:
         return dict(UNKNOWN_KEY_BLOCK)
@@ -197,6 +206,10 @@ def _key_block(serial: str, unreadable: _Unreadable) -> Dict[str, Any]:
         unreadable.add(keys.FILE_NAME)
         return dict(UNKNOWN_KEY_BLOCK)
     confirmed = int(summary.escrowed) + int(summary.offline_copy_confirmed)
+    pending = None
+    if summary.pending_fingerprint is not None:
+        pending = {"fingerprint": summary.pending_fingerprint, "device": store.device_name(summary.pending_device_id),
+                   "set_at_ms": summary.pending_set_at_ms}
     return {
         "escrowed": summary.escrowed,
         "fingerprint": summary.fingerprint,
@@ -204,6 +217,7 @@ def _key_block(serial: str, unreadable: _Unreadable) -> Dict[str, Any]:
         "offline_copy_confirmed": summary.offline_copy_confirmed,
         "confirmed_copies": confirmed,
         "warning": KEY_WARNING if confirmed < 2 else None,
+        "pending": pending,
     }
 
 
@@ -274,7 +288,10 @@ def get_ring(serial: str) -> dict:
 
 
 def _registration_body(body: bytes) -> Dict[str, Any]:
-    """`{"hardware_id", "firmware", "bootloader", "api": str|null, "tz": str, "utc_offset_s": int}`; extras ignored."""
+    """
+    `{"hardware_id", "firmware", "bootloader", "api": str|null, "tz": str, "utc_offset_s": int,
+    "start_hint_ms": int >= 0|null}`; extras ignored. A null or missing attribute or hint is absent.
+    """
     value = _json_object(body)
     attrs = {}
     for name in store.ATTRIBUTES:
@@ -285,13 +302,18 @@ def _registration_body(body: bytes) -> Dict[str, Any]:
     tz, offset = value.get("tz"), value.get("utc_offset_s")
     if not _is_text(tz) or not _is_int(offset) or not -wire.UTC_OFFSET_LIMIT_S <= offset <= wire.UTC_OFFSET_LIMIT_S:
         raise RingError(400, "bad_body")
-    return {"attrs": attrs, "tz": tz, "utc_offset_s": offset}
+    hint = value.get("start_hint_ms")
+    if hint is not None and not (_is_int(hint) and hint >= 0):
+        raise RingError(400, "bad_body")
+    return {"attrs": attrs, "tz": tz, "utc_offset_s": offset, "start_hint_ms": hint}
 
 
 def register(device_id: str, serial: str, body: bytes) -> dict:
     """
-    Registration at pairing (A4): the server sets the cutover; the client sends no time. Answers the
-    ring object. Safe to repeat: a ring that has a cutover only gets its device attributes updated.
+    Registration at pairing (A4): the server sets the cutover. Answers the ring object. Safe to repeat: a
+    ring that has a cutover only gets its device attributes updated. The phone's optional start hint
+    (amendment 29 section 6.1) counts only on a live instance whose key for the serial was never verified,
+    and only inside store.register_ring's bounds: it gives back a start a server restore lost.
     """
     current_role = _require_role()
     parsed = _registration_body(body)
@@ -299,11 +321,12 @@ def register(device_id: str, serial: str, body: bytes) -> dict:
     # V of the cutover rule (amendment 3 C3-A4): when this serial's current key was first marked verified.
     # A scratch instance holds no keys, so its cutover is the server clock.
     verified_at_ms = keys.summary(serial).verified_at_ms if current_role == "live" else None
+    hint = parsed["start_hint_ms"] if current_role == "live" and verified_at_ms is None else None
     now_ms = store.clock_ms()
     unreadable = _Unreadable()
     with _transaction(write=True) as conn:
         store.register_ring(conn, serial, parsed["attrs"], parsed["tz"], now_ms, verified_at_ms,
-                            utc_offset_s=parsed["utc_offset_s"], device_id=device_id)
+                            utc_offset_s=parsed["utc_offset_s"], device_id=device_id, start_hint_ms=hint)
         ring = _ring_with_key(conn, serial, now_ms, unreadable)
     unreadable.warn()
     logger.info("Ring %s registered or updated by device %s.", serial, device_id)
@@ -322,15 +345,31 @@ def escrow_key(device_id: str, serial: str, body: bytes) -> None:
     """
     Key escrow (C): no key stored, or the same key again, succeeds; a different key is always RingError
     409 `key_exists` and changes nothing. Only `cli ring set-key --replace` replaces a key.
+
+    With `"replacement": true` (amendment 29 section 7.1) the key is stored as the pending key, the current
+    one untouched, and only from the repair device of a standing reset record: otherwise RingError 409
+    `not_repair_device` and nothing is stored.
     """
     current_role = _require_role()
     value = _json_object(body)
-    _exact_keys(value, ("key_hex",))
+    _exact_keys(value, ("key_hex",), ("replacement",))
+    replacement = _optional_flag(value, "replacement")
     key_hex = value["key_hex"]
     if not isinstance(key_hex, str) or not _KEY_HEX_RE.fullmatch(key_hex):
         raise RingError(400, "bad_body")
     _require_live_for_keys(current_role, serial)
     _require_authorised(serial)
+    if replacement:
+        # The transaction is held while the key file is written, so a promotion's clear of the record waits.
+        with _transaction(write=True) as conn:
+            record = store.reset_state(conn, serial)
+            if record is None or record["reset_at_ms"] is None or record["repair_device_id"] != device_id:
+                raise RingError(409, "not_repair_device")
+            try:
+                keys.escrow_pending(serial, bytes.fromhex(key_hex), device_id)
+            except keys.NoKey:  # no current key to replace (a hand-edited file): nothing is stored
+                raise RingError(409, "not_repair_device") from None
+        return
     try:
         keys.escrow(serial, bytes.fromhex(key_hex), device_id)
     except keys.KeyExists:
@@ -341,21 +380,98 @@ def mark_key_verified(device_id: str, serial: str, body: bytes) -> None:
     """
     The ring accepted the key with this hash (C): sets `verified_at` once and, when asked, the offline
     confirmation once. RingError 409 `key_mismatch` when it is not the stored key's hash (or no key is
-    stored). Never changes key material.
+    stored).
+
+    Amendment 29 sections 5.6 and 7.1: with `"check_only": true` it only compares the hash with the
+    current key's (204 or 409 `key_mismatch`) and changes nothing. Otherwise a hash of the pending key, and
+    not of the current one, promotes it: first the reset record is cleared in the database, then the
+    pending key becomes the current key, verified now; a failure between the two leaves the pending key
+    for the retry. The database is written only on that branch.
     """
     current_role = _require_role()
     value = _json_object(body)
-    _exact_keys(value, ("key_sha256", "offline_copy_confirmed"))
+    _exact_keys(value, ("key_sha256", "offline_copy_confirmed"), ("check_only",))
+    check_only = _optional_flag(value, "check_only")
     key_sha256, offline = value["key_sha256"], value["offline_copy_confirmed"]
     if not isinstance(key_sha256, str) or not _SHA256_RE.fullmatch(key_sha256) or not isinstance(offline, bool):
         raise RingError(400, "bad_body")
     _require_live_for_keys(current_role, serial)
     _require_authorised(serial)
     try:
+        if check_only:
+            if not keys.matches(serial, key_sha256):
+                raise RingError(409, "key_mismatch")
+            logger.info("The key of ring %s was checked by device %s; nothing changed.", serial, device_id)
+            return
+        if not keys.matches(serial, key_sha256) and keys.matches(serial, key_sha256, pending=True):
+            with _transaction(write=True) as conn:
+                store.clear_reset(conn, serial)
+            keys.promote(serial, key_sha256, offline)
+            logger.info("The pending key of ring %s was reported verified by device %s; the reset record is "
+                        "cleared.", serial, device_id)
+            return
         keys.mark_verified(serial, key_sha256, offline)
     except keys.KeyMismatch:
         raise RingError(409, "key_mismatch") from None
     logger.info("The key of ring %s was reported verified by device %s.", serial, device_id)
+
+
+# --- The reset report and its withdrawal (amendment 29 section 8.6) ---------------------------------
+
+def report_reset(device_id: str, serial: str, body: bytes) -> None:
+    """
+    `PUT rings/{serial}/reset`, `{"key_sha256"}`: this device sent the ring the reset command. With the rules of
+    endpoints 4 and 5; the ring must be registered (403 `ring_not_registered`). Then, in order:
+    1. a repeat while this device's own report stands changes nothing;
+    2. else a permission bound to this device, issued less than 24 hours ago, is needed, and
+    3. no record made by another device or the CLI may stand: otherwise 409 `reset_not_allowed`;
+    4. the hash must be the current key's, never the pending one's: otherwise 409 `key_mismatch`;
+    5. the record is set (now, this device, the permission's repair device) and the permission consumed.
+    Nothing returned holds key material.
+    """
+    current_role = _require_role()
+    value = _json_object(body)
+    _exact_keys(value, ("key_sha256",))
+    key_sha256 = value["key_sha256"]
+    if not isinstance(key_sha256, str) or not _SHA256_RE.fullmatch(key_sha256):
+        raise RingError(400, "bad_body")
+    _require_live_for_keys(current_role, serial)
+    now_ms = store.clock_ms()
+    with _transaction(write=True) as conn:
+        record = store.reset_state(conn, serial)
+        if record is None:
+            raise RingError(403, "ring_not_authorised")
+        if record["state"] != "registered":
+            raise RingError(403, "ring_not_registered")
+        if record["reset_at_ms"] is not None and record["reset_device_id"] == device_id:
+            return
+        # Steps 2 and 3 come before the hash, so a token without a usable permission learns nothing about the key.
+        until = record["reset_allowed_until_ms"]
+        if not (record["reset_allowed_device_id"] == device_id and until is not None
+                and now_ms < until - store.RESET_ALLOWED_MS + store.RESET_REPORT_MS):
+            raise RingError(409, "reset_not_allowed")
+        if record["reset_at_ms"] is not None:
+            raise RingError(409, "reset_not_allowed")
+        if not keys.matches(serial, key_sha256):
+            raise RingError(409, "key_mismatch")
+        store.record_reset(conn, serial, device_id, record["reset_allowed_to_device_id"], now_ms)
+    logger.info("Ring %s: device %s reported that it reset the ring.", serial, device_id)
+
+
+def withdraw_reset(device_id: str, serial: str) -> None:
+    """
+    `DELETE rings/{serial}/reset`: closes a permission bound to this device and withdraws a reset record this
+    device reported. Never touches another device's or the CLI's record, nor a pending key. No body; done
+    also when there was nothing to do. The rules of endpoints 4 and 5 for the role and the serial.
+    """
+    current_role = _require_role()
+    _require_live_for_keys(current_role, serial)
+    with _transaction(write=True) as conn:
+        if store.ring_id_of(conn, serial) is None:
+            raise RingError(403, "ring_not_authorised")
+        changed = store.withdraw_reset(conn, serial, device_id)
+    if changed:
+        logger.info("Ring %s: device %s withdrew its reset permission or report.", serial, device_id)
 
 
 # --- Endpoint 6: status ----------------------------------------------------------------------------
