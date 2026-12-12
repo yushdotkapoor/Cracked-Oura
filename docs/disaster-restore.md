@@ -108,25 +108,29 @@ new pairing bundle for the ring app (`add-app` under a new name), imported on th
 
 **Ring data newer than the archive.** The phone deletes each batch as soon as the server has answered
 200 for it. So the batches the server stored after the archive was made are in neither the archive nor
-the phone. Only the ring may still hold those records, and a take-over reads the ring's whole memory
-again from its start, so it brings back what the ring still holds. Restore the newest archive you have,
-then:
+the phone. Only the ring may still hold those records. A take-over reads the ring again from the start
+of its memory, and the server drops the records it already has. That brings back the records the ring
+still holds when they fit in one fetch (4096 events). It does not bring back records the ring has
+overwritten since the archive was made. And when the ring holds more than one fetch and restarted
+without clearing its memory, the second fetch starts at an older record's time, so records from after
+the restart can stay hidden. Restore the newest archive you have, then (`cli` is
+`backend/venv/bin/python -m backend.src.cli`, run from the checkout):
 
 1. **Let the phone sync once.** Its upload gets 403 `ring_not_registered`; the app then registers the
    ring again, with the start it noted from the server. Until then `cli ring status` shows the ring as
    `authorised`, and Take over says to wait.
-2. **Compare the key fingerprints.** `cli ring status` shows the server's (`key fingerprint <16 hex
-   characters>`). Take over's key page shows both fingerprints when this phone's key differs from the
-   server's. If they differ, the archive is older than the last re-pair: run `cli ring set-key --replace
-   <SERIAL>` with the newest written key, and `cli ring mark-reset --clear <SERIAL>` if `cli ring
-   status` shows a reset.
+2. **Compare the key fingerprints.** `cli ring status` shows the server's on its key line:
+   `key             fingerprint <16 hex characters>; <N> of 2 copies confirmed (offline copy …); …`.
+   Take over's key page shows both fingerprints when this phone's key differs from the server's. If they
+   differ, the archive is older than the last re-pair: run `cli ring set-key <SERIAL> --replace` with
+   the newest written key, and `cli ring mark-reset <SERIAL> --clear` if `cli ring status` shows a
+   reset.
 3. **Take over** on the phone ([setup.md](setup.md) 8.4). It accepts the server's key while it is not
    yet proven, proves it on the ring, and then marks it verified on the server.
 4. **Take a backup** and copy it off ([backup.md](backup.md)).
 
-Records the ring has overwritten since the archive was made are gone. If the phone changed time zone
-during the lost stretch, later readings may show in the old zone's local time until the phone's next
-zone change.
+If the phone changed time zone during the lost stretch, later readings may show in the old zone's local
+time until the phone's next zone change.
 
 With an archive from before the app registered the ring (such as the ones from
 [setup.md](setup.md) steps 6.2 and 6.5), that is every ring reading the server had, not only

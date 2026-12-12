@@ -387,6 +387,15 @@ public final class WizardModel: @unchecked Sendable {
         // the two taps go in either order (A28 §3.2). R12's and R13's latch (acked, authOk) never offer it.
         let latched = page.latchReason != nil
         page.buttons = [WizardPage.Button(action: latched ? .clearStop : .retry, title: latched ? "Clear the stop" : "Retry")]
+        // Amendment 29 §5.5: a take-over whose stop closed its wizard (RA1's closing stops, RA6's latches) offers
+        // no Retry; an RA1 stop before the wizard opened keeps it.
+        if !latched, let step = page.step, PairingFlow.isTakeOver(step),
+           state?.wizard.map({ $0.serial == serial && $0.part == "adopt" }) != true {
+            var closed = true
+            if step == .ra1 { closed = false }
+            if case .stopped(.ra1, let reason) = outcome { closed = PairingFlow.closesTakeOver(.ra1, reason) }
+            if closed { page.buttons = [] }
+        }
         // P1's key restore (a P2 stop with no wizard of this ring) sends nothing to the ring, so it keeps Retry
         // while the latch is set where Retry can change the outcome (a mistyped key, no server, no escrow yet):
         // not once the key is back, nor while R11's report is pending (WP-P C).
@@ -441,7 +450,9 @@ public final class WizardModel: @unchecked Sendable {
             guard let serial = lock.withLock({ epoch == mine ? confirming : nil }) else { return }
             await start(serial: serial, epoch: mine, tapped: .confirmTakeOver, takeOver: true)
         case .retry:
-            guard let (serial, takeOver) = lock.withLock({ epoch == mine ? result.map { ($0.serial, $0.takeOver) } : nil }) else { return }
+            // A run that stopped in a take-over retries as one, so a Retry never enters P1 (amendment 29 §5.5).
+            guard let (serial, takeOver) = lock.withLock({ epoch == mine ? result.map { ($0.serial, $0.takeOver || Self.inTakeOver($0)) } : nil })
+            else { return }
             await start(serial: serial, epoch: mine, tapped: .retry, takeOver: takeOver)
         case .startOver:
             await startOver(epoch: mine)
@@ -480,6 +491,12 @@ public final class WizardModel: @unchecked Sendable {
         guard let result else { return action == .start || (action == .takeOver && (try? state.read())?.wizard == nil) }
         return Self.outcomePage(result.outcome, serial: result.serial, lastShown: result.lastShown, state: try? state.read(),
                                 startedOver: result.startedOver).actions.contains(action)
+    }
+
+    private static func inTakeOver(_ result: (serial: String, outcome: PairingOutcome, lastShown: OwnerPromptAdapter.Shown?,
+                                              startedOver: Bool, takeOver: Bool)) -> Bool {
+        if case .stopped(let step, _) = result.outcome { return PairingFlow.isTakeOver(step) }
+        return result.lastShown.map { PairingFlow.isTakeOver($0.step) } ?? false
     }
 
     /// Take over (amendment 29 §5.2): at once, unless this phone already syncs the ring (an entry and no sync

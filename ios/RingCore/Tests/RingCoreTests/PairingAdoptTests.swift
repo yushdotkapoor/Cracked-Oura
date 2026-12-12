@@ -59,9 +59,6 @@ final class PairingAdoptTests: XCTestCase {
 
     // MARK: Cases (a) to (d)
 
-    /// Test 1, case (a): an empty state, the Keychain's key, a registered and verified ring. One authentication
-    /// of the wizard, no install or bundling frame; the entry starts at cursor 0 with no marker, the server's
-    /// cutover and `reconnect_ok`; RA8's fetch starts at 0; RA7 sends the hint.
     /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause stays.
     func testRA6ClearsAResetSentDrainPause() throws {
         let w = world(entry: true)
@@ -78,6 +75,9 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(kept.value?.drainPause?.reason, "damaged")
     }
 
+    /// Test 1, case (a): an empty state, the Keychain's key, a registered and verified ring. One authentication
+    /// of the wizard, no install or bundling frame; the entry starts at cursor 0 with no marker, the server's
+    /// cutover and `reconnect_ok`; RA8's fetch starts at 0; RA7 sends the hint.
     func testCaseAEmptyStateWithTheKeychainKey() throws {
         let w = world()
         let atRA7 = sight(w, .ra7)
@@ -628,6 +628,116 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertEqual(w.state.rings[w.serial]?.cutoverUtcMs, 123)
         try w.store.noteCutovers([FakeServer.ring("OTHER0001", state: "registered")])
         XCTAssertNil(w.state.rings["OTHER0001"])
+    }
+
+    /// §6.2 (review 5): P2's key restore notes the cutover of the ring object it reads.
+    func testP2sKeyRestoreNotesTheCutover() {
+        let w = world(keychain: false, entry: true)
+        w.takeOver = false
+        w.owner.existingKey = lowercaseHex(Self.key)
+        XCTAssertNil(w.state.rings[w.serial]?.cutoverUtcMs)
+        XCTAssertEqual(w.run(), .stopped(at: .p2, reason: PairingFlow.keyRestoredText))
+        XCTAssertEqual(w.state.rings[w.serial]?.cutoverUtcMs, Self.cutover)
+    }
+
+    /// §6.2 (review 5): the server checks (P1, R1, R8) note the cutovers of the status's rings, here another
+    /// ring this phone holds, before they stop for it.
+    func testTheServerChecksNoteTheStatussCutovers() throws {
+        let w = PairingWorld()
+        var other = FakeServer.ring("OTHER0001", state: "registered")
+        other.cutoverUtcMs = 777
+        w.server.rings["OTHER0001"] = other
+        try w.store.update { $0.rings["OTHER0001"] = newRingState() }
+        XCTAssertEqual(w.run(), .stopped(at: .p1, reason: "Another ring is registered on your server. End its ownership first."))
+        XCTAssertEqual(w.state.rings["OTHER0001"]?.cutoverUtcMs, 777)
+    }
+
+    // MARK: Review round 1
+
+    /// RA1 refuses a server whose role is not "live" (review 4, M26): no wizard, nothing sent to the ring.
+    func testRA1RefusesAServerThatIsNotLive() {
+        let w = world()
+        w.server.role = "scratch"
+        XCTAssertEqual(w.run(), .stopped(at: .ra1, reason: "This server is not your live server (its role is scratch). " + Self.warn))
+        XCTAssertNil(w.wizard)
+        XCTAssertTrue(w.ring.writes.isEmpty)
+    }
+
+    /// RA6: a battery reply the app cannot read (a 0d frame too short) stops as a lost link, with nothing
+    /// committed (review 4, M30).
+    func testAnUnreadableBatteryReplyCommitsNothing() {
+        let w = world()
+        w.ring.batteryAfterAuth = .bytes([0x0d, 0x02, 0x50, 0x00])
+        XCTAssertEqual(w.run(), .stopped(at: .ra6, reason: PairingFlow.takeOverLostText + " " + Self.warn))
+        XCTAssertNil(w.state.rings[w.serial])
+        XCTAssertEqual(w.wizard?.authOk, false)
+    }
+
+    /// Review (f): a sync latch stops the take-over at RA1, before a key is asked for or anything is sent.
+    func testASyncLatchStopsAtRA1BeforeTheKey() throws {
+        let w = world(keychain: false, entry: true)
+        let reason = "authentication failed twice without a result"
+        try w.store.update { $0.syncLatch = Pause(reason: reason, atMs: 1) }
+        XCTAssertEqual(w.run(), .latched(reason: reason))
+        XCTAssertEqual(w.owner.asked, [])
+        XCTAssertNil(w.wizard)
+        XCTAssertTrue(w.ring.writes.isEmpty)
+        XCTAssertTrue(w.server.checks.isEmpty)
+    }
+
+    /// Review observation 7: the run leaves the gate only after RA9's commit moved the entry to the wizard's
+    /// identifier (I2), so no background connect is armed by I1 in between.
+    func testTheGateIsLeftAfterRA9sCommit() throws {
+        let w = world(entry: true)
+        w.peripheralId = "I2"
+        let atLeave = Box<AppState?>(nil)
+        w.log.onNote = { [unowned w] message in
+            if message == "left the gate", atLeave.value == nil { atLeave.value = w.state }
+        }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertEqual(atLeave.value?.rings[w.serial]?.peripheralId, "I2")
+        XCTAssertNil(atLeave.value?.wizard)
+    }
+
+    /// Review observation 7: with the gate left after RA9's commit, every RA8 stop still leaves it, once: the
+    /// session's error, skip and latch, and a cancel on RA8's page.
+    func testEveryRA8StopLeavesTheGate() throws {
+        let drainStop = PairingOutcome.stopped(at: .ra8, reason: PairingFlow.takeOverDrainText + " " + Self.warn)
+        func check(_ w: PairingWorld, _ ended: PairingOutcome?, _ expected: PairingOutcome, line: UInt = #line) {
+            XCTAssertEqual(ended, expected, line: line)
+            XCTAssertEqual(w.shown().last, .ra8, line: line)
+            XCTAssertFalse(w.gate.pairingActive, line: line)
+            XCTAssertEqual(w.log.count(containing: "left the gate"), 1, line: line)
+        }
+        func atRA8(_ w: PairingWorld, _ body: @escaping () -> Void) {
+            let base = w.owner.onShow
+            w.owner.onShow = { step in
+                base?(step)
+                if step == .ra8 { body() }
+            }
+        }
+
+        let error = world(entry: true)
+        error.ring.dropOnFetch = { _ in true }
+        check(error, error.run(), drainStop)
+
+        let skipped = world(entry: true)
+        try skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
+        check(skipped, skipped.run(), drainStop)
+
+        let latched = world(entry: true)
+        atRA8(latched) { [unowned latched] in latched.keys.remove(serial: latched.serial) }
+        check(latched, latched.run(), .latched(reason: DrainEngine.noKeyReason))
+
+        let cancelled = world(entry: true)
+        let task = Box<Task<Void, Never>?>(nil)
+        atRA8(cancelled) { task.value?.cancel() }
+        let flow = cancelled.flow, serial = cancelled.serial
+        let ended = ResultBox<PairingOutcome>()
+        task.value = cancelled.sim.executor.start { ended.set(await flow.run(serial: serial, takeOver: true)) }
+        XCTAssertTrue(cancelled.advance(until: { ended.value != nil }))
+        cancelled.checkAfterRun()
+        check(cancelled, ended.value, .stopped(at: .ra8, reason: PairingWorld.interruptedWarned))
     }
 
     /// §6.2 (WP-R5, data:D4): a 403 `ring_not_registered` sets both pending flags.

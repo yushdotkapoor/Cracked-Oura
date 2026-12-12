@@ -1303,7 +1303,7 @@ already syncs the ring, it asks first: tap **Take over** only for a repair the d
 |---|---|---|
 | RA1 | "Checking your server.", then the server's last upload from this ring | If another phone of yours still syncs this ring, stop here. Otherwise go on |
 | RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
-| RA3 | "Put the ring on its charger next to this phone. …", then a question whether the Oura app is cut off | Do what the page says, then tap **Yes** |
+| RA3 | "Put the ring on its charger next to this phone. …", then a question whether the Oura app is cut off | Do what the page says, then tap **Done** |
 | RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
 | RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
 | RA8 | "Reading the ring. …" | Keep the app open |

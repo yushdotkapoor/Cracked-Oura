@@ -212,6 +212,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// RA1's page, after the last upload.
     static let takeOverIntroText = "If another phone of yours still syncs this ring, stop here."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
+    /// The start of RA1's texts for a ring in another state than "registered".
+    static let takeOverStatePrefix = "Your server lists this ring as "
+    static let takeOverResetPrefix = "Your server records that this ring was reset ("
     static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/disaster-restore.md."
     static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
@@ -368,8 +371,14 @@ public final class PairingFlow: @unchecked Sendable {
     }
 
     /// The steps of a take-over (amendment 29 §5.3).
-    static func isTakeOver(_ step: PairingStep) -> Bool {
+    public static func isTakeOver(_ step: PairingStep) -> Bool {
         [.ra1, .ra2, .ra3, .ra4, .ra5, .ra6, .ra7, .ra8, .ra9].contains(step)
+    }
+
+    /// RA1's stops that close the take-over (§5.5: Retry no, the wizard cleared), by their texts' starts.
+    public static func closesTakeOver(_ step: PairingStep, _ reason: String) -> Bool {
+        let closing = [unknownRingText, takeOverEndedText, takeOverStatePrefix, takeOverResetPrefix]
+        return step == .ra1 && closing.contains { reason.hasPrefix($0) }
     }
 
     /// wizard-2: every stop of `serial`'s wizard while `keyMayBeOnTheRing` ends with `noForgetText`, unless it
@@ -680,6 +689,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(.p2, Self.serverText(error))
         }
         guard let info else { throw stop(.p2, Self.unknownRingText) }
+        noteCutovers([info])
         guard let escrowed = info.keyEscrowed else { throw stop(.p2, Self.keyFileUnreadableText) }
         return (info, escrowed)
     }
@@ -1436,6 +1446,8 @@ public final class PairingFlow: @unchecked Sendable {
     /// `escrow_confirmed` (RA2 confirms the key again), keeping `scan` and `auth_no_result` (§5.7).
     private func ra1(_ serial: String, _ open: WizardState?) async throws -> RingInfo {
         try await show(.ra1, "Checking your server.")
+        // RA4 could not connect while the latch is set: say so before the owner is asked for a key (review f).
+        if let latch = try current(at: .ra1).syncLatch { throw Halt(.latched(reason: latch.reason)) }
         let status: ServerStatus
         let found: RingInfo?
         do {
@@ -1450,10 +1462,10 @@ public final class PairingFlow: @unchecked Sendable {
         case "registered": break
         case "ended": throw try closeTakeOver(serial, Self.takeOverEndedText)
         case "authorised": throw try closeTakeOver(serial, Self.takeOverAuthorisedText)
-        default: throw try closeTakeOver(serial, "This ring is \(ring.state) on your server; it cannot be taken over.")
+        default: throw try closeTakeOver(serial, Self.takeOverStatePrefix + "\(ring.state); it cannot be taken over.")
         }
         if let resetAt = ring.resetAtMs {
-            throw try closeTakeOver(serial, "Your server records that this ring was reset (\(Self.utcText(resetAt)), by \(ring.resetDevice ?? "an unknown device")). This version cannot set a reset ring up again: do not reset it again, and stop and ask.")
+            throw try closeTakeOver(serial, Self.takeOverResetPrefix + "\(Self.utcText(resetAt)), by \(ring.resetDevice ?? "an unknown device")). This version cannot set a reset ring up again: do not reset it again, and stop and ask.")
         }
         guard let escrowed = ring.keyEscrowed else { throw stop(.ra1, Self.keyFileUnreadableText) }
         guard escrowed else { throw stop(.ra1, Self.takeOverNoEscrowText) }
@@ -1688,26 +1700,41 @@ public final class PairingFlow: @unchecked Sendable {
         try await show(.ra8, "Reading the ring. " + Self.keepOpenText)
         try checkNotCancelled()
         let outcome = await drain.runSession(serial: serial, fromPairing: true)
-        leaveGate()
         log.note("pairing", "RA8 session: \(DrainEngine.describe(outcome))")
         switch outcome {
-        case .ok: return
-        case .latched(let reason): throw Halt(.latched(reason: reason))
-        case .skipped, .error: throw stop(.ra8, Self.takeOverDrainText)
+        case .ok: return   // the gate is left after RA9's commit, once the entry has the wizard's identifier
+        case .latched(let reason):
+            leaveGate()
+            throw Halt(.latched(reason: reason))
+        case .skipped, .error:
+            leaveGate()
+            throw stop(.ra8, Self.takeOverDrainText)
         }
     }
 
     /// RA9: one commit (the entry's identifier becomes the wizard's; the wizard closes), then the closing page.
+    /// The gate is left after the commit (review observation 7): no background connect is armed by the
+    /// entry's old identifier in between. A failed commit leaves it on `run`'s exit.
     private func ra9(_ serial: String) async throws -> PairingOutcome {
-        leaveGate()
         try commit(at: .ra9) { s in
             guard let w = s.wizard, w.serial == serial, w.part == Self.partAdopt else { return }
             if let peripheralId = w.peripheralId { s.rings[serial]?.peripheralId = peripheralId }
             s.wizard = nil
         }
+        leaveGate()
         log.note("pairing", "take-over finished")
         try? await show(.ra9, Self.takeOverDoneText + " " + Self.neverListText)   // committed: a cancel now changes nothing
         return .finished
+    }
+
+    /// Amendment 29 §6.2: every ring object read notes its cutover (registered rings only, never null). A
+    /// failed write only logs, as the status screen's does: nothing here depends on it.
+    private func noteCutovers(_ rings: [RingInfo]) {
+        do {
+            try state.noteCutovers(rings)
+        } catch {
+            log.note("pairing", "the rings' cutovers could not be saved")
+        }
     }
 
     // MARK: Retries without the ring
@@ -2094,6 +2121,7 @@ public final class PairingFlow: @unchecked Sendable {
         guard status.role == "live" else {
             throw stop(step, "This server is not your live server (its role is \(status.role)).")
         }
+        noteCutovers(status.rings)
         guard !status.rings.contains(where: { $0.serial != serial && $0.state == "registered" }) else {
             throw stop(step, "Another ring is registered on your server. End its ownership first.")
         }
@@ -2110,6 +2138,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(step, Self.serverText(error))
         }
         guard let ring else { throw stop(step, Self.unknownRingText) }
+        // §6.2 has nothing to note here: P1 refuses a serial with an entry, which only R12 creates (after R8).
         if step == .p1 && ring.state == "registered" { throw stop(step, Self.registeredAtP1Text) }
         guard ring.state == "authorised" else {
             throw stop(step, "This ring is \(ring.state) on your server, not authorised for a new pairing.")
