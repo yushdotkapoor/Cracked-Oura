@@ -477,6 +477,22 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.utcText(resetAt).hasSuffix("Z"))
     }
 
+    /// Audit 1 item 3 (C-2): a serial the server does not know stops at RA1 with the take-over's own text (a
+    /// typo, or stop and ask), never the first pairing's `cli ring authorise`; it closes an open take-over.
+    func testAnUnknownSerialStopsAtRA1WithoutInvitingAnAuthorise() throws {
+        let w = world(entry: true)
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffText))
+        XCTAssertNotNil(w.wizard)
+        w.server.rings[w.serial] = nil
+        XCTAssertEqual(w.run(), .stopped(at: .ra1, reason: PairingFlow.takeOverUnknownRingText + " " + Self.warn))
+        XCTAssertFalse(PairingFlow.takeOverUnknownRingText.contains("authorise"))
+        XCTAssertTrue(PairingFlow.closesTakeOver(.ra1, PairingFlow.takeOverUnknownRingText + " " + Self.warn))
+        XCTAssertNil(w.wizard, "the closing stop cleared the take-over")
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+    }
+
     /// RA1: no escrow, or the key file unreadable, stops and keeps the wizard; a server failure too.
     func testNoEscrowOrAServerFailureKeepsTheWizard() {
         let w = world()

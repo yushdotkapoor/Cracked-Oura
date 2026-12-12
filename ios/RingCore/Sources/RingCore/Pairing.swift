@@ -211,6 +211,8 @@ public final class PairingFlow: @unchecked Sendable {
     // Take over (amendment 29 §5.5; WP-R5's interim texts).
     /// RA3's page, after RA1's last-upload line (audit 1 B-F1: RA1's page does not wait, RA3's does).
     static let takeOverIntroText = "If another phone of yours still syncs this ring, tap Not done and stop here."
+    /// RA1's 404: a take-over needs a registered ring, so never the first pairing's `cli ring authorise` (audit 1 C-2).
+    static let takeOverUnknownRingText = "Your server does not know this serial. Check it for typos and tap Change the serial. If it is right, stop and ask: a take-over needs a ring that is registered on your server."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
     /// The start of RA1's texts for a ring in another state than "registered".
     static let takeOverStatePrefix = "Your server lists this ring as "
@@ -380,7 +382,7 @@ public final class PairingFlow: @unchecked Sendable {
 
     /// RA1's stops that close the take-over (§5.5: Retry no, the wizard cleared), by their texts' starts.
     public static func closesTakeOver(_ step: PairingStep, _ reason: String) -> Bool {
-        let closing = [unknownRingText, takeOverEndedText, takeOverStatePrefix, takeOverResetPrefix]
+        let closing = [takeOverUnknownRingText, takeOverEndedText, takeOverStatePrefix, takeOverResetPrefix]
         return step == .ra1 && closing.contains { reason.hasPrefix($0) }
     }
 
@@ -1463,7 +1465,7 @@ public final class PairingFlow: @unchecked Sendable {
             throw stop(.ra1, Self.serverText(error))
         }
         guard status.role == "live" else { throw stop(.ra1, "This server is not your live server (its role is \(status.role)).") }
-        guard let ring = found else { throw try closeTakeOver(serial, Self.unknownRingText) }
+        guard let ring = found else { throw try closeTakeOver(serial, Self.takeOverUnknownRingText) }
         switch ring.state {
         case "registered": break
         case "ended": throw try closeTakeOver(serial, Self.takeOverEndedText)
