@@ -704,12 +704,15 @@ wc -l ring-run1-ra8.txt ring-run1-after.txt
 
 **Send back** both files: `ring-run1-ra8.txt` is RA8's re-read, `ring-run1-after.txt` the sessions after
 it. They hold no serial or key; read them before you send, and if a serial shows anyway, replace it with
-`<SERIAL>`. If `ring-run1-ra8.txt` is empty, the log no longer holds the take-over: say so.
+`<SERIAL>`. If `ring-run1-ra8.txt` is empty, the log no longer holds the take-over: say so. If
+`ring-run1-ra8.txt` has no `RA8 session:` line, or `ring-run1-after.txt` is empty, say so when you send
+them.
 
 **Stop and ask** if `ring-run1-after.txt` shows the stall: every session (each ends with a
-`session ended:` line) starts with the same `fetch: back` line, the same `n`, `records` and `left`, with
-`new 0`, `left` above 0 and `below start` above 0, often followed by `bytes left with nothing delivered`;
-and `rebase: nothing for 6 hours` comes about every 6 hours. E2's `newest reading` then lags too.
+`session ended:` line) starts with a `fetch: back` line with the same `n` and `records`, `new 0`, `left`
+above 0 (it may grow from session to session), `below start` above 0 and `descents` 1 or more, often
+followed by `bytes left with nothing delivered`; and `rebase: nothing for 6 hours` comes about every 6
+hours. E2's `newest reading` then lags too.
 
 What the files tell us (nothing for you to do; the fields are in
 [The drain's lines](#the-drains-lines-category-drain)):
@@ -735,8 +738,8 @@ rm ~/ring-run1.txt ~/ring-run1-ra8.txt ~/ring-run1-after.txt
 ### Pass
 
 All of: RA9's page was reached; D10, D11, E1 and E2 as stated; the log as in E3; E4's two files and the
-M 8 file sent, with no stall; whether iOS showed a pairing request at RA4 is written down. A pass is the case-(d) take-over that the never-list's lift waits
-for; it lifts nothing by itself.
+M 8 file sent, with no stall; whether iOS showed a pairing request at RA4 is written down. A pass is the
+case-(d) take-over that the never-list's lift waits for; it lifts nothing by itself.
 
 ### If it stops
 
