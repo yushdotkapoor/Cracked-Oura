@@ -383,6 +383,7 @@ ALLOW_REFUSED = {
     "an unverified key": (_unverified_key, ()),
     "an unconfirmed offline copy": (_unconfirmed_key, ()),
     "no backup": (lambda t: os.remove(Path(t.data_dir) / service.BACKUP_STATUS_NAME), ()),
+    "a backup exactly 48 hours old": (lambda t: backup(t.data_dir, NOW - 48 * HOUR), ()),
     "a backup over 48 hours old": (lambda t: backup(t.data_dir, NOW - 48 * HOUR - 1), ()),
     "an authorised ring": (_authorised_only, ()),
     "an ended ring": (_ended, ()),
@@ -403,8 +404,8 @@ def test_allow_reset_refuses(t, case):
     assert r.out == ""
 
 
-def test_allow_reset_takes_a_backup_of_exactly_48_hours(t):
-    backup(t.data_dir, NOW - 48 * HOUR)
+def test_allow_reset_takes_a_backup_just_under_48_hours_old(t):
+    backup(t.data_dir, NOW - 48 * HOUR + 1)
     allow(t)
 
 
@@ -417,6 +418,21 @@ def test_allow_reset_and_mark_reset_refuse_an_unknown_serial(t):
 
 
 # --- mark-reset (8.6) -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("role, says", [("scratch", "This is a scratch instance: a controlled reset and its record "
+                                                    "exist on a live instance only."),
+                                        (None, "no instance role, so the ring endpoints are off. Run `ring init-role "
+                                               "live` first.")])
+@pytest.mark.parametrize("argv", [("mark-reset", REAL, "--to", "new"), ("mark-reset", REAL, "--clear"),
+                                  ("mark-reset", REAL), ("allow-reset", REAL, "--device", "old")])
+def test_the_reset_commands_refuse_a_role_other_than_live(t, role, says, argv):
+    assert t.cli("mark-reset", REAL, "--to", "new").code == 0                 # a record --clear could take back
+    before = reset_state()
+    t.api.role(role)
+    r = t.cli(*argv)
+    assert r.code == 1 and r.out == "" and r.err.strip().endswith(f"{says} Nothing was changed."), r.err
+    assert reset_state() == before
+
 
 def test_mark_reset_needs_to_when_more_than_one_phone_is_active(t):
     r = t.cli("mark-reset", REAL)

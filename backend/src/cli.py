@@ -878,6 +878,17 @@ def _unrevoked_phones() -> Dict[str, str]:
             if d["scope"] == ring_devices.SCOPE and not d["revoked"]}
 
 
+def _require_live_role() -> None:
+    """Both reset commands, both forms: a controlled reset and its record exist on a live instance only (A5)."""
+    current = ring_role.read_role()
+    if current is None:
+        raise _Refused("This data directory has no instance role, so the ring endpoints are off. Run "
+                       "`ring init-role live` first.")
+    if current != "live":
+        raise _Refused(f"This is a {current} instance: a controlled reset and its record exist on a live "
+                       "instance only.")
+
+
 def _phone_id(phones: Dict[str, str], name: str, option: str) -> str:
     if name not in phones:
         raise _Refused(f"{option} {name!r} is not an unrevoked device (`ring list-devices` lists them).")
@@ -893,8 +904,7 @@ def _cmd_ring_allow_reset(args: argparse.Namespace) -> int:
     now_ms = store.clock_ms()
     try:
         _check_serial(serial)
-        if ring_role.read_role() != "live":
-            raise _Refused("A controlled reset exists on a live instance only.")
+        _require_live_role()
         phones = _unrevoked_phones()
         device_id = _phone_id(phones, args.device, "--device")
         to_name = args.device if args.to is None else args.to
@@ -904,7 +914,7 @@ def _cmd_ring_allow_reset(args: argparse.Namespace) -> int:
             raise _Refused(f"The key of ring {serial} must be stored, proven on the ring and its offline copy "
                            "confirmed (`ring status` shows which is missing).")
         backup_ms = service._backup_last_ok_at_ms()
-        if backup_ms is None or now_ms - backup_ms > BACKUP_WARNING_MS:
+        if backup_ms is None or now_ms - backup_ms >= BACKUP_WARNING_MS:  # under 48 h: a destructive step follows
             raise _Refused("The last successful backup must be less than 48 hours old: run one first "
                            "(docs/backup.md).")
         with _ring_transaction(commit=True) as conn:
@@ -937,6 +947,7 @@ def _cmd_ring_mark_reset(args: argparse.Namespace) -> int:
 
     try:
         _check_serial(serial)
+        _require_live_role()
         if args.clear:
             with _ring_transaction(commit=True) as conn:
                 if store.reset_state(conn, serial) is None:
