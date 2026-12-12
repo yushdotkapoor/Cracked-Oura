@@ -174,6 +174,33 @@ final class UIAdoptTests: XCTestCase {
         XCTAssertTrue(w.steps.allSatisfy(PairingFlow.isTakeOver), "\(w.steps)")
     }
 
+    /// Audit 1 item 1 (B-F1, C-3): RA3's page, the first that waits, shows RA1's last upload and the
+    /// second-phone stop as the owner sees it; Not done stops there with nothing sent to the ring.
+    func testRA3sVisiblePageCarriesTheLastUploadAndNotDoneStops() throws {
+        let w = try world(entry: true)
+        w.server.rings[w.serial]?.lastUpload = RingInfo.LastUpload(atMs: WizardWorld.start - 3_600_000, device: "old phone", records: 42)
+        let lastUpload = PairingFlow.lastUploadText(w.server.rings[w.serial]?.lastUpload)
+        let seen = WizardEngineTests.Box<WizardPage>()
+        w.tap(.takeOver, text: w.serial)
+        let done = w.tap(.confirmTakeOver)
+        XCTAssertTrue(w.drive(until: { done.isSet }, owner: { page in
+            guard page.step == .ra3 else { return nil }
+            seen.value = page
+            return (.no, "")
+        }))
+        let ra3 = try XCTUnwrap(seen.value)
+        XCTAssertEqual(ra3.text, lastUpload + " " + PairingFlow.takeOverIntroText + " " + PairingFlow.takeOverPrepareText)
+        XCTAssertTrue(ra3.text.contains("old phone, 42 records"), ra3.text)
+        XCTAssertEqual(ra3.buttons.map(\.title), ["Done", "Not done"])
+        let stopped = w.model.page
+        XCTAssertEqual(stopped.kind, .stopped)
+        XCTAssertEqual(stopped.step, .ra3)
+        XCTAssertEqual(stopped.text, PairingFlow.takeOverCutOffText)
+        XCTAssertEqual(stopped.actions, [.retry, .abandon])
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+    }
+
     /// RA5 stops when the app did not record the ring's identifier, before any key-derived frame.
     func testRA5NeedsTheRecordedIdentifier() throws {
         let w = try world(entry: false)

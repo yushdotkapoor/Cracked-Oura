@@ -102,9 +102,27 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(w.wizard)
         XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
         XCTAssertNil(pending(w))
-        XCTAssertTrue(w.owner.message(.ra1)?.contains("old phone, 42 records") == true)
-        XCTAssertTrue(w.owner.message(.ra1)?.contains(PairingFlow.takeOverIntroText) == true)
+        let lastUpload = PairingFlow.lastUploadText(w.server.rings[w.serial]?.lastUpload)
+        XCTAssertTrue(lastUpload.contains("old phone, 42 records"), lastUpload)
+        XCTAssertEqual(w.owner.message(.ra1), lastUpload + " " + Self.warn)
+        XCTAssertEqual(w.owner.message(.ra3), lastUpload + " " + PairingFlow.takeOverIntroText + " " + PairingFlow.takeOverPrepareText,
+                       "RA3's page, which waits for Done, carries RA1's last upload and the second-phone stop (audit 1 B-F1)")
         XCTAssertEqual(w.owner.asked, ["confirmOuraAppCutOff"])
+    }
+
+    /// Audit 1 item 1: RA3's Not done is a stop before the ring is touched: no connect, no write; the wizard
+    /// stays open with Retry and Abandon.
+    func testNotDoneAtRA3StopsWithNothingSentToTheRing() throws {
+        let w = world(entry: true)
+        w.owner.script["confirmOuraAppCutOff"] = [.no]
+        XCTAssertEqual(w.run(), .stopped(at: .ra3, reason: PairingFlow.takeOverCutOffText))
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+        let open = try XCTUnwrap(w.wizard)
+        XCTAssertEqual(open.part, PairingFlow.partAdopt)
+        XCTAssertTrue(PairingFlow.abandonAllowed(open))
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, "I1", "the entry is unchanged")
+        XCTAssertTrue(PairingFlow.takeOverCutOffText.hasPrefix("Nothing was sent to the ring."))
     }
 
     /// Test 2, case (c): a typed key with the server's fingerprint and a 204 from `check_only` goes into the

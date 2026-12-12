@@ -209,8 +209,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let neverListText = "Keep the Oura app without Bluetooth access: with it, the Oura app could replace the ring's key with its own. This phone is now the only way to reach the ring, and no way back is known if the phone loses its pairing with the ring. So never: use Forget This Device for the ring; use Reset All Settings, Reset Network Settings or Erase All Content and Settings (Settings > General > Transfer or Reset iPhone, and its Reset menu); delete this app; or build it with another team or bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."
 
     // Take over (amendment 29 §5.5; WP-R5's interim texts).
-    /// RA1's page, after the last upload.
-    static let takeOverIntroText = "If another phone of yours still syncs this ring, stop here."
+    /// RA3's page, after RA1's last-upload line (audit 1 B-F1: RA1's page does not wait, RA3's does).
+    static let takeOverIntroText = "If another phone of yours still syncs this ring, tap Not done and stop here."
     static let takeOverEndedText = "Ownership of this ring was ended on your server; it cannot be taken over."
     /// The start of RA1's texts for a ring in another state than "registered".
     static let takeOverStatePrefix = "Your server lists this ring as "
@@ -219,7 +219,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
     static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
-    static let takeOverCutOffText = "Turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
+    /// RA3's Not done: a stop before the ring is touched.
+    static let takeOverCutOffText = "Nothing was sent to the ring. If another phone of yours still syncs this ring, tap Abandon this pairing and stop here. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
     static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher and delete any older copy of Ring Sync: their link can hide the ring. Then tap Retry."
     static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
@@ -1407,7 +1408,7 @@ public final class PairingFlow: @unchecked Sendable {
             do {
                 let info = try await ra1(serial, open)
                 try await ra2(serial, info)
-                try await ra3(serial)
+                try await ra3(serial, info)
                 try await ra4to6(serial, info, byEntry: byEntry)
             } catch let halt as Halt {
                 if case .stopped = halt.outcome { forgetLink(serial) }
@@ -1493,7 +1494,7 @@ public final class PairingFlow: @unchecked Sendable {
             w.keyUnverified = unverified
             s.wizard = w
         }
-        try await show(.ra1, Self.lastUploadText(ring.lastUpload) + " " + Self.takeOverIntroText)
+        try await show(.ra1, Self.lastUploadText(ring.lastUpload))
         return ring
     }
 
@@ -1551,9 +1552,10 @@ public final class PairingFlow: @unchecked Sendable {
         }
     }
 
-    /// RA3: the owner's page (the app asks for Bluetooth permission as it shows) and the Oura app cut off.
-    private func ra3(_ serial: String) async throws {
-        try await show(.ra3, Self.takeOverPrepareText)
+    /// RA3: the owner's page (the app asks for Bluetooth permission as it shows) and the Oura app cut off. It
+    /// waits for Done, so it repeats RA1's last upload and the second-phone stop (audit 1 B-F1, A15: no RA1 tap).
+    private func ra3(_ serial: String, _ info: RingInfo) async throws {
+        try await show(.ra3, Self.lastUploadText(info.lastUpload) + " " + Self.takeOverIntroText + " " + Self.takeOverPrepareText)
         guard case .yes = await owner.ask(.confirmOuraAppCutOff) else { throw stop(.ra3, Self.takeOverCutOffText) }
     }
 
