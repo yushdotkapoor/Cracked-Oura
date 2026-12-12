@@ -217,6 +217,8 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverResetPrefix = "Your server records that this ring was reset ("
     static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/disaster-restore.md."
     static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
+    /// RA1 under a drain pause other than `reset_sent` (audit 1 B-F2).
+    static let takeOverPausedText = "Ring sync is paused (see the Status tab). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
     static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. If an older copy of Ring Sync is on this phone, delete it now: the pairing belongs to the phone and stays. Keep any other Oura ring out of range. Do not use Forget This Device."
     /// RA3's Not done: a stop before the ring is touched.
@@ -1448,7 +1450,10 @@ public final class PairingFlow: @unchecked Sendable {
     private func ra1(_ serial: String, _ open: WizardState?) async throws -> RingInfo {
         try await show(.ra1, "Checking your server.")
         // RA4 could not connect while the latch is set: say so before the owner is asked for a key (review f).
-        if let latch = try current(at: .ra1).syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        let now = try current(at: .ra1)
+        if let latch = now.syncLatch { throw Halt(.latched(reason: latch.reason)) }
+        // RA8's session skips under any drain pause but the one RA6 clears (audit 1 B-F2): stop before the wizard.
+        if let pause = now.drainPause, pause.reason != Self.resetSentPause { throw stop(.ra1, Self.takeOverPausedText) }
         let status: ServerStatus
         let found: RingInfo?
         do {

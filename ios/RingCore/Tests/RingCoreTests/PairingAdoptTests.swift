@@ -59,7 +59,25 @@ final class PairingAdoptTests: XCTestCase {
 
     // MARK: Cases (a) to (d)
 
-    /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause stays.
+    /// Audit 1 item 2 (B-F2): a drain pause other than `reset_sent` stops at RA1, before the wizard opens and
+    /// before the server, the owner or the ring is asked anything; once it is cleared, Take over runs to RA9.
+    func testADrainPauseStopsAtRA1BeforeTheWizardOpens() throws {
+        let w = world(entry: true)
+        try w.store.update { $0.drainPause = Pause(reason: StateStore.pauseDamaged, atMs: 1) }
+        XCTAssertEqual(w.run(), .stopped(at: .ra1, reason: PairingFlow.takeOverPausedText + " " + Self.warn))
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.ring.writes, [])
+        XCTAssertEqual(w.server.checks, [])
+        XCTAssertEqual(w.owner.asked, [])
+        try w.store.update { $0.drainPause = nil }
+        XCTAssertEqual(w.run(), .finished)
+        XCTAssertNil(w.wizard)
+        XCTAssertEqual(w.state.rings[w.serial]?.peripheralId, w.peripheralId)
+    }
+
+    /// RA6's commit clears a `reset_sent` drain pause (§5.3), so RA8's session runs; another pause, set after
+    /// RA1 (which stops on one, audit 1 item 2), stays.
     func testRA6ClearsAResetSentDrainPause() throws {
         let w = world(entry: true)
         try w.store.update { $0.drainPause = Pause(reason: PairingFlow.resetSentPause, atMs: 1) }
@@ -69,7 +87,11 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertNil(w.state.drainPause)
 
         let other = world(entry: true)
-        try other.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
+        let base = other.owner.onShow
+        other.owner.onShow = { [unowned other] step in
+            base?(step)
+            if step == .ra4 { _ = try? other.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) } }
+        }
         let kept = sight(other, .ra7)
         _ = other.run()
         XCTAssertEqual(kept.value?.drainPause?.reason, "damaged")
@@ -739,8 +761,8 @@ final class PairingAdoptTests: XCTestCase {
         error.ring.dropOnFetch = { _ in true }
         check(error, error.run(), drainStop)
 
-        let skipped = world(entry: true)
-        try skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) }
+        let skipped = world(entry: true)   // a pause set after RA1, which stops on one (audit 1 item 2)
+        atRA8(skipped) { [unowned skipped] in _ = try? skipped.store.update { $0.drainPause = Pause(reason: "damaged", atMs: 1) } }
         check(skipped, skipped.run(), drainStop)
 
         let latched = world(entry: true)
