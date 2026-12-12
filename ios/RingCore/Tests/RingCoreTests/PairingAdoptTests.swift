@@ -147,6 +147,18 @@ final class PairingAdoptTests: XCTestCase {
         XCTAssertTrue(PairingFlow.takeOverCutOffText.hasPrefix("Nothing was sent to the ring."))
     }
 
+    /// Audit 1 item 6 (B-F5, mutant R32): RA5 stops when the app did not record the ring's identifier, after
+    /// the keyed probe and before the nonce request or any authentication block; RA6 commits nothing.
+    func testRA5StopsWhenTheAppDidNotRecordTheIdentifier() throws {
+        let w = world(entry: true)
+        w.appRecordsPeripheral = false
+        XCTAssertEqual(w.run(), .stopped(at: .ra5, reason: "This app did not record which Bluetooth device the ring is. Nothing more was sent to the ring. " + Self.warn))
+        XCTAssertEqual(w.ring.nonceRequests, 0)
+        XCTAssertEqual(wizardBlocks(w), 0)
+        XCTAssertEqual(w.wizard?.authOk, false)
+        XCTAssertEqual(w.state.rings[w.serial]?.cursorMs, 5_000_000, "RA6 committed nothing")
+    }
+
     /// Audit 1 item 5 (C-7): RA3 never tells the owner to delete "an older copy": only a second Ring Sync icon,
     /// never the app in use.
     func testRA3NamesOnlyASecondIconToDelete() {
