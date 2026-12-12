@@ -543,10 +543,11 @@ tail -3 ~/Library/Logs/cracked-oura-pull-backups.log
 Run the `tail` line again until its last line is `<date> <time> ok` with a time after your `kickstart`.
 
 If `launchctl` says `Could not find service "org.crackedoura.pull-backups"` and `tail` finds no log file,
-the Mac's pull was never set up (the doctor then shows `[not done] backup disk`). This is not a stop:
-write it down and go on, since B2's backup and the one B4's update.sh takes cover this run. Set the pull
-up after the run (setup.md 3.4, the doctor's next step for `backup disk`); until then skip the later
-"B3's pull again".
+the Mac's pull was never set up (the doctor may then show `[not done] backup disk`). This is not a stop:
+write it down and go on, since B2's backup and the one B4's update.sh takes cover this run. If you stop
+later (B4, D11 or [If it stops](#if-it-stops)), say that B3 found no pull: the restore needs the archive
+on the Mac, so you would first get the steps to copy it there. Set the pull up after the run (setup.md
+3.4, the doctor's next step for `backup disk`); until then skip the later "B3's pull again".
 
 **B4 [server]** Update, once (the server's follow-up has landed with this run's code):
 
@@ -590,8 +591,9 @@ find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
 ```
 
 It prints the script's path: `cd` into the part before `/ios/scripts/update-phone.sh`, in double quotes
-if the path holds a space. Then, with the iPhone connected by cable (or paired over the network),
-unlocked:
+if the path holds a space. If it prints nothing, allow Terminal's access prompt or raise the 6. If it
+prints more than one path, use the one you update the phone from. Then, with the iPhone connected by
+cable (or paired over the network), unlocked:
 
 ```sh
 ios/scripts/update-phone.sh; echo "exit $?"
@@ -703,9 +705,9 @@ grep -E 'armed a connect|connected: session started|session ended|connect failed
 order: `take-over from ra1`; `RA4 reads done; insufficient security seen: …` (send the true or false);
 `RA5 probe: keyed`; `RA6 passed; ring entry set to read from cursor 0`; `RA7 registered`; `RA8 session:
 ok`; `take-over finished`; then, later, `armed a connect`, `connected: session started` and `session
-ended: ok (…)`. A session that ends `ok (stopped below the top)`, with `own clock record missed: no anchor,
-stopped below the top` before it, is normal: the ring did not send back that session's own clock record
-(on the first ring 4 of 8 sessions). It is not a warning and not a stop. Keep both files for E4.
+ended: ok (…)`. A session that ends `ok (stopped below the top)`, with `own clock record missed: no
+anchor, stopped below the top` before it, is normal: the ring did not send back that session's own clock
+record (on the first ring 4 of 8 sessions). It is not a warning and not a stop. Keep both files for E4.
 
 **E4 [Mac] Read the first big drain.** RA8 read the ring again from the start of its memory: the largest
 drain this phone makes. Its lines show how many records the ring hands over per fetch, how fast, and in
