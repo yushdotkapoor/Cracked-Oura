@@ -75,7 +75,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         await waitUntil("A's session to run") { w.ok("RINGA").isHeld }
         w.links.cancel(serial: "RINGB")
         w.links.transport("RINGB").hold()
-        let r16 = Task { await w.session("RINGB").runSession(serial: "RINGB", fromPairing: true) }
+        let r16 = Task { await w.session("RINGB").runSession(serial: "RINGB", fromPairing: true, finishSoon: { false }) }
         await waitUntil("B's session to run") { w.links.transport("RINGB").isHeld }
         w.links.dropped("RINGA")
         w.coordinator.recheckArming()
@@ -396,7 +396,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         try w.addRing("RINGA", nextAttemptMs: W.start + W.hour, ok: false)
         _ = await w.gate.enterPairing()
         w.links.transport("RINGA").hold()
-        let r16 = Task { await w.session("RINGA").runSession(serial: "RINGA", fromPairing: true) }
+        let r16 = Task { await w.session("RINGA").runSession(serial: "RINGA", fromPairing: true, finishSoon: { false }) }
         await waitUntil("R16's session to run") { w.links.transport("RINGA").isHeld }
         w.links.raceConnect("RINGA")
         await waitUntil("the raced session to be skipped") { w.counters.sessionsSkipped == 1 }
@@ -528,12 +528,11 @@ final class BackgroundCoordinatorTests: XCTestCase {
         final class SealingSession: RingSession, @unchecked Sendable {
             let order: CallList, sink: BatchSink, id: String
             init(order: CallList, sink: BatchSink, id: String) { (self.order, self.sink, self.id) = (order, sink, id) }
-            func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+            func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome {
                 order.add("session")
                 sink.sealed(batchId: id)
                 return .ok
             }
-            func finishSoon() -> Bool { false }
         }
         let w = try W()
         try w.addRing("RINGA")
@@ -607,19 +606,20 @@ final class BackgroundCoordinatorTests: XCTestCase {
         coordinator.start()
         w.links.seen("RINGA")
         await waitUntil("the session to run") { session.isHeld }
+        XCTAssertFalse(session.finishAsked)
         await calls.expire()
         await calls.expire()
         XCTAssertEqual(order.all, ["begin 1", "end 1"])
-        XCTAssertEqual(session.finishAsked, 1)
+        XCTAssertTrue(session.finishAsked)
         XCTAssertEqual(w.log.lines.filter { $0.contains("expiry") }, ["[background] expiry: the session will finish at the next safe point"])
         session.release()
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin 1", "end 1", "retry RINGA"])
     }
 
-    /// WP-D2 review: an expiry after this task's session returned, here during the upload, asks no session to
-    /// finish (the ring's engine, shared with the wizard and other tasks, may run another one). The task is ended
-    /// once, and not again when the upload returns.
+    /// WP-D2 review: an expiry after this task's session returned, here during the upload, finds no session (the
+    /// ring's engine, shared with the wizard and other tasks, may run another one, which reads its own task's
+    /// expiry only). The task is ended once, and not again when the upload returns.
     func testAnExpiryAfterTheSessionAsksNoSessionToFinish() async throws {
         let w = try W()
         try w.addRing("RINGA")
@@ -637,11 +637,63 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.links.seen("RINGA")
         await waitUntil("the upload to run") { upload.isHeld }
         await calls.expire()
-        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1"], "no finishSoon")
+        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1"], "not asked at its start")
         XCTAssertEqual(w.log.lines.filter { $0.contains("expiry") }, ["[background] expiry: no session was running"])
         upload.release()
         await coordinator.idle()
         XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1"], "no second end")
+    }
+
+    /// WP-D2 review round 2: an expiry after the task began and before its session started (the engine's run
+    /// begins later, and used to clear an earlier ask at its start) is not lost: the session is asked from its start.
+    func testAnExpiryBeforeTheSessionStartsIsNotLost() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        let order = CallList()
+        let calls = await FakeTaskCalls(order: order)
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
+            sessions: { _ in OrderedSession(order: order) },
+            runTime: { onExpiry in
+                let end = await RunTime.begin(calls, onExpiry: onExpiry)
+                await calls.expire()   // begun, the session not started
+                return end
+            },
+            retryPending: { serial in order.add("retry \(serial)") }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(order.all, ["begin 1", "end 1", "session RINGA asked", "retry RINGA"])
+        XCTAssertEqual(w.log.lines.filter { $0.contains("expiry") }, ["[background] expiry: the session will finish at the next safe point"])
+    }
+
+    /// WP-D2 review round 2: a task's expiry reaches its own session only. Task 1 expires during its upload; task 2's
+    /// session, which starts after that, is not asked.
+    func testAnExpiryReachesOnlyItsOwnTasksSession() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        try w.addRing("RINGB")
+        let order = CallList()
+        let calls = await FakeTaskCalls(order: order)
+        let upload = HeldUpload()
+        let coordinator = BackgroundCoordinator(
+            state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
+            sessions: { _ in OrderedSession(order: order) },
+            runTime: { onExpiry in await RunTime.begin(calls, onExpiry: onExpiry) },
+            retryPending: { serial in order.add("retry \(serial)") },
+            upload: { if !order.all.contains("upload") { order.add("upload"); await upload.run() } }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        coordinator.start()
+        w.links.seen("RINGA")
+        await waitUntil("task 1's upload to run") { upload.isHeld }
+        await calls.expire()
+        w.links.seen("RINGB")
+        await waitUntil("task 2 to end") { order.all.contains("end 2") }
+        XCTAssertEqual(order.all, ["begin 1", "session RINGA", "retry RINGA", "upload", "end 1", "begin 2", "session RINGB",
+                                   "retry RINGB", "end 2"])
+        upload.release()
+        await coordinator.idle()
     }
 
     func testStartRegistersOneObserver() async throws {
@@ -737,15 +789,10 @@ final class OrderedSession: RingSession, @unchecked Sendable {
 
     init(order: CallList) { self.order = order }
 
-    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
-        order.add("session \(serial)")
+    /// Notes whether it was asked to finish when it started.
+    func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome {
+        order.add("session \(serial)" + (finishSoon() ? " asked" : ""))
         return outcome
-    }
-
-    /// True, as the ring's shared engine answers while another session of it runs.
-    func finishSoon() -> Bool {
-        order.add("finishSoon")
-        return true
     }
 }
 
@@ -757,10 +804,9 @@ final class HoldFirstSession: RingSession, @unchecked Sendable {
     private var held: CheckedContinuation<Void, Never>?
 
     var isHeld: Bool { lock.withLock { held != nil } }
-    private var asked = 0
-    var finishAsked: Int { lock.withLock { asked } }
-
-    func finishSoon() -> Bool { lock.withLock { asked += 1; return held != nil } }
+    private var finishSoon: (@Sendable () -> Bool)?
+    /// What the first call's `finishSoon` says now.
+    var finishAsked: Bool { lock.withLock { finishSoon }?() ?? false }
 
     func release() {
         let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
@@ -770,9 +816,10 @@ final class HoldFirstSession: RingSession, @unchecked Sendable {
         waiting?.resume()
     }
 
-    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+    func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome {
         let first: Bool = lock.withLock {
             calls += 1
+            if calls == 1 { self.finishSoon = finishSoon }
             return calls == 1
         }
         guard first else { return .skipped(.alreadyRunning) }

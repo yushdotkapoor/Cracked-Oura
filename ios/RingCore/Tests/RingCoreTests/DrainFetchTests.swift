@@ -397,15 +397,20 @@ final class DrainFetchTests: XCTestCase {
     }
 
     func testFFOnAnEmptyRingAtCursor0() {
-        let w = DrainWorld()
-        w.ring.emptyIsFF = true
-        w.ring.logsClock = { _ in false }
-        XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.ring.fetchStarts, [0])
-        XCTAssertEqual(w.lastEnd, .stoppedShort, "WP-D2 ruling R5: one ff from a ring with no marker is no top")
-        XCTAssertEqual(w.batches().count, 1)
-        XCTAssertTrue(w.batches()[0].isFinal)
-        XCTAssertNil(w.batches()[0].anchor)
+        // The second row (the review's mutant F1): a ring that learned ff at the top, with a re-read from 0 pending.
+        for (ffAtTop, replaying) in [(false, false), (true, true)] {
+            let w = DrainWorld()
+            w.ring.emptyIsFF = true
+            w.ring.logsClock = { _ in false }
+            w.setRing { $0.ffAtTop = ffAtTop; $0.replaying = replaying }
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.ring.fetchStarts, [0])
+            XCTAssertEqual(w.lastEnd, .stoppedShort, "WP-D2 ruling R5: one ff from a ring with no marker is no top")
+            XCTAssertEqual(w.ringState.replaying, replaying, "kept: R7 alone ends this clock-less ring stopped short")
+            XCTAssertEqual(w.batches().count, 1)
+            XCTAssertTrue(w.batches()[0].isFinal)
+            XCTAssertNil(w.batches()[0].anchor)
+        }
     }
 
     /// Found by the model test: a re-read after a rebase whose fetch at 0 is refused once (ff). C3-G2's

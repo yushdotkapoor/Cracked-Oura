@@ -1255,7 +1255,8 @@ final class DrainFarFutureTests: XCTestCase {
 
     /// The review's P3: an [M 7] ring (ff when no record lies more than 1 s above the start) whose buffer takes
     /// several fetches. Round 1 of WP-D rebased every session here and never learned the ff. Now: learned in
-    /// session 1, every session ends at FINAL with an anchor, a flat fetch count, and nothing lost.
+    /// session 1, every session ends at FINAL with an anchor, a flat fetch count, and nothing lost. Caught up only
+    /// where the ring logs the clock (WP-D2 ruling R7).
     func testAnM7RingWithABufferOfSeveralFetchesLearnsTheTop() {
         for per in [4096, 4] {
             for logs in [true, false] {
@@ -1270,7 +1271,7 @@ final class DrainFarFutureTests: XCTestCase {
                 XCTAssertEqual(runs.map(\.outcome), Array(repeating: .ok, count: 6), label)
                 XCTAssertTrue(runs[0].ffAtTop, label)
                 XCTAssertTrue(runs.allSatisfy { $0.anchor != nil }, "\(label): \(runs.map(\.anchor))")
-                XCTAssertEqual(runs.map(\.end), Array(repeating: .caughtUp, count: 6), label)
+                XCTAssertEqual(runs.map(\.end), Array(repeating: logs ? .caughtUp : .stoppedShort, count: 6), label)
                 // Flat: never more than the session before after the first, and equal from the third (the second
                 // also reads the own 0x42 records the first left within 1 s of its top; base WP-D does the same).
                 let fetches = runs.map(\.fetches)
@@ -1373,7 +1374,7 @@ final class DrainFarFutureTests: XCTestCase {
             ring.fetchMode = Self.storedFar(ring, bad, at: ring.store.count, repeatFetch: 2, [victim: 200 * 86_400_000])
             XCTAssertEqual(w.session(), .ok, "\(order)")
             XCTAssertEqual(w.log.count(containing: "stopping before a record only the repeat skipped"), 1, "\(order)")
-            XCTAssertEqual(w.lastEnd, .caughtUp, "the session reads on past the cut; \(order)")
+            XCTAssertEqual(w.lastEnd, .stoppedShort, "R7: a ring that logs no clock never ends caught up; \(order)")
             w.upload()
             for _ in 0 ..< 3 {
                 w.pass(Self.hour)

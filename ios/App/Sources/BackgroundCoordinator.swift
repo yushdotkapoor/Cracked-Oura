@@ -32,10 +32,10 @@ import RingCore
 
 /// One ring's sync session: the ring's `DrainEngine` in the app.
 public protocol RingSession: Sendable {
-    func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome
-    /// Asks the session that runs to end at its next safe point (WP-D2 rule E); false when none runs. No default:
-    /// a drift of DrainEngine's signature must not compile into one that asks nothing.
-    func finishSoon() -> Bool
+    /// `finishSoon` says true once the caller's background time ran out: this call's session then ends at its next
+    /// safe point (WP-D2 rule E). No default: a drift of DrainEngine's signature must not compile into a call that
+    /// asks nothing.
+    func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome
 }
 
 extension DrainEngine: RingSession {}
@@ -86,8 +86,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
     private let upload: @Sendable () async -> Void
-    /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links', the
-    /// engine's (`finishSoon`).
+    /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
     private let lock = NSLock()
     // All below is guarded by `lock`.
     private var inFlight: [String: Int] = [:]
@@ -97,8 +96,10 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                                          sessionsFailed: 0)
     private var tasks: [Int: Task<Void, Never>] = [:]
     private var nextTask = 0
-    /// The tasks whose `runSession` call has not returned: only theirs may be asked to finish on expiry.
+    /// The tasks whose `runSession` call has not returned (for the expiry's log line), and the tasks whose
+    /// background time ran out: each task's session reads only its own (WP-D2 review round 2).
     private var sessionTasks: Set<Int> = []
+    private var expiredTasks: Set<Int> = []
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
@@ -205,20 +206,28 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private func session(_ serial: String, task id: Int) async {
         let session = sessions(serial)
         // Rule E (WP-D2): on expiry the session ends at its next safe point, not mid-fetch with an error. Only this
-        // task's own session: the ring's engine is shared with the wizard and other tasks.
+        // task's own session, also when it has not started yet: the ring's engine is shared with the wizard and
+        // other tasks.
         let endRunTime = await runTime { [self] in
-            let running = lock.withLock { sessionTasks.contains(id) && session?.finishSoon() == true }
+            let running = lock.withLock {
+                expiredTasks.insert(id)
+                return sessionTasks.contains(id)
+            }
             log.note("background", running ? "expiry: the session will finish at the next safe point" : "expiry: no session was running")
         }
         await runOnce(serial, session, task: id)
         await upload()
         await endRunTime()
-        lock.withLock { tasks[id] = nil }
+        lock.withLock {
+            tasks[id] = nil
+            expiredTasks.remove(id)
+        }
     }
 
     private func runOnce(_ serial: String, _ session: RingSession?, task id: Int) async {
         if session == nil { log.note("background", "skipped: no drain engine for this ring") }
-        let outcome = await session?.runSession(serial: serial, fromPairing: false) ?? .skipped(.other)
+        let finishSoon: @Sendable () -> Bool = { [self] in lock.withLock { expiredTasks.contains(id) } }
+        let outcome = await session?.runSession(serial: serial, fromPairing: false, finishSoon: finishSoon) ?? .skipped(.other)
         let cancelled: Bool = lock.withLock {
             sessionTasks.remove(id)
             inFlight[serial, default: 1] -= 1

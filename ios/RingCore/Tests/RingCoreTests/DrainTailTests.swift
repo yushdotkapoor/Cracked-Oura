@@ -118,9 +118,9 @@ final class DrainTailTests: XCTestCase {
             w.ring.logsClock = { _ in false }
             w.ring.fetchMode = { _, _ in .slow(ms: 200) }
             let engine = w.engine, serial = w.serial
-            XCTAssertFalse(engine.finishSoon(), "no session runs; " + label)
+            let expired = ResultBox<Bool>()
             let outcome = ResultBox<(outcome: SessionOutcome, end: SessionEnd)>()
-            w.sim.spawn { outcome.set(await engine.runSessionEnded(serial: serial)) }
+            w.sim.spawn { outcome.set(await engine.runSessionEnded(serial: serial, finishSoon: { expired.value == true })) }
             let flush = "write " + hexString([0x28, 0x01, 0x00])
             func flushes() -> Int { w.ring.events.filter { $0 == flush }.count }
             w.sim.runUntil(ms: w.now + 5_000)
@@ -131,7 +131,7 @@ final class DrainTailTests: XCTestCase {
             }
             let fetchesAtAsk = w.ring.fetchStarts.count
             XCTAssertGreaterThan(fetchesAtAsk, 1, label)
-            XCTAssertTrue(engine.finishSoon(), label)
+            expired.set(true)
             w.sim.runUntil(ms: w.now + 3_600_000)
             XCTAssertEqual(outcome.value?.outcome, .ok, label)
             XCTAssertEqual(outcome.value?.end, .expiry, label)
@@ -159,14 +159,47 @@ final class DrainTailTests: XCTestCase {
         w.enterPairing()
         let engine = w.engine, serial = w.serial
         let outcome = ResultBox<SessionOutcome>()
-        w.sim.spawn { outcome.set(await engine.runSession(serial: serial, fromPairing: true)) }
-        w.sim.runUntil(ms: w.now + 2_000)
-        XCTAssertTrue(engine.finishSoon())
+        w.sim.spawn { outcome.set(await engine.runSession(serial: serial, fromPairing: true, finishSoon: { true })) }
         w.sim.runUntil(ms: w.now + 3_600_000)
         XCTAssertEqual(outcome.value, .ok)
         XCTAssertEqual(w.log.count(containing: "yield"), 0)
         w.noteSealed()
         XCTAssertEqual(w.sealedRecords().count, 41, "drained to the top")
+    }
+
+    /// WP-D2 review round 2: an expiry before the session starts is not lost (the engine used to clear an earlier ask
+    /// at its start): the session yields at its first yield point, before any fetch.
+    func testAnExpiryBeforeTheStartEndsTheSessionBeforeAnyFetch() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        let engine = w.engine, serial = w.serial
+        let outcome = ResultBox<(outcome: SessionOutcome, end: SessionEnd)>()
+        w.sim.spawn { outcome.set(await engine.runSessionEnded(serial: serial, finishSoon: { true })) }
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(outcome.value?.outcome, .ok)
+        XCTAssertEqual(outcome.value?.end, .expiry)
+        XCTAssertEqual(w.ring.fetchStarts, [])
+        XCTAssertEqual(w.log.count(containing: "drain: yield: the background time ran out"), 1)
+    }
+
+    /// An expiry reaches its own call's session only: a second caller's, refused while a session runs, does not end
+    /// the running one (the shared engine's old flag did).
+    func testAnExpiryReachesOnlyItsOwnCallsSession() {
+        let w = DrainWorld()
+        w.ring.add(40)
+        w.ring.perFetch = 8
+        w.ring.fetchMode = { _, _ in .slow(ms: 200) }
+        let engine = w.engine, serial = w.serial
+        let first = ResultBox<(outcome: SessionOutcome, end: SessionEnd)>()
+        let second = ResultBox<SessionOutcome>()
+        w.sim.spawn { first.set(await engine.runSessionEnded(serial: serial)) }
+        w.sim.runUntil(ms: w.now + 2_000)
+        w.sim.spawn { second.set(await engine.runSession(serial: serial, finishSoon: { true })) }
+        w.sim.runUntil(ms: w.now + 3_600_000)
+        XCTAssertEqual(second.value, .skipped(.alreadyRunning))
+        XCTAssertEqual(first.value?.outcome, .ok)
+        XCTAssertEqual(first.value?.end, .caughtUp)
+        XCTAssertEqual(w.log.count(containing: "yield"), 0)
     }
 
     // MARK: Audit drain-3, drain-5, drain-6
@@ -382,6 +415,8 @@ final class DrainTailTests: XCTestCase {
         w.pass(hour)
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(w.lastEnd, .stoppedShort, "its own 0x42 lies below the cursor too")
+        XCTAssertEqual(w.log.count(containing: "own clock record missed: no anchor, stopped below the top"), 2,
+                       "R3b' with nothing accepted (the review's mutant G1; R7 alone gives the end)")
         XCTAssertEqual(w.batches().compactMap(\.anchor).count, anchors)
         w.upload()
         XCTAssertEqual(newBoot.filter { w.serverUids[$0.uid] == nil }.count, 4, "not read an hour later")
@@ -517,8 +552,178 @@ final class DrainTailTests: XCTestCase {
         XCTAssertEqual(ring.fetchStarts.count - before, 1, "no repeat")
         let fetch = fetchLines(w).last!
         XCTAssertTrue(fetch.contains("records 3, new 0, far ahead 0,"), fetch)
-        XCTAssertEqual(w.lastEnd, .caughtUp)
+        XCTAssertEqual(w.lastEnd, .stoppedShort, "R7: the ring logs no clock")
         w.upload()
         XCTAssertEqual(w.neverUploaded.map(\.uid), [s.uid])
+    }
+
+    // MARK: Review round 2: rulings R2b, R5b and R7, and R4a's left-out set
+
+    /// R4a's left-out set holds records, not ring_ms values (the review's mutant K2). In sorted order every fetch ends
+    /// with a record stored 200 days ahead, left out after the first repeat. The fourth and fifth fetches deliver in
+    /// its place a twin with its tag and ring_ms and another body: a skip of something new, so repeated.
+    func testASkipAtALeftOutRingMsWithAnotherBodyIsRepeated() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.order = .sorted
+        ring.add(10)
+        ring.tailPerFlush = 4
+        let far = ring.addStored(ringMs: ring.store.last!.ringMs + 200 * day)
+        let twin = SimRing.Stored(ringMs: far.ringMs, tag: far.tag, uid: 0x7fff_0000,
+                                  body: [0xdd] + littleEndianBytes(UInt64(0x7fff_0000), count: 4))
+        ring.fetchMode = { [self] k, start in
+            guard k == 4 || k == 5 else { return .normal }
+            return answer(ring, ring.selected(from: start).map { $0.uid == far.uid ? twin : $0 })
+        }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "fetching again"), 2, "the far record at the first fetch, its twin at the fourth")
+        XCTAssertEqual(ring.fetchStarts.count, 8, "the read and its repeat, a tail fetch, the twin and its repeat, three tail fetches")
+        XCTAssertEqual(w.lastEnd, .caughtUp)
+    }
+
+    /// A ring that logs no clock and answers ff when empty, read once, then `ff_at_top` and `fetch_back_ms` 1000
+    /// (and `replaying` if asked) set and 30 records written an hour later: the review's A3 and A4.
+    private func ffAtTopRing(replaying: Bool) -> DrainWorld {
+        let w = DrainWorld()
+        w.ring.logsClock = { _ in false }
+        w.ring.emptyIsFF = true
+        w.ring.add(50)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        w.setRing { $0.fetchBackMs = 1000; $0.ffAtTop = true; $0.replaying = replaying }
+        w.ring.add(30)
+        w.pass(hour)
+        return w
+    }
+
+    /// Ruling R2b (the review's A4): on the [M 7] row an ff whose `bytes_left` is above 0 is no top, as R2 rules for
+    /// 00: stopped short and `replaying` kept (R7 alone would end it stopped short; `replaying` shows R2b). The next
+    /// session reads on.
+    func testAnFFThatSaysBytesAreLeftIsNoTop() {
+        let w = ffAtTopRing(replaying: true)
+        let first = w.ring.fetchStarts.count
+        let ff: [UInt8] = [0x2f, 0x0a, 0x42, 0, 0, 100, 0x00, 0x10, 0, 0, 0x00, 0xff]   // ff, n 0, bytes_left 4096
+        w.ring.fetchMode = { k, _ in k == first + 1 ? .notifications([ff]) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts.count - first, 1)
+        XCTAssertTrue(fetchLines(w).last!.contains("back 1000, result ff, n 0, left 4096,"), fetchLines(w).last!)
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        XCTAssertTrue(w.ringState.replaying)
+        w.upload()
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Ruling R7 (the review's A3): one spurious ff at the session's first fetch, on a ring that learned ff at the
+    /// top. The [M 7] row takes it for the top; with no own 0x42 delivered the session is not caught up with 30
+    /// records unread. The next session reads them.
+    func testASpuriousFFAtTheFirstFetchIsNotCaughtUp() {
+        let w = ffAtTopRing(replaying: false)
+        let first = w.ring.fetchStarts.count
+        w.ring.fetchMode = { k, _ in k == first + 1 ? .ff : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts.count - first, 1)
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.count, 30)
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Ruling R5b (the review's A1): an empty 00 at cursor 0 with no marker, the ring holding records, is no top, as
+    /// R5 rules for ff: stopped short, and a pending re-read from 0 keeps `replaying`. The next session reads it all.
+    func testAnEmpty00AtCursor0WithNoMarkerIsNoTop() {
+        let w = DrainWorld()
+        w.ring.add(50)
+        w.setRing { $0.replaying = true }
+        w.ring.fetchMode = { k, _ in k == 1 ? .result(0x00) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.fetchStarts, [0])
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        XCTAssertTrue(w.ringState.replaying)
+        w.upload()
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Ruling R5b (the review's A2): the marker lost, and the rebase's re-read from 0 answered by an empty 00 on a
+    /// ring that logs no clock: stopped short with `replaying` kept, not caught up with 30 records unread.
+    func testARebaseReReadAnsweredByAnEmpty00IsNoTop() {
+        let w = DrainWorld()
+        let ring = w.ring
+        ring.logsClock = { _ in false }
+        ring.add(50)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        ring.add(30)
+        w.pass(hour)
+        let first = ring.fetchStarts.count
+        ring.fetchMode = { k, _ in (first + 1 ... first + 4).contains(k) ? .result(0x00) : .normal }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.log.count(containing: "rebase: marker lost"), 1)
+        XCTAssertEqual(ring.fetchStarts.count - first, 4, "back 0, 100 and 1000, then the re-read from 0")
+        XCTAssertEqual(ring.fetchStarts.last, 0)
+        XCTAssertEqual(w.lastEnd, .stoppedShort)
+        XCTAssertTrue(w.ringState.replaying)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.count, 30)
+        w.pass(hour)
+        XCTAssertEqual(w.session(), .ok)
+        w.upload()
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
+    }
+
+    /// Ruling R7 (the review's P7 on a ring that logs no clock): a counter restart after a rule T session, then
+    /// sessions an hour apart. Nothing shows such a ring the restart, so no session ends caught up, the new boot
+    /// unread or not.
+    func testARingThatLogsNoClockNeverEndsCaughtUp() {
+        for order in [SimRing.Order.filter, .sorted, .storageOrder] {
+            let w = DrainWorld()
+            let ring = w.ring
+            ring.order = order
+            ring.logsClock = { _ in false }
+            ring.add(20)
+            ring.tailPerFlush = 4
+            XCTAssertEqual(w.session(), .ok, "\(order)")
+            var ends = [w.lastEnd]
+            w.upload()
+            ring.tailPerFlush = 0
+            w.pass(hour)
+            ring.reboot()
+            ring.add(3)
+            for k in 0 ..< 9 {
+                if k > 0 {
+                    w.pass(hour)
+                    ring.add(2)
+                }
+                XCTAssertEqual(w.session(), .ok, "\(order) s\(k)")
+                ends.append(w.lastEnd)
+                w.upload()
+            }
+            XCTAssertEqual(ends, Array(repeating: .stoppedShort, count: 10), "\(order)")
+        }
+    }
+
+    /// Ruling R7's other side: a ring that logs the clock ends caught up at the top, its own 0x42 delivered, also when
+    /// that is the only new record.
+    func testARingThatLogsTheClockEndsCaughtUpAtTheTop() {
+        let w = DrainWorld()
+        w.ring.add(10)
+        var ends: [SessionEnd?] = []
+        for n in 0 ..< 3 {
+            if n > 0 { w.pass(hour) }
+            if n == 1 { w.ring.add(3) }
+            XCTAssertEqual(w.session(), .ok)
+            ends.append(w.lastEnd)
+            w.upload()
+        }
+        XCTAssertEqual(ends, [.caughtUp, .caughtUp, .caughtUp])
+        XCTAssertEqual(w.neverUploaded.map(\.uid), [])
     }
 }

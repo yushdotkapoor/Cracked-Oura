@@ -79,8 +79,6 @@ public final class DrainEngine: @unchecked Sendable {
     let sender: CommandSender
     private let lock = NSLock()
     private var running = false
-    /// Set by `finishSoon()` while a session runs; the next session clears it.
-    private var finishAsked = false
     private var hookAfterGateDecision: (@Sendable () async -> Void)?
     /// Every command of a session is sent outside the wizard (amendment 14 G-6).
     private let context = SendContext(inPairing: false, wizard: nil)
@@ -97,27 +95,23 @@ public final class DrainEngine: @unchecked Sendable {
         set { lock.withLock { hookAfterGateDecision = newValue } }
     }
 
-    /// The background task's expiry (WP-D2 ruling 2): the running session, unless `fromPairing`, ends at its next
-    /// yield point as for a waiting wizard; the fetch in flight is still sealed. False when no session runs.
-    public func finishSoon() -> Bool {
-        lock.withLock {
-            if running { finishAsked = true }
-            return running
-        }
-    }
-
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
     /// runs while the wizard holds the gate. Sessions of one ring are exclusive (`SessionGate`), and this
     /// engine runs one at a time: a call while one runs returns `.skipped(.alreadyRunning)` without touching
-    /// the transport.
-    public func runSession(serial: String, fromPairing: Bool = false) async -> SessionOutcome {
-        await runSessionEnded(serial: serial, fromPairing: fromPairing).outcome
+    /// the transport. `finishSoon` is the caller's background time running out (WP-D2 ruling 2): once it says true,
+    /// the session, unless `fromPairing`, ends at its next yield point as for a waiting wizard; the fetch in flight
+    /// is still sealed. Asked of this call's session only, so an expiry before it starts is not lost and one never
+    /// reaches another caller's session on this shared engine.
+    public func runSession(serial: String, fromPairing: Bool = false,
+                           finishSoon: @escaping @Sendable () -> Bool = { false }) async -> SessionOutcome {
+        await runSessionEnded(serial: serial, fromPairing: fromPairing, finishSoon: finishSoon).outcome
     }
 
     /// `runSession`, and how the session ended (WP-D2).
-    public func runSessionEnded(serial: String, fromPairing: Bool = false) async -> (outcome: SessionOutcome, end: SessionEnd) {
+    public func runSessionEnded(serial: String, fromPairing: Bool = false, finishSoon: @escaping @Sendable () -> Bool = { false })
+        async -> (outcome: SessionOutcome, end: SessionEnd) {
         var okEnd = SessionEnd.caughtUp
-        let outcome = await run(serial: serial, fromPairing: fromPairing, okEnd: &okEnd)
+        let outcome = await run(serial: serial, fromPairing: fromPairing, finishSoon: finishSoon, okEnd: &okEnd)
         switch outcome {
         case .ok: return (outcome, okEnd)
         case .skipped: return (outcome, .skipped)
@@ -126,7 +120,8 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
-    private func run(serial: String, fromPairing: Bool, okEnd: inout SessionEnd) async -> SessionOutcome {
+    private func run(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool,
+                     okEnd: inout SessionEnd) async -> SessionOutcome {
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
         let decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
@@ -150,7 +145,6 @@ public final class DrainEngine: @unchecked Sendable {
         let free: Bool = lock.withLock {
             if running { return false }
             running = true
-            finishAsked = false
             return true
         }
         guard free else {
@@ -185,7 +179,8 @@ public final class DrainEngine: @unchecked Sendable {
             let zone = deps.zone.current()
             let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
             guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
-            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing)
+            let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing,
+                                  finishSoon: finishSoon)
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -236,6 +231,7 @@ public final class DrainEngine: @unchecked Sendable {
         let key: [UInt8]
         let id: String
         let fromPairing: Bool
+        let finishSoon: @Sendable () -> Bool
         /// The latest committed state of the ring, refreshed after every persist and before every decision
         /// that reads it, so that a concurrent upload result is never undone.
         var ring: RingState
@@ -261,8 +257,6 @@ public final class DrainEngine: @unchecked Sendable {
         var flushes = 0
         /// The yield was the background task's expiry, not a waiting wizard (for the FINAL line).
         var expired = false
-        /// FRESH found this session's own 0x42 missing on a ring that logs the clock (rulings R3, R3b').
-        var ownClockNotSeen = false
         /// How FINAL ended the session.
         var end = SessionEnd.caughtUp
         var firstFetchStart: UInt64?
@@ -288,11 +282,13 @@ public final class DrainEngine: @unchecked Sendable {
         var fetchNew = 0
         var confirmation = "none"
 
-        init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool) {
+        init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool,
+             finishSoon: @escaping @Sendable () -> Bool) {
             self.serial = serial
             self.key = key
             self.id = id
             self.fromPairing = fromPairing
+            self.finishSoon = finishSoon
             self.ring = ring
             replayed = ring.replaying
             fetchBackMs = ring.fetchBackMs
@@ -346,10 +342,10 @@ public final class DrainEngine: @unchecked Sendable {
     /// takes FINAL instead and its action is not performed: no REBASE, no cursor reset, no back-off step. The
     /// one exception, the ACCEPT row "new is not empty", seals first. So no fetch is sent after the call
     /// beyond the one already in flight. Each such row asks this before its action; nil: the row goes on.
-    /// `finishSoon()` yields the same way (WP-D2 ruling 2).
+    /// `finishSoon` saying true yields the same way (WP-D2 ruling 2).
     private func yieldPoint(_ s: Session) -> Next? {
         guard !s.fromPairing else { return nil }
-        if lock.withLock({ finishAsked }) {
+        if s.finishSoon() {
             s.expired = true
             deps.log.note("drain", "yield: the background time ran out")
             return .final(.yield)
@@ -763,9 +759,10 @@ public final class DrainEngine: @unchecked Sendable {
         let marker = s.ring.marker
         let result = summary.result
         if result == 0x00, marker == nil {
+            // Never the top (WP-D2 ruling R5b): one empty 00 from a ring with no marker may be a fault, as R5's ff.
             let kept = Array(records.prefix(keep))
             return accept(s, new: kept.filter { !s.accepted.contains(RecordKey($0)) }, fetched: kept,
-                          markerFound: false, reachedTop: records.isEmpty, skipped: !parse.skipped.isEmpty, cut: cut,
+                          markerFound: false, reachedTop: false, skipped: !parse.skipped.isEmpty, cut: cut,
                           summary: summary, start: start, summaryAtMs: summaryAtMs)
         }
         if result == 0x00, let marker, let position = position(of: marker, in: records) {
@@ -813,7 +810,7 @@ public final class DrainEngine: @unchecked Sendable {
                 }
                 // [M 7]: the ring answers ff at the top of its buffer.
                 if let end = persist(s, { $0.ffAtTop = true }) { return end }
-                s.freshAfterEmpty = true
+                s.freshAfterEmpty = summary.bytesLeft == 0   // R2b: a capped ff is not the top
                 return .fresh
             }
             if !s.rebaseUsed {
@@ -1053,7 +1050,6 @@ public final class DrainEngine: @unchecked Sendable {
     /// ring_ms) and not caught up; `replaying` clears as before, at a fetch at the top. A ring that logged its clock
     /// once and never again stays here for good: no ring reset trusts it (fails safe).
     private func ownClockNotSeen(_ s: Session) -> Next {
-        s.ownClockNotSeen = true
         s.lastAccepted = nil
         deps.log.note("drain", "own clock record missed: no anchor, stopped below the top")
         return .final(.normal)
@@ -1080,7 +1076,7 @@ public final class DrainEngine: @unchecked Sendable {
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
         s.end = entered == .passLimit ? .passLimit : entered == .yield ? (s.expired ? .expiry : .yield)
-            : s.freshAfterEmpty && !s.ownClockNotSeen ? .caughtUp : .stoppedShort
+            : s.freshAfterEmpty && s.ownClockSeen ? .caughtUp : .stoppedShort   // R7: no own 0x42, no top to trust
         do {
             try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }

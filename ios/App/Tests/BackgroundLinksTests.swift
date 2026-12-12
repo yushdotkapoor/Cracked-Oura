@@ -17,15 +17,13 @@ final class BackgroundLinksTests: XCTestCase {
         let links: BLERingLinks
         init(links: BLERingLinks) { self.links = links }
 
-        func runSession(serial: String, fromPairing: Bool) async -> SessionOutcome {
+        func runSession(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool) async -> SessionOutcome {
             let peripheral = serial == "RINGA" ? BackgroundLinksTests.ringA : BackgroundLinksTests.ringB
             let transport = links.transport(serial: serial, peripheralId: peripheral)
             do { try await transport.connect() } catch { return .error(reason: "connect") }
             await transport.disconnect()
             return .ok
         }
-
-        func finishSoon() -> Bool { false }
     }
 
     private struct Setup {

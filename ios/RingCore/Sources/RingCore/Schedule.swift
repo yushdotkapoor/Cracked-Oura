@@ -16,10 +16,12 @@ public enum SessionOutcome: Equatable, Sendable {
 
 /// How a session ended (WP-D2; the recovery design's CR4 check reads it): `DrainEngine.runSessionEnded`.
 public enum SessionEnd: Equatable, Sendable {
-    /// `ok` at the top of the ring's buffer: rule T closed the session, or a fetch at the top had nothing new.
+    /// `ok` at the top of the ring's buffer: rule T closed the session, or a fetch at the top had nothing new; and
+    /// this session's own clock record (0x42) was delivered (WP-D2 ruling R7), so a ring that never logs the clock
+    /// never ends caught up.
     case caughtUp
-    /// `ok` below the top: a fetch was cut before a record to read again, or an ACCEPT was rolled back; the next
-    /// session reads on.
+    /// `ok` below the top: a fetch was cut before a record to read again, or an ACCEPT was rolled back; or at a
+    /// top this session's own clock record did not vouch for (R7). The next session reads on.
     case stoppedShort
     /// `ok` at the 200-pass limit.
     case passLimit
