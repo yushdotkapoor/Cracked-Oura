@@ -490,7 +490,8 @@ ring's serial, on the phone.
 
 **Never, during this run:** tap Forget This Device; reset the ring; give the Oura app Bluetooth access;
 delete or reinstall Ring Sync; force-quit Ring Sync; run `cli ring mark-reset`, `allow-reset`, `set-key`
-or `end-ownership`. If a page or a step asks for anything this run does not name, stop and ask.
+or `end-ownership`; install an older build of Ring Sync while a take-over is open. If a page or a step
+asks for anything this run does not name, stop and ask.
 
 ### Part A. Before you start (the day before is fine)
 
@@ -508,7 +509,7 @@ it); the Mac with the iPhone's cable; about one hour; no other Oura ring in the 
 ### Part B. Update the server first
 
 The server must run the take-over's server side before the phone does: an older server answers the
-phone's key check with `bad_body`, and the take-over stops there.
+phone's key check with `bad_body`, and the take-over closes there.
 
 **B1 [server]** The state before:
 
@@ -578,7 +579,7 @@ Until the phone is updated, the old app keeps syncing as before.
 ```sh
 cd ~/Oura
 ios/scripts/update-phone.sh; echo "exit $?"
-git merge-base --is-ancestor 6151ed8 HEAD && echo "the Mac built the take-over"
+git merge-base --is-ancestor 177a009 HEAD && echo "the Mac built the take-over"
 ```
 
 **Must see:** `exit 0` and `the Mac built the take-over`. If it stops at `Type yes to go on:`, this is its
@@ -709,7 +710,8 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 |---|---|
 | "Your server does not know this serial. …" | Tap **Change the serial**, type it again from A1, **Take over**. The same again: stop and ask |
 | "Ring sync is paused (see the Status tab). …" | Stop and ask (D1 found no pause) |
-| "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry**. A `bad_body` at RA2 means the server does not run the take-over yet: B4 and B5 |
+| "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry** |
+| "Your server is older than this app. …" (RA2) | The take-over is closed and the ring syncs as before. Stop and ask (B5 said the server runs the take-over) |
 | "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |
 | "Your server holds no copy of this ring's key…" | Stop and ask (B1 said 2 of 2) |
 | two fingerprints, or "Your server holds another key than this one." | **Cancel** if asked for a key, **Abandon this pairing**, stop and ask |
