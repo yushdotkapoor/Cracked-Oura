@@ -579,7 +579,7 @@ Until the phone is updated, the old app keeps syncing as before.
 ```sh
 cd ~/Oura
 ios/scripts/update-phone.sh; echo "exit $?"
-git merge-base --is-ancestor 177a009 HEAD && echo "the Mac built the take-over"
+git merge-base --is-ancestor 9db54bc HEAD && echo "the Mac built the take-over"
 ```
 
 **Must see:** `exit 0` and `the Mac built the take-over`. If it stops at `Type yes to go on:`, this is its
