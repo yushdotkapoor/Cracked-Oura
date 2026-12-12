@@ -575,10 +575,19 @@ Until the phone is updated, the old app keeps syncing as before.
 
 ### Part C. Update the phone
 
-**C1 [Mac]** The iPhone connected by cable (or paired over the network), unlocked:
+**C1 [Mac]** Run this in your Mac's checkout of the repo: the folder that holds
+`ios/scripts/update-phone.sh`. That is not `~/Oura` (the server's path) unless you cloned it there. To
+find it:
 
 ```sh
-cd ~/Oura
+find ~ -maxdepth 6 -path '*ios/scripts/update-phone.sh' 2>/dev/null
+```
+
+It prints the script's path: `cd` into the part before `/ios/scripts/update-phone.sh`, in double quotes
+if the path holds a space. Then, with the iPhone connected by cable (or paired over the network),
+unlocked:
+
+```sh
 ios/scripts/update-phone.sh; echo "exit $?"
 git merge-base --is-ancestor 77c9dc9 HEAD && echo "the Mac built the take-over"
 ```
