@@ -699,6 +699,25 @@ def test_status_shows_the_permission_the_record_and_a_pending_key(t):
     assert "Ring reset reported by `cli ring mark-reset` at" in t.cli("status").out
 
 
+def test_status_says_when_the_permission_has_passed_and_when_it_has_expired(t):
+    """N3: past its 30 minutes the permission still takes a report for 24 h from issue; after that it has expired."""
+    from backend.src import cli
+    allow(t, "old", "new")
+    what = f"for old until {cli._when(NOW + 30 * MIN)}, then set up again on new"
+    for at, line in ((NOW + 30 * MIN - 1, what),
+                     (NOW + 30 * MIN, f"{what}; that time has passed, but a reset made by then can be reported until "
+                                      f"{cli._when(NOW + DAY)}"),
+                     (NOW + DAY - 1, f"{what}; that time has passed, but a reset made by then can be reported until "
+                                     f"{cli._when(NOW + DAY)}"),
+                     (NOW + DAY, f"expired, unused (it was {what})")):
+        t.clock.now = at
+        lines = [x for x in t.cli("status").out.splitlines() if x.startswith("  reset allowed ")]
+        assert lines == [f"  reset allowed   {line}"], at - NOW
+    assert_error(put_reset(t.old), 409, "reset_not_allowed")  # what the status calls expired, the server refuses
+    t.clock.now = NOW + DAY - 1
+    assert put_reset(t.old).status_code == 204  # and a moment earlier it took the report
+
+
 def test_the_ring_object_is_the_same_for_every_caller(t):
     pending(t)
     allow_conn = (REAL, t.old_id, t.new_id, NOW)

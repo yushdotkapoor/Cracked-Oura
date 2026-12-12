@@ -1082,7 +1082,7 @@ def _ring_warnings(ring: Dict[str, Any]) -> List[str]:
     return warnings
 
 
-def _ring_lines(ring: Dict[str, Any]) -> List[str]:
+def _ring_lines(ring: Dict[str, Any], now_ms: int) -> List[str]:
     decode, key = ring.get("decode") or {}, ring.get("key") or {}
     lines = [f"Ring {ring['serial']}: {_STATE_TEXT.get(ring.get('state'), ring.get('state'))}",
              f"  hardware        {ring.get('hardware_id') or '-'}, firmware {ring.get('firmware') or '-'}",
@@ -1117,12 +1117,12 @@ def _ring_lines(ring: Dict[str, Any]) -> List[str]:
         lines.append("  key             unknown (key file unreadable)")
     else:
         lines.append("  key             none stored on this server")
-    lines += _reset_lines(ring)
+    lines += _reset_lines(ring, now_ms)
     lines += [f"  Warning: {warning}" for warning in _ring_warnings(ring)]
     return lines
 
 
-def _reset_lines(ring: Dict[str, Any]) -> List[str]:
+def _reset_lines(ring: Dict[str, Any], now_ms: int) -> List[str]:
     """Amendment 29 sections 7.1 and 8.6: the reset permission, the reset record and a pending key, when there are."""
     lines = []
     pending = (ring.get("key") or {}).get("pending")
@@ -1136,8 +1136,15 @@ def _reset_lines(ring: Dict[str, Any]) -> List[str]:
                      f"to be set up again on {ring.get('repair_device')}; not yet confirmed by a new pairing.")
     until = ring.get("reset_allowed_until_ms")
     if until is not None:
-        lines.append(f"  reset allowed   for {ring.get('reset_allowed_device')} until {_when(until)}, "
-                     f"then set up again on {ring.get('reset_allowed_to_device')}")
+        from backend.src.ring import store
+        report_until = until - store.RESET_ALLOWED_MS + store.RESET_REPORT_MS  # as service.report_reset checks it
+        what = (f"for {ring.get('reset_allowed_device')} until {_when(until)}, "
+                f"then set up again on {ring.get('reset_allowed_to_device')}")
+        if now_ms >= report_until:
+            what = f"expired, unused (it was {what})"
+        elif now_ms >= until:
+            what += f"; that time has passed, but a reset made by then can be reported until {_when(report_until)}"
+        lines.append(f"  reset allowed   {what}")
     return lines
 
 
@@ -1149,7 +1156,7 @@ def _status_lines(status: Dict[str, Any]) -> List[str]:
     if not rings:
         lines.append("Rings:           none authorised (`cli ring authorise <serial>` adds one)")
     for ring in rings:
-        lines += [""] + _ring_lines(ring)
+        lines += [""] + _ring_lines(ring, now_ms)
     retry = _import_retry_lines(status.get("import_retry"), now_ms)
     if retry:
         lines += [""] + retry
