@@ -511,19 +511,17 @@ it); the Mac with the iPhone's cable; about one hour; no other Oura ring in the 
 The server must run the take-over's server side before the phone does: an older server answers the
 phone's key check with `bad_body`, and the take-over closes there.
 
-**B1 [server]** The state before:
+**B1 [server]** The code the server runs now:
 
 ```sh
 cd ~/Oura
-deploy/doctor.sh
-backend/venv/bin/python -m backend.src.cli ring status
+git log -1 --oneline refs/cracked-oura/deployed
 ```
 
-**Must see:** from the doctor, a line starting `[done] ring <SERIAL>: registered; key: 2 of 2 copies
-confirmed, proven on the ring`; from the status, `Ring <SERIAL>: registered` and a key line
-`key             fingerprint …; 2 of 2 copies confirmed (offline copy confirmed); proven on the ring`.
-Note its `records`, `last upload` and `newest reading` lines. Send both outputs back with the serial
-replaced by `<SERIAL>`.
+Send the line back (an error here means update.sh never ran on this server: send that). Do not run
+`deploy/doctor.sh` or `cli ring status` yet: before the service has restarted on the new code (B4), they
+may fail to read its database (`Error: The database could not be used …`). B5 checks the server after the
+update and is the state before the take-over; the phone's is A1.
 
 **B2 [server]** A backup before anything changes. `update.sh` takes its own too; this one is the copy the
 Mac pulls before the restart:
@@ -566,9 +564,12 @@ deploy/doctor.sh
 
 **Must see:** `the server runs the take-over`; a line with `Schema v1 (was 1): 0 table(s), 6 column(s)` if
 this restart was the first on the take-over's code (if update.sh said nothing was new, no line is fine);
-`Ring <SERIAL>: registered` and the same key line, with its fingerprint, as in B1; from the doctor, the
-same `[done] ring …` and `[done] last upload …` lines as in B1. Anything else, or a new `[not done]`
-line: stop and send it. Update the phone only after this.
+from the status, `Ring <SERIAL>: registered` and a key line
+`key             fingerprint …; 2 of 2 copies confirmed (offline copy confirmed); proven on the ring`;
+from the doctor, a line starting `[done] ring <SERIAL>: registered; key: 2 of 2 copies confirmed, proven
+on the ring` and a line `[done] last upload <SERIAL>: …`. Note the status's `records`, `last upload` and
+`newest reading` lines. Send both outputs back with the serial replaced by `<SERIAL>`. Anything else, or
+a `[not done]` line about the ring or its last upload: stop and send it. Update the phone only after this.
 
 Until the phone is updated, the old app keeps syncing as before.
 
@@ -644,8 +645,8 @@ journalctl --user -u cracked-oura --since "-3 hours" | grep -c "was checked by d
 deploy/backup-data.sh; echo "exit $?"
 ```
 
-**Must see:** the same `Ring <SERIAL>: registered`, `start` and key line as in B1 (the take-over changes
-none of them); `last upload` at about the D9 time; `records … stored` the same as in B1 or higher (the
+**Must see:** the same `Ring <SERIAL>: registered`, `start` and key line as in B5 (the take-over changes
+none of them); `last upload` at about the D9 time; `records … stored` the same as in B5 or higher (the
 re-read adds no duplicate); the count `1` or more (the server logged RA2's key check);
 `backup-data: wrote …` and `exit 0`. Then B3's pull again.
 
@@ -713,7 +714,7 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry** |
 | "Your server is older than this app. …" (RA2) | The take-over is closed and the ring syncs as before. Stop and ask (B5 said the server runs the take-over) |
 | "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |
-| "Your server holds no copy of this ring's key…" | Stop and ask (B1 said 2 of 2) |
+| "Your server holds no copy of this ring's key…" | Stop and ask (B5 said 2 of 2) |
 | two fingerprints, or "Your server holds another key than this one." | **Cancel** if asked for a key, **Abandon this pairing**, stop and ask |
 | "Nothing was sent to the ring. If another phone of yours still syncs this ring, …" (you tapped Not done) | Do D1 again, **Retry** |
 | "The ring did not answer at the address this phone knows…" | Ring on its charger next to the phone, **Retry** (the phone then searches for it) |
