@@ -556,7 +556,7 @@ deploy/update.sh; echo "exit $?"
 
 ```sh
 cd ~/Oura
-git merge-base --is-ancestor b582717 refs/cracked-oura/deployed && echo "the server runs the take-over"
+git merge-base --is-ancestor 10c93aa refs/cracked-oura/deployed && echo "the server runs the take-over"
 journalctl --user -u cracked-oura --since "-2 hours" | grep "Migrations"
 backend/venv/bin/python -m backend.src.cli ring status
 deploy/doctor.sh
