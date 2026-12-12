@@ -1,6 +1,7 @@
--- Device rows M 6, M 8, M 10 and M 24 from the server's raw store (docs/dev/ring-device-tests.md, "The device
--- measurements"). Adapted from the pre-reset audit's m-rows.sql (critic fu-server-m-row-queries). Every statement
--- only reads. Run it from the checkout with the database opened read-only:
+-- Device rows M 6, M 8, M 10 and M 24, and the live tail's tags, from the server's raw store
+-- (docs/dev/ring-device-tests.md, "The device measurements"). Adapted from the pre-reset audit's m-rows.sql
+-- (critic fu-server-m-row-queries). Every statement only reads. Run it from the checkout with the database
+-- opened read-only:
 --
 --   sqlite3 -readonly -header -column "$DATA/oura_database.db" < docs/dev/ring-m-rows.sql > ~/m-rows-$(date +%F-%H%M).txt
 --
@@ -181,6 +182,24 @@ SELECT date(b.received_at_ms / 1000, 'unixepoch') AS day, printf('%02x', r.tag) 
 FROM ring_record r JOIN ring_upload_batch b ON b.id = r.batch_pk
 WHERE r.tag IN (0x42, 0x85) GROUP BY day, r.tag ORDER BY day, r.tag;
 
+-- M 10: the 0x42 records whose seconds (body[0..3], little-endian) are no session's clock_set.unix_s. unix_ms is
+-- those seconds and offset_ms = unix_ms - ring_ms, as in Q8c: an offset_ms near Q8c's at that time is the ring's
+-- own clock record with other seconds than the phone sent (which the app's exact match misses). unix_ms is null
+-- for a body shorter than 4 bytes.
+.print '== Q10c 0x42 records that match no clock_set (M 10)'
+WITH d AS (
+  SELECT x.batch_pk, x.ring_ms,
+         CASE WHEN length(x.h) = 8 THEN  -- each hex digit times its weight in the little-endian u32
+           (SELECT SUM((instr('0123456789ABCDEF', substr(x.h, column1, 1)) - 1) * column2)
+            FROM (VALUES (1, 16), (2, 1), (3, 4096), (4, 256), (5, 1048576), (6, 65536), (7, 268435456),
+                         (8, 16777216))) END AS unix_s
+  FROM (SELECT batch_pk, ring_ms, hex(substr(body, 1, 4)) AS h FROM ring_record WHERE tag = 0x42) x)
+SELECT d.batch_pk AS batch, d.ring_ms, d.unix_s * 1000 AS unix_ms, d.unix_s * 1000 - d.ring_ms AS offset_ms
+FROM d
+WHERE NOT EXISTS (SELECT 1 FROM ring_upload_batch b
+                  WHERE json_extract(b.header, '$.clock_set.unix_s') = d.unix_s)
+ORDER BY d.batch_pk, d.ring_ms;
+
 -- M 24 (partly; the app's `fetch:` lines give records, bytes and ms exactly): per accepting fetch, its records
 -- (duplicates included), the inserted rows' batch-file bytes (12 + body), and the summary time.
 .print '== Q24 per accepting fetch: records, bytes of inserted rows, summary time (M 24, partly)'
@@ -192,3 +211,19 @@ SELECT substr(b.session_id, -4) AS sess, b.cursor_start_ms AS fetch_start, COUNT
        MIN(b.captured_at_ms) - json_extract(MIN(b.header), '$.clock_set.at_ms') AS ms_after_clock_set
 FROM ring_upload_batch b WHERE b.final = 0
 GROUP BY b.session_id, b.cursor_start_ms ORDER BY MIN(b.id);
+
+-- The live tail's tags: what the ring writes for each fetch. A tail fetch is an accepting fetch of a session (its
+-- non-final batches with one cursor_start_ms, as in Q24) other than the session's first (the one holding its
+-- lowest batch id), with at most 16 records, re-deliveries included (the first ring's tail fetches held 4 or 7).
+-- Per session and tag, the rows those fetches stored (re-deliveries are not stored). Tags and counts only.
+.print '== Q25 tags of the tail fetches per session'
+WITH fetches AS (
+  SELECT b.session_id, b.cursor_start_ms, MIN(b.id) AS first_id, SUM(b.record_count) AS recs,
+         MIN(MIN(b.id)) OVER (PARTITION BY b.session_id) AS sess_first
+  FROM ring_upload_batch b WHERE b.final = 0 GROUP BY b.session_id, b.cursor_start_ms)
+SELECT substr(f.session_id, -4) AS sess, printf('%02x', r.tag) AS tag, COUNT(*) AS n
+FROM fetches f
+JOIN ring_upload_batch b ON b.session_id = f.session_id AND b.final = 0 AND b.cursor_start_ms = f.cursor_start_ms
+JOIN ring_record r ON r.batch_pk = b.id
+WHERE f.recs <= 16 AND f.first_id > f.sess_first
+GROUP BY f.session_id, r.tag ORDER BY MIN(f.sess_first), r.tag;

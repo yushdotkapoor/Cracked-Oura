@@ -714,8 +714,8 @@ its counter: nothing is lost while that lasts, but nothing new is uploaded. In t
 
 ```sh
 cd ~
-sed -n '/RA6 passed; ring entry set to read from cursor 0/,/RA8 session: /p' ring-run1.txt | grep -E 'fetch: back|final: |rebase: |bytes left with nothing delivered|RA8 session: ' > ring-run1-ra8.txt
-sed -n '/RA8 session: /,$p' ring-run1.txt | grep -E 'connected: session started|fetch: back|final: |rebase: |bytes left with nothing delivered|session ended: ' > ring-run1-after.txt
+sed -n '/RA6 passed; ring entry set to read from cursor 0/,/RA8 session: /p' ring-run1.txt | grep -E 'fetch: back|final: |rebase: |bytes left with nothing delivered|tail: [0-9]+ new left for the next session|own clock record missed: no anchor, stopped below the top|RA8 session: ' > ring-run1-ra8.txt
+sed -n '/RA8 session: /,$p' ring-run1.txt | grep -E 'connected: session started|fetch: back|final: |rebase: |bytes left with nothing delivered|tail: [0-9]+ new left for the next session|own clock record missed: no anchor, stopped below the top|session ended: ' > ring-run1-after.txt
 wc -l ring-run1-ra8.txt ring-run1-after.txt
 ```
 
@@ -740,6 +740,8 @@ What the files tell us (nothing for you to do; the fields are in
   per fetch. That cap, not 4095, sets how far ahead a stored record must lie to stall the drain.
 - `below start` above 0 on any line means the ring delivers in storage order (M 8's rule, step 0).
 - A full fetch's (`left` above 0) `records`, `bytes` and `ms` give M 24's transfer rate.
+- A session that ends `ok (caught up)` after a `tail:` line: the ring's tail fetches report `left` 0, so
+  the third one ended the session (the live tail). One that ends `ok (the pass limit)`: they do not.
 
 Then, on the server, run the M 8 queries once, as in
 [M 8 from the server's raw store](#m-8-from-the-servers-raw-store), and send the file. Q8a or Q8a2 with
