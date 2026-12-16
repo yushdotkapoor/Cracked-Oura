@@ -1,9 +1,12 @@
 import logging
 import os
+import sqlite3
+from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from . import paths
 from .models import Base
 from .paths import get_user_data_dir
 
@@ -14,6 +17,9 @@ logger = logging.getLogger("Database")
 BASE_DIR = get_user_data_dir()
 DB_PATH = os.path.join(BASE_DIR, "oura_database.db")
 DATABASE_URL = f"sqlite:///{DB_PATH}"
+# Only in a read-only tool (paths.READ_ONLY). immutable=1: SQLite takes no lock, so it can never hold up the
+# service's writes, and leaves -wal and -shm alone (rows still in a -wal file are not seen).
+READ_ONLY_URI = Path(os.path.abspath(DB_PATH)).as_uri() + "?mode=ro&immutable=1" if paths.READ_ONLY else None
 
 
 def _prepare_db_file(path: str) -> None:
@@ -36,7 +42,8 @@ def _prepare_db_file(path: str) -> None:
         raise RuntimeError(f"Database location is not writable: {path}") from e
 
 
-_prepare_db_file(DB_PATH)
+if READ_ONLY_URI is None:
+    _prepare_db_file(DB_PATH)
 
 # --- SQLAlchemy Setup ---
 
@@ -45,7 +52,11 @@ _prepare_db_file(DB_PATH)
 # waiting to commit blocks every new reader. pysqlite's default of 5 s would turn a slow dashboard read
 # plus a ring write into "database is locked"; ring.db waits the same 30 s.
 ENGINE_TIMEOUT_S = 30
-engine = create_engine(DATABASE_URL, echo=False, connect_args={"timeout": ENGINE_TIMEOUT_S})
+if READ_ONLY_URI is None:
+    engine = create_engine(DATABASE_URL, echo=False, connect_args={"timeout": ENGINE_TIMEOUT_S})
+else:
+    engine = create_engine(DATABASE_URL, creator=lambda: sqlite3.connect(READ_ONLY_URI, uri=True,
+                                                                         check_same_thread=False))
 
 # Session factory for creating new database sessions
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

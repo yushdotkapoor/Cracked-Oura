@@ -710,6 +710,7 @@ sys.exit(99 if "backend.src.database" in sys.modules else code)
 @pytest.mark.parametrize("argv", [
     ("show-key", SERIAL), ("set-key", SERIAL), ("set-key", SERIAL, "--replace"), ("confirm-key", SERIAL),
     ("init-role", "scratch"), ("add-device", "phone", "--cert-sha1", CERT), ("revoke-device", "phone"),
+    ("grant-dashboard", "phone"),
 ])
 def test_a_command_refused_to_root_leaves_the_data_directory_empty(tmp_path, argv):
     data_dir = tmp_path / "data"

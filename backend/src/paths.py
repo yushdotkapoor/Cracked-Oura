@@ -5,6 +5,11 @@ from pathlib import Path
 
 logger = logging.getLogger("Paths")
 
+# Set to True by a read-only tool (devtools/measure_today.py) before the database module is loaded. Then nothing
+# is created or chmodded in the data directory, and every database connection is read-only (database.py).
+READ_ONLY = False
+
+
 def get_user_data_dir() -> Path:
     """
     Returns the platform-specific user data directory for the application.
@@ -26,6 +31,9 @@ def get_user_data_dir() -> Path:
         # Linux / Fallback
         path = Path.home() / ".local" / "share" / app_name
 
+    if READ_ONLY:
+        return path
+
     # Ensure the directory exists and only this user can read it (it holds health data and the Oura session)
     try:
         if not path.exists():
@@ -37,10 +45,10 @@ def get_user_data_dir() -> Path:
         logger.warning(f"Failed to create user data dir at {path}. Falling back to {fallback}. Error: {e}")
         path = fallback
         try:
-             path.mkdir(parents=True, exist_ok=True)
-        except:
-             pass # Last resort
-        
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # Last resort
+
     return path
 
 

@@ -13,6 +13,7 @@ Ring upload (design B1, C and A5):
                                                          Make a device token (and a pairing bundle)
     python -m backend.src.cli ring list-devices                List the device tokens
     python -m backend.src.cli ring revoke-device <name>        Revoke a device token (exit 3: no such device)
+    python -m backend.src.cli ring grant-dashboard <device>    Print a one-time code for a phone's dashboard access
     python -m backend.src.cli ring show-key <serial>           Print the ring's keys, after a typed confirmation
     python -m backend.src.cli ring set-key <serial> [--replace] Store a ring key typed at a no-echo prompt
     python -m backend.src.cli ring confirm-key <serial>        Re-enter the key from the offline copy
@@ -31,6 +32,9 @@ Ring upload (design B1, C and A5):
 
 Failed imports kept for retry (through the running service):
     python -m backend.src.cli import-retry [<sha256> | --newest] [--url URL] [--password-stdin]
+
+The phone app's Today screen (docs/dev/app-today-timing.md):
+    python -m backend.src.cli app measure-today                Its size and speed on this data; read-only, no values
 
 Set CRACKED_OURA_DATA_DIR to manage a data directory other than the default one.
 """
@@ -403,11 +407,19 @@ def _cmd_ring_list_devices(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _active_dashboards() -> set:
+    return {d["name"] for d in ring_devices.list_devices()
+            if d["scope"] == ring_devices.DASHBOARD_SCOPE and not d["revoked"]}
+
+
 def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
     if _refuse_root("revoke-device"):
         return 1
+    dash = args.name + ring_devices.DASHBOARD_SUFFIX
     try:
+        before = _active_dashboards()
         revoked = ring_devices.revoke_device(args.name)
+        dash_revoked = dash in before - _active_dashboards()
     except ring_devices.DeviceError as e:
         return _error(str(e))
     except OSError as e:
@@ -416,6 +428,25 @@ def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
         print(f"No device is named {args.name!r}.", file=sys.stderr)
         return EXIT_NO_SUCH_DEVICE
     print(f"Device {args.name} is revoked: its token is no longer accepted.")
+    if dash_revoked:
+        print(f"Its dashboard token {dash} is revoked too.")
+    return 0
+
+
+def _cmd_ring_grant_dashboard(args: argparse.Namespace) -> int:
+    if _refuse_root("grant-dashboard"):
+        return 1
+    try:
+        code, replaces = ring_devices.grant_dashboard(args.device)
+    except ring_devices.DeviceError as e:
+        return _error(f"{e} Nothing was changed.")
+    except OSError as e:
+        return _error(f"{ring_devices.FILE_NAME} could not be written ({e.__class__.__name__}).")
+    print(f"Dashboard code for {args.device}: {code[:4]}-{code[4:]}")
+    print("On that phone, open Today, tap Get access and type the code. It works once, within 10 minutes, and only "
+          "on that phone. Running this command again replaces it.")
+    if replaces:
+        print(f"The dashboard access {args.device} has now stops when the code is used.")
     return 0
 
 
@@ -1495,6 +1526,24 @@ def _cmd_import_retry(args: argparse.Namespace) -> int:
         return _error(f"The service at {service.base_url} stopped answering ({e}). Nothing was imported.")
 
 
+def _cmd_app_measure_today(_args: argparse.Namespace) -> int:
+    from backend.src.devtools import measure_today  # late: it makes this process read-only
+
+    try:
+        measure_today.run()
+    except measure_today.Refused as e:
+        return _error(str(e))
+    return 0
+
+
+def _add_app_commands(commands) -> None:
+    app = commands.add_parser("app", help="the phone app's screens")
+    app_commands = app.add_subparsers(dest="app_command", required=True, metavar="app-command")
+    measure = app_commands.add_parser(
+        "measure-today", help="time the Today screen on this data directory (read-only; prints no health value)")
+    measure.set_defaults(func=_cmd_app_measure_today)
+
+
 def _add_ring_commands(commands) -> None:
     ring = commands.add_parser("ring", help="ring upload: instance role, device tokens and ring keys")
     ring_commands = ring.add_subparsers(dest="ring_command", required=True, metavar="ring-command")
@@ -1522,6 +1571,11 @@ def _add_ring_commands(commands) -> None:
         "revoke-device", help="revoke a device token (exit code 3 when no device has that name)")
     revoke_device.add_argument("name")
     revoke_device.set_defaults(func=_cmd_ring_revoke_device)
+
+    grant_dashboard = ring_commands.add_parser(
+        "grant-dashboard", help="allow a phone one read-only dashboard token and print its one-time code")
+    grant_dashboard.add_argument("device", help="the phone's name in `ring list-devices`")
+    grant_dashboard.set_defaults(func=_cmd_ring_grant_dashboard)
 
     show_key = ring_commands.add_parser(
         "show-key", help="print every key held for a ring, current and previous, after a typed confirmation")
@@ -1628,6 +1682,7 @@ def main(argv=None) -> int:
 
     _add_ring_commands(commands)
     _add_import_retry_command(commands)
+    _add_app_commands(commands)
 
     args = parser.parse_args(argv)
     try:
