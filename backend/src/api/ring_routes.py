@@ -9,6 +9,8 @@ The ring upload API, /api/ring/v1/ (design v3 A1 and A3).
     6  GET  /status                        app screen, dashboard     any credential
        PUT  /rings/{serial}/reset          reset report (a29 8.6)    device token   4,096 bytes
        DELETE /rings/{serial}/reset        its withdrawal            device token   no body read
+    7  POST /dashboard-token               one-time code for the     device token   4,096 bytes
+                                           dashboard token (a30)
 
 Rules for every route here:
 
@@ -48,7 +50,7 @@ logger = logging.getLogger("RingAPI")
 
 PREFIX = "/api/ring/v1"
 MAX_BATCH_BYTES = wire.MAX_BODY_BYTES            # endpoint 1
-MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4 and 5, and the reset report
+MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4, 5 and 7, and the reset report
 RATE_MAX_REQUESTS = 300                          # per device token ...
 RATE_WINDOW_S = 600                              # ... in any 10 minutes, then 429 `rate`
 BYTE_BUDGET_PER_DAY = 256 * 1024 * 1024          # per device token and UTC day, then 429 `byte_budget`
@@ -235,7 +237,7 @@ def _serial(request: Request) -> str:
 
 
 async def _small_body(request: Request, device_id: str) -> bytes:
-    """The body of endpoints 3 to 5: capped at 4,096 bytes by its declared length, counted in the byte budget."""
+    """The body of endpoints 3 to 5 and 7: capped at 4,096 bytes by its declared length, counted in the byte budget."""
     length = _declared_length(request, MAX_SMALL_BODY_BYTES)
     retry_after = limits.bytes_refusal(device_id, length)
     if retry_after is not None:
@@ -319,6 +321,14 @@ async def withdraw_reset(request: Request) -> Response:
     serial = _serial(request)
     await asyncio.to_thread(service.withdraw_reset, device_id, serial)
     return Response(status_code=204)
+
+
+@router.post("/dashboard-token")
+@_guarded
+async def dashboard_token(request: Request) -> Response:
+    device_id = _device_only(request)
+    body = await _small_body(request, device_id)
+    return _json(await asyncio.to_thread(service.dashboard_token, device_id, body))
 
 
 @router.get("/status")

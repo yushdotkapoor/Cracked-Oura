@@ -484,6 +484,25 @@ def withdraw_reset(device_id: str, serial: str) -> None:
         logger.info("Ring %s: device %s withdrew its reset permission or report.", serial, device_id)
 
 
+# --- Endpoint 7: the dashboard token (amendment 30) --------------------------------------------------
+
+def dashboard_token(device_id: str, body: bytes) -> dict:
+    """
+    `POST dashboard-token`: the new dashboard token of this device, against the one-time code of
+    `cli ring grant-dashboard`. One refusal for no grant, an expired or used one and a wrong code, so a caller
+    without the code cannot learn that a grant is open.
+    """
+    _require_role()
+    value = _json_object(body)
+    _exact_keys(value, ("code",))
+    if not isinstance(value["code"], str) or not devices.GRANT_CODE_RE.fullmatch(value["code"]):
+        raise RingError(400, "bad_body")
+    token = devices.redeem_dashboard_grant(device_id, value["code"])
+    if token is None:
+        raise RingError(409, "dashboard_not_granted")
+    return {"contract": CONTRACT, "token": token}
+
+
 # --- Endpoint 6: status ----------------------------------------------------------------------------
 
 def _data_dir() -> Path:
@@ -515,14 +534,14 @@ def _import_retry_status(now_ms: int) -> Dict[str, Any]:
 
 
 def _device_rows(unreadable: _Unreadable) -> Optional[List[Dict[str, Any]]]:
-    """The device list of the status; None, noted in `unreadable`, while ring_devices.json cannot be read."""
+    """The status's upload devices (no dashboard token); None, noted in `unreadable`, if the file cannot be read."""
     try:
         listed = devices.list_devices()
     except devices.DeviceFileError:
         unreadable.add(devices.FILE_NAME)
         return None
     return [{"id": d["id"], "name": d["name"], "created_at": d["created_at"], "first_used_at": d["first_used_at"],
-             "revoked": d["revoked"]} for d in listed]
+             "revoked": d["revoked"]} for d in listed if d["scope"] == devices.SCOPE]
 
 
 def freshness() -> Optional[dict]:

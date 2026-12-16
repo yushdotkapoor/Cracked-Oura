@@ -23,8 +23,9 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from backend.src import cli
 from backend.src.api import auth
-from backend.src.ring import devices
+from backend.src.ring import devices, service
 from backend.src.ring.errors import ERRORS
 
 from conftest import TEST_TOKEN, without_git_history
@@ -254,6 +255,29 @@ def test_revoking_a_device_revokes_its_dashboard_token(env):
     listed = _by_name()
     assert listed["phone"]["revoked"] and listed["phone-dash"]["revoked"]
     assert devices.verify(ring_token, CERT) is None and devices.verify_dashboard(dash_token, CERT) is None
+
+
+def test_the_cli_says_when_the_dashboard_token_is_revoked_too(env, capsys):
+    _phone(env)
+    devices.create_device("tablet", CERT)
+    said = "Its dashboard token phone-dash is revoked too."
+    assert cli.main(["ring", "revoke-device", "phone"]) == 0
+    assert said in capsys.readouterr().out
+    assert cli.main(["ring", "revoke-device", "phone"]) == 0  # already revoked: nothing cascades now
+    assert "dashboard" not in capsys.readouterr().out
+    assert cli.main(["ring", "revoke-device", "tablet"]) == 0  # it has no dashboard token
+    assert "dashboard" not in capsys.readouterr().out
+
+
+def test_the_status_lists_the_phone_once_and_the_cli_lists_both(env, capsys):
+    """A dashboard token is not an upload device, but the owner sees in the CLI what can read the dashboard."""
+    ring_id, _, _, _ = _phone(env)
+    assert [(d["id"], d["name"]) for d in service.status(include_devices=True)["devices"]] == [(ring_id, "phone")]
+    assert cli.main(["ring", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "  phone: active" in out and "  phone-dash: active" in out
+    assert cli.main(["ring", "list-devices"]) == 0
+    assert "phone-dash" in capsys.readouterr().out
 
 
 def test_the_cascade_reaches_dashboard_entries_only(env):

@@ -1267,6 +1267,46 @@ fix a profile.
 - Don't force-quit Ring Sync. The Oura app's Bluetooth access stays off.
 - Every rule of 6.11 holds.
 
+### 7.6 Server, then iPhone: your dashboard on the phone (available with Release 1)
+
+**Not yet:** skip this until your Ring Sync app has a **Today** tab. It comes with Release 1 of the app.
+
+The phone gets read-only access to the dashboard with a one-time code. First update the server (7.1). Then
+see the phone's name (the one you gave `add-app` in 5.2) and print a code for it:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring list-devices
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring grant-dashboard "$PHONE"
+```
+
+On the iPhone, within 10 minutes: open **Today**, tap **Get access** and type the code. Then Face ID once.
+
+**Success:** Today loads. `ring list-devices` then also shows the phone's name with `-dash` at the end: that
+is the dashboard access.
+
+**If it fails:** the code is wrong, used or older than 10 minutes. Check it, or run the command again: a new
+code replaces the earlier one. Access that exists already keeps working until the new code is used.
+
+No dashboard page can give this access, and no browser session can. It comes only from the one request that
+your command on the server has allowed.
+
+To end the dashboard access alone (also a code you printed and did not use):
+
+```sh
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring revoke-device "$PHONE-dash"
+```
+
+Uploads go on, and you can give access again with a new code. **If the phone is lost,** retire it instead
+(8.2): `revoke-device` ends its uploads, its dashboard access and any open code, at once. On the phone the
+access is readable only after Face ID or the passcode. Someone who holds the phone and knows its passcode can
+read those pages until the device is revoked.
+
+**After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
+and must be revoked again.
+
 ## 8. Recurring chores
 
 ### 8.1 Server: add a browser device (a new Mac, an iPad, another phone's browser)
