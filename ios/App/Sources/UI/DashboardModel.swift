@@ -12,8 +12,13 @@ import RingCore
 
 // MARK: - The lock
 
-/// Locked at launch, and again after 5 minutes in the background. A phone clock set back while the app was in
-/// the background counts as 5 minutes, as how long it was is then not known.
+/// Locked at launch, and again after 5 minutes in the background. This policy decides when the app returns, by the
+/// phone's clock: 5 minutes or more since the app left lock, and so does a clock that is now before that moment. A
+/// clock set back by less makes the stay look shorter, and then a longer one may not lock. Only an app that was
+/// suspended can return so: one that still runs is locked by DashboardModel's timer, which asks no clock.
+///
+/// shortcut: the phone's clock measures a suspended stay; switch to RingClock's monotonic reading once it has one
+/// (PKG-7a).
 public struct LockPolicy: Sendable {
     public static let backgroundLimitMs: UInt64 = 5 * 60_000
 
@@ -32,17 +37,13 @@ public struct LockPolicy: Sendable {
     public mutating func enterBackground() { backgroundSinceMs = backgroundSinceMs ?? clock.nowMs() }
 
     /// Locks when the time in the background is up; true when the dashboard is locked now.
-    public mutating func check() -> Bool {
+    public mutating func enterForeground() -> Bool {
         if let since = backgroundSinceMs {
             let now = clock.nowMs()
             if now < since || now - since >= Self.backgroundLimitMs { isLocked = true }
         }
+        backgroundSinceMs = nil
         return isLocked
-    }
-
-    public mutating func enterForeground() -> Bool {
-        defer { backgroundSinceMs = nil }
-        return check()
     }
 }
 
@@ -169,7 +170,9 @@ public final class DashboardModel: @unchecked Sendable {
     private var epoch = 0
     private var call: Task<DashboardAnswer, Never>?
     private var unlocking = false
+    /// Locks at the end of the 5 minutes of the stay in the background with this number.
     private var relock: Task<Void, Never>?
+    private var stay = 0
     private var changed: @Sendable () -> Void = {}
 
     /// Over the app's one set of services.
@@ -330,21 +333,27 @@ public final class DashboardModel: @unchecked Sendable {
     /// The app has left the screen. The lock falls after 5 minutes if the app still runs then, and otherwise
     /// when it runs again.
     public func enterBackground() {
-        guard !lock.withLock({ policy.isInBackground }) else { return }
-        let timer = Task { [weak self, clock] in
-            await clock.sleep(ms: LockPolicy.backgroundLimitMs)
-            if !Task.isCancelled { self?.lockIfDue() }
-        }
         lock.withLock {
+            guard !policy.isInBackground else { return }
             drop()
             policy.enterBackground()
-            relock = timer
+            stay += 1
+            relock = Task { [weak self, clock, stay] in
+                await clock.sleep(ms: LockPolicy.backgroundLimitMs)
+                self?.timeIsUp(stay: stay)
+            }
         }
     }
 
-    private func lockIfDue() {
-        lock.withLock { if policy.isInBackground, policy.check() { lockNow() } }
-        notify()
+    /// The timer of a stay has ended. It counts whatever the phone's clock says, which may have been set back. A
+    /// cancelled timer comes here too: its stay is over, and it must not lock a later one.
+    private func timeIsUp(stay ended: Int) {
+        let locks: Bool = lock.withLock {
+            guard policy.isInBackground, stay == ended else { return false }
+            lockNow()
+            return true
+        }
+        if locks { notify() }
     }
 
     /// The app is on the screen again: locks when it is time, and asks the server again otherwise. Does nothing

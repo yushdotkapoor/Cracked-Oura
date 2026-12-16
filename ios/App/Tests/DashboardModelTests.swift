@@ -15,7 +15,6 @@ final class DashboardLockPolicyTests: XCTestCase {
         XCTAssertTrue(policy.isLocked)
         policy.unlock()
         clock.set(start + 86_400_000)
-        XCTAssertFalse(policy.check())
         XCTAssertFalse(policy.enterForeground())
         policy.lock()
         XCTAssertTrue(policy.isLocked)
@@ -107,6 +106,26 @@ final class OwnedTokens: DashboardTokenStore, @unchecked Sendable {
             if failsToStore { throw Refused() }
             _kept = [device: token]
         }
+    }
+}
+
+/// A clock whose sleeps end only when the test says so, in any order: not by its time, nor when they are cancelled.
+private final class HandClock: RingClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var now: UInt64
+    private var sleeps: [CheckedContinuation<Void, Never>?] = []
+
+    init(_ now: UInt64) { self.now = now }
+    func nowMs() -> UInt64 { lock.withLock { now } }
+    func set(_ time: UInt64) { lock.withLock { now = time } }
+    /// How many sleeps have started.
+    var started: Int { lock.withLock { sleeps.count } }
+    func sleep(ms: UInt64) async { await withCheckedContinuation { c in lock.withLock { sleeps.append(c) } } }
+    func wake(_ index: Int) {
+        lock.withLock {
+            defer { sleeps[index] = nil }
+            return sleeps[index]
+        }?.resume()
     }
 }
 
@@ -371,6 +390,77 @@ final class DashboardModelTests: XCTestCase {
         clock.set(Self.start + 300_000)
         await waitUntil("the lock") { model.state == .locked }
         XCTAssertFalse(held(model).contains("2026-12"))
+    }
+
+    /// Unlocked with a page, in the background, with the timer running.
+    private func leftBehind(_ clock: HandClock, _ transport: ScriptedTransport) async throws -> DashboardModel {
+        let credentials = dashboardCredentials()
+        _ = try credentials.useServer()
+        let server = CurrentDashboardServer(credentials: credentials, connections: FakeConnections(transport), log: RecordingLog())
+        let model = DashboardModel(server: server, tokens: OwnedTokens(testDashboardToken), clock: clock)
+        transport.then(json(200, dashboardPage("2026-12-10")))
+        await model.unlock()
+        model.enterBackground()
+        await waitUntil("the timer") { clock.started == 1 }
+        return model
+    }
+
+    /// The timer's end locks whatever the phone's clock says then: it woke early, or the clock was set back.
+    func testTheTimerLocksWhateverTheClockSays() async throws {
+        for now in [Self.start + 299_999, Self.start + 60_000, Self.start, Self.start - 3_600_000] {
+            let clock = HandClock(Self.start)
+            let model = try await leftBehind(clock, ScriptedTransport())
+            clock.set(now)
+            XCTAssertNotEqual(model.state, .locked)
+            clock.wake(0)
+            await waitUntil("the lock at \(now)") { model.state == .locked }
+            XCTAssertFalse(held(model).contains("2026-12"))
+            await model.enterForeground()
+            XCTAssertEqual(model.state, .locked)
+        }
+    }
+
+    /// A timer that ends after its stay, too late for its cancel, locks nothing: not the app on the screen, and
+    /// not the next stay, whose own timer still does.
+    func testAnOldTimerNeverLocksALaterStay() async throws {
+        let clock = HandClock(Self.start), transport = ScriptedTransport()
+        let model = try await leftBehind(clock, transport)
+        for _ in 0 ..< 2 { transport.then(json(200, dashboardPage("2026-12-10"))) }
+        await model.enterForeground()
+        model.enterBackground()
+        await waitUntil("the second timer") { clock.started == 2 }
+        await model.enterForeground()
+        model.enterBackground()
+        await waitUntil("the third timer") { clock.started == 3 }
+        clock.wake(0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotEqual(model.state, .locked, "the first stay's timer, in the third")
+        transport.then(json(200, dashboardPage("2026-12-10")))
+        await model.enterForeground()
+        clock.wake(1)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotEqual(model.state, .locked, "the second stay's timer, on the screen")
+        // The third stay is over too; a fourth's own timer locks it.
+        model.enterBackground()
+        await waitUntil("the fourth timer") { clock.started == 4 }
+        clock.wake(2)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotEqual(model.state, .locked)
+        clock.wake(3)
+        await waitUntil("the lock") { model.state == .locked }
+    }
+
+    /// Back on the screen no timer is left running.
+    func testTheReturnEndsTheTimer() async throws {
+        let w = try await World.loaded()
+        let clock = w.clock
+        for _ in 0 ..< 3 {
+            w.model.enterBackground()
+            await waitUntil("the timer") { clock.sleeping == 1 }
+            w.transport.then(json(200, dashboardPage("2026-12-10")))
+            await w.model.enterForeground()
+            await waitUntil("no timer") { clock.sleeping == 0 }
+        }
     }
 
     /// Foreground only: the call in flight is cancelled and dropped, and none starts until the app is back.
