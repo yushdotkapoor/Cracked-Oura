@@ -336,8 +336,10 @@ public final class StateStore: @unchecked Sendable {
             for ring in rings where ring.state == "registered" {
                 guard var entry = state.rings[ring.serial] else { continue }
                 if let cutover = ring.cutoverUtcMs { entry.cutoverUtcMs = cutover }
+                #if !RING_J_TEST   // the J build has no DrainEngine, and asks no server
                 DrainEngine.adoptCleanBefore(&entry, serverValueMs: ring.cleanBeforeMs, serverNowMs: ring.serverNowMs,
                                              phoneNowMs: phoneNowMs, mono: mono)
+                #endif
                 state.rings[ring.serial] = entry
             }
         }
