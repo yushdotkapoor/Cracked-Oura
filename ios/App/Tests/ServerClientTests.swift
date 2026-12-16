@@ -49,6 +49,28 @@ final class ServerClientTests: XCTestCase {
         client = ServerClient(address: testAddress, token: testToken, transport: transport)
     }
 
+    /// Amendment 30 §4: the dashboard token for the owner's one-time code.
+    func testTheDashboardTokenRequestAndItsAnswers() async throws {
+        let code = try XCTUnwrap(DashboardCode(typed: "abcd-efgh"))
+        transport.then(json(200, "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\", \"later\": 1}"))
+        guard case .ok(let token) = await client.dashboardToken(code: code) else { return XCTFail("a 200 with a token") }
+        XCTAssertEqual(token, testDashboardToken)
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.url.absoluteString, "https://ring.example.test:27443/api/ring/v1/dashboard-token", "no code in the URL")
+        XCTAssertEqual(request.body, Array("{\"code\":\"ABCDEFGH\"}".utf8))
+        XCTAssertEqual(request.headers, ["Authorization": "Bearer " + testTokenText, "Accept": "application/json",
+                                         "Content-Type": "application/json", "Content-Length": "19"])
+        // A 200 without a dashboard token is not an answer.
+        for body in ["", "{}", "{\"contract\": 1}", "{\"contract\": 1, \"token\": null}", "{\"contract\": 1, \"token\": \"\(testTokenText)\"}",
+                     "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)x\"}", "{\"contract\": 2, \"token\": \"\(testDashboardTokenText)\"}",
+                     "{\"token\": \"\(testDashboardTokenText)\"}"] {
+            transport.then(json(200, body))
+            guard case .refused(let error) = await client.dashboardToken(code: code) else { return XCTFail("accepted a body of \(body.count)") }
+            XCTAssertEqual(error, ServerError(status: 200, code: ServerClient.badResponse, retryAfter: nil))
+        }
+    }
+
     static let ringObject = """
     {"serial": "SYNTHETIC0001", "hardware_id": "HW5TEST", "firmware": "2.10.4", "state": "registered",
      "registered_at_ms": 1800000000000, "cutover_at": "2027-01-15T21:30:00", "cutover_utc_ms": 1800000000000,
