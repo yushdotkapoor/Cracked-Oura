@@ -1286,8 +1286,11 @@ On the iPhone, within 10 minutes: open **Today**, tap **Get access** and type th
 **Success:** Today loads. `ring list-devices` then also shows the phone's name with `-dash` at the end: that
 is the dashboard access.
 
-**If it fails:** the code works once, within 10 minutes, and only on that phone. Run the command again for a
-new one; it replaces the old code. Access the phone has already keeps working until the new code is used.
+**If it fails:** the code is wrong, used or older than 10 minutes. Check it, or run the command again: a new
+code replaces the earlier one. Access that exists already keeps working until the new code is used.
+
+No dashboard page can give this access, and no browser session can. It comes only from the one request that
+your command on the server has allowed.
 
 To end the dashboard access alone (also a code you printed and did not use):
 
@@ -1297,8 +1300,12 @@ backend/venv/bin/python -m backend.src.cli ring revoke-device "$PHONE-dash"
 ```
 
 Uploads go on, and you can give access again with a new code. **If the phone is lost,** retire it instead
-(8.2): that ends its uploads, its dashboard access and any open code, at once. Until then, someone who holds
-the phone and knows its passcode can read the dashboard pages.
+(8.2): `revoke-device` ends its uploads, its dashboard access and any open code, at once. On the phone the
+access is readable only after Face ID or the passcode. Someone who holds the phone and knows its passcode can
+read those pages until the device is revoked.
+
+**After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
+and must be revoked again.
 
 ## 8. Recurring chores
 
