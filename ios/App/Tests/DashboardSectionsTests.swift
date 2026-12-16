@@ -176,6 +176,120 @@ final class DashboardSectionsTests: XCTestCase {
         XCTAssertEqual(p.sections.map { $0.content == nil }, [true, true, true, false])
     }
 
+    // MARK: Hostile values
+
+    private static func tile(value: String = "50", kind: String = "number", start: String = "2026-12-08", end: String = "2026-12-10",
+                             v: String = "[1, null, 3]", low: String = "[0, 0, 0]", high: String = "[4, 4, 4]") -> String {
+        """
+        {"kind": "tiles", "fallback": "f", "items": [{"id": "x", "label": "X", "display": "x", "value": \(value), "value_kind": "\(kind)",
+         "vs_usual": "within", "sentence": "s", "spark": {"start": "\(start)", "end": "\(end)", "v": \(v), "low": \(low), "high": \(high)}}]}
+        """
+    }
+
+    private static func night(value: String = "7", kind: String = "number", stages: String = "null", start: String = "2026-12-09T23:59:59",
+                              end: String = "2026-12-10T00:00:00") -> String {
+        """
+        {"kind": "night", "fallback": "f", "bedtime_start": "\(start)", "bedtime_end": "\(end)", "stages": \(stages),
+         "items": [{"id": "x", "label": "X", "display": "x", "value": \(value), "value_kind": "\(kind)"}]}
+        """
+    }
+
+    private static func verdict(_ field: String, _ value: String) -> String {
+        """
+        {"kind": "verdict", "fallback": "f", "sentence": "s",
+         "scores": [{"kind": "sleep", "label": "Sleep", "display": "80", "vs_usual": "within", "\(field)": \(value)}]}
+        """
+    }
+
+    private static func event(_ start: String, _ end: String) -> String {
+        """
+        {"kind": "alerts", "fallback": "f", "event": {"kind": "k", "title": "t", "start": "\(start)", "end": "\(end)", "summary": "s"}, "items": []}
+        """
+    }
+
+    private static func week(_ start: String, _ end: String) -> String {
+        """
+        {"kind": "week", "fallback": "f", "week_start": "\(start)", "week_end": "\(end)", "headline": "h", "sentences": []}
+        """
+    }
+
+    /// Each section is its fallback text, and the one after it is still read.
+    private func fallsBack(_ sections: [String], file: StaticString = #filePath, line: UInt = #line) throws {
+        for section in sections {
+            let p = try page(section + ", {\"kind\": \"workouts\", \"fallback\": \"w\", \"items\": []}")
+            XCTAssertEqual(p.sections.map(\.fallback), ["f", "w"], file: file, line: line)
+            XCTAssertEqual(p.sections.map { $0.content == nil }, [true, false], section, file: file, line: line)
+        }
+    }
+
+    /// What the hostile cases change is readable as it stands, also at its limits.
+    func testTheValuesAtTheLimitsAreDrawn() throws {
+        for section in [Self.tile(), Self.tile(value: "null"), Self.tile(value: "0", kind: "time_of_day"), Self.tile(v: "[]", low: "[]", high: "[]"),
+                        Self.tile(value: "-3.5"), Self.night(), Self.night(value: "23.9999", kind: "time_of_day"), Self.night(value: "24"),
+                        Self.night(stages: "{\"deep_s\": 1}"), Self.verdict("value", "80"), Self.event("2026-12-09", "2026-12-10"),
+                        Self.week("2026-12-04", "2026-12-10")] {
+            XCTAssertNotNil(try page(section).sections.first?.content, section)
+        }
+    }
+
+    func testANumberThatIsNotFiniteIsTheFallback() throws {
+        for huge in ["1e999", "-1e999"] {
+            try fallsBack([Self.tile(value: huge), Self.tile(v: "[1, \(huge), 3]"), Self.tile(low: "[0, 0, \(huge)]"), Self.tile(high: "[\(huge), 4, 4]"),
+                           Self.night(value: huge)] + ["deep_s", "rem_s", "light_s", "awake_s"].map { Self.night(stages: "{\"\($0)\": \(huge)}") }
+                          + ["value", "baseline", "low", "high"].map { Self.verdict($0, huge) })
+        }
+        // Not JSON: no page, and no crash.
+        for word in ["NaN", "Infinity", "-Infinity"] {
+            XCTAssertNil(TodayPage.parse(Array("{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(Self.tile(value: word))]}".utf8)))
+        }
+    }
+
+    /// The same, for a decoder that reads such a number instead of refusing it.
+    func testADecodedNumberThatIsNotFiniteCannotBeDrawn() {
+        for odd in [Double.nan, .infinity, -.infinity] {
+            func score(_ v: Double?, _ b: Double?, _ l: Double?, _ h: Double?) -> TodaySection.Content {
+                .verdict(Verdict(sentence: "", scores: [.init(kind: "", label: "", display: "", value: v, baseline: b, low: l, high: h, vsUsual: .within, good: nil)],
+                                 resilience: nil))
+            }
+            func night(_ value: Double?, _ kind: ValueKind, _ s: [Double?]) -> TodaySection.Content {
+                .night(Night(bedtimeStart: nil, bedtimeEnd: nil, stages: .init(deepS: s[0], remS: s[1], lightS: s[2], awakeS: s[3]),
+                             items: [DashboardItem(id: "", label: "", display: "", value: value, unit: nil, valueKind: kind)]))
+            }
+            func tile(_ value: Double?, _ v: Double?, _ low: Double?, _ high: Double?) -> TodaySection.Content {
+                .tiles(Tiles(items: [.init(id: "", label: "", display: "", value: value, unit: nil, valueKind: .number, vsUsual: .within, sentence: "",
+                                           diff: nil, usual: nil, good: nil, note: nil,
+                                           spark: .init(start: "2026-12-10", end: "2026-12-10", v: [v], low: [low], high: [high]))]))
+            }
+            for good in [score(nil, 1, 1, 1), night(1, .number, [1, nil, 1, 1]), tile(1, nil, 1, 1)] { XCTAssertTrue(good.isDrawable) }
+            for bad in [score(odd, 1, 1, 1), score(1, odd, 1, 1), score(1, 1, odd, 1), score(1, 1, 1, odd),
+                        night(odd, .number, [1, 1, 1, 1]), night(odd, .timeOfDay, [1, 1, 1, 1]), night(1, .number, [odd, 1, 1, 1]),
+                        night(1, .number, [1, odd, 1, 1]), night(1, .number, [1, 1, odd, 1]), night(1, .number, [1, 1, 1, odd]),
+                        tile(odd, 1, 1, 1), tile(1, odd, 1, 1), tile(1, 1, odd, 1), tile(1, 1, 1, odd)] {
+                XCTAssertFalse(bad.isDrawable, "\(bad)")
+            }
+        }
+    }
+
+    func testAClockTimeOutsideTheDayIsTheFallback() throws {
+        try fallsBack(["24", "-0.01", "1e300"].flatMap { [Self.tile(value: $0, kind: "time_of_day"), Self.night(value: $0, kind: "time_of_day")] })
+    }
+
+    func testASparklineOfUnequalSeriesIsTheFallback() throws {
+        try fallsBack([Self.tile(v: "[1, 2]"), Self.tile(v: "[]"), Self.tile(low: "[0, 0]"), Self.tile(high: "[4, 4, 4, 4]"),
+                       Self.tile(low: "[]", high: "[]")])
+    }
+
+    func testAStartOrEndThatDoesNotParseIsTheFallback() throws {
+        for bad in ["", "latest", "2026-02-30", "2026-13-01", "10 Dec", "2026-12-10T00:00:00"] {
+            try fallsBack([Self.tile(start: bad), Self.tile(end: bad), Self.event(bad, "2026-12-10"), Self.event("2026-12-10", bad),
+                           Self.week(bad, "2026-12-10"), Self.week("2026-12-10", bad)])
+        }
+        for bad in ["", "2026-12-10", "2026-12-10 00:00:00", "2026-02-30T00:00:00", "2026-12-10T24:00:00", "2026-12-10T00:60:00", "2026-12-10T00:00:60",
+                    "2026-12-10T00:00", "2026-12-10T00:00:0", "2026-12-10T+1:00:00", "2026-12-10T00:00:00T", "2026-12-10T00:00:00Z"] {
+            try fallsBack([Self.night(start: bad), Self.night(end: bad)])
+        }
+    }
+
     func testThePageNeedsOnlyItsContractDayAndSections() throws {
         let bare = try page("")
         XCTAssertEqual(bare.sections, [])

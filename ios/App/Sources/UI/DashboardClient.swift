@@ -27,7 +27,7 @@ public struct DashboardToken: Equatable, Sendable, CustomStringConvertible, Cust
     var authorization: String { "Bearer " + value }
 }
 
-/// What the facade's `day` parameter may be: `latest`, or a day as YYYY-MM-DD. Nothing else can be made, so a
+/// What the facade's `day` parameter may be: `latest`, or a day of the calendar as YYYY-MM-DD. Nothing else can be made, so a
 /// day the server names can never change the request's URL.
 public struct DashboardDay: Hashable, Sendable {
     public static let latest = DashboardDay(text: "latest")
@@ -40,6 +40,11 @@ public struct DashboardDay: Hashable, Sendable {
         guard bytes.count == 10, bytes.enumerated().allSatisfy({ index, byte in
             index == 4 || index == 7 ? byte == UInt8(ascii: "-") : (0x30 ... 0x39).contains(byte)
         }) else { return nil }
+        func number(_ range: Range<Int>) -> Int { bytes[range].reduce(0) { $0 * 10 + Int($1) - 0x30 } }
+        let year = number(0 ..< 4), month = number(5 ..< 7)
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        guard year > 0, (1 ... 12).contains(month), (1 ... lengths[month - 1]).contains(number(8 ..< 10)) else { return nil }
         text = date
     }
 }

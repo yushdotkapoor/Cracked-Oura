@@ -82,9 +82,11 @@ final class DashboardClientTests: XCTestCase {
             XCTAssertNil(request.body)
             XCTAssertEqual(request.headers, ["Authorization": "Bearer " + testDashboardTokenText, "Accept": "application/json"])
         }
-        for bad in ["", "latest", "2026-12-9", "2026-12-091", "2026/12/09", "2026-12-0a", "2026-12-0&", "２０２６-12-09", "../../../x"] {
+        for bad in ["", "latest", "2026-12-9", "2026-12-091", "2026/12/09", "2026-12-0a", "2026-12-0&", "2026-00-10", "2026-13-01", "2026-12-00", "2026-12-32",
+                    "2026-11-31", "2026-02-29", "2100-02-29", "0000-01-01", "２０２６-12-09", "../../../x"] {
             XCTAssertNil(DashboardDay(bad), bad)
         }
+        for good in ["2028-02-29", "2000-02-29", "2026-01-31", "2026-12-31"] { XCTAssertEqual(DashboardDay(good)?.text, good) }
     }
 
     func testAnAnswerOver512KiBIsRefused() async {

@@ -1,6 +1,6 @@
 // The Today screen's answer as the app decodes it: contract 1 of backend/src/app_view.py, which is additive.
 // The decoder is tolerant: unknown fields are ignored, and a section of a kind the app does not know, or whose
-// fields do not read, is its fallback text. Every section kind except `verdict` is optional. The views draw
+// fields do not read or hold a value no view can draw (`isDrawable`), is its fallback text. Every section kind except `verdict` is optional. The views draw
 // the server's strings as plain text; nothing here is a link, a format or markup.
 
 import Foundation
@@ -66,6 +66,7 @@ public struct TodaySection: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.decode(String.self, forKey: .kind)
         fallback = (try? c.decode(String.self, forKey: .fallback)) ?? ""
+        let content: Content?
         switch kind {
         case "verdict": content = (try? Verdict(from: decoder)).map(Content.verdict)
         case "night": content = (try? Night(from: decoder)).map(Content.night)
@@ -75,6 +76,53 @@ public struct TodaySection: Decodable, Equatable, Sendable {
         case "tags": content = (try? Tags(from: decoder)).map(Content.tags)
         case "workouts": content = (try? Workouts(from: decoder)).map(Content.workouts)
         default: content = nil
+        }
+        self.content = content?.isDrawable == true ? content : nil
+    }
+}
+
+// MARK: - What can be drawn
+
+extension TodaySection.Content {
+    /// No number that is not finite, no clock time outside the day, no sparkline of unequal series, and no start or
+    /// end that is not a date or time: a view may compute with all of them.
+    var isDrawable: Bool {
+        switch self {
+        case .verdict(let verdict):
+            return verdict.scores.allSatisfy { Self.finite([$0.value, $0.baseline, $0.low, $0.high]) }
+        case .night(let night):
+            let stages = night.stages
+            return Self.finite([stages?.deepS, stages?.remS, stages?.lightS, stages?.awakeS])
+                && night.items.allSatisfy { Self.fits($0.value, $0.valueKind) }
+                && [night.bedtimeStart, night.bedtimeEnd].allSatisfy { $0.map(Self.isLocalTime) ?? true }
+        case .tiles(let tiles):
+            return tiles.items.allSatisfy { tile in
+                let spark = tile.spark
+                return Self.fits(tile.value, tile.valueKind) && Self.finite(spark.v + spark.low + spark.high)
+                    && spark.low.count == spark.v.count && spark.high.count == spark.v.count && Self.areDays(spark.start, spark.end)
+            }
+        case .alerts(let alerts): return alerts.event.map { Self.areDays($0.start, $0.end) } ?? true
+        case .week(let week): return Self.areDays(week.weekStart, week.weekEnd)
+        case .tags, .workouts: return true
+        }
+    }
+
+    private static func finite(_ values: [Double?]) -> Bool { values.allSatisfy { $0?.isFinite ?? true } }
+
+    private static func fits(_ value: Double?, _ kind: ValueKind) -> Bool {
+        guard let value else { return true }
+        return kind == .timeOfDay ? value >= 0 && value < 24 : value.isFinite
+    }
+
+    private static func areDays(_ start: String, _ end: String) -> Bool { DashboardDay(start) != nil && DashboardDay(end) != nil }
+
+    /// "2026-08-09T00:16:37", as the server's `local_time` writes it.
+    private static func isLocalTime(_ text: String) -> Bool {
+        let parts = text.split(separator: "T", omittingEmptySubsequences: false)
+        guard parts.count == 2, DashboardDay(String(parts[0])) != nil else { return false }
+        let clock = parts[1].split(separator: ":", omittingEmptySubsequences: false)
+        return clock.count == 3 && zip(clock, [24, 60, 60]).allSatisfy { digits, limit in
+            digits.utf8.count == 2 && digits.utf8.allSatisfy { (0x30 ... 0x39).contains($0) } && Int(digits)! < limit
         }
     }
 }
