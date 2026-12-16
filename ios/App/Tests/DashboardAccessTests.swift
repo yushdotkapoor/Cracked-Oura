@@ -19,6 +19,7 @@ final class DashboardAccessTests: XCTestCase {
     /// The app's services (a fake Keychain with a server's credentials, its uploader and state store) and the
     /// dashboard over them, wired as the app wires it.
     private final class World {
+        let backend = FailingKeychain()
         let app: UIAppScreensTests.World
         let transport = ScriptedTransport()
         let tokens: OwnedTokens
@@ -26,7 +27,7 @@ final class DashboardAccessTests: XCTestCase {
         private(set) var generation = ""
 
         init(token: DashboardToken? = nil) throws {
-            app = try UIAppScreensTests.World(backend: FailingKeychain(), transport: transport)
+            app = try UIAppScreensTests.World(backend: backend, transport: transport)
             generation = try app.services.credentials.useServer()
             tokens = OwnedTokens(token)
             model = DashboardModel(services: app.services, tokens: tokens)
@@ -175,6 +176,31 @@ final class DashboardAccessTests: XCTestCase {
         await second.value
         XCTAssertEqual(transport.requests.count, 1)
         XCTAssertEqual(model.state, .locked)
+    }
+
+    /// What goes missing while the request is out does not end the asking: its answer does.
+    func testAskingLastsUntilTheAnswer() async throws {
+        let gone: [(String, (World) throws -> Void)] = [
+            ("passcode", { $0.tokens.hasPasscode = false }),
+            ("server", { try $0.backend.inner.delete(service: CredentialStore.configService, account: CredentialStore.currentAccount) }),
+        ]
+        for (what, goes) in gone {
+            let w = try await World.entering()
+            let model = w.model, transport = w.transport
+            transport.hold()
+            transport.then(Self.error(409, "dashboard_not_granted"))
+            let run = Task { await model.submit("ABCD-EFGH") }
+            await waitUntil("the request") { transport.waiting == 1 }
+            try goes(w)
+            await model.refresh()
+            XCTAssertEqual(model.state, .asking, what)
+            transport.release()
+            await run.value
+            XCTAssertEqual(model.state, .accessFailed(.notGranted), what)
+            // Shown again, it says what is missing.
+            await model.refresh()
+            XCTAssertEqual(model.state, what == "server" ? .noServer : .noPasscode, what)
+        }
     }
 
     // MARK: The passcode

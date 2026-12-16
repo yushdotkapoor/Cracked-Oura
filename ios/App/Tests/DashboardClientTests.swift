@@ -174,4 +174,34 @@ final class DashboardClientTests: XCTestCase {
         XCTAssertEqual(unreadable, .unreachable)
         XCTAssertEqual(transport.requests.count, 2)
     }
+
+    /// The same for "Get access" (dash-token-delivery.md §2.7 step 3): each request goes with the credentials of its
+    /// moment, and credentials that cannot be read are not a phone without a server.
+    func testGetAccessReadsTheCredentialsAtEachCall() async throws {
+        let backend = FailingKeychain()
+        let credentials = dashboardCredentials(backend)
+        let transport = ScriptedTransport()
+        let connections = FakeConnections(transport)
+        let server = CurrentDashboardServer(credentials: credentials, connections: connections, log: log)
+        let code = try XCTUnwrap(DashboardCode(typed: "ABCD-EFGH"))
+        guard case .noServer = await server.access(code) else { return XCTFail("no credentials") }
+        var generation = ""
+        for index in 1 ... 2 {
+            var parts = BundleParts()
+            parts.name = "phone-\(index)"
+            parts.baseURL = "https://host\(index).example.test:27443"
+            parts.token = "cor1_0000000\(index)_" + String(repeating: "D", count: 43)
+            generation = try credentials.useServer(parts, seed: UInt8(20 + index))
+            transport.then(json(200, "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\"}"))
+            guard case .granted(testDashboardToken, let device) = await server.access(code) else { return XCTFail("bundle \(index)") }
+            XCTAssertEqual(device, parts.name)
+            XCTAssertEqual(transport.requests.last?.url.host, "host\(index).example.test")
+            XCTAssertEqual(transport.requests.last?.headers["Authorization"], "Bearer " + parts.token)
+            XCTAssertEqual(connections.made.last?.certificate, madeUpCertificate(notAfter: "270115213000Z", seed: UInt8(20 + index)))
+        }
+        try backend.inner.delete(service: CredentialStore.caService, account: generation)
+        XCTAssertThrowsError(try credentials.current())
+        guard case .failed(.noUsableAnswer) = await server.access(code) else { return XCTFail("unreadable credentials") }
+        XCTAssertEqual(transport.requests.count, 2)
+    }
 }
