@@ -1267,6 +1267,39 @@ fix a profile.
 - Don't force-quit Ring Sync. The Oura app's Bluetooth access stays off.
 - Every rule of 6.11 holds.
 
+### 7.6 Server, then iPhone: your dashboard on the phone (available with Release 1)
+
+**Not yet:** skip this until your Ring Sync app has a **Today** tab. It comes with Release 1 of the app.
+
+The phone gets read-only access to the dashboard with a one-time code. First update the server (7.1). Then
+see the phone's name (the one you gave `add-app` in 5.2) and print a code for it:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring list-devices
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring grant-dashboard "$PHONE"
+```
+
+On the iPhone, within 10 minutes: open **Today**, tap **Get access** and type the code. Then Face ID once.
+
+**Success:** Today loads. `ring list-devices` then also shows the phone's name with `-dash` at the end: that
+is the dashboard access.
+
+**If it fails:** the code works once, within 10 minutes, and only on that phone. Run the command again for a
+new one; it replaces the old code. Access the phone has already keeps working until the new code is used.
+
+To end the dashboard access alone (also a code you printed and did not use):
+
+```sh
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring revoke-device "$PHONE-dash"
+```
+
+Uploads go on, and you can give access again with a new code. **If the phone is lost,** retire it instead
+(8.2): that ends its uploads, its dashboard access and any open code, at once. Until then, someone who holds
+the phone and knows its passcode can read the dashboard pages.
+
 ## 8. Recurring chores
 
 ### 8.1 Server: add a browser device (a new Mac, an iPad, another phone's browser)
