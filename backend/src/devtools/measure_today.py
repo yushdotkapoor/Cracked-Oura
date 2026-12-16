@@ -42,6 +42,9 @@ CHANGED = (
     "the database changed during the measurement (an upload or an import), so these times are not "
     "reliable. Run the command again."
 )
+# A transaction still open in the service can have written part of its pages: a read then fails although the
+# file's signature stays the same, so every failure text gives this advice too.
+OR_A_WRITE = "or a write was in progress; run it again."
 
 
 class Refused(Exception):
@@ -84,12 +87,15 @@ def _measure(day: str) -> Tuple[List[str], str]:
         engine.dispose()
         calls.append(_call(day))
     statuses = {status for status, _, _ in calls}
-    if statuses == {404}:
+    if statuses == {404} and day == "latest":
         raise Refused("there is no data in this database yet.")
-    if statuses != {200}:
+    if 500 in statuses:  # the route logs this one, and only this one
         raise Refused(
-            "the Today screen failed on this data; the log line above says where."
+            f"the Today screen failed on this data (the log line above says where), {OR_A_WRITE}"
         )
+    if statuses != {200}:
+        codes = ", ".join(str(status) for status in sorted(statuses - {200}))
+        raise Refused(f"the Today screen refused a day (HTTP {codes}), {OR_A_WRITE}")
     raw = calls[0][1]
     body = json.loads(raw)
     tiles = next(s["items"] for s in body["sections"] if s["kind"] == "tiles")
@@ -114,8 +120,21 @@ def _earlier_days(latest: str) -> List[str]:
 
 
 def run() -> None:
-    """Prints the measurement. Raises Refused."""
+    """
+    Prints the measurement. Raises nothing but Refused: another exception's message or traceback could hold a
+    health value, so only its class is kept.
+    """
     paths.READ_ONLY = True
+    try:
+        _run()
+    except Refused:
+        raise
+    except Exception as e:
+        name = e.__class__.__name__
+        raise Refused(f"the measurement failed ({name}), {OR_A_WRITE}") from None
+
+
+def _run() -> None:
     _check_data_dir()
     from backend.src import database
     from backend.src.insights import data

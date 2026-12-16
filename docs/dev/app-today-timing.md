@@ -27,5 +27,7 @@ The target is at most 40960 bytes, and a few seconds (a few thousand ms) in COLD
 gives up after 20000 ms.
 
 - "the database changed during the measurement": an upload or an import came in. Run the command again.
+- "... or a write was in progress; run it again": do that. If it fails again, the data or the code is the cause:
+  send the message, which holds no health value.
 - "this is not a Cracked Oura data directory": `CRACKED_OURA_DATA_DIR` points somewhere else.
 - "rows still in the -wal file were not read": the newest rows are missing from the measurement. The times still count.

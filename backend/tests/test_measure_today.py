@@ -248,3 +248,108 @@ def test_it_refuses_what_is_not_a_data_directory(tmp_path, kind):
     assert done.returncode == 1 and done.stdout == ""
     assert "not a Cracked Oura data directory" in done.stderr
     assert _state(tmp_path) == before
+
+
+# --- failures: no health value, and advice that is true --------------------------------------------
+
+SECRET = "48613.77"
+# The command after the code in argv[1] has stubbed something; `boom` raises with a planted number.
+STUBBED = """
+import os, sys
+from backend.src import cli, paths
+from backend.src.devtools import measure_today
+def boom(*args, **kwargs):
+    raise ValueError("planted 48613.77")
+exec(sys.argv[1])
+sys.exit(cli.main(["app", "measure-today"]))
+"""
+AGAIN = "or a write was in progress; run it again."
+# Fails at the nth call of data._db_signature that run() makes itself (the snapshot's own calls pass).
+SIGNATURE = """
+paths.READ_ONLY = True
+from backend.src.insights import data
+real, seen = data._db_signature, []
+def signature():
+    if sys._getframe(1).f_globals["__name__"] == measure_today.__name__:
+        seen.append(1)
+        if len(seen) >= {n}:
+            boom()
+    return real()
+data._db_signature = signature
+"""
+
+
+def _fail(data_dir, stub):
+    done = _run(data_dir, sys.executable, "-c", STUBBED, stub)
+    assert done.returncode == 1
+    for text in (done.stdout, done.stderr):
+        assert SECRET not in text and "Traceback" not in text
+    return done
+
+
+@pytest.mark.parametrize(
+    "stub",
+    [
+        "measure_today._check_data_dir = boom",
+        "measure_today._call = boom",
+        "measure_today._measure = boom",
+        "measure_today._earlier_days = boom",
+        "measure_today.platform.python_version = boom",
+        SIGNATURE.format(n=1),
+        SIGNATURE.format(n=2),
+    ],
+    ids=["check", "call", "measure", "days", "version", "signature", "last-signature"],
+)
+def test_an_unexpected_failure_prints_its_class_only(data_dir, stub):
+    done = _fail(data_dir, stub)
+    assert done.stderr == f"Error: the measurement failed (ValueError), {AGAIN}\n"
+
+
+def test_a_failed_today_screen_prints_no_body_and_names_the_log_line(data_dir):
+    """The first call succeeds, so a whole body of health values is at hand when the second one fails."""
+    done = _fail(
+        data_dir,
+        "from backend.src import app_view\n"
+        "real, calls = app_view.today, []\n"
+        "def today(day, ring):\n"
+        "    calls.append(1)\n"
+        "    return real(day, ring) if len(calls) == 1 else boom()\n"
+        "paths.READ_ONLY = True\n"
+        "app_view.today = today\n",
+    )
+    *logged, last = done.stderr.splitlines()
+    assert logged[0].endswith("The Today screen failed (ValueError).")
+    assert last == (
+        "Error: the Today screen failed on this data (the log line above says where), "
+        + AGAIN
+    )
+    for value in IN_BODIES:
+        assert value not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "day, status, stderr",
+    [
+        ("latest", 400, f"the Today screen refused a day (HTTP 400), {AGAIN}"),
+        ("latest", 404, "there is no data in this database yet."),
+        ("2026-11-29", 404, f"the Today screen refused a day (HTTP 404), {AGAIN}"),
+    ],
+)
+def test_a_refused_day_claims_no_log_line(data_dir, day, status, stderr):
+    done = _fail(
+        data_dir,
+        "real = measure_today._call\n"
+        f"measure_today._call = lambda day: ({status}, b'{SECRET}', 1.0) if day == {day!r} else real(day)\n",
+    )
+    assert done.stderr == f"Error: {stderr}\n"
+
+
+def test_a_failure_after_a_write_is_reported_as_a_change(data_dir):
+    done = _fail(
+        data_dir,
+        "def days(latest):\n"
+        "    os.utime(paths.get_user_data_dir() / 'oura_database.db', (1, 1))\n"
+        "    boom()\n"
+        "measure_today._earlier_days = days\n",
+    )
+    assert "the database changed during the measurement" in done.stderr
