@@ -269,15 +269,15 @@ def test_the_cli_says_when_the_dashboard_token_is_revoked_too(env, capsys):
     assert "dashboard" not in capsys.readouterr().out
 
 
-def test_the_status_lists_the_phone_once(env, capsys):
-    """The dashboard token is not an upload device: neither the status's devices nor `cli ring status` has it."""
+def test_the_status_lists_the_phone_once_and_the_cli_lists_both(env, capsys):
+    """A dashboard token is not an upload device, but the owner sees in the CLI what can read the dashboard."""
     ring_id, _, _, _ = _phone(env)
     assert [(d["id"], d["name"]) for d in service.status(include_devices=True)["devices"]] == [(ring_id, "phone")]
     assert cli.main(["ring", "status"]) == 0
     out = capsys.readouterr().out
-    assert "  phone: active" in out and "phone-dash" not in out
+    assert "  phone: active" in out and "  phone-dash: active" in out
     assert cli.main(["ring", "list-devices"]) == 0
-    assert "phone-dash" in capsys.readouterr().out  # the list of tokens still shows it
+    assert "phone-dash" in capsys.readouterr().out
 
 
 def test_the_cascade_reaches_dashboard_entries_only(env):

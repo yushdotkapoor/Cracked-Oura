@@ -1181,7 +1181,7 @@ def _status_lines(status: Dict[str, Any]) -> List[str]:
 
 def _device_lines() -> List[str]:
     try:
-        listed = [d for d in ring_devices.list_devices() if d["scope"] == ring_devices.SCOPE]
+        listed = ring_devices.list_devices()
     except ring_devices.DeviceFileError as e:
         return ["", f"Device tokens:   {e}"]
     if not listed:
