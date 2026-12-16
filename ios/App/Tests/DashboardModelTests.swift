@@ -63,52 +63,61 @@ final class DashboardLockPolicyTests: XCTestCase {
     }
 }
 
+/// The token's store as the owner's Face ID answers it. `testDevice` is the device name of `BundleParts`.
+let testDevice = "phone-1"
+
+final class OwnedTokens: DashboardTokenStore, @unchecked Sendable {
+    struct Refused: Error {}
+    private let lock = NSLock()
+    private var _kept: [String: DashboardToken]
+    private var _asked = 0, _stores = 0
+    private var waiting: CheckedContinuation<Void, Never>?
+    var refuses = false, unreadable = false, holds = false, hasPasscode = true, failsToStore = false
+
+    init(_ kept: DashboardToken?) { _kept = kept.map { [testDevice: $0] } ?? [:] }
+
+    var kept: [String: DashboardToken] {
+        get { lock.withLock { _kept } }
+        set { lock.withLock { _kept = newValue } }
+    }
+    /// How often the owner was asked, and a token was to be stored.
+    var asked: Int { lock.withLock { _asked } }
+    var stores: Int { lock.withLock { _stores } }
+    func canStore() -> Bool { hasPasscode }
+    func hasToken(device: String) throws -> Bool {
+        if unreadable { throw Refused() }
+        return kept[device] != nil
+    }
+    func read(device: String) async throws -> DashboardToken? {
+        lock.withLock { _asked += 1 }
+        if holds { await withCheckedContinuation { c in lock.withLock { waiting = c } } }
+        if refuses { throw Refused() }
+        return kept[device]
+    }
+    func release() {
+        lock.withLock {
+            defer { waiting = nil }
+            return waiting
+        }?.resume()
+    }
+    var isWaiting: Bool { lock.withLock { waiting != nil } }
+    func store(_ token: DashboardToken, device: String) throws {
+        try lock.withLock {
+            _stores += 1
+            if failsToStore { throw Refused() }
+            _kept = [device: token]
+        }
+    }
+}
+
 final class DashboardModelTests: XCTestCase {
     private static let start: UInt64 = 1_800_000_000_000
     private static let noData = "{\"detail\": \"No data for this day.\", \"code\": \"no_data\"}"
 
-    /// The token's store as the owner's Face ID answers it, and the token on its way.
-    final class Access: DashboardTokenStore, DashboardAccessSource, @unchecked Sendable {
-        struct Refused: Error {}
-        private let lock = NSLock()
-        private var _kept: DashboardToken?
-        private var _asked = 0
-        private var waiting: CheckedContinuation<Void, Never>?
-        var refuses = false, unreadable = false, holds = false
-        var arrived: DashboardToken?
-
-        init(_ kept: DashboardToken?) { _kept = kept }
-
-        var kept: DashboardToken? { lock.withLock { _kept } }
-        var asked: Int { lock.withLock { _asked } }
-        func hasToken() throws -> Bool {
-            if unreadable { throw Refused() }
-            return kept != nil
-        }
-        func read() async throws -> DashboardToken? {
-            lock.withLock { _asked += 1 }
-            if holds { await withCheckedContinuation { c in lock.withLock { waiting = c } } }
-            if refuses { throw Refused() }
-            return kept
-        }
-        func release() {
-            lock.withLock {
-                defer { waiting = nil }
-                return waiting
-            }?.resume()
-        }
-        var isWaiting: Bool { lock.withLock { waiting != nil } }
-        func save(_ token: DashboardToken) throws { lock.withLock { _kept = token } }
-        func take() async throws -> DashboardToken? {
-            defer { arrived = nil }
-            return arrived
-        }
-    }
-
     private final class World {
         let clock = SteppedClock(DashboardModelTests.start)
         let transport = ScriptedTransport()
-        let access: Access
+        let tokens: OwnedTokens
         let log = RecordingLog()
         let model: DashboardModel
         let changes = Counter()
@@ -116,9 +125,9 @@ final class DashboardModelTests: XCTestCase {
         init(server: Bool = true, token: DashboardToken? = testDashboardToken) throws {
             let credentials = dashboardCredentials()
             if server { _ = try credentials.useServer() }
-            access = Access(token)
+            tokens = OwnedTokens(token)
             model = DashboardModel(server: CurrentDashboardServer(credentials: credentials, connections: FakeConnections(transport), log: log),
-                                   tokens: access, access: access, clock: clock)
+                                   tokens: tokens, clock: clock)
             model.onChange { [changes] in changes.add() }
         }
 
@@ -158,14 +167,15 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(bare.model.state, .noServer)
         let noToken = try World(token: nil)
         await noToken.model.refresh()
-        XCTAssertEqual(noToken.model.state, .noAccess)
+        XCTAssertEqual(noToken.model.state, .noAccess(device: testDevice))
         await noToken.model.unlock()
-        XCTAssertEqual(noToken.model.state, .noAccess)
+        XCTAssertEqual(noToken.model.state, .noAccess(device: testDevice))
+        XCTAssertEqual(noToken.tokens.asked, 0)
         let ready = try World()
         await ready.model.refresh()
         XCTAssertEqual(ready.model.state, .locked)
         let unreadable = try World()
-        unreadable.access.unreadable = true
+        unreadable.tokens.unreadable = true
         await unreadable.model.refresh()
         XCTAssertEqual(unreadable.model.state, .locked, "a store that cannot tell is not one without a token")
         for w in [bare, noToken, ready, unreadable] { XCTAssertEqual(w.transport.requests.count, 0, "nothing is asked while locked") }
@@ -186,16 +196,16 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(w.transport.requests.first?.headers["Authorization"], "Bearer " + testDashboardTokenText)
         XCTAssertGreaterThanOrEqual(w.changes.value, 2)
         await model.unlock()
-        XCTAssertEqual(w.access.asked, 1, "already unlocked")
+        XCTAssertEqual(w.tokens.asked, 1, "already unlocked")
     }
 
     func testARefusedOwnerStaysLocked() async throws {
         let w = try World()
-        w.access.refuses = true
+        w.tokens.refuses = true
         await w.model.unlock()
         XCTAssertEqual(w.model.state, .locked)
         XCTAssertEqual(w.transport.requests.count, 0)
-        w.access.refuses = false
+        w.tokens.refuses = false
         w.transport.then(json(404, Self.noData))
         await w.model.unlock()
         XCTAssertEqual(w.model.state, .noData)
@@ -203,9 +213,9 @@ final class DashboardModelTests: XCTestCase {
 
     func testTheOwnerIsAskedOnceAtATime() async throws {
         let w = try World()
-        w.access.holds = true
+        w.tokens.holds = true
         w.transport.then(json(404, Self.noData))
-        let model = w.model, access = w.access
+        let model = w.model, access = w.tokens
         let first = Task { await model.unlock() }
         await waitUntil("Face ID") { access.isWaiting }
         await model.unlock()
@@ -218,7 +228,7 @@ final class DashboardModelTests: XCTestCase {
     func testEachAnswerIsItsState() async throws {
         func code(_ status: Int, _ code: String) -> ScriptedTransport.Answer { errorBody(status, code) }
         let cases: [(ScriptedTransport.Answer, DashboardState)] = [
-            (json(404, Self.noData), .noData), (code(401, "bad_token"), .refused), (code(403, "scope"), .needsUpdate),
+            (json(404, Self.noData), .noData), (code(401, "bad_token"), .refused(device: testDevice)), (code(403, "scope"), .needsUpdate),
             (code(404, "not_found"), .needsUpdate), (code(500, "internal"), .stale(since: nil, reached: true)),
             (.failure(.network), .stale(since: nil, reached: false)),
         ]
@@ -229,7 +239,6 @@ final class DashboardModelTests: XCTestCase {
             XCTAssertEqual(w.model.state, expected)
             XCTAssertNotNil(expected.text)
         }
-        XCTAssertTrue(try XCTUnwrap(DashboardState.refused.text).contains("add-dash again"))
         XCTAssertEqual(DashboardState.needsUpdate.text, "Your server or this app needs an update.")
         XCTAssertEqual(DashboardState.noData.text, "No data yet.")
     }
@@ -259,7 +268,7 @@ final class DashboardModelTests: XCTestCase {
         let w = try await World.loaded()
         w.transport.then(errorBody(401, "bad_token"))
         await w.model.refresh()
-        XCTAssertEqual(w.model.state, .refused)
+        XCTAssertEqual(w.model.state, .refused(device: testDevice))
         w.transport.then(.failure(.network))
         await w.model.refresh()
         XCTAssertEqual(w.model.state, .stale(since: nil, reached: false))
@@ -344,10 +353,10 @@ final class DashboardModelTests: XCTestCase {
         await w.model.previousDay()
         await w.model.latestDay()
         XCTAssertEqual(w.transport.requests.count, 2, "no token is left to ask with")
-        XCTAssertEqual(w.access.asked, 1)
+        XCTAssertEqual(w.tokens.asked, 1)
         w.transport.then(.failure(.network))
         await w.model.unlock()
-        XCTAssertEqual(w.access.asked, 2, "the owner is asked again")
+        XCTAssertEqual(w.tokens.asked, 2, "the owner is asked again")
         XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "no page was kept")
     }
 
@@ -414,8 +423,8 @@ final class DashboardModelTests: XCTestCase {
     /// Face ID answered after the app has left the screen does not unlock it.
     func testAnUnlockLeftBehindDoesNotCount() async throws {
         let w = try World()
-        w.access.holds = true
-        let model = w.model, access = w.access
+        w.tokens.holds = true
+        let model = w.model, access = w.tokens
         let run = Task { await model.unlock() }
         await waitUntil("Face ID") { access.isWaiting }
         model.enterBackground()
@@ -425,28 +434,5 @@ final class DashboardModelTests: XCTestCase {
         await model.enterForeground()
         XCTAssertEqual(model.state, .locked)
         XCTAssertEqual(w.transport.requests.count, 0)
-    }
-
-    // MARK: Access
-
-    func testANewTokenIsKeptAndOpenedByTheOwner() async throws {
-        let w = try World(token: nil)
-        let none = try await w.model.takeAccess()
-        XCTAssertFalse(none)
-        w.access.arrived = testDashboardToken
-        let taken = try await w.model.takeAccess()
-        XCTAssertTrue(taken)
-        XCTAssertEqual(w.access.kept, testDashboardToken)
-        XCTAssertEqual(w.model.state, .locked)
-        // A later one replaces the one in use, and what that one loaded is dropped.
-        w.transport.then(json(200, dashboardPage("2026-12-10")))
-        await w.model.unlock()
-        let newer = try XCTUnwrap(DashboardToken("cod1_89abcdef_" + String(repeating: "C", count: 43)))
-        w.access.arrived = newer
-        _ = try await w.model.takeAccess()
-        XCTAssertEqual(w.model.state, .locked)
-        w.transport.then(json(404, Self.noData))
-        await w.model.unlock()
-        XCTAssertEqual(w.transport.requests.last?.headers["Authorization"], newer.authorization)
     }
 }

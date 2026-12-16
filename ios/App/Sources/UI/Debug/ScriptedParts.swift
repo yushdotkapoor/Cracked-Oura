@@ -126,19 +126,35 @@ struct NoBackupExclusion: BackupExcluding {
 // MARK: - The dashboard
 
 /// The facade with three made-up days: a whole page a day, with every kind of section and one kind the app does
-/// not know. Its answers are JSON read through the real DashboardClient; any token is accepted.
+/// not know. Its answers are JSON read through the real clients; any token is accepted.
 struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     static let days = ["2026-12-08", "2026-12-09", "2026-12-10"]
 
+    /// The one code that is granted, every time; any other is refused.
+    static let code = "ABCD-EFGH"
+    static let token = DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43))!
+
     let log: Log
-    var isSetUp: Bool { true }
+    private let address = ServerAddress.parse("https://scripted.example")!
+    func device() throws -> String? { "iphone" }
+
+    init(log: Log) { self.log = log }
+
+    func access(_ code: DashboardCode) async -> DashboardGrant {
+        await ServerClient(address: address, token: DeviceToken("cor1_00000000_" + String(repeating: "A", count: 43))!, transport: self)
+            .grant(code, device: "iphone", log: log)
+    }
 
     func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer {
-        await DashboardClient(address: ServerAddress.parse("https://scripted.example")!, token: token, transport: self, log: log)
-            .today(day)
+        await DashboardClient(address: address, token: token, transport: self, log: log).today(day)
     }
 
     func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
+        if request.method == "POST" {
+            return .success(request.body == Array(#"{"code":"ABCDEFGH"}"#.utf8)
+                ? HTTPResponse(status: 200, headers: [:], body: Array("{\"contract\": 1, \"token\": \"\(Self.token.value)\"}".utf8))
+                : HTTPResponse(status: 409, headers: [:], body: Array(#"{"detail": "scripted", "code": "dashboard_not_granted"}"#.utf8)))
+        }
         let query = request.url.query ?? ""
         let index = query == "day=latest" ? Self.days.count - 1 : Self.days.firstIndex { query == "day=" + $0 }
         guard let index else {
@@ -214,23 +230,17 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     }
 }
 
-/// A dashboard token's store and its way in, in memory: what `arrived` is taken once, and the owner is never asked.
-final class MemoryDashboardAccess: DashboardTokenStore, DashboardAccessSource, @unchecked Sendable {
+/// A dashboard token's store in memory, by device name. The owner is never asked.
+final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var kept: DashboardToken?
-    private var arrived: DashboardToken?
+    private var kept: [String: DashboardToken]
 
-    init(kept: DashboardToken? = nil, arrived: DashboardToken? = nil) { (self.kept, self.arrived) = (kept, arrived) }
+    init(_ kept: [String: DashboardToken] = [:]) { self.kept = kept }
 
-    func hasToken() throws -> Bool { lock.withLock { kept != nil } }
-    func read() async throws -> DashboardToken? { lock.withLock { kept } }
-    func save(_ token: DashboardToken) throws { lock.withLock { kept = token } }
-    func take() async throws -> DashboardToken? {
-        lock.withLock {
-            defer { arrived = nil }
-            return arrived
-        }
-    }
+    func canStore() -> Bool { true }
+    func hasToken(device: String) throws -> Bool { lock.withLock { kept[device] != nil } }
+    func read(device: String) async throws -> DashboardToken? { lock.withLock { kept[device] } }
+    func store(_ token: DashboardToken, device: String) throws { lock.withLock { kept = [device: token] } }
 }
 
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.
@@ -261,8 +271,8 @@ struct ScriptedFakes {
         server.backupLastOkMs = clock.nowMs()
         holding = BundleHolding(directory: URL(fileURLWithPath: root + "/PairingBundle", isDirectory: true),
                                 backup: NoBackupExclusion())
-        let access = MemoryDashboardAccess(kept: DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43)))
-        dashboard = DashboardModel(server: ScriptedDashboardServer(log: log), tokens: access, access: access, clock: clock)
+        dashboard = DashboardModel(server: ScriptedDashboardServer(log: log),
+                                   tokens: MemoryDashboardTokens(["iphone": ScriptedDashboardServer.token]), clock: clock)
         var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(backend: keychain), accounts: keychain,
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),

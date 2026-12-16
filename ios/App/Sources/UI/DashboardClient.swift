@@ -49,7 +49,7 @@ public enum DashboardAnswer: Equatable, Sendable {
     case page(TodayPage)
     /// 404 `no_data`: an empty database, or nothing for this day.
     case noData
-    /// 401 `bad_token`: the token was revoked, or the phone's certificate is another one.
+    /// 401 `bad_token`: the token was revoked or replaced, or the phone's certificate is another one.
     case refused
     /// 404 `not_found` or 403 `scope`, and nothing else: the app and the server do not fit each other.
     case needsUpdate
@@ -110,9 +110,11 @@ public struct DashboardClient: Sendable {
 
 /// The facade as DashboardModel asks it (the debug build's scripted one: `ScriptedDashboardServer`).
 public protocol DashboardServer: Sendable {
-    /// Whether this phone has a server; a Keychain that cannot be read now counts as one.
-    var isSetUp: Bool { get }
+    /// This phone's name on its server; nil without a server. Throws when the credentials cannot be read now.
+    func device() throws -> String?
     func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer
+    /// Asks for a dashboard token with the owner's code: one request, never repeated.
+    func access(_ code: DashboardCode) async -> DashboardGrant
 }
 
 /// The facade with the credentials in force at each call (as `CurrentServerAPI`): made from the app's one
@@ -128,9 +130,7 @@ public struct CurrentDashboardServer: DashboardServer {
         self.log = log
     }
 
-    public var isSetUp: Bool {
-        do { return try credentials.current() != nil } catch { return true }
-    }
+    public func device() throws -> String? { try credentials.current()?.deviceName }
 
     public func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer {
         let current: ServerCredentials?
@@ -139,5 +139,30 @@ public struct CurrentDashboardServer: DashboardServer {
         guard let transport = connections.transport(address: current.address, caDER: current.caDER, identity: current.identity)
         else { return .unreachable }
         return await DashboardClient(address: current.address, token: token, transport: transport, log: log).today(day)
+    }
+
+    public func access(_ code: DashboardCode) async -> DashboardGrant {
+        let current: ServerCredentials?
+        do { current = try credentials.current() } catch { return .failed(.noUsableAnswer) }
+        guard let current else { return .noServer }
+        guard let client = current.client(connections: connections) else { return .failed(.noUsableAnswer) }
+        return await client.grant(code, device: current.deviceName, log: log)
+    }
+}
+
+extension ServerClient {
+    /// `dashboardToken(code:)` as the dashboard reads it. Logs the status only.
+    func grant(_ code: DashboardCode, device: String, log: Log) async -> DashboardGrant {
+        switch await dashboardToken(code: code) {
+        case .ok(let token):
+            log.note("dashboard", "access: a token came")
+            return .granted(token, device: device)
+        case .refused(let error):
+            log.note("dashboard", "access: refused, status \(error.status.map(String.init) ?? "-")")
+            return .failed(.of(error))
+        case .noAnswer(let failure):
+            log.note("dashboard", "access: no answer (\(failure))")
+            return .failed(.noUsableAnswer)
+        }
     }
 }

@@ -96,6 +96,15 @@ final class UIScriptedPartsTests: XCTestCase {
         }
         XCTAssertNil(model.day.previous)
         XCTAssertEqual(log.lines.count, 3)
+        // "Get access" over the scripted server: one code is granted.
+        let fresh = DashboardModel(server: ScriptedDashboardServer(log: log), tokens: MemoryDashboardTokens(), clock: SimClock(nowMs: WizardWorld.start))
+        await fresh.refresh()
+        XCTAssertEqual(fresh.state, .noAccess(device: "iphone"))
+        for (code, expected) in [("WXYZ-2345", DashboardState.accessFailed(.notGranted)), (ScriptedDashboardServer.code, .locked)] {
+            fresh.getAccess()
+            await fresh.submit(code)
+            XCTAssertEqual(fresh.state, expected)
+        }
         // The scripted page's fields are the server's.
         func shapes(_ body: [UInt8]) throws -> [String: Set<String>] {
             var found: [String: Set<String>] = [:]

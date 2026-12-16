@@ -1,7 +1,8 @@
 // The dashboard's state as data (native-app plan, "Dashboard lock and access states"; security model "In memory
 // and on screen"). One model is shared by the dashboard tabs: one lock, one selected day. The views draw `state`
-// and call `refresh` (shown, pulled, retried), `unlock`, the day moves, and `enterBackground` and
-// `enterForeground` from the app's scene phase (`.background` and `.active`).
+// and call `refresh` (shown, pulled, retried), `unlock`, the day moves, "Get access" (`getAccess`, `submit`,
+// `cancelAccess`; DashboardAccess.swift), and `enterBackground` and `enterForeground` from the app's scene phase
+// (`.background` and `.active`).
 //
 // While locked, neither the token nor anything the server sent is in memory. Nothing is written to disk, and
 // nothing is asked of the server in the background.
@@ -43,27 +44,6 @@ public struct LockPolicy: Sendable {
         defer { backgroundSinceMs = nil }
         return check()
     }
-}
-
-// MARK: - The token's store and its way in
-
-/// Where the dashboard token is kept. On the phone a Keychain item only Face ID or the passcode opens
-/// (WP-DASH-LOCK); in tests and the scripted fakes, memory.
-public protocol DashboardTokenStore: Sendable {
-    /// Whether a token is kept. Never asks the owner.
-    func hasToken() throws -> Bool
-    /// The token, once the owner has passed Face ID or typed the passcode; nil when none is kept. Throws when the
-    /// owner was refused or cancelled.
-    func read() async throws -> DashboardToken?
-    /// Keeps `token` in place of any other.
-    func save(_ token: DashboardToken) throws
-}
-
-/// How a new dashboard token reaches this phone. The delivery is being designed; what it must check (that the
-/// token is for the server in force) is its own.
-public protocol DashboardAccessSource: Sendable {
-    /// The token that has arrived, or nil when none has.
-    func take() async throws -> DashboardToken?
 }
 
 // MARK: - The selected day
@@ -109,26 +89,66 @@ public enum DashboardState: Equatable, Sendable {
         public let atMs: UInt64
     }
 
-    case noServer, noAccess, locked, loading
+    case noServer
+    /// Without a passcode the token could not be kept.
+    case noPasscode
+    /// `device`: this phone's name on the server, for the command.
+    case noAccess(device: String)
+    /// The owner types the one-time code. `malformed`: what was typed last is not a code, and was not sent.
+    case enteringCode(malformed: Bool)
+    case asking
+    case accessFailed(DashboardAccessFailure)
+    case locked, loading
     case loaded(TodayPage)
     /// The last call failed. `since`: what this session loaded of the selected day, if anything. `reached`: the
     /// server answered, with something the app cannot show.
     case stale(since: Kept?, reached: Bool)
-    case refused, needsUpdate, noData
+    /// The server no longer takes the token.
+    case refused(device: String)
+    case needsUpdate, noData
 
     /// What to tell the owner in place of the page, or above a stale one (first wording, WP-DASH-UI has the last
     /// word).
     public var text: String? {
         switch self {
-        case .noServer: return "Connect this phone to your server."
-        case .noAccess: return "Dashboard access is not set up. On the server, run oura-access.sh add-dash with this phone's name."
+        case .noServer: return "Connect this phone to your server first (Server screen)."
+        case .noPasscode: return "Set a passcode on this iPhone first. Dashboard access is kept behind it."
+        case .noAccess(let device): return Self.notSetUp(device)
+        case .enteringCode(malformed: false), .asking: return nil
+        case .enteringCode(malformed: true): return "That is not a code: it has 8 letters and digits, never 0, O, 1 or I."
+        case .accessFailed(let failure): return failure.text
         case .locked: return "Unlock with Face ID"
         case .loading, .loaded: return nil
         case .stale(_, reached: false): return "Can't reach your server."
         case .stale(_, reached: true): return "Your server could not show this day. Try again later."
-        case .refused: return "Dashboard access was revoked, or this phone has a new certificate. On the server, run oura-access.sh add-dash again."
+        case .refused(let device): return "Dashboard access was removed or replaced. " + Self.notSetUp(device)
         case .needsUpdate: return "Your server or this app needs an update."
         case .noData: return "No data yet."
+        }
+    }
+
+    private static func notSetUp(_ device: String) -> String {
+        "Dashboard access is not set up. On your server run `cli ring grant-dashboard \(device)`, then type the code it prints."
+    }
+
+    /// The button of "Get access", when the state has one: both call `getAccess`.
+    public enum AccessButton: String, Sendable { case getAccess = "Get access", tryAgain = "Try again" }
+
+    public var accessButton: AccessButton? {
+        switch self {
+        case .noAccess, .refused: return .getAccess
+        case .accessFailed(let failure) where failure.canTryAgain: return .tryAgain
+        default: return nil
+        }
+    }
+
+    /// "Get access" is under way, or can be tried again: not left for "not set up" when the screen is shown again
+    /// (the owner may have left the app to read the code).
+    var isGettingAccess: Bool {
+        switch self {
+        case .enteringCode, .asking: return true
+        case .accessFailed(let failure): return failure.canTryAgain
+        default: return false
         }
     }
 }
@@ -136,12 +156,12 @@ public enum DashboardState: Equatable, Sendable {
 public final class DashboardModel: @unchecked Sendable {
     private let server: DashboardServer
     private let tokens: DashboardTokenStore
-    private let access: DashboardAccessSource
     private let clock: RingClock
     private let lock = NSLock()
     // Guarded by `lock`.
     private var policy: LockPolicy
-    private var token: DashboardToken?
+    /// The token while unlocked, and the device name it was kept under.
+    private var open: (token: DashboardToken, device: String)?
     private var selected = SelectedDay()
     private var kept: [DashboardDay: DashboardState.Kept] = [:]
     private var shown = DashboardState.locked
@@ -152,10 +172,16 @@ public final class DashboardModel: @unchecked Sendable {
     private var relock: Task<Void, Never>?
     private var changed: @Sendable () -> Void = {}
 
-    public init(server: DashboardServer, tokens: DashboardTokenStore, access: DashboardAccessSource, clock: RingClock) {
+    /// Over the app's one set of services.
+    public convenience init(services: AppServices, tokens: DashboardTokenStore) {
+        let parts = services.parts
+        self.init(server: CurrentDashboardServer(credentials: services.credentials, connections: parts.connections, log: parts.log),
+                  tokens: tokens, clock: parts.clock)
+    }
+
+    init(server: DashboardServer, tokens: DashboardTokenStore, clock: RingClock) {
         self.server = server
         self.tokens = tokens
-        self.access = access
         self.clock = clock
         policy = LockPolicy(clock: clock)
     }
@@ -173,10 +199,16 @@ public final class DashboardModel: @unchecked Sendable {
 
     /// Asks the server for the selected day. A page already shown stays up until the answer is there.
     public func refresh() async {
-        guard lock.withLock({ token != nil }) else { return showAccess() }
+        guard let holder = lock.withLock({ open?.device }) else { return showAccess() }
+        let device: String?
+        do { device = try server.device() } catch { device = holder }   // the call says what is wrong
+        guard device == holder else {   // another bundle was imported: the token is not this device's
+            lock.withLock { lockNow() }
+            return showAccess()
+        }
         // Not a child of the caller's task: SwiftUI cancels a `.refreshable` when the view redraws.
         let started: (call: Task<DashboardAnswer, Never>, day: DashboardDay, epoch: Int)? = lock.withLock {
-            guard let token, !policy.isInBackground else { return nil }
+            guard let token = open?.token, !policy.isInBackground else { return nil }
             drop()
             switch shown {
             case .loaded, .stale(since: .some, _): break
@@ -200,8 +232,19 @@ public final class DashboardModel: @unchecked Sendable {
 
     /// With no token in memory: what is missing, in the order the owner sets it up.
     private func showAccess() {
-        let state: DashboardState = !server.isSetUp ? .noServer : (try? tokens.hasToken()) == false ? .noAccess : .locked
-        lock.withLock { if token == nil { shown = state } }
+        var state = DashboardState.locked   // also when the Keychain cannot tell now
+        do {
+            if let device = try server.device() {
+                if try !tokens.hasToken(device: device) { state = tokens.canStore() ? .noAccess(device: device) : .noPasscode }
+            } else {
+                state = .noServer
+            }
+        } catch {}
+        lock.withLock {
+            guard open == nil, shown != .asking else { return }
+            if shown.isGettingAccess, state != .noServer, state != .noPasscode { return }
+            shown = state
+        }
         notify()
     }
 
@@ -224,7 +267,7 @@ public final class DashboardModel: @unchecked Sendable {
         case .noData: shown = .noData
         case .refused:
             kept = [:]
-            shown = .refused
+            shown = .refused(device: open?.device ?? "")
         case .needsUpdate: shown = .needsUpdate
         case .noServer: shown = .noServer
         case .unreachable, .failed:
@@ -246,7 +289,7 @@ public final class DashboardModel: @unchecked Sendable {
 
     private func move(_ body: (inout SelectedDay) -> Bool) async {
         let moved: Bool = lock.withLock {
-            guard token != nil, body(&selected) else { return false }
+            guard open != nil, body(&selected) else { return false }
             shown = .loading
             return true
         }
@@ -258,16 +301,17 @@ public final class DashboardModel: @unchecked Sendable {
     /// Asks the owner for Face ID, then loads. Does nothing while it is already asking.
     public func unlock() async {
         let began: Int? = lock.withLock {
-            guard token == nil, !unlocking, !policy.isInBackground else { return nil }
+            guard shown == .locked, open == nil, !unlocking, !policy.isInBackground else { return nil }
             unlocking = true
             return epoch
         }
         guard let began else { return }
-        let read = try? await tokens.read()
+        var read: (token: DashboardToken, device: String)?
+        if let device = try? server.device(), let token = try? await tokens.read(device: device) { read = (token, device) }
         lock.withLock {
             unlocking = false
             guard let read, epoch == began else { return }   // refused, or gone to the background meanwhile
-            token = read
+            open = read
             policy.unlock()
         }
         await refresh()
@@ -277,10 +321,10 @@ public final class DashboardModel: @unchecked Sendable {
     private func lockNow() {
         policy.lock()
         drop()
-        token = nil
+        open = nil
         kept = [:]
         selected = SelectedDay()
-        shown = .locked
+        if !shown.isGettingAccess { shown = .locked }
     }
 
     /// The app has left the screen. The lock falls after 5 minutes if the app still runs then, and otherwise
@@ -317,15 +361,57 @@ public final class DashboardModel: @unchecked Sendable {
         await refresh()
     }
 
-    // MARK: Access
+    // MARK: Getting access
 
-    /// Keeps the token that has arrived, if one has, and locks: the owner opens the new one with Face ID. False
-    /// when none has arrived.
-    public func takeAccess() async throws -> Bool {
-        guard let new = try await access.take() else { return false }
-        try tokens.save(new)
-        lock.withLock { lockNow() }
-        await refresh()
-        return true
+    /// The owner's "Get access" or "Try again": asks for the code, unless this phone could not keep the token, which
+    /// would use the code up for nothing. A button no longer on the screen (a stale tap) does nothing.
+    public func getAccess() {
+        let canStore = tokens.canStore()
+        lock.withLock {
+            guard shown.accessButton != nil, !policy.isInBackground else { return }
+            lockNow()   // after a refusal: the old token and what it loaded
+            shown = canStore ? .enteringCode(malformed: false) : .noPasscode
+        }
+        notify()
+    }
+
+    /// Sends the code the owner typed, once: whatever comes of it, only another tap sends again. The token goes to the
+    /// store and is not kept here: the first Face ID proves that it reads back. An answer that comes after the app
+    /// has left the screen still counts, as the code is used up.
+    public func submit(_ typed: String) async {
+        let canStore = tokens.canStore()
+        let code: DashboardCode? = lock.withLock {
+            guard case .enteringCode = shown, !policy.isInBackground else { return nil }
+            guard canStore else {
+                shown = .noPasscode
+                return nil
+            }
+            let code = DashboardCode(typed: typed)
+            shown = code == nil ? .enteringCode(malformed: true) : .asking
+            return code
+        }
+        notify()
+        guard let code else { return }
+        let next: DashboardState
+        // Not a child of the caller's task: a view that goes away must not lose a token on its way.
+        switch await Task(operation: { [server] in await server.access(code) }).value {
+        case .granted(let token, let device):
+            do {
+                try tokens.store(token, device: device)
+                next = .locked
+            } catch {
+                next = .accessFailed(.notSaved)
+            }
+        case .noServer: next = .noServer
+        case .failed(let failure): next = .accessFailed(failure)
+        }
+        lock.withLock { shown = next }
+        if next == .locked { showAccess() } else { notify() }
+    }
+
+    /// Leaves the code field.
+    public func cancelAccess() {
+        lock.withLock { if case .enteringCode = shown { shown = .locked } }
+        showAccess()
     }
 }

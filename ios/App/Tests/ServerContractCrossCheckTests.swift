@@ -412,5 +412,74 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let shape = try XCTUnwrap(answers["shape"] as? String)
         XCTAssertNotNil(DashboardToken("cod1_" + shape), shape)
     }
+
+    /// Amendment 30 §4's answers as dash-token-delivery.md §2.2 gives them, until the backend serves them.
+    static let granted = "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\"}"
+    static let notGranted = "{\"detail\": \"Dashboard access is not granted to this phone now.\", \"code\": \"dashboard_not_granted\"}"
+
+    private func checkGrantAnswers(_ ok: ScriptedTransport.Answer, _ refused: ScriptedTransport.Answer, _ name: String) async {
+        let code = DashboardCode(typed: "ABCD-EFGH")!
+        guard case .granted(_, "phone") = await Self.client(ok).grant(code, device: "phone", log: RecordingLog()) else { return XCTFail(name) }
+        guard case .failed(.notGranted) = await Self.client(refused).grant(code, device: "phone", log: RecordingLog()) else { return XCTFail(name) }
+    }
+
+    func testTheGrantAnswersOfTheDesignDecode() async {
+        await checkGrantAnswers(json(200, Self.granted), json(409, Self.notGranted), "the design's")
+    }
+
+    /// The app's own request against the backend's endpoint: a wrong code, the code of `devices.grant_dashboard` (§2.4)
+    /// and the same code again. The minted token and the code stay in Python: the body comes back with each letter
+    /// and digit of the token as one of the same class.
+    static let grantScript = """
+    import json, os, re, sys
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from fastapi.testclient import TestClient
+    from backend.src.api.main import app
+    from backend.src.ring import devices, role
+
+    asked = json.loads(sys.stdin.read())
+    if not hasattr(devices, "grant_dashboard"):
+        print(json.dumps({"missing": True}))
+        sys.exit(0)
+    role.write_role("live")
+    cert = "0123456789abcdef" * 2 + "01234567"
+    _, device = devices.create_device("phone", cert)
+    code = devices.grant_dashboard("phone")[0].replace("-", "")
+    client = TestClient(app)
+    assert re.fullmatch('[{]"code":"[A-HJ-NP-Z2-9]{8}"[}]', asked["body"]), "the app's body"
+
+    def post(code):
+        headers = {**asked["headers"], "Authorization": "Bearer " + device, "X-Client-Fingerprint": cert}
+        r = client.post(asked["target"], content=asked["body"].replace("ABCDEFGH", code), headers=headers)
+        body = re.sub("cod1_[A-Za-z0-9_-]*", lambda m: "cod1_" + re.sub("[0-9]", "0", re.sub("[A-Z]", "A", re.sub("[a-z]", "a", m[0][5:]))), r.text)
+        return {"status": r.status_code, "body": body}
+
+    wrong = "22222222" if code != "22222222" else "33333333"
+    print(json.dumps({"wrong": post(wrong), "right": post(code), "again": post(code)}))
+    """
+
+    /// CROSS-CHECK WAITING FOR WP-DASH-MINT: skipped while this checkout's backend has no `devices.grant_dashboard`,
+    /// and runs by itself once it has. At that merge, drop the `missing` skip so that it can never be skipped again.
+    func testTheBackendsGrantAnswersDecode() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let transport = ScriptedTransport([plain(204)])
+        _ = await ServerClient(address: testAddress, token: testToken, transport: transport).dashboardToken(code: DashboardCode(typed: "ABCD-EFGH")!)
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.method, "POST")
+        let asked: [String: Any] = ["target": request.url.path, "headers": request.headers, "body": String(decoding: request.body ?? [], as: UTF8.self)]
+        let answers = try Self.backend(python, Self.grantScript, input: Array(try JSONSerialization.data(withJSONObject: asked)))
+        if answers["missing"] != nil { throw XCTSkip("WAITING FOR WP-DASH-MINT: this backend has no devices.grant_dashboard yet") }
+        func answer(_ name: String) throws -> ScriptedTransport.Answer {
+            let one = try XCTUnwrap(answers[name] as? [String: Any], name)
+            return json(try XCTUnwrap(one["status"] as? Int), try XCTUnwrap(one["body"] as? String))
+        }
+        await checkGrantAnswers(try answer("right"), try answer("wrong"), "the backend's")
+        await checkGrantAnswers(try answer("right"), try answer("again"), "the backend's, the code used twice")
+    }
 }
 #endif

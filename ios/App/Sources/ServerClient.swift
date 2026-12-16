@@ -678,6 +678,23 @@ public struct ServerClient: ServerAPI {
         return try await call("PUT", "/rings/" + serial, json: body, expect: 200) { Self.ringInfo($0) }.get()
     }
 
+    // MARK: The dashboard token
+
+    /// `POST /dashboard-token` (amendment 30 §4): uses the owner's one-time code up for a dashboard token. Not part
+    /// of `ServerAPI`: only the dashboard asks, on the owner's tap. It must not be sent again by itself, its answer
+    /// changes nothing about the uploads, and the body of its 200 is a credential: read here, never logged.
+    public func dashboardToken(code: DashboardCode) async -> ServerCallResult<DashboardToken> {
+        let body = JSONBody.object([("code", .string(code.value))])
+        return await call("POST", "/dashboard-token", json: body, expect: 200) { body in
+            struct Wire: Decodable {
+                let contract: Int
+                let token: String
+            }
+            guard let wire = try? JSONDecoder().decode(Wire.self, from: Data(body)), wire.contract == 1 else { return nil }
+            return DashboardToken(wire.token)
+        }
+    }
+
     // MARK: Plumbing
 
     static let refusedLocally = ServerError(status: nil, code: badArgument, retryAfter: nil)
