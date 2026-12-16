@@ -484,6 +484,25 @@ def withdraw_reset(device_id: str, serial: str) -> None:
         logger.info("Ring %s: device %s withdrew its reset permission or report.", serial, device_id)
 
 
+# --- Endpoint 7: the dashboard token (amendment 30) --------------------------------------------------
+
+def dashboard_token(device_id: str, body: bytes) -> dict:
+    """
+    `POST dashboard-token`: the new dashboard token of this device, against the one-time code of
+    `cli ring grant-dashboard`. One refusal for no grant, an expired or used one and a wrong code, so a caller
+    without the code cannot learn that a grant is open.
+    """
+    _require_role()
+    value = _json_object(body)
+    _exact_keys(value, ("code",))
+    if not isinstance(value["code"], str) or not devices.GRANT_CODE_RE.fullmatch(value["code"]):
+        raise RingError(400, "bad_body")
+    token = devices.redeem_dashboard_grant(device_id, value["code"])
+    if token is None:
+        raise RingError(409, "dashboard_not_granted")
+    return {"contract": CONTRACT, "token": token}
+
+
 # --- Endpoint 6: status ----------------------------------------------------------------------------
 
 def _data_dir() -> Path:

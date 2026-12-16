@@ -1132,7 +1132,7 @@ def test_ring_error_every_code():
         "bad_token": 401, "scope": 403, "ring_not_authorised": 403, "ring_not_registered": 403,
         "synthetic_serial": 403, "role_mismatch": 403, "unknown_ring": 404, "not_found": 404, "batch_conflict": 409,
         "key_exists": 409, "key_mismatch": 409, "another_ring_active": 409, "not_repair_device": 409,
-        "reset_not_allowed": 409, "length_required": 411,
+        "reset_not_allowed": 409, "dashboard_not_granted": 409, "length_required": 411,
         "too_large": 413, "bad_media_type": 415, "rate": 429, "byte_budget": 429, "busy": 503, "role_not_set": 503,
         "disk_low": 507,
     }

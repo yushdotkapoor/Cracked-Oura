@@ -30,6 +30,11 @@ A dashboard token (`cod1_`, same format) is a second entry named `<ring device>-
 "dashboard" and the ring device's cert_sha1. It is read-only (the auth middleware lets it GET the
 /api/app/v1 facade only), it always needs its certificate, and `verify` never accepts it: only
 `verify_dashboard` does. A server from before dashboard tokens loads such a file and refuses `cod1_`.
+
+The phone gets its dashboard token with a grant (amendment 30): `grant_dashboard` makes a one-time code and
+keeps its SHA-256 in the ring device's own entry, as the optional key "dashboard_grant": {"code_sha256",
+"expires_at" (Unix seconds)}; `redeem_dashboard_grant` uses it up. A damaged grant counts as no grant and
+never as a malformed file, because that would refuse every ring token and stop the uploads.
 """
 from __future__ import annotations
 
@@ -44,6 +49,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
@@ -68,6 +74,11 @@ DASHBOARD_PREFIX = "cod1_"
 DASHBOARD_SCOPE = "dashboard"
 DASHBOARD_SUFFIX = "-dash"
 _DASHBOARD_BASE_MAX = 32 - len(DASHBOARD_SUFFIX)  # names are capped at 32 (_NAME_RE)
+GRANT_KEY = "dashboard_grant"
+GRANT_TTL_S = 600
+_GRANT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # the setup code's (api/auth.py): no 0/O or 1/I
+GRANT_CODE_RE = re.compile(r"[A-HJ-NP-Z2-9]{8}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # What the command line records in a device's place (keys.CLI_DEVICE_ID, the reset record of `ring mark-reset`).
 RESERVED_NAME = "cli"
 
@@ -488,6 +499,71 @@ def create_dashboard(base: str) -> Tuple[str, str]:
     return _mutate(apply)
 
 
+def _clock_s() -> int:
+    return int(time.time())
+
+
+def _may_have_dashboard(entry: Any) -> bool:
+    """True for an unrevoked ring device with a well-formed certificate fingerprint."""
+    return (entry is not None and entry["scope"] == SCOPE and entry["revoked_at"] is None
+            and entry["cert_sha1"] is not None and _CERT_SHA1_RE.fullmatch(entry["cert_sha1"]) is not None)
+
+
+def grant_dashboard(base: str) -> Tuple[str, bool]:
+    """
+    Allows the ring device named `base` one dashboard token within GRANT_TTL_S, and returns (one-time code,
+    whether it has a live dashboard token now). That token keeps working until the code is used. A new grant
+    replaces an earlier one. Raises DeviceError and then changes nothing.
+    """
+    base = _check_name(base)
+    _check_dashboard_base(base)
+    code = "".join(secrets.choice(_GRANT_ALPHABET) for _ in range(8))
+
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[str, bool], bool]:
+        by_name = {entry["name"]: entry for entry in data["devices"].values()}
+        entry, dash = by_name.get(base), by_name.get(base + DASHBOARD_SUFFIX)
+        if not _may_have_dashboard(entry):
+            raise DeviceError(f"{base!r} is not an unrevoked ring device with a certificate.")
+        if dash is not None and dash["scope"] != DASHBOARD_SCOPE:
+            raise DeviceError(f"The name {base + DASHBOARD_SUFFIX!r} is taken by another device.")
+        entry[GRANT_KEY] = {"code_sha256": _sha256_hex(code), "expires_at": _clock_s() + GRANT_TTL_S}
+        return (code, dash is not None and dash["revoked_at"] is None), True
+
+    return _mutate(apply)
+
+
+def _grant_accepts(grant: Any, code: str) -> bool:
+    if not isinstance(grant, dict):
+        return False
+    expected, expires_at = grant.get("code_sha256"), grant.get("expires_at")
+    if not isinstance(expected, str) or not _SHA256_RE.fullmatch(expected) or type(expires_at) is not int:
+        return False
+    if not 0 < expires_at - _clock_s() <= GRANT_TTL_S:  # the upper bound: the clock was set back since
+        return False
+    return hmac.compare_digest(_sha256_hex(code), expected)
+
+
+def redeem_dashboard_grant(device_id: str, code: str) -> Optional[str]:
+    """
+    Uses up the grant of the device with this id and returns its new dashboard token, the only time that token
+    exists in clear; any earlier one, live or revoked, is removed. None, with nothing changed, when the device
+    has no open grant with this code. The checks and the swap are one write, so a code gives one token.
+    """
+    def apply(data: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        entry = data["devices"].get(device_id)
+        if not _may_have_dashboard(entry) or not _grant_accepts(entry.get(GRANT_KEY), code):
+            return None, False
+        del entry[GRANT_KEY]
+        name = entry["name"] + DASHBOARD_SUFFIX
+        for old_id, old in list(data["devices"].items()):
+            if old["name"] == name and old["scope"] == DASHBOARD_SCOPE:
+                del data["devices"][old_id]
+        cert = _check_cert_sha1(entry["cert_sha1"])
+        return _add_entry(data, name, DASHBOARD_SCOPE, cert, DASHBOARD_PREFIX)[1], True
+
+    return _mutate(apply)
+
+
 def list_devices() -> List[Dict[str, Any]]:
     """
     Every device, sorted by name: id, name, scope, cert_sha1, created_at, first_used_at, revoked_at and
@@ -518,18 +594,24 @@ def revoke_device(name: str) -> bool:
     Revokes the device with this name: True when it is revoked (also when it already was; the first
     revocation time is kept), False when no device has that name. The entry stays in the file. Its
     dashboard token `<name>-dash` is revoked with it, but only an entry whose scope is "dashboard".
+
+    An open dashboard grant is withdrawn too, whether the device or its `-dash` name is given; True then also
+    when there is no `-dash` entry yet.
     """
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         return False
 
     def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
         entries = list(data["devices"].values())
+        holders = [e for e in entries if GRANT_KEY in e and name in (e["name"], e["name"] + DASHBOARD_SUFFIX)]
+        for holder in holders:
+            del holder[GRANT_KEY]
         entry = next((e for e in entries if e.get("name") == name), None)
         if entry is None:
-            return False, False
+            return bool(holders), bool(holders)
         dash = next((e for e in entries if e.get("name") == name + DASHBOARD_SUFFIX), None)
         targets = [entry] + ([dash] if dash is not None and dash.get("scope") == DASHBOARD_SCOPE else [])
-        now, changed = _utc_now_iso(), False
+        now, changed = _utc_now_iso(), bool(holders)
         for target in targets:
             if target.get("revoked_at") is None:
                 target["revoked_at"] = now

@@ -40,6 +40,9 @@ DEVICE_ONLY = [
     ("DELETE", "/api/ring/v1/rings/ABC123/reset"),
     ("PUT", "/api/ring/v1/rings/ABC123/reset/"),
     ("DELETE", "/api/ring/v1/rings/ABC123/reset/"),
+    # The dashboard-token request (amendment 30).
+    ("POST", "/api/ring/v1/dashboard-token"),
+    ("POST", "/api/ring/v1/dashboard-token/"),
 ]
 SHARED = [("GET", "/api/ring/v1/status"), ("GET", "/api/ring/v1/rings/ABC123")]
 NOT_RING = ["/api/day/latest", "/api/schema", "/api/health", "/api/auth/status", "/api/ring/v1", "/api/ring/v2/status",

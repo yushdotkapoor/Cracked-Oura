@@ -33,6 +33,7 @@ ERRORS: Dict[str, Tuple[int, str]] = {
     "another_ring_active": (409, "Another ring is registered on this server."),
     "not_repair_device": (409, "This phone may not set the ring up now."),
     "reset_not_allowed": (409, "No reset of this ring is allowed for this phone now."),
+    "dashboard_not_granted": (409, "Dashboard access is not granted to this phone now."),
     "length_required": (411, "A Content-Length header is required."),
     "too_large": (413, "The request body is too large."),
     "bad_media_type": (415, "The request body has the wrong media type."),
