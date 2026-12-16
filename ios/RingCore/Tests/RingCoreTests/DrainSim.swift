@@ -82,6 +82,8 @@ final class SimClock: RingClock, @unchecked Sendable {
     }
 
     func nowMs() -> UInt64 { lock.withLock { now } }
+    /// PKG-7 (S11): the sim's time is the phone's true time; one phone boot.
+    func monotonic() -> MonoReading? { MonoReading(bootId: "sim", ms: nowMs()) }
 
     func sleep(ms: UInt64) async {
         let id: Int = lock.withLock {
@@ -332,6 +334,18 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private(set) var written: [(ringMs: UInt64, atMs: UInt64)] = []
     /// The phone time of the last command, for the counter's catch-up.
     private var lastCommandMs: UInt64?
+    /// PKG-7 model: the counter follows the phone clock (ms since the counter's zero, with a drift), as R16's tail and the
+    /// reset-day epoch show; records written between sessions are spread over the time before now. Off by default.
+    var realTime = false
+    var driftPpm: Int64 = 0
+    /// The phone time of the counter's zero (realTime only).
+    var bootAtMs: UInt64 = 0
+    func counterNow() -> UInt64 {
+        let now = clock.nowMs()
+        guard now > bootAtMs else { return 0 }
+        let elapsed = Int64(now - bootAtMs)
+        return UInt64(max(0, elapsed + elapsed * driftPpm / 1_000_000))
+    }
 
     // The ring's data.
     private(set) var store: [Stored] = []
@@ -373,6 +387,15 @@ final class SimRing: RingTransport, @unchecked Sendable {
 
     /// Writes `n` records, `step` ms apart.
     func add(_ n: Int, step: UInt64 = 1000, tag: UInt8 = 0x60) {
+        if realTime {
+            let now = counterNow()
+            for i in 0 ..< n {
+                let back = UInt64(n - 1 - i) * step
+                ms = max(ms + 1, now >= back ? now - back : 0)
+                append(tag: tag, prefix: [0xaa])
+            }
+            return
+        }
         for _ in 0 ..< n {
             ms += step
             append(tag: tag, prefix: [0xaa])
@@ -380,7 +403,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
     }
 
     /// A counter restart with the buffer kept.
-    func reboot() { ms = 0 }
+    func reboot(agoMs: UInt64 = 0) {
+        ms = 0
+        if realTime { bootAtMs = clock.nowMs() - min(agoMs, clock.nowMs()) }
+    }
 
     /// A record stored at `ringMs` (a corrupt timestamp kept in the buffer); the counter is unchanged.
     @discardableResult
@@ -556,7 +582,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
             clockCommands += 1
             let seconds = bytes[2 ..< 10].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             if logsClock(clockCommands) {
-                ms += 10
+                ms = realTime ? max(ms + 1, counterNow()) : ms + 10
                 append(tag: 0x42, prefix: littleEndianBytes(seconds, count: 4))
             }
             if refuseClock { deliver([[0x2f, 0x02, 0x2f, 0x01]]) }
@@ -569,7 +595,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
         } else if bytes == [0x28, 0x01, 0x00] {
             if tailPerFlush > 0 {
                 let now = clock.nowMs()
-                ms += now - (lastCommandMs ?? now)
+                ms = realTime ? max(ms, counterNow()) : ms + now - (lastCommandMs ?? now)
                 for _ in 0 ..< tailPerFlush {
                     ms += 1
                     append(tag: 0x60, prefix: [0xbb])

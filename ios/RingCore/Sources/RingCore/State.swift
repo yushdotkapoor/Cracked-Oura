@@ -106,6 +106,30 @@ public struct RingState: Codable, Equatable, Sendable {
     /// Whether the pairing that made this entry confirmed the written copy (P4): false after a take-over,
     /// which never checks it. A pending verification's retry sends it. Nil (written before it): true.
     public var offlineCopyConfirmed: Bool?
+    /// PKG-7: the epoch of the ring's counter (the phone time of its zero, in the chain's clock) from the last own clock
+    /// record the chain accepted. Nil until the first.
+    public var clockEpoch: ClockEpoch?
+    /// PKG-7: a phone time no later than the moment the ring's buffer was last emptied (rule CLEAN). Written once:
+    /// R2's page time on the phone that paired, or the server's `clean_before_ms` adopted with the skew check.
+    public var cleanBeforeMs: UInt64?
+    /// PKG-7: the phone's wall and monotonic clocks read when `cleanBeforeMs` was written while no chain existed. The
+    /// first link takes the clean time into its own clock frame through it (a phone step between them is measured), or
+    /// drops the clean time when the two do not link; then it is cleared.
+    public var cleanFrame: PhoneReading?
+    /// PKG-7: the phone time a restart (or a jump of the counter's zero of 10 min or more) was first seen; sticky.
+    public var restartSeenMs: UInt64?
+    /// PKG-7: the recovery of the latest proven restart.
+    public var restart: RestartNote?
+    /// PKG-7 z7 (G8): the phone time the reference first froze (a backward move of the counter's zero beyond the
+    /// tolerance that the monotonic clock did not link, so the reference stayed); nil once it follows again. Re-anchor
+    /// accepts it as it accepts `restartSeenMs`. Absent from a state.json written before it.
+    public var frozenSinceMs: UInt64?
+    /// PKG-7 z7e (H3): the id of the reset re-read in progress, set by `beginResetRead`; moved to `resetReadDone` by the
+    /// FINAL that clears `replaying`, cleared by any other FINAL. Absent from a state.json written before it.
+    public var resetReadId: String?
+    /// PKG-7 z7e (H3): the id of the re-read whose FINAL cleared `replaying`; cleared by the next FINAL. CR4 requires the
+    /// caller's read to carry it, so a kept `ResetRead` from an earlier re-read is refused.
+    public var resetReadDone: String?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
@@ -114,7 +138,9 @@ public struct RingState: Codable, Equatable, Sendable {
                 retryStep: Int, damagedStreak: Int, authFailStreak: Int,
                 registrationPending: Bool, verificationPending: Bool,
                 batteryPercent: Int? = nil, batteryAtMs: UInt64? = nil, cutoverUtcMs: UInt64? = nil,
-                offlineCopyConfirmed: Bool? = nil) {
+                offlineCopyConfirmed: Bool? = nil, clockEpoch: ClockEpoch? = nil, cleanBeforeMs: UInt64? = nil,
+                restartSeenMs: UInt64? = nil, restart: RestartNote? = nil, cleanFrame: PhoneReading? = nil,
+                frozenSinceMs: UInt64? = nil, resetReadId: String? = nil, resetReadDone: String? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -141,6 +167,14 @@ public struct RingState: Codable, Equatable, Sendable {
         self.batteryAtMs = batteryAtMs
         self.cutoverUtcMs = cutoverUtcMs
         self.offlineCopyConfirmed = offlineCopyConfirmed
+        self.clockEpoch = clockEpoch
+        self.cleanBeforeMs = cleanBeforeMs
+        self.restartSeenMs = restartSeenMs
+        self.restart = restart
+        self.cleanFrame = cleanFrame
+        self.frozenSinceMs = frozenSinceMs
+        self.resetReadId = resetReadId
+        self.resetReadDone = resetReadDone
     }
 
     enum CodingKeys: String, CodingKey {
@@ -154,6 +188,9 @@ public struct RingState: Codable, Equatable, Sendable {
         case registrationPending = "registration_pending", verificationPending = "verification_pending"
         case batteryPercent = "battery_percent", batteryAtMs = "battery_at_ms", cutoverUtcMs = "cutover_utc_ms"
         case offlineCopyConfirmed = "offline_copy_confirmed"
+        case clockEpoch = "clock_epoch", cleanBeforeMs = "clean_before_ms", restartSeenMs = "restart_seen_ms", restart
+        case cleanFrame = "clean_frame", frozenSinceMs = "frozen_since_ms"
+        case resetReadId = "reset_read_id", resetReadDone = "reset_read_done"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -184,6 +221,96 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(batteryAtMs, forKey: .batteryAtMs)
         try c.encode(cutoverUtcMs, forKey: .cutoverUtcMs)
         try c.encode(offlineCopyConfirmed, forKey: .offlineCopyConfirmed)
+        try c.encode(clockEpoch, forKey: .clockEpoch)
+        try c.encode(cleanBeforeMs, forKey: .cleanBeforeMs)
+        try c.encode(restartSeenMs, forKey: .restartSeenMs)
+        try c.encode(restart, forKey: .restart)
+        try c.encode(cleanFrame, forKey: .cleanFrame)
+        try c.encode(frozenSinceMs, forKey: .frozenSinceMs)
+        try c.encode(resetReadId, forKey: .resetReadId)
+        try c.encode(resetReadDone, forKey: .resetReadDone)
+    }
+}
+
+/// PKG-7 (D4): the reference of the chain of epochs, written by the FINAL that accepted it.
+public struct ClockEpoch: Codable, Equatable, Sendable {
+    /// The counter's zero in the chain's clock: the phone time the own 0x42 carries, less `offsetMs`, less its ring_ms.
+    public var epochMs: Int64
+    /// The phone time (whole seconds, in ms) the own 0x42 carries.
+    public var atMs: UInt64
+    /// The phone clock's steps measured since the chain began (S11): the phone time less the chain's clock.
+    public var offsetMs: Int64
+    /// The monotonic reading taken with `atMs`; nil when the platform gave none.
+    public var mono: MonoReading?
+    /// The time the comparison that admitted this epoch spanned (0 for the chain's first link); rule SPAN.
+    public var spanMs: UInt64
+
+    public init(epochMs: Int64, atMs: UInt64, offsetMs: Int64 = 0, mono: MonoReading? = nil, spanMs: UInt64 = 0) {
+        self.epochMs = epochMs
+        self.atMs = atMs
+        self.offsetMs = offsetMs
+        self.mono = mono
+        self.spanMs = spanMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case epochMs = "epoch_ms", atMs = "at_ms", offsetMs = "offset_ms", mono, spanMs = "span_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        epochMs = try c.decode(Int64.self, forKey: .epochMs)
+        atMs = try c.decode(UInt64.self, forKey: .atMs)
+        offsetMs = try c.decodeIfPresent(Int64.self, forKey: .offsetMs) ?? 0
+        mono = try c.decodeIfPresent(MonoReading.self, forKey: .mono)
+        spanMs = try c.decodeIfPresent(UInt64.self, forKey: .spanMs) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(epochMs, forKey: .epochMs)
+        try c.encode(atMs, forKey: .atMs)
+        try c.encode(offsetMs, forKey: .offsetMs)
+        try c.encode(mono, forKey: .mono)
+        try c.encode(spanMs, forKey: .spanMs)
+    }
+}
+
+/// PKG-7: a proven counter restart: the old boot's top, whether the re-read from 0 after the new counter passed it was
+/// set going, and whether the counter went back (only then that re-read runs).
+public struct RestartNote: Codable, Equatable, Sendable {
+    public var oldTopMs: UInt64
+    public var crossoverDone: Bool
+    public var counterBack: Bool
+    /// z7: `counterBack` comes from an ahead note only (a record stored above the counter's reach), not from a counter
+    /// proven to have gone back; re-anchor is not refused for it. Absent from a state.json written before it: false.
+    public var ahead: Bool
+
+    public init(oldTopMs: UInt64, crossoverDone: Bool, counterBack: Bool, ahead: Bool = false) {
+        self.oldTopMs = oldTopMs
+        self.crossoverDone = crossoverDone
+        self.counterBack = counterBack
+        self.ahead = ahead
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case oldTopMs = "old_top_ms", crossoverDone = "crossover_done", counterBack = "counter_back", ahead
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        oldTopMs = try c.decode(UInt64.self, forKey: .oldTopMs)
+        crossoverDone = try c.decode(Bool.self, forKey: .crossoverDone)
+        counterBack = try c.decodeIfPresent(Bool.self, forKey: .counterBack) ?? false
+        ahead = try c.decodeIfPresent(Bool.self, forKey: .ahead) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(oldTopMs, forKey: .oldTopMs)
+        try c.encode(crossoverDone, forKey: .crossoverDone)
+        try c.encode(counterBack, forKey: .counterBack)
+        try c.encode(ahead, forKey: .ahead)
     }
 }
 

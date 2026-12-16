@@ -73,12 +73,243 @@ public final class DrainEngine: @unchecked Sendable {
     static let authLostWeight = 2
     static let authLatchWeight = 6
     static let backOffSteps: [UInt64] = [0, 100, 1000]
+    /// PKG-7 (D4): the counter's zero may move by this much between two own clock records without comment: 5 s for the
+    /// whole seconds they carry and the link, plus 200 ppm of the time between them (the drift bound assumed, A1).
+    static let epochToleranceMs: UInt64 = 5_000
+    static let epochDriftDivisor: UInt64 = 5_000
+    /// PKG-7 (D4, F4a): a forward move of the zero this large (or any counter that went back) is a restart or a stall,
+    /// and sticky. Smaller moves are the clock's: the reference follows them.
+    static let restartJumpMs: Int64 = 600_000
+    /// PKG-7 (rule CLEAN): the chain's boot must have begun this long before the buffer was emptied, beyond the drift
+    /// allowance: phone clock error the chain cannot see, drift beyond A1, and the ring's first record after an erase.
+    static let cleanMarginMs: Int64 = 3_600_000
+    /// PKG-7 (rule SPAN, F5): the longest comparison that may admit a controlled reset's epoch. With A1, a restart of
+    /// the boot running at the emptying (a jump of an hour or more) stays above `restartJumpMs` for any span up to
+    /// 50 min / 200 ppm = 10.4 days; 7 days keeps that up to ~300 ppm.
+    static let maxSpanMs: UInt64 = 7 * 86_400_000
+
+    /// PKG-7: what a controlled reset (WP-R CR4) may trust. The session ended caught up and put its own clock record in
+    /// the chain over a comparison of at most 7 days; no restart (or jump of 10 min or more) was ever seen; no re-read is
+    /// under way; and the chain's boot began an hour, plus 200 ppm of the time since, before the buffer was emptied.
+    /// `sessionStartMono` is the phone's monotonic reading when the session started: with it, the epoch must carry a
+    /// reading of the same phone boot taken after it (by this session's FINAL, at PREP). Whole seconds of the phone's
+    /// clock cannot tell this session's epoch from one set less than a second before it started (model seed 3565).
+    /// z7 (G5): an epoch with a reading and no `sessionStartMono` refuses; only a phone with no monotonic clock at all
+    /// keeps the whole-second term.
+    /// z7 (G1): the epoch must come from a comparison (`span_ms > 0`). A first link (R16's pairing, a re-anchor, the
+    /// migration, a take-over's new entry) has none: one own 0x42 whose time field was damaged in transit would set the
+    /// epoch early with nothing to catch it (A12). CR4 then waits for the next caught-up session.
+    /// z7 (the Project Agent's #e759ca13): no re-read from 0 is pending for records the cursor passed unread. A cursor
+    /// above the counter's reach (a record stored ahead of the ring's clock) strands, in sorted order, what the ring
+    /// writes below it; FINAL notes it (`aheadOfTheCounter`), and CR4 waits until that re-read began.
+    /// z7 (b), the Project Agent's ruling on that note's residual: `ring` is what CR4's own re-read from 0 left
+    /// (`beginResetRead`), judged only once it completed: caught up, `replaying` cleared, and the cursor back at or past
+    /// the one it started from. Whatever lay below a cursor, from any cause, has then been read again.
+    /// z7e (H3): and `read` is the re-read whose FINAL cleared `replaying` (`reset_read_done`, cleared by the next FINAL):
+    /// a `ResetRead` kept past its own attempt is refused.
+    /// z7e (H6): `resetSafe` is `resetRefusal(...) == nil`; the App's stop text comes from the term, so the two cannot drift.
+    /// z7f (J1, fix 2; the Project Agent's #d990f35f and #b232f402): `token` is what the FINAL of the page's own session
+    /// that completed this read handed back, for the ring `serial`, and `nowMono` the phone's monotonic reading at the
+    /// judgement, which must lie within `resetFreshMs` of the token's, in the same phone boot. The wall clock plays no
+    /// part. Internal: the App judges through `resetRefusal(serial:...)`, which takes this engine's token.
+    static func resetSafe(ring: RingState, end: SessionEnd, sessionStartMs: UInt64, sessionStartMono: MonoReading? = nil,
+                          read: ResetRead, serial: String, token: ResetReadToken?, nowMono: MonoReading?) -> Bool {
+        resetRefusal(ring: ring, end: end, sessionStartMs: sessionStartMs, sessionStartMono: sessionStartMono, read: read,
+                     serial: serial, token: token, nowMono: nowMono) == nil
+    }
+
+    /// z7f (J1, fix 2): CR4 is judged within this of the FINAL that completed its re-read (section 8: the page holds the
+    /// gate, connects, authenticates, judges from memory, then commits and sends the reset at once). K3: it covers the last
+    /// uploads, the server check and one 60 s connect with its authentication, no retry; a later judgement refuses.
+    public static let resetFreshMs: UInt64 = 120_000
+
+    /// z7g (K3): CR4's wait for the outbox to empty ends this long after the token's reading, so that the steps after it
+    /// fit in `resetFreshMs` at their longest: CR5's server check 20 s, CR6's connect 60 s, its authentication 10 s (nonce
+    /// and result, 5 s each), and 5 s for the commits and the write.
+    static let resetUploadShareMs: UInt64 = 25_000
+
+    /// z7f (J1, fix 2): what the FINAL of the page's own session (`resetRead:`) hands back when it completes that read:
+    /// the read's id, the ring's serial and the phone's monotonic reading at that FINAL. Held by this engine, in memory
+    /// only; never persisted, and internal, so the App never holds one. An app restarted since has none. The ring's next
+    /// session to start takes it, whether or not it reaches FINAL, and so does the first judgement, held or not.
+    struct ResetReadToken: Equatable, Sendable {
+        let id: String
+        let serial: String
+        let mono: MonoReading
+    }
+
+    /// z7f (J5): CR4 is not offered until Device run 1 shows [M 8] sorted order and rule T firing on the owner's ring;
+    /// a later commit flips this (PKG-7a section 8).
+    public static let controlledResetOffered = false
+
+    /// z7e (H6): the first of CR4's terms that fails, in the order the App's stop texts are chosen (PKG-7a section 8).
+    public enum ResetTerm: String, Equatable, Sendable {
+        /// The re-read from 0 did not complete: `replaying` kept (a cut session, the app left, the cap), or the re-read
+        /// that completed is not this attempt's.
+        case reReadIncomplete
+        /// z7f (J1): no token for this read, or the judgement came more than `resetFreshMs` after the FINAL that
+        /// completed it: a session other than the page's completed the read, another session started since, the read was
+        /// already judged once, the app or the phone restarted, or the phone has no monotonic clock.
+        case judgedLate
+        /// The re-read completed, but its last session stopped short (R7: no own 0x42 of this session kept at the top).
+        case stoppedShort
+        /// `restart_seen_ms` set, or a restart's counter-back note pending.
+        case restart
+        /// The clock record is not this session's because the reference froze (`frozen_since_ms`); re-anchor is offered.
+        case frozen
+        /// No clean time (`clean_before_ms`).
+        case noCleanTime
+        /// The epoch is a first link's (span 0).
+        case firstLink
+        /// The cursor ended below where the re-read began, no epoch, an epoch from an earlier session (time or monotonic
+        /// reading), or a span over 7 days: sync once more.
+        case syncAgain
+        /// A record stored ahead of the ring's clock: its note is pending.
+        case aheadNote
+        /// The ring's zero lies less than 1 h plus the allowance before the clean time.
+        case cleanTerm
+    }
+
+    static func resetRefusal(ring: RingState, end: SessionEnd, sessionStartMs: UInt64, sessionStartMono: MonoReading? = nil,
+                             read: ResetRead, serial: String, token: ResetReadToken?, nowMono: MonoReading?) -> ResetTerm? {
+        guard !ring.replaying, ring.resetReadDone == read.id else { return .reReadIncomplete }
+        guard let t = token, t.id == ring.resetReadDone, t.serial == serial, let n = nowMono, n.bootId == t.mono.bootId,
+              n.ms >= t.mono.ms, n.ms - t.mono.ms <= Self.resetFreshMs else { return .judgedLate }
+        // The FINAL that clears `replaying` is never a pass limit's or a yield's, so this is `stoppedShort`.
+        guard end == .caughtUp else { return .stoppedShort }
+        guard ring.restartSeenMs == nil else { return .restart }
+        guard ring.cursorMs >= read.fromMs else { return .syncAgain }
+        guard let clean = ring.cleanBeforeMs else { return .noCleanTime }
+        guard let epoch = ring.clockEpoch else { return .syncAgain }
+        guard epoch.atMs + 1000 >= sessionStartMs else { return ring.frozenSinceMs != nil ? .frozen : .syncAgain }
+        guard epoch.spanMs > 0 else { return .firstLink }
+        guard epoch.spanMs <= Self.maxSpanMs else { return .syncAgain }
+        if let note = ring.restart, !note.crossoverDone, note.counterBack { return note.ahead ? .aheadNote : .restart }
+        if let m = sessionStartMono {
+            guard let em = epoch.mono, em.bootId == m.bootId, em.ms > m.ms else { return ring.frozenSinceMs != nil ? .frozen : .syncAgain }
+        } else if epoch.mono != nil {
+            return .syncAgain
+        }
+        let chainNow = Int64(epoch.atMs) - epoch.offsetMs
+        let allowance = max(0, chainNow - Int64(clean)) / Int64(Self.epochDriftDivisor)
+        return epoch.epochMs + Self.cleanMarginMs + allowance <= Int64(clean) ? nil : .cleanTerm
+    }
+
+    /// z7 (b): the cursor CR4's re-read started from; only `beginResetRead` makes one. z7e (H3): with the id it wrote
+    /// to `reset_read_id`.
+    public struct ResetRead: Equatable, Sendable {
+        public let fromMs: UInt64
+        public let id: String
+        init(fromMs: UInt64, id: String) { self.fromMs = fromMs; self.id = id }
+    }
+
+    /// z7 (b): CR4's own session reads the ring from 0, as E2's re-read does (cursor 0, no marker, no back-off,
+    /// `replaying`, so rule W learns no window). The caller commits this before the session and runs sessions back to
+    /// back while one ends at the pass limit; any other end leaves the re-read to the next sessions and CR4 refused.
+    /// z7e (H3): a fresh id in `reset_read_id`; the FINAL that clears `replaying` moves it to `reset_read_done`.
+    /// z7f (J1, fix 4): the App cannot choose the id; only tests pass one.
+    public static func beginResetRead(_ ring: inout RingState) -> ResetRead {
+        beginResetRead(&ring, id: UUID().uuidString)
+    }
+
+    static func beginResetRead(_ ring: inout RingState, id: String) -> ResetRead {
+        let read = ResetRead(fromMs: ring.cursorMs, id: id)
+        ring.cursorMs = 0
+        ring.marker = nil
+        ring.fetchBackMs = 0
+        ring.replaying = true
+        ring.resetReadId = id
+        ring.resetReadDone = nil
+        return read
+    }
+
+    /// z7e (H3), at every FINAL, after its epoch step: the FINAL that clears `replaying` completes the reset re-read in
+    /// progress; any other FINAL ends a completed one, so only the attempt's own last session can be judged with it.
+    /// z7f (J1, fix 1): the caller passes `wasReplaying` only for a read that was pending when its session started; a
+    /// `beginResetRead` committed while a session ran is not that session's to complete.
+    static func noteResetRead(_ ring: inout RingState, wasReplaying: Bool) {
+        if wasReplaying, !ring.replaying, let id = ring.resetReadId {
+            ring.resetReadDone = id
+            ring.resetReadId = nil
+        } else {
+            ring.resetReadDone = nil
+        }
+    }
+
+    /// z7g (K1), in every commit of a running session that writes the ring (`persist`, ACCEPT, FINAL): a read begun since
+    /// the session started is dropped. This session's commits may put the cursor back above 0, and a later session would
+    /// then complete a read that never started from 0. CR4 refuses until the next `beginResetRead`.
+    private static func dropForeignRead(_ ring: inout RingState, _ s: Session) {
+        if ring.resetReadId != s.readIdAtStart { ring.resetReadId = nil }
+    }
+
+    /// PKG-7 (rule CLEAN): the most a phone's clock may differ from the server's for a clean time to cross between them.
+    public static let maxSkewMs: UInt64 = 300_000
+
+    /// PKG-7 (rule CLEAN, take-over and migration): the server's `clean_before_ms`, adopted once, when this phone's clock
+    /// is within 5 min of the server's on the same response. Two 5-min allowances (the phone that reported it, this one)
+    /// are taken off. Nil when either value is missing or the clocks differ more.
+    public static func adoptedCleanBefore(serverValueMs: UInt64?, serverNowMs: UInt64?, phoneNowMs: UInt64) -> UInt64? {
+        guard let value = serverValueMs, let serverNow = serverNowMs else { return nil }
+        let skew = phoneNowMs > serverNow ? phoneNowMs - serverNow : serverNow - phoneNowMs
+        guard skew <= Self.maxSkewMs, value >= 2 * Self.maxSkewMs else { return nil }
+        return value - 2 * Self.maxSkewMs
+    }
+
+    /// PKG-7 (rule CLEAN): adopts the server's clean time into an entry that has none (a take-over's new entry, a kept
+    /// entry without one, the migration of a pairing made before PKG-7), with the monotonic reading of this moment. An
+    /// existing chain is cleared, so that the next FINAL links afresh in this frame (the clean term then covers what the
+    /// chain no longer compares). False when nothing was adopted.
+    @discardableResult
+    public static func adoptCleanBefore(_ ring: inout RingState, serverValueMs: UInt64?, serverNowMs: UInt64?,
+                                        phoneNowMs: UInt64, mono: MonoReading?) -> Bool {
+        guard ring.cleanBeforeMs == nil, let mono = mono,
+              let value = adoptedCleanBefore(serverValueMs: serverValueMs, serverNowMs: serverNowMs, phoneNowMs: phoneNowMs)
+        else { return false }
+        ring.cleanBeforeMs = value
+        ring.cleanFrame = PhoneReading(wallMs: phoneNowMs, mono: mono)
+        ring.clockEpoch = nil
+        ring.frozenSinceMs = nil
+        return true
+    }
+
+    /// PKG-7 (re-anchor, the Project Agent's #faf77f1b): the owner's way out of a sticky `restart_seen_ms` that no counter
+    /// going back proved (a phone step or drift the monotonic clock could not link), or of a frozen reference
+    /// (`frozen_since_ms`, z7 G8: a backward move the same steps left), from CR4's refusal page. Drops the chain and the
+    /// marks, and adopts the server's clean time afresh, as a take-over's new entry does: the next FINAL
+    /// measures the epoch directly in this phone's frame, so the clean term decides alone, and a real restart since the
+    /// reset keeps CR4 refused. False, with nothing changed, when a guard fails; the caller logs either way.
+    @discardableResult
+    public static func reanchor(_ ring: inout RingState, serverValueMs: UInt64?, serverNowMs: UInt64?,
+                                phoneNowMs: UInt64, mono: MonoReading?) -> Bool {
+        guard ring.restartSeenMs != nil || ring.frozenSinceMs != nil, ring.restart.map({ !$0.counterBack || $0.ahead }) ?? true,
+              !ring.replaying,
+              let mono = mono,
+              let value = adoptedCleanBefore(serverValueMs: serverValueMs, serverNowMs: serverNowMs, phoneNowMs: phoneNowMs)
+        else { return false }
+        ring.cleanBeforeMs = value
+        ring.cleanFrame = PhoneReading(wallMs: phoneNowMs, mono: mono)
+        ring.clockEpoch = nil
+        ring.restartSeenMs = nil
+        ring.frozenSinceMs = nil
+        return true
+    }
+
+    /// PKG-7 (rule CLEAN, R15): the snapshot this phone may report to the server, only while its monotonic clock shows
+    /// that the phone clock did not step since the snapshot (by more than the 2 s of whole seconds and reading).
+    public static func reportableCleanBefore(snapshotMs: UInt64, snapshotMono: MonoReading?, nowMs: UInt64,
+                                             nowMono: MonoReading?) -> UInt64? {
+        guard let a = snapshotMono, let b = nowMono, a.bootId == b.bootId, b.ms >= a.ms, nowMs >= snapshotMs else { return nil }
+        let step = Int64(nowMs - snapshotMs) - Int64(b.ms - a.ms)
+        return abs(step) <= 2_000 ? snapshotMs : nil
+    }
 
     let deps: DrainDependencies
     /// Internal so that tests can replace its encoder to show a guard refusal.
     let sender: CommandSender
     private let lock = NSLock()
     private var running = false
+    private var resetTokens: [String: ResetReadToken] = [:]
     private var hookAfterGateDecision: (@Sendable () async -> Void)?
     /// Every command of a session is sent outside the wizard (amendment 14 G-6).
     private let context = SendContext(inPairing: false, wizard: nil)
@@ -95,6 +326,32 @@ public final class DrainEngine: @unchecked Sendable {
         set { lock.withLock { hookAfterGateDecision = newValue } }
     }
 
+    /// z7f (J1, fix 2): the token this engine holds for `serial`, for tests.
+    func resetReadToken(serial: String) -> ResetReadToken? {
+        lock.withLock { resetTokens[serial] }
+    }
+
+    /// z7f (J1, fix 2; #d990f35f, #b232f402): CR4's judgement as the page makes it, as its last step before the reset
+    /// command: the stored state of `serial` and the phone's monotonic clock now, with the token this engine holds for
+    /// it. The token is taken first, so it serves one judgement, held or refused; a new attempt is needed after either.
+    /// `end`, `sessionStartMs`, `sessionStartMono` and `read` are the page's, from its last session (section 8).
+    public func resetRefusal(serial: String, end: SessionEnd, sessionStartMs: UInt64, sessionStartMono: MonoReading?,
+                             read: ResetRead) -> ResetTerm? {
+        let token = lock.withLock { resetTokens.removeValue(forKey: serial) }
+        guard let ring = (try? deps.state.read())?.rings[serial] else { return .reReadIncomplete }
+        return Self.resetRefusal(ring: ring, end: end, sessionStartMs: sessionStartMs, sessionStartMono: sessionStartMono,
+                                 read: read, serial: serial, token: token, nowMono: deps.clock.monotonic())
+    }
+
+    /// z7g (K3): how long CR4's page may still wait for the outbox to empty, from the token's monotonic reading; 0: stop
+    /// before CR5 and reset nothing. Nil, nothing to count from: stop at once, with no judgement and no further ring step.
+    /// It does not take the token and admits nothing: `resetRefusal` still checks `resetFreshMs` before CR6's commit.
+    public func resetUploadTimeLeftMs(serial: String) -> UInt64? {
+        guard let t = lock.withLock({ resetTokens[serial] }), let n = deps.clock.monotonic(), n.bootId == t.mono.bootId,
+              n.ms >= t.mono.ms else { return nil }
+        return Self.resetUploadShareMs - min(n.ms - t.mono.ms, Self.resetUploadShareMs)
+    }
+
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
     /// runs while the wizard holds the gate. Sessions of one ring are exclusive (`SessionGate`), and this
     /// engine runs one at a time: a call while one runs returns `.skipped(.alreadyRunning)` without touching
@@ -107,11 +364,14 @@ public final class DrainEngine: @unchecked Sendable {
         await runSessionEnded(serial: serial, fromPairing: fromPairing, finishSoon: finishSoon).outcome
     }
 
-    /// `runSession`, and how the session ended (WP-D2).
-    public func runSessionEnded(serial: String, fromPairing: Bool = false, finishSoon: @escaping @Sendable () -> Bool = { false })
+    /// `runSession`, and how the session ended (WP-D2). z7f (J1, fix 2): `resetRead` is CR4's page's read, given only
+    /// by the page's own sessions; a FINAL of such a session that completes that read leaves its token with this engine.
+    public func runSessionEnded(serial: String, fromPairing: Bool = false, resetRead: ResetRead? = nil,
+                                finishSoon: @escaping @Sendable () -> Bool = { false })
         async -> (outcome: SessionOutcome, end: SessionEnd) {
         var okEnd = SessionEnd.caughtUp
-        let outcome = await run(serial: serial, fromPairing: fromPairing, finishSoon: finishSoon, okEnd: &okEnd)
+        let outcome = await run(serial: serial, fromPairing: fromPairing, resetRead: resetRead, finishSoon: finishSoon,
+                                okEnd: &okEnd)
         switch outcome {
         case .ok: return (outcome, okEnd)
         case .skipped: return (outcome, .skipped)
@@ -120,7 +380,7 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
-    private func run(serial: String, fromPairing: Bool, finishSoon: @escaping @Sendable () -> Bool,
+    private func run(serial: String, fromPairing: Bool, resetRead: ResetRead?, finishSoon: @escaping @Sendable () -> Bool,
                      okEnd: inout SessionEnd) async -> SessionOutcome {
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
@@ -145,6 +405,7 @@ public final class DrainEngine: @unchecked Sendable {
         let free: Bool = lock.withLock {
             if running { return false }
             running = true
+            resetTokens[serial] = nil   // z7f (J1): a session after the completing FINAL ends that read's judgement
             return true
         }
         guard free else {
@@ -181,6 +442,7 @@ public final class DrainEngine: @unchecked Sendable {
             guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
             let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing,
                                   finishSoon: finishSoon)
+            session.resetReadAsked = resetRead?.id
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -249,6 +511,8 @@ public final class DrainEngine: @unchecked Sendable {
         /// Frames no row names: ignored, and counted in the log at the end of the session.
         var ignored = 0
         var sentClockS: UInt64 = 0
+        /// PKG-7 (S11): the monotonic reading taken with `sentClockS`.
+        var sentMono: MonoReading?
         var fetchBackMs: UInt64
         var battery: BatchHeader.Battery?
         var clockSet: BatchHeader.ClockSet?
@@ -289,6 +553,11 @@ public final class DrainEngine: @unchecked Sendable {
         var replayingByRollback = false
         /// The marker at the start of the session: an earlier session delivered it.
         let startMarker: Marker?
+        /// z7f (J1, fix 1): the reset re-read pending at the session's start; only that one can this session's FINAL
+        /// complete.
+        let readIdAtStart: String?
+        /// z7f (J1, fix 2): the read CR4's page runs this session for; nil for any other session.
+        var resetReadAsked: String?
         /// Flush-released frames (tag, then the payload after the reference's u32 time) no fetch delivered yet.
         var released: [[UInt8]] = []
         var releasedCount = 0
@@ -296,6 +565,8 @@ public final class DrainEngine: @unchecked Sendable {
         /// For the log only: the records the current fetch's ACCEPT sealed, and the last confirmation's outcome.
         var fetchNew = 0
         var confirmation = "none"
+        /// PKG-7: the ring_ms of the own 0x42 `ownClockKept` stands for (taken back with it).
+        var ownClockKeptMs: UInt64?
 
         init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool,
              finishSoon: @escaping @Sendable () -> Bool) {
@@ -308,6 +579,7 @@ public final class DrainEngine: @unchecked Sendable {
             replayed = ring.replaying
             fetchBackMs = ring.fetchBackMs
             startMarker = ring.marker
+            readIdAtStart = ring.resetReadId
         }
     }
 
@@ -324,6 +596,7 @@ public final class DrainEngine: @unchecked Sendable {
         let unreachableSuspected: Bool
         let acceptedAny: Bool
         let ownClockKept: Bool
+        let ownClockKeptMs: UInt64?
     }
 
     /// A record's identity, (tag, ring_ms, body); `ctl` is not part of it (v3 A1).
@@ -518,6 +791,7 @@ public final class DrainEngine: @unchecked Sendable {
         if let yield = yieldPoint(s) { return yield }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
+        s.sentMono = deps.clock.monotonic()
         if let end = await send(.setClock(unixSeconds: s.sentClockS, tzByte: 0), s) { return end }
         s.clockSet = BatchHeader.ClockSet(unixS: s.sentClockS, tzByte: 0, atMs: now)
         let settle = link.arm(afterMs: Self.clockSettleMs)
@@ -922,6 +1196,7 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = nil
         s.acceptedAny = c.acceptedAny
         s.ownClockKept = c.ownClockKept   // R7a': an own 0x42 only the rolled-back fetch delivered vouches for nothing
+        s.ownClockKeptMs = c.ownClockKeptMs
         return nil
     }
 
@@ -958,7 +1233,12 @@ public final class DrainEngine: @unchecked Sendable {
                         start: UInt64, summaryAtMs: UInt64) -> Next {
         let now = deps.clock.nowMs()
         let keptBefore = s.ownClockKept
-        if fetched.contains(where: { isOwnClock($0, s) }) { s.ownClockKept = true }   // R7a': new, or delivered again
+        let keptBeforeMs = s.ownClockKeptMs
+        if let own = fetched.first(where: { isOwnClock($0, s) }) {   // R7a': new, or delivered again
+            // PKG-7 (F8): the first copy kept since `ownClockKept` was last false; a rollback takes both back.
+            if !s.ownClockKept || s.ownClockKeptMs == nil { s.ownClockKeptMs = own.ringMs }
+            s.ownClockKept = true
+        }
         guard let last = fetched.last, !new.isEmpty else {
             // New is empty: when the fetch held records, the marker moves to its last record (a14 G-2). That
             // record is the marker found or one accepted earlier in this session: delivered twice.
@@ -968,7 +1248,7 @@ public final class DrainEngine: @unchecked Sendable {
                 if let end = persist(s, { ring in
                     ring.marker = marker
                     ring.cursorMs = last.ringMs
-                    if !s.contradicts, !s.afterCap { ring.fetchBackMs = s.fetchBackMs }   // R8' addendum 3: no widening learned
+                    if !s.contradicts, !s.afterCap, !ring.replaying { ring.fetchBackMs = s.fetchBackMs }   // R8' addendum 3; PKG-7 W
                     if s.replayingByRollback, moved { ring.replaying = false }
                 }) { return end }
                 if moved { s.replayingByRollback = false }
@@ -1029,7 +1309,8 @@ public final class DrainEngine: @unchecked Sendable {
                 if !ring.replaying, markerFound, restNewData, learns { without = (now, now, false) }
                 ring.marker = marker
                 ring.cursorMs = last.ringMs
-                if learns { ring.fetchBackMs = s.fetchBackMs }
+                Self.dropForeignRead(&ring, s)
+                if learns, !ring.replaying { ring.fetchBackMs = s.fetchBackMs }   // PKG-7 rule W: none learned in a re-read
                 ring.damagedStreak = 0
                 if !own.isEmpty, learns {
                     clockLearned = !ring.clockRecordKnown
@@ -1052,6 +1333,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         if clockLearned { deps.log.note("drain", "clock record known: the ring logs the clock command") }   // [M 10]
         s.fetchNew = new.count
+        if s.ring.replaying { s.fetchBackMs = s.ring.fetchBackMs }   // PKG-7 rule W: back to the kept step after a found marker
         s.capPending = summary.bytesLeft > 0   // R8' (c): new records answer an earlier cap
         s.replayingByRollback = false
         if !own.isEmpty { s.ownClockSeen = true }
@@ -1064,7 +1346,8 @@ public final class DrainEngine: @unchecked Sendable {
                                                   lastNewDataMs: without.lastNewDataMs,
                                                   lastEvidenceMs: without.lastEvidenceMs,
                                                   unreachableSuspected: without.unreachableSuspected,
-                                                  acceptedAny: held.acceptedAny || !rest.isEmpty, ownClockKept: keptBefore)
+                                                  acceptedAny: held.acceptedAny || !rest.isEmpty, ownClockKept: keptBefore,
+                                                  ownClockKeptMs: keptBeforeMs)
         for record in new { s.accepted.insert(RecordKey(record)) }
         // The anchor never comes from the first record of a fetch, lone or not: nothing checks its ring_ms
         // (critic-far-future-record-cursor-2). Nor from a fetch that skipped records: a record kept after a skip
@@ -1078,6 +1361,151 @@ public final class DrainEngine: @unchecked Sendable {
         s.passes += 1
         if s.passes >= Self.maxPasses { return .final(.passLimit) }
         return yieldPoint(s) ?? .flush   // the records are sealed first
+    }
+
+    // MARK: PKG-7
+
+    /// D4, at FINAL: the own 0x42 R7 trusts (the first copy an accepted fetch kept, not taken back by a rollback) against
+    /// the chain's reference. Its epoch is the phone time it carries less its ring_ms, taken back to the chain's clock by
+    /// the phone clock's steps the monotonic clock measured since the reference (S11).
+    /// - The counter went back below the reference's (S10): a restart, whatever the epoch did. Sticky; the crossover
+    ///   re-read follows.
+    /// - The zero moved forward 10 min or more, or beyond the tolerance when the monotonic clock does not link the two
+    ///   (a phone step may then hide part of a restart's jump): a restart or a stall. Sticky; no re-read.
+    /// - Otherwise the reference follows (drift, a stall under 10 min, a phone step the monotonic clock measured), with a
+    ///   `clock:` line when the move exceeds the tolerance. Backward moves beyond the tolerance follow only when the
+    ///   monotonic clock links the two (no phone step can be among them) and stay under 10 min; else the reference stays
+    ///   and the predicate fails on `at_ms` (a phone clock set back may hide a restart); `frozen_since_ms` marks it for
+    ///   re-anchor (G8) until the reference follows again.
+    /// Returns the log lines, written after the commit.
+    private func epochStep(_ s: Session, _ ring: inout RingState, now: UInt64, monoNow: MonoReading?) -> [String] {
+        guard s.ownClockKept, let ownMs = s.ownClockKeptMs else { return [] }
+        let at = s.sentClockS * 1000
+        guard let e = ring.clockEpoch else {
+            ring.clockEpoch = ClockEpoch(epochMs: Int64(at) - Int64(ownMs), atMs: at, offsetMs: 0, mono: s.sentMono, spanMs: 0)
+            // Rule CLEAN: the clean time into this link's clock frame, through the monotonic clock; dropped when unlinked.
+            if let clean = ring.cleanBeforeMs {
+                if let f = ring.cleanFrame, let m = s.sentMono, m.bootId == f.mono.bootId, m.ms >= f.mono.ms {
+                    var step = (Int64(at) - Int64(f.wallMs)) - Int64(m.ms - f.mono.ms)
+                    if abs(step) <= 2_000 { step = 0 }
+                    ring.cleanBeforeMs = UInt64(max(0, Int64(clean) + step))
+                } else {
+                    ring.cleanBeforeMs = nil
+                }
+            }
+            ring.cleanFrame = nil
+            return aboveTheCounter(s, &ring, ownMs: ownMs, at: at, now: now, monoNow: monoNow)
+        }
+        var lines: [String] = []
+        var step: Int64 = 0
+        var linked = false
+        var span = at > e.atMs ? at - e.atMs : 0
+        if let m = s.sentMono, let em = e.mono, m.bootId == em.bootId, m.ms >= em.ms {
+            linked = true
+            span = m.ms - em.ms
+            step = (Int64(at) - Int64(e.atMs)) - Int64(span)
+            if abs(step) <= 2_000 { step = 0 }   // whole seconds and the two readings
+            if step != 0 { lines.append("clock: the phone's clock moved \(step / 1000) s against its monotonic clock") }
+        }
+        let offset = e.offsetMs + step
+        let epoch = Int64(at) - offset - Int64(ownMs)
+        let tol = Int64(Self.epochToleranceMs + span / Self.epochDriftDivisor)
+        let jump = epoch - e.epochMs
+        let ownRef = Int64(e.atMs) - e.offsetMs - e.epochMs   // the counter at the reference's own 0x42
+        let counterBack = Int64(ownMs) < ownRef
+        let restart = counterBack || jump >= (linked ? Self.restartJumpMs : tol + 1)
+        if !restart, jump < -tol, !linked || jump <= -Self.restartJumpMs {
+            if ring.frozenSinceMs == nil { ring.frozenSinceMs = now }   // G8: re-anchor's way out of a frozen reference
+            return lines + ["clock: the counter is \(-jump / 1000) s ahead of the phone's time; no restart"]
+        }
+        if restart {
+            lines.append(counterBack
+                ? "restart: the ring's counter restarted (its zero moved \(jump / 1000) s, the counter went back)"
+                : "restart: the ring's counter restarted or stalled, or the phone's clock jumped (its zero moved \(jump / 1000) s later); no re-read")
+        } else if abs(jump) > tol {
+            lines.append("clock: the counter's zero moved \(jump / 1000) s (\(linked ? "the monotonic clock saw no phone step" : "no monotonic link")); the reference follows")
+        }
+        ring.clockEpoch = ClockEpoch(epochMs: epoch, atMs: at, offsetMs: offset, mono: s.sentMono, spanMs: span)
+        ring.frozenSinceMs = nil
+        if restart {
+            if ring.restartSeenMs == nil { ring.restartSeenMs = now }
+            // The old boot's top: no record of it lies above its counter at its end, and the jump (the new zero minus the
+            // old one) is that counter, at least the reference's. A jump below the reference's counter was disturbed (a
+            // phone step the monotonic clock missed): the reference's counter plus the time since bounds it instead. An
+            // earlier boot's top the counter has not passed yet stays the top: its records still lie above the new ones.
+            let top = jump >= ownRef ? jump + tol : ownRef + Int64(span) + tol
+            let pending = ring.restart.flatMap { $0.crossoverDone ? nil : $0 }
+            ring.restart = RestartNote(oldTopMs: max(UInt64(top), pending?.oldTopMs ?? 0), crossoverDone: false,
+                                       counterBack: counterBack || pending?.counterBack == true,
+                                       ahead: !counterBack && pending?.ahead == true)
+        }
+        // R1/R2: once the new counter passed the old top, one re-read from 0 (the next session) reads what it left. A re-read
+        // from 0 this session started after this session's own 0x42, so after the crossover: it is that re-read.
+        if let note = ring.restart, !note.crossoverDone, ownMs > note.oldTopMs {
+            ring.restart?.crossoverDone = true
+            if !s.rebaseUsed, note.counterBack {
+                ring.cursorMs = 0
+                ring.marker = nil
+                ring.fetchBackMs = 0
+                ring.replaying = true
+                lines.append("rebase: the counter passed the old top (a restart's, or a record stored ahead of it); the next session reads from 0 again")
+            }
+        }
+        return lines
+    }
+
+    /// z7 (G2), at a first link: a cursor above what this boot's counter can have reached by FINAL (the own 0x42's ring_ms
+    /// plus the time since it, the larger of the phone's and the monotonic clock's, plus the tolerance) rests on an older
+    /// boot's records, so the counter went back below them: a restart. A new entry (a new phone's take-over) carries no
+    /// note of it, and in sorted order what this boot writes below that cursor would stay unread. The note makes E2
+    /// re-read from 0 once the counter passes it. The cursor, not every record delivered: a record corrupted in transit
+    /// moves it only as an unconfirmed marker, and then the cursor held before it counts.
+    private func aboveTheCounter(_ s: Session, _ ring: inout RingState, ownMs: UInt64, at: UInt64, now: UInt64,
+                                 monoNow: MonoReading?) -> [String] {
+        var since = now > at ? now - at : 0
+        if let a = s.sentMono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = max(since, b.ms - a.ms) }
+        let bound = ownMs + since + Self.epochToleranceMs + since / Self.epochDriftDivisor
+        let cursor = (s.unconfirmed ?? s.confirming)?.cursorMs ?? ring.cursorMs
+        guard cursor > bound else { return [] }
+        let pending = ring.restart.flatMap { $0.crossoverDone ? nil : $0 }
+        // z7e (H4): within a pending ahead note's record the cursor rests on that record, not on an older boot's: the note
+        // stands (with `ahead`), and no restart is marked, so re-anchor stays the owner's way out. A real restart since
+        // then is the clean term's: this first link measures the new boot's zero.
+        if let p = pending, p.ahead, cursor + Self.epochToleranceMs <= p.oldTopMs {
+            return ["ahead: the cursor lies \((cursor - ownMs) / 1000) s above the counter at a first link, within the pending ahead note (a record dated ahead of the ring's clock); no restart marked"]
+        }
+        if ring.restartSeenMs == nil { ring.restartSeenMs = now }
+        ring.restart = RestartNote(oldTopMs: max(cursor + Self.epochToleranceMs, pending?.oldTopMs ?? 0), crossoverDone: false,
+                                   counterBack: true)
+        return ["restart: the cursor lies \((cursor - ownMs) / 1000) s above the counter at a first link (an older boot's records); the counter went back"]
+    }
+
+    /// z7 (#e759ca13), at every FINAL but a first link's (G2 notes those): a cursor above the counter's reach, the
+    /// counter taken from this session's own 0x42 when kept (G2's bound), else from the chain's latest one, plus the time
+    /// since it (the monotonic clock's when it links the two) plus the tolerance. It rests on a record the ring stored ahead of its clock, and
+    /// what the ring writes below it stays unread in sorted order; while it does, this session's own 0x42 is among
+    /// those, so the chain's older one must do. Not a restart (`restart_seen_ms` stays), but the same note: CR4 waits on
+    /// it, and E2 re-reads from 0 once the counter passed it.
+    private func aheadOfTheCounter(_ s: Session, _ ring: inout RingState, now: UInt64, monoNow: MonoReading?) -> [String] {
+        guard let e = ring.clockEpoch, !ring.replaying else { return [] }
+        var since: UInt64, counter: Int64
+        if s.ownClockKept, let own = s.ownClockKeptMs {   // this session's, as G2's note (the reference may not have followed)
+            let at = s.sentClockS * 1000
+            since = now > at ? now - at : 0
+            if let a = s.sentMono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = max(since, b.ms - a.ms) }
+            counter = Int64(own) + Int64(since)
+        } else {
+            since = now > e.atMs ? now - e.atMs : 0
+            if let a = e.mono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = b.ms - a.ms }
+            counter = Int64(e.atMs) - e.offsetMs - e.epochMs + Int64(since)
+        }
+        let bound = counter + Int64(Self.epochToleranceMs + since / Self.epochDriftDivisor)
+        let cursor = Int64((s.unconfirmed ?? s.confirming)?.cursorMs ?? ring.cursorMs)
+        guard cursor > bound else { return [] }
+        let pending = ring.restart.flatMap { $0.crossoverDone ? nil : $0 }
+        ring.restart = RestartNote(oldTopMs: max(UInt64(cursor) + Self.epochToleranceMs, pending?.oldTopMs ?? 0),
+                                   crossoverDone: false, counterBack: true, ahead: pending.map { $0.ahead || !$0.counterBack } ?? true)
+        return ["ahead: the cursor lies \((cursor - counter) / 1000) s above the counter (a record dated ahead of the ring's clock); the reset waits, and the ring is read from 0 once its counter passes it"]
     }
 
     // MARK: FRESH
@@ -1134,34 +1562,55 @@ public final class DrainEngine: @unchecked Sendable {
         if s.acceptedAny, !s.replayed, entered == .normal, let last = s.lastAccepted {
             anchor = BatchHeader.Anchor(ringMs: last.ringMs, unixMs: last.summaryAtMs)
         }
-        let id = deps.ids.uuid()
-        let header = makeHeader(s, batchId: id, final: true, cursorStartMs: s.firstFetchStart ?? ring.cursorMs,
-                                cursorEndMs: ring.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
-        let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
-                                ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
         // A yielding FINAL never clears `replaying` (amendment 20 section 2, with its known cost; review of
         // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done. Nor does one after a
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
+        // PKG-7 (F11): the epoch step runs on the snapshot first, so that the header's `cursor_end` and the log line say
+        // what the commit writes (the session holds the gate: the commit's ring is the snapshot's).
+        var after = ring
+        if clearReplaying { after.replaying = false }
+        let monoNow = deps.clock.monotonic()   // z7: read once, so that the snapshot's step and the commit's agree (F11)
+        let firstLink = ring.clockEpoch == nil && s.ownClockKept
+        var epochLines = epochStep(s, &after, now: now, monoNow: monoNow)
+        if !firstLink { epochLines += aheadOfTheCounter(s, &after, now: now, monoNow: monoNow) }
+        let id = deps.ids.uuid()
+        let header = makeHeader(s, batchId: id, final: true, cursorStartMs: s.firstFetchStart ?? ring.cursorMs,
+                                cursorEndMs: after.cursorMs, capturedAtMs: now, anchor: anchor, state: snapshot)
+        let entry = OutboxEntry(batchId: id, serial: s.serial, file: id + ".orb", attempts: 0, nextTryMs: 0, fetchedAtMs: now,
+                                ownClockRecords: 0, tzAtMs: header.carriedTzAtMs)
         s.end = entered == .passLimit ? .passLimit : entered == .yield ? (s.expired ? .expiry : .yield)
             : s.freshAfterEmpty && s.ownClockKept ? .caughtUp : .stoppedShort   // R7: no own 0x42, no top to trust
+        let readDone: String?
         do {
-            try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
+            readDone = try deps.state.update(sealing: [(id, BatchFile.encode(headerJSON: header.json(), records: []))]) { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
+                let wasReplaying = ring.replaying
                 if clearReplaying { ring.replaying = false }
+                _ = self.epochStep(s, &ring, now: now, monoNow: monoNow)
+                if !firstLink { _ = self.aheadOfTheCounter(s, &ring, now: now, monoNow: monoNow) }
+                Self.noteResetRead(&ring, wasReplaying: wasReplaying && ring.resetReadId == s.readIdAtStart)
+                Self.dropForeignRead(&ring, s)
                 ring.lastDrainMs = now
                 state.rings[s.serial] = ring
                 state.outbox.append(entry)
-            }
+            }.rings[s.serial]?.resetReadDone
         } catch {
             return .end(.error(reason: "state commit failed"))
         }
+        // z7f (J1, fix 2): the page's own session's FINAL that completed the page's read leaves its token; any other FINAL,
+        // and a phone with no monotonic clock, none.
+        if let done = readDone, done == s.resetReadAsked, let mono = monoNow {
+            lock.withLock { resetTokens[s.serial] = ResetReadToken(id: done, serial: s.serial, mono: mono) }
+        }
         s.seq += 1
         deps.sink.sealed(batchId: id)
+        for line in epochLines { deps.log.note("drain", line) }
         // gap-g4-3: a replay, the confirmation's outcome and a FINAL with no anchor each leave a line; why none is
         // the first condition of the anchor rule above that failed.
         let replay = s.replayed ? "yes" : "no"
-        let replaying = !ring.replaying ? "off" : clearReplaying ? "cleared" : "kept"
+        let replaying = !ring.replaying ? (after.replaying ? "set (a re-read from 0 after a restart)" : "off")
+            : !after.replaying ? "cleared" : "kept"
         let why = !s.acceptedAny ? "nothing accepted" : s.replayed ? "a replay" : entered == .passLimit ? "the pass limit"
             : entered == .yield ? (s.expired ? "the background time ran out" : "the wizard waits") : "the last fetch gives none"
         let anchorNote = anchor != nil ? "sent" : "none (\(why))"
@@ -1211,6 +1660,7 @@ public final class DrainEngine: @unchecked Sendable {
             let state = try deps.state.update { state in
                 guard var ring = state.rings[s.serial] else { throw StateStoreError.unreadable }
                 change(&ring)
+                Self.dropForeignRead(&ring, s)
                 state.rings[s.serial] = ring
                 alsoState?(&state)
             }
