@@ -513,14 +513,12 @@ final class DashboardModelTests: XCTestCase {
         transport.then(json(200, dashboardPage("2026-12-10")))
         await model.enterForeground()
         clock.wake(1)
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertNotEqual(model.state, .locked, "the second stay's timer, on the screen")
-        // The third stay is over too; a fourth's own timer locks it.
-        model.enterBackground()
-        await waitUntil("the fourth timer") { clock.started == 4 }
         clock.wake(2)
         try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertNotEqual(model.state, .locked)
+        XCTAssertNotEqual(model.state, .locked, "the ended stays' timers, on the screen")
+        // A fourth stay's own timer locks it.
+        model.enterBackground()
+        await waitUntil("the fourth timer") { clock.started == 4 }
         clock.wake(3)
         await waitUntil("the lock") { model.state == .locked }
     }

@@ -79,6 +79,8 @@ final class DashboardSyncStripTests: XCTestCase {
         let lines = self.lines(empty, server: ServerReport.none)
         XCTAssertTrue(lines.contains { $0.kind == .warning })
         XCTAssertEqual(strip(empty, lines), pair)
+        // The button is the line's to offer, here too.
+        XCTAssertEqual(strip(empty, [StatusLine(.info, "", .syncNow)]), SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: true))
     }
 
     func testSyncNowShowsOnlyWhenALineCarriesIt() {
