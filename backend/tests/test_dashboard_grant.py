@@ -367,6 +367,16 @@ def test_who_cannot_be_granted(api, clock):
     assert _raw() == before
 
 
+def test_a_ring_device_that_took_the_dashboard_name_refuses_the_code(api, phone):
+    """An older server allows a ring device named "phone-dash" while the grant is open."""
+    code = _grant()
+    tablet_id, _ = api.device("tablet")
+    _edit(tablet_id, name="phone-dash")
+    before = _raw()
+    assert_error(_ask(phone[1], code), *REFUSED)
+    assert _raw() == before
+
+
 def test_a_dashboard_entry_cannot_be_granted(phone):
     _token(phone[1])
     with pytest.raises(devices.DeviceError, match="not an unrevoked ring device"):
