@@ -19,6 +19,8 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     private var _items: [String: [UInt8]] = [:]
     private var _adds = 0, _reads = 0
     var unreadable = false, failsToAdd = false, failsToDelete = false
+    /// Runs after a search that found nothing, before its answer is out.
+    var onNotFound: (() -> Void)?
 
     var items: [String: [UInt8]] {
         get { lock.withLock { _items } }
@@ -30,7 +32,9 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     func contains(service: String, account: String) throws -> Bool {
         XCTAssertEqual(service, "dashboard-token")
         if unreadable { throw KeychainError.status(-25291) }
-        return items[account] != nil
+        if items[account] != nil { return true }
+        onNotFound?()
+        return false
     }
 
     func read(service: String, account: String, proof: OwnerProof) throws -> [UInt8]? {
@@ -211,6 +215,17 @@ final class DashboardTokensTests: XCTestCase {
         XCTAssertEqual(tokens.kept, [:])
     }
 
+    /// One wrong byte of the 32, wherever it is, is another connection.
+    func testEveryByteOfTheBindingCounts() async throws {
+        for index in 0 ..< 32 {
+            let tokens = OwnedTokens(testDashboardToken)
+            tokens.keychain.items[testDevice]![index] ^= 1
+            let read = try await tokens.read(for: testConnection)
+            XCTAssertNil(read, "byte \(index)")
+            XCTAssertEqual(tokens.keychain.items, [:])
+        }
+    }
+
     /// Two connections whose values would run together into the same bytes are still two.
     func testTheBindingKeepsTheValuesApart() {
         let store = OwnedTokens(nil).store
@@ -229,7 +244,7 @@ final class DashboardTokensTests: XCTestCase {
             let url = sources.appendingPathComponent(name)
             guard FileManager.default.isReadableFile(atPath: url.path) else { throw XCTSkip("the app's sources are not readable here: \(url.path)") }
             return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.hasPrefix("//") }.joined(separator: " ")
+                .filter { !$0.hasPrefix("//") }.map { $0.components(separatedBy: "   //")[0] }.joined(separator: " ")
         }
         func count(_ text: String, in code: String) -> Int { code.components(separatedBy: text).count - 1 }
         let keychain = try code("ProtectedKeychain.swift")
@@ -241,7 +256,35 @@ final class DashboardTokensTests: XCTestCase {
         XCTAssertEqual(count("kSecAttrAccessGroup", in: keychain), 0)
         XCTAssertEqual(count("SecItemUpdate", in: keychain), 0)
         XCTAssertEqual(count("silent.interactionNotAllowed = true", in: keychain), 1)
+        // Every query names the class, the service and, but for deleteAll, the account: without the service deleteAll would
+        // erase the ring key and the server's credentials. A search that fails is never "there is none", which deletes the
+        // token: it throws. The read goes with the context the owner has passed.
+        for expected in [
+            "[ kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, "
+                + "kSecAttrSynchronizable as String: kCFBooleanFalse as Any, ]",
+            "var query = items(service: service) query[kSecAttrAccount as String] = account return query",
+            "let silent = LAContext() silent.interactionNotAllowed = true var query = item(service: service, account: account) "
+                + "query[kSecUseAuthenticationContext as String] = silent let status = SecItemCopyMatching(query as CFDictionary, nil) "
+                + "switch status { case errSecSuccess, errSecInteractionNotAllowed: return true case errSecItemNotFound: return false "
+                + "default: throw KeychainError.status(status) }",
+            "guard let proof = proof as? LAOwnerProof else { throw KeychainError.status(errSecParam) } "
+                + "return try read(service: service, account: account, context: proof.context)",
+            "var query = item(service: service, account: account) query[kSecUseAuthenticationContext as String] = context "
+                + "query[kSecReturnData as String]",
+            "if status == errSecItemNotFound { return nil } guard status == errSecSuccess, let data = result as? Data "
+                + "else { throw KeychainError.status(status) }",
+            "let status = SecItemDelete(items(service: service) as CFDictionary)",
+        ] {
+            XCTAssertEqual(count(expected, in: keychain), 1, "ProtectedKeychain.swift lacks: \(expected)")
+        }
+        XCTAssertEqual(count("SecItemDelete", in: keychain), 1)
         let owner = try code("OwnerAuthentication.swift")
+        // A new context for each question, and only "passed" passes.
+        XCTAssertEqual(count("let proof = LAOwnerProof(LAContext())", in: owner), 1)
+        XCTAssertEqual(count("proof.context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { passed, error in "
+                                 + "if passed { answered.resume(returning: .passed(proof)) } "
+                                 + "else if let error = error as? LAError, error.code == .passcodeNotSet { answered.resume(returning: .passcodeNotSet) } "
+                                 + "else { answered.resume(returning: .refused) } }", in: owner), 1)
         XCTAssertEqual(count(".deviceOwnerAuthentication,", in: owner), 2)
         XCTAssertEqual(count("deviceOwnerAuthenticationWithBiometrics", in: owner), 0, "the passcode is the fallback")
     }

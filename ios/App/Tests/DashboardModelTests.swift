@@ -150,6 +150,7 @@ final class DashboardModelTests: XCTestCase {
         unreadable.tokens.unreadable = true
         await unreadable.model.refresh()
         XCTAssertEqual(unreadable.model.state, .locked, "a store that cannot tell is not one without a token")
+        XCTAssertEqual(unreadable.tokens.kept, [testDevice: testDashboardToken], "and deletes nothing")
         for w in [bare, noToken, ready, unreadable] { XCTAssertEqual(w.transport.requests.count, 0, "nothing is asked while locked") }
     }
 

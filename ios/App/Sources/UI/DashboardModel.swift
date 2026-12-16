@@ -235,6 +235,8 @@ public final class DashboardModel: @unchecked Sendable {
 
     /// With no token in memory: what is missing, in the order the owner sets it up.
     private func showAccess() {
+        // Not while a code is out: a search from before its token is kept would delete the token just kept.
+        guard lock.withLock({ shown != .asking }) else { return }
         var state = DashboardState.locked   // also when the Keychain cannot tell now
         do {
             if let connection = try server.connection() {

@@ -19,14 +19,17 @@ import XCTest
 final class SimulatorSecurityTests: XCTestCase {
     // Names of their own: the app's items (ring-key, server-token, …) are never touched.
     private static let service = "simulator-security-tests"
+    private static let otherService = "simulator-security-tests.other"
     private static let label = "simulator-security-tests.identity"
 
     // What an earlier run that crashed left behind would fail the adds below. Best effort: without the
     // Keychain entitlement (-34018) the round trip says so itself, and the trust test needs no Keychain.
     override func setUpWithError() throws {
         try super.setUpWithError()
-        for account in (try? SecItemAccountListing().accounts(service: Self.service)) ?? [] {
-            try? SecItemBackend().delete(service: Self.service, account: account)
+        for service in [Self.service, Self.otherService] {
+            for account in (try? SecItemAccountListing().accounts(service: service)) ?? [] {
+                try? SecItemBackend().delete(service: service, account: account)
+            }
         }
         try? SecIdentityKeychain().delete(label: Self.label)
         try? SecProtectedKeychain().deleteAll(service: Self.service)
@@ -58,6 +61,21 @@ final class SimulatorSecurityTests: XCTestCase {
         }
         try keychain.delete(service: Self.service, account: account) // what is gone: not an error
         XCTAssertEqual(try SecItemAccountListing().accounts(service: Self.service), [])
+    }
+
+    /// Deleting the dashboard's tokens leaves the app's other items: the ring key, the server's token, CA and config.
+    /// Ordinary items stand for both, so that this needs no passcode on the simulator.
+    func testDeletingAServiceLeavesTheOthers() throws {
+        let keychain = SecItemBackend()
+        defer {
+            for service in [Self.service, Self.otherService] { try? keychain.delete(service: service, account: "a") }
+        }
+        for service in [Self.service, Self.otherService] {
+            try keychain.add(KeychainItem(service: service, account: "a", data: [1, 2, 3]))
+        }
+        try SecProtectedKeychain().deleteAll(service: Self.service)
+        XCTAssertNil(try keychain.copy(service: Self.service, account: "a"))
+        XCTAssertEqual(try keychain.copy(service: Self.otherService, account: "a"), [1, 2, 3])
     }
 
     /// The dashboard token's kind of item: found without asking, and not readable where nobody may be asked. A simulator

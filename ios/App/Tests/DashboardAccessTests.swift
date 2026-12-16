@@ -203,6 +203,48 @@ final class DashboardAccessTests: XCTestCase {
         }
     }
 
+    private static func wait(_ done: () -> Bool) {
+        let deadline = Date() + 5
+        while !done(), Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+    }
+
+    /// Today is shown again while the code is out, and the token is kept just as the store is searched: it stays.
+    func testATokenKeptDuringASearchIsNotDeleted() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport, keychain = w.tokens.keychain
+        transport.hold()
+        transport.then(json(200, Self.granted))
+        let run = Task { await model.submit("ABCD-EFGH") }
+        await waitUntil("the request") { transport.waiting == 1 }
+        keychain.onNotFound = {
+            transport.release()
+            Self.wait { keychain.adds == 1 }
+        }
+        await model.refresh()
+        transport.release()
+        await run.value
+        XCTAssertEqual(w.tokens.kept, [testDevice: testDashboardToken])
+        XCTAssertEqual(model.state, .locked)
+    }
+
+    /// The search began before the code was sent: what it finds missing does not end the asking.
+    func testASearchFromBeforeTheCodeDoesNotEndTheAsking() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport, tokens = w.tokens
+        transport.hold()
+        transport.then(Self.error(409, "dashboard_not_granted"))
+        tokens.keychain.onNotFound = {
+            Task { await model.submit("ABCD-EFGH") }
+            Self.wait { transport.waiting == 1 }
+            tokens.hasPasscode = false
+        }
+        await model.refresh()
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(model.state, .asking)
+        transport.release()
+        await waitUntil("the answer") { model.state == .accessFailed(.notGranted) }
+    }
+
     // MARK: The passcode
 
     func testWithoutAPasscodeNoCodeIsAskedForOrSent() async throws {
