@@ -515,14 +515,14 @@ def _import_retry_status(now_ms: int) -> Dict[str, Any]:
 
 
 def _device_rows(unreadable: _Unreadable) -> Optional[List[Dict[str, Any]]]:
-    """The device list of the status; None, noted in `unreadable`, while ring_devices.json cannot be read."""
+    """The status's upload devices (no dashboard token); None, noted in `unreadable`, if the file cannot be read."""
     try:
         listed = devices.list_devices()
     except devices.DeviceFileError:
         unreadable.add(devices.FILE_NAME)
         return None
     return [{"id": d["id"], "name": d["name"], "created_at": d["created_at"], "first_used_at": d["first_used_at"],
-             "revoked": d["revoked"]} for d in listed]
+             "revoked": d["revoked"]} for d in listed if d["scope"] == devices.SCOPE]
 
 
 def freshness() -> Optional[dict]:

@@ -28,6 +28,8 @@ def connect() -> sqlite3.Connection:
     """
     from .. import database  # late import: the data dir is resolved when the database module loads
 
+    if database.READ_ONLY_URI is not None:
+        return sqlite3.connect(database.READ_ONLY_URI, uri=True, isolation_level=None)
     return sqlite3.connect(database.DB_PATH, timeout=BUSY_TIMEOUT_S, isolation_level=None)
 
 

@@ -32,6 +32,9 @@ Ring upload (design B1, C and A5):
 Failed imports kept for retry (through the running service):
     python -m backend.src.cli import-retry [<sha256> | --newest] [--url URL] [--password-stdin]
 
+The phone app's Today screen (docs/dev/app-today-timing.md):
+    python -m backend.src.cli app measure-today                Its size and speed on this data; read-only, no values
+
 Set CRACKED_OURA_DATA_DIR to manage a data directory other than the default one.
 """
 import argparse
@@ -403,11 +406,19 @@ def _cmd_ring_list_devices(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _active_dashboards() -> set:
+    return {d["name"] for d in ring_devices.list_devices()
+            if d["scope"] == ring_devices.DASHBOARD_SCOPE and not d["revoked"]}
+
+
 def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
     if _refuse_root("revoke-device"):
         return 1
+    dash = args.name + ring_devices.DASHBOARD_SUFFIX
     try:
+        before = _active_dashboards()
         revoked = ring_devices.revoke_device(args.name)
+        dash_revoked = dash in before - _active_dashboards()
     except ring_devices.DeviceError as e:
         return _error(str(e))
     except OSError as e:
@@ -416,6 +427,8 @@ def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
         print(f"No device is named {args.name!r}.", file=sys.stderr)
         return EXIT_NO_SUCH_DEVICE
     print(f"Device {args.name} is revoked: its token is no longer accepted.")
+    if dash_revoked:
+        print(f"Its dashboard token {dash} is revoked too.")
     return 0
 
 
@@ -1168,7 +1181,7 @@ def _status_lines(status: Dict[str, Any]) -> List[str]:
 
 def _device_lines() -> List[str]:
     try:
-        listed = ring_devices.list_devices()
+        listed = [d for d in ring_devices.list_devices() if d["scope"] == ring_devices.SCOPE]
     except ring_devices.DeviceFileError as e:
         return ["", f"Device tokens:   {e}"]
     if not listed:
@@ -1495,6 +1508,24 @@ def _cmd_import_retry(args: argparse.Namespace) -> int:
         return _error(f"The service at {service.base_url} stopped answering ({e}). Nothing was imported.")
 
 
+def _cmd_app_measure_today(_args: argparse.Namespace) -> int:
+    from backend.src.devtools import measure_today  # late: it makes this process read-only
+
+    try:
+        measure_today.run()
+    except measure_today.Refused as e:
+        return _error(str(e))
+    return 0
+
+
+def _add_app_commands(commands) -> None:
+    app = commands.add_parser("app", help="the phone app's screens")
+    app_commands = app.add_subparsers(dest="app_command", required=True, metavar="app-command")
+    measure = app_commands.add_parser(
+        "measure-today", help="time the Today screen on this data directory (read-only; prints no health value)")
+    measure.set_defaults(func=_cmd_app_measure_today)
+
+
 def _add_ring_commands(commands) -> None:
     ring = commands.add_parser("ring", help="ring upload: instance role, device tokens and ring keys")
     ring_commands = ring.add_subparsers(dest="ring_command", required=True, metavar="ring-command")
@@ -1628,6 +1659,7 @@ def main(argv=None) -> int:
 
     _add_ring_commands(commands)
     _add_import_retry_command(commands)
+    _add_app_commands(commands)
 
     args = parser.parse_args(argv)
     try:
