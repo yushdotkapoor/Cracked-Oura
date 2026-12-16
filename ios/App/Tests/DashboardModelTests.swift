@@ -137,12 +137,12 @@ final class DashboardModelTests: XCTestCase {
         let clock = SteppedClock(DashboardModelTests.start)
         let transport = ScriptedTransport()
         let tokens: OwnedTokens
+        let credentials = dashboardCredentials()
         let log = RecordingLog()
         let model: DashboardModel
         let changes = Counter()
 
         init(server: Bool = true, token: DashboardToken? = testDashboardToken) throws {
-            let credentials = dashboardCredentials()
             if server { _ = try credentials.useServer() }
             tokens = OwnedTokens(token)
             model = DashboardModel(server: CurrentDashboardServer(credentials: credentials, connections: FakeConnections(transport), log: log),
@@ -291,6 +291,81 @@ final class DashboardModelTests: XCTestCase {
         w.transport.then(.failure(.network))
         await w.model.refresh()
         XCTAssertEqual(w.model.state, .stale(since: nil, reached: false))
+    }
+
+    // MARK: Another bundle
+
+    /// Every way the credentials can change: another host, port, server CA, client certificate or name.
+    private static func otherBundles() -> [(String, BundleParts, UInt8)] {
+        func parts(_ change: (inout BundleParts) -> Void) -> BundleParts {
+            var bundle = BundleParts()
+            change(&bundle)
+            return bundle
+        }
+        return [("host", parts { $0.baseURL = "https://other.example.test:27443" }, 9), ("port", parts { $0.baseURL = "https://ring.example.test:27444" }, 9),
+                ("CA", parts { $0.caDER = madeUpCertificate(notAfter: "360101000000Z", seed: 8) }, 9), ("certificate", BundleParts(), 10),
+                ("name", parts { $0.name = "phone-2" }, 9)]
+    }
+
+    /// The token and the pages are dropped, and nothing is sent with that token to whatever is in force now.
+    func testAnotherBundleLocks() async throws {
+        for (what, bundle, seed) in Self.otherBundles() {
+            let w = try await World.loaded()
+            _ = try w.credentials.useServer(bundle, seed: seed)
+            await w.model.refresh()
+            XCTAssertEqual(w.model.state, what == "name" ? .noAccess(device: "phone-2") : .locked, what)
+            XCTAssertEqual(w.model.day, SelectedDay(), what)
+            XCTAssertFalse(held(w.model).contains("2026-12"), what)
+            await w.model.refresh()
+            await w.model.latestDay()
+            XCTAssertEqual(w.transport.requests.count, 1, what)
+            XCTAssertEqual(w.tokens.asked, 1, what)
+        }
+        // The same bundle again changes nothing. A move by day and a return from the background find the change too.
+        let same = try await World.loaded()
+        _ = try same.credentials.useServer()
+        same.transport.then(json(200, dashboardPage("2026-12-10", prev: "2026-12-09")))
+        await same.model.refresh()
+        XCTAssertEqual(same.shownDay, "2026-12-10")
+        _ = try same.credentials.useServer(Self.otherBundles()[0].1)
+        await same.model.previousDay()
+        XCTAssertEqual(same.model.state, .locked)
+        XCTAssertEqual(same.transport.requests.count, 2)
+        let away = try await World.loaded()
+        away.model.enterBackground()
+        _ = try away.credentials.useServer(Self.otherBundles()[0].1)
+        await away.model.enterForeground()
+        XCTAssertEqual(away.model.state, .locked)
+        XCTAssertEqual(away.transport.requests.count, 1)
+    }
+
+    /// Imported while a call is out: its answer, from the server left, is not shown.
+    func testAnotherBundleDuringACallLocks() async throws {
+        let w = try await World.loaded()
+        let model = w.model, transport = w.transport
+        transport.hold()
+        transport.then(json(200, dashboardPage("2026-12-10")))
+        let run = Task { await model.refresh() }
+        await waitUntil("the call") { transport.waiting == 1 }
+        _ = try w.credentials.useServer(Self.otherBundles()[0].1)
+        transport.release()
+        await run.value
+        XCTAssertEqual(model.state, .locked)
+        XCTAssertFalse(held(model).contains("2026-12"))
+    }
+
+    /// Imported while the owner is asked: the token was read for the server left.
+    func testAnotherBundleDuringFaceIDLocks() async throws {
+        let w = try World()
+        w.tokens.holds = true
+        let model = w.model, tokens = w.tokens
+        let run = Task { await model.unlock() }
+        await waitUntil("Face ID") { tokens.isWaiting }
+        _ = try w.credentials.useServer(Self.otherBundles()[0].1)
+        tokens.release()
+        await run.value
+        XCTAssertEqual(model.state, .locked)
+        XCTAssertEqual(w.transport.requests.count, 0)
     }
 
     // MARK: The day

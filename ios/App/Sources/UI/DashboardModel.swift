@@ -161,8 +161,8 @@ public final class DashboardModel: @unchecked Sendable {
     private let lock = NSLock()
     // Guarded by `lock`.
     private var policy: LockPolicy
-    /// The token while unlocked, and the device name it was kept under.
-    private var open: (token: DashboardToken, device: String)?
+    /// The token while unlocked, and the only connection it goes over.
+    private var open: (token: DashboardToken, connection: DashboardConnection)?
     private var selected = SelectedDay()
     private var kept: [DashboardDay: DashboardState.Kept] = [:]
     private var shown = DashboardState.locked
@@ -200,44 +200,44 @@ public final class DashboardModel: @unchecked Sendable {
 
     // MARK: Loading
 
-    /// Asks the server for the selected day. A page already shown stays up until the answer is there.
+    /// Asks the server for the selected day. A page already shown stays up until the answer is there. Locks when
+    /// the credentials are no longer those of the unlock.
     public func refresh() async {
-        guard let holder = lock.withLock({ open?.device }) else { return showAccess() }
-        let device: String?
-        do { device = try server.device() } catch { device = holder }   // the call says what is wrong
-        guard device == holder else {   // another bundle was imported: the token is not this device's
-            lock.withLock { lockNow() }
-            return showAccess()
-        }
+        guard lock.withLock({ open != nil }) else { return showAccess() }
         // Not a child of the caller's task: SwiftUI cancels a `.refreshable` when the view redraws.
         let started: (call: Task<DashboardAnswer, Never>, day: DashboardDay, epoch: Int)? = lock.withLock {
-            guard let token = open?.token, !policy.isInBackground else { return nil }
+            guard let open, !policy.isInBackground else { return nil }
             drop()
             switch shown {
             case .loaded, .stale(since: .some, _): break
             default: shown = .loading
             }
             let day = selected.day
-            let call = Task { [server] in await server.today(day, token: token) }
+            let call = Task { [server] in await server.today(day, token: open.token, over: open.connection) }
             self.call = call
             return (call, day, epoch)
         }
         guard let started else { return }
         notify()
         let answer = await started.call.value
-        lock.withLock {
-            guard epoch == started.epoch else { return }
+        let locks: Bool = lock.withLock {
+            guard epoch == started.epoch else { return false }
             call = nil
+            guard answer != .otherConnection else {
+                lockNow()
+                return true
+            }
             show(answer, for: started.day)
+            return false
         }
-        notify()
+        if locks { showAccess() } else { notify() }
     }
 
     /// With no token in memory: what is missing, in the order the owner sets it up.
     private func showAccess() {
         var state = DashboardState.locked   // also when the Keychain cannot tell now
         do {
-            if let device = try server.device() {
+            if let device = try server.connection()?.device {
                 if try !tokens.hasToken(device: device) { state = tokens.canStore() ? .noAccess(device: device) : .noPasscode }
             } else {
                 state = .noServer
@@ -270,9 +270,9 @@ public final class DashboardModel: @unchecked Sendable {
         case .noData: shown = .noData
         case .refused:
             kept = [:]
-            shown = .refused(device: open?.device ?? "")
+            shown = .refused(device: open?.connection.device ?? "")
         case .needsUpdate: shown = .needsUpdate
-        case .noServer: shown = .noServer
+        case .otherConnection: break   // `refresh` locks
         case .unreachable, .failed:
             if let page = kept[day]?.page { selected.loaded(page) }
             shown = .stale(since: kept[day], reached: answer == .failed)
@@ -309,8 +309,10 @@ public final class DashboardModel: @unchecked Sendable {
             return epoch
         }
         guard let began else { return }
-        var read: (token: DashboardToken, device: String)?
-        if let device = try? server.device(), let token = try? await tokens.read(device: device) { read = (token, device) }
+        var read: (token: DashboardToken, connection: DashboardConnection)?
+        if let connection = try? server.connection(), let token = try? await tokens.read(device: connection.device) {
+            read = (token, connection)
+        }
         lock.withLock {
             unlocking = false
             guard let read, epoch == began else { return }   // refused, or gone to the background meanwhile

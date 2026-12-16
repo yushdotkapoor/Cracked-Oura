@@ -53,8 +53,8 @@ public enum DashboardAnswer: Equatable, Sendable {
     case refused
     /// 404 `not_found` or 403 `scope`, and nothing else: the app and the server do not fit each other.
     case needsUpdate
-    /// No server credentials on this phone.
-    case noServer
+    /// The credentials are not those the token was opened with: another bundle was imported, or there are none.
+    case otherConnection
     /// No HTTP answer, or credentials that cannot be read or used now.
     case unreachable
     /// Any other answer: a server fault, a body over the cap, or a 200 that is not the documented object.
@@ -108,11 +108,29 @@ public struct DashboardClient: Sendable {
     }
 }
 
+/// What the dashboard token may be sent to: the server and the certificates of the credentials in force when the
+/// token was opened, and this phone's name there. Nothing in it is secret.
+public struct DashboardConnection: Equatable, Sendable {
+    public let device: String
+    let address: ServerAddress
+    let caDER: [UInt8]
+    let certificateDER: [UInt8]
+}
+
+extension DashboardConnection {
+    init(_ credentials: ServerCredentials) {
+        self.init(device: credentials.deviceName, address: credentials.address, caDER: credentials.caDER,
+                  certificateDER: credentials.identity.certificateDER)
+    }
+}
+
 /// The facade as DashboardModel asks it (the debug build's scripted one: `ScriptedDashboardServer`).
 public protocol DashboardServer: Sendable {
-    /// This phone's name on its server; nil without a server. Throws when the credentials cannot be read now.
-    func device() throws -> String?
-    func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer
+    /// The connection in force; nil without a server. Throws when the credentials cannot be read now.
+    func connection() throws -> DashboardConnection?
+    /// Sends `token` over `connection` only: when another one is in force, before the call or after it, the answer
+    /// is `otherConnection`.
+    func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer
     /// Asks for a dashboard token with the owner's code: one request, never repeated.
     func access(_ code: DashboardCode) async -> DashboardGrant
 }
@@ -130,15 +148,17 @@ public struct CurrentDashboardServer: DashboardServer {
         self.log = log
     }
 
-    public func device() throws -> String? { try credentials.current()?.deviceName }
+    public func connection() throws -> DashboardConnection? { try credentials.current().map { DashboardConnection($0) } }
 
-    public func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer {
+    public func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer {
         let current: ServerCredentials?
         do { current = try credentials.current() } catch { return .unreachable }
-        guard let current else { return .noServer }
+        guard let current, DashboardConnection(current) == connection else { return .otherConnection }
         guard let transport = connections.transport(address: current.address, caDER: current.caDER, identity: current.identity)
         else { return .unreachable }
-        return await DashboardClient(address: current.address, token: token, transport: transport, log: log).today(day)
+        let answer = await DashboardClient(address: current.address, token: token, transport: transport, log: log).today(day)
+        do { if try self.connection() != connection { return .otherConnection } } catch {}   // unreadable is no change
+        return answer
     }
 
     public func access(_ code: DashboardCode) async -> DashboardGrant {

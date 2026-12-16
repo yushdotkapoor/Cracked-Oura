@@ -136,7 +136,9 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
 
     let log: Log
     private let address = ServerAddress.parse("https://scripted.example")!
-    func device() throws -> String? { "iphone" }
+    func connection() throws -> DashboardConnection? {
+        DashboardConnection(device: "iphone", address: address, caDER: [], certificateDER: [])
+    }
 
     init(log: Log) { self.log = log }
 
@@ -145,7 +147,7 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
             .grant(code, device: "iphone", log: log)
     }
 
-    func today(_ day: DashboardDay, token: DashboardToken) async -> DashboardAnswer {
+    func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer {
         await DashboardClient(address: address, token: token, transport: self, log: log).today(day)
     }
 

@@ -136,32 +136,39 @@ final class DashboardClientTests: XCTestCase {
         let transport = ScriptedTransport()
         let connections = FakeConnections(transport)
         let server = CurrentDashboardServer(credentials: credentials, connections: connections, log: log)
-        XCTAssertNil(try server.device())
-        let none = await server.today(.latest, token: testDashboardToken)
-        XCTAssertEqual(none, .noServer)
+        XCTAssertNil(try server.connection())
+        var last: DashboardConnection?
         var generation = ""
         for (index, host) in ["one.example.test", "two.example.test"].enumerated() {
             var parts = BundleParts()
             parts.baseURL = "https://\(host):27443"
             generation = try credentials.useServer(parts, seed: UInt8(20 + index))
+            if let last {   // the token was opened under the bundle before
+                let left = await server.today(.latest, token: testDashboardToken, over: last)
+                XCTAssertEqual(left, .otherConnection)
+                XCTAssertEqual(transport.requests.count, index, "nothing is sent to the new host")
+            }
             transport.then(json(404, "{\"code\": \"no_data\"}"))
-            let answer = await server.today(.latest, token: testDashboardToken)
+            let connection = try XCTUnwrap(try server.connection())
+            last = connection
+            let answer = await server.today(.latest, token: testDashboardToken, over: connection)
             XCTAssertEqual(answer, .noData)
             XCTAssertEqual(transport.requests.last?.url.host, host)
             XCTAssertEqual(connections.made.last?.address.host, host)
             XCTAssertEqual(connections.made.last?.caDER, parts.caDER, "pinned to the bundle's CA")
             XCTAssertEqual(connections.made.last?.certificate, madeUpCertificate(notAfter: "270115213000Z", seed: UInt8(20 + index)))
         }
-        XCTAssertEqual(try server.device(), "phone-1")
+        let connection = try XCTUnwrap(last)
+        XCTAssertEqual(connection.device, "phone-1")
         XCTAssertEqual(transport.requests.last?.headers["Authorization"], "Bearer " + testDashboardTokenText, "never the device token")
         let unusable = CurrentDashboardServer(credentials: credentials, connections: FakeConnections(nil), log: log)
-        let noTransport = await unusable.today(.latest, token: testDashboardToken)
+        let noTransport = await unusable.today(.latest, token: testDashboardToken, over: connection)
         XCTAssertEqual(noTransport, .unreachable)
         // Credentials that cannot be read now are a server that cannot be reached, not a phone without one.
         try backend.inner.delete(service: CredentialStore.caService, account: generation)
         XCTAssertThrowsError(try credentials.current())
-        XCTAssertThrowsError(try server.device())
-        let unreadable = await server.today(.latest, token: testDashboardToken)
+        XCTAssertThrowsError(try server.connection())
+        let unreadable = await server.today(.latest, token: testDashboardToken, over: connection)
         XCTAssertEqual(unreadable, .unreachable)
         XCTAssertEqual(transport.requests.count, 2)
     }
