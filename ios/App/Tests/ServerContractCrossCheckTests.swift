@@ -314,5 +314,103 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let status = try await Self.client(json(200, try text("status_reset"))).status()
         XCTAssertEqual(status.rings.first { $0.serial == Self.serial }, reset, "the status's ring object is the ring's")
     }
+
+    /// The facade through the backend's own app, middleware included: the requests DashboardClient makes (their
+    /// made-up token replaced by one `create_device` mints here) against a database of three ring nights, then
+    /// with the token off the facade, with a wrong certificate and revoked, and first on the empty database.
+    /// The minted token is never printed: `shape` gives each of its letters and digits as one of the same class.
+    static let facadeScript = """
+    import json, os, re, sys
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from fastapi.testclient import TestClient
+    from sqlalchemy import text
+    from backend.src import insights
+    from backend.src.api.main import app
+    from backend.src.api.app_routes import app_error
+    from backend.src.ring import devices, role
+
+    role.write_role("live")
+    asked = json.loads(sys.stdin.read())
+    cert, other = "0123456789abcdef" * 2 + "01234567", "f" * 40
+    _, device, _, dash = devices.create_device("phone", cert, with_dashboard=True)
+    client = TestClient(app)
+
+    def get(target, token=dash, cert=cert):
+        r = client.get(target, headers={"Authorization": "Bearer " + token, "X-Client-Fingerprint": cert}, follow_redirects=False)
+        return {"status": r.status_code, "body": r.text}
+
+    def ask(name):
+        request = asked[name]
+        assert request["method"] == "GET"
+        scheme, _, token = request["headers"]["Authorization"].partition(" ")
+        assert scheme == "Bearer" and devices._parse_token(token, devices.DASHBOARD_PREFIX) == "0123abcd", "the app's token format"
+        return get(request["target"])
+
+    out = {"empty": ask("latest")}
+    with database.engine.begin() as conn:
+        for day, start, end, asleep in (("2026-12-08", "2026-12-07 22:50", "2026-12-08 06:40", 25800),
+                                        ("2026-12-09", "2026-12-09 00:16", "2026-12-09 07:01", 23700),
+                                        ("2026-12-10", "2026-12-09 23:59", "2026-12-10 07:30", 24000)):
+            start, end = start + ":00.000000", end + ":00.000000"
+            conn.execute(text(
+                "INSERT INTO sleep_session (id, day, type, bedtime_start, bedtime_end, start_time, end_time, "
+                "total_sleep_duration, time_in_bed, awake_time, efficiency, latency, average_hrv, average_heart_rate, "
+                "lowest_heart_rate) VALUES (:id, :day, 'long_sleep', :s, :e, :s, :e, :asleep, 28200, 2400, 91, 600, 52, 57, 48)"
+            ), {"id": "n-" + day, "day": day, "s": start, "e": end, "asleep": asleep})
+    insights.invalidate_cache()
+    out["latest"] = ask("latest")
+    out["day"] = ask("day")
+    out["none_that_day"] = ask("none_that_day")
+    out["off_the_facade"] = get("/api/ring/v1/status")
+    fixed = app_error("not_found")
+    out["not_found"] = {"status": fixed.status_code, "body": fixed.body.decode()}
+    out["device_token"] = get("/api/app/v1/today", token=device)
+    out["wrong_certificate"] = get("/api/app/v1/today", cert=other)
+    devices.revoke_device("phone-dash")
+    out["revoked"] = ask("latest")
+    out["shape"] = re.sub("[0-9]", "0", re.sub("[A-Z]", "A", re.sub("[a-z]", "a", dash[5:])))
+    print(json.dumps(out))
+    """
+
+    func testTheFacadesAnswersDecode() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        func client(_ transport: HTTPTransport) -> DashboardClient {
+            DashboardClient(address: testAddress, token: testDashboardToken, transport: transport, log: RecordingLog())
+        }
+        var asked: [String: Any] = [:]
+        for (name, day) in [("latest", DashboardDay.latest), ("day", DashboardDay("2026-12-09")!), ("none_that_day", DashboardDay("2020-01-01")!)] {
+            let transport = ScriptedTransport([plain(204)])
+            _ = await client(transport).today(day)
+            let request = try XCTUnwrap(transport.requests.first)
+            asked[name] = ["method": request.method, "target": request.url.path + "?" + (request.url.query ?? ""), "headers": request.headers]
+        }
+        let answers = try Self.backend(python, Self.facadeScript, input: Array(try JSONSerialization.data(withJSONObject: asked)))
+        func answer(_ name: String) async throws -> (DashboardAnswer, body: String) {
+            let one = try XCTUnwrap(answers[name] as? [String: Any], name)
+            let body = try XCTUnwrap(one["body"] as? String)
+            return (await client(ScriptedTransport([json(try XCTUnwrap(one["status"] as? Int), body)])).today(.latest), body)
+        }
+        for (name, expected) in [("empty", DashboardAnswer.noData), ("none_that_day", .noData), ("off_the_facade", .needsUpdate), ("not_found", .needsUpdate),
+                                 ("device_token", .needsUpdate), ("wrong_certificate", .refused), ("revoked", .refused)] {
+            let (got, body) = try await answer(name)
+            XCTAssertEqual(got, expected, "\(name): \(body)")
+        }
+        let (latest, latestBody) = try await answer("latest"), (day, dayBody) = try await answer("day")
+        try DashboardSectionsTests.check(Array(latestBody.utf8), "latest")
+        try DashboardSectionsTests.check(Array(dayBody.utf8), "day")
+        guard case .page(let last) = latest, case .page(let shown) = day else { return XCTFail("\(latest) \(day)") }
+        XCTAssertEqual([last.prevDay?.text, last.day.text, last.nextDay?.text], ["2026-12-09", "2026-12-10", nil])
+        XCTAssertEqual([shown.prevDay?.text, shown.day.text, shown.nextDay?.text], ["2026-12-08", "2026-12-09", "2026-12-10"])
+        guard case .night(let night)? = shown.sections.first(where: { $0.kind == "night" })?.content else { return XCTFail("no night") }
+        XCTAssertEqual(night.items.first { $0.id == "night.bedtime" }?.display, "00:16")
+        // A minted token has the form the app accepts (its id's letters are a to f).
+        let shape = try XCTUnwrap(answers["shape"] as? String)
+        XCTAssertNotNil(DashboardToken("cod1_" + shape), shape)
+    }
 }
 #endif

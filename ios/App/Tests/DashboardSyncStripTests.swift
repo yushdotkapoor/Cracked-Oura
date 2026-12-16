@@ -1,0 +1,102 @@
+// The ring-sync strip: from the rings of state.json and the Status screen's real lines, by their kind and action only.
+
+import Foundation
+import XCTest
+import RingCore
+@testable import OuraRing
+
+final class DashboardSyncStripTests: XCTestCase {
+    private static let now: UInt64 = 1_800_000_000_000, hour: UInt64 = 3_600_000
+    private let serial = "RING0001"
+
+    /// A ring that synced and gave new data an hour ago.
+    private func ring(_ change: (inout RingState) -> Void = { _ in }) -> RingState {
+        let at = Self.now - Self.hour
+        var ring = RingState(peripheralId: "p", hardwareId: nil, firmware: nil, bootloader: nil, api: nil, cursorMs: 0, marker: nil,
+                             fetchBackMs: 0, ffAtTop: false, clockRecordKnown: true, ownClockMissed: false, replaying: false,
+                             unreachableSuspected: false, lastEvidenceMs: at, lastNewDataMs: at, lastDrainMs: at, nextAttemptMs: 0,
+                             retryStep: 0, damagedStreak: 0, authFailStreak: 0, registrationPending: false, verificationPending: false)
+        change(&ring)
+        return ring
+    }
+
+    private func state(_ change: (inout AppState) -> Void = { _ in }) -> AppState {
+        var state = AppState(v: 1, rings: [serial: ring()], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0,
+                             syncLatch: nil, uploadPause: nil, drainPause: nil, wizard: nil)
+        change(&state)
+        return state
+    }
+
+    /// The lines the Status screen shows for `state`.
+    private func lines(_ state: AppState, server: ServerReport? = nil) -> [StatusLine] {
+        StatusLines.lines(state: state, rejected: 0, server: server, nowMs: Self.now) { "t\($0)" }
+    }
+
+    private func strip(_ state: AppState?, _ lines: [StatusLine]) -> SyncStrip { SyncStrip.make(state: state, lines: lines) { "t\($0)" } }
+    private func strip(_ state: AppState) -> SyncStrip { strip(state, lines(state)) }
+
+    func testARingThatSyncedShowsItsTimeAndBattery() {
+        let at = Self.now - Self.hour
+        var state = self.state()
+        XCTAssertEqual(strip(state), SyncStrip(kind: .ok, text: "Ring synced t\(at)", showsSyncNow: true))
+        state.rings[serial]!.batteryPercent = 64
+        XCTAssertEqual(strip(state).text, "Ring synced t\(at)", "a percentage without its time is not shown, as on Status")
+        state.rings[serial]!.batteryAtMs = at
+        XCTAssertEqual(strip(state), SyncStrip(kind: .ok, text: "Ring synced t\(at) · battery 64%", showsSyncNow: true))
+        state.rings[serial]!.lastDrainMs = 0
+        XCTAssertEqual(strip(state).text, "Ring not synced yet · battery 64%")
+    }
+
+    func testTheRingThatSyncedLastIsShown() {
+        func ring(_ drained: UInt64, _ percent: Int) -> RingState {
+            self.ring { ($0.lastDrainMs, $0.batteryPercent, $0.batteryAtMs) = (drained, percent, 1) }
+        }
+        for rings in [["A": ring(5, 10), "B": ring(9, 20), "C": ring(7, 30)], ["A": ring(9, 20), "B": ring(5, 10)],
+                      ["A": ring(9, 20), "B": ring(9, 10), "C": ring(9, 30)]] {
+            XCTAssertEqual(strip(self.state { $0.rings = rings }, []).text, "Ring synced t9 · battery 20%")
+        }
+    }
+
+    /// Any warning, wherever it is in the lines, and whatever it says.
+    func testAnyWarningNeedsAttention() {
+        let latched = self.state { $0.syncLatch = Pause(reason: "any", atMs: 1) }
+        XCTAssertEqual(strip(latched), SyncStrip(kind: .attention, text: "Ring needs attention", showsSyncNow: false))
+        let old = self.state { $0.rings[self.serial]!.lastNewDataMs = Self.now - 37 * Self.hour }
+        XCTAssertEqual(strip(old), SyncStrip(kind: .attention, text: "Ring needs attention", showsSyncNow: true))
+        let state = self.state()
+        let info = StatusLine(.info, "Ring sync is stopped: a warning's words on an info line.")
+        let warning = StatusLine(.warning, "")
+        XCTAssertEqual(strip(state, [info, info]).kind, .ok, "the text is never read")
+        for lines in [[warning, info, info], [info, warning, info], [info, info, warning]] { XCTAssertEqual(strip(state, lines).kind, .attention) }
+        XCTAssertEqual(strip(nil, []).kind, .attention, "a state that cannot be read")
+    }
+
+    func testWithNoRingItAsksToPairOne() {
+        let empty = self.state { $0.rings = [:] }
+        let pair = SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: false)
+        XCTAssertEqual(strip(empty), pair)
+        // A phone that is not set up has warnings of its own.
+        let lines = self.lines(empty, server: ServerReport.none)
+        XCTAssertTrue(lines.contains { $0.kind == .warning })
+        XCTAssertEqual(strip(empty, lines), pair)
+    }
+
+    func testSyncNowShowsOnlyWhenALineCarriesIt() {
+        let state = self.state()
+        for action in [StatusAction.clearLatch(Pause(reason: "any", atMs: 1)), .tryAgainUploads, .resumeSync, .retryRejected] {
+            XCTAssertFalse(strip(state, [StatusLine(.info, "Sync now", action)]).showsSyncNow, "\(action)")
+        }
+        XCTAssertFalse(strip(state, [StatusLine(.info, "Sync now")]).showsSyncNow)
+        XCTAssertTrue(strip(state, [StatusLine(.info, ""), StatusLine(.info, "", .syncNow)]).showsSyncNow)
+        XCTAssertTrue(strip(state, [StatusLine(.warning, "", .syncNow)]).showsSyncNow)
+    }
+
+    func testATimeOfAnotherDayHasItsDate() throws {
+        let zone = try XCTUnwrap(TimeZone(secondsFromGMT: 3600))
+        // 2027-01-15 08:00 UTC is 09:00 in the zone; 23:00 UTC the day before is 00:00 of the same day there.
+        let text = SyncStrip.phoneTime(nowMs: Self.now, zone: zone)
+        let today = text(Self.now - 9 * Self.hour), yesterday = text(Self.now - 9 * Self.hour - 1)
+        XCTAssertFalse(today.contains("2027"), today)
+        XCTAssertTrue(yesterday.contains("2027"), yesterday)
+    }
+}

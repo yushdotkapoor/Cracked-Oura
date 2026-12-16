@@ -77,6 +77,47 @@ final class UIScriptedPartsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/Ring/state.json"))
     }
 
+    /// Today over the scripted facade, with no server: locked, unlocked by any owner, three days, and every kind
+    /// of section with the fields the backend's captured page has.
+    func testTheScriptedPartsShowTheDashboard() async throws {
+        let root = NSTemporaryDirectory() + "ouraring-scripted-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let log = RecordingLog()
+        let model = try ScriptedFakes(root: root, clock: SimClock(nowMs: WizardWorld.start), log: log, run: { _ in }).dashboard
+        await model.refresh()
+        XCTAssertEqual(model.state, .locked)
+        await model.unlock()
+        for (index, day) in ScriptedDashboardServer.days.enumerated().reversed() {
+            guard case .loaded(let page) = model.state else { return XCTFail("\(model.state)") }
+            XCTAssertEqual(page.day.text, day)
+            try DashboardSectionsTests.check(Array(ScriptedDashboardServer.page(index).utf8), day)
+            XCTAssertEqual(page.sections.map(\.kind), DashboardSectionsTests.known + ["from_a_newer_server"])
+            await model.previousDay()
+        }
+        XCTAssertNil(model.day.previous)
+        XCTAssertEqual(log.lines.count, 3)
+        // The scripted page's fields are the server's.
+        func shapes(_ body: [UInt8]) throws -> [String: Set<String>] {
+            var found: [String: Set<String>] = [:]
+            func walk(_ json: Any, _ path: String) {
+                if let object = json as? [String: Any] {
+                    found[path, default: []].formUnion(object.keys)
+                    for (key, child) in object { walk(child, path + "." + key) }
+                }
+                for child in json as? [Any] ?? [] { walk(child, path + "." + ((child as? [String: Any])?["spark"] == nil ? "-" : "tile")) }
+            }
+            let page = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])
+            for section in page["sections"] as? [[String: Any]] ?? [] { walk(section, section["kind"] as? String ?? "") }
+            found["page"] = Set(page.keys)
+            return found
+        }
+        let captured = try shapes(try DashboardSectionsTests.fixture("all_kinds"))
+        var scripted = try shapes(Array(ScriptedDashboardServer.page(0).utf8))
+        XCTAssertEqual(scripted.removeValue(forKey: "from_a_newer_server"), ["kind", "fallback"])
+        scripted["tags.night_tags.-"] = scripted.removeValue(forKey: "tags.tags.-")   // the captured day's tag is the night's
+        XCTAssertEqual(scripted, captured)
+    }
+
     /// Every page the model offered, in order.
     private final class SeenPages: @unchecked Sendable {
         private let lock = NSLock()

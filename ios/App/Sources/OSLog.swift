@@ -179,9 +179,9 @@ import Foundation
 
 public enum LogScrubber {
     public static let placeholder = "<redacted>"
-    /// The categories of the design, and the wizard's and the background's (gap-g4-6); anything else is
-    /// filed under `other`.
-    public static let categories: Set<String> = ["ble", "drain", "upload", "pairing", "background"]
+    /// The categories of the design, the wizard's and the background's (gap-g4-6), and the dashboard's, whose
+    /// lines hold statuses and counts only (DashboardClient.swift); anything else is filed under `other`.
+    public static let categories: Set<String> = ["ble", "drain", "upload", "pairing", "background", "dashboard"]
     /// A longer message is cut: nothing the app may log needs more.
     public static let maxLength = 500
 
