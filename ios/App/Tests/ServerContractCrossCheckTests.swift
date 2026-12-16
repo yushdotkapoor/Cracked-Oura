@@ -413,7 +413,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertNotNil(DashboardToken("cod1_" + shape), shape)
     }
 
-    /// Amendment 30 §4's answers as dash-token-delivery.md §2.2 gives them, until the backend serves them.
+    /// Amendment 30 §4's answers as dash-token-delivery.md §2.2 gives them.
     static let granted = "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\"}"
     static let notGranted = "{\"detail\": \"Dashboard access is not granted to this phone now.\", \"code\": \"dashboard_not_granted\"}"
 
@@ -441,9 +441,6 @@ final class ServerContractCrossCheckTests: XCTestCase {
     from backend.src.ring import devices, role
 
     asked = json.loads(sys.stdin.read())
-    if not hasattr(devices, "grant_dashboard"):
-        print(json.dumps({"missing": True}))
-        sys.exit(0)
     role.write_role("live")
     cert = "0123456789abcdef" * 2 + "01234567"
     _, device = devices.create_device("phone", cert)
@@ -461,8 +458,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
     print(json.dumps({"wrong": post(wrong), "right": post(code), "again": post(code)}))
     """
 
-    /// CROSS-CHECK WAITING FOR WP-DASH-MINT: skipped while this checkout's backend has no `devices.grant_dashboard`,
-    /// and runs by itself once it has. At that merge, drop the `missing` skip so that it can never be skipped again.
+    /// The backend's own answers decode, and its endpoint takes the app's own request.
     func testTheBackendsGrantAnswersDecode() async throws {
         guard let python = CrossCheck.python() else {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
@@ -473,7 +469,6 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertEqual(request.method, "POST")
         let asked: [String: Any] = ["target": request.url.path, "headers": request.headers, "body": String(decoding: request.body ?? [], as: UTF8.self)]
         let answers = try Self.backend(python, Self.grantScript, input: Array(try JSONSerialization.data(withJSONObject: asked)))
-        if answers["missing"] != nil { throw XCTSkip("WAITING FOR WP-DASH-MINT: this backend has no devices.grant_dashboard yet") }
         func answer(_ name: String) throws -> ScriptedTransport.Answer {
             let one = try XCTUnwrap(answers[name] as? [String: Any], name)
             return json(try XCTUnwrap(one["status"] as? Int), try XCTUnwrap(one["body"] as? String))
