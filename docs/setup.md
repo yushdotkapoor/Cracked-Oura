@@ -1302,7 +1302,7 @@ backend/venv/bin/python -m backend.src.cli ring revoke-device "$PHONE-dash"
 Uploads go on, and you can give access again with a new code. **If the phone is lost,** retire it instead
 (8.2): `revoke-device` ends its uploads, its dashboard access and any open code, at once. On the phone the
 access is readable only after Face ID or the passcode. Someone who holds the phone and knows its passcode can
-read those pages until the device is revoked.
+read the dashboard pages until the device is revoked.
 
 **After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
 and must be revoked again.
@@ -1336,8 +1336,8 @@ deploy/backup-data.sh
 
 `revoke-device` runs without `sudo`: it refuses to run as root. It also revokes the ring token of that
 name, if it has one. Never revoke the app name of the phone that holds the ring (the name you gave
-`add-app` in 5.2): its app would stop uploading until it imports a new bundle under a new name (5.2 to
-5.7).
+`add-app` in 5.2), unless that phone is lost or stolen: then do it at once. Its app stops uploading until
+it imports a new bundle under a new name (5.2 to 5.7).
 
 ### 8.3 A new ring (the old one lost or broken)
 
