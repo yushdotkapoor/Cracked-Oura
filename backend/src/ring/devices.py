@@ -553,8 +553,10 @@ def redeem_dashboard_grant(device_id: str, code: str) -> Optional[str]:
         entry = data["devices"].get(device_id)
         if not _may_have_dashboard(entry) or not _grant_accepts(entry.get(GRANT_KEY), code):
             return None, False
-        del entry[GRANT_KEY]
         name = entry["name"] + DASHBOARD_SUFFIX
+        if any(old["name"] == name and old["scope"] != DASHBOARD_SCOPE for old in data["devices"].values()):
+            return None, False  # an older server added a ring device with that name since the grant
+        del entry[GRANT_KEY]
         for old_id, old in list(data["devices"].items()):
             if old["name"] == name and old["scope"] == DASHBOARD_SCOPE:
                 del data["devices"][old_id]
