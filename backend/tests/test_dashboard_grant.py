@@ -268,6 +268,17 @@ def test_either_revoke_withdraws_an_open_grant(phone, capsys, name, had_token):
     assert all(revoked for _, scope, revoked in _entries() if scope == "dashboard")
 
 
+def test_revoking_a_revoked_dashboard_again_withdraws_a_new_grant(phone):
+    """The grant is then the only thing that changes in the file, so it alone must cause the write."""
+    device_id, client = phone
+    _token(client)
+    assert devices.revoke_device("phone-dash") is True
+    code = _grant()
+    assert devices.revoke_device("phone-dash") is True
+    assert devices.GRANT_KEY.encode() not in _raw()
+    assert devices.redeem_dashboard_grant(device_id, code) is None
+
+
 def test_revoking_one_phone_leaves_the_grant_of_another(api, phone):
     api.device("tablet", OTHER_CERT)
     code = _grant()
@@ -303,6 +314,17 @@ def test_a_revoked_phone_with_a_grant_left_over_gets_nothing(phone):
 )
 def test_a_bad_body_is_refused(phone, body):
     assert_error(phone[1].post(URL, content=body), 400, "bad_body")
+
+
+def test_the_body_is_capped_by_its_declared_length(phone):
+    _, client = phone
+    code = _grant()
+    body = json.dumps({"code": code}).encode()
+    before = _raw()
+    assert_error(client.post(URL, content=iter([body])), 411, "length_required")
+    assert_error(client.post(URL, content=body.ljust(4097)), 413, "too_large")
+    assert _raw() == before
+    assert client.post(URL, content=body.ljust(4096)).status_code == 200
 
 
 @pytest.mark.parametrize(
