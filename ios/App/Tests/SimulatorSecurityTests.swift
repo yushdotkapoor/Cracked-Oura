@@ -1,7 +1,7 @@
 // The real Security calls that the other tests fake, run on an iPhone simulator (ios/scripts/mac-check.sh
 // --sim-test): the Keychain round trip, the import of a PKCS#12 identity as deploy/remote-access/oura-access.sh
 // writes it, the identity in the Keychain, the client certificate's chain to the bundle's CA (`isIssued`), and
-// server trust pinned to that CA. The simulator's Keychain is its own, never the Mac's. On macOS and Linux this
+// server trust pinned to that CA, and an item only the owner opens (never by asking: nobody is there). The simulator's Keychain is its own, never the Mac's. On macOS and Linux this
 // file compiles to nothing, as the code it tests does (`#if canImport(Security) && os(iOS)`).
 //
 // The fixtures are test-only certificates made once with oura-access.sh's recipe: a CA (RSA 3072, name
@@ -11,6 +11,7 @@
 
 #if canImport(Security) && os(iOS)
 import Foundation
+import LocalAuthentication
 import Security
 import XCTest
 @testable import OuraRing
@@ -28,6 +29,7 @@ final class SimulatorSecurityTests: XCTestCase {
             try? SecItemBackend().delete(service: Self.service, account: account)
         }
         try? SecIdentityKeychain().delete(label: Self.label)
+        try? SecProtectedKeychain().deleteAll(service: Self.service)
     }
 
     func testTheKeychainRoundTrip() throws {
@@ -56,6 +58,33 @@ final class SimulatorSecurityTests: XCTestCase {
         }
         try keychain.delete(service: Self.service, account: account) // what is gone: not an error
         XCTAssertEqual(try SecItemAccountListing().accounts(service: Self.service), [])
+    }
+
+    /// The dashboard token's kind of item: found without asking, and not readable where nobody may be asked. A simulator
+    /// may have no passcode, without which there is no such item; the phone's checks are docs/dev/dashboard-lock-checks.md.
+    func testAnItemOfTheOwnerIsNotReadWithoutAsking() throws {
+        let keychain = SecProtectedKeychain()
+        defer { try? keychain.deleteAll(service: Self.service) }
+        XCTAssertFalse(try keychain.contains(service: Self.service, account: "a"))
+        do {
+            try keychain.add(service: Self.service, account: "a", data: [1, 2, 3])
+        } catch KeychainError.status(let status) where status == errSecAuthFailed || status == errSecNotAvailable {
+            throw XCTSkip("this simulator keeps no item that needs a passcode (status \(status))")
+        }
+        XCTAssertTrue(try keychain.contains(service: Self.service, account: "a"))
+        XCTAssertFalse(try keychain.contains(service: Self.service, account: "b"))
+        let silent = LAContext()
+        silent.interactionNotAllowed = true
+        XCTAssertThrowsError(try keychain.read(service: Self.service, account: "a", context: silent)) {
+            XCTAssertEqual($0 as? KeychainError, .status(errSecInteractionNotAllowed))
+        }
+        XCTAssertThrowsError(try keychain.add(service: Self.service, account: "a", data: [4])) {
+            XCTAssertEqual($0 as? KeychainError, .duplicate)
+        }
+        try keychain.add(service: Self.service, account: "b", data: [5])
+        try keychain.deleteAll(service: Self.service)
+        for account in ["a", "b"] { XCTAssertFalse(try keychain.contains(service: Self.service, account: account)) }
+        try keychain.deleteAll(service: Self.service) // none left: not an error
     }
 
     func testThePKCS12ImportAndTheIdentityKeychain() throws {

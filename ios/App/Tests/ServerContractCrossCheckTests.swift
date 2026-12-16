@@ -419,8 +419,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
 
     private func checkGrantAnswers(_ ok: ScriptedTransport.Answer, _ refused: ScriptedTransport.Answer, _ name: String) async {
         let code = DashboardCode(typed: "ABCD-EFGH")!
-        guard case .granted(_, "phone") = await Self.client(ok).grant(code, device: "phone", log: RecordingLog()) else { return XCTFail(name) }
-        guard case .failed(.notGranted) = await Self.client(refused).grant(code, device: "phone", log: RecordingLog()) else { return XCTFail(name) }
+        guard case .granted(_, testConnection) = await Self.client(ok).grant(code, over: testConnection, log: RecordingLog()) else { return XCTFail(name) }
+        guard case .failed(.notGranted) = await Self.client(refused).grant(code, over: testConnection, log: RecordingLog()) else { return XCTFail(name) }
     }
 
     func testTheGrantAnswersOfTheDesignDecode() async {

@@ -257,12 +257,14 @@ final class DashboardAccessTests: XCTestCase {
 
     func testStoringReplacesEveryOtherNameAndANewNameIsNotSetUp() async throws {
         let w = try World()
-        w.tokens.kept = ["old-phone": testDashboardToken]
+        w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         await w.model.refresh()
         XCTAssertEqual(w.model.state, .noAccess(device: testDevice), "another name's token is not this phone's")
+        XCTAssertEqual(w.tokens.keychain.items, [:], "and is deleted")
+        w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         w.model.getAccess()
         await w.submit(json(200, Self.granted))
-        XCTAssertEqual(Array(w.tokens.kept.keys), [testDevice])
+        XCTAssertEqual(Array(w.tokens.keychain.items.keys), [testDevice])
         w.transport.then(json(200, dashboardPage("2026-12-10")))
         await w.model.unlock()
         // A new bundle while unlocked: its name has no token, so nothing is asked with the old one.
@@ -361,7 +363,7 @@ final class DashboardAccessTests: XCTestCase {
             read.insert(name)
             if text.contains("dashboardToken(") { callers.insert(name) }
             if ["AppDelegate.swift", "BackgroundCoordinator.swift", "Uploader.swift"].contains(name) {
-                XCTAssertFalse(text.contains("Dashboard") || text.contains("dashboard"), name)
+                for word in ["Dashboard", "dashboard", "ProtectedKeychain", "OwnerAuthentication"] { XCTAssertFalse(text.contains(word), "\(name): \(word)") }
             }
         }
         XCTAssertTrue(read.isSuperset(of: ["AppDelegate.swift", "BackgroundCoordinator.swift", "Uploader.swift"]))
@@ -385,8 +387,8 @@ final class DashboardAccessTests: XCTestCase {
         let code = try XCTUnwrap(DashboardCode(typed: Self.typed))
         var printed = w.app.log.text + "\(code)" + String(reflecting: code)
         dump(code, to: &printed)
-        dump(DashboardGrant.granted(testDashboardToken, device: testDevice), to: &printed)
-        printed += "\(DashboardGrant.granted(testDashboardToken, device: testDevice))" + String(reflecting: testDashboardToken)
+        dump(DashboardGrant.granted(testDashboardToken, testConnection), to: &printed)
+        printed += "\(DashboardGrant.granted(testDashboardToken, testConnection))" + String(reflecting: testDashboardToken)
         dump(w.transport.requests, to: &printed)
         for secret in ["ABCDEFGH", Self.typed, "0123abcd", "BBBB", "yyyy", "AAAA"] { XCTAssertFalse(printed.contains(secret), "a secret is shown") }
     }

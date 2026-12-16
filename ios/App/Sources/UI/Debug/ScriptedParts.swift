@@ -135,16 +135,16 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     static let token = DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43))!
 
     let log: Log
-    private let address = ServerAddress.parse("https://scripted.example")!
-    func connection() throws -> DashboardConnection? {
-        DashboardConnection(device: "iphone", address: address, caDER: [], certificateDER: [])
-    }
+    static let connection = DashboardConnection(device: "iphone", address: ServerAddress.parse("https://scripted.example")!,
+                                                caDER: [], certificateDER: [])
+    private var address: ServerAddress { Self.connection.address }
+    func connection() throws -> DashboardConnection? { Self.connection }
 
     init(log: Log) { self.log = log }
 
     func access(_ code: DashboardCode) async -> DashboardGrant {
         await ServerClient(address: address, token: DeviceToken("cor1_00000000_" + String(repeating: "A", count: 43))!, transport: self)
-            .grant(code, device: "iphone", log: log)
+            .grant(code, over: Self.connection, log: log)
     }
 
     func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer {
@@ -232,17 +232,25 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     }
 }
 
-/// A dashboard token's store in memory, by device name. The owner is never asked.
+/// A dashboard token's store in memory. The owner is never asked.
 final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var kept: [String: DashboardToken]
+    private var kept: (token: DashboardToken, connection: DashboardConnection)?
 
-    init(_ kept: [String: DashboardToken] = [:]) { self.kept = kept }
+    init() {}
+    init(_ token: DashboardToken, for connection: DashboardConnection) { kept = (token, connection) }
+
+    private func token(for connection: DashboardConnection) -> DashboardToken? {
+        lock.withLock {
+            if kept?.connection != connection { kept = nil }
+            return kept?.token
+        }
+    }
 
     func canStore() -> Bool { true }
-    func hasToken(device: String) throws -> Bool { lock.withLock { kept[device] != nil } }
-    func read(device: String) async throws -> DashboardToken? { lock.withLock { kept[device] } }
-    func store(_ token: DashboardToken, device: String) throws { lock.withLock { kept = [device: token] } }
+    func hasToken(for connection: DashboardConnection) throws -> Bool { token(for: connection) != nil }
+    func read(for connection: DashboardConnection) async throws -> DashboardToken? { token(for: connection) }
+    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { lock.withLock { kept = (token, connection) } }
 }
 
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.
@@ -274,7 +282,7 @@ struct ScriptedFakes {
         holding = BundleHolding(directory: URL(fileURLWithPath: root + "/PairingBundle", isDirectory: true),
                                 backup: NoBackupExclusion())
         dashboard = DashboardModel(server: ScriptedDashboardServer(log: log),
-                                   tokens: MemoryDashboardTokens(["iphone": ScriptedDashboardServer.token]), clock: clock)
+                                   tokens: MemoryDashboardTokens(ScriptedDashboardServer.token, for: ScriptedDashboardServer.connection), clock: clock)
         var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(backend: keychain), accounts: keychain,
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),

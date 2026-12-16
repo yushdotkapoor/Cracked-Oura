@@ -694,6 +694,8 @@ case $(cat "$2") in
 *NMFAIL*) echo "nm: error: $2: truncated" >&2; exit 1 ;;
 *NOSYMBOLS*) exit 0 ;;
 *DENIED*) echo "                 U _SecItemAdd" ;;
+*ACCESS*) echo "                 U _SecAccessControlCreateWithFlags" ;;
+*FACEID*) echo '                 U _OBJC_CLASS_$_LAContext' ;;
 esac
 echo "                 U _objc_msgSend"
 """
@@ -758,6 +760,8 @@ class GuardedTestTests(unittest.TestCase):
             ("DENIED", True, THIN, None, "links what can reach your Keychain"),
             ("DENIED", True, FAT, None, "links what can reach your Keychain"),
             ("DENIED", True, FAT64, None, "links what can reach your Keychain"),
+            ("ACCESS", True, THIN, None, "_SecAccessControlCreateWithFlags"),
+            ("FACEID", True, THIN, None, "_OBJC_CLASS_$_LAContext"),
             ("NMFAIL", True, THIN, None, "could not list the test binary's symbols"),
             ("NOSYMBOLS", True, THIN, None, "no test binary under .build"),
             (None, True, THIN, None, "no test binary under .build"),

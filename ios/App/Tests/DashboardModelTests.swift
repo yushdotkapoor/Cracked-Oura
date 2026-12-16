@@ -62,53 +62,6 @@ final class DashboardLockPolicyTests: XCTestCase {
     }
 }
 
-/// The token's store as the owner's Face ID answers it. `testDevice` is the device name of `BundleParts`.
-let testDevice = "phone-1"
-
-final class OwnedTokens: DashboardTokenStore, @unchecked Sendable {
-    struct Refused: Error {}
-    private let lock = NSLock()
-    private var _kept: [String: DashboardToken]
-    private var _asked = 0, _stores = 0
-    private var waiting: CheckedContinuation<Void, Never>?
-    var refuses = false, unreadable = false, holds = false, hasPasscode = true, failsToStore = false
-
-    init(_ kept: DashboardToken?) { _kept = kept.map { [testDevice: $0] } ?? [:] }
-
-    var kept: [String: DashboardToken] {
-        get { lock.withLock { _kept } }
-        set { lock.withLock { _kept = newValue } }
-    }
-    /// How often the owner was asked, and a token was to be stored.
-    var asked: Int { lock.withLock { _asked } }
-    var stores: Int { lock.withLock { _stores } }
-    func canStore() -> Bool { hasPasscode }
-    func hasToken(device: String) throws -> Bool {
-        if unreadable { throw Refused() }
-        return kept[device] != nil
-    }
-    func read(device: String) async throws -> DashboardToken? {
-        lock.withLock { _asked += 1 }
-        if holds { await withCheckedContinuation { c in lock.withLock { waiting = c } } }
-        if refuses { throw Refused() }
-        return kept[device]
-    }
-    func release() {
-        lock.withLock {
-            defer { waiting = nil }
-            return waiting
-        }?.resume()
-    }
-    var isWaiting: Bool { lock.withLock { waiting != nil } }
-    func store(_ token: DashboardToken, device: String) throws {
-        try lock.withLock {
-            _stores += 1
-            if failsToStore { throw Refused() }
-            _kept = [device: token]
-        }
-    }
-}
-
 /// A clock whose sleeps end only when the test says so, in any order: not by its time, nor when they are cancelled.
 private final class HandClock: RingClock, @unchecked Sendable {
     private let lock = NSLock()
@@ -320,6 +273,11 @@ final class DashboardModelTests: XCTestCase {
             await w.model.latestDay()
             XCTAssertEqual(w.transport.requests.count, 1, what)
             XCTAssertEqual(w.tokens.asked, 1, what)
+            // Face ID does not give the new server the old token either: it is deleted.
+            await w.model.unlock()
+            XCTAssertEqual(w.transport.requests.count, 1, what)
+            XCTAssertEqual(w.tokens.kept, [:], what)
+            XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), what)
         }
         // The same bundle again changes nothing. A move by day and a return from the background find the change too.
         let same = try await World.loaded()
