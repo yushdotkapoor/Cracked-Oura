@@ -6,6 +6,7 @@
 // - "No new ring data since …" when `last_new_data_ms` is over 36 hours old, "No ring data yet." while 0;
 // - "The ring may hold data this app cannot read." when `unreachable_suspected` is set and no batch of that
 //   ring waits in the outbox, or `last_evidence_ms` is 24 hours old or more (X G-1);
+// - PKG-7: a ring restart seen (`restart_seen_ms`), and an entry with no clean time;
 // - registration pending (a1 G1-2's text) and verification pending (A28 minor 9's text);
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
 // - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
@@ -118,6 +119,14 @@ public enum StatusLines {
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
 
+    /// PKG-7: an entry with no clean time.
+    static let noCleanTimeText = "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server."
+
+    /// PKG-7: `restart_seen_ms` set; `date` is that time for the owner.
+    static func restartText(_ date: String) -> String {
+        "The ring restarted, or its clock jumped, on \(date). Records it made since may not all be readable yet; a controlled reset is unavailable unless a re-check of the ring's clock clears it."
+    }
+
     static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
     static let noKeyRecoveryText = " To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."
@@ -191,6 +200,8 @@ public enum StatusLines {
             if ring.unreachableSuspected, waiting == 0 || evidenceOld {
                 lines.append(StatusLine(.warning, "The ring may hold data this app cannot read."))
             }
+            if let seen = ring.restartSeenMs { lines.append(StatusLine(.warning, restartText(time(seen)))) }
+            if ring.cleanBeforeMs == nil { lines.append(StatusLine(.info, noCleanTimeText)) }
             lines.append(StatusLine(.info, "Batches waiting: \(waiting)."))
             if ring.registrationPending { lines.append(StatusLine(.warning, registrationPendingText)) }
             // A verification waits for the registration (audit 1 D-1): it is not sent yet, so no key_mismatch advice.
@@ -279,10 +290,11 @@ public final class StatusModel: @unchecked Sendable {
                                  nowMs: clock.nowMs(), time: time)
     }
 
-    /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2).
+    /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2) and, when
+    /// it has none, its clean time (PKG-7, rule CLEAN).
     public func refresh() async {
         let answer = await server()
-        if case .status(let status) = answer, (try? state.noteCutovers(status.rings)) == nil {
+        if case .status(let status) = answer, (try? state.noteCutovers(status.rings, phoneNowMs: clock.nowMs(), mono: clock.monotonic())) == nil {
             log.note("upload", "status: the rings' cutovers could not be saved")
         }
         lock.withLock { report = answer }

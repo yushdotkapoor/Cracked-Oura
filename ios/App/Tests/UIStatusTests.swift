@@ -18,7 +18,7 @@ final class UIStatusTests: XCTestCase {
                           clockRecordKnown: true, ownClockMissed: false, replaying: false, unreachableSuspected: false,
                           lastEvidenceMs: Self.now - Self.hour, lastNewDataMs: Self.now - Self.hour,
                           lastDrainMs: Self.now - Self.hour, nextAttemptMs: 0, retryStep: 0, damagedStreak: 0,
-                          authFailStreak: 0, registrationPending: false, verificationPending: false)
+                          authFailStreak: 0, registrationPending: false, verificationPending: false, cleanBeforeMs: 1)
         change(&r)
         return r
     }
@@ -68,6 +68,19 @@ final class UIStatusTests: XCTestCase {
                              "Newest ring data: t\(Self.now - Self.hour).", "Batches waiting: 0.",
                              "The ring syncs about every 3 hours while it is near this phone.", "Server: reachable.",
                              "Your server's last backup is under 48 hours old."])
+    }
+
+    /// PKG-7 (section 5's two lines): a restart seen, with its time, and an entry with no clean time.
+    func testTheRestartAndNoCleanTimeLines() {
+        var s = state()
+        s.rings[serial]?.restartSeenMs = Self.now - 5
+        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet; a controlled reset is unavailable unless a re-check of the ring's clock clears it."))
+        let none = StatusLine(.info, "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server.")
+        XCTAssertFalse(lines(s).contains(none))
+        s.rings[serial]?.restartSeenMs = nil
+        s.rings[serial]?.cleanBeforeMs = nil
+        XCTAssertTrue(lines(s).contains(none))
+        XCTAssertEqual(warnings(s, server: live()), [])
     }
 
     // MARK: - M4: the uploader, the credentials, the server's answer

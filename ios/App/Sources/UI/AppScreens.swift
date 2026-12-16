@@ -263,8 +263,9 @@ struct CurrentServerAPI: ServerAPI {
                                            checkOnly: checkOnly)
     }
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?, cleanBeforeMs: UInt64?, phoneNowMs: UInt64) async throws -> RingInfo {
         try await client().register(serial: serial, hardwareId: hardwareId, firmware: firmware, bootloader: bootloader,
-                                    api: api, tz: tz, utcOffsetSeconds: utcOffsetSeconds, startHintMs: startHintMs)
+                                    api: api, tz: tz, utcOffsetSeconds: utcOffsetSeconds, startHintMs: startHintMs,
+                                    cleanBeforeMs: cleanBeforeMs, phoneNowMs: phoneNowMs)
     }
 }

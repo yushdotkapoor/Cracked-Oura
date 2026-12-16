@@ -1,4 +1,4 @@
-// PKG-7 prototype (scratch only): the pairing's state as R16 leaves it, the take-over's, and the CR4 predicate under test.
+// PKG-7: the pairing's state as R16 leaves it, the take-over's, and the CR4 predicate under test.
 import Foundation
 @testable import RingCore
 

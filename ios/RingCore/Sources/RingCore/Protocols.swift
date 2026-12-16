@@ -52,8 +52,6 @@ extension RingClock {
     public func monotonic() -> MonoReading? { nil }
 }
 
-/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone) and the phone boot
-/// it belongs to. Two readings of the same boot measure elapsed time that no clock setting changes.
 /// PKG-7: the phone's wall clock and monotonic clock read at one moment.
 public struct PhoneReading: Codable, Equatable, Sendable {
     public var wallMs: UInt64
@@ -65,6 +63,8 @@ public struct PhoneReading: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case wallMs = "wall_ms", mono }
 }
 
+/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone) and the phone boot
+/// it belongs to. Two readings of the same boot measure elapsed time that no clock setting changes.
 public struct MonoReading: Codable, Equatable, Sendable {
     public var bootId: String
     public var ms: UInt64

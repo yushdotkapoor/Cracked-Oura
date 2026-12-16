@@ -408,6 +408,9 @@ public struct WizardState: Codable, Equatable, Sendable {
     /// Amendment 29 §5.10 item 4: a connect by the ring entry's identifier failed, so the next run's flow
     /// scans for the ring. False when absent.
     public var scan: Bool
+    /// PKG-7 (rule CLEAN): the phone's clocks when R2's page, which asks for the reset, was first shown; written once.
+    /// Nil when absent, and on a phone with no monotonic clock.
+    public var resetPage: PhoneReading?
 
     public init(serial: String, part: String, keySha256: String?,
                 escrowConfirmed: Bool, offlineCopyConfirmed: Bool, ownerResetConfirmed: Bool,
@@ -417,7 +420,7 @@ public struct WizardState: Codable, Equatable, Sendable {
                 authOk: Bool, verifiedReported: Bool, reconnectOk: Bool, bundlingApproved: Bool,
                 authNoResult: Int = 0, installSentBefore: Bool = false,
                 ouraAppCutOffConfirmed: Bool = false, forgottenConfirmed: Bool = false, installRefusedOnly: Bool = false,
-                keyUnverified: Bool = false, scan: Bool = false) {
+                keyUnverified: Bool = false, scan: Bool = false, resetPage: PhoneReading? = nil) {
         self.serial = serial
         self.part = part
         self.keySha256 = keySha256
@@ -447,6 +450,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         self.installRefusedOnly = installRefusedOnly
         self.keyUnverified = keyUnverified
         self.scan = scan
+        self.resetPage = resetPage
     }
 
     enum CodingKeys: String, CodingKey {
@@ -461,11 +465,11 @@ public struct WizardState: Codable, Equatable, Sendable {
         case authNoResult = "auth_no_result", installSentBefore = "install_sent_before"
         case ouraAppCutOffConfirmed = "oura_app_cut_off_confirmed", forgottenConfirmed = "forgotten_confirmed"
         case installRefusedOnly = "install_refused_only"
-        case keyUnverified = "key_unverified", scan
+        case keyUnverified = "key_unverified", scan, resetPage = "reset_page"
     }
 
     /// Every key as C3-G3 has it; the keys added later (amendment 22 item 4, amendment 25, ios-app-flow-2, wizard-1,
-    /// amendment 29)
+    /// amendment 29, PKG-7)
     /// default when absent, so a record written by an earlier build still decodes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -498,6 +502,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         installRefusedOnly = try c.decodeIfPresent(Bool.self, forKey: .installRefusedOnly) ?? false
         keyUnverified = try c.decodeIfPresent(Bool.self, forKey: .keyUnverified) ?? false
         scan = try c.decodeIfPresent(Bool.self, forKey: .scan) ?? false
+        resetPage = try c.decodeIfPresent(PhoneReading.self, forKey: .resetPage)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -531,6 +536,7 @@ public struct WizardState: Codable, Equatable, Sendable {
         try c.encode(installRefusedOnly, forKey: .installRefusedOnly)
         try c.encode(keyUnverified, forKey: .keyUnverified)
         try c.encode(scan, forKey: .scan)
+        try c.encode(resetPage, forKey: .resetPage)
     }
 }
 

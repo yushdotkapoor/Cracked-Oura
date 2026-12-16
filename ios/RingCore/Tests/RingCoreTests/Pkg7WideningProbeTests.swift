@@ -1,4 +1,4 @@
-// PKG-7 prototype (scratch only): carried item B (seed 1573). A widening learned during a re-read from 0 makes every later
+// PKG-7: carried item B (seed 1573). A widening learned during a re-read from 0 makes every later
 // fetch of the re-read start below the marker; where records are denser than the fetch's cap over that window, the re-read
 // crawls. Prints one line per variant. z6 (F12): asserts T8, the re-read's first session ends caught up having learned
 // no widening, and nothing is lost.

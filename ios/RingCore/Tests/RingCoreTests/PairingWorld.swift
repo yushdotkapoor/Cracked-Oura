@@ -487,6 +487,10 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
     private(set) var checks: [String] = []
     /// The `start_hint_ms` of each registration.
     private(set) var hints: [UInt64?] = []
+    /// PKG-7: the `clean_before_ms` and `phone_now_ms` each registration was given.
+    private(set) var cleanTimes: [(cleanBeforeMs: UInt64?, phoneNowMs: UInt64)] = []
+    /// PKG-7: the server keeps and answers clean times (its `server_now_ms` is the sim's clock); off, it is an older one.
+    var knowsCleanTimes = false
 
     var clock: SimClock {
         get { lock.withLock { _clock } }
@@ -510,6 +514,12 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
         rings[serial]?.keyFingerprint = KeyHash.fingerprint(key: key, digest: digest)
     }
 
+    private func answer(_ ring: RingInfo) -> RingInfo {
+        var ring = ring
+        if knowsCleanTimes { ring.serverNowMs = clock.nowMs() } else { ring.cleanBeforeMs = nil }
+        return ring
+    }
+
     private func enter(_ name: String) async throws {
         calls.append(name)
         trace.add("server \(name)")
@@ -524,13 +534,13 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
 
     func status() async throws -> ServerStatus {
         try await enter("status")
-        return ServerStatus(role: role, serverTimeMs: clock.nowMs(), rings: rings.values.sorted { $0.serial < $1.serial },
+        return ServerStatus(role: role, serverTimeMs: clock.nowMs(), rings: rings.values.sorted { $0.serial < $1.serial }.map(answer),
                             backupLastOkMs: backupLastOkMs)
     }
 
     func ring(serial: String) async throws -> RingInfo? {
         try await enter("ring")
-        return rings[serial]
+        return rings[serial].map(answer)
     }
 
     func escrowKey(serial: String, keyHex hex: String) async throws {
@@ -556,7 +566,7 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
     }
 
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?, cleanBeforeMs: UInt64?, phoneNowMs: UInt64) async throws -> RingInfo {
         try await enter("register")
         guard var ring = rings[serial] else { throw ServerError(status: 403, code: "ring_not_authorised", retryAfter: nil) }
         if rings.values.contains(where: { $0.serial != serial && $0.state == "registered" }) {
@@ -564,10 +574,12 @@ final class FakeServer: ServerAPI, @unchecked Sendable {
         }
         registrations.append((tz, utcOffsetSeconds, hardwareId, firmware, bootloader, api))
         hints.append(startHintMs)
+        cleanTimes.append((cleanBeforeMs, phoneNowMs))
+        if knowsCleanTimes, ring.cleanBeforeMs == nil { ring.cleanBeforeMs = cleanBeforeMs }
         if ring.cutoverUtcMs == nil { ring.cutoverUtcMs = clock.nowMs() }
         ring.state = "registered"
         rings[serial] = ring
-        return ring
+        return answer(ring)
     }
 }
 
@@ -679,6 +691,8 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// Given to the flow of each launch: set before `relaunch()` (or `crash`) for the next process's flow.
     var keyedProbeReply: KeyedProbeReply
     private(set) var sim: Sim
+    /// The phone's clocks, as the wizard and its engine read them (the sim's, until a test steps or reboots the phone).
+    let phone: PhoneClock
     let trace = Trace()
     let files = MemoryFileStore()
     let notifier = RecordingNotifier()
@@ -711,6 +725,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         self.onAppExecutor = onAppExecutor   // T G-5 rule 10: the app executor hop
         self.keyedProbeReply = keyedProbeReply
         sim = Sim(nowMs: Self.start)
+        phone = PhoneClock(sim.clock)
         server = FakeServer(clock: sim.clock, trace: trace)
         server.rings[serial] = FakeServer.ring(serial)
         server.backupLastOkMs = Self.start - 3_600_000
@@ -721,9 +736,9 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         engineTransport = Tagged(ring, tag: "r16")
         let store = StateStore(files: files, directory: "/app", notifier: notifier)
         self.store = store
-        engine = Self.makeEngine(transport: engineTransport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+        engine = Self.makeEngine(transport: engineTransport, clock: phone, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
                                  sink: sink, notifier: notifier, log: log)
-        flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
+        flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
                            log: log, gate: gate, keyedProbeReply: keyedProbeReply, onAppExecutor: onAppExecutor)
         owner.clock = sim.clock
@@ -737,11 +752,11 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         owner.flagNow = ring.flagSetNow
     }
 
-    private static func makeEngine(transport: RingTransport, sim: Sim, store: StateStore, gate: SessionGate, zone: SimZone,
+    private static func makeEngine(transport: RingTransport, clock: RingClock, store: StateStore, gate: SessionGate, zone: SimZone,
                                    ids: CountingIDs, keys: MemoryKeyStore, sink: RecordingSink, notifier: RecordingNotifier,
                                    log: RecordingLog) -> DrainEngine {
         DrainEngine(DrainDependencies(
-            transport: transport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
+            transport: transport, cipher: XorCipher(), digest: TestSHA256(), clock: clock, zone: zone, ids: ids,
             state: store, keys: keys, sink: sink, notifier: notifier, log: log,
             appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
     }
@@ -750,7 +765,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
     /// process's state, keys and gate.
     func backgroundEngine(_ ring: WizRing, tag: String) -> (engine: DrainEngine, transport: Tagged) {
         let transport = Tagged(ring, tag: tag)
-        return (Self.makeEngine(transport: transport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+        return (Self.makeEngine(transport: transport, clock: phone, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
                                 sink: sink, notifier: notifier, log: log), transport)
     }
 
@@ -779,6 +794,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         PairingFlow.processEnded()   // the killed process's run never ends; the new process's slot is free
         ring.dropLink()
         sim = Sim(nowMs: sim.clock.nowMs())
+        phone.base = sim.clock
         ring.clock = sim.clock
         server.clock = sim.clock
         owner.clock = sim.clock
@@ -788,9 +804,9 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         wizardTransport = Tagged(ring, tag: "wizard")
         engineTransport = Tagged(ring, tag: "r16")
         store = StateStore(files: files, directory: "/app", notifier: notifier)
-        engine = Self.makeEngine(transport: engineTransport, sim: sim, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
+        engine = Self.makeEngine(transport: engineTransport, clock: phone, store: store, gate: gate, zone: zone, ids: ids, keys: keys,
                                  sink: sink, notifier: notifier, log: log)
-        flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone,
+        flow = PairingFlow(transport: wizardTransport, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone,
                            server: server, keys: keys, owner: owner, state: store, drain: engine, notifier: notifier,
                            log: log, gate: gate, keyedProbeReply: keyedProbeReply, onAppExecutor: onAppExecutor)
     }

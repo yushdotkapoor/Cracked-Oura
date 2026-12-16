@@ -1,4 +1,4 @@
-// PKG-7 z7d delta check (scratch only): the checker's attacks A1-A13 and A3b (pkg7-check-z6.md, Appendix B) on z7d,
+// PKG-7 z7d delta check: the checker's attacks A1-A13 and A3b (pkg7-check-z6.md, Appendix B) on z7d,
 // and B1-B9 on z7d's new surfaces. Prints ATTACK lines; `VIOL` marks a check where CR4 held while the ring still held
 // records no batch sealed. `report` judges z7's terms on the session itself (Pkg7Model.cr4, the pre-check), or with
 // PKG7_ATTEMPT=1 (or `attempt: true`) (b)'s whole flow (Pkg7Model.attempt: beginResetRead, sessions, resetSafe).
@@ -1081,7 +1081,7 @@ final class Pkg7CheckerAttackTests: XCTestCase {
         XCTAssertNil(withNew, name)
     }
 
-    // MARK: the checker's z7f delta check (pkg7-check-z7f.md): C6-C8, in the checker's scratch only
+    // MARK: the checker's z7f delta check (pkg7-check-z7f.md): C6-C8
 
     private func answerOf(_ ring: SimRing, _ records: [SimRing.Stored]) -> SimRing.FetchMode {
         let n = records.count
@@ -1233,7 +1233,7 @@ final class Pkg7CheckerAttackTests: XCTestCase {
     }
 
     // MARK: the checker's z7f delta check, second run (pkg7-check-z7f.md): C9-C12. C6-C8 are the first run's
-    // (z7f-attacks-first-run.swift). In the checker's scratch only.
+    // (z7f-attacks-first-run.swift).
 
     /// C9 (fix 1): the read is begun at a background session's 2nd fetch, and that session then does not clear
     /// `replaying`: cut by a lost link, ended by its background time, or at the pass limit. Its ACCEPT commits have put

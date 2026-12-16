@@ -744,16 +744,16 @@ final class PairingAdoptTests: XCTestCase {
         try w.store.update { $0.rings[w.serial] = newRingState() }
         var ring = FakeServer.ring(w.serial, state: "registered")
         ring.cutoverUtcMs = 123
-        try w.store.noteCutovers([ring])
+        try w.store.noteCutovers([ring], phoneNowMs: w.now, mono: nil)
         XCTAssertEqual(w.state.rings[w.serial]?.cutoverUtcMs, 123)
         ring.cutoverUtcMs = nil
-        try w.store.noteCutovers([ring])
+        try w.store.noteCutovers([ring], phoneNowMs: w.now, mono: nil)
         XCTAssertEqual(w.state.rings[w.serial]?.cutoverUtcMs, 123)
         ring.cutoverUtcMs = 456
         ring.state = "authorised"
-        try w.store.noteCutovers([ring])
+        try w.store.noteCutovers([ring], phoneNowMs: w.now, mono: nil)
         XCTAssertEqual(w.state.rings[w.serial]?.cutoverUtcMs, 123)
-        try w.store.noteCutovers([FakeServer.ring("OTHER0001", state: "registered")])
+        try w.store.noteCutovers([FakeServer.ring("OTHER0001", state: "registered")], phoneNowMs: w.now, mono: nil)
         XCTAssertNil(w.state.rings["OTHER0001"])
     }
 

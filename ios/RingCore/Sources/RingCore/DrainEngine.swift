@@ -1605,7 +1605,7 @@ public final class DrainEngine: @unchecked Sendable {
         }
         s.seq += 1
         deps.sink.sealed(batchId: id)
-        for line in epochLines { deps.log.note("drain", line) }
+        for line in epochLines { deps.log.note("drain", "\(line)") }   // a literal: the app's log test fills `line` from the epoch steps
         // gap-g4-3: a replay, the confirmation's outcome and a FINAL with no anchor each leave a line; why none is
         // the first condition of the anchor rule above that failed.
         let replay = s.replayed ? "yes" : "no"

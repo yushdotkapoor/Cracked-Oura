@@ -119,18 +119,21 @@ final class FaultyFiles: FileStore, @unchecked Sendable {
 /// `offsetMs` (a wrong or stepped phone clock); its monotonic clock counts the sim's time within one phone boot
 /// (`rebootPhone()` starts another) and is absent when `hasMonotonic` is false. The ring's counter keeps the sim clock.
 final class PhoneClock: RingClock, @unchecked Sendable {
-    let base: RingClock
     private let lock = NSLock()
+    private var _base: RingClock
     private var _offset: Int64 = 0
     private var _boot = 0
     private var _hasMonotonic = true
+    /// A relaunched app's sim has its own clock object.
+    var base: RingClock { get { lock.withLock { _base } } set { lock.withLock { _base = newValue } } }
     var offsetMs: Int64 { get { lock.withLock { _offset } } set { lock.withLock { _offset = newValue } } }
     var hasMonotonic: Bool { get { lock.withLock { _hasMonotonic } } set { lock.withLock { _hasMonotonic = newValue } } }
-    init(_ base: RingClock) { self.base = base }
+    init(_ base: RingClock) { _base = base }
     func nowMs() -> UInt64 { UInt64(Int64(base.nowMs()) + offsetMs) }
     func sleep(ms: UInt64) async { await base.sleep(ms: ms) }
     func monotonic() -> MonoReading? {
-        lock.withLock { _hasMonotonic ? MonoReading(bootId: "phone-\(_boot)", ms: base.nowMs()) : nil }
+        let ms = base.nowMs()
+        return lock.withLock { _hasMonotonic ? MonoReading(bootId: "phone-\(_boot)", ms: ms) : nil }
     }
     /// The phone restarts: its monotonic clock links nothing before.
     func rebootPhone() { lock.withLock { _boot += 1 } }

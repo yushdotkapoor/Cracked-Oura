@@ -1428,6 +1428,7 @@ final class OSLogTests: XCTestCase {
         }
         let counts = ["0", "1", "2", "3", "7", "10", "12", "99", "100", "412", "1000", "4096", "146435"]
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
+        let seconds = ["-604800", "-12", "0", "3", "605", "86400", "1800000000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
                      "not_found", "-"]
@@ -1489,7 +1490,12 @@ final class OSLogTests: XCTestCase {
             "DrainEngine.swift: left": ["none", "0", "16777216"], "DrainEngine.swift: new.count": counts, "s.flushes": counts,
             "DrainEngine.swift: below": ["0", "4096"], "DrainEngine.swift: descents": ["0", "4095"],
             "DrainEngine.swift: chunkBytes": ["0", "16777216"], "DrainEngine.swift: ms": ["0", "120000"],
-            "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared"],
+            "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared", "set (a re-read from 0 after a restart)"],
+            // PKG-7's epoch lines: seconds, signed.
+            "step / 1000": seconds, "jump / 1000": seconds, "-jump / 1000": seconds, "(cursor - ownMs) / 1000": seconds,
+            "(cursor - counter) / 1000": seconds,
+            #"linked ? "the monotonic clock saw no phone step" : "no monotonic link""#:
+                ["the monotonic clock saw no phone step", "no monotonic link"],
             "DrainEngine.swift: s.confirmation": ["none", "delivered", "rolled back"],
             "DrainEngine.swift: anchorNote": ["sent"] + ["nothing accepted", "a replay", "the pass limit", "the wizard waits",
                                                          "the background time ran out", "the last fetch gives none"].map { "none (\($0))" },
@@ -1536,6 +1542,17 @@ final class OSLogTests: XCTestCase {
             + ["caught up", "stopped below the top", "the pass limit", "the wizard waits", "the background time ran out"]
             .map { "ok (\($0))" }
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
+        // PKG-7: the lines the epoch steps return, which FINAL logs after its commit (`"\(line)"`).
+        var epochLines: [String] = []
+        for opening in ["lines.append(", "return [\"", "return lines + [\""] {
+            for start in drain.indices where drain[start...].starts(with: opening) {
+                let open = start + opening.count - 1   // the `(`, or the literal's `"`
+                let range = drain[open] == "(" ? open + 1 ..< groupEnd(drain, open) - 1 : open ..< literalEnd(drain, open)
+                let place = "DrainEngine.swift:\(drain[..<start].filter { $0 == "\n" }.count + 1)"
+                epochLines += try XCTUnwrap(templates(drain, range), place).flatMap { fill($0, at: place) }
+            }
+        }
+        values["DrainEngine.swift: line"] = epochLines
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
         let body = try XCTUnwrap(protocols.range(of: "public protocol Log:")).upperBound
@@ -1616,6 +1633,9 @@ final class OSLogTests: XCTestCase {
                            "fetch: back 100, result ff, n 0, left 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
                            "fetch: back none, result 00, n 65535, left 16777216, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
                            "final: replay yes, replaying kept, confirmation rolled back, anchor none (a replay)",
+                           "clock: the phone's clock moved -12 s against its monotonic clock",
+                           "restart: the ring's counter restarted (its zero moved -12 s, the counter went back)",
+                           "ahead: the cursor lies 3 s above the counter (a record dated ahead of the ring's clock); the reset waits, and the ring is read from 0 once its counter passes it",
                            "session ended: ok (caught up)", "session ended: ok (the pass limit)",
                            "tail: 3 new left for the next session", "flush: 3 sent, 7 released, 0 also fetched",
                            "yield: the background time ran out", "expiry: the session will finish at the next safe point",

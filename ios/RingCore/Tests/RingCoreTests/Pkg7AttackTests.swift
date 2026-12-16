@@ -1,4 +1,4 @@
-// PKG-7 z6 (scratch only): the checker's attacks A1-A10 (pkg7-check.md, Appendix A) as asserting regression cases, with
+// PKG-7 z6: the checker's attacks A1-A10 (pkg7-check.md, Appendix A) as asserting regression cases, with
 // the z6 cases beside them: the clean time's sources (rule CLEAN), the take-over, the 10-min rule, the span rule, the
 // margin (T6) and the first kept own 0x42 (T3). Every session asserts no violation unless a test names a residual.
 import XCTest

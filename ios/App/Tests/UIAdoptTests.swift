@@ -64,13 +64,18 @@ final class UIAdoptStatusTests: XCTestCase {
         let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
         try store.update { $0.rings[serial] = entry("p") }
         let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: Self.now - 1000, resumeCursorMs: 0,
-                            recordsTotal: 0, keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 1)
+                            recordsTotal: 0, keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 1,
+                            cleanBeforeMs: Self.now - 2000, serverNowMs: Self.now + 300_000)
         let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
                             server: { .status(ServerStatus(role: "live", serverTimeMs: Self.now, rings: [ring], backupLastOkMs: nil)) },
                             wake: {})
         XCTAssertNil(try store.read().rings[serial]?.cutoverUtcMs)
         await m.refresh()
         XCTAssertEqual(try store.read().rings[serial]?.cutoverUtcMs, Self.now - 1000)
+        // PKG-7's migration: the clean time, 10 min earlier, with the phone's clocks at the answer.
+        XCTAssertEqual(try store.read().rings[serial]?.cleanBeforeMs, Self.now - 602_000)
+        XCTAssertEqual(try store.read().rings[serial]?.cleanFrame,
+                       PhoneReading(wallMs: Self.now, mono: MonoReading(bootId: "stepped", ms: Self.now)))
     }
 }
 

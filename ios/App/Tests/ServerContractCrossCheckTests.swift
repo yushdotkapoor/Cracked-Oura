@@ -82,7 +82,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
 
         let registered = try await client(json(200, try text("register"))).register(
             serial: "MADEUP0007", hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
-            tz: "Europe/Berlin", utcOffsetSeconds: 3600)
+            tz: "Europe/Berlin", utcOffsetSeconds: 3600, phoneNowMs: 5)
         XCTAssertEqual(registered.state, "registered")
         XCTAssertNotNil(registered.cutoverUtcMs)
         XCTAssertEqual(registered.keyEscrowed, true)
@@ -250,11 +250,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
             "verify": await sent { try await $0.markKeyVerified(serial: serial, keySha256: right, offlineCopyConfirmed: false, checkOnly: false) },
             "register": await sent(json(200, "{}")) {
                 _ = try await $0.register(serial: serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
-                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: hintMs)
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: hintMs,
+                                          cleanBeforeMs: hintMs, phoneNowMs: hintMs)
             },
         ]
         XCTAssertTrue(bodies["check_ok"]!.contains("\"check_only\":true"), bodies["check_ok"]!)
         XCTAssertTrue(bodies["register"]!.contains("\"start_hint_ms\":1700000000000"), bodies["register"]!)
+        // PKG-7: a backend from before these two accepts the body all the same (testTheTakeOverRegistrationAndRingFieldsDecode).
+        XCTAssertTrue(bodies["register"]!.contains("\"clean_before_ms\":1700000000000"), bodies["register"]!)
+        XCTAssertTrue(bodies["register"]!.contains("\"phone_now_ms\":1700000000000"), bodies["register"]!)
         return Array(try JSONSerialization.data(withJSONObject: bodies))
     }
 
@@ -268,7 +272,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
         let registered = try await Self.client(json(200, try text("register"))).register(
             serial: Self.serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil, tz: "Europe/Berlin",
-            utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
+            utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000, phoneNowMs: 1_700_000_000_000)
         XCTAssertEqual(registered.state, "registered")
         XCTAssertEqual(registered.hardwareId, "HW5TEST")
         XCTAssertEqual(registered.cutoverUtcMs, Self.hintMs, "a hint above created_at_ms is the start")

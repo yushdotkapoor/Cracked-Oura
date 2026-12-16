@@ -329,12 +329,16 @@ public final class StateStore: @unchecked Sendable {
 
     /// Amendment 29 §6.2: each ring entry takes the cutover of the server's ring object for its serial while
     /// that ring is "registered" and the value is not null; a null never overwrites it (the restore case).
-    /// Writes only when an entry changes.
-    public func noteCutovers(_ rings: [RingInfo]) throws {
+    /// PKG-7 (rule CLEAN): an entry with no clean time also adopts the object's; `phoneNowMs` and `mono` are the phone's
+    /// clocks read as the answer arrived. Writes only when an entry changes.
+    public func noteCutovers(_ rings: [RingInfo], phoneNowMs: UInt64, mono: MonoReading?) throws {
         try change { state in
             for ring in rings where ring.state == "registered" {
-                guard let cutover = ring.cutoverUtcMs, state.rings[ring.serial] != nil else { continue }
-                state.rings[ring.serial]!.cutoverUtcMs = cutover
+                guard var entry = state.rings[ring.serial] else { continue }
+                if let cutover = ring.cutoverUtcMs { entry.cutoverUtcMs = cutover }
+                DrainEngine.adoptCleanBefore(&entry, serverValueMs: ring.cleanBeforeMs, serverNowMs: ring.serverNowMs,
+                                             phoneNowMs: phoneNowMs, mono: mono)
+                state.rings[ring.serial] = entry
             }
         }
     }

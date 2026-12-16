@@ -24,7 +24,7 @@ final class CodecStateTests: XCTestCase {
         "bond_proven", "reset_evidence", "install_state", "install_attempts", "install_ack_inferred",
         "auth_ok", "verified_reported", "reconnect_ok", "bundling_approved", "auth_no_result",
         "install_sent_before", "oura_app_cut_off_confirmed", "forgotten_confirmed", "install_refused_only",
-        "key_unverified", "scan",
+        "key_unverified", "scan", "reset_page",
     ]
     static let appKeys: Set<String> = [
         "v", "rings", "outbox", "tz_log", "last_tz", "rejections_in_a_row", "sync_latch", "upload_pause",
@@ -115,6 +115,7 @@ final class CodecStateTests: XCTestCase {
         wizard.ouraAppCutOffConfirmed = true
         wizard.forgottenConfirmed = true
         wizard.installRefusedOnly = true
+        wizard.resetPage = PhoneReading(wallMs: 1_798_700_000_000, mono: MonoReading(bootId: "BOOT-0", ms: 4_000))
         var state = allNil()
         state.rings["SYNTHETIC0001"] = ring
         state.outbox[0].tzAtMs = [1798700000000, 1798750000000]
@@ -162,7 +163,7 @@ final class CodecStateTests: XCTestCase {
         let wizard = try XCTUnwrap(try object(state)["wizard"] as? [String: Any])
         XCTAssertEqual(Set(wizard.keys), Self.wizardKeys)
         for key in ["key_sha256", "peripheral_id", "hardware_id", "firmware", "bootloader", "api",
-                    "probe_class", "reset_evidence"] {
+                    "probe_class", "reset_evidence", "reset_page"] {
             XCTAssertTrue(wizard[key] is NSNull, "wizard \(key) must be null")
         }
         XCTAssertEqual(wizard["install_state"] as? String, "none")
@@ -291,6 +292,25 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(z5Epoch, ClockEpoch(epochMs: -5, atMs: 7, offsetMs: 0, mono: nil, spanMs: 0))
         let z5Note = try JSONDecoder().decode(RestartNote.self, from: Data(#"{"old_top_ms": 9, "crossover_done": false}"#.utf8))
         XCTAssertEqual(z5Note, RestartNote(oldTopMs: 9, crossoverDone: false, counterBack: false))
+    }
+
+    /// PKG-7: a whole state.json from before it decodes with every new field nil and the rest unchanged.
+    func testAStateFromBeforePkg7Decodes() throws {
+        var expected = Self.full()
+        var top = try object(expected)
+        var ring = try XCTUnwrap((top["rings"] as? [String: Any])?["SYNTHETIC0001"] as? [String: Any])
+        for key in ["clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",
+                    "reset_read_id", "reset_read_done"] { XCTAssertNotNil(ring.removeValue(forKey: key), key) }
+        top["rings"] = ["SYNTHETIC0001": ring]
+        var wizard = try XCTUnwrap(top["wizard"] as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(wizard.removeValue(forKey: "reset_page") as? [String: Any]).keys), ["wall_ms", "mono"])
+        top["wizard"] = wizard
+        expected.wizard?.resetPage = nil
+        var r = try XCTUnwrap(expected.rings["SYNTHETIC0001"])
+        r.clockEpoch = nil; r.cleanBeforeMs = nil; r.restartSeenMs = nil; r.restart = nil
+        r.cleanFrame = nil; r.frozenSinceMs = nil; r.resetReadId = nil; r.resetReadDone = nil
+        expected.rings = ["SYNTHETIC0001": r]
+        XCTAssertEqual(try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: top)), expected)
     }
 
     /// Amendment 29: `cutover_utc_ms` (§6.2), `key_unverified` and `scan` (§5.3, §5.10) are written, and a

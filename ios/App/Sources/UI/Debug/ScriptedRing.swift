@@ -478,7 +478,7 @@ final class UIServer: ServerAPI, @unchecked Sendable {
     }
 
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo {
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?, cleanBeforeMs: UInt64?, phoneNowMs: UInt64) async throws -> RingInfo {
         try await enter("register")
         return try lock.withLock {
             guard var ring = _rings[serial] else { throw ServerError(status: 403, code: "ring_not_authorised", retryAfter: nil) }

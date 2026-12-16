@@ -18,6 +18,7 @@ final class SteppedClock: RingClock, @unchecked Sendable {
     init(_ now: UInt64) { self.now = now }
 
     func nowMs() -> UInt64 { lock.withLock { now } }
+    func monotonic() -> MonoReading? { MonoReading(bootId: "stepped", ms: nowMs()) }
 
     /// How many `sleep` calls are waiting.
     var sleeping: Int { lock.withLock { sleepers.count } }

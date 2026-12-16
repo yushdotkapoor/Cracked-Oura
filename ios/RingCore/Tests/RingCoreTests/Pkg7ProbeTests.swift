@@ -1,4 +1,4 @@
-// PKG-7 prototype (scratch only): one probe per reboot-loss class, on a ring whose counter follows the phone clock.
+// PKG-7: one probe per reboot-loss class, on a ring whose counter follows the phone clock.
 // Prints one PROBE line per probe and order. z6 (F12): every session asserts no violation (the predicate held while the ring
 // holds a record no batch sealed), and each probe asserts the outcome the design names for it.
 import XCTest
