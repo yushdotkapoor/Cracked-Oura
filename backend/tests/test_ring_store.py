@@ -1085,6 +1085,8 @@ RING_OBJECT_KEYS = {
     # Amendment 29 section 7.1: the reset permission and record, devices by name.
     "reset_at_ms", "reset_device", "repair_device", "reset_allowed_until_ms", "reset_allowed_device",
     "reset_allowed_to_device",
+    # PKG-7a, rule CLEAN.
+    "clean_before_ms", "server_now_ms",
 }
 DECODE_KEYS = {
     "version", "pending", "last_ok_at_ms", "last_error", "undated_records", "outside_interval_records",
@@ -1110,7 +1112,8 @@ def test_ring_object_of_an_authorised_ring(env):
                    "collided_rows": 0, "failed_records": 0, "failed_chunks": [], "undated_windows": 0,
                    "far_windows": 0},
         "reset_at_ms": None, "reset_device": None, "repair_device": None, "reset_allowed_until_ms": None,
-        "reset_allowed_device": None, "reset_allowed_to_device": None,
+        "reset_allowed_device": None, "reset_allowed_to_device": None, "clean_before_ms": None,
+        "server_now_ms": NOW,
     }
 
 

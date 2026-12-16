@@ -41,6 +41,7 @@ TZ_PAST_LIMIT_MS = DAY_MS                 # D2: so is one before the ring's crea
 VOLUME_WARNING_RECORDS = 400_000          # amendment 1 A4-1: ten times a normal day
 CUTOVER_BOUND_MARGIN_MS = 1_000           # amendment 3 C3-A4: one second after the newest export reading
 OWN_CLOCK_TAG = 0x42                      # the session's own clock record; it is not new data (T S)
+CLEAN_SKEW_MS = 300_000                   # PKG-7a: a clean time counts only from a phone within 5 min of this clock
 RESET_ALLOWED_MS = 30 * 60_000            # amendment 29 8.6: `cli ring allow-reset` allows one reset within 30 min,
 RESET_REPORT_MS = DAY_MS                  # and its report is accepted up to 24 hours after the permission was issued
 # The report's window is not stored: ring.service computes it at check time from the stored end, as
@@ -179,8 +180,8 @@ def _ring_row(conn: sqlite3.Connection, serial: str) -> Optional[Dict[str, Any]]
     cur = conn.execute(
         "SELECT id, serial, hardware_id, firmware_version, bootloader_version, api_version, created_at_ms, "
         "registered_at_ms, cutover_utc_ms, cutover_at, cutover_clamped_from_ms, end_utc_ms, end_at, "
-        "battery_percent, battery_at_ms, " + ", ".join(RESET_COLUMNS) + " FROM ring_device WHERE serial = ?",
-        (serial,))
+        "battery_percent, battery_at_ms, clean_before_ms, " + ", ".join(RESET_COLUMNS) +
+        " FROM ring_device WHERE serial = ?", (serial,))
     row = cur.fetchone()
     if row is None:
         return None
@@ -295,9 +296,25 @@ def _update_attributes(conn: sqlite3.Connection, ring_id: int, attrs: Dict[str, 
             conn.execute(f"UPDATE ring_device SET {_ATTRIBUTE_COLUMNS[key]} = ? WHERE id = ?", (value, ring_id))
 
 
+def _take_clean_before(conn: sqlite3.Connection, ring: Dict[str, Any], clean_before_ms: Optional[int],
+                       phone_now_ms: Optional[int], now_ms: int) -> None:
+    """
+    Stores the phone's clean time (PKG-7a, rule CLEAN) when its clock is within CLEAN_SKEW_MS of the server's and
+    the time has passed; otherwise nothing changes, without an error. A stored one moves only while a reset is
+    recorded: the ring is being paired again after it.
+    """
+    if clean_before_ms is None or phone_now_ms is None:
+        return
+    if ring["clean_before_ms"] is not None and ring["reset_at_ms"] is None:
+        return
+    if abs(phone_now_ms - now_ms) <= CLEAN_SKEW_MS and clean_before_ms <= now_ms:
+        conn.execute("UPDATE ring_device SET clean_before_ms = ? WHERE id = ?", (clean_before_ms, ring["id"]))
+
+
 def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, now_ms: int,
                   verified_at_ms: Optional[int] = None, *, utc_offset_s: Optional[int] = None,
-                  device_id: str = "server", start_hint_ms: Optional[int] = None) -> None:
+                  device_id: str = "server", start_hint_ms: Optional[int] = None,
+                  clean_before_ms: Optional[int] = None, phone_now_ms: Optional[int] = None) -> None:
     """
     Registration (A4, rule 4 as replaced by amendment 3 C3-A4, amendment 14 A-4 and amendment 29 6.1).
 
@@ -315,6 +332,7 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
 
     `tz` is stored as sent; an unknown name is resolved by `utc_offset_s` (amendment 2 B-E2). The
     `ring_timezone` entry for the zone is stored at the cutover instant, for `device_id`.
+    A registration that rules 1 and 3 accept also offers the phone's clean time (`_take_clean_before`).
     """
     ring = _ring_row(conn, serial)
     if ring is None:
@@ -322,6 +340,7 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
     ring_id = ring["id"]
     if ring["cutover_utc_ms"] is not None:
         _update_attributes(conn, ring_id, attrs)
+        _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms)
         return
     if conn.execute("SELECT 1 FROM ring_device WHERE id != ? AND cutover_utc_ms IS NOT NULL AND end_utc_ms IS NULL "
                     "LIMIT 1", (ring_id,)).fetchone() is not None:
@@ -346,6 +365,7 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
         offset = int(_utc(cutover).astimezone(zone).utcoffset().total_seconds())
 
     _update_attributes(conn, ring_id, attrs)
+    _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms)
     conn.execute(
         "UPDATE ring_device SET cutover_utc_ms = ?, cutover_at = ?, cutover_clamped_from_ms = ?, "
         "registered_at_ms = ? WHERE id = ?",
@@ -731,6 +751,7 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
     behind the card's 36-hour warning (amendment 19 section 2); `last_record_local` stays a displayed fact
     only. `last_record_utc_ms` is withdrawn and not served (amendment 17 section S). The reset permission
     and record (amendment 29 section 7.1) are served as stored, devices by name, the same for every caller.
+    `clean_before_ms` is served with the server's clock, so a phone can judge its own before adopting it (PKG-7a).
     """
     ring = _ring_row(conn, serial)
     if ring is None:
@@ -778,4 +799,6 @@ def ring_object(conn: sqlite3.Connection, serial: str, *, now_ms: Optional[int] 
         "reset_allowed_until_ms": ring["reset_allowed_until_ms"],
         "reset_allowed_device": name(ring["reset_allowed_device_id"]),
         "reset_allowed_to_device": name(ring["reset_allowed_to_device_id"]),
+        "clean_before_ms": ring["clean_before_ms"],
+        "server_now_ms": current_ms,
     }

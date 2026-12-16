@@ -262,6 +262,9 @@ class RingDevice(Base):
     reset_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     reset_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     repair_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # PKG-7a, rule CLEAN: a time no later than the reset that last emptied the ring's buffer, in the reporting
+    # phone's clock. Written by registration and `cli ring set-clean-before` only; never the cutover.
+    clean_before_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
 
 class RingUploadBatch(Base):

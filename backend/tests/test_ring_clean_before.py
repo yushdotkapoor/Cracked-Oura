@@ -1,0 +1,429 @@
+"""
+PKG-7a's server part, rule CLEAN: `ring_device.clean_before_ms`, what may set it (registration and
+`cli ring set-clean-before`) and what never does, and the server's clock on the ring object.
+
+Every time, counter and record is invented.
+"""
+
+import sqlite3
+
+import pytest
+from sqlalchemy import create_engine
+
+from backend.src.migrations import run_migrations
+from backend.src.models import Base
+from backend.src.ring import layouts, store, wire
+
+from test_ring_api import BASE, REAL, api, assert_error, put_verified
+from test_ring_cli import env, run
+from test_ring_reset import NEW_SHA, pending, reported, t
+from test_ring_store import (
+    CREATED,
+    DAY,
+    DEVICE,
+    HOUR,
+    LISBON,
+    NOW,
+    SERIAL,
+    authorise,
+    make_body,
+    make_header,
+    ms,
+    one,
+    rec,
+    register,
+    snapshot,
+    tx,
+)
+
+# The fixtures of the other ring tests, imported so pytest finds them here.
+SHARED_FIXTURES = (api, env, t)
+
+SKEW = 300_000
+CLEAN = NOW - HOUR
+
+
+def stored():
+    return one("SELECT clean_before_ms FROM ring_device WHERE serial = ?", (SERIAL,))[0]
+
+
+def offer(clean, phone_now, now=NOW):
+    with tx() as conn:
+        store.register_ring(
+            conn, SERIAL, {}, LISBON, now, clean_before_ms=clean, phone_now_ms=phone_now
+        )
+
+
+# --- the column -------------------------------------------------------------------------------------
+
+
+def test_the_migration_adds_the_column_once_and_keeps_the_rows(tmp_path):
+    path = (
+        tmp_path / "copy.db"
+    )  # a database of its own: the session's shared one is never altered
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    run_migrations(engine)
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("ALTER TABLE ring_device DROP COLUMN clean_before_ms")
+        conn.execute(
+            "INSERT INTO ring_device (serial, created_at_ms, cutover_utc_ms) VALUES (?, 1, 2)",
+            (SERIAL,),
+        )
+
+        first = run_migrations(engine)
+        assert (
+            first["added_columns"] == ["ring_device.clean_before_ms"]
+            and first["errors"] == []
+        )
+        row = "SELECT serial, created_at_ms, cutover_utc_ms, clean_before_ms FROM ring_device"
+        assert conn.execute(row).fetchall() == [(SERIAL, 1, 2, None)]
+
+        store.register_ring(
+            conn, SERIAL, {}, LISBON, NOW, clean_before_ms=CLEAN, phone_now_ms=NOW
+        )
+        again = run_migrations(engine)
+        assert again["added_columns"] == [] and again["errors"] == []
+        assert conn.execute(row).fetchall() == [(SERIAL, 1, 2, CLEAN)]
+    finally:
+        conn.close()
+        engine.dispose()
+
+
+# --- registration: store.register_ring --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["first", "again"])
+@pytest.mark.parametrize(
+    "clean, phone_now, kept",
+    [
+        (CLEAN, NOW + SKEW, True),
+        (CLEAN, NOW - SKEW, True),
+        (CLEAN, NOW + SKEW + 1, False),
+        (CLEAN, NOW - SKEW - 1, False),
+        (NOW, NOW, True),
+        (NOW + 1, NOW, False),
+        (0, NOW, True),
+        (None, NOW, False),
+        (CLEAN, None, False),
+        (None, None, False),
+    ],
+)
+def test_registration_stores_a_clean_time_only_inside_its_bounds(
+    env, registered, clean, phone_now, kept
+):
+    """On both branches of register_ring: a ring without a start, and one that already has it."""
+    if registered:
+        register()
+    else:
+        authorise()
+    offer(clean, phone_now)
+    assert stored() == (clean if kept else None)
+    assert (
+        one("SELECT cutover_utc_ms FROM ring_device")[0] is not None
+    )  # a refused value refuses nothing else
+
+
+@pytest.mark.parametrize(
+    "first, second", [(CLEAN, CLEAN - 1), (CLEAN, CLEAN + 1), (0, CLEAN)]
+)
+def test_a_stored_clean_time_never_moves(env, first, second):
+    register()
+    offer(first, NOW)
+    offer(second, NOW)
+    offer(None, None)
+    assert stored() == first
+
+
+def test_a_recorded_reset_lets_the_next_registration_replace_it_under_the_same_checks(
+    env,
+):
+    register()
+    offer(CLEAN, NOW)
+    with tx() as conn:
+        store.record_reset(conn, SERIAL, DEVICE, DEVICE, NOW)
+    for clean, phone_now in (
+        (NOW, NOW + SKEW + 1),
+        (NOW + 1, NOW),
+        (None, NOW),
+        (NOW, None),
+    ):
+        offer(clean, phone_now)
+        assert stored() == CLEAN
+    offer(NOW, NOW + SKEW)
+    assert stored() == NOW
+    with tx() as conn:
+        store.clear_reset(conn, SERIAL)
+    offer(CLEAN, NOW)
+    assert stored() == NOW
+
+
+def test_set_cutover_and_end_ownership_leave_the_clean_time(env):
+    register()
+    offer(CLEAN, NOW)
+    with tx() as conn:
+        store.set_cutover(conn, SERIAL, CREATED + DAY, NOW)
+        store.end_ownership(conn, SERIAL, CREATED + 2 * DAY, NOW, force=False)
+    assert one(
+        "SELECT cutover_utc_ms, end_utc_ms, clean_before_ms FROM ring_device"
+    ) == (
+        CREATED + DAY,
+        CREATED + 2 * DAY,
+        CLEAN,
+    )
+
+
+# --- registration: PUT rings/{serial} ---------------------------------------------------------------
+
+
+def test_the_put_stores_the_clean_time_and_every_ring_object_serves_it_with_the_servers_clock(
+    api,
+):
+    _, client = api.device()
+    api.authorise()
+    ring = api.register(client, clean_before_ms=CLEAN, phone_now_ms=NOW + SKEW).json()
+    assert (ring["clean_before_ms"], ring["server_now_ms"]) == (CLEAN, NOW)
+    api.clock.now = NOW + DAY
+    later = client.get(f"{BASE}/rings/{REAL}").json()
+    assert (later["clean_before_ms"], later["server_now_ms"]) == (CLEAN, NOW + DAY)
+
+
+def test_a_put_without_the_new_keys_changes_nothing_else_and_leaves_the_clean_time(api):
+    _, client = api.ready()
+    before = snapshot()
+    ring = api.register(client).json()
+    assert (
+        ring["clean_before_ms"] is None and snapshot() == before
+    )  # the same PUT again, as an older phone sends it
+    assert (
+        api.register(client, clean_before_ms=None, phone_now_ms=None).status_code == 200
+    )
+    assert snapshot() == before
+    api.register(client, clean_before_ms=CLEAN, phone_now_ms=NOW)
+    assert api.register(client).json()["clean_before_ms"] == CLEAN
+
+
+@pytest.mark.parametrize("name", ["clean_before_ms", "phone_now_ms"])
+@pytest.mark.parametrize("value", [-1, 1.5, "1", True, [1]])
+def test_the_put_refuses_a_malformed_time(api, name, value):
+    _, client = api.ready()
+    before = snapshot()
+    assert_error(
+        api.register(
+            client, **{"clean_before_ms": CLEAN, "phone_now_ms": NOW, name: value}
+        ),
+        400,
+        "bad_body",
+    )
+    assert snapshot() == before
+
+
+def test_the_re_pair_after_a_controlled_reset_replaces_it_while_the_record_stands(t):
+    first = {"clean_before_ms": CLEAN, "phone_now_ms": NOW}
+    second = {"clean_before_ms": NOW, "phone_now_ms": NOW}
+    assert t.api.register(t.old, **first).json()["clean_before_ms"] == CLEAN
+    assert t.api.register(t.new, **second).json()["clean_before_ms"] == CLEAN
+    reported(t)
+    assert t.api.register(t.new, **second).json()["clean_before_ms"] == NOW
+
+
+def test_once_the_new_key_is_proved_the_record_is_gone_and_the_clean_time_stays(t):
+    """The order matters to WP-RP: `key/verified` clears the reset record, so a PUT after it replaces nothing."""
+    assert (
+        t.api.register(t.old, clean_before_ms=CLEAN, phone_now_ms=NOW).json()[
+            "clean_before_ms"
+        ]
+        == CLEAN
+    )
+    pending(t)
+    assert put_verified(t.new, NEW_SHA).status_code == 204
+    assert (
+        t.api.register(t.new, clean_before_ms=NOW, phone_now_ms=NOW).json()[
+            "clean_before_ms"
+        ]
+        == CLEAN
+    )
+
+
+# --- cli ring set-clean-before ----------------------------------------------------------------------
+
+ZERO = ms(2027, 1, 5, 9)  # the ring's counter zero, in the phone's clock
+RESET = ms(2027, 1, 6, 11)  # the buffer was emptied
+FIRST = RESET + 99_000 - ZERO  # the counter at the first record after it
+OWN_S = (
+    ms(2027, 1, 6, 12) // 1000
+)  # the second the phone set the clock to in the first session
+OWN = OWN_S * 1000 - ZERO  # the counter at that session's own clock record
+BOUND = RESET + 99_000 - HOUR
+NO_OWN = (
+    "the ring's first upload holds no clock record of its own (it took more than one read, or the ring did not log "
+    "that session's clock), so the time of its first record after the reset is not known"
+)
+
+
+def clock_rec(ring_ms, unix_s):
+    return rec(
+        ring_ms, tag=layouts.TAG_TIME_SYNC, body=layouts.encode_time_anchor(unix_s)
+    )
+
+
+def upload(records, clock_s=OWN_S, **header_args):
+    """One stored batch whose session set the ring's clock to `clock_s` (None: it did not)."""
+    header = make_header(**header_args)
+    if clock_s is not None:
+        header["clock_set"] = {"unix_s": clock_s, "tz_byte": 0, "at_ms": clock_s * 1000}
+    with tx() as conn:
+        store.ingest(
+            conn, DEVICE, "s" * 64, wire.parse_batch(make_body(header, records)), NOW
+        )
+
+
+def set_clean(capsys, monkeypatch, *argv):
+    r = run(capsys, monkeypatch, "ring", "set-clean-before", SERIAL, *argv)
+    assert r.prompts == 0
+    return r
+
+
+def refused(capsys, monkeypatch, text, *argv):
+    before = snapshot()
+    r = set_clean(capsys, monkeypatch, *argv)
+    assert (
+        r.code == 1
+        and r.out == ""
+        and text in r.err
+        and "Nothing was changed." in r.err
+    )
+    assert snapshot() == before
+
+
+def first_upload():
+    """
+    A first fetch in filter order, so its smallest counter is not first. Beside the session's own clock record it
+    holds one of another second, and a damaged one that no decoder reads.
+    """
+    register()
+    upload(
+        [
+            rec(FIRST + 5_000),
+            clock_rec(FIRST + 7_000, OWN_S - 1),
+            rec(FIRST + 8_000, tag=layouts.TAG_TIME_SYNC, body=b"\x01"),
+            clock_rec(OWN, OWN_S),
+            rec(FIRST, tag=0x53),
+            rec(OWN + 1_000),
+        ]
+    )
+    return one("SELECT id FROM ring_upload_batch")[0]
+
+
+def test_set_clean_before_works_the_time_out_from_the_first_upload(
+    env, capsys, monkeypatch
+):
+    batch_pk = first_upload()
+    # A later batch changes nothing, though it reaches further back and holds its own clock record.
+    upload(
+        [rec(1), clock_rec(OWN + DAY, OWN_S + DAY // 1000)], clock_s=OWN_S + DAY // 1000
+    )
+    others = "SELECT cutover_utc_ms, cutover_at, registered_at_ms, created_at_ms FROM ring_device"
+    before = one(others)
+    r = set_clean(capsys, monkeypatch)
+    assert r.code == 0 and r.err == ""
+    assert stored() == BOUND and BOUND < RESET
+    assert str(BOUND) in r.out and f"(batch {batch_pk})" in r.out
+    assert "assumes the ring wrote that record within an hour of its reset" in r.out
+    assert one(others) == before
+
+
+def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(
+    env, capsys, monkeypatch
+):
+    first_upload()
+    late = "is later than an hour before the ring's first record after its reset"
+    refused(capsys, monkeypatch, f"{BOUND + 1} {late}", "--at-ms", str(BOUND + 1))
+    refused(capsys, monkeypatch, late, "--at-ms", str(RESET + 2 * HOUR))
+    refused(capsys, monkeypatch, "0 or later", "--at-ms", "-1")
+    assert (
+        set_clean(capsys, monkeypatch, "--at-ms", str(BOUND)).code == 0
+        and stored() == BOUND
+    )
+    with tx() as conn:
+        conn.execute("UPDATE ring_device SET clean_before_ms = NULL")
+    r = set_clean(capsys, monkeypatch, "--at-ms", str(BOUND - DAY))
+    assert r.code == 0 and stored() == BOUND - DAY
+    assert str(BOUND - DAY) in r.out and str(BOUND) in r.out
+
+
+@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+def test_set_clean_before_never_moves_a_stored_time(env, capsys, monkeypatch, argv):
+    first_upload()
+    offer(0, NOW)  # zero is a time too
+    refused(capsys, monkeypatch, "it already has one, 0 (", *argv)
+
+
+@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+def test_set_clean_before_refuses_a_first_upload_that_does_not_show_the_reset(
+    env, capsys, monkeypatch, argv
+):
+    refused(capsys, monkeypatch, "it is not authorised on this server", *argv)
+    register()
+    refused(capsys, monkeypatch, "the ring has uploaded nothing yet", *argv)
+
+
+@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+def test_set_clean_before_refuses_a_first_upload_not_read_from_the_start(
+    env, capsys, monkeypatch, argv
+):
+    register()
+    upload([rec(FIRST), clock_rec(OWN, OWN_S)], cursor_start=1)
+    refused(
+        capsys,
+        monkeypatch,
+        "the ring's first upload did not read it from the start",
+        *argv,
+    )
+
+
+@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+def test_set_clean_before_refuses_a_split_first_fetch_whose_second_part_arrived_first(
+    env, capsys, monkeypatch, argv
+):
+    register()
+    session = "00000000-0000-4000-8000-00000000000a"
+    upload([rec(FIRST + 9_702_000), clock_rec(OWN, OWN_S)], session_id=session, seq=1)
+    upload([rec(FIRST)], session_id=session, seq=0)
+    text = (
+        "the ring's first upload reached the server out of order, so the time of its first record after the reset "
+        "is not known"
+    )
+    refused(capsys, monkeypatch, text, *argv)
+
+
+@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize(
+    "case",
+    ["two reads", "clock not set", "only damaged", "no records", "nonsense clock"],
+)
+def test_set_clean_before_refuses_a_first_upload_without_its_own_clock_record(
+    env, capsys, monkeypatch, case, argv
+):
+    register()
+    session = "00000000-0000-4000-8000-00000000000b"
+    if case == "two reads":  # the own record came with the second read
+        upload(
+            [rec(FIRST), clock_rec(FIRST + 1, OWN_S - 60)], session_id=session, seq=0
+        )
+        upload(
+            [rec(FIRST + 5_000), clock_rec(OWN, OWN_S)],
+            session_id=session,
+            seq=1,
+            cursor_start=FIRST,
+        )
+    elif case == "clock not set":
+        upload([rec(FIRST), clock_rec(OWN, OWN_S)], clock_s=None)
+    elif case == "only damaged":
+        upload([rec(FIRST), rec(OWN, tag=layouts.TAG_TIME_SYNC, body=b"\x01\x02\x03")])
+    elif case == "no records":
+        upload([])
+    else:  # the bound would lie before 1970
+        upload([rec(FIRST), clock_rec(OWN, 1)], clock_s=1)
+    refused(capsys, monkeypatch, NO_OWN, *argv)
