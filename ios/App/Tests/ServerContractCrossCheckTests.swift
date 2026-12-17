@@ -224,6 +224,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
     out["ring_checked"] = body(service.get_ring(serial))
     path = Path(data) / keys.FILE_NAME
     out["verify"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["verify"].encode()))
+    now_ms = store.clock_ms()
+    store.clock_ms = lambda: now_ms   # every answer carries the server's time (server_now_ms)
     before = (body(service.get_ring(serial)), path.read_text())
     out["check_verified"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
     out["check_verified_changed_nothing"] = (body(service.get_ring(serial)), path.read_text()) == before
