@@ -203,6 +203,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
         conn.close()
 
     bodies = json.loads(sys.stdin.read())
+    now_ms = store.clock_ms()
+    store.clock_ms = lambda: now_ms   # every answer carries the server's time (server_now_ms)
     role.write_role("live")
     serial = "\(serial)"
     conn = db.connect()
