@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy import text as sql
 
-from backend.src import database
+from backend.src import cli, database
 from backend.src.migrations import run_migrations
 from backend.src.models import Base
 from backend.src.ring import layouts, store, wire
@@ -477,6 +477,39 @@ def test_set_clean_before_works_the_time_out_from_the_first_upload(
     assert f"now set to {BOUND} (2027-01-06 10:01:39 UTC)" in r.out
     assert assumption in r.out and "Nothing was written" not in r.out
     assert one(others) == kept
+
+
+@pytest.mark.parametrize("write", [(), NOTE, WRITE], ids=["print", "noted", "write"])
+def test_only_write_holds_the_database_against_other_writers(
+    env, capsys, monkeypatch, write
+):
+    """An upload's transaction, at the moment the command works the bound out."""
+    first_upload()
+    other = sqlite3.connect(database.DB_PATH, timeout=0, isolation_level=None)
+    real, outcome = cli._clean_before_bound, []
+
+    def bound(conn, ring_id):
+        assert conn.in_transaction  # the preview reads one state of the database too
+        found = real(conn, ring_id)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE ring_device SET created_at_ms = created_at_ms")
+            outcome.append("written")
+        except sqlite3.OperationalError as e:
+            outcome.append(str(e))
+        return found
+
+    monkeypatch.setattr(cli, "_clean_before_bound", bound)
+    try:
+        assert set_clean(capsys, monkeypatch, *write).code == 0
+        if write == WRITE:
+            assert outcome == ["database is locked"] and stored() == BOUND
+        else:
+            assert outcome == ["written"]
+            other.execute("COMMIT")
+            assert stored() is None
+    finally:
+        other.close()
 
 
 def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(

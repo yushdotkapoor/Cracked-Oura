@@ -647,16 +647,17 @@ def _ago(age_ms: int) -> str:
 
 
 @contextlib.contextmanager
-def _ring_transaction(commit: bool) -> Iterator[sqlite3.Connection]:
+def _ring_transaction(commit: bool, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """
     One `BEGIN IMMEDIATE` transaction on a ring.db connection (D2): committed when `commit` is true and the
-    block ends normally, rolled back otherwise, also when the block raises.
+    block ends normally, rolled back otherwise, also when the block raises. With `read_only` (the block only
+    reads) it is a plain `BEGIN`, which does not take the write lock.
     """
     from backend.src.ring import db
 
     conn = db.connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
         try:
             yield conn
         except BaseException:
@@ -856,7 +857,7 @@ def _cmd_ring_set_clean_before(args: argparse.Namespace) -> int:
     except _Refused as e:
         return _error(f"{e} Nothing was changed.")
     try:
-        with _ring_transaction(commit=args.write) as conn:
+        with _ring_transaction(commit=args.write, read_only=not args.write) as conn:
             ring = conn.execute("SELECT id, clean_before_ms FROM ring_device WHERE serial = ?", (serial,)).fetchone()
             if ring is None:
                 raise _Refused("it is not authorised on this server")
