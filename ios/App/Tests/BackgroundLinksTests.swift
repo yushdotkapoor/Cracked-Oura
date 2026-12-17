@@ -78,15 +78,16 @@ final class BackgroundLinksTests: XCTestCase {
     }
 
     /// Review F1 (P1): iOS does not know the stored identifier, so every connect fails at once, its delay not waited
-    /// for. The failed one steps the back-off and arms the next; that one's failure arms nothing.
+    /// for. The failed one steps the back-off and arms the next; that one is
+    /// tried once more, and then nothing is armed.
     func testAnUnknownIdentifierDoesNotArmInALoop() async throws {
         let s = try setUp(rings: ["RINGA": Self.ringA], driver: FakeDriver(failsStart: .unknownPeripheral))
         s.coordinator.start()
-        await waitUntil("two failures") { s.coordinator.debugCounters.failedConnects >= 2 }
-        let more = await soon(within: 0.3) { s.driver.starts.count > 2 }
+        await waitUntil("three failures") { s.coordinator.debugCounters.failedConnects >= 3 }
+        let more = await soon(within: 0.3) { s.driver.starts.count > 3 }
         XCTAssertFalse(more, "\(s.driver.starts.count) starts")
         XCTAssertEqual(try s.world.ring("RINGA").retryStep, 1)
-        XCTAssertEqual(s.world.timers.count, 2, "the app's timer tries again, if it still runs")
+        XCTAssertEqual(s.world.timers.count, 3, "the app's timer tries again, if it still runs")
     }
 
     /// Review F5 (P6): Bluetooth goes off and comes on while the coordinator still counts the old connect as pending, so

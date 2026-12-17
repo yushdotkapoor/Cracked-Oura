@@ -84,6 +84,10 @@ final class BackgroundConnectRateTests: XCTestCase {
         XCTAssertEqual(ok.ok("RINGA").runs.count, 4, "with its timers the app syncs every 3 hours all the same")
         let failing = await rate(try world(.fails, ignores), hours: 12)
         XCTAssertEqual(failing, Rate(connects: 12, arms: 12), "four attempts, each with two early ones")
+        var both = ignores
+        both.refuses = true
+        let refused = await rate(try world(.ok, both), hours: 12)
+        XCTAssertEqual(refused, Rate(connects: 12, arms: 12), "the same when the connects themselves fail")
         let skipped = await rate(try world(.skipped, ignores), hours: 12)
         XCTAssertEqual(skipped, Rate(connects: 1, arms: 1))
 
@@ -102,9 +106,9 @@ final class BackgroundConnectRateTests: XCTestCase {
         w.coordinator.start()
         var failures = 0
         while failures < 500, w.links.step() { failures += 1 }
-        XCTAssertEqual(failures, 2, "at one instant")
+        XCTAssertEqual(failures, 3, "at one instant")
         let hour = await rate(try world(.ok, unknown), hours: 12)
-        XCTAssertEqual(hour, Rate(connects: 0, arms: 8), "four attempts, each with one that fails early")
+        XCTAssertEqual(hour, Rate(connects: 0, arms: 12), "four attempts, each with two that fail early")
     }
 
     /// The phone's clock is set back by half an hour every 10 minutes: the syncs still come every 3 hours of real time.
@@ -175,6 +179,29 @@ final class BackgroundConnectRateTests: XCTestCase {
         XCTAssertEqual(w.counters.connectedPeripherals, 0)
     }
 
+    /// G1: the same after one early failure, such as a late answer to the driver's own cancel. A second one for the same next
+    /// attempt, or an early connect after it, arms nothing.
+    func testOneEarlyFailureDoesNotEndTheBackgroundSync() async throws {
+        let w = try world(nextAttemptMs: W.start + 3 * W.hour)
+        w.coordinator.start()
+        for n in UInt64(1) ... 2 {
+            w.clock.pass(W.hour)
+            w.links.faults.failsAtOnce = true
+            XCTAssertTrue(w.links.step())
+            w.links.faults.failsAtOnce = false
+            XCTAssertEqual(try w.ring("RINGA").retryStep, 0, "no attempt")
+            XCTAssertEqual(w.links.delayedUntil("RINGA"), W.start + n * 3 * W.hour, "armed again for the same time")
+            w.clock.set(W.start + n * 3 * W.hour)
+            XCTAssertTrue(w.links.iOSConnects("RINGA"))
+            await w.coordinator.idle()
+            XCTAssertEqual(w.ok("RINGA").runs.count, Int(n))
+        }
+        w.links.faults.failsAtOnce = true
+        XCTAssertTrue(w.links.step())
+        XCTAssertTrue(w.links.iOSConnects("RINGA", early: true))
+        XCTAssertEqual(w.counters.pendingConnects, 0)
+    }
+
     /// F7, M12: up to a minute early counts as on time, and so does the failure of such a connect.
     func testAMinuteEarlyIsOnTime() async throws {
         for (leftMs, onTime) in [(UInt64(61_000), false), (59_000, true)] {
@@ -191,7 +218,7 @@ final class BackgroundConnectRateTests: XCTestCase {
             failing.clock.pass(3 * W.hour - leftMs)
             XCTAssertTrue(failing.links.step())
             XCTAssertEqual(try failing.ring("RINGA").retryStep, onTime ? 1 : 0)
-            XCTAssertEqual(failing.links.delayed, onTime ? ["RINGA"] : [])
+            XCTAssertEqual(failing.links.delayedUntil("RINGA"), onTime ? failing.clock.real + W.minute : W.start + 3 * W.hour)
         }
     }
 

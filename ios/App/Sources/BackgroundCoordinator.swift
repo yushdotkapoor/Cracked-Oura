@@ -10,8 +10,8 @@
 //   get no refresh task for days, so while no ring is due and nothing runs, the ring with the earliest
 //   `next_attempt_ms` has a delayed connect: iOS starts it then, and its connection wakes the app. It is armed
 //   at the arming moments below and after each session or failed connect (`armNext`), so that a ring or an iOS that
-//   misbehaves costs a bounded number of connects: not after a skipped session nor after a connect that failed
-//   before its time, and once more only for each `next_attempt_ms` after one that connected before its time.
+//   misbehaves costs a bounded number of connects: not after a skipped session, and only once more for each
+//   `next_attempt_ms` after a connect that came or failed before its time.
 // - Arming (rule 3). Any other pending connect for a ring is armed only at an arming moment (launch, foreground,
 //   the background refresh task, Bluetooth powered on, the gate cleared, a withdrawn wait, an upload that ends the
 //   drain pause of a full outbox, and once at
@@ -111,7 +111,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private var expiredTasks: Set<Int> = []
     /// Each ring's latest armed connect: the delay iOS was given, and the monotonic clock then.
     private var armedLast: [String: (afterMs: UInt64, at: MonoReading?)] = [:]
-    /// The next attempt for which a ring's connect came early and one more was armed: no second one for it.
+    /// The next attempt for which a ring's connect came or failed early and one more was armed: no second one for it.
     private var rearmedFor: [String: UInt64] = [:]
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
@@ -194,6 +194,15 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         return left > min(Self.earlyMs, armed.afterMs / 2)
     }
 
+    /// Under the lock, after an early connect or failure: one more connect for the same next attempt, as a suspended app
+    /// has nothing else to wake it. After a second early one only the timer and the arming moments try again.
+    private func armOnceMore(_ serial: String, _ ring: RingState) {
+        setTimer(serial)
+        guard rearmedFor[serial] != ring.nextAttemptMs else { return }
+        rearmedFor[serial] = ring.nextAttemptMs
+        armNext()
+    }
+
     /// The system connected a ring that had a pending connect: one session, then `retryPending`.
     public func didConnect(serial: String) {
         lock.withLock {
@@ -202,11 +211,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                early(serial, ring) {
                 links.cancel(serial: serial)
                 log.note("background", "connected before the next attempt: link cancelled")
-                setTimer(serial)
-                if rearmedFor[serial] != ring.nextAttemptMs {
-                    rearmedFor[serial] = ring.nextAttemptMs
-                    armNext()
-                }
+                armOnceMore(serial, ring)
                 return
             }
             inFlight[serial, default: 0] += 1
@@ -219,8 +224,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 
     /// A pending connect failed. Counted once (C3-G5): only when no session of that ring runs. One that failed before
-    /// its time (iOS does not know the ring's identifier, or ignored the delay) was no attempt: it steps no back-off
-    /// and arms nothing, as the next would fail at once too. The timer and the arming moments try again.
+    /// its time (a late answer to an earlier cancel, an identifier iOS does not know, a delay it ignored) was no
+    /// attempt and steps no back-off.
     public func didFailToConnect(serial: String) {
         lock.withLock {
             counters.failedConnects += 1
@@ -229,8 +234,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                 return
             }
             if let ring = (try? state.read())?.rings[serial], early(serial, ring) {
-                log.note("background", "connect failed before the next attempt: nothing armed")
-                setTimer(serial)
+                log.note("background", "connect failed before the next attempt")
+                armOnceMore(serial, ring)
                 return
             }
             log.note("background", "connect failed")

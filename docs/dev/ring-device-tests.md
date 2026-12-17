@@ -197,7 +197,7 @@ and its real sync. It does not block the reset.
    | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
    | `link cancelled after a skipped session` | a skipped session's link was dropped |
    | `connect failed` | a pending connect failed |
-   | `connect failed before the next attempt: nothing armed` | it failed before its time, for example because iOS no longer knows the ring: nothing is armed until the app is opened or refreshed. Report it |
+   | `connect failed before the next attempt` | it failed before its time, for example because iOS no longer knows the ring. One more connect is armed, unless one already was for the same sync: then none until the app is opened or refreshed. Report it |
    | `connect not armed: Bluetooth is off` | Bluetooth went off under a pending connect; it is armed again when Bluetooth is on |
    | `refresh task: asked for in N s or later` | the app asked iOS for a background refresh; iOS decides whether and when |
    | `refresh task: started` | iOS ran the background refresh task (M 19: how often) |
