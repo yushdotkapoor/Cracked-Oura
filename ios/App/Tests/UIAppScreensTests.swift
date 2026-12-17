@@ -21,6 +21,7 @@ final class UIAppScreensTests: XCTestCase {
         let keychain: KeychainStore
         let services: AppServices
         let screens: AppScreens
+        let tokens: OwnedTokens
         /// The app's notification permission requests (`askPermissions`).
         let permissionAsks = Counter()
 
@@ -29,7 +30,8 @@ final class UIAppScreensTests: XCTestCase {
         /// wizard's, in place of Parts' default (the shipped value).
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
              server: ServerAPI? = nil, keyedProbeReply: KeyedProbeReply? = nil,
-             pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30]))) throws {
+             pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
+             dashboardToken: DashboardToken? = nil) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
             keychain = KeychainStore(backend: backend ?? InMemoryKeychain())
@@ -42,7 +44,8 @@ final class UIAppScreensTests: XCTestCase {
                 central: BLECentral(driver: driver), runTime: { _ in {} })
             if let keyedProbeReply { parts.keyedProbeReply = keyedProbeReply }
             services = AppServices(parts)
-            screens = AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
+            tokens = OwnedTokens(dashboardToken)
+            screens = AppScreens(services: services, dashboard: DashboardModel(services: services, tokens: tokens), pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
                                  server: server, askPermissions: { [permissionAsks] in permissionAsks.add() })
         }
 

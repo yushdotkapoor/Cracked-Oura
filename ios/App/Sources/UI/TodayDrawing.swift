@@ -1,0 +1,184 @@
+// What the Today views draw that is computed on the phone: the sparklines' points, the stage bar, and the few texts
+// the server does not write. Platform independent and tested on Linux. A number of the server's may be any finite
+// one (`isDrawable`), so each is clamped here before it is computed with: Int(_:) stops the app on one too large.
+
+import Foundation
+
+extension Double {
+    /// Within ±1e9, far past every metric and far inside Int.
+    var clamped: Double { Swift.min(Swift.max(self, -1e9), 1e9) }
+}
+
+enum TodayText {
+    /// "Thu, Dec 10, 2026", in English as every text of the app and the server; a text that is not a day stays as it is.
+    static func day(_ text: String) -> String {
+        guard DashboardDay(text) != nil, let date = date(text) else { return text }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "EEE, MMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
+    static func days(_ start: String, _ end: String) -> String { start == end ? day(start) : "\(day(start)) – \(day(end))" }
+
+    /// The day `offset` days after `start`.
+    static func day(_ start: String, plus offset: Int) -> String {
+        guard let first = date(start), let date = calendar.date(byAdding: .day, value: offset, to: first) else { return start }
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        func two(_ number: Int?) -> String { let text = String(number ?? 0); return text.count < 2 ? "0" + text : text }
+        return day("\(parts.year ?? 0)-\(two(parts.month))-\(two(parts.day))")
+    }
+
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? calendar.timeZone
+        return calendar
+    }()
+
+    private static func date(_ day: String) -> Date? {
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// "7h 10m", "45m".
+    static func duration(seconds: Double) -> String {
+        let minutes = Int((abs(seconds.clamped) / 60).rounded())
+        let text = minutes < 60 ? "\(minutes)m" : minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h \(minutes % 60)m"
+        return seconds < 0 && minutes > 0 ? "−" + text : text
+    }
+
+    /// A point of a sparkline, for VoiceOver: the server writes only the day's own value.
+    static func value(_ value: Double, kind: ValueKind, unit: String?) -> String {
+        let value = value.clamped
+        switch (kind, unit) {
+        case (.timeOfDay, _):
+            let minutes = ((Int((value * 60).rounded()) % 1440) + 1440) % 1440
+            return String(format: "%02d:%02d", minutes / 60, minutes % 60)
+        case (.duration, "h"): return duration(seconds: value * 3600)
+        case (.duration, "min"): return duration(seconds: value * 60)
+        case (.duration, "s"): return duration(seconds: value)
+        default:
+            let hundredths = Int((abs(value) * 100).rounded())
+            var text = String(hundredths / 100)
+            if hundredths % 100 != 0 { text += String(format: ".%02d", hundredths % 100) }
+            if text.contains("."), text.hasSuffix("0") { text.removeLast() }
+            return (value < 0 && hundredths > 0 ? "−" : "") + text + (unit.map { $0.isEmpty ? "" : $0 == "%" ? "%" : " " + $0 } ?? "")
+        }
+    }
+}
+
+extension VsUsual {
+    /// A tile's line; the colour says only whether it is a good sign.
+    var phrase: String {
+        switch self {
+        case .wellAbove: return "Well above usual"
+        case .above: return "A little above usual"
+        case .within: return "In your usual range"
+        case .below: return "A little below usual"
+        case .wellBelow: return "Well below usual"
+        case .unknown: return "No usual range yet"
+        }
+    }
+}
+
+extension Tiles.Tile {
+    var phrase: String { value == nil ? "No value for this day" : vsUsual.phrase }
+    /// The tile as VoiceOver reads it.
+    var spoken: String { [label + ": " + display, sentence, note].compactMap { $0 }.joined(separator: ". ") }
+}
+
+extension Verdict {
+    /// A day without Oura's scores has only the sentence.
+    var shownScores: [Score] { scores.filter { $0.value != nil } }
+}
+
+extension TodaySection {
+    /// What to draw; nil for the fallback text, also when there is nothing in the section.
+    var drawn: Content? {
+        switch content {
+        case .night(let night): return night.items.isEmpty && StageBar(night.stages).parts.isEmpty ? nil : content
+        case .tiles(let tiles): return tiles.items.isEmpty ? nil : content
+        case .alerts(let alerts): return alerts.event == nil && alerts.items.isEmpty ? nil : content
+        case .tags(let tags): return tags.nightTags.isEmpty && tags.tags.isEmpty ? nil : content
+        case .workouts(let workouts): return workouts.items.isEmpty ? nil : content
+        case .verdict, .week, nil: return content
+        }
+    }
+}
+
+/// The night's stages as parts of one bar, in the web's order; a stage without time has none.
+struct StageBar: Equatable {
+    enum Stage: String { case deep = "Deep", rem = "REM", light = "Light", awake = "Awake" }
+
+    struct Part: Equatable {
+        let stage: Stage
+        /// Of the bar; all parts together are 1.
+        let share: Double
+        let duration: String
+    }
+
+    let parts: [Part]
+
+    init(_ stages: Night.Stages?) {
+        let known: [(Stage, Double)] = [(.deep, stages?.deepS), (.rem, stages?.remS), (.light, stages?.lightS), (.awake, stages?.awakeS)]
+            .compactMap { stage, seconds in seconds.map { (stage, $0.clamped) } }.filter { $0.1 > 0 }
+        let total = known.reduce(0) { $0 + $1.1 }
+        parts = known.map { Part(stage: $0.0, share: $0.1 / total, duration: TodayText.duration(seconds: $0.1)) }
+    }
+}
+
+/// A tile's 30 days as the chart draws them.
+struct SparkLine: Equatable {
+    struct Point: Equatable, Identifiable {
+        /// Days after the first one.
+        let id: Int
+        let value: Double
+        /// Points next to each other share a run: the line does not cross a day without a value.
+        let run: Int
+        /// The only one of its run, which no line shows.
+        fileprivate(set) var isAlone = false
+    }
+
+    struct Band: Equatable, Identifiable {
+        let id: Int
+        let low: Double
+        let high: Double
+        let run: Int
+    }
+
+    let points: [Point]
+    let band: [Band]
+    let lastIndex: Int
+    /// Holds every point and the band, and is never empty.
+    let range: ClosedRange<Double>
+    private let start: String
+
+    /// Nil when there is no value to draw.
+    init?(_ spark: Tiles.Spark) {
+        var points: [Point] = [], band: [Band] = []
+        for (day, value) in spark.v.enumerated() {
+            guard let value else { continue }
+            let follows = points.last?.id == day - 1
+            if follows { points[points.count - 1].isAlone = false }
+            points.append(Point(id: day, value: value.clamped, run: follows ? points.last!.run : day, isAlone: !follows))
+        }
+        guard !points.isEmpty else { return nil }
+        for (day, (low, high)) in zip(spark.low, spark.high).enumerated() {
+            guard let low = low?.clamped, let high = high?.clamped, low <= high else { continue }
+            band.append(Band(id: day, low: low, high: high, run: band.last?.id == day - 1 ? band.last!.run : day))
+        }
+        let all = points.map(\.value) + band.flatMap { [$0.low, $0.high] }
+        let low = all.min() ?? 0, high = all.max() ?? 0
+        let margin = high > low ? (high - low) * 0.08 : 1
+        self.points = points
+        self.band = band
+        lastIndex = max(spark.v.count - 1, 1)
+        range = (low - margin) ... (high + margin)
+        start = spark.start
+    }
+
+    func day(_ index: Double) -> String { TodayText.day(start, plus: Int(index.clamped.rounded())) }
+}

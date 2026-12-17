@@ -1,0 +1,380 @@
+// The Today tab's coming and going (when it loads, when it asks for Face ID), what each dashboard state shows, where
+// the app's taps lead, and what the views must hold that no Linux build can check (by their text).
+
+import Foundation
+import XCTest
+@testable import OuraRing
+import RingCore
+
+final class TodayScreenTests: XCTestCase {
+    /// The app's own screens with a server's credentials, over a scripted transport; a token on the phone.
+    private final class World: @unchecked Sendable {
+        let transport = ScriptedTransport()
+        let app: UIAppScreensTests.World
+        var today: TodayScreen { app.screens.today }
+        var model: DashboardModel { app.screens.today.dashboard }
+        var tokens: OwnedTokens { app.tokens }
+
+        init(server: Bool = true, token: DashboardToken? = testDashboardToken) throws {
+            app = try UIAppScreensTests.World(backend: FailingKeychain(), transport: transport, dashboardToken: token)
+            if server { _ = try app.services.credentials.useServer() }
+        }
+
+        func answerToday(_ day: String = "2026-12-10", prev: String? = nil, next: String? = nil) {
+            transport.then(json(200, dashboardPage(day, prev: prev, next: next)))
+        }
+
+        /// Today is up, unlocked by the one question, with a page.
+        static func shown() async throws -> World {
+            let w = try World()
+            w.answerToday()
+            w.today.phaseChanged(to: .active)
+            await w.today.appeared()?.value
+            guard case .loaded = w.model.state else { throw TimedOut(what: "the page: \(w.model.state)") }
+            return w
+        }
+    }
+
+    // MARK: When it asks
+
+    func testTheLockAsksByItselfOnceTodayIsUpAndTheAppActive() async throws {
+        // The app starts: the tab appears first, the app is active a moment later. Or the other way round.
+        for tabFirst in [true, false] {
+            let w = try World()
+            w.answerToday()
+            if tabFirst {
+                XCTAssertNil(w.today.appeared())
+                XCTAssertNil(w.today.phaseChanged(to: .inactive))
+                XCTAssertEqual(w.tokens.asked, 0, "not before the app is active")
+                await w.today.phaseChanged(to: .active)?.value
+            } else {
+                XCTAssertNil(w.today.phaseChanged(to: .active), "another tab is up")
+                XCTAssertEqual(w.tokens.asked, 0)
+                await w.today.appeared()?.value
+            }
+            XCTAssertEqual(w.tokens.asked, 1)
+            XCTAssertEqual(w.today.face.page?.day.text, "2026-12-10")
+            XCTAssertEqual(w.transport.requests.count, 1)
+        }
+    }
+
+    /// The Face ID sheet makes the app inactive, then active again: a refused owner is not asked for ever.
+    func testARefusedOwnerIsAskedAgainOnlyWhenTodayComesUpAgain() async throws {
+        let w = try World()
+        w.tokens.refuses = true
+        w.today.phaseChanged(to: .active)
+        await w.today.appeared()?.value
+        XCTAssertEqual(w.tokens.asked, 1)
+        XCTAssertTrue(w.today.face.isLocked)
+        for _ in 1 ... 3 {
+            w.today.phaseChanged(to: .inactive)
+            XCTAssertNil(w.today.phaseChanged(to: .active))
+        }
+        XCTAssertEqual(w.tokens.asked, 1)
+        w.today.disappeared()
+        await w.today.appeared()?.value
+        XCTAssertEqual(w.tokens.asked, 2, "the tab was left and selected again")
+        XCTAssertEqual(w.transport.requests.count, 0)
+    }
+
+    func testAStartInTheBackgroundAsksNothingUntilTheAppIsActive() async throws {
+        let w = try World()
+        XCTAssertNil(w.today.phaseChanged(to: .background))
+        XCTAssertNil(w.today.appeared())
+        XCTAssertEqual(w.tokens.asked, 0)
+        w.answerToday()
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual(w.tokens.asked, 1)
+        XCTAssertNotNil(w.today.face.page)
+
+        // Another tab is up by the time the app is active: nothing loads.
+        let other = try World()
+        other.today.appeared()
+        other.today.disappeared()
+        XCTAssertNil(other.today.phaseChanged(to: .active))
+    }
+
+    func testEachTimeTheTabAppearsItLoadsAgain() async throws {
+        let w = try await World.shown()
+        w.today.disappeared()
+        w.answerToday("2026-12-11")
+        await w.today.appeared()?.value
+        XCTAssertEqual(w.today.face.page?.day.text, "2026-12-11")
+        XCTAssertEqual(w.transport.requests.count, 2)
+        XCTAssertEqual(w.tokens.asked, 1, "still unlocked")
+    }
+
+    func testAReturnFromTheBackgroundLoadsAndAfterFiveMinutesAsks() async throws {
+        let w = try await World.shown()
+        w.today.phaseChanged(to: .inactive)
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(w.app.clock.nowMs() + LockPolicy.backgroundLimitMs - 1)
+        w.answerToday("2026-12-11")
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 2])
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(w.app.clock.nowMs() + LockPolicy.backgroundLimitMs)
+        w.answerToday("2026-12-12")
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [2, 3])
+        XCTAssertEqual(w.today.face.page?.day.text, "2026-12-12")
+    }
+
+    /// On another tab the return locks, and asks nothing: neither the server nor the owner.
+    func testAReturnWithAnotherTabUpOnlyLocks() async throws {
+        let w = try await World.shown()
+        w.today.disappeared()
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(w.app.clock.nowMs() + LockPolicy.backgroundLimitMs)
+        let changes = Counter()
+        w.model.onChange { changes.add() }
+        XCTAssertNil(w.today.phaseChanged(to: .active))
+        XCTAssertEqual(w.model.state, .locked)
+        XCTAssertEqual(changes.value, 1, "the views hear of the lock at once")
+        XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1])
+    }
+
+    /// The load ends after the owner went to another tab: Face ID does not come up there.
+    func testTheQuestionDoesNotFollowToAnotherTab() async throws {
+        let w = try await World.shown()
+        w.today.disappeared()
+        _ = try w.app.services.credentials.useServer(seed: 10)   // the next load locks: another certificate
+        let load = w.today.appeared()
+        w.today.disappeared()
+        await load?.value
+        XCTAssertEqual(w.model.state, .locked)
+        XCTAssertEqual(w.tokens.asked, 1)
+    }
+
+    /// Leaving for the code and back keeps the code field, and asks nothing.
+    func testTheCodeFieldStaysUpOverAReturn() async throws {
+        let w = try World(token: nil)
+        w.today.phaseChanged(to: .active)
+        await w.today.appeared()?.value
+        XCTAssertEqual(w.today.face.button, TodayFace.Button(tap: .getAccess, title: "Get access"))
+        w.model.getAccess()
+        w.today.phaseChanged(to: .background)
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertTrue(w.today.face.takesCode)
+        // The token came: locked, and only the owner's tap asks.
+        w.transport.then(json(200, "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\"}"))
+        await w.model.submit("ABCD-EFGH")
+        XCTAssertTrue(w.today.face.isLocked)
+        XCTAssertEqual(w.tokens.asked, 0)
+    }
+
+    // MARK: The ring and the server's status
+
+    /// The app starts on Today, so Today asks for the server's status as the Status screen did at each start.
+    func testTodayRefreshesTheStatusAndTheStripFollowsIt() async throws {
+        let w = try World()
+        XCTAssertEqual(w.today.strip, SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: false))
+        try w.app.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try w.app.services.state.update { state in
+            let now = w.app.clock.nowMs()
+            state.rings["RINGB"]?.lastDrainMs = now
+            state.rings["RINGB"]?.lastNewDataMs = now
+            state.rings["RINGB"]?.verificationPending = false
+            state.rings["RINGB"]?.nextAttemptMs = now + 10_000
+        }
+        XCTAssertEqual(w.today.strip.kind, .ok)
+        XCTAssertTrue(w.today.strip.showsSyncNow)
+        let body = "{\"contract\": 1, \"role\": \"live\", \"server_time_ms\": 5, \"rings\": [], \"backup\": {\"last_ok_at_ms\": null}}"
+        w.transport.then(json(200, body))
+        await w.today.refreshStatus()
+        XCTAssertEqual(w.transport.requests.map(\.url.path), ["/api/ring/v1/status"])
+        XCTAssertEqual(w.today.strip.kind, .attention, "the server has no backup: a warning on Status")
+        w.today.syncNow()
+        XCTAssertEqual(try w.app.services.state.read().rings["RINGB"]?.nextAttemptMs, w.app.clock.nowMs())
+        w.app.services.links.cancel(serial: "RINGB")
+    }
+
+    /// SwiftUI may cancel the task of a pulled list or a tab that goes away: neither call is cancelled with it.
+    func testACancelledPullStillGetsItsAnswers() async throws {
+        let w = try await World.shown()
+        w.transport.hold()
+        let cancelled = Counter()
+        for _ in 0 ..< 2 {
+            w.transport.then { _ in   // runs in the caller's task, as URLSession would see its cancellation
+                if Task.isCancelled { cancelled.add() }
+                return json(200, dashboardPage("2026-12-11"))
+            }
+        }
+        let today = w.today, transport = w.transport
+        let pull = Task { await today.reload() }
+        await waitUntil("both calls") { transport.waiting == 2 }
+        pull.cancel()
+        transport.release()
+        await pull.value
+        XCTAssertEqual(w.today.face.page?.day.text, "2026-12-11")
+        XCTAssertEqual(cancelled.value, 0)
+        XCTAssertEqual(Set(w.transport.requests.dropFirst().map(\.url.path)), ["/api/ring/v1/status", DashboardClient.todayPath])
+    }
+
+    // MARK: What is shown
+
+    func testWhatEachStateShows() throws {
+        let page = try XCTUnwrap(TodayPage.parse(Array(dashboardPage("2026-12-10").utf8)))
+        func face(_ state: DashboardState) -> TodayFace { TodayFace(state) { "at \($0)" } }
+        func tap(_ state: DashboardState) -> String? { face(state).button.map { "\($0.tap): \($0.title)" } }
+        XCTAssertEqual(tap(.noServer), "connect: Connect this phone")
+        XCTAssertEqual(tap(.noAccess(device: "phone-1")), "getAccess: Get access")
+        XCTAssertEqual(tap(.refused(device: "phone-1")), "getAccess: Get access")
+        XCTAssertEqual(tap(.accessFailed(.notGranted)), "getAccess: Try again")
+        XCTAssertEqual(tap(.locked), "unlock: Unlock with Face ID")
+        for state in [DashboardState.stale(since: nil, reached: false), .needsUpdate, .noData] { XCTAssertEqual(tap(state), "reload: Retry") }
+        for state in [DashboardState.noPasscode, .enteringCode(malformed: false), .asking, .accessFailed(.serverTooOld), .loading, .loaded(page)] {
+            XCTAssertNil(tap(state), "\(state)")
+        }
+        XCTAssertNil(face(.locked).text, "its text is the button's")
+        XCTAssertTrue(face(.locked).isLocked)
+        XCTAssertTrue(face(.enteringCode(malformed: true)).takesCode)
+        XCTAssertNotNil(face(.enteringCode(malformed: true)).text)
+        XCTAssertTrue(face(.asking).isBusy && face(.loading).isBusy)
+        XCTAssertEqual(face(.loaded(page)).page, page)
+        let old = face(.stale(since: .init(page: page, atMs: 7), reached: false))
+        XCTAssertEqual(old.page, page)
+        XCTAssertEqual(old.text, "Can't reach your server. This was loaded at at 7.")
+        // Every state says or offers something, but the page itself.
+        for state in [DashboardState.noServer, .noPasscode, .noAccess(device: "x"), .enteringCode(malformed: false), .asking, .locked, .loading,
+                      .refused(device: "x"), .needsUpdate, .noData] + DashboardAccessFailure.allCases.map(DashboardState.accessFailed) {
+            let face = face(state)
+            XCTAssertTrue(face.text != nil || face.button != nil || face.isBusy || face.takesCode, "\(state)")
+            XCTAssertNil(face.page)
+        }
+        // The days can be changed only while the dashboard is open.
+        for state in [DashboardState.locked, .noServer, .noPasscode, .noAccess(device: "x"), .refused(device: "x"), .asking, .enteringCode(malformed: false)] {
+            XCTAssertFalse(face(state).showsDays, "\(state)")
+        }
+    }
+
+    func testTheDayOverThePageAndTheWayBackToTheLatest() async throws {
+        let w = try World()
+        XCTAssertEqual(w.today.dayTitle, "Latest day")
+        w.answerToday("2026-12-10", prev: "2026-12-09")
+        w.today.phaseChanged(to: .active)
+        await w.today.appeared()?.value
+        XCTAssertEqual(w.today.dayTitle, "Thu, Dec 10, 2026")
+        XCTAssertFalse(w.today.offersLatest)
+        w.answerToday("2026-12-09", next: "2026-12-10")
+        await w.model.previousDay()
+        XCTAssertEqual(w.today.dayTitle, "Wed, Dec 9, 2026")
+        XCTAssertTrue(w.today.offersLatest)
+        w.answerToday("2026-12-10", prev: "2026-12-09")
+        await w.model.nextDay()
+        XCTAssertFalse(w.today.offersLatest, "the last day is the latest")
+        w.answerToday("2026-12-09", next: "2026-12-10")
+        await w.model.previousDay()
+        w.answerToday("2026-12-10")
+        await w.model.latestDay()
+        XCTAssertEqual(w.transport.requests.last?.url.query, "day=latest")
+        XCTAssertFalse(w.today.offersLatest)
+    }
+
+    // MARK: Around it
+
+    /// Another server's bundle: what came from the old one is dropped at once, not when Today is next shown.
+    func testAnImportRefreshesTheDashboard() async throws {
+        let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
+        let transport = ScriptedTransport()
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 11))
+        let app = try UIAppScreensTests.World(holding: holding, backend: FailingKeychain(), transport: transport,
+                                              pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity), dashboardToken: testDashboardToken)
+        _ = try app.services.credentials.useServer()
+        transport.then(json(200, dashboardPage("2026-12-10")))
+        await app.screens.today.dashboard.unlock()
+        XCTAssertNotNil(app.screens.today.face.page)
+        app.screens.today.disappeared()
+
+        let received = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-received-" + UUID().uuidString.lowercased() + ".ouraring")
+        try Data(BundleParts().bytes).write(to: received)
+        defer { try? FileManager.default.removeItem(at: received) }
+        app.screens.server.receive(received)
+        let status = "{\"contract\": 1, \"role\": \"live\", \"server_time_ms\": 5, \"rings\": [], \"backup\": {\"last_ok_at_ms\": null}}"
+        transport.then(json(200, status))
+        transport.then(json(200, status))
+        // Refused first: nothing changed, and the page stays.
+        let refused = Task { await app.screens.server.importBundle(passphrase: "wrong") }
+        await refused.value
+        XCTAssertNotNil(app.screens.today.face.page)
+        let run = Task { await app.screens.server.importBundle(passphrase: "correct horse") }
+        await waitUntil("the host question") { app.screens.server.hosts.host != nil }
+        app.screens.server.hosts.answer(true)
+        await run.value
+        XCTAssertTrue(app.screens.server.message?.hasPrefix("This phone now uses your server") == true, app.screens.server.message ?? "-")
+        XCTAssertNil(app.screens.today.face.page)
+        XCTAssertFalse(transport.requests.dropFirst().contains { $0.url.path == DashboardClient.todayPath }, "the old token went nowhere")
+    }
+
+    func testWhereTheTapsLead() {
+        var at = AppNavigation()
+        XCTAssertEqual(at.pane, .today, "the app opens on Today")
+        XCTAssertEqual(at.statusPath, [])
+        at.showServer()
+        XCTAssertEqual(at.pane, .status)
+        XCTAssertEqual(at.statusPath, [.server])
+        at.showServer()
+        XCTAssertEqual(at.statusPath, [.server], "a second bundle pushes no second screen")
+        at.pane = .today
+        at.follow(.attention)
+        XCTAssertEqual(at.pane, .status)
+        XCTAssertEqual(at.statusPath, [], "the reason is on Status itself")
+        at.follow(.pair)
+        XCTAssertEqual(at.pane, .ring)
+        at.follow(.ok)
+        XCTAssertEqual(at.pane, .status)
+    }
+}
+
+/// What only the text of the views can show here: they compile on the Mac alone.
+final class TodayViewSourceTests: XCTestCase {
+    private func source(_ name: String) throws -> String {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/" + name)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw XCTSkip("\(name) is not readable here") }
+        return text.split(whereSeparator: \.isNewline).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// The server's strings are never a format, markup or a link.
+    func testTodayDrawsPlainTextOnly() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertGreaterThan(view.components(separatedBy: "Text(verbatim:").count, 20)
+        for hit in view.matches(of: try Regex(#"\bText\((?!verbatim:)"#)) { XCTFail("a Text that is not verbatim: \(view[hit.range.lowerBound...].prefix(40))") }
+        for banned in ["AttributedString", "LocalizedStringKey", "Link(", "markdown", "openURL"] { XCTAssertFalse(view.contains(banned), banned) }
+        // Titles given as a string are the app's own words.
+        for hit in view.matches(of: try Regex(#"\b(?:Button|Label|navigationTitle|accessibilityHint)\((?!"|action:|strip\.kind == )[^)]"#)) {
+            XCTFail("a title that is not a literal: \(view[hit.range.lowerBound...].prefix(40))")
+        }
+    }
+
+    func testThePageIsHiddenUnlessTheAppIsInFront() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertTrue(view.contains("PageView(page: page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
+        XCTAssertTrue(view.contains(".redacted(reason: scenePhase == .active ? [] : .privacy)"))
+        XCTAssertEqual(view.components(separatedBy: "PageView(page:").count, 2, "the page is drawn in one place")
+        XCTAssertEqual(view.components(separatedBy: ".privacySensitive()").count, 3, "the page and the code field")
+    }
+
+    func testTheShellIsWired() throws {
+        let app = try source("OuraRingApp.swift"), view = try source("TodayView.swift")
+        for expected in [
+            "DashboardModel(services: services, tokens: KeychainDashboardTokens())",
+            "@State private var navigation = AppNavigation()",
+            "TabView(selection: $navigation.pane)",
+            "NavigationStack(path: $navigation.statusPath) { StatusView(model: screens.status)",
+            "WizardView(model: screens.wizard) .tabItem",
+            ".onOpenURL { url in navigation.showServer() screens.server.receive(url) }",
+            ".onChange(of: scenePhase, initial: true)",
+            "case .active: screens.today.phaseChanged(to: .active) case .background: screens.today.phaseChanged(to: .background) "
+                + "default: screens.today.phaseChanged(to: .inactive)",
+            "#if DEBUG .task { await fakes?.play(on: screens) { navigation = $0 } } #endif",
+        ] { XCTAssertTrue(app.contains(expected), expected) }
+        for expected in [".onAppear { screen.appeared() }", ".onDisappear { screen.disappeared() }", "await screen.refreshStatus()",
+                         ".accessibilityChartDescriptor("] {
+            XCTAssertTrue(view.contains(expected), expected)
+        }
+        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 3, "the stage bar and the chart")
+    }
+}

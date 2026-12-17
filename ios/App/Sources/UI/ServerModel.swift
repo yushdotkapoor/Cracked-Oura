@@ -49,12 +49,15 @@ public final class ServerModel: @unchecked Sendable {
     private let importer: BundleImporter
     private let holding: BundleHolding?
     public let hosts: HostQuestion
+    private let imported: @Sendable () async -> Void
     private let lock = NSLock()
     private var importing = false
     private var said: String?
     private var changed: @Sendable () -> Void = {}
 
-    public init(importer: BundleImporter, holding: BundleHolding?, hosts: HostQuestion) {
+    /// `imported` runs once another server's credentials are in force (the dashboard drops what it has of the old one).
+    public init(importer: BundleImporter, holding: BundleHolding?, hosts: HostQuestion, imported: @escaping @Sendable () async -> Void = {}) {
+        self.imported = imported
         self.importer = importer
         self.holding = holding
         self.hosts = hosts
@@ -102,6 +105,10 @@ public final class ServerModel: @unchecked Sendable {
         let outcome = await importer.importBundle(at: url, passphrase: passphrase)
         lock.withLock { importing = false }
         say(Self.text(outcome))
+        switch outcome {
+        case .imported, .importedNotFinished: await imported()
+        default: break
+        }
     }
 
     /// Deletes the waiting bundle without importing it.

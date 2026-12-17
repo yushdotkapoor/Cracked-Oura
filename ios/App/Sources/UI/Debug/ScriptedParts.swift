@@ -135,12 +135,15 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     static let token = DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43))!
 
     let log: Log
+    /// The kinds of section it sends; nil for all.
+    var kinds: Set<String>?
+    /// Off: no request is answered.
+    var network = ScriptedNetwork()
+    var hasServer = true
     static let connection = DashboardConnection(device: "iphone", address: ServerAddress.parse("https://scripted.example")!,
                                                 caDER: [], certificateDER: [])
     private var address: ServerAddress { Self.connection.address }
-    func connection() throws -> DashboardConnection? { Self.connection }
-
-    init(log: Log) { self.log = log }
+    func connection() throws -> DashboardConnection? { hasServer ? Self.connection : nil }
 
     func access(_ code: DashboardCode) async -> DashboardGrant {
         await ServerClient(address: address, token: DeviceToken("cor1_00000000_" + String(repeating: "A", count: 43))!, transport: self)
@@ -152,6 +155,7 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     }
 
     func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
+        guard network.isOn else { return .failure(.timeout) }
         if request.method == "POST" {
             return .success(request.body == Array(#"{"code":"ABCDEFGH"}"#.utf8)
                 ? HTTPResponse(status: 200, headers: [:], body: Array("{\"contract\": 1, \"token\": \"\(Self.token.value)\"}".utf8))
@@ -163,7 +167,14 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
             return .success(HTTPResponse(status: 404, headers: [:],
                                          body: Array(#"{"detail": "No data for this day.", "code": "no_data"}"#.utf8)))
         }
-        return .success(HTTPResponse(status: 200, headers: [:], body: Array(Self.page(index).utf8)))
+        return .success(HTTPResponse(status: 200, headers: [:], body: body(index)))
+    }
+
+    private func body(_ index: Int) -> [UInt8] {
+        let all = Array(Self.page(index).utf8)
+        guard let kinds, var page = try? JSONSerialization.jsonObject(with: Data(all)) as? [String: Any] else { return all }
+        page["sections"] = (page["sections"] as? [[String: Any]])?.filter { kinds.contains($0["kind"] as? String ?? "") }
+        return (try? JSONSerialization.data(withJSONObject: page)).map(Array.init) ?? all
     }
 
     /// The shapes of backend/src/app_view.py (UIScriptedPartsTests compares the keys with its captured page).
@@ -212,7 +223,9 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
             {"id": "night.wake_time", "label": "Wake time", "display": "06:40", "value": 6.6667, "unit": "h", "value_kind": "time_of_day"}]},
           {"kind": "tiles", "fallback": "HRV \(58 + index) ms; Resting HR \(50 + index) bpm",
            "items": [\(tile("night.average_hrv", "HRV", 58 + index, "ms", "above", good: "null", spread: 6)),
-                     \(tile("night.lowest_heart_rate", "Resting HR", 50 + index, "bpm", "well-above", good: "false", spread: 3))]},
+                     \(tile("night.lowest_heart_rate", "Resting HR", 50 + index, "bpm", "well-above", good: "false", spread: 3)),
+                     \(tile("night.efficiency", "Efficiency", 88 + index, "%", "within", good: "null", spread: 4)),
+                     \(tile("night.average_breath", "Breathing rate", 15, "/min", "below", good: "true", spread: 2))]},
           {"kind": "alerts", "fallback": "Great recovery: HRV stayed above your usual. Stood out: Sleep efficiency 91% (usual 84%).",
            "event": {"kind": "great_recovery", "title": "Great recovery", "start": \(day(index)), "end": \(day(index)), "days": 1,
                      "summary": "HRV stayed above your usual.", "note": null},
@@ -232,13 +245,27 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     }
 }
 
-/// A dashboard token's store in memory. The owner is never asked.
+/// Whether the scripted dashboard answers.
+final class ScriptedNetwork: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = true
+    var isOn: Bool { lock.withLock { on } }
+    func turnOff() { lock.withLock { on = false } }
+}
+
+/// A dashboard token's store in memory. The owner is never asked: they pass, or with `refuses` never do.
 final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
+    struct Refused: Error {}
+
     private let lock = NSLock()
     private var kept: (token: DashboardToken, connection: DashboardConnection)?
+    private let refuses: Bool
 
-    init() {}
-    init(_ token: DashboardToken, for connection: DashboardConnection) { kept = (token, connection) }
+    init() { refuses = false }
+    init(_ token: DashboardToken, for connection: DashboardConnection, refuses: Bool = false) {
+        kept = (token, connection)
+        self.refuses = refuses
+    }
 
     private func token(for connection: DashboardConnection) -> DashboardToken? {
         lock.withLock {
@@ -249,12 +276,15 @@ final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
 
     func canStore() -> Bool { true }
     func hasToken(for connection: DashboardConnection) throws -> Bool { token(for: connection) != nil }
-    func read(for connection: DashboardConnection) async throws -> DashboardToken? { token(for: connection) }
+    func read(for connection: DashboardConnection) async throws -> DashboardToken? {
+        if refuses { throw Refused() }
+        return token(for: connection)
+    }
     func store(_ token: DashboardToken, for connection: DashboardConnection) throws { lock.withLock { kept = (token, connection) } }
 }
 
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.
-struct ScriptedFakes {
+struct ScriptedFakes: Sendable {
     static let argument = "-scriptedFakes"
     static let serial = "RING0001"
 
@@ -262,15 +292,21 @@ struct ScriptedFakes {
     let ring: UIRing
     let server: UIServer
     let holding: BundleHolding
-    /// Today over the scripted facade, with a token on the phone: locked at first, and any unlock succeeds.
+    /// Today over the scripted facade, with a token on the phone: locked at first, and any unlock succeeds. Some
+    /// screenshots start otherwise (`ScriptedScreen`).
     let dashboard: DashboardModel
+    let network = ScriptedNetwork()
+    /// The screenshot this run plays to, if any.
+    let screen: ScriptedScreen?
     /// The temporary directory everything is kept in.
     let root: String
 
     /// `root` must be a new directory; `clock` is the parts' clock (the app moves it with the phone's time);
     /// `run` starts the scripted driver's work (the app: a task).
-    init(root: String, clock: SimClock, log: Log, run: @escaping @Sendable (@escaping @Sendable () async -> Void) -> Void) throws {
+    init(root: String, clock: SimClock, log: Log, screen: ScriptedScreen? = nil,
+         run: @escaping @Sendable (@escaping @Sendable () async -> Void) -> Void) throws {
         self.root = root
+        self.screen = screen
         let files = try DarwinFileStore(root: root + "/Ring")
         let keychain = MemoryKeychain()
         ring = UIRing(clock: clock, serial: Self.serial)
@@ -281,8 +317,10 @@ struct ScriptedFakes {
         server.backupLastOkMs = clock.nowMs()
         holding = BundleHolding(directory: URL(fileURLWithPath: root + "/PairingBundle", isDirectory: true),
                                 backup: NoBackupExclusion())
-        dashboard = DashboardModel(server: ScriptedDashboardServer(log: log),
-                                   tokens: MemoryDashboardTokens(ScriptedDashboardServer.token, for: ScriptedDashboardServer.connection), clock: clock)
+        let tokens = screen == .noAccess || screen == .code ? MemoryDashboardTokens()
+            : MemoryDashboardTokens(ScriptedDashboardServer.token, for: ScriptedDashboardServer.connection, refuses: screen == .locked)
+        dashboard = DashboardModel(server: ScriptedDashboardServer(log: log, kinds: screen?.kinds, network: network, hasServer: screen != .noServer),
+                                   tokens: tokens, clock: clock)
         var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(backend: keychain), accounts: keychain,
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),
@@ -297,7 +335,7 @@ struct ScriptedFakes {
     /// and with `-scriptedFakes` it is this one.
     func screens(services: AppServices, pkcs12: PKCS12Importing) -> AppScreens {
         precondition(services.parts.central === parts.central, "-scriptedFakes: the app's services were made from other parts")
-        return AppScreens(services: services, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
+        return AppScreens(services: services, dashboard: dashboard, pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
                           server: server)
     }
 }
