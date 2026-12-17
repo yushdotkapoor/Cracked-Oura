@@ -672,7 +672,7 @@ steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
    record again.
 3. Select **Filesystem Activity**. It lists each call with its size, its duration and its backtrace (the code that made
    it). Count the calls whose file is `Log/sync.log`. We don't know whether it shows file names on an iPhone: if it doesn't,
-   count the calls whose backtrace holds `SyncLogFile`.
+   count the calls whose backtrace holds `SyncLogFile`. If it shows only numbers, stop and say so.
 4. Add up the durations as check 6 says. Calls that follow each other at once belong to one line. Apple names reads, writes
    and mapped files; if opening a file is not listed, say so with the numbers.
 5. Open Ring Sync on the iPhone again: a force-quit app is not woken for the ring.

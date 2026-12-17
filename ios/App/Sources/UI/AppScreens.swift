@@ -79,7 +79,7 @@ public final class AppScreens: @unchecked Sendable {
                              wake: { _ = services.wake() })
         let deleteOldToken: @Sendable () -> Void = {
             do { try dashboard.bundleChanged() } catch {
-                parts.log.note("dashboard", "access: the token of the bundle before could not be deleted")
+                parts.log.note("dashboard", "access: an old token could not be looked for or deleted")
             }
         }
         self.deleteOldToken = deleteOldToken

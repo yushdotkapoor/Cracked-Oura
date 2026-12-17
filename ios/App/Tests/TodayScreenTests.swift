@@ -374,7 +374,7 @@ final class TodayScreenTests: XCTestCase {
     func testALaunchDeletesTheTokenAnImportLeftBehind() async throws {
         for finishes in [false, true] {
             let late = try await anImport(finishes: finishes, deletes: false)
-            let refused = "[dashboard] access: the token of the bundle before could not be deleted"
+            let refused = "[dashboard] access: an old token could not be looked for or deleted"
             XCTAssertEqual(late.tokens.keychain.items.count, 1)
             XCTAssertEqual(late.log.lines.filter { $0 == refused }.count, 1, "\(late.log.lines)")
             late.screens.launch()
