@@ -32,7 +32,7 @@
 #      /api/health, checks that the unit is active, scans the unit's journal from the moment the restart
 #      returned for ERROR, Traceback, "Could not" and "Cannot add", and runs the ring_decode_state schema query
 #      (four lines, each with |1|: its four columns are NOT NULL). When /api/health never answers, the same
-#      journal lines are printed with the failure;
+#      journal lines are printed with the failure, and the command that shows the whole log;
 #   7. on a failure after the pull: stops the service if it was restarted, then reads the schema version. If it
 #      differs from the version before the restart or from the one the deployed commit ran on, or cannot be
 #      read (a migration ran or may have run), or no way back is known, it does NOT go back: it stops (exit 3),
@@ -57,7 +57,7 @@
 #   CRACKED_OURA_PORT       the port /api/health is asked on (default 27419)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura); backup-data.sh reads it too
 #   UPDATE_HEALTH_WAIT_S    how many seconds to wait for /api/health after a restart (default 60)
-#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl, flock) is taken from PATH.
+#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl, flock, timeout) is taken from PATH.
 
 # Everything runs from main, which bash reads whole before it starts: `git pull` may replace this file.
 main() {
@@ -87,7 +87,7 @@ main() {
 
     # --- 1. Preconditions: every one is checked before anything changes ---------------------------------
     local tool git_dir workdir dirty head return_to_branch="" first=""
-    for tool in git npm curl sqlite3 systemctl journalctl flock; do
+    for tool in git npm curl sqlite3 systemctl journalctl flock timeout; do
         command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed (or not on PATH)."
     done
     git_dir=$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null) || refuse "$REPO is not a git checkout."
@@ -339,10 +339,10 @@ disarm() {
 }
 
 # The unit's journal lines since $1 (epoch seconds) that say something went wrong, at most 5. Returns 1 when the
-# journal cannot be read.
+# journal cannot be read within 10 s: a hanging journalctl must not hold up a rollback.
 journal_errors() {
     local lines
-    lines=$(journalctl --user -u "$UNIT" --since "@$1" --no-pager -o cat 2>>"$LOG") || return 1
+    lines=$(timeout 10 journalctl --user -u "$UNIT" --since "@$1" --no-pager -o cat 2>>"$LOG") || return 1
     printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5 || true
 }
 
@@ -363,6 +363,9 @@ check_service() {
             WHY="$HEALTH_URL did not answer within ${HEALTH_WAIT_S}s"
             found=$(journal_errors "$since") || found=""
             [ -z "$found" ] || WHY+="; its journal since the restart has these lines:"$'\n'"$found"
+            # Not printed itself: lines outside the filter can hold the setup code.
+            WHY+=$'\n'"This shows the service's whole log since then (it can hold the setup code: do not post it):"
+            WHY+=$'\n'"    journalctl --user -u $UNIT --since \"@$since\" --no-pager"
             return 1
         fi
         sleep 0.5
