@@ -632,7 +632,7 @@ def summarize(results, repo):
                 + [short(line) for line in tail]
                 + ["```"]
             )
-        out.append("- screenshot: kept on the Mac only (sim-launch.png)")
+        out.append("- screenshots: kept on the Mac only (sim-*.png)")
     if notes:
         out += ["", "## Notes", ""] + ["- " + n for n in notes]
     text = "\n".join(redact(line) for line in out) + "\n"

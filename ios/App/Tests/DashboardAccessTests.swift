@@ -142,7 +142,7 @@ final class DashboardAccessTests: XCTestCase {
             await w.model.refresh()
             await w.model.unlock()
             w.model.enterBackground()
-            await w.model.enterForeground()
+            await w.model.comeBack()
             await w.model.submit(Self.typed)   // a stale tap: the field is gone
             XCTAssertEqual(w.transport.requests.count, 1)
             w.model.getAccess()
@@ -364,7 +364,7 @@ final class DashboardAccessTests: XCTestCase {
         w.model.enterBackground()
         await w.model.submit(Self.typed)
         w.app.clock.set(UIAppScreensTests.start + 300_000)
-        await w.model.enterForeground()
+        await w.model.comeBack()
         XCTAssertEqual(w.model.state, .enteringCode(malformed: false))
         XCTAssertEqual(w.transport.requests.count, 0)
         w.model.cancelAccess()
@@ -384,7 +384,7 @@ final class DashboardAccessTests: XCTestCase {
         await waitUntil("the request") { transport.waiting == 1 }
         model.enterBackground()
         w.app.clock.set(UIAppScreensTests.start + 300_000)
-        await model.enterForeground()
+        await model.comeBack()
         XCTAssertEqual(model.state, .asking)
         run.cancel()   // the view that asked has gone
         transport.release()

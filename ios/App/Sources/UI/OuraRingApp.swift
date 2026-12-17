@@ -1,6 +1,7 @@
-// The app's entry point and its three screens, drawn from the platform-independent models (WizardModel,
-// StatusModel, ServerModel; tested on Linux). The views hold no logic of their own: they draw the model's
-// page and pass the owner's taps back. Compiled only with Apple's SDK; not built on Linux.
+// The app's entry point, its three tabs (Today, in TodayView.swift, Status and Ring) and the Server screen Status
+// pushes, drawn from the platform-independent models (TodayScreen, AppNavigation, StatusModel, WizardModel,
+// ServerModel; tested on Linux). The views hold no logic of their own: they draw the model's page and pass the
+// owner's taps back. Compiled only with Apple's SDK; not built on Linux.
 
 #if canImport(SwiftUI) && canImport(UIKit)
 import Foundation
@@ -13,16 +14,18 @@ struct OuraRingApp: App {
     /// WP6d's life cycle: launch, foreground and the background refresh task.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     private let screens: AppScreens?
-    /// The tab shown; opening a bundle shows the Server tab, where its passphrase is typed.
-    @State private var pane = Pane.status
-    private enum Pane { case status, ring, server }
+    #if DEBUG
+    /// The scripted run, which may play the app to one of the screenshots (ScriptedScreens.swift).
+    private var fakes: ScriptedFakes?
+    #endif
 
     init() {
         switch AppPartsChoice.from(CommandLine.arguments) {
         case .live:
             // AppServices.shared: the same one instance AppDelegate gets (one CredentialStore, one Uploader).
             if let services = try? AppServices.shared({ try AppDelegate.liveParts() }) {
-                screens = AppScreens(services: services, pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
+                screens = AppScreens(services: services, dashboard: DashboardModel(services: services, tokens: KeychainDashboardTokens()),
+                                     pkcs12: SecPKCS12Importer(), holding: BundleHolding.appDefault(),
                                      cleaner: BundleFileCleaner.appDefault(),
                                      askPermissions: { AppDelegate.askNotificationPermission() },
                                      keepScreenOn: { on in
@@ -33,7 +36,8 @@ struct OuraRingApp: App {
             }
         #if DEBUG
         case .scripted:
-            screens = Self.scripted()
+            fakes = Self.scripted()
+            screens = fakes.map { fakes in fakes.screens(services: AppServices.shared { fakes.parts }, pkcs12: SecPKCS12Importer()) }
         #endif
         }
         screens?.launch()
@@ -41,36 +45,27 @@ struct OuraRingApp: App {
 
     #if DEBUG
     /// `-scriptedFakes` ("OuraRing (scripted fakes)" scheme): the scripted ring and server, in a new temporary
-    /// directory. `shared` is made here from these parts and AppDelegate gets the same instance; if its launch
+    /// directory. `shared` is made in `init` from these parts and AppDelegate gets the same instance; if its launch
     /// ran first, its parts closure stops the app before any live part is made, and so does `screens(services:)`.
-    private static func scripted() -> AppScreens? {
+    private static func scripted() -> ScriptedFakes? {
         let clock = SimClock(nowMs: SystemClock().nowMs())
         let root = NSTemporaryDirectory() + "ouraring-scripted-" + UUID().uuidString.lowercased()
-        guard let fakes = try? ScriptedFakes(root: root, clock: clock, log: SystemLog(), run: { body in Task { await body() } })
+        guard let fakes = try? ScriptedFakes(root: root, clock: clock, log: SystemLog(), screen: .from(CommandLine.arguments),
+                                             run: { body in Task { await body() } })
         else { return nil }
         _ = clock.runInRealTime()
-        return fakes.screens(services: AppServices.shared { fakes.parts }, pkcs12: SecPKCS12Importer())
+        return fakes
     }
     #endif
 
     var body: some Scene {
         WindowGroup {
             if let screens {
-                TabView(selection: $pane) {
-                    StatusView(model: screens.status)
-                        .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
-                        .tag(Pane.status)
-                    WizardView(model: screens.wizard)
-                        .tabItem { Label("Ring", systemImage: "circle.circle") }
-                        .tag(Pane.ring)
-                    ServerView(model: screens.server)
-                        .tabItem { Label("Server", systemImage: "server.rack") }
-                        .tag(Pane.server)
-                }
-                .onOpenURL { url in
-                    pane = .server
-                    screens.server.receive(url)
-                }
+                #if DEBUG
+                RootView(screens: screens, fakes: fakes)
+                #else
+                RootView(screens: screens)
+                #endif
             } else {
                 Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
             }
@@ -78,8 +73,58 @@ struct OuraRingApp: App {
     }
 }
 
+/// The tabs. Selecting Today is what loads the dashboard and asks for Face ID; the app's phase locks it.
+private struct RootView: View {
+    let screens: AppScreens
+    #if DEBUG
+    let fakes: ScriptedFakes?
+    #endif
+    @State private var navigation = AppNavigation()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView(selection: $navigation.pane) {
+            NavigationStack {
+                TodayView(screen: screens.today, follow: { navigation.follow($0) }, connect: { navigation.showServer() })
+            }
+            .tabItem { Label("Today", systemImage: "sun.max") }
+            .tag(AppNavigation.Pane.today)
+            NavigationStack(path: $navigation.statusPath) {
+                StatusView(model: screens.status)
+                    .navigationTitle("Status")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) { Button("Server") { navigation.showServer() } }
+                    }
+                    .navigationDestination(for: AppNavigation.StatusPage.self) { _ in
+                        ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
+                    }
+            }
+            .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
+            .tag(AppNavigation.Pane.status)
+            WizardView(model: screens.wizard)
+                .tabItem { Label("Ring", systemImage: "circle.circle") }
+                .tag(AppNavigation.Pane.ring)
+        }
+        .onOpenURL { url in
+            navigation.showServer()
+            screens.server.receive(url)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            switch phase {
+            case .active: screens.today.phaseChanged(to: .active)
+            case .background: screens.today.phaseChanged(to: .background)
+            default: screens.today.phaseChanged(to: .inactive)
+            }
+        }
+        #if DEBUG
+        .task { await fakes?.play(on: screens) { navigation = $0 } }
+        #endif
+    }
+}
+
 /// Redraws a view when its model says it changed. On the main actor, so the hook (any thread) can hold it.
-@MainActor private final class Redraw: ObservableObject {
+@MainActor final class Redraw: ObservableObject {
     init(_ hook: (@escaping @Sendable () -> Void) -> Void) {
         hook { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
     }

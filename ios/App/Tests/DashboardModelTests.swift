@@ -82,6 +82,11 @@ private final class HandClock: RingClock, @unchecked Sendable {
     }
 }
 
+extension DashboardModel {
+    /// The app on the screen again with Today up, as TodayScreen does it (without asking for Face ID).
+    func comeBack() async { if enterForeground() { await refresh() } }
+}
+
 final class DashboardModelTests: XCTestCase {
     private static let start: UInt64 = 1_800_000_000_000
     private static let noData = "{\"detail\": \"No data for this day.\", \"code\": \"no_data\"}"
@@ -293,7 +298,7 @@ final class DashboardModelTests: XCTestCase {
         let away = try await World.loaded()
         away.model.enterBackground()
         _ = try away.credentials.useServer(Self.otherBundles()[0].1)
-        await away.model.enterForeground()
+        await away.model.comeBack()
         XCTAssertEqual(away.model.state, .locked)
         XCTAssertEqual(away.transport.requests.count, 1)
     }
@@ -393,12 +398,12 @@ final class DashboardModelTests: XCTestCase {
         w.model.enterBackground()
         w.clock.set(Self.start + 299_999)
         w.transport.then(json(200, dashboardPage("2026-12-10", prev: "2026-12-09")))
-        await w.model.enterForeground()
+        await w.model.comeBack()
         XCTAssertEqual(w.shownDay, "2026-12-10", "one millisecond short: still unlocked, and asked again")
         XCTAssertEqual(w.transport.requests.count, 2)
         w.model.enterBackground()
         w.clock.set(Self.start + 299_999 + 300_000)
-        await w.model.enterForeground()
+        await w.model.comeBack()
         XCTAssertEqual(w.model.state, .locked)
         XCTAssertEqual(w.model.day, SelectedDay())
         XCTAssertFalse(held(w.model).contains("2026-12"), "a response is still in memory")
@@ -449,7 +454,7 @@ final class DashboardModelTests: XCTestCase {
             clock.wake(0)
             await waitUntil("the lock at \(now)") { model.state == .locked }
             XCTAssertFalse(held(model).contains("2026-12"))
-            await model.enterForeground()
+            await model.comeBack()
             XCTAssertEqual(model.state, .locked)
         }
     }
@@ -460,17 +465,17 @@ final class DashboardModelTests: XCTestCase {
         let clock = HandClock(Self.start), transport = ScriptedTransport()
         let model = try await leftBehind(clock, transport)
         for _ in 0 ..< 2 { transport.then(json(200, dashboardPage("2026-12-10"))) }
-        await model.enterForeground()
+        await model.comeBack()
         model.enterBackground()
         await waitUntil("the second timer") { clock.started == 2 }
-        await model.enterForeground()
+        await model.comeBack()
         model.enterBackground()
         await waitUntil("the third timer") { clock.started == 3 }
         clock.wake(0)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertNotEqual(model.state, .locked, "the first stay's timer, in the third")
         transport.then(json(200, dashboardPage("2026-12-10")))
-        await model.enterForeground()
+        await model.comeBack()
         clock.wake(1)
         clock.wake(2)
         try await Task.sleep(nanoseconds: 50_000_000)
@@ -490,7 +495,7 @@ final class DashboardModelTests: XCTestCase {
             w.model.enterBackground()
             await waitUntil("the timer") { clock.sleeping == 1 }
             w.transport.then(json(200, dashboardPage("2026-12-10")))
-            await w.model.enterForeground()
+            await w.model.comeBack()
             await waitUntil("no timer") { clock.sleeping == 0 }
         }
     }
@@ -517,9 +522,9 @@ final class DashboardModelTests: XCTestCase {
         await model.unlock()
         XCTAssertEqual(transport.requests.count, 2)
         transport.then(json(200, dashboardPage("2026-12-10")))
-        await model.enterForeground()
+        await model.comeBack()
         XCTAssertEqual(transport.requests.count, 3)
-        await model.enterForeground()
+        await model.comeBack()
         XCTAssertEqual(transport.requests.count, 3, "inactive and back is not a return")
     }
 
@@ -533,7 +538,7 @@ final class DashboardModelTests: XCTestCase {
         await waitUntil("the call") { transport.waiting == 1 }
         model.enterBackground()
         w.clock.set(Self.start + 300_000)
-        let back = Task { await model.enterForeground() }   // a lock that fails would call, and wait for the release
+        let back = Task { await model.comeBack() }   // a lock that fails would call, and wait for the release
         await waitUntil("the lock") { model.state == .locked }
         transport.release()
         await back.value
@@ -553,7 +558,7 @@ final class DashboardModelTests: XCTestCase {
         access.release()
         await run.value
         XCTAssertEqual(model.state, .locked)
-        await model.enterForeground()
+        await model.comeBack()
         XCTAssertEqual(model.state, .locked)
         XCTAssertEqual(w.transport.requests.count, 0)
     }

@@ -354,7 +354,7 @@ final class UIRoutedTransportTests: XCTestCase {
         XCTAssertEqual(seed.run().step, .r5)
         let w = try World(answersStart: true)
         try w.services.state.update { $0.wizard = seed.wizard }
-        let screens = AppScreens(services: w.services,
+        let screens = AppScreens(services: w.services, dashboard: DashboardModel(services: w.services, tokens: OwnedTokens(nil)),
                                  pkcs12: FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
                                  holding: nil, cleaner: BundleFileCleaner(inboxDirectories: []))
         let start = try XCTUnwrap(screens.wizard.page.button(.start))

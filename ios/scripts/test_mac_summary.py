@@ -795,6 +795,11 @@ case "$*" in
 "simctl list runtimes") echo "iOS 18.2 (18.2 - 22C150) - com.apple.iOS-18-2" ;;
 "simctl list devices available") printf '%s\\n' "-- iOS 18.2 --" \\
     "    iPhone 16 ({SIM}) (Shutdown)" ;;
+"simctl ui {SIM} appearance") echo dark ;;
+"simctl ui {SIM} content_size") echo small ;;
+"simctl spawn {SIM} launchctl list") echo "1 0 UIKitApplication:org.crackedoura.ring[1]" ;;
+"simctl ui"* | "simctl launch"* | "simctl io"*) echo "$*" >>"$STUB_LOG"
+    case "$*" in *"${{STUB_NO_SHOT:-never}}"*) exit 1 ;; esac ;;
 esac
 """,
     "xcodebuild": r"""#!/bin/sh
@@ -812,7 +817,9 @@ case "$*" in
     printf '%s\n' "Build settings for action build and target OuraRing:" \
         "    CONFIGURATION = $config" "    DEVELOPMENT_TEAM = ${STUB_TEAM:-}" \
         "    PRODUCT_BUNDLE_IDENTIFIER = ${STUB_BUNDLE:-org.crackedoura.ring}" ;;
-*"scripted fakes"*) mkdir -p "$STUB_APP" ;;
+*"scripted fakes"*) mkdir -p "$STUB_APP" &&
+    echo '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.crackedoura.ring</string></dict></plist>' \
+        >"$STUB_APP/Info.plist" ;;
 *"J test"*"generic/platform=iOS -allowProvisioningUpdates"*)
     echo "error: No profiles for '${STUB_BUNDLE:-}.jtest' were found (team ${STUB_TEAM:-})"
     exit 65 ;;
@@ -986,6 +993,29 @@ class MacCheckRunTests(unittest.TestCase):
             f"-configuration Debug -destination platform=iOS Simulator,id={SIM} test\n",
             calls,
         )
+
+    def test_the_screenshots_and_the_simulator_left_as_it_was(self):
+        for broken in ("", "sim-large.png"):
+            stub = {"STUB_NO_SHOT": broken} if broken else {}
+            run, steps, summary, calls = self.run_check(
+                "--sim-run", STUB_SIM="1", MAC_CHECK_SETTLE="0", **stub
+            )
+            self.assertEqual(steps["sim-run"][0], "1" if broken else "0", run.stdout)
+            shots = re.findall(r"screenshot \S*/sim-([\w-]+)\.png", calls)
+            self.assertEqual(len(set(shots)), 17)  # a broken one stops no other
+            played = re.findall(r"-scriptedFakes -scriptedScreen ([\w-]+)", calls)
+            self.assertEqual(shots[:12], played[:12])
+            self.assertEqual(
+                shots[12:], ["dark", "dark-tiles", "large", "large-tiles", "launch"]
+            )
+            ui = [ln for ln in calls.splitlines() if ln.startswith("simctl ui")]
+            self.assertTrue(ui[-2].endswith(" appearance dark"), ui)
+            self.assertTrue(ui[-1].endswith(" content_size small"), ui)
+            if broken:
+                self.assertIn("8 s after the launch, for: large (stderr", summary)
+            else:
+                self.assertIn("yes, 8 s after each of 17 launches", summary)
+                self.assertIn("screenshots: kept on the Mac only", summary)
 
     def test_the_settings_step_fails_when_debug_fails(self):
         run, steps, _, _ = self.run_check(STUB_DEBUG_FAILS="1")

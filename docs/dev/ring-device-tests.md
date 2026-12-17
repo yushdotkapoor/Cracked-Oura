@@ -242,7 +242,7 @@ imports is the app's real one; don't repeat those steps afterwards.
    `scp` into `~/oura-bundle`, AirDrop it from the Mac (Wi-Fi and Bluetooth on: AirDrop needs both)
    and open it on the iPhone with **Ring Sync**.
 4. Now turn **Wi-Fi off** on the iPhone (Settings > Wi-Fi), so that the import goes over mobile data.
-   On the Server tab, type the password (read it on the server; never copy the password file to the
+   On the Server screen, type the password (read it on the server; never copy the password file to the
    Mac), tap **Import** and confirm the host when asked. The import then calls
    `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless that
    call answers 200.

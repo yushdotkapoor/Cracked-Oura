@@ -548,8 +548,9 @@ Capabilities shows your team and bundle id; do not change them there.
 If iOS says "Untrusted Developer", go to Settings > General > VPN & Device Management on the iPhone,
 open your developer app entry and tap **Trust**. Then press Run again.
 
-**Success:** **Ring Sync** opens. Its Status tab says "No server is set up on this phone. Import a
-pairing bundle on the Server screen."
+**Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
+screen)." Its Status tab says "No server is set up on this phone. Import a pairing bundle on the Server
+screen." That comes in step 5; **Server** is at the top right of Status.
 
 - This is the app's first install: from here on its team and bundle id stay as they are, and every
   build goes over this app. If Xcode ever offers to delete the app to install, refuse.
@@ -666,8 +667,8 @@ AirDrop needs Wi-Fi and Bluetooth on, on both devices. In the Finder window, Con
 ### 5.6 iPhone: import the bundle, over mobile data
 
 1. On the iPhone, open the file with **Ring Sync** (from the AirDrop prompt or the Share sheet). Files'
-   preview has no import. The app opens on its **Server** tab, where the passphrase field and the
-   **Import** button are.
+   preview has no import. The app opens on its **Server** screen (Status > Server), where the passphrase
+   field and the **Import** button are.
 2. Turn **Wi-Fi off** (Settings > Wi-Fi), so that the import goes over mobile data. That proves the
    phone reaches your server from outside your home, as it must every day.
 3. Read the password on the server, in the terminal of 5.2, and type it on the phone:
@@ -1281,7 +1282,7 @@ read -r -p 'Phone name: ' PHONE
 backend/venv/bin/python -m backend.src.cli ring grant-dashboard "$PHONE"
 ```
 
-On the iPhone, within 10 minutes: open **Today**, tap **Get access** and type the code. Then Face ID once.
+On the iPhone, within 10 minutes: open **Today**, tap **Get access**, type the code and tap **Continue**. Then tap **Unlock with Face ID**.
 
 **Success:** Today loads. `ring list-devices` then also shows the phone's name with `-dash` at the end: that
 is the dashboard access.
