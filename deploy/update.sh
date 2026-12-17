@@ -31,7 +31,8 @@
 #      update or rollback, so a run killed from here on leaves it), restarts the service, waits for
 #      /api/health, checks that the unit is active, scans the unit's journal from the moment the restart
 #      returned for ERROR, Traceback, "Could not" and "Cannot add", and runs the ring_decode_state schema query
-#      (four lines, each with |1|: its four columns are NOT NULL);
+#      (four lines, each with |1|: its four columns are NOT NULL). When /api/health never answers, the same
+#      journal lines are printed with the failure;
 #   7. on a failure after the pull: stops the service if it was restarted, then reads the schema version. If it
 #      differs from the version before the restart or from the one the deployed commit ran on, or cannot be
 #      read (a migration ran or may have run), or no way back is known, it does NOT go back: it stops (exit 3),
@@ -337,6 +338,14 @@ disarm() {
     ARMED=""
 }
 
+# The unit's journal lines since $1 (epoch seconds) that say something went wrong, at most 5. Returns 1 when the
+# journal cannot be read.
+journal_errors() {
+    local lines
+    lines=$(journalctl --user -u "$UNIT" --since "@$1" --no-pager -o cat 2>>"$LOG") || return 1
+    printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5 || true
+}
+
 # Restarts the unit and runs the checks of docs/setup.md section 7.1. Sets WHY on failure.
 check_service() {
     local since deadline found lines
@@ -352,6 +361,8 @@ check_service() {
     until curl -fsS --max-time 2 "$HEALTH_URL" >>"$LOG" 2>&1; do
         if ((SECONDS >= deadline)); then
             WHY="$HEALTH_URL did not answer within ${HEALTH_WAIT_S}s"
+            found=$(journal_errors "$since") || found=""
+            [ -z "$found" ] || WHY+="; its journal since the restart has these lines:"$'\n'"$found"
             return 1
         fi
         sleep 0.5
@@ -360,11 +371,10 @@ check_service() {
         WHY="$UNIT is not active after the restart"
         return 1
     }
-    lines=$(journalctl --user -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || {
+    found=$(journal_errors "$since") || {
         WHY="its journal could not be read (journalctl --user -u $UNIT)"
         return 1
     }
-    found=$(printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5) || true
     if [ -n "$found" ]; then
         WHY="its journal since the restart has these lines:"$'\n'"$found"
         return 1

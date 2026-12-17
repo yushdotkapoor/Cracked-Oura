@@ -63,6 +63,7 @@ def flush():
             journal(time.time(), line)
 '''
 
+# A commit's behaviour "journal:<lines>" logs these lines and is healthy; "journal-down:<lines>" logs them and is not.
 # Health values: down; up; up-after:<epoch>; up-inactive (something answers, but the unit is not active).
 FAKE_SYSTEMCTL = r'''#!{python}
 import json, os, sqlite3, subprocess, sys, time
@@ -134,8 +135,8 @@ if verb == "restart":
     # The new process logs after restart returned: its lines are stamped when the journal is next touched.
     with open(state + "/pending", "a") as f:
         f.write("[INFO] API: Schema v1 (was 1): 0 table(s), 0 column(s), 0 index(es) added.\n")
-        if behaviour.startswith("journal:"):
-            f.write(behaviour[len("journal:"):] + "\n")
+        if behaviour.startswith(("journal:", "journal-down:")):
+            f.write(behaviour.split(":", 1)[1] + "\n")
     if behaviour == "slow":
         health("up-after:%f" % (time.time() + 2))
     elif behaviour == "inactive":
@@ -598,6 +599,24 @@ def test_health_that_never_answers_rolls_back_to_the_deployed_commit(server):
     assert server.head() == fix and server.branch() == "main"
     assert server.deployed() == fix
     assert f"done: {server.old[:7]} → {fix[:7]}" in again.stdout
+
+
+def test_a_server_that_does_not_start_says_why_in_the_printed_reason(server):
+    """A denied ALTER: the server stops at every start (database.init_db), so only its journal has the reason."""
+    alter = "[WARNING] Migrations: Could not add column ring_device.clean_before_ms: DatabaseError"
+    start = ["[INFO] API: starting", alter, "[ERROR] Database: Failed to initialize database: the database update "
+             "did not finish", "ERROR:    Traceback (most recent call last):",
+             "ERROR:    Application startup failed. Exiting."]
+    server.commit("journal-down:" + "\n".join(start * 2), "cannot add the column")  # systemd has tried it twice
+    result = server.run(wait_s=2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    lines = result.stderr.splitlines()
+    (at,) = (i for i, line in enumerate(lines) if "did not answer within 2s" in line)
+    assert lines[at + 1:at + 6] == start[1:] + [alter]  # five lines at most, the first ones since the restart
+    assert "Failed to initialize" not in lines[at + 6] and "Could not reach the ring" not in result.stderr
+    assert "ROLLED BACK" in result.stderr
+    assert server.head() == server.old and server.deployed() == server.old
+    assert not server.marker.exists()
 
 
 @pytest.mark.parametrize("line", [
