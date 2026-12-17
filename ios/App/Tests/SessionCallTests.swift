@@ -192,7 +192,9 @@ final class SessionCallTests: XCTestCase {
                      "if !limited.takes(data, of: dataTask.taskIdentifier) { dataTask.cancel() }",
                      "limited.ended(task.taskIdentifier, error: error)", "&& Self.dataSelectors.allSatisfy { responds(to: NSSelectorFromString($0)) }",
                      "@objc(URLSession:dataTask:didReceiveResponse:completionHandler:)", "@objc(URLSession:dataTask:didReceiveData:)",
-                     "@objc(URLSession:task:didCompleteWithError:)"] {
+                     "@objc(URLSession:task:didCompleteWithError:)",
+                     // No redirect is followed.
+                     "newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {\n        completionHandler(nil)\n    }"] {
             XCTAssertTrue(source.contains(line), line)
         }
     }
