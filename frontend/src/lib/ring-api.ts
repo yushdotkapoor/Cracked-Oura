@@ -131,6 +131,16 @@ export interface ImportRetryStatus {
     retryable_age_s?: number | null;
 }
 
+/** The sync log a phone sent last (amendment 31). The phone wrote every line of `tail`: data, never markup. */
+export interface SyncLogStatus {
+    /** The phone's name, or its id when the server does not know the name. */
+    device: string;
+    received_at_ms: number;
+    bytes: number;
+    /** The last lines, at most 50. */
+    tail: string[];
+}
+
 export interface RingStatus {
     contract: number;
     role: 'live' | 'scratch';
@@ -144,6 +154,8 @@ export interface RingStatus {
     devices?: RingUploadDevice[] | null;
     /** Kept copies of failed Oura imports. Absent on servers without that package; null: no line (Z D-1). */
     import_retry?: ImportRetryStatus | null;
+    /** Sent to the callers that get `devices`. Null: no log, or it cannot be read. Absent on older servers. */
+    sync_log?: SyncLogStatus | null;
 }
 
 // -----------------------------------------------------------------------------
@@ -219,6 +231,8 @@ export interface RingCardModel {
     backupFact: RingFact;
     /** Phones allowed to upload, by name; null when the caller is not shown them. */
     devices: RingFact | null;
+    /** The phone's sync log, with its last lines; null when there is none to show. Shown even when there is no ring. */
+    syncLog: { fact: RingFact; tail: string[] } | null;
 }
 
 /** The device line's value when the server cannot read its device list. */
@@ -587,6 +601,22 @@ function importRetryNotices(status: ImportRetryStatus | null | undefined): RingN
     return [];
 }
 
+/** Null without a log, and for anything that does not say when it was received. */
+function describeSyncLog(status: SyncLogStatus | null | undefined, nowMs: number): RingCardModel['syncLog'] {
+    const log = fields(status);
+    const received = instantWithAge(log.received_at_ms, nowMs);
+    if (received === null) return null;
+    return {
+        fact: {
+            id: 'sync-log',
+            label: 'Sync log',
+            value: received,
+            detail: `From ${text(log.device) ?? 'an unnamed device'}, ${plural(count(log.bytes), 'byte')}`,
+        },
+        tail: Array.isArray(log.tail) ? log.tail.filter(line => typeof line === 'string') : [],
+    };
+}
+
 /**
  * Turns a status response into the facts and warnings the card draws. `nowMs` defaults to the
  * server's own clock from the response, so ages do not depend on the viewer's clock.
@@ -635,6 +665,7 @@ export function describeRingStatus(status: RingStatus, nowMs?: number): RingCard
         backupNotices,
         backupFact,
         devices,
+        syncLog: describeSyncLog(status.sync_log, now),
     };
 }
 

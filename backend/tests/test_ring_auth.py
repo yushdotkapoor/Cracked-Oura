@@ -43,6 +43,9 @@ DEVICE_ONLY = [
     # The dashboard-token request (amendment 30).
     ("POST", "/api/ring/v1/dashboard-token"),
     ("POST", "/api/ring/v1/dashboard-token/"),
+    # The sync log (amendment 31).
+    ("POST", "/api/ring/v1/diagnostics"),
+    ("POST", "/api/ring/v1/diagnostics/"),
 ]
 SHARED = [("GET", "/api/ring/v1/status"), ("GET", "/api/ring/v1/rings/ABC123")]
 NOT_RING = ["/api/day/latest", "/api/schema", "/api/health", "/api/auth/status", "/api/ring/v1", "/api/ring/v2/status",
