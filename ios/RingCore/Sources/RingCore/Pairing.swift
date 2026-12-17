@@ -945,7 +945,7 @@ public final class PairingFlow: @unchecked Sendable {
             switch try await exchange(command, serial, at: .r7, timeoutMs: Self.readOnlyProbeTimeoutMs, accept: { $0.tag == 0x2f }) {
             case .frame(let reply):
                 log.note("pairing", "R7 read-only probe: reply of \(reply.payload.count) bytes")
-                if command == .featureStatus(feature: 0x05) { log.note("pairing", "R7 bundling probe reply: \(Self.labelledBytes(reply))") }
+                if command == .featureStatus(feature: 0x05) { log.note("pairing", "R7 bundling probe reply: \(Self.bundlingReplyText(reply))") }
             case .timeout: log.note("pairing", "R7 read-only probe: no reply")
             case .lost: throw stop(.r7, "The link to the ring was lost. " + Self.resetNotPairedText)
             }
@@ -1276,7 +1276,7 @@ public final class PairingFlow: @unchecked Sendable {
         let refused = lock.withLock { fetchRefused.remove(serial) != nil }
         switch try await exchange(.featureStatus(feature: 0x05), serial, at: .r13, accept: Self.replyTagged(0x21)) {
         case .frame(let frame):
-            log.note("pairing", "R13 bundling probe reply: \(Self.labelledBytes(frame))")
+            log.note("pairing", "R13 bundling probe reply: \(Self.bundlingReplyText(frame))")
             try latchOnRefusal(frame, serial, at: .r13)
             if Self.bundlingShowsOff(frame) || refused { try await offerBundling(serial, lostText: lostText, fetchRefused: refused) }
         case .timeout:
@@ -2037,13 +2037,14 @@ public final class PairingFlow: @unchecked Sendable {
         return frame.tag == 0x2f && p.count >= 5 && p[0] == 0x21 && p[1] == 0x05 && p[2] == 0 && p[3] == 0 && p[4] == 0
     }
 
-    /// [M 5] Every byte of a frame, each after its own label (`byte2=21`): how R7 and R13 log the bundling
-    /// probe's reply, so that the log of reset day records its layout. A feature status is no secret, and the
-    /// labels keep the app's log scrubber, which takes linked runs of hex groups for raw bytes, off it. A frame
-    /// `redacted` hides is logged as it says (G2; audit security-1).
-    static func labelledBytes(_ frame: Frame) -> String {
-        let bytes = frame.encoded()
-        return redacted(bytes) ?? bytes.enumerated().map { "byte\($0.offset)=\(hexByte($0.element))" }.joined(separator: " ")
+    /// [M 5] How R7 and R13 log the bundling probe's reply, so that the log of reset day records it: the fields this
+    /// app knows and the length. Of any other frame only the length: R7 takes any `2f` frame as the reply, and what
+    /// such a one holds is not known to be a feature status (audit m3; G2).
+    static func bundlingReplyText(_ frame: Frame) -> String {
+        let p = frame.payload, size = "\(p.count) bytes"
+        if frame.tag == 0x2f, p.count == 2, p[0] == 0x2f { return "refused, code \(hexByte(p[1]))" }
+        guard frame.tag == 0x2f, p.count >= 5, p[0] == 0x21, p[1] == 0x05 else { return "not recognised, " + size }
+        return "mode \(hexByte(p[2])), status \(hexByte(p[3])), state \(hexByte(p[4])), " + size
     }
 
     /// Evidence A or B for a probe class (a1 G1-1); nil when the class is no evidence of a reset.

@@ -1429,10 +1429,11 @@ final class OSLogTests: XCTestCase {
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
                      "not_found", "unknown code", "-"]
         let bytes = (0 ... 255).map { String(format: "%02x", $0) }
-        // R7 and R13 log the bundling probe's reply with each byte after its label (Pairing.swift `labelledBytes`;
-        // RingCore's PairingFlowTests pins that form): replies of 4 to 40 bytes, every byte value in every place.
-        let labelled = [4, 8, 12, 40].flatMap { n in
-            (0 ... 255).map { b in (0 ..< n).map { "byte\($0)=\(bytes[($0 * 37 + b) % 256])" }.joined(separator: " ") }
+        // R7 and R13 log the bundling probe's reply (Pairing.swift `bundlingReplyText`; RingCore's PairingWarningTests
+        // pins these forms): every byte value in every field.
+        let bundling = bytes.indices.flatMap { b in
+            ["mode \(bytes[b]), status \(bytes[(b * 37 + 5) % 256]), state \(bytes[255 - b]), \(b % 250 + 5) bytes",
+             "refused, code \(bytes[b])", "not recognised, \(b) bytes"]
         }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
         let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + (1 ... 9).map { "ra\($0)" } + ["syncWait"]
@@ -1469,7 +1470,7 @@ final class OSLogTests: XCTestCase {
             "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
             "Self.hexByte(p[1])": bytes,
             "Self.maxBytes": ["524288"],
-            "Self.labelledBytes(reply)": labelled, "Self.labelledBytes(frame)": labelled,
+            "Self.bundlingReplyText(reply)": bundling, "Self.bundlingReplyText(frame)": bundling,
             #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
             #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
                 + counts.map { "a 25 reply of \($0) bytes, no other status" },
