@@ -412,19 +412,11 @@ def _cmd_ring_list_devices(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _active_dashboards() -> set:
-    return {d["name"] for d in ring_devices.list_devices()
-            if d["scope"] == ring_devices.DASHBOARD_SCOPE and not d["revoked"]}
-
-
 def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
     if _refuse_root("revoke-device"):
         return 1
-    dash = args.name + ring_devices.DASHBOARD_SUFFIX
     try:
-        before = _active_dashboards()
-        revoked = ring_devices.revoke_device(args.name)
-        dash_revoked = dash in before - _active_dashboards()
+        revoked, dash_revoked = ring_devices.revoke_with_dashboard(args.name)
     except ring_devices.DeviceError as e:
         return _error(str(e))
     except OSError as e:
@@ -434,7 +426,7 @@ def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
         return EXIT_NO_SUCH_DEVICE
     print(f"Device {args.name} is revoked: its token is no longer accepted.")
     if dash_revoked:
-        print(f"Its dashboard token {dash} is revoked too.")
+        print(f"Its dashboard token {args.name}{ring_devices.DASHBOARD_SUFFIX} is revoked too.")
     return 0
 
 

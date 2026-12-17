@@ -592,33 +592,40 @@ def list_devices() -> List[Dict[str, Any]]:
 
 
 def revoke_device(name: str) -> bool:
+    """`revoke_with_dashboard` for a caller that does not need to tell of the dashboard token."""
+    return revoke_with_dashboard(name)[0]
+
+
+def revoke_with_dashboard(name: str) -> Tuple[bool, bool]:
     """
-    Revokes the device with this name: True when it is revoked (also when it already was; the first
-    revocation time is kept), False when no device has that name. The entry stays in the file. Its
-    dashboard token `<name>-dash` is revoked with it, but only an entry whose scope is "dashboard".
+    Revokes the device with this name: (revoked, its dashboard token was live and is revoked now).
+
+    `revoked` is True when it is revoked (also when it already was; the first revocation time is kept),
+    False when no device has that name. The entry stays in the file. Its dashboard token `<name>-dash` is
+    revoked with it, but only an entry whose scope is "dashboard".
 
     An open dashboard grant is withdrawn too, whether the device or its `-dash` name is given; True then also
     when there is no `-dash` entry yet.
     """
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
-        return False
+        return False, False
 
-    def apply(data: Dict[str, Any]) -> Tuple[bool, bool]:
+    def apply(data: Dict[str, Any]) -> Tuple[Tuple[bool, bool], bool]:
         entries = list(data["devices"].values())
         holders = [e for e in entries if GRANT_KEY in e and name in (e["name"], e["name"] + DASHBOARD_SUFFIX)]
         for holder in holders:
             del holder[GRANT_KEY]
         entry = next((e for e in entries if e.get("name") == name), None)
         if entry is None:
-            return bool(holders), bool(holders)
-        dash = next((e for e in entries if e.get("name") == name + DASHBOARD_SUFFIX), None)
-        targets = [entry] + ([dash] if dash is not None and dash.get("scope") == DASHBOARD_SCOPE else [])
+            return (bool(holders), False), bool(holders)
+        dash = [e for e in entries if e.get("name") == name + DASHBOARD_SUFFIX and e.get("scope") == DASHBOARD_SCOPE]
+        dash_live = any(e.get("revoked_at") is None for e in dash)
         now, changed = _utc_now_iso(), bool(holders)
-        for target in targets:
+        for target in [entry] + dash:
             if target.get("revoked_at") is None:
                 target["revoked_at"] = now
                 changed = True
-        return True, changed
+        return (True, dash_live), changed
 
     return _mutate(apply)
 
