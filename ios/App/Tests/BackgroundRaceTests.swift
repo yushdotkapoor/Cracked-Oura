@@ -80,6 +80,29 @@ final class BackgroundRaceTests: XCTestCase {
         w.gate.endSession(serial: "BUSY")
     }
 
+    /// The same for the delayed connect: the wait begins while it is being armed (review F7, M5).
+    func testPairingWaitCannotBeginWhileTheDelayedConnectIsArmed() async throws {
+        let w = try BackgroundWorld()
+        try w.addRing("RINGA", nextAttemptMs: BackgroundWorld.start + BackgroundWorld.hour)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        w.links.onArm = {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(w.gate.beginSession(serial: "BUSY", fromPairing: false), .started)
+        let arm = Task.detached { [coordinator = w.coordinator!] in coordinator.start() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        let wizard = Task { await w.gate.enterPairing() }
+        await waitUntil("the gate to wait") { w.gate.pairingWaits }
+        resume.signal()
+        await arm.value
+        XCTAssertEqual(w.links.events, ["arm RINGA in 3600 s", "cancel RINGA"])
+        XCTAssertEqual(w.counters.armed, 0)
+        wizard.cancel()
+        _ = await wizard.value
+        w.gate.endSession(serial: "BUSY")
+    }
+
     /// The same, when the wizard enters (the gate is free) in that window: its observer's cancel runs after
     /// the arming, and nothing stays pending once `enterPairing()` has returned.
     func testPairingEntryBetweenCheckAndArmLeavesNothingPending() async throws {
@@ -110,7 +133,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
@@ -139,12 +162,12 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
         links.cancel(serial: "RINGA")
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         XCTAssertEqual(links.pending, ["RINGA"])
         await waitUntil("the re-arm to wait for the old pending connect to end") {
             transport.waitingForPendingConnects == 1
@@ -261,7 +284,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: RecordingLog(), clock: clock)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the pending connect to start") { driver.starts.count == 1 }
         let owner = Task { try await transport.connect() }
         do {
@@ -281,7 +304,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log, clock: clock)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)

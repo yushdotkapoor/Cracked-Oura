@@ -1506,7 +1506,7 @@ final class OSLogTests: XCTestCase {
             "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
                                                 .resumeSync, .retryRejected].map(\.name),
             // PKG-7's device check A3: Unix ms, ms since the phone's boot, the head of the boot's UUID.
-            "clock.nowMs()": ["0", "1800000000000"], "mono.ms": ["1", "259200000", "31536000000"],
+            "clock.nowMs()": ["0", "1800000000000"], "(afterMs + 999) / 1000": ["0", "60", "300", "10800"], "waitS": ["0", "1", "60", "10800"], "mono.ms": ["1", "259200000", "31536000000"],
             "mono.bootId.prefix(4)": ["0123", "0A1B", "FFFF"],
             "WizardModel.swift: Self.describe(outcome)": ["finished", "latched"] + steps.map { "stopped at \($0)" },
             // The dashboard: a facade answer's status and size.

@@ -162,7 +162,7 @@ final class UIScriptedPartsTests: XCTestCase {
         let driver = ScriptedRingDriver(ring: ring, run: { body in executor.start { await body(); returned.set() } })
         let events = CallList()
         driver.setHandler { attempt, event in events.add("\(attempt) \(event)") }
-        driver.start(attempt: 1, peripheralId: nil)
+        driver.start(attempt: 1, peripheralId: nil, afterMs: 0)
         executor.runUntilIdle()
         XCTAssertFalse(ring.connected, "the connect is pending")
         XCTAssertFalse(returned.isSet)
@@ -184,10 +184,10 @@ final class UIScriptedPartsTests: XCTestCase {
         let driver = ScriptedRingDriver(ring: ring, run: { body in executor.start { await body() } })
         let events = CallList()
         driver.setHandler { attempt, event in events.add("\(attempt) \(event)") }
-        driver.start(attempt: 1, peripheralId: nil)
+        driver.start(attempt: 1, peripheralId: nil, afterMs: 0)
         executor.runUntilIdle()
         driver.cancel()
-        driver.start(attempt: 2, peripheralId: nil)
+        driver.start(attempt: 2, peripheralId: nil, afterMs: 0)
         executor.runUntilIdle()
         let deadline = clock.nowMs() + 10 * ring.connectMs
         while clock.advance(upTo: deadline) { executor.runUntilIdle() }

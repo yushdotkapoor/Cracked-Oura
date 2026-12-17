@@ -242,7 +242,7 @@ final class UIRoutedTransportTests: XCTestCase {
         let w = try World(answersStart: false)
         let (links, routed) = routedOnly(w)
         try await scan(w, routed)
-        links.arm(serial: Self.serial, peripheralId: Self.id)
+        links.arm(serial: Self.serial, peripheralId: Self.id, afterMs: 0)
         await waitUntil("the background's connect starts") { w.driver.starts.count == 2 }
         w.driver.emit(.ready(peripheralId: Self.id))
         await waitUntil("the background's connect is up") { links.connected.contains(Self.serial) }
@@ -267,7 +267,7 @@ final class UIRoutedTransportTests: XCTestCase {
         try await connect.value
         let linked = links.transport(serial: Self.serial, peripheralId: Self.id)
         XCTAssertEqual(linked.current, .taken)
-        links.arm(serial: Self.serial, peripheralId: Self.id)
+        links.arm(serial: Self.serial, peripheralId: Self.id, afterMs: 0)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(w.driver.starts.count, 2, "no second connection")
         XCTAssertTrue(links.pending.isEmpty)

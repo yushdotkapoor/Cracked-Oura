@@ -33,13 +33,12 @@ final class BackgroundLinksTests: XCTestCase {
         let coordinator: BackgroundCoordinator
     }
 
-    private func setUp(rings: [String: String], due: Bool = true) throws -> Setup {
+    private func setUp(rings: [String: String], due: Bool = true, driver: FakeDriver = FakeDriver()) throws -> Setup {
         let w = try W()
         for (serial, peripheral) in rings {
             try w.addRing(serial, nextAttemptMs: due ? 0 : W.start + W.hour)
             try w.store.update { $0.rings[serial]?.peripheralId = peripheral }
         }
-        let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)
         let session = TakingSession(links: links)
         let coordinator = BackgroundCoordinator(state: w.store, gate: w.gate, links: links, clock: w.clock, log: w.log,
@@ -62,6 +61,75 @@ final class BackgroundLinksTests: XCTestCase {
         XCTAssertEqual(s.links.pending, [])
         XCTAssertEqual(s.links.connected, [])
         XCTAssertGreaterThanOrEqual(s.driver.cancels, 1, "the session's disconnect reached the driver")
+    }
+
+    /// The next sync's connect reaches the driver with its delay, once the session's own disconnect is done.
+    func testAfterASessionTheDriverHoldsADelayedConnect() async throws {
+        let s = try setUp(rings: ["RINGA": Self.ringA], due: false)
+        s.coordinator.start()
+        await waitUntil("the delayed connect to start") { s.driver.starts.count == 1 }
+        XCTAssertEqual(s.driver.starts[0].afterMs, W.hour)
+        XCTAssertEqual(s.links.delayed, ["RINGA"])
+        s.world.clock.set(W.start + W.hour)
+        s.driver.emit(.ready(peripheralId: Self.ringA))
+        await waitUntil("the session to end") { s.coordinator.debugCounters.sessionsOk == 1 }
+        XCTAssertEqual(s.links.delayed, [])
+        await s.coordinator.idle()
+    }
+
+    /// Review F1 (P1): iOS does not know the stored identifier, so every connect fails at once, its delay not waited
+    /// for. The failed one steps the back-off and arms the next; that one is
+    /// tried once more, and then nothing is armed.
+    func testAnUnknownIdentifierDoesNotArmInALoop() async throws {
+        let s = try setUp(rings: ["RINGA": Self.ringA], driver: FakeDriver(failsStart: .unknownPeripheral))
+        s.coordinator.start()
+        await waitUntil("three failures") { s.coordinator.debugCounters.failedConnects >= 3 }
+        let more = await soon(within: 0.3) { s.driver.starts.count > 3 }
+        XCTAssertFalse(more, "\(s.driver.starts.count) starts")
+        XCTAssertEqual(try s.world.ring("RINGA").retryStep, 1)
+        XCTAssertEqual(s.world.timers.count, 3, "the app's timer tries again, if it still runs")
+    }
+
+    /// Review F5 (P6): Bluetooth goes off and comes on while the coordinator still counts the old connect as pending, so
+    /// the arming moment finds nothing to arm. The connect is armed again once its end is seen.
+    func testBluetoothOffAndOnAtOnceLeavesTheNextConnectArmed() async throws {
+        for onFirst in [true, false] {
+            for n in 1 ... 100 {
+                let s = try setUp(rings: ["RINGA": Self.ringA], due: false)
+                s.coordinator.start()
+                await waitUntil("the delayed connect to start") { s.driver.starts.count == 1 }
+                // "On" seen before the end of the old connect is how a lost race looks: made certain here.
+                if onFirst { s.driver.emit(.poweredOn, attempt: 0) }
+                s.driver.emit(.failed(.bluetoothUnavailable))
+                if !onFirst { s.driver.emit(.poweredOn, attempt: 0) }
+                let again = await soon(within: 5) { s.driver.starts.count == 2 }
+                XCTAssertTrue(again, "on first: \(onFirst), try \(n): nothing armed")
+                XCTAssertEqual(s.links.delayed, ["RINGA"])
+                guard again else { return }
+            }
+        }
+    }
+
+    /// While Bluetooth stays off nothing is armed, however the connect ended.
+    func testBluetoothOffArmsNothing() async throws {
+        let s = try setUp(rings: ["RINGA": Self.ringA], due: false)
+        s.coordinator.start()
+        await waitUntil("the delayed connect to start") { s.driver.starts.count == 1 }
+        s.driver.emit(.failed(.bluetoothUnavailable))
+        await waitUntil("its end") { s.links.delayed.isEmpty }
+        var more = await soon(within: 0.1) { s.driver.starts.count > 1 }
+        XCTAssertFalse(more)
+
+        // Off again after an "on" that was passed over: armed once for that "on", not again and again.
+        s.coordinator.recheckArming()
+        await waitUntil("the second") { s.driver.starts.count == 2 }
+        s.driver.emit(.poweredOn, attempt: 0)
+        s.driver.emit(.failed(.bluetoothUnavailable))
+        await waitUntil("the third") { s.driver.starts.count == 3 }
+        s.driver.emit(.failed(.bluetoothUnavailable))
+        await waitUntil("its end") { s.links.delayed.isEmpty }
+        more = await soon(within: 0.1) { s.driver.starts.count > 3 }
+        XCTAssertFalse(more)
     }
 
     func testCancellingAPendingConnectEndsThatAttemptAndIsNoFailure() async throws {
@@ -113,14 +181,14 @@ final class BackgroundLinksTests: XCTestCase {
         let w = try W()
         let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)   // nobody to report to
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the driver to start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
         links.cancel(serial: "RINGA")
         XCTAssertEqual(links.connected, [])
         XCTAssertEqual(driver.cancels, 1, "dropped before cancel returned")
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("a second attempt") { driver.starts.count == 2 }
         XCTAssertEqual(driver.cancels, 1)
         XCTAssertEqual(links.pending, ["RINGA"])
@@ -133,7 +201,7 @@ final class BackgroundLinksTests: XCTestCase {
         let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)
         let transport = links.transport(serial: "RINGA", peripheralId: Self.ringA)
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the driver to start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
@@ -166,7 +234,7 @@ final class BackgroundLinksTests: XCTestCase {
         XCTAssertEqual(links.connected, [], "gone at once")
         _ = try await awaitedValue(of: reader)
 
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the next attempt") { driver.starts.count == 2 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the next link to be up") { links.connected == ["RINGA"] }
@@ -254,10 +322,20 @@ final class BackgroundLinksTests: XCTestCase {
             state.outbox.append(OutboxEntry(batchId: id, serial: "RINGA", file: id + ".orb", attempts: 0, nextTryMs: 0,
                                             fetchedAtMs: 0, ownClockRecords: 0, tzAtMs: []))
         }
-        let outbox = StateOutbox(state: services.state, files: w.files)
+        let outbox = services.uploader.outbox
         let entry = try XCTUnwrap(outbox.uploadable(nowMs: 0).first)
         XCTAssertEqual(try outbox.batchBody(entry), [1, 2, 3])
         try w.files.remove(services.state.path(of: entry))
         XCTAssertNil(try outbox.batchBody(entry), "a missing file is nil, not an error")
+
+        // Review F6: an upload that makes room in a full outbox is an arming moment, whoever started it.
+        try services.state.update {
+            $0.rings["RINGA"]?.nextAttemptMs = W.start + W.hour
+            $0.drainPause = Pause(reason: StateStore.pauseOutboxFull, atMs: 1)
+        }
+        services.coordinator.start()
+        XCTAssertEqual(services.links.delayed, [])
+        _ = try outbox.recordUploadResult(batchId: id, action: .done, newCount: nil, nowMs: w.now)
+        XCTAssertEqual(services.links.delayed, ["RINGA"])
     }
 }

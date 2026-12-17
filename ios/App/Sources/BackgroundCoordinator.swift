@@ -6,11 +6,18 @@
 //
 // The rules, all run on one serial executor (T rule 10: here one lock, so that each rule's test and its
 // action are one step):
-// - Arming (rule 3). A pending connect for a ring is armed only at an arming moment (launch, foreground,
-//   the background refresh task, Bluetooth powered on, the gate cleared, a withdrawn wait, and once at
+// - The next sync (fix of device run 1: no background sync in the 8 hours after it). A suspended app has no timers and may
+//   get no refresh task for days, so while no ring is due and nothing runs, the ring with the earliest
+//   `next_attempt_ms` has a delayed connect: iOS starts it then, and its connection wakes the app. It is armed
+//   at the arming moments below and after each session or failed connect (`armNext`), so that a ring or an iOS that
+//   misbehaves costs a bounded number of connects: not after a skipped session, and only once more for each
+//   `next_attempt_ms` after a connect that came or failed before its time.
+// - Arming (rule 3). Any other pending connect for a ring is armed only at an arming moment (launch, foreground,
+//   the background refresh task, Bluetooth powered on, the gate cleared, a withdrawn wait, an upload that ends the
+//   drain pause of a full outbox, and once at
 //   `next_attempt_ms` after a session or a failed connect while the app still runs), and only when the gate
 //   is clear, no `enterPairing()` waits, `Schedule.due` is true and no session of that ring runs or is
-//   being started. `didConnect` and `didFailToConnect` never arm.
+//   being started. `didConnect` and `didFailToConnect` never arm one.
 // - `didConnect`: one session (`runSession`, not `fromPairing`), then `retryPending`, then an upload pass for
 //   what the session sealed, inside one background task (design-app-6: a Bluetooth wake's batches reach the
 //   server before the task ends, not at the next wake). A failed connect with no session running steps the
@@ -44,13 +51,15 @@ extension DrainEngine: RingSession {}
 /// pending until the ring is in range; the links then report `didConnect`, or `didFailToConnect` when the
 /// attempt fails. `arm` and `cancel` return at once and never call the coordinator from inside.
 public protocol RingLinks: AnyObject, Sendable {
-    /// Arms a pending connect to the ring.
-    func arm(serial: String, peripheralId: String)
+    /// Arms a pending connect to the ring, which iOS starts after `afterMs`.
+    func arm(serial: String, peripheralId: String, afterMs: UInt64)
     /// Cancels the ring's pending connect, or the connection a pending connect made that no session or
     /// wizard took. A connection a session or the wizard took is theirs; this leaves it.
     func cancel(serial: String)
-    /// The rings with a pending connect now.
+    /// The rings with a pending connect armed for at once.
     var pending: Set<String> { get }
+    /// The rings with a pending connect armed for later (`afterMs` above 0).
+    var delayed: Set<String> { get }
     /// The rings connected now.
     var connected: Set<String> { get }
 }
@@ -58,7 +67,7 @@ public protocol RingLinks: AnyObject, Sendable {
 public final class BackgroundCoordinator: @unchecked Sendable {
     /// What the owner can read on the phone (v3 WP6d: "checked through a debug counter").
     public struct DebugCounters: Equatable, Sendable {
-        /// Pending connects now: 0 after a completed sync, and while the wizard holds or waits for the gate.
+        /// Pending connects now: 1 after a completed sync (the next one, delayed), 0 while the wizard holds the gate.
         public var pendingConnects: Int
         /// Connected rings now: 0 after a skipped session.
         public var connectedPeripherals: Int
@@ -100,6 +109,10 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// background time ran out: each task's session reads only its own (WP-D2 review round 2).
     private var sessionTasks: Set<Int> = []
     private var expiredTasks: Set<Int> = []
+    /// Each ring's latest armed connect: the delay iOS was given, and the monotonic clock then.
+    private var armedLast: [String: (afterMs: UInt64, at: MonoReading?)] = [:]
+    /// The next attempt for which a ring's connect came or failed early and one more was armed: no second one for it.
+    private var rearmedFor: [String: UInt64] = [:]
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
@@ -132,7 +145,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     public var debugCounters: DebugCounters {
         lock.withLock {
             var now = counters
-            now.pendingConnects = links.pending.count
+            now.pendingConnects = links.pending.count + links.delayed.count
             now.connectedPeripherals = links.connected.count
             now.sessionsInFlight = inFlight.values.reduce(0, +)
             return now
@@ -166,24 +179,66 @@ public final class BackgroundCoordinator: @unchecked Sendable {
 
     // MARK: Events of the links
 
+    /// How early a delayed connect may come, though never before half its delay: one that comes at once, as from an
+    /// iOS that ignores the delay, is always early, so connects cannot follow each other without a pause.
+    static let earlyMs: UInt64 = 60_000
+
+    /// Under the lock: whether the ring's connect came, or failed, before the time it was armed for. Measured on the
+    /// monotonic clock, as the phone's time may have been set meanwhile. One armed for now is never early.
+    private func early(_ serial: String, _ ring: RingState) -> Bool {
+        guard let armed = armedLast[serial], armed.afterMs > 0 else { return false }
+        var left = Schedule.waitMs(ring, nowMs: clock.nowMs())
+        if let at = armed.at, let now = clock.monotonic(), now.bootId == at.bootId, now.ms >= at.ms {
+            left = armed.afterMs - min(now.ms - at.ms, armed.afterMs)
+        }
+        return left > min(Self.earlyMs, armed.afterMs / 2)
+    }
+
+    /// Under the lock, after an early connect or failure: one more connect for the same next attempt, as a suspended app
+    /// has nothing else to wake it. After a second early one only the timer and the arming moments try again.
+    private func armOnceMore(_ serial: String, _ ring: RingState) {
+        setTimer(serial)
+        guard rearmedFor[serial] != ring.nextAttemptMs else { return }
+        rearmedFor[serial] = ring.nextAttemptMs
+        armNext()
+    }
+
     /// The system connected a ring that had a pending connect: one session, then `retryPending`.
     public func didConnect(serial: String) {
         lock.withLock {
             counters.connections += 1
+            if inFlight[serial] == nil, !gate.sessionRunning(serial: serial), let ring = (try? state.read())?.rings[serial],
+               early(serial, ring) {
+                links.cancel(serial: serial)
+                log.note("background", "connected before the next attempt: link cancelled")
+                armOnceMore(serial, ring)
+                return
+            }
             inFlight[serial, default: 0] += 1
             nextTask += 1
             let id = nextTask
             sessionTasks.insert(id)   // until its `runSession` returns
             tasks[id] = Task { await self.session(serial, task: id) }
+            log.note("background", "connected: session started")
         }
-        log.note("background", "connected: session started")
     }
 
-    /// A pending connect failed. Counted once (C3-G5): only when no session of that ring runs.
+    /// A pending connect failed. Counted once (C3-G5): only when no session of that ring runs. One that failed before
+    /// its time (a late answer to an earlier cancel, an identifier iOS does not know, a delay it ignored) was no
+    /// attempt and steps no back-off.
     public func didFailToConnect(serial: String) {
         lock.withLock {
             counters.failedConnects += 1
-            guard inFlight[serial] == nil, !gate.sessionRunning(serial: serial) else { return }
+            guard inFlight[serial] == nil, !gate.sessionRunning(serial: serial) else {
+                log.note("background", "connect failed")
+                return
+            }
+            if let ring = (try? state.read())?.rings[serial], early(serial, ring) {
+                log.note("background", "connect failed before the next attempt")
+                armOnceMore(serial, ring)
+                return
+            }
+            log.note("background", "connect failed")
             let now = clock.nowMs()
             do {
                 try state.update { state in
@@ -195,8 +250,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                 log.note("background", "connect failed: back-off not persisted")
             }
             setTimer(serial)
+            armNext()
         }
-        log.note("background", "connect failed")
     }
 
     // MARK: Rules
@@ -238,8 +293,13 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             case .latched, .error: counters.sessionsFailed += 1
             }
             setTimer(serial)
+            // A skipped session moved no next attempt, so it arms none.
+            guard case .skipped = outcome else {
+                armNext()   // while the background task still runs: the app may be suspended right after it
+                return false
+            }
             // Rule 4: a skipped session leaves no link up that no session or wizard owns.
-            guard case .skipped = outcome, inFlight[serial] == nil, !gate.sessionRunning(serial: serial),
+            guard inFlight[serial] == nil, !gate.sessionRunning(serial: serial),
                   gate.pairingSerial != serial else { return false }
             links.cancel(serial: serial)
             return true
@@ -255,7 +315,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private func gateChanged(_ active: Bool) {
         let count: Int = lock.withLock {
             if active {
-                let pending = links.pending.sorted()
+                let pending = links.pending.union(links.delayed).sorted()
                 for serial in pending { links.cancel(serial: serial) }
                 return pending.count
             }
@@ -274,24 +334,53 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             log.note("background", "state unreadable: nothing armed")
             return
         }
-        for serial in state.rings.keys.sorted() { arm(serial, state) }
+        for serial in state.rings.keys.sorted() {
+            // A delayed connect whose time has come, by "Sync now" or because iOS did not start it, is made anew.
+            if Schedule.due(state, serial: serial, nowMs: clock.nowMs()), links.delayed.contains(serial) { links.cancel(serial: serial) }
+            arm(serial, state)
+        }
+        armNext()
+    }
+
+    /// Under the lock: the delayed connect of the ring whose next attempt is the earliest still to come. Only while
+    /// nothing else is armed, connected or running: the app's Bluetooth holds one link at a time.
+    private func armNext() {
+        guard links.pending.isEmpty, links.delayed.isEmpty, links.connected.isEmpty, inFlight.isEmpty,
+              let state = try? state.read() else { return }
+        let now = clock.nowMs()
+        let next = state.rings.filter { gateAllows($0.key) && Schedule.mayArm(state, serial: $0.key) && Schedule.waitMs($0.value, nowMs: now) > 0 }
+            .min { ($0.value.nextAttemptMs, $0.key) < ($1.value.nextAttemptMs, $1.key) }
+        guard let (serial, ring) = next else { return }
+        armConnect(serial, ring, afterMs: Schedule.waitMs(ring, nowMs: now))
     }
 
     /// Under the lock: rule 3 for one ring. The gate changes under its own lock, not this one, so its half
     /// of rule 3 is read again once the connect is armed: a wait, a pairing or a session that began in
     /// between withdraws it at once, and it never counts as armed (WP6d review finding 1).
     private func arm(_ serial: String, _ state: AppState) {
-        guard gateAllows(serial), Schedule.due(state, serial: serial, nowMs: clock.nowMs()),
+        let now = clock.nowMs()
+        if gateAllows(serial), Schedule.mayArm(state, serial: serial), let ring = state.rings[serial] {
+            let waitS = (Schedule.waitMs(ring, nowMs: now) + 999) / 1000
+            if waitS > 0 { log.note("background", "not due: the next attempt is in \(waitS) s") }
+        }
+        guard gateAllows(serial), Schedule.due(state, serial: serial, nowMs: now),
               inFlight[serial] == nil, let ring = state.rings[serial],
-              !links.pending.contains(serial), !links.connected.contains(serial) else { return }
-        links.arm(serial: serial, peripheralId: ring.peripheralId)
+              !links.pending.contains(serial), !links.delayed.contains(serial), !links.connected.contains(serial)
+        else { return }
+        for other in links.delayed { links.cancel(serial: other) }   // it would hold the app's one link
+        armConnect(serial, ring, afterMs: 0)
+    }
+
+    private func armConnect(_ serial: String, _ ring: RingState, afterMs: UInt64) {
+        armedLast[serial] = (afterMs, clock.monotonic())
+        links.arm(serial: serial, peripheralId: ring.peripheralId, afterMs: afterMs)
         guard gateAllows(serial) else {
             links.cancel(serial: serial)
             log.note("background", "connect withdrawn: the gate changed while it was armed")
             return
         }
         counters.armed += 1
-        log.note("background", "armed a connect")
+        log.note("background", afterMs == 0 ? "armed a connect" : "armed a connect in \((afterMs + 999) / 1000) s")
     }
 
     private func gateAllows(_ serial: String) -> Bool {
@@ -299,7 +388,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 
     /// Under the lock: once at the ring's `next_attempt_ms`, if that is still to come, re-check rule 3 for
-    /// it (a1 G5-1). An older timer that fires later finds the ring not due, pending or connected.
+    /// it (a1 G5-1). An older timer that fires later finds the ring not due, pending or connected. It leaves the
+    /// ring's delayed connect alone: after a suspension it fires just as that connect wakes the app.
     private func setTimer(_ serial: String) {
         let now = clock.nowMs()
         guard let ring = (try? state.read())?.rings[serial] else { return }
@@ -384,6 +474,10 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
     private let lock = NSLock()
     // All below is guarded by `lock`. Lock order: this one, then the base's.
     private var phase = Phase.idle
+    /// The latest pending connect was armed for later.
+    private var later = false
+    /// Bluetooth came on while that connect still counted as pending, so the arming moment passed it over.
+    private var missedPowerOn = false
     /// Moves on with every change of owner, so that a pending connect that completes late knows it was
     /// cancelled.
     private var link = 0
@@ -408,6 +502,9 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
 
     var current: Phase { lock.withLock { settled() } }
 
+    /// Whether a pending connect was armed for later; nil when none is pending.
+    var pendingForLater: Bool? { lock.withLock { settled() == .pending ? later : nil } }
+
     /// How many connects wait now for earlier pending connects to end: the tests' signal that a connect has
     /// reached that wait.
     var waitingForPendingConnects: Int { lock.withLock { waiters.count } }
@@ -422,39 +519,51 @@ public final class LinkedTransport: RingTransport, @unchecked Sendable {
         return phase
     }
 
+    /// Bluetooth is on: called before the arming moment that goes with it.
+    func poweredOn() {
+        lock.withLock { if settled() == .pending { missedPowerOn = true } }
+    }
+
     /// Starts a pending connect unless one is pending or the ring is connected. `ready` is called when it
     /// connects; `failed` when it fails, except by a cancel, Bluetooth being off or the link being busy
-    /// (`BLECentral` holds one link at a time), which are not the ring's failures.
-    func arm(ready: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void) {
+    /// (`BLECentral` holds one link at a time), which are not the ring's failures. `backOn` is called when it ended
+    /// with Bluetooth, which came on again before that was seen: at most once for each time it comes on.
+    func arm(afterMs: UInt64, ready: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void,
+             backOn: @escaping @Sendable () -> Void) {
         lock.withLock {
             guard settled() == .idle else { return }
             phase = .pending
+            later = afterMs > 0
+            missedPowerOn = false
             link += 1
             armsMade += 1
             let mine = link, ticket = armsMade
             armTask = Task {
                 _ = await armsEnd(upTo: ticket - 1, as: newWaiter())
-                await connectPending(mine, ready: ready, failed: failed)
+                await connectPending(mine, afterMs: afterMs, ready: ready, failed: failed, backOn: backOn)
                 endArm(ticket)
             }
         }
     }
 
     /// The pending connect of link `mine`.
-    private func connectPending(_ mine: Int, ready: @Sendable () -> Void, failed: @Sendable () -> Void) async {
+    private func connectPending(_ mine: Int, afterMs: UInt64, ready: @Sendable () -> Void, failed: @Sendable () -> Void,
+                                backOn: @Sendable () -> Void) async {
         let made: UInt64
         do {
-            made = try await base.connectAttempt()
+            made = try await base.connectAttempt(afterMs: afterMs)
         } catch {
-            let ours: Bool = lock.withLock {
-                guard link == mine else { return false }
+            let (ours, missed): (Bool, Bool) = lock.withLock {
+                guard link == mine else { return (false, false) }
                 phase = .idle
-                return true
+                return (true, missedPowerOn)
             }
             guard ours else { return }
             switch error {
             case BLEError.busy: log.note("background", "connect not armed: the link is busy")
-            case BLEError.bluetoothUnavailable: log.note("background", "connect not armed: Bluetooth is off")
+            case BLEError.bluetoothUnavailable:
+                log.note("background", "connect not armed: Bluetooth is off")
+                if missed { backOn() }
             default: failed()
             }
             return
@@ -608,13 +717,20 @@ public final class BLERingLinks: RingLinks, @unchecked Sendable {
         self.central = central
         self.log = log
         self.clock = clock
-        central.onPoweredOn { [weak self] in self?.reportTo()?.recheckArming() }
+        central.onPoweredOn { [weak self] in
+            guard let self else { return }
+            for ring in lock.withLock({ self.rings }).values { ring.poweredOn() }
+            recheckArming()
+        }
     }
 
     /// Where the links report `didConnect`, `didFailToConnect` and Bluetooth powered on.
     func report(to coordinator: BackgroundCoordinator) { lock.withLock { self.coordinator = coordinator } }
 
     private func reportTo() -> BackgroundCoordinator? { lock.withLock { coordinator } }
+
+    /// An arming moment.
+    func recheckArming() { reportTo()?.recheckArming() }
 
     /// The ring's one transport, for its `DrainEngine` and its `PairingFlow`.
     public func transport(serial: String, peripheralId: String) -> LinkedTransport {
@@ -630,10 +746,12 @@ public final class BLERingLinks: RingLinks, @unchecked Sendable {
         return made
     }
 
-    public func arm(serial: String, peripheralId: String) {
+    public func arm(serial: String, peripheralId: String, afterMs: UInt64) {
         transport(serial: serial, peripheralId: peripheralId).arm(
+            afterMs: afterMs,
             ready: { [weak self] in self?.reportTo()?.didConnect(serial: serial) },
-            failed: { [weak self] in self?.reportTo()?.didFailToConnect(serial: serial) })
+            failed: { [weak self] in self?.reportTo()?.didFailToConnect(serial: serial) },
+            backOn: { [weak self] in self?.recheckArming() })
     }
 
     public func cancel(serial: String) {
@@ -647,11 +765,12 @@ public final class BLERingLinks: RingLinks, @unchecked Sendable {
         lock.withLock { if rings[serial] === link { rings[serial] = nil } }
     }
 
-    public var pending: Set<String> { serials { $0 == .pending } }
-    public var connected: Set<String> { serials { $0 == .armed || $0 == .taken } }
+    public var pending: Set<String> { serials { $0.pendingForLater == false } }
+    public var delayed: Set<String> { serials { $0.pendingForLater == true } }
+    public var connected: Set<String> { serials { [.armed, .taken].contains($0.current) } }
 
-    private func serials(_ phase: (LinkedTransport.Phase) -> Bool) -> Set<String> {
-        Set(lock.withLock { rings }.filter { phase($0.value.current) }.keys)
+    private func serials(_ which: (LinkedTransport) -> Bool) -> Set<String> {
+        Set(lock.withLock { rings }.filter { which($0.value) }.keys)
     }
 }
 
@@ -664,13 +783,18 @@ extension StateStore: UploadPauseClearing {}
 struct StateOutbox: UploadOutbox {
     let state: StateStore
     let files: FileStore
+    /// An upload made room in a full outbox, which had paused the sync: an arming moment.
+    var pauseCleared: @Sendable () -> Void = {}
 
     func read() throws -> AppState { try state.read() }
     func uploadable(nowMs: UInt64) throws -> [OutboxEntry] { try state.uploadable(nowMs: nowMs) }
     /// Nil when the file is missing (`FileStore.read` of a missing file).
     func batchBody(_ entry: OutboxEntry) throws -> [UInt8]? { try files.read(state.path(of: entry)) }
     func recordUploadResult(batchId: String, action: UploadAction, newCount: Int?, nowMs: UInt64) throws -> AppState {
-        try state.recordUploadResult(batchId: batchId, action: action, newCount: newCount, nowMs: nowMs)
+        let paused = (try? state.read())?.drainPause != nil
+        let after = try state.recordUploadResult(batchId: batchId, action: action, newCount: newCount, nowMs: nowMs)
+        if paused, after.drainPause == nil { pauseCleared() }
+        return after
     }
 }
 
@@ -757,10 +881,10 @@ public final class AppServices: @unchecked Sendable {
         state = StateStore(files: parts.files, directory: parts.directory, notifier: parts.notifier)
         credentials = CredentialStore(keychain: parts.keychain, accounts: parts.accounts, identities: parts.identities,
                                       ids: parts.ids, digest: parts.digest)
-        uploader = Uploader(outbox: StateOutbox(state: state, files: parts.files),
+        links = BLERingLinks(central: parts.central, log: parts.log, clock: parts.clock)
+        uploader = Uploader(outbox: StateOutbox(state: state, files: parts.files, pauseCleared: { [links] in links.recheckArming() }),
                             servers: CurrentCredentialsServer(credentials: credentials, connections: parts.connections),
                             clock: parts.clock, log: parts.log)
-        links = BLERingLinks(central: parts.central, log: parts.log, clock: parts.clock)
         coordinator = BackgroundCoordinator(
             state: state, gate: gate, links: links, clock: parts.clock, log: parts.log,
             sessions: { [weak self] serial in self?.engine(serial: serial) }, runTime: parts.runTime,
