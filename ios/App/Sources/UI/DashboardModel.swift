@@ -1,7 +1,7 @@
 // The dashboard's state as data (native-app plan, "Dashboard lock and access states"; security model "In memory
 // and on screen"). One model is shared by the dashboard tabs: one lock, one selected day. The views draw `state`
 // and call the day moves and "Get access" (`getAccess`, `submit`, `cancelAccess`; DashboardAccess.swift). TodayScreen
-// calls `refresh`, `unlock`, `enterBackground` and `enterForeground` as the tab and the app come and go.
+// calls `refresh`, `unlock`, `enterBackground`, `lockIfOverdue` and `enterForeground` as the tab and the app come and go.
 //
 // While locked, neither the token nor anything the server sent is in memory. Nothing is written to disk, and
 // nothing is asked of the server in the background.
@@ -11,37 +11,43 @@ import RingCore
 
 // MARK: - The lock
 
-/// Locked at launch, and again after 5 minutes in the background. This policy decides when the app returns, by the
-/// phone's clock: 5 minutes or more since the app left lock, and so does a clock that is now before that moment. A
-/// clock set back by less makes the stay look shorter, and then a longer one may not lock. Only an app that was
-/// suspended can return so: one that still runs is locked by DashboardModel's timer, which asks no clock.
-///
-/// shortcut: the phone's clock measures a suspended stay; switch to RingClock's monotonic reading once it has one
-/// (PKG-7a).
+/// Locked at launch, and again after 5 minutes away. A stay away starts when the app leaves for the background and lasts
+/// until it is active again, so the inactive time of a return counts too. It is measured by the phone's monotonic clock,
+/// which runs while the app is suspended and which nobody can set; a stay that clock cannot measure (no reading, one
+/// that went back, another boot) locks.
 public struct LockPolicy: Sendable {
     public static let backgroundLimitMs: UInt64 = 5 * 60_000
 
+    private struct Stay {
+        let since: MonoReading?
+    }
+
     private let clock: RingClock
     public private(set) var isLocked = true
-    private var backgroundSinceMs: UInt64?
+    private var stay: Stay?
 
     public init(clock: RingClock) { self.clock = clock }
 
-    public var isInBackground: Bool { backgroundSinceMs != nil }
+    /// From the background until the app is active.
+    public var isAway: Bool { stay != nil }
+
+    /// The stay is over the limit, or cannot be measured.
+    public var isOverdue: Bool {
+        guard let stay else { return false }
+        guard let since = stay.since, let now = clock.monotonic(), now.bootId == since.bootId, now.ms >= since.ms else { return true }
+        return now.ms - since.ms >= Self.backgroundLimitMs
+    }
 
     public mutating func unlock() { isLocked = false }
     public mutating func lock() { isLocked = true }
 
-    /// A second call while in the background changes nothing.
-    public mutating func enterBackground() { backgroundSinceMs = backgroundSinceMs ?? clock.nowMs() }
+    /// A second call during a stay changes nothing.
+    public mutating func enterBackground() { stay = stay ?? Stay(since: clock.monotonic()) }
 
-    /// Locks when the time in the background is up; true when the dashboard is locked now.
+    /// Ends the stay, and locks when it was too long; true when the dashboard is locked now.
     public mutating func enterForeground() -> Bool {
-        if let since = backgroundSinceMs {
-            let now = clock.nowMs()
-            if now < since || now - since >= Self.backgroundLimitMs { isLocked = true }
-        }
-        backgroundSinceMs = nil
+        if isOverdue { isLocked = true }
+        stay = nil
         return isLocked
     }
 }
@@ -168,7 +174,7 @@ public final class DashboardModel: @unchecked Sendable {
     private var epoch = 0
     private var call: Task<DashboardAnswer, Never>?
     private var unlocking = false
-    /// Locks at the end of the 5 minutes of the stay in the background with this number.
+    /// Locks at the end of the 5 minutes of the stay away with this number.
     private var relock: Task<Void, Never>?
     private var stay = 0
     private var changed: @Sendable () -> Void = {}
@@ -191,8 +197,12 @@ public final class DashboardModel: @unchecked Sendable {
 
     public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
 
-    public var state: DashboardState { lock.withLock { shown } }
-    public var day: SelectedDay { lock.withLock { selected } }
+    /// Locked as soon as a stay away is too long: a view may be drawn before the lock has dropped what it held.
+    public var state: DashboardState { lock.withLock { isOverdue ? .locked : shown } }
+    public var day: SelectedDay { lock.withLock { isOverdue ? SelectedDay() : selected } }
+
+    /// Unlocked, and the stay away is too long. Called with `lock` held.
+    private var isOverdue: Bool { open != nil && policy.isOverdue }
 
     private func notify() { lock.withLock { changed }() }
 
@@ -204,7 +214,7 @@ public final class DashboardModel: @unchecked Sendable {
         guard lock.withLock({ open != nil }) else { return showAccess() }
         // Not a child of the caller's task: SwiftUI cancels a `.refreshable` when the view redraws.
         let started: (call: Task<DashboardAnswer, Never>, day: DashboardDay, epoch: Int)? = lock.withLock {
-            guard let open, !policy.isInBackground else { return nil }
+            guard let open, !policy.isAway else { return nil }
             drop()
             switch shown {
             case .loaded, .stale(since: .some, _): break
@@ -306,7 +316,7 @@ public final class DashboardModel: @unchecked Sendable {
     /// Asks the owner for Face ID, then loads. Does nothing while it is already asking.
     public func unlock() async {
         let began: Int? = lock.withLock {
-            guard shown == .locked, open == nil, !unlocking, !policy.isInBackground else { return nil }
+            guard shown == .locked, open == nil, !unlocking, !policy.isAway else { return nil }
             unlocking = true
             return epoch
         }
@@ -335,10 +345,10 @@ public final class DashboardModel: @unchecked Sendable {
     }
 
     /// The app has left the screen. The lock falls after 5 minutes if the app still runs then, and otherwise
-    /// when it runs again.
+    /// when it runs again. The timer runs on until the app is active.
     public func enterBackground() {
         lock.withLock {
-            guard !policy.isInBackground else { return }
+            guard !policy.isAway else { return }
             drop()
             policy.enterBackground()
             stay += 1
@@ -349,23 +359,33 @@ public final class DashboardModel: @unchecked Sendable {
         }
     }
 
-    /// The timer of a stay has ended. It counts whatever the phone's clock says, which may have been set back. A
+    /// The timer of a stay has ended. It counts whatever the phone's clocks say. A
     /// cancelled timer comes here too: its stay is over, and it must not lock a later one.
     private func timeIsUp(stay ended: Int) {
         let locks: Bool = lock.withLock {
-            guard policy.isInBackground, stay == ended else { return false }
+            guard policy.isAway, stay == ended else { return false }
             lockNow()
             return true
         }
         if locks { notify() }
     }
 
-    /// The app is on the screen again: locks when it is time. True when it had left for the background, after which
-    /// what Today shows must be asked for again; `.inactive` and back changes nothing. Not async, so that a background
-    /// that follows at once finds the stay ended.
+    /// The app is on its way back, and not active yet: locks when it is time, and the stay goes on.
+    public func lockIfOverdue() {
+        let locks: Bool = lock.withLock {
+            guard isOverdue else { return false }
+            lockNow()
+            return true
+        }
+        if locks { notify() }
+    }
+
+    /// The app is active again: ends the stay, and locks when it was too long. True when it had left for the background,
+    /// after which what Today shows must be asked for again; `.inactive` and back changes nothing. Not async, so that a
+    /// background that follows at once finds the stay ended.
     public func enterForeground() -> Bool {
         let (returned, locks): (Bool, Bool) = lock.withLock {
-            guard policy.isInBackground else { return (false, false) }
+            guard policy.isAway else { return (false, false) }
             relock?.cancel()
             relock = nil
             let locks = policy.enterForeground()
@@ -383,7 +403,7 @@ public final class DashboardModel: @unchecked Sendable {
     public func getAccess() {
         let canStore = tokens.canStore()
         lock.withLock {
-            guard shown.accessButton != nil, !policy.isInBackground else { return }
+            guard shown.accessButton != nil, !policy.isAway else { return }
             lockNow()   // after a refusal: the old token and what it loaded
             shown = canStore ? .enteringCode(malformed: false) : .noPasscode
         }
@@ -396,7 +416,7 @@ public final class DashboardModel: @unchecked Sendable {
     public func submit(_ typed: String) async {
         let canStore = tokens.canStore()
         let code: DashboardCode? = lock.withLock {
-            guard case .enteringCode = shown, !policy.isInBackground else { return nil }
+            guard case .enteringCode = shown, !policy.isAway else { return nil }
             guard canStore else {
                 shown = .noPasscode
                 return nil

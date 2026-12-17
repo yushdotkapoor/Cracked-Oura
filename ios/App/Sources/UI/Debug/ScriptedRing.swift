@@ -114,6 +114,8 @@ final class SimClock: RingClock, @unchecked Sendable {
         return true
     }
 
+    func monotonic() -> MonoReading? { MonoReading(bootId: "scripted", ms: nowMs()) }
+
     /// Moves time on with nothing firing (the owner looking at a page).
     func pass(_ ms: UInt64) { lock.withLock { now += ms } }
 

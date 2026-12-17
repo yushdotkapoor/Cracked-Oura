@@ -137,6 +137,42 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual(w.today.face.page?.day.text, "2026-12-11")
     }
 
+    /// Audit B1: the stay lasts until the app is active, so the 5 minutes can end while it is inactive: by the time
+    /// `.active` comes, or with the timer that runs on.
+    func testAStayThatEndsWhileInactiveLocks() async throws {
+        for byTheTimer in [false, true] {
+            let w = try await World.shown()
+            let clock = w.app.clock, start = clock.nowMs(), model = w.model
+            w.today.phaseChanged(to: .background)
+            await waitUntil("the timer") { clock.sleeping > 0 }
+            func pass(_ ms: UInt64) { clock.set(byTheTimer ? start + ms : start, monotonic: SteppedClock.reading(start + ms)) }
+            pass(LockPolicy.backgroundLimitMs - 1_000)
+            XCTAssertNil(w.today.phaseChanged(to: .inactive))
+            XCTAssertNotNil(w.today.face.page, "not yet")
+            pass(LockPolicy.backgroundLimitMs + 60_000)
+            if byTheTimer { await waitUntil("the lock") { model.state == .locked } }
+            XCTAssertNil(w.today.face.page)
+            XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
+            w.answerToday("2026-12-11")
+            await w.today.phaseChanged(to: .active)?.value
+            XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [2, 2])
+        }
+    }
+
+    /// Away, inactive and away again is one stay.
+    func testInactiveDoesNotStartTheStayAgain() async throws {
+        let w = try await World.shown()
+        let start = w.app.clock.nowMs()
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(start + 200_000)
+        w.today.phaseChanged(to: .inactive)
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(start + 200_001, monotonic: SteppedClock.reading(start + LockPolicy.backgroundLimitMs))
+        w.answerToday("2026-12-11")
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual(w.tokens.asked, 2)
+    }
+
     /// The tab comes up while the app is inactive (a notification over it): nothing loads or asks yet.
     func testNothingLoadsWhileTheAppIsInactive() async throws {
         let w = try World()

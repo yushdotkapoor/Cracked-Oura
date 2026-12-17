@@ -26,11 +26,11 @@ final class DashboardLockPolicyTests: XCTestCase {
             var policy = LockPolicy(clock: clock)
             policy.unlock()
             policy.enterBackground()
-            XCTAssertTrue(policy.isInBackground)
+            XCTAssertTrue(policy.isAway)
             clock.set(start + away)
             XCTAssertEqual(policy.enterForeground(), locks, "\(away) ms")
             XCTAssertEqual(policy.isLocked, locks, "\(away) ms")
-            XCTAssertFalse(policy.isInBackground)
+            XCTAssertFalse(policy.isAway)
         }
     }
 
@@ -52,12 +52,33 @@ final class DashboardLockPolicyTests: XCTestCase {
         XCTAssertTrue(policy.enterForeground())
     }
 
-    func testAClockSetBackLocks() {
+    /// The phone's time can be set in any direction during a stay; only the monotonic clock measures it, and a reading
+    /// that cannot measure it locks.
+    func testOnlyTheMonotonicClockMeasuresAStay() {
+        func at(_ ms: UInt64) -> MonoReading { SteppedClock.reading(start + ms) }
+        let cases: [(String, wall: UInt64, MonoReading?, locks: Bool)] = [
+            ("set back by two of six minutes", start + 240_000, at(360_000), true),
+            ("set back past the start, after a minute", start - 3_600_000, at(60_000), false),
+            ("set forward, after a minute", start + 86_400_000, at(60_000), false),
+            ("one millisecond short", start, at(299_999), false), ("the limit", start, at(300_000), true),
+            ("no reading", start + 1_000, nil, true), ("a reading that went back", start + 1_000, SteppedClock.reading(start - 1), true),
+            ("another boot", start + 1_000, MonoReading(bootId: "boot-2", ms: start + 1_000), true),
+        ]
+        for (what, wall, reading, locks) in cases {
+            let clock = SteppedClock(start)
+            var policy = LockPolicy(clock: clock)
+            policy.unlock()
+            policy.enterBackground()
+            clock.set(wall, monotonic: reading)
+            XCTAssertEqual(policy.enterForeground(), locks, what)
+        }
+        // No reading when the app left: nothing measures the stay.
         let clock = SteppedClock(start)
+        clock.set(start, monotonic: nil)
         var policy = LockPolicy(clock: clock)
         policy.unlock()
         policy.enterBackground()
-        clock.set(start - 1)
+        clock.set(start + 1_000)
         XCTAssertTrue(policy.enterForeground())
     }
 }
@@ -67,9 +88,12 @@ private final class HandClock: RingClock, @unchecked Sendable {
     private let lock = NSLock()
     private var now: UInt64
     private var sleeps: [CheckedContinuation<Void, Never>?] = []
+    private let reading: MonoReading
 
-    init(_ now: UInt64) { self.now = now }
+    init(_ now: UInt64) { (self.now, reading) = (now, SteppedClock.reading(now)) }
     func nowMs() -> UInt64 { lock.withLock { now } }
+    /// Stands still: by this clock no stay is ever too long.
+    func monotonic() -> MonoReading? { reading }
     func set(_ time: UInt64) { lock.withLock { now = time } }
     /// How many sleeps have started.
     var started: Int { lock.withLock { sleeps.count } }
@@ -418,6 +442,19 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "no page was kept")
     }
 
+    /// Audit B1: suspended for six minutes, with the phone's time set back by two of them. The timer has not run.
+    func testASuspendedStayWithTheClockSetBackLocks() async throws {
+        let w = try await World.loaded()
+        w.model.enterBackground()
+        w.clock.set(Self.start + 240_000, monotonic: SteppedClock.reading(Self.start + 360_000))
+        XCTAssertEqual(w.model.state, .locked, "a view drawn before the app's phase is told")
+        XCTAssertEqual(w.model.day, SelectedDay())
+        await w.model.comeBack()
+        XCTAssertEqual(w.model.state, .locked)
+        XCTAssertFalse(held(w.model).contains("2026-12"), "a response is still in memory")
+        XCTAssertEqual(w.transport.requests.count, 1, "no token is left to ask with")
+    }
+
     /// An app that still runs in the background (a ring sync) locks there, not only when it is seen again.
     func testItLocksWhileStillInTheBackground() async throws {
         let w = try await World.loaded()
@@ -444,7 +481,7 @@ final class DashboardModelTests: XCTestCase {
         return model
     }
 
-    /// The timer's end locks whatever the phone's clock says then: it woke early, or the clock was set back.
+    /// The timer's end locks whatever the phone's clocks say then.
     func testTheTimerLocksWhateverTheClockSays() async throws {
         for now in [Self.start + 299_999, Self.start + 60_000, Self.start, Self.start - 3_600_000] {
             let clock = HandClock(Self.start)

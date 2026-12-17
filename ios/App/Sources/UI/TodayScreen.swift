@@ -51,10 +51,12 @@ public final class TodayScreen: @unchecked Sendable {
         case .background:
             dashboard.enterBackground()
             return nil
-        case .inactive, .active:
-            // Back from the background, the app is inactive before it is active: the lock falls while the page is
-            // still hidden. Only `.active` loads and asks.
-            // shortcut: the 5 minutes end at `.inactive`, and inactive time does not count; count to `.active` if that is too lax.
+        case .inactive:
+            // Also on the way back: the lock falls while the page is still hidden. Only `.active` ends the stay, loads
+            // and asks.
+            dashboard.lockIfOverdue()
+            return nil
+        case .active:
             if dashboard.enterForeground() { lock.withLock { isDue = isUp } }
             return loadWhenDue()
         }
