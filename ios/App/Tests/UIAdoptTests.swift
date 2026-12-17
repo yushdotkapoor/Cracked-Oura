@@ -79,6 +79,27 @@ final class UIAdoptStatusTests: XCTestCase {
                        PhoneReading(wallMs: Self.now, mono: MonoReading(bootId: "stepped", ms: Self.now)))
         XCTAssertEqual(log.lines, ["[background] clocks: wall \(Self.now) ms, monotonic \(Self.now) ms, boot step"])
     }
+
+    /// Device check A3's line: each refresh logs the wall clock and the monotonic clock, each as itself, also when the
+    /// server does not answer; or that the phone gives no monotonic reading.
+    func testTheStatusRefreshLogsBothClocks() async throws {
+        struct Clock: RingClock {
+            let mono: MonoReading?
+            func nowMs() -> UInt64 { 1_800_000_000_000 }
+            func sleep(ms: UInt64) async {}
+            func monotonic() -> MonoReading? { mono }
+        }
+        let root = NSTemporaryDirectory() + "ouraring-clocks-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        let log = RecordingLog()
+        for mono in [MonoReading(bootId: "0A1B2C3D-0000", ms: 259_200_000), nil] {
+            await StatusModel(state: store, files: files, clock: Clock(mono: mono), log: log, server: { .unreachable }, wake: {}).refresh()
+        }
+        XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, boot 0A1B",
+                                   "[background] clocks: no monotonic reading"])
+    }
 }
 
 #if DEBUG   // WizardWorld runs on the DEBUG-only scripted fakes

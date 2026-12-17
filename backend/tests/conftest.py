@@ -264,8 +264,8 @@ RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys", "bac
 def _clear_ring_state() -> None:
     """
     Empties the ring tables, deletes ring rows from the reading tables and ring sessions, removes the
-    ring files and the role marker, and clears the module state of ring.devices, ring.keys and ring.role.
-    Rows from an export (ring_id null, other session ids) are kept.
+    ring files, the sync logs and the role marker, and clears the module state of ring.devices, ring.keys
+    and ring.role. Rows from an export (ring_id null, other session ids) are kept.
     """
     import sys
 
@@ -289,6 +289,7 @@ def _clear_ring_state() -> None:
             os.remove(os.path.join(data_dir, name))
         except FileNotFoundError:
             pass
+    shutil.rmtree(os.path.join(data_dir, "sync_logs"), ignore_errors=True)
     for module_name in RING_CACHED_MODULES:
         module = sys.modules.get(module_name)
         if module is not None:  # not imported yet: nothing cached

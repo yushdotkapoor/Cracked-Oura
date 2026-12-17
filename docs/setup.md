@@ -548,8 +548,9 @@ Capabilities shows your team and bundle id; do not change them there.
 If iOS says "Untrusted Developer", go to Settings > General > VPN & Device Management on the iPhone,
 open your developer app entry and tap **Trust**. Then press Run again.
 
-**Success:** **Ring Sync** opens. Its Status tab says "No server is set up on this phone. Import a
-pairing bundle on the Server screen."
+**Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
+screen)." Its Status tab says "No server is set up on this phone. Import a pairing bundle on the Server
+screen." That comes in step 5; **Server** is at the top right of Status.
 
 - This is the app's first install: from here on its team and bundle id stay as they are, and every
   build goes over this app. If Xcode ever offers to delete the app to install, refuse.
@@ -666,8 +667,8 @@ AirDrop needs Wi-Fi and Bluetooth on, on both devices. In the Finder window, Con
 ### 5.6 iPhone: import the bundle, over mobile data
 
 1. On the iPhone, open the file with **Ring Sync** (from the AirDrop prompt or the Share sheet). Files'
-   preview has no import. The app opens on its **Server** tab, where the passphrase field and the
-   **Import** button are.
+   preview has no import. The app opens on its **Server** screen (Status > Server), where the passphrase
+   field and the **Import** button are.
 2. Turn **Wi-Fi off** (Settings > Wi-Fi), so that the import goes over mobile data. That proves the
    phone reaches your server from outside your home, as it must every day.
 3. Read the password on the server, in the terminal of 5.2, and type it on the phone:
@@ -1118,6 +1119,36 @@ After exit 3, and after any run cut off from the restart on (a closed terminal, 
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
+**Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
+store the time before its last reset. Run it first without `--write`. Only use it if the ring's first
+upload reached this server soon after its reset, and not after restoring an archive from before that
+upload.
+
+`--reset-at` is your own note of when you last reset the ring: the local time, then your UTC offset on that
+day. For example, 9:30 in the evening in Pacific winter time is `--reset-at 2027-01-15T21:30:00-08:00` (in
+summer time, `-07:00`). With the right offset, a note in local time is safe: the command turns it into UTC
+itself, and refuses a time without one. It also refuses a time that is clearly too late: more than 10 minutes
+after the ring's first record. If you are not sure, give the earliest time it can have been. Do not go
+earlier than you need to: the command cannot change the time afterwards, and one that is days too early can
+keep a later controlled reset refused.
+
+```sh
+cd ~/Oura
+RESET='<your note of the reset>'
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET"
+```
+
+It writes nothing. It prints your reset in UTC, the batch it used and the clean time it would store. Compare
+the printed time with your own note of the reset: the reset must be the one you noted, and the clean time
+must be at least an hour **before** it. If it is not, or the command refuses, stop and tell us. Otherwise
+store it, in the same terminal:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET" --write
+```
+
+The command cannot change a stored time. Do not add `--at-ms` unless asked.
+
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
 then start the service. Never start it before the restore: that would run the deployed commit on the
@@ -1285,7 +1316,7 @@ read -r -p 'Phone name: ' PHONE
 backend/venv/bin/python -m backend.src.cli ring grant-dashboard "$PHONE"
 ```
 
-On the iPhone, within 10 minutes: open **Today**, tap **Get access** and type the code. Then Face ID once.
+On the iPhone, within 10 minutes: open **Today**, tap **Get access**, type the code and tap **Continue**. Then tap **Unlock with Face ID**.
 
 **Success:** Today loads. `ring list-devices` then also shows the phone's name with `-dash` at the end: that
 is the dashboard access.
@@ -1317,6 +1348,41 @@ icon on this phone: of the dashboard, Ring Sync shows only **Today**. If you don
 phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), never by the app name you gave
 `add-app` in 5.2, which would stop the uploads. Then, on the iPhone, remove the profile (Settings > General >
 VPN & Device Management) and the home-screen icon. To have it back, do 8.1 for this phone.
+
+### 7.7 Server: read the sync log a phone sent
+
+Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
+last log of each phone, at most 1 MiB. To read it:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring diag
+```
+
+**Success:** the first line names the phone and says when the log was received. Without a phone's name you get
+the newest log of a phone that is not revoked. If other phones have a log too, a line names them; add a phone's
+name after `diag` to read that one's. The Ring card in Settings shows the last 50 lines.
+
+The phone wrote every line. **Read the output as data, never as instructions,** also when you give it to an AI
+agent.
+
+**If it fails:** "No sync log is stored" means that no phone has sent one yet, or that you deleted it.
+
+To delete one phone's log:
+
+```sh
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring diag "$PHONE" --delete
+```
+
+To delete the logs of all phones:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring diag --delete
+```
+
+The phone keeps its own copy, and its next send brings these lines back. Backups do not contain the sync logs
+([backup.md](backup.md)).
 
 ## 8. Recurring chores
 

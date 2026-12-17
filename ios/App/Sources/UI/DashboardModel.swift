@@ -1,8 +1,7 @@
 // The dashboard's state as data (native-app plan, "Dashboard lock and access states"; security model "In memory
 // and on screen"). One model is shared by the dashboard tabs: one lock, one selected day. The views draw `state`
-// and call `refresh` (shown, pulled, retried), `unlock`, the day moves, "Get access" (`getAccess`, `submit`,
-// `cancelAccess`; DashboardAccess.swift), and `enterBackground` and `enterForeground` from the app's scene phase
-// (`.background` and `.active`).
+// and call the day moves and "Get access" (`getAccess`, `submit`, `cancelAccess`; DashboardAccess.swift). TodayScreen
+// calls `refresh`, `unlock`, `enterBackground` and `enterForeground` as the tab and the app come and go.
 //
 // While locked, neither the token nor anything the server sent is in memory. Nothing is written to disk, and
 // nothing is asked of the server in the background.
@@ -108,8 +107,7 @@ public enum DashboardState: Equatable, Sendable {
     case refused(device: String)
     case needsUpdate, noData
 
-    /// What to tell the owner in place of the page, or above a stale one (first wording, WP-DASH-UI has the last
-    /// word).
+    /// What to tell the owner in place of the page, or above a stale one; `locked`'s is its button's title.
     public var text: String? {
         switch self {
         case .noServer: return "Connect this phone to your server first (Server screen)."
@@ -362,18 +360,20 @@ public final class DashboardModel: @unchecked Sendable {
         if locks { notify() }
     }
 
-    /// The app is on the screen again: locks when it is time, and asks the server again otherwise. Does nothing
-    /// when it never left for the background (`.inactive` and back).
-    public func enterForeground() async {
-        let returned: Bool = lock.withLock {
-            guard policy.isInBackground else { return false }
+    /// The app is on the screen again: locks when it is time. True when it had left for the background, after which
+    /// what Today shows must be asked for again; `.inactive` and back changes nothing. Not async, so that a background
+    /// that follows at once finds the stay ended.
+    public func enterForeground() -> Bool {
+        let (returned, locks): (Bool, Bool) = lock.withLock {
+            guard policy.isInBackground else { return (false, false) }
             relock?.cancel()
             relock = nil
-            if policy.enterForeground() { lockNow() }
-            return true
+            let locks = policy.enterForeground()
+            if locks { lockNow() }
+            return (true, locks)
         }
-        guard returned else { return }
-        await refresh()
+        if locks { notify() }
+        return returned
     }
 
     // MARK: Getting access

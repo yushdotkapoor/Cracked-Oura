@@ -1,7 +1,7 @@
 # Ring device tests before the reset (the J tests)
 
 > **Project research, done once. Owners skip this,** except [Device run 1](#device-run-1-take-the-ring-over-on-this-phone-case-d)
-> at the end, the one allowed test of Take over, and [device check A3](#device-check-a3-the-phones-two-clocks-before-pkg-7a-lands)
+> at the end, the one allowed test of Take over, and [device check A3](#device-check-a3-the-phones-two-clocks)
 > when asked for it. The owner's guide is [setup.md](../setup.md).
 > The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
 > 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
@@ -21,7 +21,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
-| A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | a build of **Ring Sync** with PKG-7a | no |
+| A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
@@ -244,7 +244,7 @@ imports is the app's real one; don't repeat those steps afterwards.
    `scp` into `~/oura-bundle`, AirDrop it from the Mac (Wi-Fi and Bluetooth on: AirDrop needs both)
    and open it on the iPhone with **Ring Sync**.
 4. Now turn **Wi-Fi off** on the iPhone (Settings > Wi-Fi), so that the import goes over mobile data.
-   On the Server tab, type the password (read it on the server; never copy the password file to the
+   On the Server screen, type the password (read it on the server; never copy the password file to the
    Mac), tap **Import** and confirm the host when asked. The import then calls
    `GET /api/ring/v1/status` with the bundle's certificate and token, and stores nothing unless that
    call answers 200.
@@ -476,44 +476,53 @@ are. Turning Bluetooth back on is itself a moment the app connects: the sync sta
 ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
 Device to hold syncing: that removes the phone's pairing with the ring.
 
-## Device check A3: the phone's two clocks (before PKG-7a lands)
+## Device check A3: the phone's two clocks
 
-PKG-7a tells a restart of the ring from a change of the phone's clock by the phone's **monotonic clock**,
-which must go on counting while the phone sleeps, and which no clock setting may move. That comes from
-Apple's sources; this check measures it on the owner's iPhone.
+> **Part 1 (about 20 minutes) decides whether the rest of PKG-7a may land.** Part 2 (three days) decides only
+> whether the app may later offer its own reset of the ring (CR4). It does not hold up PKG-7a.
+
+PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
+phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
+sources, so this check measures it. Ring Sync only logs the clock for now: it stores nothing and decides
+nothing from it, so a failed check leaves nothing to repair.
 
 Each time the **Status** tab opens or is pulled down, Ring Sync logs one line (category `background`):
 
     clocks: wall <Unix ms> ms, monotonic <ms> ms, boot <first 4 characters of the boot's id>
 
-A "reading" below is one pull-down of the **Status** tab; write down which step it belongs to. The server
-need not answer. Install the build you were given for this check over the app, with the same team and bundle
-id ([setup.md](../setup.md) 7.4). Until PKG-7a is on `main`, do not run `ios/scripts/update-phone.sh`: it
-installs `main`.
+A "reading" below is one pull-down of the **Status** tab. For each, write down the step and the time the
+iPhone shows. Opening the tab logs a line too, so a step can have two lines close together: use the later one.
+The server need not answer.
 
-### Part 1: sleep, a clock change, a restart (about 15 minutes)
+### Part 1: sleep, a clock change, a restart
 
-1. Unplug the iPhone. Take a reading, lock the phone for at least one minute, unlock it, take a reading.
-2. Settings > Bluetooth: **off**, so that the ring does not sync with a wrong clock. (The switch in Control
+1. Install the current app on the iPhone: run `ios/scripts/update-phone.sh` on the Mac, as in
+   [setup.md](../setup.md) 7.4.
+2. Unplug the iPhone. Take reading **a**. Lock the phone for at least two minutes, unlock it, take reading **b**.
+3. Settings > Bluetooth: **off**, so that the ring does not sync with a wrong clock. (The switch in Control
    Center is not enough.)
-3. Settings > General > Date & Time: turn **Set Automatically** off, set the time one hour ahead, take a
-   reading. Turn **Set Automatically** on again, check that the time is right, take a reading.
-4. Settings > Bluetooth: **on**.
-5. Restart the iPhone, unlock it, take a reading. This is also the first reading of part 2.
-6. Collect the log the same day, on the Mac:
+4. Settings > General > Date & Time: turn **Set Automatically** off, set the time one hour ahead, take reading
+   **c**. Turn **Set Automatically** on again, wait until the time is right, take reading **d**.
+5. Settings > Bluetooth: **on**.
+6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2.
+7. Collect the log the same day, with the iPhone connected to the Mac:
 
-       sudo log collect --device --last 2h --output clocks.logarchive
-       log show --archive clocks.logarchive --predicate 'subsystem == "org.crackedoura.ring" AND eventMessage CONTAINS "clocks: "' > clocks-1.txt
-       sed -n 's/.*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3/p' clocks-1.txt | awk '{printf "boot %s  wall %s  monotonic %s  difference %.0f\n", $3, $1, $2, $1 - $2}'
+       sudo log collect --device --last 2h --output clocks-1.logarchive
+       log show --archive clocks-1.logarchive --predicate 'subsystem == "org.crackedoura.ring" AND eventMessage CONTAINS "clocks: "' > clocks-1.txt
+       grep 'no monotonic reading' clocks-1.txt
+       sed -n 's/^\([^ ]* [^ ]*\) .*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3 \4/p' clocks-1.txt | awk '{printf "%s %s  boot %s  wall %s  monotonic %s  difference %.0f\n", $1, $2, $5, $3, $4, $3 - $4}'
 
-   The last command prints one line per reading, with `difference` = wall - monotonic in ms.
+   The `grep` must print nothing. The last command prints one line per reading, oldest first: the log's own
+   time, then the reading, with `difference` = wall - monotonic in ms. Match the lines to your notes by their
+   order and time; reading c's time may show either the set hour or the real one. If
+   neither the `grep` nor the last command prints anything, the phone runs an older build: repeat from step 1.
 
 ### Part 2: the rate over three days
 
 Use the phone as usual for at least three days (sleep, charging, **Set Automatically** on). Do not restart
-it and do not change its clock. Take a reading once or twice a day, and one at the end. The phone may keep
-its log for only about a day, so each evening repeat step 6 with `--last 24h`, a new archive name and
-`clocks-2.txt`, `clocks-3.txt` and so on.
+it and do not change its clock. Updating Ring Sync is fine. Take a reading once or twice a day, and one at
+the end. The phone may keep its log for only about a day, so each evening repeat part 1's step 7 with
+`--last 24h` and the next number: `clocks-2.logarchive` and `clocks-2.txt`, and so on.
 
 The rate error, from the first and the last reading of part 2:
 
@@ -523,17 +532,27 @@ The rate error, from the first and the last reading of part 2:
 
 | Check | Must hold |
 |---|---|
-| step 1, sleep | `difference` changes by at most 1000; `monotonic` grows by 60,000 or more; same `boot` |
-| step 3, clock change | `difference` grows by about 3,600,000, then returns; `monotonic` only grows, by the real time between the readings; same `boot` |
-| step 5, restart | `boot` is another one, and `monotonic` starts again from a small value |
+| a to b, sleep | `difference` changes by at most 1,000; `monotonic` grows by 120,000 or more; same `boot` |
+| b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour; same `boot` |
+| c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing; same `boot` |
+| d to e, restart | another `boot`, and `monotonic` starts again: smaller than in reading d |
 | part 2, rate | the same `boot` throughout, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
 
-**Fail:** any other result, or the line `clocks: no monotonic reading`. Report a rate over 20 ppm before
-PKG-7a lands; over 100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+**Part 1 fails** on any other result in its four rows, or on a `no monotonic reading` line. Then the rest of
+PKG-7a does not land; send the lines back. Nothing on the phone needs repair.
 
-**Send back:** the lines the last command prints, each with its step, and the rate. They hold no serial, key
-or record. Keep the archives on the Mac and delete them once the lines are sent: they hold the whole phone's
-log.
+**Part 2:** report a rate over 20 ppm. The app then offers no reset of its own until that is settled. Over
+100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+
+**Send back:** what step 7's last two commands print, with the letter of each reading, and the rate. The lines hold no
+serial, key or record. Keep the archives on the Mac: they hold the whole phone's log. Once the lines are
+sent, delete them (`log collect` ran as root, so the archives need `sudo`), and do the same for each later
+number:
+
+```sh
+sudo rm -r clocks-1.logarchive
+rm clocks-1.txt
+```
 
 ## Device run 1: take the ring over on this phone (case d)
 

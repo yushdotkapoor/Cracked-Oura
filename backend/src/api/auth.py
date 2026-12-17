@@ -446,9 +446,10 @@ def _bearer_matches(headers: Headers) -> bool:
 
 RING_PREFIX = "/api/ring/v1/"
 FINGERPRINT_HEADER = "x-client-fingerprint"  # set by nginx from $ssl_client_fingerprint
-# Endpoints 1, 3, 4 and 5 of design A1, the reset report and its withdrawal (amendment 29 section 8.6), and the
-# dashboard-token request (amendment 30), which accept a device token only. `{serial}` is matched as any one path
-# segment, so no serial (valid or not) lets another credential reach these handlers.
+# Endpoints 1, 3, 4 and 5 of design A1, the reset report and its withdrawal (amendment 29 section 8.6), the
+# dashboard-token request (amendment 30) and the sync log (amendment 31), which accept a device token only.
+# `{serial}` is matched as any one path segment, so no serial (valid or not) lets another credential reach these
+# handlers.
 _DEVICE_ONLY_ENDPOINTS = (
     ("POST", re.compile(r"/api/ring/v1/batches/?")),
     ("PUT", re.compile(r"/api/ring/v1/rings/[^/]+/?")),
@@ -457,6 +458,7 @@ _DEVICE_ONLY_ENDPOINTS = (
     ("PUT", re.compile(r"/api/ring/v1/rings/[^/]+/reset/?")),
     ("DELETE", re.compile(r"/api/ring/v1/rings/[^/]+/reset/?")),
     ("POST", re.compile(r"/api/ring/v1/dashboard-token/?")),
+    ("POST", re.compile(r"/api/ring/v1/diagnostics/?")),
 )
 
 

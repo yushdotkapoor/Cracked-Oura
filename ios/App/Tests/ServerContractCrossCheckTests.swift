@@ -40,6 +40,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         r = ring_error(status, code, retry_after)
         return {"status": r.status_code, "code": code, "body": r.body.decode(), "retry_after": r.headers.get("retry-after")}
 
+    store.clock_ms = lambda: 1800000000000   # the server's time, in every ring object
     role.write_role("live")
     serial = "MADEUP0007"
     conn = db.connect()
@@ -72,7 +73,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let fingerprint = KeyHash.fingerprint(key: Array(0 ..< 16), digest: CryptoKitDigest())
         let authorised = RingInfo(serial: "MADEUP0007", state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0,
                                   recordsTotal: 0, keyEscrowed: true, keyFingerprint: fingerprint, keyVerified: false,
-                                  confirmedCopies: 1)
+                                  confirmedCopies: 1, serverNowMs: 1_800_000_000_000)
         let ring = try await client(json(200, try text("ring"))).ring(serial: "MADEUP0007")
         XCTAssertEqual(ring, authorised)
         let status = try await client(json(200, try text("status"))).status()
@@ -224,6 +225,8 @@ final class ServerContractCrossCheckTests: XCTestCase {
     out["ring_checked"] = body(service.get_ring(serial))
     path = Path(data) / keys.FILE_NAME
     out["verify"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["verify"].encode()))
+    now_ms = store.clock_ms()
+    store.clock_ms = lambda: now_ms   # every answer carries the server's time (server_now_ms)
     before = (body(service.get_ring(serial)), path.read_text())
     out["check_verified"] = answer(lambda: service.mark_key_verified("0000abcd", serial, bodies["check_ok"].encode()))
     out["check_verified_changed_nothing"] = (body(service.get_ring(serial)), path.read_text()) == before

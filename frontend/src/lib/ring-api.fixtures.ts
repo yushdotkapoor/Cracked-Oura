@@ -5,7 +5,7 @@
  * ring-status.captured.json, an answer of the real server on main for a synthetic ring. Nothing here
  * is real data.
  */
-import type { RingDecode, RingKey, RingObject, RingStatus } from '@/lib/ring-api';
+import type { RingDecode, RingKey, RingObject, RingStatus, SyncLogStatus } from '@/lib/ring-api';
 
 /** 2026-12-08 12:00:00 UTC. The tests run with TZ=UTC. */
 export const NOW_MS = Date.UTC(2026, 11, 8, 12, 0, 0);
@@ -169,6 +169,17 @@ export function statusWith(rings: RingObject[], extra: Partial<RingStatus> = {})
         ...extra,
     };
 }
+
+/** A sync log (amendment 31) the phone sent 3 hours ago. Not in `statusWith`: the captured answer is older. */
+export const SYNC_LOG: SyncLogStatus = {
+    device: 'phone',
+    received_at_ms: NOW_MS - 3 * HOUR,
+    bytes: 212_304,
+    tail: [
+        '2026-12-08T08:58:01.120Z drain final: replay no, replaying off, confirmation none, anchor sent',
+        '2026-12-08T08:58:02.004Z upload sent 12 records',
+    ],
+};
 
 /** The route answers and no serial is authorised. */
 export const STATUS_NO_RINGS: RingStatus = statusWith([], { backup: { last_ok_at_ms: null }, devices: [] });

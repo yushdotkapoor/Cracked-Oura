@@ -35,6 +35,7 @@ Nothing else from the data directory is archived. In particular these are **not*
 
 - `import_retry/`, the copies of failed Oura exports, which you can request from Oura again;
 - `oura_session.json` and `browsers/` (the Oura sign-in);
+- `sync_logs/`, the last sync log each phone sent; the phone can send it again;
 - logs, lock files, `backup.conf` and `backup_status.json`.
 
 Each archive is `DEST/cracked-oura-<UTC time>.tar.gpg`: a `tar` of the files above, compressed and

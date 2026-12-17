@@ -178,6 +178,8 @@ def add_reading(table, local: datetime, ring_id=None, value=None) -> None:
 ROOT_REFUSED = [
     ("authorise", "RING0003"),
     ("set-cutover", SERIAL, "2027-01-04T08:30:00Z", "--force"),
+    ("set-clean-before", SERIAL),
+    ("set-clean-before", SERIAL, "--reset-at", "2027-01-04T08:30:00Z", "--write"),
     ("end-ownership", SERIAL, "--force"),
     ("redecode",),
     ("redecode", "--serial", SERIAL, "--from", "2027-01-07"),
@@ -187,6 +189,8 @@ ROOT_REFUSED = [
     ("mark-reset", SERIAL),
     ("mark-reset", SERIAL, "--to", "phone"),
     ("mark-reset", SERIAL, "--clear"),
+    ("diag",),
+    ("diag", "phone", "--delete"),
 ]
 
 

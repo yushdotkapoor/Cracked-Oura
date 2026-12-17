@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import {
     DEVICES_UNREADABLE,
     loadRingCardState,
+    type RingCardModel,
     type RingCardState,
     type RingFact,
     type RingNotice,
@@ -108,6 +109,17 @@ function Quiet({ title, children }: { title: string; children?: ReactNode }) {
     );
 }
 
+/** The end of the phone's sync log. The phone wrote it, so it is drawn as plain text and nothing else. */
+function LastLines({ syncLog }: { syncLog: RingCardModel['syncLog'] }) {
+    if (!syncLog || syncLog.tail.length === 0) return null;
+    return (
+        <details>
+            <summary className="cursor-pointer text-[13px] text-glow-muted">Last lines</summary>
+            <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[12px] text-glow-muted">{syncLog.tail.join('\n')}</pre>
+        </details>
+    );
+}
+
 function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }) {
     if (state.phase === 'loading') {
         return (
@@ -136,19 +148,22 @@ function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }
     }
 
     const { model } = state;
+    const syncLogFacts = model.syncLog ? [model.syncLog.fact] : [];
     if (model.rings.length === 0) {
+        // Only the device list's problem: before the first ring, while phones are added, is when it matters most.
+        const facts = [...(model.devices?.value === DEVICES_UNREADABLE ? [model.devices] : []), ...syncLogFacts];
         return (
             <>
                 <Quiet title="No ring connected">
                     No ring is allowed to upload to this server yet. Readings come from Oura exports only.
                 </Quiet>
                 <Notices notices={model.serverNotices} />
-                {/* Only the problem: before the first ring, while phones are added, is when it matters most. */}
-                {model.devices?.value === DEVICES_UNREADABLE && <Facts facts={[model.devices]} />}
+                {facts.length > 0 && <Facts facts={facts} />}
+                <LastLines syncLog={model.syncLog} />
             </>
         );
     }
-    const serverFacts = [model.backupFact, ...(model.devices ? [model.devices] : [])];
+    const serverFacts = [model.backupFact, ...(model.devices ? [model.devices] : []), ...syncLogFacts];
     return (
         <>
             {model.scratch && (
@@ -164,6 +179,7 @@ function Body({ state, onRetry }: { state: RingCardState; onRetry?: () => void }
             <div className="space-y-4 border-t border-white/[0.06] pt-4">
                 <Notices notices={[...model.backupNotices, ...model.serverNotices]} />
                 <Facts facts={serverFacts} />
+                <LastLines syncLog={model.syncLog} />
             </div>
         </>
     );

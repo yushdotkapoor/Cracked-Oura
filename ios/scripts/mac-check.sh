@@ -4,12 +4,12 @@
 #   ios/scripts/mac-check.sh --save-summary          copy that run's summary.md to ios/mac-summaries/<sha>.md
 #   ios/scripts/mac-check.sh --quick                 only the SwiftPM tests and xcodegen; results in <sha>-quick/
 # --device: also signed builds for a real iPhone (the app, the J test build), with ios/Local.xcconfig's team and id.
-# --sim-run: also boot an iPhone simulator, install the scripted-fakes build, launch it and take a screenshot.
+# --sim-run: also boot an iPhone simulator, install the scripted-fakes build and take a screenshot of each screen.
 # --sim-test: also run the app's test bundle on an iPhone simulator (its own Keychain; a few minutes).
 #
 # Every step runs whatever the one before it did, with its own log and exit code. A step that was asked
 # for but cannot run here (no Xcode, no team, no simulator) is "unable" and counts as failed. The summary
-# (mac_summary.py) is redacted for pasting into a chat; the logs and the screenshot stay on this Mac.
+# (mac_summary.py) is redacted for pasting into a chat; the logs and the screenshots stay on this Mac.
 # Written for macOS's /bin/bash 3.2: no associative arrays, no mapfile, no ${x,,}, no "$@" under set -u.
 
 set -u
@@ -370,22 +370,54 @@ pick_simulator() {
         sort -t "$(printf '\t')" -k1,1n -k2,2n | tail -n 1 | cut -f 3,4
 }
 
+# shoot <name> [<argument>...]: the scripted app anew, its screenshot as sim-<name>.png 8 s later, and whether it still
+# runs. One that fails is named in the summary, and the others still come.
+shoot() {
+    shot=$1
+    shift
+    launches=$((launches + 1))
+    echo "--- sim-$shot.png"
+    if xcrun simctl launch --terminate-running-process --stdout="$out/sim-$shot-stdout.log" \
+        --stderr="$out/sim-$shot-stderr.log" "$udid" "$bundle" -scriptedFakes ${1+"$@"} &&
+        sleep "${MAC_CHECK_SETTLE:-8}" &&
+        xcrun simctl io "$udid" screenshot "$out/sim-$shot.png" &&
+        xcrun simctl spawn "$udid" launchctl list | grep -q "$bundle"; then
+        return 0
+    fi
+    broken="$broken $shot"
+    cat "$out/sim-$shot-stderr.log" >>"$out/sim-stderr.log" 2>/dev/null
+}
+
+# Each screen of App/Sources/UI/Debug/ScriptedScreens.swift, then Today dark and at the largest text size, and last
+# Today as it is, which stays open. docs/dev/mac-first-build.md says what each picture must show.
+shots="tiles rest locked no-server no-access code stale status server host-again wizard-waiting wizard-left"
+
 sim_run() {
     bundle=$(python3 -I -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleIdentifier"])' \
         "$app/Info.plist") || return 1
     xcrun simctl bootstatus "$udid" -b || return 1 # boots it unless it is booted
     open -a Simulator || true
     xcrun simctl install "$udid" "$app" || return 1
-    xcrun simctl launch --terminate-running-process --stdout="$out/sim-stdout.log" --stderr="$out/sim-stderr.log" \
-        "$udid" "$bundle" -scriptedFakes || return 1
-    sleep 8
-    xcrun simctl io "$udid" screenshot "$out/sim-launch.png" || return 1
-    if xcrun simctl spawn "$udid" launchctl list | grep -q "$bundle"; then
-        info sim_alive "yes, 8 s after launch"
-    else
-        info sim_alive "NO: it was not running 8 s after launch (see its stderr below)"
+    launches=0 broken=
+    for screen in $shots; do shoot "$screen" -scriptedScreen "$screen"; done
+    # The simulator's own look is put back after the dark and the large pictures.
+    appearance=$(xcrun simctl ui "$udid" appearance)
+    text_size=$(xcrun simctl ui "$udid" content_size)
+    xcrun simctl ui "$udid" appearance dark || broken="$broken (dark)"
+    shoot dark
+    shoot dark-tiles -scriptedScreen tiles
+    xcrun simctl ui "$udid" appearance light || broken="$broken (light)"
+    xcrun simctl ui "$udid" content_size accessibility-extra-extra-extra-large || broken="$broken (text size)"
+    shoot large
+    shoot large-tiles -scriptedScreen tiles
+    xcrun simctl ui "$udid" appearance "${appearance:-light}"
+    xcrun simctl ui "$udid" content_size "${text_size:-large}"
+    shoot launch
+    if [ -n "$broken" ]; then
+        info sim_alive "NO: no screenshot, or not running 8 s after the launch, for:$broken (stderr below)"
         return 1
     fi
+    info sim_alive "yes, 8 s after each of $launches launches"
 }
 
 udid=

@@ -1,0 +1,98 @@
+// What the Today views draw that is computed on the phone, with numbers no metric has: every finite one must be drawn.
+
+import Foundation
+import XCTest
+@testable import OuraRing
+
+final class TodayDrawingTests: XCTestCase {
+    private static let huge: [Double] = [1e300, -1e300, .greatestFiniteMagnitude, -.greatestFiniteMagnitude, 9.3e18, -9.3e18]
+
+    private func spark(_ v: [Double?], low: [Double?]? = nil, high: [Double?]? = nil) -> Tiles.Spark {
+        Tiles.Spark(start: "2026-12-30", end: "2027-01-28", v: v, low: low ?? v.map { _ in nil }, high: high ?? v.map { _ in nil })
+    }
+
+    func testDaysAndTimesInWords() {
+        XCTAssertEqual(TodayText.day("2026-12-10"), "Thu, Dec 10, 2026")
+        XCTAssertEqual(TodayText.day("latest"), "latest")
+        XCTAssertEqual(TodayText.days("2026-12-10", "2026-12-10"), "Thu, Dec 10, 2026")
+        XCTAssertEqual(TodayText.days("2026-12-31", "2027-01-02"), "Thu, Dec 31, 2026 – Sat, Jan 2, 2027")
+        XCTAssertEqual(TodayText.day("2026-12-30", plus: 3), "Sat, Jan 2, 2027")
+        for (seconds, text) in [(0, "0m"), (29, "0m"), (30, "1m"), (3_570, "1h"), (25_800, "7h 10m"), (-600, "−10m"), (-5, "0m")] as [(Double, String)] {
+            XCTAssertEqual(TodayText.duration(seconds: seconds), text, "\(seconds)")
+        }
+        let values: [(Double, ValueKind, String?, String)] = [
+            (52.5, .number, "ms", "52.5 ms"), (91, .number, "%", "91%"), (-0.22, .number, "°C", "−0.22 °C"), (-0.001, .number, nil, "0"), (12_345, .number, "", "12345"),
+            (7.1667, .duration, "h", "7h 10m"), (75, .duration, "min", "1h 15m"), (25_800, .duration, "s", "7h 10m"), (9, .duration, "nights", "9 nights"),
+            (22.8333, .timeOfDay, "h", "22:50"), (23.9999, .timeOfDay, "h", "00:00"), (-0.5, .timeOfDay, nil, "23:30"),
+        ]
+        for (value, kind, unit, text) in values { XCTAssertEqual(TodayText.value(value, kind: kind, unit: unit), text) }
+    }
+
+    /// `Int(_:)` stops the app on a number past Int, so none may reach it unclamped.
+    func testNoFiniteNumberStopsTheApp() throws {
+        for value in Self.huge {
+            for kind in [ValueKind.number, .duration, .timeOfDay] {
+                for unit in ["h", "min", "s", "ms"] { XCTAssertFalse(TodayText.value(value, kind: kind, unit: unit).isEmpty) }
+            }
+            XCTAssertFalse(TodayText.duration(seconds: value).isEmpty)
+            let line = try XCTUnwrap(SparkLine(spark([value, 1, -value], low: [-1e300, value, nil], high: [1e300, value, 3])))
+            XCTAssertTrue(line.range.lowerBound.isFinite && line.range.upperBound.isFinite)
+            XCTAssertTrue(line.points.allSatisfy { line.range.contains($0.value) })
+            XCTAssertFalse(line.day(value).isEmpty)
+            let shares = StageBar(Night.Stages(deepS: value, remS: abs(value), lightS: 1, awakeS: abs(value))).parts.map(\.share)
+            XCTAssertEqual(shares.reduce(0, +), 1, accuracy: 1e-9)
+            XCTAssertTrue(shares.allSatisfy { $0 > 0 && $0 <= 1 })
+        }
+    }
+
+    func testTheSparklineStopsAtADayWithoutAValue() throws {
+        let line = try XCTUnwrap(SparkLine(spark([nil, 5, 7, nil, 6, nil, nil, 8, 9], low: [4, 4, nil, 4, 9, 4, 4, 4, 4], high: [8, 8, 8, 8, 3, 8, 8, 8, 8])))
+        XCTAssertEqual(line.points.map(\.id), [1, 2, 4, 7, 8])
+        XCTAssertEqual(line.points.map(\.run), [1, 1, 4, 7, 7])
+        XCTAssertEqual(line.points.map(\.isAlone), [false, false, true, false, false])
+        XCTAssertEqual(line.band.map(\.id), [0, 1, 3, 5, 6, 7, 8], "no band without both bounds, nor upside down")
+        XCTAssertEqual(line.band.map(\.run), [0, 0, 3, 5, 5, 5, 5])
+        XCTAssertEqual(line.lastIndex, 8)
+        XCTAssertTrue(line.range.contains(4) && line.range.contains(9) && line.range.upperBound < 10)
+        XCTAssertEqual(line.day(3), "Sat, Jan 2, 2027")
+        XCTAssertNil(SparkLine(spark([nil, nil])))
+        XCTAssertNil(SparkLine(spark([])))
+        let flat = try XCTUnwrap(SparkLine(spark([5])))
+        XCTAssertEqual(flat.range, 4 ... 6)
+        XCTAssertEqual(flat.lastIndex, 1, "an axis is never empty")
+    }
+
+    func testTheStageBar() {
+        XCTAssertEqual(StageBar(nil).parts, [])
+        XCTAssertEqual(StageBar(Night.Stages(deepS: 0, remS: nil, lightS: -5, awakeS: 0)).parts, [])
+        let bar = StageBar(Night.Stages(deepS: 3_600, remS: 0, lightS: 7_200, awakeS: 3_600))
+        XCTAssertEqual(bar.parts.map(\.stage), [.deep, .light, .awake])
+        XCTAssertEqual(bar.parts.map(\.share), [0.25, 0.5, 0.25])
+        XCTAssertEqual(bar.parts.map(\.duration), ["1h", "2h", "1h"])
+    }
+
+    /// Every captured page of the server: each section is drawn, or its fallback text is there.
+    func testEverySectionOfTheServersPagesShowsSomething() throws {
+        var drawn: Set<String> = []
+        for name in ["all_kinds", "export_only", "mixed", "null_alert", "ring_no_night", "ring_only"] {
+            let page = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture(name)), name)
+            for section in page.sections {
+                XCTAssertTrue(section.drawn != nil || !section.fallback.isEmpty, "\(name): \(section.kind)")
+                if section.drawn != nil { drawn.insert(section.kind) }
+                if case .tiles(let tiles)? = section.drawn {
+                    for tile in tiles.items {
+                        XCTAssertNotNil(SparkLine(tile.spark), "\(name): \(tile.id)")
+                        XCTAssertTrue(tile.spoken.hasPrefix("\(tile.label): \(tile.display). "), tile.spoken)
+                        XCTAssertEqual(tile.phrase == "No value for this day", tile.value == nil)
+                    }
+                }
+                if case .verdict(let verdict)? = section.drawn { XCTAssertTrue(verdict.shownScores.allSatisfy { $0.value != nil }) }
+            }
+        }
+        XCTAssertEqual(drawn, Set(DashboardSectionsTests.known))
+        let bare = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture("ring_no_night")))
+        XCTAssertEqual(bare.sections.filter { $0.drawn == nil }.map(\.kind).filter { ["night", "tiles"].contains($0) }.sorted(), ["night", "tiles"],
+                       "empty ones show their fallback")
+        XCTAssertEqual(Set([VsUsual.wellAbove, .above, .within, .below, .wellBelow, .unknown].map(\.phrase)).count, 6)
+    }
+}

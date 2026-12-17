@@ -73,7 +73,7 @@ directory.
 | xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/dev/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
 | xcode-device-jtest (`--device`) | The same for the `OuraRing (J test)` scheme: the J build as it goes on the phone, with the bundle id plus `.jtest`, which it registers with your team. Installs nothing. |
-| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` and saves a screenshot |
+| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` once for each of 17 screens and saves a screenshot of each (below). About 4 minutes. |
 | xcode-sim-test (`--sim-test`) | `xcodebuild test` on an iPhone simulator: the app's whole test bundle inside the app, including `SimulatorSecurityTests` (the real Keychain, PKCS#12 import and pinned server trust). A few minutes. |
 
 **What the run never touches.** The SwiftPM tests run as you, on your real home folder, so the
@@ -94,7 +94,7 @@ there and removes what it adds. Besides that, the network is used only by the pr
 `git fetch`.
 
 Everything goes to `ios/mac-results/<sha>/`, which is gitignored: one log per step,
-`summary.md` and the screenshot. Send back **only the summary**, in one of two ways:
+`summary.md` and the screenshots. Send back **only the summary**, in one of two ways:
 
 - **Paste it into the chat:** `pbcopy < ios/mac-results/<sha>/summary.md`
 - **Commit it:** run `ios/scripts/mac-check.sh --save-summary`, which copies only
@@ -105,7 +105,33 @@ user, host and computer names, your full name, whatever `ios/Local.xcconfig` set
 id and the bundle id), signing identities, provisioning profiles, UUIDs, device and simulator
 ids, and email addresses. It also shortens every path
 outside the repository. If anything personal is still there, delete it and say so. Keep the
-logs and the screenshot on the Mac. If you are asked for a log, send only the lines asked for.
+logs and the screenshots on the Mac. If you are asked for a log, send only the lines asked for.
+
+### The screenshots of `--sim-run`
+
+They hold made-up values only. To look at them:
+
+    open "ios/mac-results/$(git rev-parse --short=12 HEAD)"
+
+Each has the tabs **Today**, **Status** and **Ring** at the bottom. Say which picture differs from its row, and how.
+
+| picture | must show |
+|---|---|
+| `sim-launch.png` | Today, without a tap. "Pair your ring"; "Thu, Dec 10, 2026" with the left arrow active and the right one grey; "Sleep is above your usual; …"; Sleep 88, Readiness 83, Activity 80; "Last night" with one bar in four colours, its legend (Deep 1h 30m, REM 1h 35m, Light 4h 5m, Awake 40m) and the figures |
+| `sim-tiles.png` | "Ring synced …" (two hours before the run) "· battery 64%" with **Sync now**; four tiles (HRV, Resting HR, Efficiency, Breathing rate), each with its value, a line such as "Well above usual", its usual range and a blue line over a grey band, with one gap in the line and a dot at its right end; "Great recovery"; "Stood out" |
+| `sim-rest.png` | "This week", "Tags", "Workouts", "A section this app does not know yet." and "Data up to Thu, Dec 10, 07:05" |
+| `sim-locked.png` | a lock and **Unlock with Face ID**; no day and no value |
+| `sim-no-server.png` | "Connect this phone to your server first (Server screen)." and **Connect this phone** |
+| `sim-no-access.png` | "Dashboard access is not set up. …" with the command, and **Get access** |
+| `sim-code.png` | "Type the code your server printed.", an empty field with a grey "ABCD-EFGH", **Continue** and **Cancel** |
+| `sim-stale.png` | an orange sign with "Ring needs attention"; "Can't reach your server. This was loaded at …." and **Retry**; the page below |
+| `sim-status.png` | the Status tab: "Ring RING0001", its lines, **Sync now**, "Server: reachable."; **Server** at the top right |
+| `sim-server.png` | Server, with a way back to Status: "Open a pairing bundle (.ouraring) with this app: …" |
+| `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
+| `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
+| `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
+| `sim-dark.png`, `sim-dark-tiles.png` | as `sim-launch.png` and `sim-tiles.png`, dark; every text and line is easy to see |
+| `sim-large.png`, `sim-large-tiles.png` | the same at the largest text size: no text is cut off or runs over another, and the tiles are in one column |
 
 ## 3. Walkthrough with the scripted fakes
 
@@ -114,7 +140,7 @@ server. It never touches Bluetooth, the network, the Keychain or the app's data 
 Everything lives in a temporary folder. Nothing you tap here reaches a real ring or your
 server, so tap freely.
 
-After `--sim-run` the Simulator already shows the app. To run it again, use either of these:
+After `--sim-run` the Simulator already shows the app, on Today. To run it again, use either of these:
 
 - open `ios/OuraRing.xcodeproj`, pick the scheme **OuraRing (scripted fakes)** and an iPhone
   simulator, and press Run;
@@ -127,11 +153,11 @@ that is the live app.
 
 This build asks for no permission: no notification or Bluetooth prompt appears, not even on
 page 9 (the live app asks for both there, on the wizard's page P5). The app has three tabs:
-**Status**, **Ring** and **Server**.
+**Today** (it opens there, unlocked, as `sim-launch.png` above), **Status** and **Ring**.
 
 1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
    old.". Pull down to refresh.
-2. **Server:** shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
+2. **Server** (at the top right of Status): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
    to do here.
 3. **Ring:** shows a "Ring serial" field and **Start**. Type `RING0001` and tap **Start**.
 

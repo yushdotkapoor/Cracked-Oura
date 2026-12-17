@@ -128,6 +128,7 @@ D1_COLUMNS = {
         "reset_allowed_until_ms": ("BIGINT", _N, None, 0), "reset_allowed_device_id": ("VARCHAR", _N, None, 0),
         "reset_allowed_to_device_id": ("VARCHAR", _N, None, 0), "reset_at_ms": ("BIGINT", _N, None, 0),
         "reset_device_id": ("VARCHAR", _N, None, 0), "repair_device_id": ("VARCHAR", _N, None, 0),
+        "clean_before_ms": ("BIGINT", _N, None, 0),
     },
     "ring_upload_batch": {
         "id": ("INTEGER", _NN, None, 1), "batch_id": ("VARCHAR(36)", _NN, None, 0),
@@ -376,6 +377,7 @@ LATER_COLUMNS = {
     "ring_device.reset_at_ms": ("BIGINT", 0, None),
     "ring_device.reset_device_id": ("VARCHAR", 0, None),
     "ring_device.repair_device_id": ("VARCHAR", 0, None),
+    "ring_device.clean_before_ms": ("BIGINT", 0, None),
 }
 # 401bfc8 already had the two counters of amendment 1 D1-1; a build to v3 alone had none of the later columns.
 _A1_COUNTERS = {"ring_decode_state.ambiguous_records", "ring_decode_state.lock_stops"}

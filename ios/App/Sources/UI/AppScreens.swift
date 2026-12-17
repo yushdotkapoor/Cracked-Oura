@@ -28,14 +28,16 @@ public final class AppScreens: @unchecked Sendable {
     public let wizard: WizardModel
     public let status: StatusModel
     public let server: ServerModel
+    /// The Today tab, over the process's one dashboard.
+    public let today: TodayScreen
     private let importer: BundleImporter
     private let holding: BundleHolding?
 
     /// `server`: the wizard's and the status screen's server in place of the one the credentials name (the
     /// debug build's scripted one, `ScriptedFakes`). `askPermissions` asks iOS for what the app needs besides
     /// Bluetooth (the notifications), at the wizard's P5 (m-D10). `keepScreenOn` turns auto-lock off and on as
-    /// the wizard says (`WizardModel.keepsScreenOn`).
-    public init(services: AppServices, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
+    /// the wizard says (`WizardModel.keepsScreenOn`). `dashboard` is made from the same services.
+    public init(services: AppServices, dashboard: DashboardModel, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
                 server scripted: ServerAPI? = nil, askPermissions: @escaping @Sendable () -> Void = {},
                 keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }) {
         let parts = services.parts
@@ -74,7 +76,8 @@ public final class AppScreens: @unchecked Sendable {
         let hosts = HostQuestion()
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
                                   credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log)
-        self.server = ServerModel(importer: importer, holding: holding, hosts: hosts)
+        self.server = ServerModel(importer: importer, holding: holding, hosts: hosts, imported: { await dashboard.refresh() })
+        today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock)
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
     }
