@@ -8,6 +8,12 @@ import XCTest
 @testable import OuraRing
 @testable import RingCore
 
+/// The scrubbed lines, into a recorded log.
+private struct LoggedSink: LogSink {
+    let log: Log
+    func write(category: String, message: String) { log.note(category, message) }
+}
+
 final class UIAppScreensTests: XCTestCase {
     static let start: UInt64 = 1_800_000_000_000
     let serial = "RINGB"
@@ -27,11 +33,12 @@ final class UIAppScreensTests: XCTestCase {
 
         /// `backend` and `transport`: a Keychain and a server for a real import (default: none needed). `server`:
         /// the wizard's server in place of the credentials' (AppScreens' `server`). `keyedProbeReply`: the
-        /// wizard's, in place of Parts' default (the shipped value).
+        /// wizard's, in place of Parts' default (the shipped value). `keepsSyncLog`: the log also goes to the file
+        /// the owner can send, as in the app.
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
              server: ServerAPI? = nil, keyedProbeReply: KeyedProbeReply? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
-             dashboardToken: DashboardToken? = nil) throws {
+             dashboardToken: DashboardToken? = nil, keepsSyncLog: Bool = false) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
             keychain = KeychainStore(backend: backend ?? InMemoryKeychain())
@@ -43,6 +50,11 @@ final class UIAppScreensTests: XCTestCase {
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
                 central: BLECentral(driver: driver), runTime: { _ in {} })
             if let keyedProbeReply { parts.keyedProbeReply = keyedProbeReply }
+            if keepsSyncLog {
+                let file = SyncLogFile(files: files, clock: clock)
+                parts.syncLog = file
+                parts.log = SystemLog(sink: BothLogSinks(LoggedSink(log: log), file))
+            }
             services = AppServices(parts)
             tokens = OwnedTokens(dashboardToken)
             screens = AppScreens(services: services, dashboard: DashboardModel(services: services, tokens: tokens), pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),

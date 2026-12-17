@@ -982,9 +982,10 @@ links to its section, which says what to run and what to send back.
 - **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Ring Sync until
   the morning, and do not force-quit it. In the morning, collect the night's log on the Mac:
   [J5](dev/ring-device-tests.md#j5-background-connections-overnight-after-the-switch-over-with-the-normal-app).
-- **The sync log, within a day of R16.** The phone keeps it only about a day:
-  [Collect the sync log within a day](dev/ring-device-tests.md#collect-the-sync-log-within-a-day).
-  Keep the `.logarchive` on the Mac and never paste or upload it: it holds the whole phone's log.
+- **The sync log, within a day of R16.** Send it with the phone's own button (7.7): Ring Sync keeps its
+  latest lines, 1 MiB at most. The copy in the iPhone's log, which you collect with the Mac, lasts only
+  about a day: [Collect the sync log within a day](dev/ring-device-tests.md#collect-the-sync-log-within-a-day).
+  If you use the Mac, keep the `.logarchive` on the Mac and never paste or upload it: it holds the whole phone's log.
   Send back only the lines that section names.
 - **M 8 again after the first reboot that kept the ring's memory** (for example after its battery ran
   flat): run 6.8 step 2 again and send the file
@@ -1349,10 +1350,13 @@ phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), nev
 `add-app` in 5.2, which would stop the uploads. Then, on the iPhone, remove the profile (Settings > General >
 VPN & Device Management) and the home-screen icon. To have it back, do 8.1 for this phone.
 
-### 7.7 Server: read the sync log a phone sent
+### 7.7 iPhone, then Server: send and read the sync log
 
 Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
-last log of each phone, at most 1 MiB. To read it:
+last log of each phone, at most 1 MiB.
+
+On the iPhone, in Ring Sync: **Status**, then **Send sync log** (top left). When the log has arrived, the phone says
+"Sent." and names the command below. Then, on the server:
 
 ```sh
 cd ~/Oura

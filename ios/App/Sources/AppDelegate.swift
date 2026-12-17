@@ -18,6 +18,8 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
     static let refreshTask = "org.crackedoura.ring.refresh"
 
     public private(set) var services: AppServices?
+    /// The services' log, which is also kept in the file; the system log alone when the storage could not be opened.
+    private var log: Log { services?.parts.log ?? SystemLog() }
 
     public func application(_ application: UIApplication,
                             didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -34,7 +36,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             self.services = services
             services.launch()
         } catch {
-            SystemLog().note("background", "the app's storage could not be opened")
+            log.note("background", "the app's storage could not be opened")
         }
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -55,7 +57,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
     /// The background refresh task: schedules the next one first, then arms where due and uploads. Each run, its
     /// expiry and its length are logged, so that M 19 (how often iOS runs it) can be read from the sync log.
     private func refresh(_ task: BGTask) {
-        let log = SystemLog()
+        let log = log
         let startedAt = Date()
         log.note("background", "refresh task: started")
         scheduleRefresh()
@@ -80,7 +82,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         do {
             try BGTaskScheduler.shared.submit(request)
         } catch {
-            SystemLog().note("background", "refresh task not scheduled")
+            log.note("background", "refresh task not scheduled")
         }
     }
 
@@ -91,15 +93,21 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         var system = utsname()
         uname(&system)
         let model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        return AppServices.Parts(
+        let iOS = ProcessInfo.processInfo.operatingSystemVersion
+        let os = "iOS \(iOS.majorVersion).\(iOS.minorVersion).\(iOS.patchVersion)"
+        let syncLog = SyncLogFile(files: files, clock: SystemClock())
+        let log = SystemLog(sink: BothLogSinks(SystemLogSink(), syncLog))
+        log.note("background", "launch: app \(version), \(os), \(model)")   // once: these parts are made once
+        var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(), accounts: SecItemAccountListing(),
             identities: SecIdentityKeychain(), connections: PinnedConnectionFactory(), cipher: AESCipher(),
             digest: CryptoKitDigest(), clock: SystemClock(), zone: SystemTimeZone(), ids: SystemIDSource(),
-            notifier: LocalNotifier(), log: SystemLog(),
-            appInfo: (app: version, os: "iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", model: model),
+            notifier: LocalNotifier(), log: log,
+            appInfo: (app: version, os: os, model: model),
             central: BLECentral.shared,
             runTime: { onExpiry in await RunTime.begin(UIApplication.shared, onExpiry: onExpiry) })
+        parts.syncLog = syncLog
+        return parts
     }
 }
 

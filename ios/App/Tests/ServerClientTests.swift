@@ -571,6 +571,32 @@ final class ServerClientTests: XCTestCase {
         else { return XCTFail("a response after a refused challenge is not taken") }
     }
 
+    /// Amendment 31 §7: the numbers are shown, and nothing else of the error is.
+    func testTheFailuresText() {
+        func failure(_ code: Int, _ info: [String: Any] = [:], domain: String = NSURLErrorDomain, refused: Bool = false) -> TransportFailure {
+            let all = info.merging([NSLocalizedDescriptionKey: "Could not reach ring.example.test", NSURLErrorFailingURLStringErrorKey: "https://ring.example.test:27443/api",
+                                    "NSErrorPeerAddressKey": "192.0.2.7", "_kCFStreamErrorDomainKey": 3]) { a, _ in a }
+            guard case .failure(let failure) = HTTPResponse.from(data: nil, response: nil, error: NSError(domain: domain, code: code, userInfo: all),
+                                                                 challengeRefused: refused) else { return .cancelled }
+            return failure
+        }
+        let stream = "_kCFStreamErrorCodeKey"
+        for (made, text) in [
+            (failure(-1200, [stream: -9802]), "tls, error -1200, stream -9802"), (failure(-999, refused: true), "tls, refused by this app"),
+            (.tls, "tls"), (failure(-1001), "timeout, error -1001"), (failure(-1005, [stream: 54]), "closedWithoutResponse, error -1005, stream 54"),
+            (failure(-1004, [stream: NSNumber(value: 61)]), "network, error -1004, stream 61"), (failure(-999), "cancelled, error -999"),
+            (failure(-1200, [stream: "ring.example.test"]), "tls, error -1200"), (failure(7, domain: "ring.example.test"), "network"),
+        ] {
+            for shown in ["\(made)", String(describing: made), String(reflecting: made)] { XCTAssertEqual(shown, text) }
+            var dumped = ""
+            dump(made, to: &dumped)
+            for part in ["example", "192.0.2", "https", "reach"] { XCTAssertFalse(dumped.contains(part), dumped) }
+        }
+        XCTAssertEqual(failure(-1200, [stream: -9802]), .tls, "the numbers decide nothing")
+        XCTAssertEqual(failure(-1200), .refusedByThisApp)
+        XCTAssertNotEqual(failure(-1001), failure(-1004))
+    }
+
     func testTheURLRequestSent() throws {
         let request = HTTPRequest(method: "POST", url: URL(string: "https://h.test:1/api/ring/v1/batches")!,
                                   headers: ["Authorization": "Bearer x", "Content-Type": ServerClient.batchMediaType],

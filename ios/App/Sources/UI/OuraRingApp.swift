@@ -96,6 +96,7 @@ private struct RootView: View {
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) { Button("Server") { navigation.showServer() } }
                     }
+                    .modifier(SendSyncLog(sender: screens.syncLog))
                     .navigationDestination(for: AppNavigation.StatusPage.self) { _ in
                         ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
                     }
@@ -120,6 +121,30 @@ private struct RootView: View {
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }
         #endif
+    }
+}
+
+/// The Status screen's "Send sync log", and the alert that says what came of it.
+private struct SendSyncLog: ViewModifier {
+    let sender: SyncLogSender
+    @StateObject private var redraw: Redraw
+
+    init(sender: SyncLogSender) {
+        self.sender = sender
+        _redraw = StateObject(wrappedValue: Redraw(sender.onChange))
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Send sync log") { Task { await sender.send() } }.disabled(sender.isSending)
+                }
+            }
+            .alert("Sync log", isPresented: Binding(get: { sender.said != nil }, set: { if !$0 { sender.dismiss() } }),
+                   presenting: sender.said) { _ in
+                Button("OK") {}
+            } message: { Text(verbatim: $0) }
     }
 }
 

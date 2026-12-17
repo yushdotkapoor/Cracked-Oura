@@ -11,7 +11,8 @@
 //   TransportFailure             what "no response" was (TLS, a closed connection, a timeout, ...), from the
 //                                URL error code; A3's last two rows and the "certificate problem" count need it.
 //   RetryAfter                   the Retry-After header, read without overflow, and amendment 16's bound.
-//   ServerClient                 RingCore's `ServerAPI` (the wizard's calls) and the batch upload (endpoint 1).
+//   ServerClient                 RingCore's `ServerAPI` (the wizard's calls), the batch upload (endpoint 1) and the
+//                                owner's sync log (endpoint 8).
 //   PinnedURLSessionTransport    the real transport, only where Security exists: an ephemeral URLSession
 //                                whose delegate pins the bundle's CA and answers with the bundle's identity
 //                                (TLSDelegate.swift). There is no transport anywhere else, so nothing can
@@ -302,12 +303,8 @@ public struct HTTPResponse: Sendable {
     /// error says (a cancelled challenge surfaces as "cancelled"), and it is never a response.
     public static func from(data: Data?, response: URLResponse?, error: Error?, challengeRefused: Bool)
         -> Result<HTTPResponse, TransportFailure> {
-        if challengeRefused { return .failure(.tls) }
-        if let error {
-            let nsError = error as NSError
-            let code = nsError.domain == NSURLErrorDomain ? nsError.code : 0
-            return .failure(TransportFailure.classify(urlErrorCode: code))
-        }
+        if challengeRefused { return .failure(.refusedByThisApp) }
+        if let error { return .failure(.from(error as NSError)) }
         guard let http = response as? HTTPURLResponse else { return .failure(.closedWithoutResponse) }
         var headers: [String: String] = [:]
         for (name, value) in http.allHeaderFields {
@@ -317,20 +314,37 @@ public struct HTTPResponse: Sendable {
     }
 }
 
-/// Why no HTTP response arrived. Every case is "no answer" to the table of A3 (back off and keep the
+/// Why no HTTP response arrived. Each of the five is "no answer" to the table of A3 (back off and keep the
 /// file); `tls` and `closedWithoutResponse` also count towards "certificate problem" (A3's last row:
 /// nginx closes the connection with 444 for a missing or revoked client certificate).
-public enum TransportFailure: Error, Equatable, Sendable {
-    /// The handshake failed, a certificate was refused, or the TLS delegate refused a challenge.
-    case tls
+///
+/// The numbers are for the owner's eyes only (amendment 31 §7): `==` compares the name alone, so no decision
+/// depends on them. Nothing else is taken from the error, whose text and other keys hold the URL and the host.
+public struct TransportFailure: Error, Equatable, Sendable, CustomStringConvertible {
+    private enum Name: String { case tls, closedWithoutResponse, timeout, network, cancelled }
+
+    /// The handshake failed, a certificate was refused, or the TLS delegate refused a challenge. Without a number:
+    /// no connection could be made from the credentials.
+    public static let tls = TransportFailure(.tls)
     /// The connection closed with no response.
-    case closedWithoutResponse
-    case timeout
+    public static let closedWithoutResponse = TransportFailure(.closedWithoutResponse)
+    public static let timeout = TransportFailure(.timeout)
     /// Offline, no route, the name did not resolve, the connection was refused, the request could not be
     /// built, and every other error.
-    case network
+    public static let network = TransportFailure(.network)
     /// The app cancelled the request (the task was cancelled). Not an answer, and not recorded.
-    case cancelled
+    public static let cancelled = TransportFailure(.cancelled)
+    /// `tls`: the app's own check cancelled the connection (TLSDelegate.swift).
+    static let refusedByThisApp = TransportFailure(.tls, refused: true)
+
+    private let name: Name
+    private var refused = false
+    /// The `NSURLErrorDomain` code.
+    private var error: Int?
+    /// The stream's own code below it. Its list is not known (61: connection refused; -9802: TLS).
+    private var stream: Int?
+
+    private init(_ name: Name, refused: Bool = false) { (self.name, self.refused) = (name, refused) }
 
     /// From an `NSURLErrorDomain` code (the values of `URLError.Code`; any other domain gives 0).
     public static func classify(urlErrorCode code: Int) -> TransportFailure {
@@ -342,6 +356,22 @@ public enum TransportFailure: Error, Equatable, Sendable {
                                                                  // cannotParseResponse
         default: return .network
         }
+    }
+
+    /// Only integers leave `error` here.
+    static func from(_ error: NSError) -> TransportFailure {
+        let code = error.domain == NSURLErrorDomain ? error.code : nil
+        var failure = classify(urlErrorCode: code ?? 0)
+        failure.error = code
+        failure.stream = error.userInfo["_kCFStreamErrorCodeKey"] as? Int
+        return failure
+    }
+
+    public static func == (a: TransportFailure, b: TransportFailure) -> Bool { a.name == b.name }
+
+    /// `tls, error -1200, stream -9802`
+    public var description: String {
+        name.rawValue + (refused ? ", refused by this app" : "") + (error.map { ", error \($0)" } ?? "") + (stream.map { ", stream \($0)" } ?? "")
     }
 }
 
@@ -633,7 +663,7 @@ public struct ServerClient: ServerAPI {
 
     /// `GET /status`; the bundle import's test call (design v3 B2 step 4).
     public func statusCall() async -> ServerCallResult<ServerStatus> {
-        await call("GET", "/status", json: nil, expect: 200) { body in
+        await call("GET", "/status", body: nil, expect: 200) { body in
             guard let wire = try? JSONDecoder().decode(StatusWire.self, from: Data(body)), wire.contract == 1
             else { return nil }
             return ServerStatus(role: wire.role, serverTimeMs: wire.server_time_ms, rings: wire.rings.map(\.info),
@@ -643,7 +673,7 @@ public struct ServerClient: ServerAPI {
 
     public func ring(serial: String) async throws -> RingInfo? {
         guard Self.isSerial(serial) else { throw Self.refusedLocally }
-        let result: ServerCallResult<RingInfo> = await call("GET", "/rings/" + serial, json: nil, expect: 200) {
+        let result: ServerCallResult<RingInfo> = await call("GET", "/rings/" + serial, body: nil, expect: 200) {
             Self.ringInfo($0)
         }
         if case .refused(let error) = result, error.status == 404, error.code == "unknown_ring" { return nil }
@@ -653,7 +683,7 @@ public struct ServerClient: ServerAPI {
     public func escrowKey(serial: String, keyHex: String) async throws {
         guard Self.isSerial(serial), Self.isLowerHex(keyHex, count: 32) else { throw Self.refusedLocally }
         let body = JSONBody.object([("key_hex", .string(keyHex))])
-        try await call("PUT", "/rings/" + serial + "/key", json: body, expect: 204) { _ in () }.get()
+        try await call("PUT", "/rings/" + serial + "/key", body: body, expect: 204) { _ in () }.get()
     }
 
     /// `check_only` is sent only when true (amendment 29 §5.6): a server from before it refuses unknown keys
@@ -664,7 +694,7 @@ public struct ServerClient: ServerAPI {
                                                    ("offline_copy_confirmed", .bool(offlineCopyConfirmed))]
         if checkOnly { members.append(("check_only", .bool(true))) }
         let body = JSONBody.object(members)
-        try await call("PUT", "/rings/" + serial + "/key/verified", json: body, expect: 204) { _ in () }.get()
+        try await call("PUT", "/rings/" + serial + "/key/verified", body: body, expect: 204) { _ in () }.get()
     }
 
     /// `tz` is sent as given (amendment 14 G-4: the caller sanitises it). `start_hint_ms` only when set
@@ -686,7 +716,7 @@ public struct ServerClient: ServerAPI {
             members += [("clean_before_ms", .int(Int(cleanBeforeMs))), ("phone_now_ms", .int(Int(phoneNowMs)))]
         }
         let body = JSONBody.object(members)
-        return try await call("PUT", "/rings/" + serial, json: body, expect: 200) { Self.ringInfo($0) }.get()
+        return try await call("PUT", "/rings/" + serial, body: body, expect: 200) { Self.ringInfo($0) }.get()
     }
 
     // MARK: The dashboard token
@@ -696,7 +726,7 @@ public struct ServerClient: ServerAPI {
     /// changes nothing about the uploads, and the body of its 200 is a credential: read here, never logged.
     public func dashboardToken(code: DashboardCode) async -> ServerCallResult<DashboardToken> {
         let body = JSONBody.object([("code", .string(code.value))])
-        return await call("POST", "/dashboard-token", json: body, expect: 200) { body in
+        return await call("POST", "/dashboard-token", body: body, expect: 200) { body in
             struct Wire: Decodable {
                 let contract: Int
                 let token: String
@@ -704,6 +734,15 @@ public struct ServerClient: ServerAPI {
             guard let wire = try? JSONDecoder().decode(Wire.self, from: Data(body)), wire.contract == 1 else { return nil }
             return DashboardToken(wire.token)
         }
+    }
+
+    // MARK: Endpoint 8
+
+    /// `POST /diagnostics` (amendment 31 §4): replaces this phone's sync log on the server. Not part of `ServerAPI`:
+    /// only the owner's tap sends it, and its answer changes nothing about the uploads.
+    public func sendSyncLog(_ body: [UInt8]) async -> ServerCallResult<Void> {
+        await call("POST", "/diagnostics", body: body, type: "text/plain; charset=utf-8", expect: 204,
+                   timeoutSeconds: Self.uploadTimeoutSeconds) { _ in () }
     }
 
     // MARK: Plumbing
@@ -723,16 +762,15 @@ public struct ServerClient: ServerAPI {
         (try? JSONDecoder().decode(RingWire.self, from: Data(body)))?.info
     }
 
-    private func call<Value: Sendable>(_ method: String, _ path: String, json: [UInt8]?, expect: Int,
-                                       parse: ([UInt8]) -> Value?) async -> ServerCallResult<Value> {
+    private func call<Value: Sendable>(_ method: String, _ path: String, body: [UInt8]?, type: String = "application/json",
+                                       expect: Int, timeoutSeconds: Double = Self.callTimeoutSeconds, parse: ([UInt8]) -> Value?) async -> ServerCallResult<Value> {
         guard let url = address.url(path: Self.pathPrefix + path) else { return .noAnswer(.network) }
         var headers = ["Authorization": token.authorization, "Accept": "application/json"]
-        if let json {
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = String(json.count)
+        if let body {
+            headers["Content-Type"] = type
+            headers["Content-Length"] = String(body.count)
         }
-        let request = HTTPRequest(method: method, url: url, headers: headers, body: json,
-                                  timeoutSeconds: Self.callTimeoutSeconds)
+        let request = HTTPRequest(method: method, url: url, headers: headers, body: body, timeoutSeconds: timeoutSeconds)
         switch await transport.send(request) {
         case .failure(let failure):
             return .noAnswer(failure)
