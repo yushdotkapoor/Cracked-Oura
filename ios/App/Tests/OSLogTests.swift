@@ -1563,14 +1563,17 @@ final class OSLogTests: XCTestCase {
             }
             XCTAssertEqual(uses(of: ["lines", "return"], in: code, allowed: [
                 "varlines:[String]=[]", "lines.append(\"\")", "lines.append(counterBack?\"\":\"\")", "returnlines}",
-                "returnlines+[\"\"]}", "return[\"\"]}", "return[]}", "returnaboveTheCounter(",
+                "returnlines+[\"\"]}", "return[\"\"]}", "return[]}",
+                "returnaboveTheCounter(s,&ring,ownMs:ownMs,at:at,now:now,monoNow:monoNow)}",
             ]), [], "\(step) gives a line in a form this test does not read")
         }
         values["DrainEngine.swift: line"] = epochLines
         // FINAL logs the lines of these steps and no others.
         let engine = codeAndLiterals(drain, from: nil).code
         XCTAssertEqual(uses(of: ["epochLines"], in: engine, allowed: [
-            "varepochLines=epochStep(", "epochLines+=aheadOfTheCounter(", "epochLines{deps.log.note(\"\",\"\")}",
+            "varepochLines=epochStep(s,&after,now:now,monoNow:monoNow)if!firstLink{",
+            "epochLines+=aheadOfTheCounter(s,&after,now:now,monoNow:monoNow)}",
+            "epochLines{deps.log.note(\"\",\"\")}",
         ]), [], "FINAL's epoch lines come from elsewhere too")
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
