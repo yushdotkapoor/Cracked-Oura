@@ -11,6 +11,8 @@ The ring upload API, /api/ring/v1/ (design v3 A1 and A3).
        DELETE /rings/{serial}/reset        its withdrawal            device token   no body read
     7  POST /dashboard-token               one-time code for the     device token   4,096 bytes
                                            dashboard token (a30)
+    8  POST /diagnostics                   replace the phone's       device token   1,048,576 bytes
+                                           sync log (a31)
 
 Rules for every route here:
 
@@ -43,7 +45,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
 from backend.src.api import auth
-from backend.src.ring import role, service, wire
+from backend.src.ring import role, service, synclog, wire
 from backend.src.ring.errors import RingError, ring_error
 
 logger = logging.getLogger("RingAPI")
@@ -53,6 +55,8 @@ MAX_BATCH_BYTES = wire.MAX_BODY_BYTES            # endpoint 1
 MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4, 5 and 7, and the reset report
 RATE_MAX_REQUESTS = 300                          # per device token ...
 RATE_WINDOW_S = 600                              # ... in any 10 minutes, then 429 `rate`
+SYNC_LOG_MAX_REQUESTS = 6                        # endpoint 8, per device token ...
+SYNC_LOG_WINDOW_S = 3600                         # ... in any hour, then 429 `rate`
 BYTE_BUDGET_PER_DAY = 256 * 1024 * 1024          # per device token and UTC day, then 429 `byte_budget`
 MIN_FREE_BYTES = 3 * 1024 ** 3                   # 507 `disk_low` below this on the data directory's volume
 DAY_S = 86400
@@ -68,30 +72,46 @@ router = APIRouter(prefix=PREFIX, include_in_schema=False)
 
 class Limits:
     """
-    The two in-memory limits of A3, per device id. Used on the event loop only. A refused request is not
-    counted, so a client that waits `Retry-After` gets through. The byte budget is charged with the bytes
-    of body received (`_read_body`). A restart forgets both; `records_24h` in the ring object is the
-    figure that survives one.
+    The in-memory limits of A3 and of the sync log (a31), per device id. Used on the event loop only. A refused
+    request is not counted, so a client that waits `Retry-After` gets through. The byte budget is charged with
+    the bytes of body received (`_read_body`). A restart forgets them all; `records_24h` in the ring object is
+    the figure that survives one.
     """
 
     def __init__(self) -> None:
         self._requests: Dict[str, Deque[float]] = {}
+        self._sync_logs: Dict[str, Deque[float]] = {}
         self._bytes: Dict[str, Tuple[int, int]] = {}   # device id -> (UTC day number, bytes accepted that day)
 
     def reset(self) -> None:
         self._requests.clear()
+        self._sync_logs.clear()
         self._bytes.clear()
 
     def request(self, device_id: str) -> Optional[int]:
         """Counts one request; or returns the seconds to wait when 300 were made in the last 10 minutes."""
         now = _monotonic()
         stamps = self._requests.setdefault(device_id, deque())
-        while stamps and stamps[0] <= now - RATE_WINDOW_S:
+        retry_after = self._wait(stamps, now, RATE_MAX_REQUESTS, RATE_WINDOW_S)
+        if retry_after is None:
+            stamps.append(now)
+        return retry_after
+
+    @staticmethod
+    def _wait(stamps: Deque[float], now: float, maximum: int, window_s: int) -> Optional[int]:
+        while stamps and stamps[0] <= now - window_s:
             stamps.popleft()
-        if len(stamps) >= RATE_MAX_REQUESTS:
-            return max(1, int(stamps[0] + RATE_WINDOW_S - now) + 1)
-        stamps.append(now)
+        if len(stamps) >= maximum:
+            return max(1, int(stamps[0] + window_s - now) + 1)
         return None
+
+    def sync_log_refusal(self, device_id: str) -> Optional[int]:
+        """The seconds to wait when 6 sync logs were sent in the last hour, else None. Counts nothing."""
+        return self._wait(self._sync_logs.setdefault(device_id, deque()), _monotonic(),
+                          SYNC_LOG_MAX_REQUESTS, SYNC_LOG_WINDOW_S)
+
+    def count_sync_log(self, device_id: str) -> None:
+        self._sync_logs.setdefault(device_id, deque()).append(_monotonic())
 
     def _used(self, device_id: str, day: int) -> int:
         stored_day, used = self._bytes.get(device_id, (day, 0))
@@ -331,11 +351,29 @@ async def dashboard_token(request: Request) -> Response:
     return _json(await asyncio.to_thread(service.dashboard_token, device_id, body))
 
 
+@router.post("/diagnostics")
+@_guarded
+async def store_sync_log(request: Request) -> Response:
+    device_id = _device_only(request)
+    length = _declared_length(request, synclog.MAX_BYTES)
+    retry_after = limits.sync_log_refusal(device_id)
+    if retry_after is not None:
+        raise RingError(429, "rate", retry_after)
+    retry_after = limits.bytes_refusal(device_id, length)
+    if retry_after is not None:
+        raise RingError(429, "byte_budget", retry_after)
+    # Counted after both looks, so a refusal uses up none of the 6; nothing is awaited until _read_body charges.
+    limits.count_sync_log(device_id)
+    body = await _read_body(request, device_id, length, "bad_body")
+    await asyncio.to_thread(synclog.store, device_id, body)
+    return Response(status_code=204)
+
+
 @router.get("/status")
 @_guarded
 async def get_status(request: Request) -> Response:
     device_id = _gate(request)
-    # `devices` is for the owner (session or launch token), not for a device token (A4).
+    # `devices` and `sync_log` are for the owner (session or launch token), not for a device token (A4).
     return _json(await asyncio.to_thread(service.status, device_id is None))
 
 

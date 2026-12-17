@@ -965,6 +965,43 @@ describe('RingCardView', () => {
         assert.doesNotMatch(seen, /\bNone\b|backup/i);
     });
 
+    test('the sync log: its time, age, phone and size, and its last lines in a closed section', () => {
+        for (const status of [{ ...fx.STATUS_HEALTHY, sync_log: fx.SYNC_LOG }, { ...fx.STATUS_NO_RINGS, sync_log: fx.SYNC_LOG }]) {
+            const out = html(ready(status));
+            assert.match(visibleText(ready(status)), /Sync log\s+8 Dec 2026, 09:00 \(3 hours ago\)\s+From phone, 212,304 bytes\s+Last lines/);
+            assert.match(out, /<details><summary[^>]*>Last lines<\/summary><pre/);
+            assert.ok(out.includes(`>${fx.SYNC_LOG.tail.join('\n')}</pre></details>`));
+            assert.equal(out.split('data-fact="sync-log"').length, 2);
+        }
+    });
+
+    test('a line of the sync log is drawn as text: no tag, no code, no link', () => {
+        const line = '2026-12-08T08:58:01.120Z app <img src=x onerror="alert(1)"> `cli ring x` [a](javascript:b)';
+        const sync_log = { ...fx.SYNC_LOG, device: '<b>phone</b>', tail: [line] };
+        const state = ready({ ...fx.STATUS_HEALTHY, sync_log });
+        const raw = renderToStaticMarkup(createElement(card.RingCardView, { state }));
+        assert.doesNotMatch(raw, /<img|<b>|<a /);
+        assert.match(raw, /<pre[^>]*>2026-12-08T08:58:01\.120Z app &lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; `cli ring x` \[a\]\(javascript:b\)<\/pre>/);
+        assert.match(raw, /From &lt;b&gt;phone&lt;\/b&gt;/);
+    });
+
+    test('no sync log, or one of a wrong shape: nothing of it is drawn', () => {
+        const wrong = [null, undefined, 'x', 7, true, [], {}, [fx.SYNC_LOG], { ...fx.SYNC_LOG, received_at_ms: 'now' }, { ...fx.SYNC_LOG, received_at_ms: null }];
+        for (const status of [fx.STATUS_HEALTHY, fx.STATUS_NO_RINGS]) {
+            for (const sync_log of wrong) {
+                const out = html(ready({ ...status, sync_log } as unknown as RingStatus));
+                assert.doesNotMatch(out, /Sync log|<details|<pre/, JSON.stringify(sync_log));
+            }
+            assert.equal(html(ready({ ...status, sync_log: null })), html(ready(status)));
+        }
+        // Received, but the rest cannot be read: the time alone, and no empty section.
+        for (const tail of [null, 'x', {}, [], [null, 3, {}]]) {
+            const state = ready({ ...fx.STATUS_HEALTHY, sync_log: { received_at_ms: fx.SYNC_LOG.received_at_ms, tail } } as unknown as RingStatus);
+            assert.match(visibleText(state), /Sync log\s+8 Dec 2026, 09:00 \(3 hours ago\)\s+From an unnamed device, 0 bytes/);
+            assert.doesNotMatch(html(state), /<details/, JSON.stringify(tail));
+        }
+    });
+
     test('loading and error states', () => {
         assert.match(html({ phase: 'loading' }), /Loading ring status/);
         const out = html({ phase: 'error', message: 'Cannot reach the Cracked Oura server.' });
@@ -1121,6 +1158,7 @@ describe('a response that breaks the stated shape', () => {
         return structuredClone(fx.statusWith([fx.RING_TROUBLED, fx.RING_ENDED], {
             backup: { last_ok_at_ms: fx.NOW_MS - 50 * HOUR },
             import_retry: { count: 2, oldest_age_s: 9 * 86_400, retryable_sha256: 'a'.repeat(64), retryable_age_s: 3 * 86_400 },
+            sync_log: fx.SYNC_LOG,
         })) as unknown as Json;
     }
 
@@ -1138,9 +1176,9 @@ describe('a response that breaks the stated shape', () => {
 
     test('the full response has every field the fuzz is meant to reach', () => {
         const all = paths(full()).map(p => p.join('.'));
-        assert.equal(all.length, 119);
+        assert.equal(all.length, 126);
         for (const key of ['rings.0.last_new_records_received_ms', 'rings.1.last_new_records_received_ms', 'rings.0.last_upload.at_ms', 'rings.0.battery.percent', 'rings.0.decode.lock_stops',
-            'rings.0.key.warning', 'rings.1.end_at', 'backup.last_ok_at_ms', 'devices.1.revoked', 'import_retry.retryable_age_s', 'server_time_ms']) {
+            'rings.0.key.warning', 'rings.1.end_at', 'backup.last_ok_at_ms', 'devices.1.revoked', 'import_retry.retryable_age_s', 'server_time_ms', 'sync_log.tail.1']) {
             assert.ok(all.includes(key), key);
         }
         draw(full(), 'unchanged');
@@ -1155,7 +1193,7 @@ describe('a response that breaks the stated shape', () => {
                 drawn += 1;
             }
         }
-        assert.equal(drawn, 119 * 16);
+        assert.equal(drawn, 126 * 16);
     });
 
     test('every field null at once, and every field of one wrong kind at once', () => {

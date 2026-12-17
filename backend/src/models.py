@@ -5,14 +5,16 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+
 class Base(DeclarativeBase):
     pass
+
 
 # --- Daily Summaries ---
 
 class Sleep(Base):
     __tablename__ = "sleep"
-    
+
     id: Mapped[str] = mapped_column(String, primary_key=True)
     day: Mapped[date] = mapped_column(Date, unique=True, index=True)
     score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -24,6 +26,7 @@ class Sleep(Base):
     status: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     average_spo2: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     breathing_disturbance_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
 
 class Activity(Base):
     __tablename__ = "activity"
@@ -37,12 +40,12 @@ class Activity(Base):
     average_met: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     equivalent_walking_distance: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     contributors: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    
+
     # Detailed Data Sequences
     class_5_min: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     met: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     stress: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    
+
     # Activity Stats
     high_activity_met_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     high_activity_time: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -59,6 +62,7 @@ class Activity(Base):
     target_calories: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     target_meters: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+
 class Readiness(Base):
     __tablename__ = "readiness"
 
@@ -74,17 +78,19 @@ class Readiness(Base):
     recovery_high: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     day_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+
 class Resilience(Base):
     __tablename__ = "resilience"
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     day: Mapped[date] = mapped_column(Date, unique=True, index=True)
     level: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    
+
     # Flattened contributors
     sleep_recovery: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     daytime_recovery: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     stress: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
 
 # --- Sessions & Detailed Data ---
 
@@ -95,7 +101,7 @@ class SleepSession(Base):
     day: Mapped[date] = mapped_column(Date, index=True)
     start_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     end_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    type: Mapped[Optional[str]] = mapped_column(String, nullable=True) # e.g., 'sleep', 'nap'
+    type: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # e.g., 'sleep', 'nap'
     efficiency: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     latency: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     total_sleep_duration: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -105,7 +111,7 @@ class SleepSession(Base):
     awake_time: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     average_heart_rate: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     average_hrv: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    
+
     # Sequence fields (JSON)
     sleep_phase_5_min: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     sleep_phase_30_sec: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
@@ -119,13 +125,14 @@ class SleepSession(Base):
     bedtime_end: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     bedtime_start: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     lowest_heart_rate: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    low_battery_alert: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True) 
+    low_battery_alert: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     period: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     restless_periods: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     sleep_algorithm_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     sleep_score_delta: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     readiness_score_delta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     time_in_bed: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
 
 class Workout(Base):
     __tablename__ = "workout"
@@ -141,6 +148,7 @@ class Workout(Base):
     label: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     source: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
+
 class Meditation(Base):
     __tablename__ = "meditation"
 
@@ -150,6 +158,7 @@ class Meditation(Base):
     end_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     type: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     mood: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
 
 # --- High Frequency Data ---
 
@@ -162,12 +171,14 @@ class HeartRate(Base):
     # The ring_device.id whose decoder wrote the row; null for rows from an Oura export.
     ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
 
+
 class Temperature(Base):
     __tablename__ = "temperature"
 
     timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
     skin_temp: Mapped[float] = mapped_column(Float)
     ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
+
 
 class RingBattery(Base):
     __tablename__ = "ring_battery"
@@ -177,6 +188,7 @@ class RingBattery(Base):
     charging: Mapped[bool] = mapped_column(Boolean)
     in_charger: Mapped[bool] = mapped_column(Boolean)
     ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
+
 
 # --- Metadata ---
 
@@ -189,6 +201,7 @@ class RingConfiguration(Base):
     color: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     hardware_type: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
+
 class Tag(Base):
     __tablename__ = "tag"
 
@@ -197,6 +210,7 @@ class Tag(Base):
     end_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     tag_type_code: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     comment: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
 
 class CardiovascularAge(Base):
     __tablename__ = "cardiovascular_age"
@@ -248,6 +262,9 @@ class RingDevice(Base):
     reset_at_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     reset_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     repair_device_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # PKG-7a, rule CLEAN: a time no later than the reset that last emptied the ring's buffer, in the reporting
+    # phone's clock. Written by registration and `cli ring set-clean-before` only; never the cutover.
+    clean_before_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
 
 class RingUploadBatch(Base):
