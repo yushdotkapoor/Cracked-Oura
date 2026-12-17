@@ -15,6 +15,35 @@ final class SystemClockTests: XCTestCase {
         XCTAssertTrue(before <= now && now <= after, "\(before) <= \(now) <= \(after)")
     }
 
+    /// PKG-7 (S11): the same boot, and time that passes. Off Apple's systems there is none.
+    func testMonotonicCountsWithinOneBoot() async throws {
+        let clock = SystemClock(now: { Date(timeIntervalSince1970: 0) })   // the wall clock has no part in it
+        #if canImport(Darwin)
+        let a = try XCTUnwrap(clock.monotonic())
+        await clock.sleep(ms: 60)
+        let b = try XCTUnwrap(clock.monotonic())
+        XCTAssertNotNil(UUID(uuidString: a.bootId), a.bootId)
+        XCTAssertEqual(a.bootId, b.bootId)
+        XCTAssertTrue(b.ms >= a.ms + 55 && b.ms < a.ms + 2000, "\(a.ms), \(b.ms)")
+        #else
+        XCTAssertNil(clock.monotonic())
+        #endif
+    }
+
+    /// Linux cannot run the Darwin path, so its source is checked: `CLOCK_MONOTONIC` counts through sleep, the clocks that
+    /// stop then are not read, and the boot is the kernel's.
+    func testTheMonotonicClockIsTheOneThatCountsThroughSleep() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/SystemClock.swift")
+        let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+            .filter { !$0.drop(while: { $0 == " " }).hasPrefix("//") }.joined(separator: "\n")
+        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC)"))
+        XCTAssertTrue(code.contains("\"kern.bootsessionuuid\""))
+        for stops in ["CLOCK_UPTIME_RAW", "CLOCK_MONOTONIC_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock"] {
+            XCTAssertFalse(code.contains(stops), stops)
+        }
+    }
+
     func testSleepWaitsAboutThatLong() async {
         let clock = SystemClock()
         let start = clock.nowMs()

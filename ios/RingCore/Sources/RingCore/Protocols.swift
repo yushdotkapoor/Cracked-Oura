@@ -44,6 +44,23 @@ public protocol RingDigest: Sendable {
 public protocol RingClock: Sendable {
     func nowMs() -> UInt64
     func sleep(ms: UInt64) async
+    /// PKG-7 (S11): a clock no one can set, read with `nowMs()`; nil when the platform gives none.
+    func monotonic() -> MonoReading?
+}
+
+extension RingClock {
+    public func monotonic() -> MonoReading? { nil }
+}
+
+/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone) and the phone boot
+/// it belongs to. Two readings of the same boot measure elapsed time that no clock setting changes.
+public struct MonoReading: Equatable, Sendable {
+    public var bootId: String
+    public var ms: UInt64
+    public init(bootId: String, ms: UInt64) {
+        self.bootId = bootId
+        self.ms = ms
+    }
 }
 
 public protocol TimeZoneProvider: Sendable {
