@@ -280,7 +280,10 @@ final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
         if refuses { throw Refused() }
         return token(for: connection)
     }
-    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { lock.withLock { kept = (token, connection) } }
+    func store(_ token: DashboardToken, for connection: DashboardConnection, while isInForce: () -> Bool) throws {
+        lock.withLock { if isInForce() { kept = (token, connection) } }
+    }
+    func deleteOthers(than connection: DashboardConnection) throws { _ = self.token(for: connection) }
 }
 
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.

@@ -1222,9 +1222,12 @@ public struct BundleImporter: Sendable {
     private let uploads: UploadPauseClearing
     private let cleaner: BundleFileCleaner
     private let log: Log
+    private let confirmed: @Sendable () -> Void
 
+    /// `confirmed` runs once a bundle's credentials are in force, still within its import.
     public init(pkcs12: PKCS12Importing, confirmer: HostConfirming, connections: ConnectionFactory,
-                credentials: CredentialStore, uploads: UploadPauseClearing, cleaner: BundleFileCleaner, log: Log) {
+                credentials: CredentialStore, uploads: UploadPauseClearing, cleaner: BundleFileCleaner, log: Log,
+                confirmed: @escaping @Sendable () -> Void = {}) {
         self.pkcs12 = pkcs12
         self.confirmer = confirmer
         self.connections = connections
@@ -1232,6 +1235,7 @@ public struct BundleImporter: Sendable {
         self.uploads = uploads
         self.cleaner = cleaner
         self.log = log
+        self.confirmed = confirmed
     }
 
     /// Imports the bundle at `url`. One import at a time: while one runs, another returns
@@ -1320,6 +1324,7 @@ public struct BundleImporter: Sendable {
         }
 
         // In force from here on.
+        confirmed()
         do {
             try uploads.clearUploadPause()
         } catch {
@@ -1343,6 +1348,7 @@ public struct BundleImporter: Sendable {
         guard credentials.beginImport() else { throw CredentialError.importRunning }
         defer { credentials.endImport() }
         let found = try credentials.finishInterruptedImport()
+        if case .completed = found { confirmed() }
         if case .completed(let sha256?) = found {
             let removed = cleaner.remove(imported: sha256, at: url, digest: credentials.sha256Hex)
             log.note("upload", removed ? "interrupted import completed; bundle removed"

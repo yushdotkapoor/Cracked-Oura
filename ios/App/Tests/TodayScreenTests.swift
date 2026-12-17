@@ -208,6 +208,7 @@ final class TodayScreenTests: XCTestCase {
             await waitUntil("the load") { transport.waiting == 1 }
             leave(w.today)
             _ = try w.app.services.credentials.useServer(seed: 10)   // the load then locks: another certificate
+            w.tokens.unreadable = true                               // and does not know that its token is none for it
             transport.release()
             await load?.value
             XCTAssertEqual(w.model.state, .locked)
@@ -344,23 +345,50 @@ final class TodayScreenTests: XCTestCase {
 
     /// Another server's bundle: what came from the old one is dropped at once, not when Today is next shown.
     func testAnImportRefreshesTheDashboard() async throws {
-        for finishes in [true, false] { try await anImportRefreshesTheDashboard(finishes: finishes) }
+        for finishes in [true, false] { _ = try await anImport(finishes: finishes) }
     }
 
-    /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch.
-    private func anImportRefreshesTheDashboard(finishes: Bool) async throws {
+    /// Audit M2: a bundle of the same name with another certificate deletes the old token at once, without the owner,
+    /// also while the dashboard is locked: no import back brings it again. The same certificate keeps it.
+    func testAnImportDeletesTheTokenOfTheBundleLeft() async throws {
+        for unlocked in [true, false] {
+            let app = try await anImport(unlocked: unlocked)
+            XCTAssertEqual(app.tokens.keychain.items, [:], "unlocked \(unlocked)")
+            XCTAssertEqual(app.tokens.asked, unlocked ? 1 : 0)
+            await app.screens.today.dashboard.refresh()
+            XCTAssertEqual(app.screens.today.dashboard.state, .noAccess(device: testDevice))
+        }
+        let same = try await anImport(unlocked: false, seed: 9)
+        XCTAssertEqual(same.tokens.keychain.items.count, 1)
+        await same.screens.today.dashboard.refresh()
+        XCTAssertEqual(same.screens.today.dashboard.state, .locked)
+        // A Keychain that refuses then: the next launch, which completes the import, deletes it.
+        let late = try await anImport(finishes: false, deletes: false)
+        XCTAssertEqual(late.tokens.keychain.items.count, 1)
+        XCTAssertTrue(late.log.lines.contains("[dashboard] access: the token of the bundle before could not be deleted"), "\(late.log.lines)")
+        late.tokens.keychain.failsToDelete = false
+        late.screens.launch()
+        XCTAssertEqual(late.tokens.keychain.items, [:])
+    }
+
+    /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch. `seed`: the
+    /// certificate imported; the one in force before is 9. `deletes: false`: the dashboard's Keychain deletes nothing.
+    private func anImport(finishes: Bool = true, unlocked: Bool = true, seed: UInt8 = 11, deletes: Bool = true) async throws -> UIAppScreensTests.World {
         let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
         let transport = ScriptedTransport()
-        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 11))
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: seed))
         let backend = FailingKeychain()
         let app = try UIAppScreensTests.World(holding: holding, backend: backend, transport: transport,
                                               pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity), dashboardToken: testDashboardToken)
         _ = try app.services.credentials.useServer()
-        transport.then(json(200, dashboardPage("2026-12-10")))
-        await app.screens.today.dashboard.unlock()
-        XCTAssertNotNil(app.screens.today.face.page)
+        app.tokens.keychain.failsToDelete = !deletes
+        if unlocked {
+            transport.then(json(200, dashboardPage("2026-12-10")))
+            await app.screens.today.dashboard.unlock()
+            XCTAssertNotNil(app.screens.today.face.page)
+        }
         app.screens.today.disappeared()
 
         let received = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-received-" + UUID().uuidString.lowercased() + ".ouraring")
@@ -373,7 +401,8 @@ final class TodayScreenTests: XCTestCase {
         // Refused first: nothing changed, and the page stays.
         let refused = Task { await app.screens.server.importBundle(passphrase: "wrong") }
         await refused.value
-        XCTAssertNotNil(app.screens.today.face.page)
+        XCTAssertEqual(app.screens.today.face.page != nil, unlocked)
+        XCTAssertEqual(app.tokens.keychain.items.count, 1)
         let decided = Flag()
         backend.failWhen = { operation, service, account in
             if operation == "update", service == "server-config", account == "pending" { decided.set() }
@@ -388,6 +417,8 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual(message.contains("The import finishes when the app next starts"), !finishes)
         XCTAssertNil(app.screens.today.face.page)
         XCTAssertFalse(transport.requests.dropFirst().contains { $0.url.path == DashboardClient.todayPath }, "the old token went nowhere")
+        backend.failWhen = nil
+        return app
     }
 
     func testWhereTheTapsLead() {

@@ -77,7 +77,12 @@ public final class AppScreens: @unchecked Sendable {
                              wake: { _ = services.wake() })
         let hosts = HostQuestion()
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
-                                  credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log)
+                                  credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log,
+                                  confirmed: {
+                                      do { try dashboard.bundleChanged() } catch {
+                                          parts.log.note("dashboard", "access: the token of the bundle before could not be deleted")
+                                      }
+                                  })
         self.server = ServerModel(importer: importer, holding: holding, hosts: hosts, imported: { await dashboard.refresh() })
         syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock)

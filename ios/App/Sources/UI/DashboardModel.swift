@@ -291,6 +291,12 @@ public final class DashboardModel: @unchecked Sendable {
         }
     }
 
+    /// Another bundle is in force, or the same one again: a token kept for another connection is deleted, also while the
+    /// dashboard is locked.
+    public func bundleChanged() throws {
+        if let connection = try server.connection() { try tokens.deleteOthers(than: connection) }
+    }
+
     // MARK: The day
 
     public func previousDay() async { await move { $0.goToPrevious() } }
@@ -432,7 +438,7 @@ public final class DashboardModel: @unchecked Sendable {
         switch await Task(operation: { [server] in await server.access(code) }).value {
         case .granted(let token, let connection):
             do {
-                try tokens.store(token, for: connection)
+                try tokens.store(token, for: connection) { (try? server.connection()) == connection }
                 next = .locked
             } catch {
                 next = .accessFailed(.notSaved)

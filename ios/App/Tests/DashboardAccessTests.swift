@@ -203,6 +203,22 @@ final class DashboardAccessTests: XCTestCase {
         }
     }
 
+    /// Audit M2: another bundle comes into force, under the same name, while the code is out. The token that comes is the
+    /// old connection's, and is not kept.
+    func testATokenOfABundleLeftMeanwhileIsNotKept() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport
+        transport.hold()
+        transport.then(json(200, Self.granted))
+        let run = Task { await model.submit("ABCD-EFGH") }
+        await waitUntil("the request") { transport.waiting == 1 }
+        _ = try w.app.services.credentials.useServer(seed: 12)
+        transport.release()
+        await run.value
+        XCTAssertEqual(w.tokens.keychain.items, [:])
+        XCTAssertEqual(model.state, .accessFailed(.notSaved))
+    }
+
     private static func wait(_ done: () -> Bool) {
         let deadline = Date() + 5
         while !done(), Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
@@ -223,7 +239,7 @@ final class DashboardAccessTests: XCTestCase {
         await model.refresh()
         transport.release()
         await run.value
-        XCTAssertEqual(w.tokens.kept, [testDevice: testDashboardToken])
+        XCTAssertEqual(w.tokens.kept, [testDashboardToken])
         XCTAssertEqual(model.state, .locked)
     }
 
@@ -272,7 +288,7 @@ final class DashboardAccessTests: XCTestCase {
         let w = try await World.entering()
         await w.submit(json(200, Self.granted))
         XCTAssertEqual(w.model.state, .locked)
-        XCTAssertEqual(w.tokens.kept, [testDevice: testDashboardToken])
+        XCTAssertEqual(w.tokens.kept, [testDashboardToken])
         await w.model.refresh()
         XCTAssertEqual(w.transport.requests.count, 1, "no token in memory to ask Today with")
         XCTAssertEqual(w.model.state, .locked)
@@ -291,7 +307,7 @@ final class DashboardAccessTests: XCTestCase {
         XCTAssertEqual(w.model.state, .accessFailed(.notSaved))
         XCTAssertEqual(w.model.state.text, "Access could not be saved on this iPhone. Run the command again for a new code.")
         XCTAssertEqual(w.model.state.accessButton, .tryAgain)
-        XCTAssertEqual(w.tokens.kept, [:])
+        XCTAssertEqual(w.tokens.kept, [])
         await w.model.refresh()
         await w.model.unlock()
         XCTAssertEqual(w.transport.requests.count, 1, "no token in memory to ask Today with")
@@ -306,7 +322,7 @@ final class DashboardAccessTests: XCTestCase {
         w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         w.model.getAccess()
         await w.submit(json(200, Self.granted))
-        XCTAssertEqual(Array(w.tokens.keychain.items.keys), [testDevice])
+        XCTAssertEqual(Array(w.tokens.keychain.items.keys), [w.tokens.store.account(of: testConnection)])
         w.transport.then(json(200, dashboardPage("2026-12-10")))
         await w.model.unlock()
         // A new bundle while unlocked: its name has no token, so nothing is asked with the old one.
@@ -332,7 +348,7 @@ final class DashboardAccessTests: XCTestCase {
         XCTAssertEqual(w.transport.requests.count, 1, "the old token has left memory")
         let newer = "cod1_89abcdef_" + String(repeating: "C", count: 43)
         await w.submit(json(200, "{\"contract\": 1, \"token\": \"\(newer)\"}"))
-        XCTAssertEqual(w.tokens.kept[testDevice]?.authorization, "Bearer " + newer)
+        XCTAssertEqual(w.tokens.kept.first?.authorization, "Bearer " + newer)
         XCTAssertEqual(w.model.state, .locked)
     }
 
@@ -389,7 +405,7 @@ final class DashboardAccessTests: XCTestCase {
         run.cancel()   // the view that asked has gone
         transport.release()
         await run.value
-        XCTAssertEqual(w.tokens.kept, [testDevice: testDashboardToken])
+        XCTAssertEqual(w.tokens.kept, [testDashboardToken])
         XCTAssertEqual(model.state, .locked)
     }
 

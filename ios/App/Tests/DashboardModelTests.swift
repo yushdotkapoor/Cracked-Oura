@@ -179,7 +179,7 @@ final class DashboardModelTests: XCTestCase {
         unreadable.tokens.unreadable = true
         await unreadable.model.refresh()
         XCTAssertEqual(unreadable.model.state, .locked, "a store that cannot tell is not one without a token")
-        XCTAssertEqual(unreadable.tokens.kept, [testDevice: testDashboardToken], "and deletes nothing")
+        XCTAssertEqual(unreadable.tokens.kept, [testDashboardToken], "and deletes nothing")
         for w in [bare, noToken, ready, unreadable] { XCTAssertEqual(w.transport.requests.count, 0, "nothing is asked while locked") }
     }
 
@@ -296,17 +296,17 @@ final class DashboardModelTests: XCTestCase {
             let w = try await World.loaded()
             _ = try w.credentials.useServer(bundle, seed: seed)
             await w.model.refresh()
-            XCTAssertEqual(w.model.state, what == "name" ? .noAccess(device: "phone-2") : .locked, what)
+            XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), "\(what): the token is not this connection's")
             XCTAssertEqual(w.model.day, SelectedDay(), what)
             XCTAssertFalse(held(w.model).contains("2026-12"), what)
             await w.model.refresh()
             await w.model.latestDay()
             XCTAssertEqual(w.transport.requests.count, 1, what)
-            XCTAssertEqual(w.tokens.asked, 1, what)
-            // Face ID does not give the new server the old token either: it is deleted.
+            // Nor is the owner asked for a token that would not be given out.
             await w.model.unlock()
+            XCTAssertEqual(w.tokens.asked, 1, what)
             XCTAssertEqual(w.transport.requests.count, 1, what)
-            XCTAssertEqual(w.tokens.kept, [:], what)
+            XCTAssertEqual(w.tokens.kept, [], what)
             XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), what)
         }
         // The same bundle again changes nothing. A move by day and a return from the background find the change too.
@@ -317,13 +317,13 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(same.shownDay, "2026-12-10")
         _ = try same.credentials.useServer(Self.otherBundles()[0].1)
         await same.model.previousDay()
-        XCTAssertEqual(same.model.state, .locked)
+        XCTAssertEqual(same.model.state, .noAccess(device: testDevice))
         XCTAssertEqual(same.transport.requests.count, 2)
         let away = try await World.loaded()
         away.model.enterBackground()
         _ = try away.credentials.useServer(Self.otherBundles()[0].1)
         await away.model.comeBack()
-        XCTAssertEqual(away.model.state, .locked)
+        XCTAssertEqual(away.model.state, .noAccess(device: testDevice))
         XCTAssertEqual(away.transport.requests.count, 1)
     }
 
@@ -338,7 +338,7 @@ final class DashboardModelTests: XCTestCase {
         _ = try w.credentials.useServer(Self.otherBundles()[0].1)
         transport.release()
         await run.value
-        XCTAssertEqual(model.state, .locked)
+        XCTAssertEqual(model.state, .noAccess(device: testDevice))
         XCTAssertFalse(held(model).contains("2026-12"))
     }
 
@@ -352,7 +352,7 @@ final class DashboardModelTests: XCTestCase {
         _ = try w.credentials.useServer(Self.otherBundles()[0].1)
         tokens.release()
         await run.value
-        XCTAssertEqual(model.state, .locked)
+        XCTAssertEqual(model.state, .noAccess(device: testDevice))
         XCTAssertEqual(w.transport.requests.count, 0)
     }
 
