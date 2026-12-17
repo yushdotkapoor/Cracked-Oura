@@ -608,12 +608,15 @@ def test_a_server_that_does_not_start_says_why_in_the_printed_reason(server):
              "did not finish", "ERROR:    Traceback (most recent call last):",
              "ERROR:    Application startup failed. Exiting."]
     server.commit("journal-down:" + "\n".join(start * 2), "cannot add the column")  # systemd has tried it twice
+    (server.state / "noisy-shutdown").write_text("")  # the old process's last lines are not the reason
     result = server.run(wait_s=2)
     assert result.returncode == 1, result.stdout + result.stderr
     lines = result.stderr.splitlines()
     (at,) = (i for i, line in enumerate(lines) if "did not answer within 2s" in line)
     assert lines[at + 1:at + 6] == start[1:] + [alter]  # five lines at most, the first ones since the restart
     assert "Failed to initialize" not in lines[at + 6] and "Could not reach the ring" not in result.stderr
+    assert "while shutting down" in (server.state / "journal").read_text()
+    assert "while shutting down" not in result.stderr
     assert "ROLLED BACK" in result.stderr
     assert server.head() == server.old and server.deployed() == server.old
     assert not server.marker.exists()
