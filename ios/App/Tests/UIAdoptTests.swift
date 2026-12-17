@@ -66,7 +66,8 @@ final class UIAdoptStatusTests: XCTestCase {
         let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: Self.now - 1000, resumeCursorMs: 0,
                             recordsTotal: 0, keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 1,
                             cleanBeforeMs: Self.now - 2000, serverNowMs: Self.now + 300_000)
-        let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
+        let log = RecordingLog()
+        let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
                             server: { .status(ServerStatus(role: "live", serverTimeMs: Self.now, rings: [ring], backupLastOkMs: nil)) },
                             wake: {})
         XCTAssertNil(try store.read().rings[serial]?.cutoverUtcMs)
@@ -76,6 +77,7 @@ final class UIAdoptStatusTests: XCTestCase {
         XCTAssertEqual(try store.read().rings[serial]?.cleanBeforeMs, Self.now - 602_000)
         XCTAssertEqual(try store.read().rings[serial]?.cleanFrame,
                        PhoneReading(wallMs: Self.now, mono: MonoReading(bootId: "stepped", ms: Self.now)))
+        XCTAssertEqual(log.lines, ["[background] clocks: wall \(Self.now) ms, monotonic \(Self.now) ms, boot step"])
     }
 }
 

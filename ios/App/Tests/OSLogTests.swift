@@ -1505,6 +1505,9 @@ final class OSLogTests: XCTestCase {
             // the kinds of notification RingCore sends, as the scripted fakes' notifier logs them.
             "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
                                                 .resumeSync, .retryRejected].map(\.name),
+            // PKG-7's device check A3: Unix ms, ms since the phone's boot, the head of the boot's UUID.
+            "clock.nowMs()": ["0", "1800000000000"], "mono.ms": ["1", "259200000", "31536000000"],
+            "mono.bootId.prefix(4)": ["0123", "0A1B", "FFFF"],
             "WizardModel.swift: Self.describe(outcome)": ["finished", "latched"] + steps.map { "stopped at \($0)" },
             // The dashboard: a facade answer's status and size.
             "DashboardClient.swift: response.status": statuses + ["307", "404"],

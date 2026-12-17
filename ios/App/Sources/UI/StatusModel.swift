@@ -293,6 +293,12 @@ public final class StatusModel: @unchecked Sendable {
     /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2) and, when
     /// it has none, its clean time (PKG-7, rule CLEAN).
     public func refresh() async {
+        // PKG-7's device check A3 (docs/dev/ring-device-tests.md): the phone's two clocks, side by side.
+        if let mono = clock.monotonic() {
+            log.note("background", "clocks: wall \(clock.nowMs()) ms, monotonic \(mono.ms) ms, boot \(mono.bootId.prefix(4))")
+        } else {
+            log.note("background", "clocks: no monotonic reading")
+        }
         let answer = await server()
         if case .status(let status) = answer, (try? state.noteCutovers(status.rings, phoneNowMs: clock.nowMs(), mono: clock.monotonic())) == nil {
             log.note("upload", "status: the rings' cutovers could not be saved")

@@ -1,7 +1,8 @@
 # Ring device tests before the reset (the J tests)
 
 > **Project research, done once. Owners skip this,** except [Device run 1](#device-run-1-take-the-ring-over-on-this-phone-case-d)
-> at the end, the one allowed test of Take over. The owner's guide is [setup.md](../setup.md).
+> at the end, the one allowed test of Take over, and [device check A3](#device-check-a3-the-phones-two-clocks-before-pkg-7a-lands)
+> when asked for it. The owner's guide is [setup.md](../setup.md).
 > The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
 > 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
 > setup.md lists them under "First ring only, until measured". An owner with another model or
@@ -20,6 +21,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
+| A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | a build of **Ring Sync** with PKG-7a | no |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
@@ -473,6 +475,65 @@ latched, no back-off is stepped, and the ring's key and its pairing with the pho
 are. Turning Bluetooth back on is itself a moment the app connects: the sync starts as soon as the
 ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
 Device to hold syncing: that removes the phone's pairing with the ring.
+
+## Device check A3: the phone's two clocks (before PKG-7a lands)
+
+PKG-7a tells a restart of the ring from a change of the phone's clock by the phone's **monotonic clock**,
+which must go on counting while the phone sleeps, and which no clock setting may move. That comes from
+Apple's sources; this check measures it on the owner's iPhone.
+
+Each time the **Status** tab opens or is pulled down, Ring Sync logs one line (category `background`):
+
+    clocks: wall <Unix ms> ms, monotonic <ms> ms, boot <first 4 characters of the boot's id>
+
+A "reading" below is one pull-down of the **Status** tab; write down which step it belongs to. The server
+need not answer. Install the build you were given for this check over the app, with the same team and bundle
+id ([setup.md](../setup.md) 7.4). Until PKG-7a is on `main`, do not run `ios/scripts/update-phone.sh`: it
+installs `main`.
+
+### Part 1: sleep, a clock change, a restart (about 15 minutes)
+
+1. Unplug the iPhone. Take a reading, lock the phone for at least one minute, unlock it, take a reading.
+2. Settings > Bluetooth: **off**, so that the ring does not sync with a wrong clock. (The switch in Control
+   Center is not enough.)
+3. Settings > General > Date & Time: turn **Set Automatically** off, set the time one hour ahead, take a
+   reading. Turn **Set Automatically** on again, check that the time is right, take a reading.
+4. Settings > Bluetooth: **on**.
+5. Restart the iPhone, unlock it, take a reading. This is also the first reading of part 2.
+6. Collect the log the same day, on the Mac:
+
+       sudo log collect --device --last 2h --output clocks.logarchive
+       log show --archive clocks.logarchive --predicate 'subsystem == "org.crackedoura.ring" AND eventMessage CONTAINS "clocks: "' > clocks-1.txt
+       sed -n 's/.*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3/p' clocks-1.txt | awk '{printf "boot %s  wall %s  monotonic %s  difference %.0f\n", $3, $1, $2, $1 - $2}'
+
+   The last command prints one line per reading, with `difference` = wall - monotonic in ms.
+
+### Part 2: the rate over three days
+
+Use the phone as usual for at least three days (sleep, charging, **Set Automatically** on). Do not restart
+it and do not change its clock. Take a reading once or twice a day, and one at the end. The phone may keep
+its log for only about a day, so each evening repeat step 6 with `--last 24h`, a new archive name and
+`clocks-2.txt`, `clocks-3.txt` and so on.
+
+The rate error, from the first and the last reading of part 2:
+
+    ppm = (last difference - first difference) / (last monotonic - first monotonic) × 1,000,000
+
+### Pass
+
+| Check | Must hold |
+|---|---|
+| step 1, sleep | `difference` changes by at most 1000; `monotonic` grows by 60,000 or more; same `boot` |
+| step 3, clock change | `difference` grows by about 3,600,000, then returns; `monotonic` only grows, by the real time between the readings; same `boot` |
+| step 5, restart | `boot` is another one, and `monotonic` starts again from a small value |
+| part 2, rate | the same `boot` throughout, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
+
+**Fail:** any other result, or the line `clocks: no monotonic reading`. Report a rate over 20 ppm before
+PKG-7a lands; over 100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+
+**Send back:** the lines the last command prints, each with its step, and the rate. They hold no serial, key
+or record. Keep the archives on the Mac and delete them once the lines are sent: they hold the whole phone's
+log.
 
 ## Device run 1: take the ring over on this phone (case d)
 
