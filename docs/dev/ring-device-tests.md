@@ -612,7 +612,7 @@ part 2 then allows none for three days.
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
 | 4 | Restart the iPhone (A3's step 6 is this restart), unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
 | 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Use the passphrase **D** printed, not 5.6's step 3. Here, `Not imported: …` is the right answer. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
-| 6 | What writing the log costs. Do this before check 4: it needs the ring, but no restart. Each line is written to the file before the app goes on. On the Mac, in Instruments, choose **System Trace** and this iPhone, and record an opening of the app after a force-quit, then a sync with the ring. In the trace, look at the app's file calls (`open`, `stat`, `write`, `rename`). Open the app again at the end | Measure three times. **Launch:** all file calls from the start to the first screen. **Drain:** the longest single line, and all lines of the sync together, against the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines; iOS decides when one expires. Expected (limits we chose, nothing is measured yet): launch under 50 ms, no line over 20 ms, under 1% of the sync, expiry under 1 second | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the file then needs its own queue |
+| 6 | What writing the log costs: each line is written to the file before the app goes on. Do this before check 4: it needs the ring, but no restart. Measure with **E** on the Mac. The install does not wait for this check | Only calls on the log's own file, `Log/sync.log`, count. **Launch:** all of them up to the first screen, under 50 ms. **Sync:** those of any one line, under 20 ms, and all of them together, under 1% of the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines, under 1 second; iOS decides when one expires. We chose these limits; nothing is measured yet | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the log then needs its own queue |
 
 In check 5, if it says "This phone now uses your server at …", stop and send that. The old settings are gone: make a new
 bundle (setup.md 5.2, 5.3, 5.5 to 5.7).
@@ -660,6 +660,25 @@ and data are not touched.
     cat "$T/pki/devices/other-ca.password"
 
 Do **not** run the `sudo … install` line it prints. The last line is the passphrase for the import.
+
+**E, on the Mac.** **Not tried yet**: Apple describes the template and what it records
+([Reducing disk writes](https://developer.apple.com/documentation/xcode/reducing-disk-writes)), but nobody has run these
+steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
+
+1. In Xcode, choose **Xcode** > **Open Developer Tool** > **Instruments**, then the **File Activity** template. At the top,
+   choose the iPhone and Ring Sync, and click record: that opens the app. Wait for its first screen.
+2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Status** shows a new time. Then stop. If the
+   trace holds only the last seconds, look in the recording options for a setting like "last … seconds", turn it off and
+   record again.
+3. Select **Filesystem Activity**. It lists each call with its size, its duration and its backtrace (the code that made
+   it). Count the calls whose file is `Log/sync.log`. We don't know whether it shows file names on an iPhone: if it doesn't,
+   count the calls whose backtrace holds `SyncLogFile`.
+4. Add up the durations as check 6 says. Calls that follow each other at once belong to one line. Apple names reads, writes
+   and mapped files; if opening a file is not listed, say so with the numbers.
+5. Open Ring Sync on the iPhone again: a force-quit app is not woken for the ring.
+
+If the template cannot record this app, or shows neither names nor a backtrace, stop there and say which: that is no failure.
+The **Expiry** number needs no Mac.
 
 ## Device run 1: take the ring over on this phone (case d)
 
