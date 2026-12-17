@@ -1410,6 +1410,13 @@ final class OSLogTests: XCTestCase {
 
     /// Round 5: whatever the scrubber takes, every message the app itself logs passes unchanged.
     func testEveryMessageTheAppLogsPassesUnchanged() throws {
+        let messages = try registeredMessages()
+        let changed = messages.filter { LogScrubber.scrub($0) != $0 }
+        XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
+    }
+
+    /// Every message the app logs, filled with every registered sample.
+    private func registeredMessages() throws -> [String] {
         // Each call of a method of `Log` (`.note(<category>, <message>)`, with or without space or a line break
         // before `(`) in the app's and RingCore's sources: its message is literals joined by `+`, or a choice
         // `c ? a : b` of them, filled with realistic samples of what it interpolates. A message of another
@@ -1600,9 +1607,79 @@ final class OSLogTests: XCTestCase {
                            "clock record known: the ring logs the clock command", "refresh task: expired",
                            "refresh task: completed after 146435 ms"])
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
-        let changed = messages.filter { LogScrubber.scrub($0) != $0 }
-        XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
+        return messages
     }
+
+    #if os(Linux) || os(macOS)
+    /// The app's own requests against the backend's endpoint (amendment 31 §4), each body from a phone of its own: the
+    /// endpoint takes 6 an hour from one. Then the first body with one byte the form does not allow.
+    private static let diagnosticsScript = """
+    import json, os, sys
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from fastapi.testclient import TestClient
+    from backend.src.api.main import app
+    from backend.src.ring import devices, role, synclog
+
+    asked = json.loads(sys.stdin.read())
+    role.write_role("live")
+    client = TestClient(app)
+
+    def post(number, request, body):
+        cert = "%040x" % number
+        device_id, token = devices.create_device("phone%d" % number, cert)
+        headers = {**request["headers"], "Authorization": "Bearer " + token, "X-Client-Fingerprint": cert}
+        status = client.post(request["target"], content=body, headers=headers).status_code
+        kept = [log for log in synclog.stored() if log.device_id == device_id]
+        return [status, bool(kept) and devices.read_private(synclog._path(device_id)) == body]
+
+    taken = [post(number, request, request["body"].encode("ascii")) for number, request in enumerate(asked)]
+    bad = post(len(asked), asked[0], asked[0]["body"].encode("ascii").replace(b" ", b"\\x1b", 1))
+    print(json.dumps({"taken": taken, "bad": bad}))
+    """
+
+    /// Amendment 31 §10, App 12: the backend takes what the app's file makes of every registered message and of one at
+    /// the scrubber's cut, in the request the app sends.
+    func testTheBackendTakesTheSyncLogsLines() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let long = String(repeating: "word ", count: 120)
+        XCTAssertGreaterThan(LogScrubber.scrub(long).utf8.count, LogScrubber.maxLength - 1)
+        let messages = [long] + (try registeredMessages())
+        let categories = LogScrubber.categories.sorted() + ["none of them"]
+        let transport = ScriptedTransport()
+        // So few that the file drops none, however long they are.
+        let perBody = 1900
+        for start in stride(from: 0, to: messages.count, by: perBody) {
+            let scratch = try CrossCheck.scratchDirectory("synclog-lines")
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let file = SyncLogFile(files: try DarwinFileStore(root: scratch.path), clock: SteppedClock(1_800_000_000_364))
+            let log = SystemLog(sink: file), part = messages[start...].prefix(perBody)
+            for (number, message) in part.enumerated() { log.note(categories[number % categories.count], message) }
+            let (body, leftOut) = file.outgoing()
+            XCTAssertEqual(leftOut, 0)
+            XCTAssertEqual(body.filter { $0 == 0x0a }.count, part.count)
+            transport.then(plain(204))
+            _ = await ServerClient(address: testAddress, token: testToken, transport: transport).sendSyncLog(body)
+        }
+        XCTAssertEqual(Set(transport.requests.map(\.method)), ["POST"])
+        let asked: [[String: Any]] = transport.requests.map {
+            ["target": $0.url.path, "headers": $0.headers, "body": String(decoding: $0.body ?? [], as: UTF8.self)]
+        }
+        let answers = try ServerContractCrossCheckTests.backend(python, Self.diagnosticsScript,
+                                                                input: Array(try JSONSerialization.data(withJSONObject: asked)))
+        let taken = try XCTUnwrap(answers["taken"] as? [[Any]])
+        XCTAssertEqual(taken.count, (messages.count + perBody - 1) / perBody)
+        XCTAssertEqual(taken.map { $0.first as? Int }, taken.map { _ in 204 })
+        XCTAssertEqual(taken.map { $0.last as? Bool }, taken.map { _ in true }, "stored as sent")
+        let bad = try XCTUnwrap(answers["bad"] as? [Any])
+        XCTAssertEqual(bad.first as? Int, 400)
+        XCTAssertEqual(bad.last as? Bool, false)
+    }
+    #endif
 
     /// The failure's numbers pass, whatever they are.
     func testEveryFailureCodePasses() {
