@@ -309,9 +309,9 @@ def test_7_six_an_hour_per_device(api, monkeypatch):
 
     assert _send(other).status_code == 204
     assert upload(client, batch(records=[rec(1)])).status_code == 200
-    tick[0] += wait - 2
+    tick[0] = 1000.0 + 3600 - 0.001  # the first was sent at 1000: the last moment of its hour
     assert_error(_send(client), 429, "rate")
-    tick[0] += 2
+    tick[0] = 1000.0 + 3600
     assert _send(client).status_code == 204
     assert_error(
         _send(client), 429, "rate"

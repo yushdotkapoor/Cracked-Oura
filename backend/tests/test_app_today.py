@@ -402,6 +402,12 @@ def _assert_error(res, code, *secrets):
         assert secret not in res.text
 
 
+def test_the_error_statuses_are_the_contracts():
+    """_assert_error compares with the table itself, so the statuses the app acts on are written out here."""
+    assert {code: status for code, (status, _) in app_routes.ERRORS.items()} == {
+        "bad_day": 400, "no_data": 404, "not_found": 404, "internal": 500}
+
+
 @pytest.mark.parametrize("query", [
     "?day=bad", "?day=2026-02-30", "?day=2026-2-01", "?day=LATEST", "?day=latest%20", "?day=",
     "?day=%EF%BC%92%EF%BC%90%EF%BC%92%EF%BC%96-01-01", "?day=2026-01-01&day=2026-01-02", "?day=" + "9" * 5000,
