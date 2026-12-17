@@ -1364,11 +1364,17 @@ agent.
 
 **If it fails:** "No sync log is stored" means that no phone has sent one yet, or that you deleted it.
 
-To delete one phone's log, or every log when you give no name:
+To delete one phone's log:
 
 ```sh
 read -r -p 'Phone name: ' PHONE
 backend/venv/bin/python -m backend.src.cli ring diag "$PHONE" --delete
+```
+
+To delete the logs of all phones:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring diag --delete
 ```
 
 The phone keeps its own copy, and its next send brings these lines back. Backups do not contain the sync logs

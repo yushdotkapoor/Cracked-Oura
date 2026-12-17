@@ -244,6 +244,9 @@ BAD_BODIES = {
     "no time": b"app message\n",
     "no category": b"2026-12-16T18:25:48.364Z\n",
     "an upper-case category": b"2026-12-16T18:25:48.364Z App message\n",
+    "a category of 17 letters": b"2026-12-16T18:25:48.364Z "
+    + b"a" * 17
+    + b" message\n",
     "a message of 513 bytes": _HEAD + b"x" * 513 + b"\n",
     "a bad line after a good one": LINE + b"not a log line\n",
     "a bad line before a good one": b"not a log line\n" + LINE,
@@ -259,9 +262,19 @@ def test_6_a_body_with_one_bad_byte_is_refused_whole(api, body):
     assert _files() == [f"{device_id}.log"]
 
 
-def test_6_a_message_of_512_bytes_passes(api):
+GOOD_BODIES = {
+    "a message of 512 bytes": _HEAD + b"x" * 512 + b"\n",
+    "a category of 16 letters": b"2026-12-16T18:25:48.364Z "
+    + b"a" * 16
+    + b" message\n",
+    "every printable character": _HEAD + bytes(range(0x20, 0x7F)) + b"\n",
+}
+
+
+@pytest.mark.parametrize("body", GOOD_BODIES.values(), ids=GOOD_BODIES)
+def test_6_a_body_at_the_limits_of_the_form_passes(api, body):
     _, client = api.device()
-    assert _send(client, _HEAD + b"x" * 512 + b"\n").status_code == 204
+    assert _send(client, body).status_code == 204
 
 
 # --- The limits -------------------------------------------------------------------------------------
@@ -289,6 +302,17 @@ def test_7_six_an_hour_per_device(api, monkeypatch):
     assert_error(
         _send(client), 429, "rate"
     )  # only the first of the six had left the hour
+
+
+def test_7_a_request_still_sending_its_body_counts(api):
+    """Otherwise a phone could hold any number of requests open and have them all stored."""
+    _, client = api.device()
+    for _ in range(5):
+        assert _send(client).status_code == 204
+    seventh = []
+    steps = [LINE[:20], lambda: seventh.append(_send(client)), LINE[20:]]
+    assert _drive(api, client, steps, length=len(LINE))[0] == 204  # the sixth
+    assert_error(seventh[0], 429, "rate")
 
 
 def _left_of_six(client) -> int:
@@ -324,6 +348,19 @@ def test_9_no_ring_is_needed_but_a_role_is(api):
     assert _send(client).status_code == 204  # no ring was authorised
     api.role(None)
     assert_error(_send(client), 503, "role_not_set")
+
+
+def test_the_store_does_not_run_on_the_event_loop(api, monkeypatch):
+    """It waits for a file lock and an fsync, which would hold up every other request."""
+    _, client = api.device()
+    on_the_loop = []
+    monkeypatch.setattr(
+        synclog,
+        "store",
+        lambda *_args: on_the_loop.append(asyncio._get_running_loop() is not None),
+    )
+    assert _send(client).status_code == 204
+    assert on_the_loop == [False]
 
 
 # --- Failures ---------------------------------------------------------------------------------------
@@ -568,6 +605,18 @@ def test_14_no_log(api, capsys, monkeypatch, argv):
     r = _diag(capsys, monkeypatch, *argv)
     assert (r.code, r.out, r.err) == (3, "", NO_LOG)
     assert list(_dir().iterdir()) == []
+
+
+@pytest.mark.parametrize("argv", [("other",), ("other", "--delete")])
+def test_14_a_phone_without_a_log_does_not_get_another_phones(
+    api, capsys, monkeypatch, argv
+):
+    device_id, _ = api.device()
+    api.device("other", OTHER_CERT)
+    _plant(device_id)
+    r = _diag(capsys, monkeypatch, *argv)
+    assert (r.code, r.out, r.err) == (3, "", NO_LOG)
+    assert _log(device_id).read_bytes() == LINE
 
 
 @pytest.mark.parametrize("argv", [("nobody",), ("nobody", "--delete")])
