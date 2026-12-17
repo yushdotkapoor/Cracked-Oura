@@ -12,7 +12,7 @@ final class ServerCodeTests: XCTestCase {
     private static let statuses = [400, 401, 403, 404, 409, 411, 413, 415, 418, 429, 500, 503, 507]
 
     func testAnUnknownCodeReachesNeitherTheLogFileNorTheBodySent() async throws {
-        let scratch = try CrossCheck.scratchDirectory("server-code")
+        let scratch = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-server-code-" + UUID().uuidString.lowercased())
         defer { try? FileManager.default.removeItem(at: scratch) }
         let files = try DarwinFileStore(root: scratch.path)
         let file = SyncLogFile(files: files, clock: SteppedClock(UIAppScreensTests.start)), log = SystemLog(sink: file)

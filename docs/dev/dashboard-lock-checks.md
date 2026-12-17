@@ -32,8 +32,8 @@ Expected: no failed step. Two tests matter most:
 - `testDeletingAServiceLeavesTheOthers`: deleting the dashboard token leaves the ring key and the server's credentials
   alone. If it fails, send the summary and install nothing.
 - `testAnItemOfTheOwnerIsNotReadWithoutAsking`: if it is listed as skipped, the simulator keeps no item that needs a
-  passcode, and only section 2 can show this. If it fails because the item could be read without asking, send the summary:
-  the simulator is then no proof either way, and check 2 decides.
+  passcode, or handed one over without asking. Either way it is no proof, and check 2 on the iPhone decides. If it fails,
+  send the summary and install nothing.
 
 ## 2. On the iPhone
 
