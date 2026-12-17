@@ -1126,9 +1126,11 @@ upload.
 
 `--reset-at` is your own note of when you last reset the ring: the local time, then your UTC offset on that
 day. For example, 9:30 in the evening in Pacific winter time is `--reset-at 2027-01-15T21:30:00-08:00` (in
-summer time, `-07:00`). With the offset, a note in local time is safe: the command turns it into UTC itself,
-and refuses a time without one. It also refuses a time that is clearly too late: more than 10 minutes after
-the ring's first record. If you are not sure, give the earliest time it can have been.
+summer time, `-07:00`). With the right offset, a note in local time is safe: the command turns it into UTC
+itself, and refuses a time without one. It also refuses a time that is clearly too late: more than 10 minutes
+after the ring's first record. If you are not sure, give the earliest time it can have been. Do not go
+earlier than you need to: the command cannot change the time afterwards, and one that is days too early can
+keep a later controlled reset refused.
 
 ```sh
 cd ~/Oura
