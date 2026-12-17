@@ -169,6 +169,7 @@ private struct StateCard: View {
 /// The one-time code's field. What was typed goes away with it once the code is sent.
 private struct CodeEntry: View {
     let dashboard: DashboardModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var typed = ""
 
     var body: some View {
@@ -180,6 +181,7 @@ private struct CodeEntry: View {
             .font(.title3.monospaced())
             .textFieldStyle(.roundedBorder)
             .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)   // typed text may not be redacted
             .onSubmit(send)
         HStack {
             Button("Continue", action: send).buttonStyle(.borderedProminent)

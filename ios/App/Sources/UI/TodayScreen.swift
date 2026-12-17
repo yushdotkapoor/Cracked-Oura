@@ -48,11 +48,12 @@ public final class TodayScreen: @unchecked Sendable {
     public func phaseChanged(to phase: Phase) -> Task<Void, Never>? {
         lock.withLock { isActive = phase == .active }
         switch phase {
-        case .inactive: return nil
         case .background:
             dashboard.enterBackground()
             return nil
-        case .active:
+        case .inactive, .active:
+            // Back from the background, the app is inactive before it is active: the lock falls while the page is
+            // still hidden. Only `.active` loads and asks.
             if dashboard.enterForeground() { lock.withLock { isDue = isUp } }
             return loadWhenDue()
         }

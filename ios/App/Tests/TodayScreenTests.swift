@@ -120,6 +120,32 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual(w.today.face.page?.day.text, "2026-12-12")
     }
 
+    /// The page is drawn again at `.active`, so after a long stay it must be gone by the `.inactive` before that.
+    func testALongStayLocksBeforeThePageIsDrawnAgain() async throws {
+        let w = try await World.shown()
+        w.today.phaseChanged(to: .inactive)
+        XCTAssertNotNil(w.today.face.page, "on the way out nothing changes")
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(w.app.clock.nowMs() + LockPolicy.backgroundLimitMs + 60_000)
+        XCTAssertNil(w.today.phaseChanged(to: .inactive))
+        XCTAssertNil(w.today.face.page)
+        XCTAssertTrue(w.today.face.isLocked)
+        XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
+        w.answerToday("2026-12-11")
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [2, 2])
+        XCTAssertEqual(w.today.face.page?.day.text, "2026-12-11")
+    }
+
+    /// The tab comes up while the app is inactive (a notification over it): nothing loads or asks yet.
+    func testNothingLoadsWhileTheAppIsInactive() async throws {
+        let w = try World()
+        w.today.phaseChanged(to: .active)
+        w.today.phaseChanged(to: .inactive)
+        XCTAssertNil(w.today.appeared())
+        XCTAssertEqual(w.tokens.asked, 0)
+    }
+
     /// On another tab the return locks, and asks nothing: neither the server nor the owner.
     func testAReturnWithAnotherTabUpOnlyLocks() async throws {
         let w = try await World.shown()
@@ -134,16 +160,23 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1])
     }
 
-    /// The load ends after the owner went to another tab: Face ID does not come up there.
+    /// The load ends after the owner went to another tab, or while the app is inactive: Face ID does not come up.
     func testTheQuestionDoesNotFollowToAnotherTab() async throws {
-        let w = try await World.shown()
-        w.today.disappeared()
-        _ = try w.app.services.credentials.useServer(seed: 10)   // the next load locks: another certificate
-        let load = w.today.appeared()
-        w.today.disappeared()
-        await load?.value
-        XCTAssertEqual(w.model.state, .locked)
-        XCTAssertEqual(w.tokens.asked, 1)
+        for leave in [{ $0.disappeared() }, { $0.phaseChanged(to: .inactive) }] as [(TodayScreen) -> Void] {
+            let w = try await World.shown()
+            let transport = w.transport
+            w.today.disappeared()
+            transport.hold()
+            w.answerToday()
+            let load = w.today.appeared()
+            await waitUntil("the load") { transport.waiting == 1 }
+            leave(w.today)
+            _ = try w.app.services.credentials.useServer(seed: 10)   // the load then locks: another certificate
+            transport.release()
+            await load?.value
+            XCTAssertEqual(w.model.state, .locked)
+            XCTAssertEqual(w.tokens.asked, 1)
+        }
     }
 
     /// Leaving for the code and back keeps the code field, and asks nothing.
@@ -275,12 +308,18 @@ final class TodayScreenTests: XCTestCase {
 
     /// Another server's bundle: what came from the old one is dropped at once, not when Today is next shown.
     func testAnImportRefreshesTheDashboard() async throws {
+        for finishes in [true, false] { try await anImportRefreshesTheDashboard(finishes: finishes) }
+    }
+
+    /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch.
+    private func anImportRefreshesTheDashboard(finishes: Bool) async throws {
         let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
         let transport = ScriptedTransport()
         let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 11))
-        let app = try UIAppScreensTests.World(holding: holding, backend: FailingKeychain(), transport: transport,
+        let backend = FailingKeychain()
+        let app = try UIAppScreensTests.World(holding: holding, backend: backend, transport: transport,
                                               pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity), dashboardToken: testDashboardToken)
         _ = try app.services.credentials.useServer()
         transport.then(json(200, dashboardPage("2026-12-10")))
@@ -299,11 +338,18 @@ final class TodayScreenTests: XCTestCase {
         let refused = Task { await app.screens.server.importBundle(passphrase: "wrong") }
         await refused.value
         XCTAssertNotNil(app.screens.today.face.page)
+        let decided = Flag()
+        backend.failWhen = { operation, service, account in
+            if operation == "update", service == "server-config", account == "pending" { decided.set() }
+            return !finishes && decided.isSet && operation == "delete"
+        }
         let run = Task { await app.screens.server.importBundle(passphrase: "correct horse") }
         await waitUntil("the host question") { app.screens.server.hosts.host != nil }
         app.screens.server.hosts.answer(true)
         await run.value
-        XCTAssertTrue(app.screens.server.message?.hasPrefix("This phone now uses your server") == true, app.screens.server.message ?? "-")
+        let message = app.screens.server.message ?? "-"
+        XCTAssertTrue(message.hasPrefix("This phone now uses your server"), message)
+        XCTAssertEqual(message.contains("The import finishes when the app next starts"), !finishes)
         XCTAssertNil(app.screens.today.face.page)
         XCTAssertFalse(transport.requests.dropFirst().contains { $0.url.path == DashboardClient.todayPath }, "the old token went nowhere")
     }
@@ -353,6 +399,7 @@ final class TodayViewSourceTests: XCTestCase {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("PageView(page: page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
         XCTAssertTrue(view.contains(".redacted(reason: scenePhase == .active ? [] : .privacy)"))
+        XCTAssertEqual(view.components(separatedBy: ".privacySensitive() .opacity(scenePhase == .active ? 1 : 0)").count, 3, "the page and the typed code")
         XCTAssertEqual(view.components(separatedBy: "PageView(page:").count, 2, "the page is drawn in one place")
         XCTAssertEqual(view.components(separatedBy: ".privacySensitive()").count, 3, "the page and the code field")
     }
