@@ -1718,6 +1718,7 @@ final class OSLogTests: XCTestCase {
             (#"log.note("drain", "failed: \(error.localizedDescription)")"#, "localizedDescription"),
             (#"return .error(reason: "hr \(bpm)")"#, "bpm"),
             (#"return .error(reason: "code \(code), \(sample.HRV)")"#, "hrv"),
+            ("return .error(reason: s.serial)", "serial"),
         ] {
             XCTAssertEqual(found(text).count, 1, text)
             XCTAssertTrue(found(text).first?.hasSuffix("has the word \(word)") == true, "\(found(text))")
@@ -2131,8 +2132,10 @@ private let privateWords = [
     "identifier", "peripheral", "battery", "percent", "bpm", "hrv", "temperature", "heart", "sleep", "reading", "localizedDescription",
 ]
 
-/// The reasons that are neither a literal nor a name, each read by a reviewer: none puts a value into its text.
+/// The reasons that are neither a literal nor a name, and the one name that only looks private, each read by a reviewer:
+/// none puts a value into its text.
 private let reviewedReasons: Set<String> = [
+    "DrainEngine.swift: Self.noKeyReason",
     #"DrainEngine.swift: weight == Self.authSilenceWeight ? "no authentication result" : "link lost""#,
     #"Pairing.swift: reason + " " + Self.noForgetText"#,
     "Pairing.swift: withoutResetAdvice(reason)",
@@ -2197,7 +2200,11 @@ private func privateNames(in sources: [(name: String, text: [Character])], liste
             let text = String(s[reason])
             if !reason.isEmpty, s[reason.lowerBound] == "\"", literalEnd(s, reason.lowerBound) == reason.upperBound {
                 for pieces in templates(s, reason) ?? [] { check(values(pieces), place(reason.lowerBound)) }
-            } else if text.isEmpty || !text.allSatisfy({ $0.isLetter || $0.isNumber || "_.".contains($0) }), !reviewedReasons.contains("\(name): \(text)") {
+            } else if reviewedReasons.contains("\(name): \(text)") {
+                continue
+            } else if !text.isEmpty, text.allSatisfy({ $0.isLetter || $0.isNumber || "_.".contains($0) }) {
+                check([text], place(reason.lowerBound))
+            } else {
                 faults.append("\(place(reason.lowerBound)): a reason of another form: \(text)")
             }
         }
