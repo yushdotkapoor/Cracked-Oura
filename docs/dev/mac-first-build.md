@@ -125,7 +125,7 @@ Each has the tabs **Today**, **Status** and **Ring** at the bottom. Say which pi
 | `sim-no-access.png` | "Dashboard access is not set up. …" with the command, and **Get access** |
 | `sim-code.png` | "Type the code your server printed.", an empty field with a grey "ABCD-EFGH", **Continue** and **Cancel** |
 | `sim-stale.png` | an orange sign with "Ring needs attention"; "Can't reach your server. This was loaded at …." and **Retry**; the page below |
-| `sim-status.png` | the Status tab: "Ring RING0001", its lines, **Sync now**, "Server: reachable."; **Server** at the top right |
+| `sim-status.png` | the Status tab: "Ring RING0001", its lines, **Sync now**, "Server: reachable."; **Send sync log** at the top left and **Server** at the top right |
 | `sim-server.png` | Server, with a way back to Status: "Open a pairing bundle (.ouraring) with this app: …" |
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
 | `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
@@ -156,7 +156,7 @@ page 9 (the live app asks for both there, on the wizard's page P5). The app has 
 **Today** (it opens there, unlocked, as `sim-launch.png` above), **Status** and **Ring**.
 
 1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
-   old.". Pull down to refresh.
+   old.". Pull down to refresh. **Send sync log** (top left) says "There is no sync log yet.": this build keeps none.
 2. **Server** (at the top right of Status): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
    to do here.
 3. **Ring:** shows a "Ring serial" field and **Start**. Type `RING0001` and tap **Start**.

@@ -133,10 +133,14 @@ final class UIStatusTests: XCTestCase {
 
     /// The server's `GET status` failures say what they were; m-D6's unknown key copies show as unknown.
     func testTheServersFailuresAndUnknownKeyCopiesShow() {
-        let cert = "Your server's status could not be read: the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."
+        let cert = "Your server's status could not be read (tls): the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."
         XCTAssertEqual(added(state(), server: .noAnswer(.tls))?.text, cert)
-        XCTAssertEqual(added(state(), server: .noAnswer(.closedWithoutResponse))?.text, cert)
-        XCTAssertEqual(added(state(), server: .noAnswer(.timeout))?.text, "Your server's status could not be read.")
+        XCTAssertEqual(added(state(), server: .noAnswer(.refusedByThisApp))?.text, cert.replacingOccurrences(of: "(tls)", with: "(tls, refused by this app)"))
+        XCTAssertEqual(added(state(), server: .noAnswer(.closedWithoutResponse))?.text, cert.replacingOccurrences(of: "(tls)", with: "(closedWithoutResponse)"))
+        XCTAssertEqual(added(state(), server: .noAnswer(.timeout))?.text, "Your server's status could not be read (timeout).")
+        XCTAssertEqual(added(state(), server: .noAnswer(.from(NSError(domain: NSURLErrorDomain, code: -1004, userInfo: ["_kCFStreamErrorCodeKey": 61]))))?.text,
+                       "Your server's status could not be read (network, error -1004, stream 61).")
+        XCTAssertEqual(added(state(), server: .noAnswer(.cancelled))?.text, "Your server's status could not be read (cancelled).")
         XCTAssertEqual(added(state(), server: .refused(ServerError(status: 302, code: nil, retryAfter: nil)))?.text,
                        "Your server's answer to a status request (302) is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app.")
         XCTAssertEqual(added(state(), server: .refused(ServerError(status: 200, code: "bad_response", retryAfter: nil)))?.text,

@@ -431,6 +431,8 @@ final class DashboardAccessTests: XCTestCase {
         dump(code, to: &printed)
         dump(DashboardGrant.granted(testDashboardToken, testConnection), to: &printed)
         printed += "\(DashboardGrant.granted(testDashboardToken, testConnection))" + String(reflecting: testDashboardToken)
+        printed += "\(testToken)" + String(reflecting: testToken)
+        dump(testToken, to: &printed)
         dump(w.transport.requests, to: &printed)
         for secret in ["ABCDEFGH", Self.typed, "0123abcd", "BBBB", "yyyy", "AAAA"] { XCTAssertFalse(printed.contains(secret), "a secret is shown") }
     }

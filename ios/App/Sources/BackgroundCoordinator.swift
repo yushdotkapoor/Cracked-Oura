@@ -698,6 +698,8 @@ public final class AppServices: @unchecked Sendable {
         public var central: BLECentral
         /// Begins a background task and returns, once it has begun, its end (`RunTime.begin`).
         public var runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
+        /// The file `log` also writes to, which the owner can send to the server; nil in the scripted run.
+        public var syncLog: SyncLogFile?
         /// The wizard's `KEYED_PROBE_REPLY`: the shipped value, but the scripted ring's (`-scriptedFakes`).
         public var keyedProbeReply = KEYED_PROBE_REPLY
 

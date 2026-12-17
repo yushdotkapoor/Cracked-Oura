@@ -1415,17 +1415,7 @@ final class OSLogTests: XCTestCase {
         // `c ? a : b` of them, filled with realistic samples of what it interpolates. A message of another
         // form fails, and an interpolation with no samples here fails with "add samples for <file:line>", so a
         // package that adds a log call must register it here.
-        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
-        var sources: [(name: String, text: [Character])] = []
-        for directory in ["App/Sources", "RingCore/Sources"] {
-            let root = ios.appendingPathComponent(directory)
-            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
-            XCTAssertFalse(files.isEmpty, root.path)
-            for case let file as URL in files where file.pathExtension == "swift" {
-                sources.append((file.lastPathComponent, Array(try String(contentsOf: file, encoding: .utf8))))
-            }
-        }
+        let sources = try logSources()
         let counts = ["0", "1", "2", "3", "7", "10", "12", "99", "100", "412", "1000", "4096", "146435"]
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
@@ -1451,7 +1441,9 @@ final class OSLogTests: XCTestCase {
             #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
             "Self.name(action)": ["done", "reject bad_record", "stop 401", "pause ring_not_authorised",
                                   "retry after 30 s", "back off", "bug not_found"],
-            "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled"],
+            "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled", "tls, refused by this app",
+                        "tls, error -1200", "tls, error -1200, stream -9802", "network, error -1004, stream 61",
+                        "closedWithoutResponse, error -1005, stream 54"],
             "when": ["before the store", "with the stored credentials"],
             "error": ["unreadable", "tooLarge", "notJSON", "duplicateKey", "unknownKey", "unsupportedVersion",
                       "badName", "badBaseURL", "badToken"]
@@ -1495,6 +1487,11 @@ final class OSLogTests: XCTestCase {
                                                          "the background time ran out", "the last fetch gives none"].map { "none (\($0))" },
             // The background refresh task's length (gap-g4-4).
             "AppDelegate.swift: ms": durations,
+            // The launch line and the sync log's own (amendment 31).
+            "AppDelegate.swift: version": ["0.1.0 (1)", "1.0 (27)", "10.2.11 (146435)", "? (?)"],
+            "AppDelegate.swift: os": ["iOS 17.0.0", "iOS 18.7.2", "iOS 26.10.1"],
+            "AppDelegate.swift: model": ["iPhone15,2", "iPhone18,3", "arm64"],
+            "SyncLogSender.swift: body.count": ["33", "212304", "1048576"], "SyncLogSender.swift: leftOut": counts,
             // The app's screens (WP6c): a status action that could not be saved, a run's end on the wizard, and
             // the kinds of notification RingCore sends, as the scripted fakes' notifier logs them.
             "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
@@ -1549,30 +1546,7 @@ final class OSLogTests: XCTestCase {
         var unsupported: [String] = []
         func read(_ s: [Character], _ name: String) -> [String] {
             var messages: [String] = []
-            for start in s.indices where s[start] == "." {
-                // `.note(`, `.note (`, ``.`note`(`` and `.note /* c */ (`, which Swift reads as a call; and `.note`
-                // with `(` on the next line, which Swift does not compile, read as one too, so that no spelling
-                // is skipped.
-                let open = methods.compactMap { method -> Int? in
-                    guard let name = [method, "`\(method)`"].first(where: { s[(start + 1)...].starts(with: $0) })
-                    else { return nil }
-                    var open = start + 1 + name.count
-                    while open < s.count {
-                        if s[open].isWhitespace {
-                            open += 1
-                        } else if s[open...].starts(with: "//") {
-                            open = s[open...].firstIndex(of: "\n") ?? s.count
-                        } else if s[open...].starts(with: "/*") {
-                            open += 2
-                            while open < s.count, !s[open...].starts(with: "*/") { open += 1 }
-                            open += 2
-                        } else {
-                            break
-                        }
-                    }
-                    return open < s.count && s[open] == "(" ? open : nil
-                }.first
-                guard let open else { continue }
+            for (start, open) in logCalls(s, methods) {
                 let place = "\(name):\(s[..<start].filter { $0 == "\n" }.count + 1)"
                 let close = groupEnd(s, open)
                 let arguments = split(s, open + 1 ..< close - 1, at: ",")
@@ -1628,6 +1602,75 @@ final class OSLogTests: XCTestCase {
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
         let changed = messages.filter { LogScrubber.scrub($0) != $0 }
         XCTAssertEqual(changed.count, 0, "of \(messages.count): \(changed.prefix(3).map(LogScrubber.scrub))")
+    }
+
+    /// The failure's numbers pass, whatever they are.
+    func testEveryFailureCodePasses() {
+        for code in -3010 ... -900 {
+            let stream = [nil, 1, 54, 61, -9802, -9807, -9825, 2147483647][(code + 3010) % 8]
+            let failure = TransportFailure.from(NSError(domain: NSURLErrorDomain, code: code, userInfo: stream.map { ["_kCFStreamErrorCodeKey": $0] } ?? [:]))
+            let line = "sync log: no answer (\(failure))"
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+    }
+
+    /// The calls that log one variable and nothing else, each with every function that builds the line (amendment 31
+    /// §10, App 13). Whoever reviews an entry checks that no function is missing from it.
+    private static let passedWhole: [PassedWhole] = []
+
+    /// The scrubber does not stop a host name, a serial, a passphrase or a health value: only the callers' rule keeps
+    /// them out (amendment 31 §3). No value with such a name is logged, as a message or as a drain outcome's reason.
+    /// It reads names, not values.
+    func testNoLogCallUsesAPrivateName() throws {
+        let sources = try logSources()
+        XCTAssertGreaterThan(sources.reduce(0) { $0 + logCalls($1.text).count }, 160)
+        XCTAssertEqual(privateNames(in: sources, listed: Self.passedWhole), [])
+        // Nor the fields the owner types into, nor what a code or a token holds.
+        XCTAssertEqual(privateNames(in: sources, listed: Self.passedWhole, words: ["typed", "code.value", "authorization"]), [])
+    }
+
+    func testThePrivateNameTestFindsWhatItMust() {
+        let file = "Sample.swift"
+        func found(_ text: String, _ listed: [PassedWhole] = []) -> [String] { privateNames(in: [(file, Array(text))], listed: listed) }
+        for (text, word) in [
+            (#"log.note("ble", "ring \(serial)")"#, "serial"),
+            (#"log.note("ble", "ring \(ring.Serial)")"#, "serial"),
+            (#"log.note("ble", "\(count) from \(peripheralName)")"#, "peripheral"),
+            (#"log.note("ble", ok ? "fine" : "at " + "\(server.HOST ?? "-")")"#, "host"),
+            (#"log.note("drain", "failed: \(error.localizedDescription)")"#, "localizedDescription"),
+            (#"return .error(reason: "hr \(bpm)")"#, "bpm"),
+            (#"return .error(reason: "code \(code), \(sample.HRV)")"#, "hrv"),
+        ] {
+            XCTAssertEqual(found(text).count, 1, text)
+            XCTAssertTrue(found(text).first?.hasSuffix("has the word \(word)") == true, "\(found(text))")
+        }
+        for text in [#"log.note("ble", "ring \(count), serial and host as words")"#, #"return .error(reason: "code \(code)")"#, #"// "\(serial)""#] {
+            XCTAssertEqual(found(text), [], text)
+        }
+        XCTAssertEqual(found(#"log.note("ble", message)"#).count, 1, "a message of another form is not skipped")
+
+        // A message that is one variable: only with the functions that build it, which are then read.
+        let call = #"log.note("drain", "\(line)")"# + "\n"
+        func entry(_ functions: [String], _ expression: String = "line", in file: String = "Sample.swift") -> PassedWhole {
+            PassedWhole(file: file, expression: expression, builtBy: functions)
+        }
+        let clean = """
+        func step(_ n: Int) -> String {
+            // it's "\\(serial)" in a comment, and a lone " too
+            let end = { "}" }()
+            return "step \\(n) \\(end)" /* " */
+        }
+        func other() -> String { "\\(serial)" }
+        """
+        let unclean = #"func more() -> [String] { if n > 0 { return ["n \(n)", "of \(ring.serial)"] }; return [] }"#
+        XCTAssertEqual(found(call + clean), ["Sample.swift:1: line is logged whole: list it with the functions that build it"])
+        XCTAssertEqual(found(#"log.note("drain", "\(entry.text)")"#).count, 1)
+        XCTAssertEqual(found(call + clean, [entry(["step"])]), [])
+        XCTAssertEqual(found(call + clean + "\n" + unclean, [entry(["step", "more"])]), ["Sample.swift: more: ring.serial has the word serial"])
+        XCTAssertEqual(found(call + clean, [entry(["step", "gone"])]), ["Sample.swift: line: no function gone"])
+        XCTAssertEqual(found(clean, [entry(["step"])]), ["Sample.swift: line: no such call"])
+        XCTAssertEqual(found(call + clean, [entry(["step"], "text")]).count, 2, "another expression is not listed")
+        XCTAssertEqual(found(call + clean, [entry(["step"], in: "Other.swift")]).count, 2, "nor another file's call")
     }
 
     func testTimestampsUUIDsSerialsAndOrdinaryTextPass() {
@@ -1914,6 +1957,133 @@ final class RecordingSink: LogSink, @unchecked Sendable {
 
 /// A log message as written: its literal text and the expressions it interpolates.
 private enum Piece { case text(String), value(String) }
+
+/// The app's and RingCore's sources.
+private func logSources() throws -> [(name: String, text: [Character])] {
+    let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    var sources: [(name: String, text: [Character])] = []
+    for directory in ["App/Sources", "RingCore/Sources"] {
+        let root = ios.appendingPathComponent(directory)
+        let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects ?? []
+        XCTAssertFalse(files.isEmpty, root.path)
+        for case let file as URL in files where file.pathExtension == "swift" {
+            sources.append((file.lastPathComponent, Array(try String(contentsOf: file, encoding: .utf8))))
+        }
+    }
+    return sources
+}
+
+/// The index of the first character from `start` on that is neither space nor comment.
+private func codeStart(_ s: [Character], _ start: Int) -> Int {
+    var i = start
+    while i < s.count {
+        if s[i].isWhitespace {
+            i += 1
+        } else if s[i] == "/", s[i...].starts(with: "//") {
+            i = s[i...].firstIndex(of: "\n") ?? s.count
+        } else if s[i] == "/", s[i...].starts(with: "/*") {
+            i += 2
+            while i < s.count, !s[i...].starts(with: "*/") { i += 1 }
+            i += 2
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+/// Each call of a method of `Log`: where its `.` and its `(` are. `.note(`, `.note (`, ``.`note`(`` and
+/// `.note /* c */ (`, which Swift reads as a call; and `.note` with `(` on the next line, which Swift does not
+/// compile, read as one too, so that no spelling is skipped.
+private func logCalls(_ s: [Character], _ methods: [String] = ["note"]) -> [(start: Int, open: Int)] {
+    s.indices.filter { s[$0] == "." }.compactMap { start in
+        methods.compactMap { method -> Int? in
+            guard let name = [method, "`\(method)`"].first(where: { s[(start + 1)...].starts(with: $0) }) else { return nil }
+            let open = codeStart(s, start + 1 + name.count)
+            return open < s.count && s[open] == "(" ? open : nil
+        }.first.map { (start, $0) }
+    }
+}
+
+/// A log call whose message is one variable and nothing else, with every function that builds the line.
+private struct PassedWhole {
+    let file: String, expression: String, builtBy: [String]
+}
+
+/// Names that say a value is private: an interpolated expression that holds one, in any case, is a fault.
+private let privateWords = [
+    "serial", "host", "address", "url", "path", "passphrase", "password", "secret", "token", "key", "nonce", "email", "subject", "uuid",
+    "identifier", "peripheral", "battery", "percent", "bpm", "hrv", "temperature", "heart", "sleep", "reading", "localizedDescription",
+]
+
+/// The faults of every log call and of every `reason: "..."`, which reaches the log with a drain's outcome.
+private func privateNames(in sources: [(name: String, text: [Character])], listed: [PassedWhole], words: [String] = privateWords) -> [String] {
+    var faults: [String] = [], met: Set<Int> = []
+    func check(_ expressions: [String], _ place: String) {
+        for expression in expressions {
+            for word in words where expression.lowercased().contains(word.lowercased()) { faults.append("\(place): \(expression) has the word \(word)") }
+        }
+    }
+    func values(_ pieces: [Piece]) -> [String] { pieces.compactMap { if case .value(let expression) = $0 { expression } else { nil } } }
+    for (name, s) in sources {
+        func place(_ start: Int) -> String { "\(name):\(s[..<start].filter { $0 == "\n" }.count + 1)" }
+        for (start, open) in logCalls(s) {
+            let arguments = split(s, open + 1 ..< groupEnd(s, open) - 1, at: ",")
+            guard arguments.count == 2, let messages = templates(s, arguments[1]) else {
+                faults.append("\(place(start)): a log call of another form")
+                continue
+            }
+            for pieces in messages {
+                let expressions = values(pieces)
+                check(expressions, place(start))
+                let hasText = pieces.contains { if case .text(let text) = $0 { !text.isEmpty } else { false } }
+                guard !hasText, expressions.count == 1, expressions[0].allSatisfy({ $0.isLetter || $0.isNumber || "_.?!".contains($0) }) else { continue }
+                if let entry = listed.firstIndex(where: { $0.file == name && $0.expression == expressions[0] }) {
+                    met.insert(entry)
+                } else {
+                    faults.append("\(place(start)): \(expressions[0]) is logged whole: list it with the functions that build it")
+                }
+            }
+        }
+        for start in s.indices where s[start] == "r" && s[start...].starts(with: "reason: \"") {
+            for pieces in templates(s, start + 8 ..< literalEnd(s, start + 8)) ?? [] { check(values(pieces), place(start)) }
+        }
+    }
+    for (index, entry) in listed.enumerated() {
+        if !met.contains(index) { faults.append("\(entry.file): \(entry.expression): no such call") }
+        for function in entry.builtBy {
+            let made = sources.flatMap { literals(ofFunction: function, $0.text) }
+            if made.isEmpty { faults.append("\(entry.file): \(entry.expression): no function \(function)") }
+            for pieces in made { check(values(pieces), "\(entry.file): \(function)") }
+        }
+    }
+    return faults
+}
+
+/// The string literals in the bodies of the functions of this name.
+private func literals(ofFunction name: String, _ s: [Character]) -> [[Piece]] {
+    var found: [[Piece]] = []
+    for start in s.indices where s[start] == "f" && s[start...].starts(with: "func \(name)") {
+        var i = start + 5 + name.count
+        while s[i] != "(", s[i] != "\n" { i += 1 }   // past a generic clause
+        guard s[i] == "(", !s[start + 5 + name.count].isLetter, !s[start + 5 + name.count].isNumber, s[start + 5 + name.count] != "_" else { continue }
+        i = groupEnd(s, i)
+        while s[i] != "{" { i += 1 }
+        var depth = 0
+        repeat {
+            i = codeStart(s, i)
+            if s[i] == "\"" {
+                let end = literalEnd(s, i)
+                found += templates(s, i ..< end) ?? []
+                i = end
+                continue
+            }
+            if s[i] == "{" { depth += 1 } else if s[i] == "}" { depth -= 1 }
+            i += 1
+        } while depth > 0
+    }
+    return found
+}
 
 /// The index just past the literal whose `"` is at `start`, its interpolations and their literals included.
 private func literalEnd(_ s: [Character], _ start: Int) -> Int {

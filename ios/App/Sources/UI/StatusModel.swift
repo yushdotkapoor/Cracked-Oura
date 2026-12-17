@@ -204,10 +204,12 @@ public enum StatusLines {
             break
         case .none?:
             lines.append(StatusLine(.warning, "No server is set up on this phone. Import a pairing bundle on the Server screen."))
-        case .unreachable?, .noAnswer(.timeout)?, .noAnswer(.network)?, .noAnswer(.cancelled)?:
+        case .unreachable?:
             lines.append(StatusLine(.warning, "Your server's status could not be read."))
-        case .noAnswer(.tls)?, .noAnswer(.closedWithoutResponse)?:
-            lines.append(StatusLine(.warning, "Your server's status could not be read: the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."))
+        case .noAnswer(let failure)? where failure != .tls && failure != .closedWithoutResponse:
+            lines.append(StatusLine(.warning, "Your server's status could not be read (\(failure))."))
+        case .noAnswer(let failure)?:
+            lines.append(StatusLine(.warning, "Your server's status could not be read (\(failure)): the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."))
         case .refused(let error)?:
             let status = error.status ?? 0
             let named = String(status) + (error.code.map { " " + $0 } ?? "")
