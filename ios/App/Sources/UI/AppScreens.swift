@@ -34,6 +34,8 @@ public final class AppScreens: @unchecked Sendable {
     public let today: TodayScreen
     private let importer: BundleImporter
     private let holding: BundleHolding?
+    /// Deletes a dashboard token kept for another connection than the one in force.
+    private let deleteOldToken: @Sendable () -> Void
 
     /// `server`: the wizard's and the status screen's server in place of the one the credentials name (the
     /// debug build's scripted one, `ScriptedFakes`). `askPermissions` asks iOS for what the app needs besides
@@ -75,14 +77,16 @@ public final class AppScreens: @unchecked Sendable {
                                               counters: services.coordinator.debugCounters)
                              },
                              wake: { _ = services.wake() })
+        let deleteOldToken: @Sendable () -> Void = {
+            do { try dashboard.bundleChanged() } catch {
+                parts.log.note("dashboard", "access: the token of the bundle before could not be deleted")
+            }
+        }
+        self.deleteOldToken = deleteOldToken
         let hosts = HostQuestion()
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
                                   credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log,
-                                  confirmed: {
-                                      do { try dashboard.bundleChanged() } catch {
-                                          parts.log.note("dashboard", "access: the token of the bundle before could not be deleted")
-                                      }
-                                  })
+                                  confirmed: deleteOldToken)
         self.server = ServerModel(importer: importer, holding: holding, hosts: hosts, imported: { await dashboard.refresh() })
         syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock)
@@ -91,9 +95,10 @@ public final class AppScreens: @unchecked Sendable {
     }
 
     /// At launch (OuraRingApp's init, before AppDelegate's `services.launch()`): completes or undoes an
-    /// import a crash interrupted, deleting the held bundle once its import is complete; then the R11 and
-    /// R15 retries of every ring, which `PairingFlow.retryPending` asks for at launch too (the background
-    /// runs them only after its sessions). Returns the retries' task.
+    /// import a crash interrupted, deleting the held bundle once its import is complete; deletes a dashboard
+    /// token an import left behind; then the R11 and R15 retries of every ring, which
+    /// `PairingFlow.retryPending` asks for at launch too (the background runs them only after its sessions).
+    /// Returns the retries' task.
     @discardableResult
     public func launch() -> Task<Void, Never> {
         do {
@@ -101,6 +106,8 @@ public final class AppScreens: @unchecked Sendable {
         } catch {
             services.parts.log.note("upload", "bundle: the interrupted import could not be finished at launch")
         }
+        // At every launch: the import may have ended without it (a Keychain that refused, a crash).
+        deleteOldToken()
         let serials = ((try? services.state.read())?.rings.keys).map { $0.sorted() } ?? []
         let wizard = wizard
         return Task { for serial in serials { await wizard.retryPending(serial: serial) } }

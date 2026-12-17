@@ -1348,7 +1348,6 @@ public struct BundleImporter: Sendable {
         guard credentials.beginImport() else { throw CredentialError.importRunning }
         defer { credentials.endImport() }
         let found = try credentials.finishInterruptedImport()
-        if case .completed = found { confirmed() }
         if case .completed(let sha256?) = found {
             let removed = cleaner.remove(imported: sha256, at: url, digest: credentials.sha256Hex)
             log.note("upload", removed ? "interrupted import completed; bundle removed"

@@ -362,13 +362,46 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual(same.tokens.keychain.items.count, 1)
         await same.screens.today.dashboard.refresh()
         XCTAssertEqual(same.screens.today.dashboard.state, .locked)
-        // A Keychain that refuses then: the next launch, which completes the import, deletes it.
-        let late = try await anImport(finishes: false, deletes: false)
-        XCTAssertEqual(late.tokens.keychain.items.count, 1)
-        XCTAssertTrue(late.log.lines.contains("[dashboard] access: the token of the bundle before could not be deleted"), "\(late.log.lines)")
-        late.tokens.keychain.failsToDelete = false
-        late.screens.launch()
-        XCTAssertEqual(late.tokens.keychain.items, [:])
+    }
+
+    /// Review N1: a Keychain that refuses then, or an app that ends before it is asked. Every launch tries again, whether
+    /// or not it has an import to complete.
+    func testALaunchDeletesTheTokenAnImportLeftBehind() async throws {
+        for finishes in [false, true] {
+            let late = try await anImport(finishes: finishes, deletes: false)
+            let refused = "[dashboard] access: the token of the bundle before could not be deleted"
+            XCTAssertEqual(late.tokens.keychain.items.count, 1)
+            XCTAssertEqual(late.log.lines.filter { $0 == refused }.count, 1, "\(late.log.lines)")
+            late.screens.launch()
+            XCTAssertEqual(late.tokens.keychain.items.count, 1)
+            XCTAssertEqual(late.log.lines.filter { $0 == refused }.count, 2, "\(late.log.lines)")
+            late.tokens.keychain.failsToDelete = false
+            late.screens.launch()
+            XCTAssertEqual(late.tokens.keychain.items, [:], "finishes \(finishes)")
+        }
+    }
+
+    /// The token of the server in force outlives every launch: also when the Keychain cannot be read then, when the
+    /// credentials cannot, and without a server.
+    func testALaunchKeepsTheTokenInForce() async throws {
+        let app = try await anImport(unlocked: false, seed: 9)
+        let kept = app.tokens.keychain.items
+        XCTAssertEqual(kept.count, 1)
+        app.screens.launch()
+        XCTAssertEqual(app.tokens.keychain.items, kept)
+        app.tokens.keychain.unreadable = true
+        app.screens.launch()
+        app.tokens.keychain.unreadable = false
+        XCTAssertEqual(app.tokens.keychain.items, kept)
+
+        let backend = FailingKeychain()
+        let locked = try UIAppScreensTests.World(backend: backend, dashboardToken: testDashboardToken)
+        locked.screens.launch()
+        XCTAssertEqual(locked.tokens.keychain.items, kept, "no server")
+        _ = try locked.services.credentials.useServer()
+        backend.inner.failWith = .status(-25308)
+        locked.screens.launch()
+        XCTAssertEqual(locked.tokens.keychain.items, kept, "the credentials cannot be read")
     }
 
     /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch. `seed`: the
