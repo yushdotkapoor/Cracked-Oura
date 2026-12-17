@@ -23,6 +23,30 @@ public struct SystemClock: RingClock {
         return UInt64(seconds * 1000)
     }
 
+    /// PKG-7 (S11): `CLOCK_MONOTONIC`, which keeps counting while the phone sleeps and which no clock setting moves, with
+    /// the kernel's id of this boot. Only logged so far; PKG-7 will measure with it, so never a clock that stops in sleep
+    /// (`CLOCK_UPTIME_RAW`, `mach_absolute_time`, `systemUptime`). Nil off Apple's systems (the Linux tests).
+    public func monotonic() -> MonoReading? {
+        #if canImport(Darwin)
+        let nanoseconds = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        guard nanoseconds > 0, let boot = Self.bootSession() else { return nil }
+        return MonoReading(bootId: boot, ms: nanoseconds / 1_000_000)
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(Darwin)
+    private static func bootSession() -> String? {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
+        let text = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        return text.isEmpty ? nil : text
+    }
+    #endif
+
     /// Returns after `ms` milliseconds, or as soon as the calling task is cancelled.
     public func sleep(ms: UInt64) async {
         guard ms > 0 else { return }
