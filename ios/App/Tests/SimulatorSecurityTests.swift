@@ -165,6 +165,7 @@ final class SimulatorSecurityTests: XCTestCase {
         XCTAssertEqual(try answer(ca: Fixture.ca, address: other), .cancel)
         // The delegate's methods are reachable, so URLSession never falls back to the system's roots.
         let pinned = TLSPolicy(address: testAddress, caDER: try Fixture.bytes(Fixture.ca))
+        XCTAssertTrue(PinnedTLSDelegate(policy: pinned, identity: nil).isWired, "a selector is not there: no connection at all, uploads included")
         XCTAssertNotNil(PinnedURLSessionTransport(policy: pinned, identity: nil))
     }
 }
