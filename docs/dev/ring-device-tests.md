@@ -498,7 +498,7 @@ instructions.
 | 2 | Close the app in the app switcher and open it, three times. Send the log and run **B**. Finish with the app open; a force-quit app is not woken for the ring. | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
 | 4 | Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
-| 5 | Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
+| 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
 
 In check 5, if it says "This phone now uses your server at …", stop and send that. The old settings are gone: make a new
 bundle (setup.md 5.2, 5.3, 5.5 to 5.7).
@@ -517,15 +517,17 @@ more: "Sent." shows that the phone still uses your own server. Then delete the o
     cd ~/Oura
     backend/venv/bin/python -m backend.src.cli ring diag | grep -F 'launch: app'
 
-**C, on the Mac.** Connect the iPhone and open Ring Sync on it. In Xcode, open `ios/OuraRing.xcodeproj` and choose the iPhone at the top.
+**C, on the Mac.** Connect the iPhone and open Ring Sync on it. Keep the iPhone unlocked, don't do this during a sync, and
+choose Detach before you unplug the cable. In Xcode, open `ios/OuraRing.xcodeproj` and choose the iPhone at the top.
 Then **Debug** > **Attach to Process by PID or Name…**, type `OuraRing` and click **Attach**. Once it is attached, choose
-**Debug** > **Pause**, and paste these lines into the console at the bottom, one at a time. Each only reads. `nil` means
-that the file does not exist. If one prints `error:`, send that text.
+**Debug** > **Pause**, and paste these lines into the console at the bottom, one at a time. Each only reads. `nil` is
+expected only for `sync.log.1` before the first roll. For `Log` or `sync.log` it is a problem to report ("could not be
+read"). If a line prints `error:`, send that text.
 
     expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log"] error:0]
     expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log/sync.log"] error:0]
     expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log/sync.log.1"] error:0]
-    expression -l objc -O -- (id)[(id)[NSURL fileURLWithPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log"]] resourceValuesForKeys:@[@"NSURLIsExcludedFromBackupKey"] error:0]
+    expression -l objc -O -- (id)[(id)[NSURL fileURLWithPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log"]] resourceValuesForKeys:(id)[NSArray arrayWithObject:@"NSURLIsExcludedFromBackupKey"] error:0]
 
 Then choose **Debug** > **Detach**.
 
