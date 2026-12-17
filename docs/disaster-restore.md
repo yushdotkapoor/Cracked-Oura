@@ -73,7 +73,27 @@ the time it was revoked at the end of its name):
 deploy/remote-access/oura-access.sh revoke-device <name>       # not with sudo: it refuses to run as root
 ```
 
+In the second list, a name that ends in `-dash` is the dashboard access of the phone named before it. The
+command above ends it together with the phone. If you revoked only the dashboard access after the archive's
+date, it is active again too. Revoke it again, also without `sudo`:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring revoke-device <name>-dash
+```
+
+Keep the `-dash`: without it, the command revokes the phone itself and stops its uploads.
+
+If you gave a phone dashboard access after the archive's date, for the first time or again, the phone's access
+no longer works. If the second list shows its `-dash` name as active, that is the earlier access: revoke it now
+with the `-dash` command above. Once the service runs, give access again with a new code (setup.md step 7.6).
+
+A code stops working 10 minutes after it was printed, so one that was open when the archive was made has
+normally expired. If you printed one less than 10 minutes ago, it can work again, even if it was used: the
+`-dash` command above ends it too.
+
 Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
+Dashboard access (`-dash`) appears only in the second.
+
 Then sign out every session the archive brought back. If you changed the dashboard password after the
 archive's date, the old one is back: set it again with `backend/venv/bin/python -m backend.src.cli
 set-password`, which signs out every session as well. Otherwise:
