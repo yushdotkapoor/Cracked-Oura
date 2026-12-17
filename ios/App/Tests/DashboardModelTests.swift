@@ -266,6 +266,33 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(page.sections.first?.fallback, "Newer.")
     }
 
+    /// Audit m2: once the server says that a day has no data, the page it had is not shown as an old one either, by its
+    /// date or as the latest day; another day's stays. An answer for the latest day says that there is no day at all.
+    func testADayWithoutDataLeavesNoOldPage() async throws {
+        let w = try await World.loaded()
+        w.transport.then(json(200, dashboardPage("2026-12-09", next: "2026-12-10")))
+        await w.model.previousDay()
+        w.transport.then(json(404, Self.noData))
+        await w.model.nextDay()
+        XCTAssertEqual(w.model.state, .noData)
+        for _ in 0 ..< 3 { w.transport.then(.failure(.network)) }
+        await w.model.refresh()
+        XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "by its date")
+        await w.model.latestDay()
+        XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "as the latest day")
+
+        let other = try await World.loaded()
+        other.transport.then(json(404, Self.noData))
+        await other.model.previousDay()
+        other.transport.then(.failure(.network))
+        await other.model.nextDay()
+        XCTAssertEqual(other.shownDay, "2026-12-10 (stale)")
+        other.transport.then(json(404, Self.noData))
+        await other.model.latestDay()
+        XCTAssertEqual(other.model.state, .noData)
+        XCTAssertFalse(held(other.model).contains("A section."), "no page is left")
+    }
+
     func testARefusalDropsThePages() async throws {
         let w = try await World.loaded()
         w.transport.then(errorBody(401, "bad_token"))

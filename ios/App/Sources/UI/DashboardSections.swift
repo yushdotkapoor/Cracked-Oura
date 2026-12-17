@@ -1,7 +1,8 @@
 // The Today screen's answer as the app decodes it: contract 1 of backend/src/app_view.py, which is additive.
 // The decoder is tolerant: unknown fields are ignored, and a section of a kind the app does not know, or whose
-// fields do not read or hold a value no view can draw (`isDrawable`), is its fallback text. Every section kind except `verdict` is optional. The views draw
-// the server's strings as plain text; nothing here is a link, a format or markup.
+// fields do not read or hold a value no view can draw (`isDrawable`), is its fallback text. Every section kind except
+// `verdict` is optional: without that one, as its fallback text at least, the answer is no page. The views draw the
+// server's strings as plain text; nothing here is a link, a format or markup.
 
 import Foundation
 
@@ -39,6 +40,8 @@ public struct TodayPage: Decodable, Equatable, Sendable {
         nextDay = (try? c.decode(String.self, forKey: .nextDay)).flatMap { DashboardDay($0) }
         freshness = try? c.decode(Freshness.self, forKey: .freshness)
         sections = try c.decode([Lossy].self, forKey: .sections).compactMap(\.section)
+        guard sections.contains(where: { $0.kind == "verdict" && ($0.content != nil || !$0.fallback.isEmpty) })
+        else { throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "no verdict")) }
     }
 
     /// Nil when the body is not a contract 1 page.

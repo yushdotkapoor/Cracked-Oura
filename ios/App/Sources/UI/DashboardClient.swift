@@ -62,7 +62,8 @@ public enum DashboardAnswer: Equatable, Sendable {
     case otherConnection
     /// No HTTP answer, or credentials that cannot be read or used now.
     case unreachable
-    /// Any other answer: a server fault, a body over the cap, or a 200 that is not the documented object.
+    /// Any other answer: a server fault, a body over the cap, or a 200 that is not the documented object or is another
+    /// day's.
     case failed
 }
 
@@ -98,7 +99,9 @@ public struct DashboardClient: Sendable {
             return .unreachable
         case .success(let response):
             log.note("dashboard", "today: status \(response.status), \(response.body.count) bytes")
-            return Self.answer(status: response.status, body: response.body)
+            let answer = Self.answer(status: response.status, body: response.body)
+            if case .page(let page) = answer, day != .latest, page.day != day { return .failed }
+            return answer
         }
     }
 

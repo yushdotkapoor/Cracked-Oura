@@ -66,7 +66,7 @@ final class ScriptedScreenTests: XCTestCase {
     func testTodaysScreens() async throws {
         try await play(.tiles) { shell in
             let today = shell.screens.today
-            XCTAssertEqual(today.face.page?.sections.map(\.kind), ["tiles", "alerts"])
+            XCTAssertEqual(today.face.page?.sections.map(\.kind), ["tiles", "alerts", "verdict"])
             XCTAssertEqual(today.strip.kind, .ok)
             XCTAssertTrue(today.strip.text.hasPrefix("Ring synced ") && today.strip.text.hasSuffix(" · battery 64%"), today.strip.text)
             XCTAssertTrue(today.strip.showsSyncNow)
@@ -74,7 +74,7 @@ final class ScriptedScreenTests: XCTestCase {
         try await play(.rest) { shell in
             let today = shell.screens.today
             await waitUntil("the page") { today.face.page != nil }
-            XCTAssertEqual(today.face.page?.sections.map(\.kind), ["week", "tags", "workouts", "from_a_newer_server"])
+            XCTAssertEqual(today.face.page?.sections.map(\.kind), ["week", "tags", "workouts", "from_a_newer_server", "verdict"])
             XCTAssertEqual(today.strip.kind, .pair)
         }
         try await play(.stale) { shell in

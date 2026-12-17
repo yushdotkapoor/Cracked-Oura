@@ -279,7 +279,11 @@ public final class DashboardModel: @unchecked Sendable {
             kept[day] = now
             kept[page.day] = now
             shown = .loaded(page)
-        case .noData: shown = .noData
+        case .noData:
+            // The page it had goes under both names; without a latest day there is no day at all.
+            let gone = kept[day]?.page.day ?? day
+            kept = day == .latest ? [:] : kept.filter { $0.key != day && $0.value.page.day != gone }
+            shown = .noData
         case .refused:
             kept = [:]
             shown = .refused(device: open?.connection.device ?? "")
