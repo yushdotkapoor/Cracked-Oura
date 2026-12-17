@@ -11,6 +11,7 @@ so rrsync's read-only restriction is the real one. The Mac scripts run with this
 """
 import hashlib
 import io
+import json
 import os
 import plistlib
 import re
@@ -779,6 +780,7 @@ case "$1 $2 $3" in
     phone='{"identifier": "FAKE-PHONE-ID", "hardwareProperties": {"platform": "iOS", "deviceType": "iPhone"},
             "connectionProperties": {"pairingState": "paired"}}'
     [ -z "${STUB_NO_PHONE:-}" ] || phone=
+    phone=${FAKE_DEVICES:-$phone}
     echo "{\"result\": {\"devices\": [$phone]}}" >"$5" ;;
 "devicectl device install")
     if [ -n "${STUB_UNREACHABLE:-}" ]; then
@@ -948,6 +950,37 @@ def test_update_phone_falls_back_to_xcode_run_when_devicectl_cannot_install(phon
     if trouble == "STUB_UNREACHABLE":
         assert "Unable to install <bundle id>: the device is not reachable (team <team>)" in result.stderr
     assert not phone.stamp.exists()  # nothing was installed, so nothing is recorded
+
+
+def _device(identifier: str, kind: str = "iPhone", **conn: str) -> Dict:
+    return {"identifier": identifier, "hardwareProperties": {"platform": "iOS", "deviceType": kind},
+            "connectionProperties": {"pairingState": "paired", **conn}}
+
+
+SIMULATORS = [_device(f"FAKE-SIM-{n}", transportType="sameMachine") for n in range(6)]
+WIRED = _device("FAKE-PHONE-ID", transportType="wired")
+DEVICE_LISTS = {
+    "the owner's list": SIMULATORS + [_device("FAKE-IPAD-SIM", "iPad", transportType="sameMachine"),
+                                      _device("FAKE-IPAD", "iPad", transportType="localNetwork"), WIRED],
+    "over the network": SIMULATORS + [_device("FAKE-PHONE-ID", transportType="localNetwork")],
+    "no transportType": SIMULATORS + [_device("FAKE-PHONE-ID")],
+    "null transportType": SIMULATORS + [_device("FAKE-PHONE-ID", transportType=None)],
+    "only simulators": SIMULATORS,
+    "one simulator": SIMULATORS[:1],
+    "two real iPhones": SIMULATORS + [WIRED, _device("FAKE-PHONE-2", transportType="localNetwork")],
+}
+
+
+@pytest.mark.parametrize("name", DEVICE_LISTS)
+def test_update_phone_picks_the_one_real_iphone_and_never_a_simulator(phone, name):
+    devices = ",".join(json.dumps(d) for d in DEVICE_LISTS[name])
+    result = phone.run(stdin="yes\n", FAKE_DEVICES=devices)
+    if name in ("only simulators", "one simulator", "two real iPhones"):
+        assert result.returncode == 4, result.stdout + result.stderr
+        assert "devicectl device install" not in phone.calls()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert phone.installed()
 
 
 def test_update_phone_stops_on_a_failed_check_without_printing_the_ids(phone):
