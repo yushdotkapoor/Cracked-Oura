@@ -88,8 +88,11 @@ public struct DashboardClient: Sendable {
         guard let url = address.url(path: Self.todayPath + "?day=" + day.text) else { return .unreachable }
         let request = HTTPRequest(method: "GET", url: url,
                                   headers: ["Authorization": token.authorization, "Accept": "application/json"],
-                                  body: nil, timeoutSeconds: ServerClient.callTimeoutSeconds)
+                                  body: nil, timeoutSeconds: ServerClient.callTimeoutSeconds, maxAnswerBytes: Self.maxBytes)
         switch await transport.send(request) {
+        case .failure(.tooLarge):
+            log.note("dashboard", "today: the answer is larger than \(Self.maxBytes) bytes")
+            return .failed
         case .failure(let failure):
             log.note("dashboard", "today: no answer (\(failure))")
             return .unreachable
@@ -100,8 +103,7 @@ public struct DashboardClient: Sendable {
     }
 
     static func answer(status: Int, body: [UInt8]) -> DashboardAnswer {
-        // shortcut: the transport has the whole body in memory by now, so this bounds what is parsed and kept, not
-        // the download; cap it in PinnedURLSessionTransport if the download must be bounded too.
+        // The transport stopped reading at the same limit; this holds whatever transport is used.
         guard body.count <= maxBytes else { return .failed }
         if status == 200 { return TodayPage.parse(body).map { .page($0) } ?? .failed }
         switch (status, ErrorBody.code(body)) {

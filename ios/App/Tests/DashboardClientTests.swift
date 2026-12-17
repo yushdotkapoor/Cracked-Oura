@@ -97,6 +97,10 @@ final class DashboardClientTests: XCTestCase {
         guard case .page = atTheCap else { return XCTFail("exactly 512 KiB is accepted") }
         let over = await client(transport).today(.latest)
         XCTAssertEqual(over, .failed)
+        // Given up by the transport: the server was reached, and the log says why no page came.
+        let givenUp = await client(ScriptedTransport([.failure(.tooLarge)])).today(.latest)
+        XCTAssertEqual(givenUp, .failed)
+        XCTAssertEqual(log.lines.last, "[dashboard] today: the answer is larger than 524288 bytes")
         let error = "{\"code\": \"no_data\"}"
         XCTAssertEqual(DashboardClient.answer(status: 404, body: Array((error + String(repeating: " ", count: 524_289 - error.utf8.count)).utf8)), .failed)
     }

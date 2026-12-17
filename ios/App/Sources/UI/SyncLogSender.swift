@@ -72,6 +72,9 @@ public final class SyncLogSender: @unchecked Sendable {
             let status = error.status ?? 0
             log.note("upload", "sync log: refused, status \(status)")
             return Self.text(status: status, code: error.code)
+        case .noAnswer(.tooLarge):
+            log.note("upload", "sync log: the answer is too large")
+            return "Your server gave no usable answer. `cli ring diag` on it shows whether the log came."
         case .noAnswer(let failure):
             log.note("upload", "sync log: no answer (\(failure))")
             return "No answer from your server (\(failure))."

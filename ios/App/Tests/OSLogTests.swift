@@ -1468,6 +1468,7 @@ final class OSLogTests: XCTestCase {
             "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
             "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
             "Self.hexByte(p[1])": bytes,
+            "Self.maxBytes": ["524288"],
             "Self.labelledBytes(reply)": labelled, "Self.labelledBytes(frame)": labelled,
             #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
             #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
