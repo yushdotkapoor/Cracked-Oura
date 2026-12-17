@@ -178,7 +178,7 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   and the app stops uploading), and once `install` has run with the restored `pki/`, nginx does not know
   its certificate either. Give the app a new bundle, as in steps 5.2 to 5.7:
   `deploy/remote-access/oura-access.sh add-app <new name>` (a name never used before), `sudo
-  deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** tab. The
+  deploy/remote-access/oura-access.sh install`, then import the bundle on the app's **Server** screen. The
   import puts the new credentials in force and lifts the app's upload pause. **Never delete or
   reinstall the app to fix this:** it holds the ring's key and its place in the ring's history, and
   Take over has not yet passed on a phone ([setup.md](setup.md#keep-the-app-its-team-and-its-bundle-id)).
