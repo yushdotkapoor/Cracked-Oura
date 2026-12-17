@@ -74,7 +74,7 @@ final class UIAdoptStatusTests: XCTestCase {
     }
 
     /// Device check A3's line: each refresh logs the wall clock and the monotonic clock, each as itself, also when the
-    /// server does not answer; or that the phone gives no monotonic reading.
+    /// server does not answer; or that the monotonic clock is the missing part.
     func testTheStatusRefreshLogsBothClocks() async throws {
         struct Clock: RingClock {
             let mono: MonoReading?
@@ -87,11 +87,11 @@ final class UIAdoptStatusTests: XCTestCase {
         let files = try DarwinFileStore(root: root + "/Ring")
         let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
         let log = RecordingLog()
-        for mono in [MonoReading(bootId: "0A1B2C3D-0000", ms: 259_200_000), nil] {
+        for mono in [MonoReading(ms: 259_200_000), nil] {
             await StatusModel(state: store, files: files, clock: Clock(mono: mono), log: log, server: { .unreachable }, wake: {}).refresh()
         }
-        XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, boot 0A1B",
-                                   "[background] clocks: no monotonic reading"])
+        XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, no boot id",
+                                   "[background] clocks: wall 1800000000000 ms, no monotonic clock"])
     }
 }
 

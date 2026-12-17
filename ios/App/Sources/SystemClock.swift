@@ -11,10 +11,15 @@ import RingCore
 public struct SystemClock: RingClock {
     private let now: @Sendable () -> Date
 
-    public init() { self.now = { Date() } }
+    private let sinceBootNs: @Sendable () -> UInt64
 
-    /// For tests: a clock that reads the given source.
-    init(now: @escaping @Sendable () -> Date) { self.now = now }
+    public init() { self.init(now: { Date() }) }
+
+    /// For tests: a clock that reads the given sources.
+    init(now: @escaping @Sendable () -> Date, sinceBootNs: @escaping @Sendable () -> UInt64 = { Self.sinceBoot() }) {
+        self.now = now
+        self.sinceBootNs = sinceBootNs
+    }
 
     public func nowMs() -> UInt64 {
         let seconds = now().timeIntervalSince1970
@@ -23,29 +28,25 @@ public struct SystemClock: RingClock {
         return UInt64(seconds * 1000)
     }
 
-    /// PKG-7 (S11): `CLOCK_MONOTONIC`, which keeps counting while the phone sleeps and which no clock setting moves, with
-    /// the kernel's id of this boot. The dashboard's lock measures with it (LockPolicy), so never a clock that stops in sleep
-    /// (`CLOCK_UPTIME_RAW`, `mach_absolute_time`, `systemUptime`). Nil off Apple's systems (the Linux tests).
+    /// PKG-7 (S11): a clock that keeps counting while the phone sleeps and that no clock setting moves; nil when it fails.
+    /// The dashboard's lock measures with it (LockPolicy).
     public func monotonic() -> MonoReading? {
-        #if canImport(Darwin)
-        let nanoseconds = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-        guard nanoseconds > 0, let boot = Self.bootSession() else { return nil }
-        return MonoReading(bootId: boot, ms: nanoseconds / 1_000_000)
-        #else
-        return nil
-        #endif
+        let nanoseconds = sinceBootNs()
+        return nanoseconds > 0 ? MonoReading(ms: nanoseconds / 1_000_000) : nil
     }
 
-    #if canImport(Darwin)
-    private static func bootSession() -> String? {
-        var size = 0
-        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        var bytes = [UInt8](repeating: 0, count: size)
-        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
-        let text = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
-        return text.isEmpty ? nil : text
+    /// Nanoseconds since the phone started, sleep included; 0 when the clock cannot be read. Never a clock that stops in
+    /// sleep (`CLOCK_UPTIME_RAW`, `mach_absolute_time`, `systemUptime`), nor `CLOCK_MONOTONIC`: that is the wall clock minus
+    /// the boot time, so a read while the time is being set can be off by the whole step.
+    private static func sinceBoot() -> UInt64 {
+        #if canImport(Darwin)
+        return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        #else
+        var time = timespec()
+        guard clock_gettime(CLOCK_BOOTTIME, &time) == 0 else { return 0 }
+        return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+        #endif
     }
-    #endif
 
     /// Returns after `ms` milliseconds, or as soon as the calling task is cancelled.
     public func sleep(ms: UInt64) async {

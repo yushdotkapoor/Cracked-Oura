@@ -14,7 +14,7 @@ import RingCore
 /// Locked at launch, and again after 5 minutes away. A stay away starts when the app leaves for the background and lasts
 /// until it is active again, so the inactive time of a return counts too. It is measured by the phone's monotonic clock,
 /// which runs while the app is suspended and which nobody can set; a stay that clock cannot measure (no reading, one
-/// that went back, another boot) locks.
+/// that went back, one of another process) locks.
 public struct LockPolicy: Sendable {
     public static let backgroundLimitMs: UInt64 = 5 * 60_000
 
@@ -34,8 +34,8 @@ public struct LockPolicy: Sendable {
     /// The stay is over the limit, or cannot be measured.
     public var isOverdue: Bool {
         guard let stay else { return false }
-        guard let since = stay.since, let now = clock.monotonic(), now.bootId == since.bootId, now.ms >= since.ms else { return true }
-        return now.ms - since.ms >= Self.backgroundLimitMs
+        guard let since = stay.since, let away = clock.monotonic()?.elapsedMs(since: since) else { return true }
+        return away >= Self.backgroundLimitMs
     }
 
     public mutating func unlock() { isLocked = false }

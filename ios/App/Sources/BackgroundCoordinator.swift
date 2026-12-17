@@ -188,8 +188,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private func early(_ serial: String, _ ring: RingState) -> Bool {
         guard let armed = armedLast[serial], armed.afterMs > 0 else { return false }
         var left = Schedule.waitMs(ring, nowMs: clock.nowMs())
-        if let at = armed.at, let now = clock.monotonic(), now.bootId == at.bootId, now.ms >= at.ms {
-            left = armed.afterMs - min(now.ms - at.ms, armed.afterMs)
+        if let at = armed.at, let waited = clock.monotonic()?.elapsedMs(since: at) {
+            left = armed.afterMs - min(waited, armed.afterMs)
         }
         return left > min(Self.earlyMs, armed.afterMs / 2)
     }

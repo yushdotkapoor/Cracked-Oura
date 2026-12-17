@@ -499,12 +499,27 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 
 PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
-sources, so this check measures it. Ring Sync only logs the clock for now: it stores nothing and decides
-nothing from it, so a failed check leaves nothing to repair.
+sources, so this check measures it.
+
+Ring Sync stores nothing from this clock, so a failed check leaves no wrong data on the phone. But it already
+decides two things by it:
+
+- **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
+  `no monotonic clock`, Today asks after every stay in the background, however short. If the clock stops while
+  the phone sleeps, Today can stay open for longer than 5 minutes.
+- **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
 
 Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
 
-    clocks: wall <Unix ms> ms, monotonic <ms> ms, boot <first 4 characters of the boot's id>
+    clocks: wall <Unix ms> ms, monotonic <ms> ms, no boot id
+
+or, if the phone's monotonic clock cannot be read:
+
+    clocks: wall <Unix ms> ms, no monotonic clock
+
+`no boot id` is right on every phone: iOS gives an app no id of the phone's boot, so the app itself compares
+two readings only while it has not been closed. In this check `difference` (wall - monotonic) shows a restart:
+it grows by at least the time the phone had been on.
 
 A "reading" below is one pull-down of the **Status** tab. For each, write down the step and the time the
 iPhone shows. Opening the tab logs a line too, so a step can have two lines close together: use the later one.
@@ -531,8 +546,8 @@ comes before the app's install anyway.
 
        cd ~/Oura
        backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-1.txt
-       grep -F 'no monotonic reading' ~/ring-sync-1.txt
-       sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3 \4 \5/p' ~/ring-sync-1.txt | awk '{printf "%s %s  boot %s  monotonic %s  difference %.0f\n", $1, $2, $5, $4, $3 - $4}' | tail -n 30
+       grep -F 'no monotonic clock' ~/ring-sync-1.txt
+       sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, no boot id.*/\1 \2 \3 \4/p' ~/ring-sync-1.txt | awk '{printf "%s %s  monotonic %s  difference %.0f\n", $1, $2, $4, $3 - $4}' | tail -n 30
 
    The `grep` must print nothing. The last command prints one line per logged reading, oldest first: the
    phone's time in UTC, then the reading, with `difference` = wall - monotonic in ms. Match the lines to your
@@ -549,14 +564,15 @@ once or twice a day, and one at the end. After the last one, **Send sync log** a
 
     cd ~/Oura
     backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-2.txt
-    cat ~/ring-sync-1.txt ~/ring-sync-2.txt | sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3 \4 \5/p' | awk '$5 != b {b = $5; t = $1 " " $2; w = $3; m = $4} {u = $1 " " $2; x = $3; y = $4} END {if (y > m) printf "boot %s  from %s to %s  days %.2f  ppm %.1f\n", b, t, u, (y - m) / 86400000, ((x - y) - (w - m)) / (y - m) * 1000000; else print "only one reading"}'
+    cat ~/ring-sync-1.txt ~/ring-sync-2.txt | sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, no boot id.*/\1 \2 \3 \4/p' | awk '{d = $3 - $4; u = $1 " " $2; y = $4} NR == 1 || d - x > 60000 || x - d > 60000 {t = u; w = d; m = y} {x = d} END {if (y > m) printf "from %s to %s  days %.2f  ppm %.1f\n", t, u, (y - m) / 86400000, (x - w) / (y - m) * 1000000; else print "only one reading"}'
 
-It prints the rate error from reading e to the last reading:
+It starts again where `difference` jumps by more than a minute (a restart, or a clock that was set), so it prints
+the rate error from reading e to the last reading:
 
     ppm = (last difference - first difference) / (last monotonic - first monotonic) × 1,000,000
 
-It must show the `boot` of reading e and `days` 3.00 or more. Another `boot`: the phone restarted, so the three
-days start again. Then turn automatic iOS updates on again, if you use them.
+`from` must be the time of reading e (or of a line just before it, after the restart) and `days` 3.00 or more.
+A later `from`: the phone restarted or its clock was set, so the three days start again. Then turn automatic iOS updates on again, if you use them.
 
 ### If the phone can't send its log: with the Mac
 
@@ -574,17 +590,18 @@ show either the set hour or the real one. After part 2's last reading, do the sa
 
 | Check | Must hold |
 |---|---|
-| a to b, sleep | `difference` changes by at most 1,000; `monotonic` grows by 120,000 or more; same `boot` |
-| b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour; same `boot` |
-| c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing; same `boot` |
-| d to e, restart | another `boot`, and `monotonic` starts again: smaller than in reading d |
-| part 2, rate | the same `boot` throughout, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
+| a to b, sleep | `difference` changes by at most 1,000; `monotonic` grows by 120,000 or more |
+| b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour |
+| c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing |
+| d to e, restart | `monotonic` starts again: smaller than in reading d; `difference` grows by 60,000 or more |
+| part 2, rate | `from` is reading e, and at most 50 ppm either way: about 13,000 ms of `difference` over three days |
 
-**Part 1 fails** on any other result in its four rows, or on a `no monotonic reading` line. Then the rest of
-PKG-7a does not land; send the lines back. Nothing on the phone needs repair.
+**Part 1 fails** on any other result in its four rows, or on a `no monotonic clock` line. Then the rest of
+PKG-7a does not land; send the lines back. No data on the phone needs repair, but Today's lock may then ask too
+often or too late: see above.
 
-**Part 2:** report a rate over 20 ppm. The app then offers no reset of its own until that is settled. Over
-100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+**Part 2** measures the phone's own crystal: this clock does not follow network time. Over 50 ppm either way,
+send the number and change nothing until you have an answer. The app offers no reset of its own until then.
 
 **Send back:** what step 7's last two commands print, with the letter of each reading, and part 2's line. They
 hold no serial, key or record. Once part 2's line is sent, delete the files on the server:
