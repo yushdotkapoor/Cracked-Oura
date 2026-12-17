@@ -1305,7 +1305,14 @@ access is readable only after Face ID or the passcode. Someone who holds the pho
 read the dashboard pages until the device is revoked.
 
 **After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
-and must be revoked again.
+and must be revoked again ([disaster-restore.md](disaster-restore.md)).
+
+**The phone's Safari profile is optional from here on.** Ring Sync does not use the profile you installed in 2.4:
+it has its own certificate. Keep the profile if you still open the dashboard in Safari or from the home-screen
+icon on this phone: of the dashboard, Ring Sync shows only **Today**. If you don't need that, retire the
+phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), never by the app name you gave
+`add-app` in 5.2, which would stop the uploads. Then, on the iPhone, remove the profile (Settings > General >
+VPN & Device Management) and the home-screen icon. To have it back, do 8.1 for this phone.
 
 ## 8. Recurring chores
 
