@@ -290,7 +290,8 @@ def get_ring(serial: str) -> dict:
 def _registration_body(body: bytes) -> Dict[str, Any]:
     """
     `{"hardware_id", "firmware", "bootloader", "api": str|null, "tz": str, "utc_offset_s": int,
-    "start_hint_ms": int >= 0|null}`; extras ignored. A null or missing attribute or hint is absent.
+    "start_hint_ms", "clean_before_ms", "phone_now_ms": int >= 0|null}`; extras ignored. A null or missing
+    attribute or time is absent.
     """
     value = _json_object(body)
     attrs = {}
@@ -302,10 +303,10 @@ def _registration_body(body: bytes) -> Dict[str, Any]:
     tz, offset = value.get("tz"), value.get("utc_offset_s")
     if not _is_text(tz) or not _is_int(offset) or not -wire.UTC_OFFSET_LIMIT_S <= offset <= wire.UTC_OFFSET_LIMIT_S:
         raise RingError(400, "bad_body")
-    hint = value.get("start_hint_ms")
-    if hint is not None and not (_is_int(hint) and hint >= 0):
+    times = {name: value.get(name) for name in ("start_hint_ms", "clean_before_ms", "phone_now_ms")}
+    if any(ms is not None and not (_is_int(ms) and ms >= 0) for ms in times.values()):
         raise RingError(400, "bad_body")
-    return {"attrs": attrs, "tz": tz, "utc_offset_s": offset, "start_hint_ms": hint}
+    return {"attrs": attrs, "tz": tz, "utc_offset_s": offset, **times}
 
 
 def register(device_id: str, serial: str, body: bytes) -> dict:
@@ -313,7 +314,8 @@ def register(device_id: str, serial: str, body: bytes) -> dict:
     Registration at pairing (A4): the server sets the cutover. Answers the ring object. Safe to repeat: a
     ring that has a cutover only gets its device attributes updated. The phone's optional start hint
     (amendment 29 section 6.1) counts only on a live instance whose key for the serial was never verified,
-    and only inside store.register_ring's bounds: it gives back a start a server restore lost.
+    and only inside store.register_ring's bounds: it gives back a start a server restore lost. Its optional
+    clean time and clock (PKG-7a) go to the store, which keeps or ignores them.
     """
     current_role = _require_role()
     parsed = _registration_body(body)
@@ -326,7 +328,8 @@ def register(device_id: str, serial: str, body: bytes) -> dict:
     unreadable = _Unreadable()
     with _transaction(write=True) as conn:
         store.register_ring(conn, serial, parsed["attrs"], parsed["tz"], now_ms, verified_at_ms,
-                            utc_offset_s=parsed["utc_offset_s"], device_id=device_id, start_hint_ms=hint)
+                            utc_offset_s=parsed["utc_offset_s"], device_id=device_id, start_hint_ms=hint,
+                            clean_before_ms=parsed["clean_before_ms"], phone_now_ms=parsed["phone_now_ms"])
         ring = _ring_with_key(conn, serial, now_ms, unreadable)
     unreadable.warn()
     logger.info("Ring %s registered or updated by device %s.", serial, device_id)
