@@ -863,7 +863,9 @@ than the D9 time: the background connected by the identifier RA5 recorded and sy
 `Batches waiting: 0`; the line `Background since launch: … sessions N ok …` with N at least 1 (if the
 app was not restarted); no warning line. Screenshot it, and cover each line with the serial.
 
-**E2 [server]** After that overnight sync. Run this only after `deploy/update.sh` (Part 1 of the install runbook).
+**E2 [server]** After that overnight sync. If `ring status` says `The database could not be used`, the
+server's code is newer than the running service, and B4's update does not count: do E3 and E4 first, then run
+`deploy/update.sh` again ([setup.md](../setup.md) 7.1), then do E2.
 
 ```sh
 cd ~/Oura

@@ -1361,7 +1361,8 @@ backend/venv/bin/python -m backend.src.cli ring list-devices
 ```
 
 The browser name is in the first list and **not** in the second. A name that is in both is the app:
-`revoke-device` does not ask, and ends its uploads at once.
+`revoke-device` does not ask, and ends its uploads at once. If the second list does not show the app's name,
+or prints an error, stop: the check proves nothing then.
 
 Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only your dashboard's
 entries under **Configuration Profile**: "Cracked Oura access (…)" with the browser name and, if it is there,
