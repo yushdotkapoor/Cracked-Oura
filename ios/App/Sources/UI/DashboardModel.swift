@@ -235,10 +235,14 @@ public final class DashboardModel: @unchecked Sendable {
 
     /// With no token in memory: what is missing, in the order the owner sets it up.
     private func showAccess() {
+        // Not while a code is out: a search from before its token is kept would delete the token just kept.
+        guard lock.withLock({ shown != .asking }) else { return }
         var state = DashboardState.locked   // also when the Keychain cannot tell now
         do {
-            if let device = try server.connection()?.device {
-                if try !tokens.hasToken(device: device) { state = tokens.canStore() ? .noAccess(device: device) : .noPasscode }
+            if let connection = try server.connection() {
+                if try !tokens.hasToken(for: connection) {
+                    state = tokens.canStore() ? .noAccess(device: connection.device) : .noPasscode
+                }
             } else {
                 state = .noServer
             }
@@ -310,7 +314,7 @@ public final class DashboardModel: @unchecked Sendable {
         }
         guard let began else { return }
         var read: (token: DashboardToken, connection: DashboardConnection)?
-        if let connection = try? server.connection(), let token = try? await tokens.read(device: connection.device) {
+        if let connection = try? server.connection(), let token = try? await tokens.read(for: connection) {
             read = (token, connection)
         }
         lock.withLock {
@@ -406,9 +410,9 @@ public final class DashboardModel: @unchecked Sendable {
         let next: DashboardState
         // Not a child of the caller's task: a view that goes away must not lose a token on its way.
         switch await Task(operation: { [server] in await server.access(code) }).value {
-        case .granted(let token, let device):
+        case .granted(let token, let connection):
             do {
-                try tokens.store(token, device: device)
+                try tokens.store(token, for: connection)
                 next = .locked
             } catch {
                 next = .accessFailed(.notSaved)

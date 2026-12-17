@@ -193,8 +193,9 @@ final class DashboardClientTests: XCTestCase {
             parts.token = "cor1_0000000\(index)_" + String(repeating: "D", count: 43)
             generation = try credentials.useServer(parts, seed: UInt8(20 + index))
             transport.then(json(200, "{\"contract\": 1, \"token\": \"\(testDashboardTokenText)\"}"))
-            guard case .granted(testDashboardToken, let device) = await server.access(code) else { return XCTFail("bundle \(index)") }
-            XCTAssertEqual(device, parts.name)
+            guard case .granted(testDashboardToken, let connection) = await server.access(code) else { return XCTFail("bundle \(index)") }
+            XCTAssertEqual(connection, try server.connection())
+            XCTAssertEqual(connection.device, parts.name)
             XCTAssertEqual(transport.requests.last?.url.host, "host\(index).example.test")
             XCTAssertEqual(transport.requests.last?.headers["Authorization"], "Bearer " + parts.token)
             XCTAssertEqual(connections.made.last?.certificate, madeUpCertificate(notAfter: "270115213000Z", seed: UInt8(20 + index)))

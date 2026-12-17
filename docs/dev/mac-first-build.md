@@ -81,8 +81,8 @@ app's live parts are iOS-only: the Keychain store, the PKCS#12 import, Bluetooth
 Application Support and Documents folders. On the Mac the tests use in-memory stores, fakes and
 folders under the temporary directory. Before each test run the script lists what the test
 binary links (`nm -u`); if that includes the Keychain (`SecItem…`, `SecPKCS12Import`,
-`SecKeychain…`), Bluetooth, notifications or background tasks, the tests do not run and the step
-fails. So the tests never touch your login Keychain, Bluetooth, notifications, background
+`SecKeychain…`, `SecAccessControlCreateWithFlags`), Face ID (`LAContext`), Bluetooth,
+notifications or background tasks, the tests do not run and the step fails. So the tests never touch your login Keychain, Bluetooth, notifications, background
 tasks, `UserDefaults` or the network, and write only under the temporary directory (SwiftPM
 itself keeps its usual caches in `~/Library`). The cross-checks run the backend's Python on
 files in the temporary directory; the CLI one gets a scratch `HOME` and `CRACKED_OURA_DATA_DIR`.
