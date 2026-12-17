@@ -286,6 +286,77 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertNil(uploaded?.keyPending)
     }
 
+    /// PKG-7 (rule CLEAN): the server's time, and the clean time the app's first registration reports, an hour before it.
+    static let cleanNowMs: UInt64 = 1_800_000_000_000
+    static let cleanMs: UInt64 = cleanNowMs - 3_600_000
+
+    /// Two of the app's registrations, their clean times stored or not by the backend's own rule, and the ring after each.
+    static let cleanTimeScript = """
+    import json, os, sys
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from backend.src.ring import db, keys, role, service, store
+    from starlette.responses import JSONResponse
+
+    def body(payload):
+        return JSONResponse(payload).body.decode()
+
+    bodies = json.loads(sys.stdin.read())
+    store.clock_ms = lambda: \(cleanNowMs)
+    role.write_role("live")
+    serial = "\(serial)"
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    store.authorise_ring(conn, serial, \(createdAtMs))
+    conn.execute("COMMIT")
+    conn.close()
+    keys.escrow(serial, bytes(range(16)), "0000abcd")
+    out = {}
+    for name in ("first", "second"):
+        service.register("0000abcd", serial, bodies[name].encode())
+        out[name] = body(service.get_ring(serial))
+    print(json.dumps(out))
+    """
+
+    /// PKG-7 (rule CLEAN), end to end: the clean time of the app's registration is stored by the backend, comes back in
+    /// the ring object and is adopted 10 min earlier by an entry without one; a later registration does not move it.
+    func testTheCleanTimeIsStoredOnceAndAdopted() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let phoneNowMs = Self.cleanNowMs + 60_000   // the phone's clock a minute ahead of the server's
+        func registration(_ cleanBeforeMs: UInt64) async -> String {
+            await Self.sent(json(200, "{}")) {
+                _ = try await $0.register(serial: Self.serial, hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, cleanBeforeMs: cleanBeforeMs,
+                                          phoneNowMs: phoneNowMs)
+            }
+        }
+        let bodies = ["first": await registration(Self.cleanMs), "second": await registration(Self.cleanMs + 1_800_000)]
+        let answers = try Self.backend(python, Self.cleanTimeScript, input: Array(try JSONSerialization.data(withJSONObject: bodies)))
+        var rings: [RingInfo] = []
+        for name in ["first", "second"] {
+            let answer = try XCTUnwrap(answers[name] as? String, name)
+            let ring = try await Self.client(json(200, answer)).ring(serial: Self.serial)
+            rings.append(try XCTUnwrap(ring))
+            XCTAssertEqual(rings.last?.cleanBeforeMs, Self.cleanMs, name)
+            XCTAssertEqual(rings.last?.serverNowMs, Self.cleanNowMs, name)
+        }
+
+        let root = NSTemporaryDirectory() + "ouraring-clean-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        try store.update { $0.rings[Self.serial] = FakeOutbox.ring(pending: false) }
+        let mono = MonoReading(bootId: "b", ms: 50)
+        try store.noteCutovers([rings[0]], phoneNowMs: phoneNowMs, mono: mono)
+        let entry = try XCTUnwrap(try store.read().rings[Self.serial])
+        XCTAssertEqual(entry.cleanBeforeMs, Self.cleanMs - 600_000)
+        XCTAssertEqual(entry.cleanFrame, PhoneReading(wallMs: phoneNowMs, mono: mono))
+    }
+
     /// WP-RS's answers (amendment 29 §5.6, §7.1): `check_only` answers 204 for the full hash, also once the key
     /// is verified, and 409 `key_mismatch` otherwise, also for the pending key's hash, and changes nothing; the
     /// reset record and `key.pending` decode, in the ring object and in the status (audit 1 D-3).
