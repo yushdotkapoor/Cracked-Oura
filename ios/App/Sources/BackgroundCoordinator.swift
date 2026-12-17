@@ -6,7 +6,7 @@
 //
 // The rules, all run on one serial executor (T rule 10: here one lock, so that each rule's test and its
 // action are one step):
-// - The next sync (fix of device run 1: no background sync in 20 hours). A suspended app has no timers and may
+// - The next sync (fix of device run 1: no background sync in the 8 hours after it). A suspended app has no timers and may
 //   get no refresh task for days, so while no ring is due and nothing runs, the ring with the earliest
 //   `next_attempt_ms` has a delayed connect: iOS starts it then, and its connection wakes the app. It is armed
 //   at the arming moments below and after each session or failed connect (`armNext`).

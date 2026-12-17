@@ -116,7 +116,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.links.pending, ["RINGA", "RINGB"])
     }
 
-    // MARK: The next sync while the app is suspended (device run 1: none came in 20 hours)
+    // MARK: The next sync while the app is suspended (device run 1: none came in the 8 hours after it)
 
     /// The app suspended after the wizard: no timer fires, nobody opens the app and iOS runs no refresh task. Only a
     /// connect that iOS holds can start the next sync, so one must stand from the wizard's end on, and after each sync.
