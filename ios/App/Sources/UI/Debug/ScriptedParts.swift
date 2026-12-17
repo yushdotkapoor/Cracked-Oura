@@ -39,8 +39,9 @@ final class ScriptedRingDriver: BLEDriver, @unchecked Sendable {
         lock.withLock { self.attempt == attempt ? handler : nil }?(attempt, event)
     }
 
-    func start(attempt: UInt64, peripheralId: String?) {
+    func start(attempt: UInt64, peripheralId: String?, afterMs: UInt64) {
         lock.withLock { self.attempt = attempt }
+        guard afterMs == 0 else { return }   // the next sync, hours away: stays pending
         run { [self] in
             do {
                 try await ring.connect()

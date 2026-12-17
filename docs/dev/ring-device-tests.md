@@ -188,6 +188,8 @@ and its real sync. It does not block the reset.
    | Line | Meaning |
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
+   | `armed a connect in N s` | the same for the next sync: iOS starts it N seconds later, also when the app is suspended |
+   | `connected before the next attempt: link cancelled` | iOS did not keep that delay: no session, and nothing is armed until the app is opened or refreshed. Report it |
    | `connected: session started` | the ring was in range and a sync session began |
    | `session ended: ok (…)` | that session ended cleanly; how: `caught up` (it drained the ring to the top), `stopped below the top` (the next session reads on), `the pass limit`, `the wizard waits` or `the background time ran out` (other endings: `error (…)` and `latched (…)`) |
    | `skipped: …` | the session was refused before it began (for example `skipped: a session of this ring is running`; `skipped: no drain engine for this ring` comes from the coordinator) |

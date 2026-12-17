@@ -95,6 +95,7 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
     private let lock = NSLock()
     private let clock: RingClock
     private var _pending: Set<String> = []
+    private var _delayed: [String: UInt64] = [:]
     private var _connected: Set<String> = []
     private var _events: [String] = []
     private var _arms: [(serial: String, atMs: UInt64)] = []
@@ -110,8 +111,13 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
         set { lock.withLock { _coordinator = newValue } }
     }
 
-    func arm(serial: String, peripheralId: String) {
+    func arm(serial: String, peripheralId: String, afterMs: UInt64) {
         lock.withLock {
+            guard afterMs == 0 else {
+                _delayed[serial] = clock.nowMs() + afterMs
+                _events.append("arm \(serial) in \(afterMs / 1000) s")
+                return
+            }
             _pending.insert(serial)
             _events.append("arm \(serial)")
             _arms.append((serial, clock.nowMs()))
@@ -121,12 +127,16 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
     func cancel(serial: String) {
         lock.withLock {
             _pending.remove(serial)
+            _delayed[serial] = nil
             _connected.remove(serial)
             _events.append("cancel \(serial)")
         }
     }
 
     var pending: Set<String> { lock.withLock { _pending } }
+    var delayed: Set<String> { lock.withLock { Set(_delayed.keys) } }
+    /// When iOS starts the ring's delayed connect.
+    func delayedUntil(_ serial: String) -> UInt64? { lock.withLock { _delayed[serial] } }
     var connected: Set<String> { lock.withLock { _connected } }
     var events: [String] { lock.withLock { _events } }
     var arms: [(serial: String, atMs: UInt64)] { lock.withLock { _arms } }
@@ -139,6 +149,22 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
             return true
         }
         if had { coordinator?.didConnect(serial: serial) }
+    }
+
+    /// iOS no longer holds the ring's delayed connect (Bluetooth went off).
+    func dropDelayed(_ serial: String) { lock.withLock { _delayed[serial] = nil } }
+
+    /// The app is suspended and the ring in range: iOS starts the delayed connect at its time, or before it
+    /// (`early`), and its connection wakes the app. False when there was none to start.
+    func iOSConnects(_ serial: String, early: Bool = false) -> Bool {
+        let had: Bool = lock.withLock {
+            guard let at = _delayed[serial], early || at <= clock.nowMs() else { return false }
+            _delayed[serial] = nil
+            _connected.insert(serial)
+            return true
+        }
+        if had { coordinator?.didConnect(serial: serial) }
+        return had
     }
 
     /// The ring refuses: its pending connect fails.

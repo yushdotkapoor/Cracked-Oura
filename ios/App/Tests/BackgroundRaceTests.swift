@@ -110,7 +110,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
@@ -139,12 +139,12 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)
         links.cancel(serial: "RINGA")
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         XCTAssertEqual(links.pending, ["RINGA"])
         await waitUntil("the re-arm to wait for the old pending connect to end") {
             transport.waitingForPendingConnects == 1
@@ -261,7 +261,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: RecordingLog(), clock: clock)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the pending connect to start") { driver.starts.count == 1 }
         let owner = Task { try await transport.connect() }
         do {
@@ -281,7 +281,7 @@ final class BackgroundRaceTests: XCTestCase {
         let links = BLERingLinks(central: BLECentral(driver: driver), log: log, clock: clock)
         let id = BackgroundLinksTests.ringA
         let transport = links.transport(serial: "RINGA", peripheralId: id)
-        links.arm(serial: "RINGA", peripheralId: id)
+        links.arm(serial: "RINGA", peripheralId: id, afterMs: 0)
         await waitUntil("the first start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: id))
         XCTAssertEqual(log.entered.wait(timeout: .now() + 5), .success)

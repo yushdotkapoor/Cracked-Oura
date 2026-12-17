@@ -48,7 +48,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         }
     }
 
-    /// `didConnect` and `didFailToConnect` never arm directly; the next connect waits for the back-off timer.
+    /// `didConnect` and `didFailToConnect` arm nothing for now; the next connect waits for the back-off.
     func testAFailedConnectDoesNotArmAgainAtOnce() async throws {
         let w = try W()
         try w.addRing("RINGA")
@@ -56,11 +56,12 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.links.refuse("RINGA")
         XCTAssertEqual(w.links.pending, [])
         w.coordinator.recheckArming()
-        XCTAssertEqual(w.links.events, ["arm RINGA"], "not due again until one minute later")
+        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGA in 60 s"], "not due again until one minute later")
         XCTAssertEqual(try w.ring("RINGA").retryStep, 1)
         XCTAssertEqual(try w.ring("RINGA").nextAttemptMs, W.start + W.minute)
+        w.links.dropDelayed("RINGA")   // Bluetooth went off and on: iOS forgot it
         w.timers.advance(to: W.start + W.minute)
-        XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGA"], "the timer at next_attempt_ms arms it")
+        XCTAssertEqual(w.links.pending, ["RINGA"], "the timer at next_attempt_ms arms it")
     }
 
     /// Rule 3: no connect for a ring whose `runSession` call is in flight, or whose session runs (here the
@@ -95,7 +96,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
     }
 
     /// a1 G5-1: while the app runs, the timer alone arms the next attempt at `next_attempt_ms`, after a
-    /// completed sync (3 hours) and after a failed one (1 minute), with no other arming moment.
+    /// completed sync (3 hours) and after a failed one (1 minute), with no other arming moment, when iOS holds none.
     func testTheTimerAloneArmsTheNextAttempt() async throws {
         let w = try W()
         try w.addRing("RINGA")
@@ -106,6 +107,7 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.links.seen("RINGB")
         await w.coordinator.idle()
         XCTAssertEqual(w.links.pending, [])
+        for serial in w.links.delayed { w.links.dropDelayed(serial) }
         w.timers.advance(to: W.start + W.minute)
         XCTAssertEqual(w.links.pending, ["RINGB"])
         w.timers.advance(to: W.start + 3 * W.hour - 1)
@@ -114,7 +116,96 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.links.pending, ["RINGA", "RINGB"])
     }
 
-    // MARK: At most one connection per 3 hours when idle; no pending connection after a completed sync
+    // MARK: The next sync while the app is suspended (device run 1: none came in 20 hours)
+
+    /// The app suspended after the wizard: no timer fires, nobody opens the app and iOS runs no refresh task. Only a
+    /// connect that iOS holds can start the next sync, so one must stand from the wizard's end on, and after each sync.
+    func testASuspendedAppStillSyncsEveryThreeHoursAfterTheWizard() async throws {
+        let w = try W()
+        try w.addRing("RINGA", nextAttemptMs: W.start + W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.delayed, ["RINGA"])
+        _ = await w.gate.enterPairing()
+        XCTAssertEqual(w.counters.pendingConnects, 0, "the wizard needs the link")
+        try w.setNextAttempt("RINGA", w.now + 3 * W.hour)   // the wizard's own session: ok
+        w.gate.leavePairing()
+        for n in UInt64(1) ... 6 {
+            let due = W.start + n * 3 * W.hour
+            XCTAssertEqual(w.links.delayedUntil("RINGA"), due, "sync \(n)")
+            w.clock.set(due - 1)
+            XCTAssertFalse(w.links.iOSConnects("RINGA"), "not before its time")
+            w.clock.set(due)   // the clock alone: `w.timers` never fire
+            XCTAssertTrue(w.links.iOSConnects("RINGA"), "sync \(n)")
+            await w.coordinator.idle()
+        }
+        XCTAssertEqual(w.ok("RINGA").runs.count, 6)
+    }
+
+    /// After a failed connect or session the suspended app tries again at the back-off's time.
+    func testASuspendedAppTriesAgainAfterAFailure() async throws {
+        let w = try W()
+        try w.addRing("RINGA", ok: false)
+        w.links.dropsEveryLink = true
+        w.coordinator.start()
+        w.links.refuse("RINGA")
+        XCTAssertEqual(w.links.delayedUntil("RINGA"), W.start + W.minute)
+        w.clock.set(W.start + W.minute)
+        XCTAssertTrue(w.links.iOSConnects("RINGA"))
+        await w.coordinator.idle()
+        XCTAssertEqual(w.links.delayedUntil("RINGA"), W.start + 6 * W.minute)
+    }
+
+    /// Should iOS not keep the delay, sessions must not follow each other without a pause: none runs, and nothing is
+    /// armed until the next arming moment.
+    func testAConnectLongBeforeItsTimeRunsNoSessionAndArmsNothing() async throws {
+        let w = try W()
+        try w.addRing("RINGA", nextAttemptMs: W.start + 3 * W.hour)
+        w.coordinator.start()
+        XCTAssertTrue(w.links.iOSConnects("RINGA", early: true))
+        await w.coordinator.idle()
+        XCTAssertEqual(w.ok("RINGA").runs, [])
+        XCTAssertEqual(w.counters.connectedPeripherals, 0)
+        XCTAssertEqual(w.counters.pendingConnects, 0)
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.delayed, ["RINGA"])
+    }
+
+    /// The delayed connect gives way to one for now at an arming moment (Sync now, or iOS did not start it), but not to
+    /// the timer, which after a suspension fires just as iOS connects. A latch arms none.
+    func testADueRingsDelayedConnectIsMadeAnewByAnArmingMomentOnly() async throws {
+        let w = try W()
+        try w.addRing("RINGA")
+        w.coordinator.start()
+        w.links.seen("RINGA")
+        await w.coordinator.idle()
+        w.timers.advance(to: W.start + 3 * W.hour)
+        XCTAssertEqual(w.links.delayed, ["RINGA"], "left to iOS")
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.delayed, [])
+        XCTAssertEqual(w.links.pending, ["RINGA"])
+
+        w.makeCoordinator()
+        try w.store.update { $0.syncLatch = Pause(reason: "x", atMs: 1) }
+        try w.setNextAttempt("RINGA", w.now + W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.counters.pendingConnects, 0)
+    }
+
+    /// The app's Bluetooth holds one link at a time: the earliest ring has the delayed connect, and a ring that is due
+    /// takes its place.
+    func testOneRingHasTheDelayedConnectAndADueRingTakesItsPlace() async throws {
+        let w = try W()
+        try w.addRing("RINGA", nextAttemptMs: W.start + 2 * W.hour)
+        try w.addRing("RINGB", nextAttemptMs: W.start + W.hour)
+        w.coordinator.start()
+        XCTAssertEqual(w.links.delayed, ["RINGB"])
+        try w.setNextAttempt("RINGA", w.now)
+        w.coordinator.recheckArming()
+        XCTAssertEqual(w.links.delayed, [])
+        XCTAssertEqual(w.links.pending, ["RINGA"])
+    }
+
+    // MARK: At most one connection per 3 hours when idle; after a completed sync only the next one is pending
 
     func testIdleNightAtMostOneConnectionPerThreeHours() async throws {
         let w = try W()
@@ -130,8 +221,9 @@ final class BackgroundCoordinatorTests: XCTestCase {
             connects.append(w.now - W.start)
             w.links.seen("RINGA")
             await w.coordinator.idle()
-            // After a completed sync no pending connection exists, and nothing stays connected.
-            XCTAssertEqual(w.counters.pendingConnects, 0)
+            // After a completed sync only the next one's connection is pending, and nothing stays connected.
+            XCTAssertEqual(w.counters.pendingConnects, 1)
+            XCTAssertEqual(w.links.delayedUntil("RINGA"), w.now + 3 * W.hour)
             XCTAssertEqual(w.counters.connectedPeripherals, 0)
         }
         XCTAssertEqual(connects, (0 ... 8).map { UInt64($0) * 3 * W.hour })
@@ -475,11 +567,11 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.links.refuse("RINGB")   // two failures in a row: the next attempt 5 minutes later
         await w.coordinator.idle()
 
-        // Killed; opened again 2 minutes later: nothing is due, nothing is armed.
+        // Killed; opened again 2 minutes later: nothing is due, so only the earliest next attempt is armed, for its time.
         w.makeCoordinator()
         w.clock.set(W.start + 3 * W.minute)
         w.coordinator.start()
-        XCTAssertEqual(w.links.events, [])
+        XCTAssertEqual(w.links.events, ["arm RINGB in 180 s"])
         XCTAssertEqual(try w.ring("RINGB").retryStep, 2, "the back-off survived")
 
         w.makeCoordinator()

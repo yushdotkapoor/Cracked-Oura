@@ -64,6 +64,20 @@ final class BackgroundLinksTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(s.driver.cancels, 1, "the session's disconnect reached the driver")
     }
 
+    /// The next sync's connect reaches the driver with its delay, once the session's own disconnect is done.
+    func testAfterASessionTheDriverHoldsADelayedConnect() async throws {
+        let s = try setUp(rings: ["RINGA": Self.ringA], due: false)
+        s.coordinator.start()
+        await waitUntil("the delayed connect to start") { s.driver.starts.count == 1 }
+        XCTAssertEqual(s.driver.starts[0].afterMs, W.hour)
+        XCTAssertEqual(s.links.delayed, ["RINGA"])
+        s.world.clock.set(W.start + W.hour)
+        s.driver.emit(.ready(peripheralId: Self.ringA))
+        await waitUntil("the session to end") { s.coordinator.debugCounters.sessionsOk == 1 }
+        XCTAssertEqual(s.links.delayed, [])
+        await s.coordinator.idle()
+    }
+
     func testCancellingAPendingConnectEndsThatAttemptAndIsNoFailure() async throws {
         let s = try setUp(rings: ["RINGA": Self.ringA])
         s.coordinator.start()
@@ -113,14 +127,14 @@ final class BackgroundLinksTests: XCTestCase {
         let w = try W()
         let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)   // nobody to report to
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the driver to start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
         links.cancel(serial: "RINGA")
         XCTAssertEqual(links.connected, [])
         XCTAssertEqual(driver.cancels, 1, "dropped before cancel returned")
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("a second attempt") { driver.starts.count == 2 }
         XCTAssertEqual(driver.cancels, 1)
         XCTAssertEqual(links.pending, ["RINGA"])
@@ -133,7 +147,7 @@ final class BackgroundLinksTests: XCTestCase {
         let driver = FakeDriver()
         let links = BLERingLinks(central: BLECentral(driver: driver), log: w.log)
         let transport = links.transport(serial: "RINGA", peripheralId: Self.ringA)
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the driver to start") { driver.starts.count == 1 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the link to be up") { links.connected == ["RINGA"] }
@@ -166,7 +180,7 @@ final class BackgroundLinksTests: XCTestCase {
         XCTAssertEqual(links.connected, [], "gone at once")
         _ = try await awaitedValue(of: reader)
 
-        links.arm(serial: "RINGA", peripheralId: Self.ringA)
+        links.arm(serial: "RINGA", peripheralId: Self.ringA, afterMs: 0)
         await waitUntil("the next attempt") { driver.starts.count == 2 }
         driver.emit(.ready(peripheralId: Self.ringA))
         await waitUntil("the next link to be up") { links.connected == ["RINGA"] }

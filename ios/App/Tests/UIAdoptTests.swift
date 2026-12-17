@@ -354,7 +354,7 @@ final class UIAdoptLinkTests: XCTestCase {
         try w.services.state.update { $0.wizard?.scan = true }
         XCTAssertEqual(first?.reusable(), false, "a flow on the entry's identifier once scan is set")
         let cancels = w.driver.cancels
-        w.services.links.arm(serial: serial, peripheralId: Self.i1)   // the background's pending connect
+        w.services.links.arm(serial: serial, peripheralId: Self.i1, afterMs: 0)   // the background's pending connect
         XCTAssertEqual(w.services.links.pending, [serial])
         first = nil   // Start replaces the model's flow
         let second = AppScreens.flow(serial: serial, services: w.services, owner: SilentOwner())
@@ -454,7 +454,7 @@ final class UIAdoptScreensTests: XCTestCase {
         XCTAssertEqual(model.page.text, PairingFlow.takeOverIdentifierText + " " + PairingFlow.noForgetText)
         XCTAssertEqual(try w.services.state.read().wizard?.scan, true)
 
-        w.services.links.arm(serial: serial, peripheralId: Self.i1)   // a background connect, pending
+        w.services.links.arm(serial: serial, peripheralId: Self.i1, afterMs: 0)   // a background connect, pending
         await waitUntil("the arm's connect starts") { w.driver.starts.count == 2 }   // arm's connect runs in its Task
         let retry = Task { await model.perform(try! XCTUnwrap(model.page.button(.retry))) }
         await drive(w, "RA4 scans") { w.driver.starts.count == 3 }

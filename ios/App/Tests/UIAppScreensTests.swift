@@ -260,7 +260,7 @@ final class UIAppScreensTests: XCTestCase {
 
         // Amendment 29 §5.10 item 3: a flow with no identifier releases the ring first, so its scan can adopt the
         // ring: `releaseRing` cancels a pending connect (before: `dropIdle` alone kept it).
-        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB)
+        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB, afterMs: 0)
         XCTAssertEqual(w.services.links.pending, ["RING0002"])
         _ = AppScreens.flow(serial: "RING0002", services: w.services, owner: w.screens.prompt)
         XCTAssertEqual(w.services.links.pending, [])
