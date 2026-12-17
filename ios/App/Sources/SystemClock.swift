@@ -35,11 +35,12 @@ public struct SystemClock: RingClock {
         return nanoseconds > 0 ? MonoReading(ms: nanoseconds / 1_000_000) : nil
     }
 
-    /// Nanoseconds since the phone started, sleep included (never a clock that stops in sleep: `CLOCK_UPTIME_RAW`,
-    /// `mach_absolute_time`, `systemUptime`); 0 when the clock cannot be read.
+    /// Nanoseconds since the phone started, sleep included; 0 when the clock cannot be read. Never a clock that stops in
+    /// sleep (`CLOCK_UPTIME_RAW`, `mach_absolute_time`, `systemUptime`), nor `CLOCK_MONOTONIC`: that is the wall clock minus
+    /// the boot time, so a read while the time is being set can be off by the whole step.
     private static func sinceBoot() -> UInt64 {
         #if canImport(Darwin)
-        return clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         #else
         var time = timespec()
         guard clock_gettime(CLOCK_BOOTTIME, &time) == 0 else { return 0 }

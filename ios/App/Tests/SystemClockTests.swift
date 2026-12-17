@@ -56,15 +56,17 @@ final class SystemClockTests: XCTestCase {
         }
     }
 
-    /// Linux cannot run the Darwin path, so its source is checked: `CLOCK_MONOTONIC` counts through sleep, the clocks that
-    /// stop then are not read, and neither is a kernel value that iOS does not offer to apps.
+    /// Linux cannot run the Darwin path, so its source is checked: `CLOCK_MONOTONIC_RAW` counts through sleep and has no wall
+    /// clock in it. Not read: plain `CLOCK_MONOTONIC`, which has, the clocks that stop in sleep, and a kernel value that iOS
+    /// does not offer to apps.
     func testTheMonotonicClockIsTheOneThatCountsThroughSleep() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/SystemClock.swift")
         let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
             .filter { !$0.drop(while: { $0 == " " }).hasPrefix("//") }.joined(separator: "\n")
-        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC)"))
-        for never in ["CLOCK_UPTIME_RAW", "CLOCK_MONOTONIC_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock", "sysctl"] {
+        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"))
+        XCTAssertFalse(code.replacingOccurrences(of: "CLOCK_MONOTONIC_RAW", with: "").contains("CLOCK_MONOTONIC"))
+        for never in ["CLOCK_UPTIME_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock", "sysctl"] {
             XCTAssertFalse(code.contains(never), never)
         }
     }

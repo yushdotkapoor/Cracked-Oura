@@ -80,6 +80,14 @@ final class DashboardLockPolicyTests: XCTestCase {
         policy.enterBackground()
         clock.set(start + 1_000)
         XCTAssertTrue(policy.enterForeground())
+        // Nor does a reading that works when the same stay is reported again: it is not the stay's start.
+        policy.unlock()
+        clock.set(start, monotonic: nil)
+        policy.enterBackground()
+        clock.set(start + 400_000)
+        policy.enterBackground()
+        clock.set(start + 401_000)
+        XCTAssertTrue(policy.enterForeground())
     }
 }
 

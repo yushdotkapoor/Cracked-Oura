@@ -499,8 +499,15 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 
 PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
-sources, so this check measures it. Ring Sync only logs the clock for now: it stores nothing and decides
-nothing from it, so a failed check leaves nothing to repair.
+sources, so this check measures it.
+
+Ring Sync stores nothing from this clock, so a failed check leaves no wrong data on the phone. But it already
+decides two things by it:
+
+- **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
+  `no monotonic clock`, Today asks after every stay in the background, however short. If the clock stops while
+  the phone sleeps, Today can stay open for longer than 5 minutes.
+- **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
 
 Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
 
@@ -590,7 +597,8 @@ show either the set hour or the real one. After part 2's last reading, do the sa
 | part 2, rate | `from` is reading e, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
 
 **Part 1 fails** on any other result in its four rows, or on a `no monotonic clock` line. Then the rest of
-PKG-7a does not land; send the lines back. Nothing on the phone needs repair.
+PKG-7a does not land; send the lines back. No data on the phone needs repair, but Today's lock may then ask too
+often or too late: see above.
 
 **Part 2:** report a rate over 20 ppm. The app then offers no reset of its own until that is settled. Over
 100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.

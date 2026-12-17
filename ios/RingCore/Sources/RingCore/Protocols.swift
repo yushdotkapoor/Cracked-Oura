@@ -62,6 +62,7 @@ public struct MonoReading: Equatable, Sendable {
     public let ms: UInt64
     private let process: UUID
 
+    /// Only for a value read from the clock now, never a saved one.
     public init(ms: UInt64) { self.init(ms: ms, process: Self.thisProcess) }
 
     /// For tests: a reading of another process.
