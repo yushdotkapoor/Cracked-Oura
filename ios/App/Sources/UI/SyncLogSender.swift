@@ -85,7 +85,7 @@ public final class SyncLogSender: @unchecked Sendable {
         switch (status, code) {
         case (401, _), (403, _): return "Your server does not accept this phone's connection."
         case (404, _): return "Your server needs an update before it can take the sync log."
-        case (429, "rate"): return "Your server takes 6 logs an hour. Try again later."
+        case (429, "rate"): return "Your server takes no more logs just now. Try again later."
         case (429, "byte_budget"): return "Your server has taken all the data it accepts today. Try again tomorrow."
         case (500, _), (503, _): return "Your server could not store the log. Try again later."
         default: return "Your server did not take the log (\(status)\(code.map { " " + ServerError.label($0) } ?? ""))."

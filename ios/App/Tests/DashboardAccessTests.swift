@@ -80,7 +80,7 @@ final class DashboardAccessTests: XCTestCase {
     func testTheTextsBeforeTheCodeAreTheDesigns() async throws {
         let w = try World()
         await w.model.refresh()
-        XCTAssertEqual(w.model.state.text, "Dashboard access is not set up. On your server run `cli ring grant-dashboard phone-1`, then type the code it prints.")
+        XCTAssertEqual(w.model.state.text, "Dashboard access is not set up. On your server run `cli ring grant-dashboard phone-1` (update the server first), then type the code it prints.")
         XCTAssertEqual(w.model.state.accessButton?.rawValue, "Get access")
         w.tokens.hasPasscode = false
         await w.model.refresh()
@@ -355,7 +355,7 @@ final class DashboardAccessTests: XCTestCase {
         await w.model.refresh()
         w.transport.then(Self.error(401, "bad_token"))
         await w.model.unlock()
-        XCTAssertEqual(w.model.state.text, "Dashboard access was removed or replaced. Dashboard access is not set up. On your server run `cli ring grant-dashboard phone-1`, then type the code it prints.")
+        XCTAssertEqual(w.model.state.text, "Dashboard access was removed or replaced. Dashboard access is not set up. On your server run `cli ring grant-dashboard phone-1` (update the server first), then type the code it prints.")
         XCTAssertEqual(w.model.state.accessButton, .getAccess)
         w.model.getAccess()
         await w.model.refresh()

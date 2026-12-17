@@ -117,7 +117,7 @@ final class SyncLogSenderTests: XCTestCase {
             (errorBody(401, "bad_token"), refused, "refused, status 401"),
             (errorBody(403, "scope"), refused, "refused, status 403"),
             (errorBody(404, "not_found"), "Your server needs an update before it can take the sync log.", "refused, status 404"),
-            (errorBody(429, "rate", retryAfter: "600"), "Your server takes 6 logs an hour. Try again later.", "refused, status 429"),
+            (errorBody(429, "rate", retryAfter: "600"), "Your server takes no more logs just now. Try again later.", "refused, status 429"),
             (errorBody(429, "byte_budget", retryAfter: "600"), "Your server has taken all the data it accepts today. Try again tomorrow.", "refused, status 429"),
             (errorBody(500, "internal"), fault, "refused, status 500"),
             (errorBody(503, "role_not_set"), fault, "refused, status 503"),

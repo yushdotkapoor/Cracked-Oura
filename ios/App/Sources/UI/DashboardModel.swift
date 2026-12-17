@@ -133,7 +133,7 @@ public enum DashboardState: Equatable, Sendable {
     }
 
     private static func notSetUp(_ device: String) -> String {
-        "Dashboard access is not set up. On your server run `cli ring grant-dashboard \(device)`, then type the code it prints."
+        "Dashboard access is not set up. On your server run `cli ring grant-dashboard \(device)` (update the server first), then type the code it prints."
     }
 
     /// The button of "Get access", when the state has one: both call `getAccess`.
