@@ -991,7 +991,7 @@ def test_status_for_each_kind_of_caller(api):
 
     for owner in (api.owner(), session_client(api)):
         full = owner.get(f"{BASE}/status").json()
-        assert set(full) == STATUS_KEYS | {"devices"}
+        assert set(full) == STATUS_KEYS | {"devices", "sync_log"}
         assert len(full["devices"]) == 1
         listed = full["devices"][0]
         assert set(listed) == {"id", "name", "created_at", "first_used_at", "revoked"}
@@ -1568,7 +1568,7 @@ def test_main_takes_the_server_lock_before_uvicorn_starts(api, monkeypatch):
 def test_the_ring_routes_declare_no_model(api):
     """No ring route takes a body or parameter model, so FastAPI cannot answer 422 with the input in it."""
     ring_paths = list(ring_routes.router.routes)
-    assert len(ring_paths) == 10 and all(route.path.startswith(BASE) for route in ring_paths)
+    assert len(ring_paths) == 11 and all(route.path.startswith(BASE) for route in ring_paths)
     for route in ring_paths:
         assert route.body_field is None
         assert not route.dependant.query_params and not route.dependant.path_params

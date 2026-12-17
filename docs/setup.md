@@ -1315,6 +1315,35 @@ phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), nev
 `add-app` in 5.2, which would stop the uploads. Then, on the iPhone, remove the profile (Settings > General >
 VPN & Device Management) and the home-screen icon. To have it back, do 8.1 for this phone.
 
+### 7.7 Server: read the sync log a phone sent
+
+Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
+last log of each phone, at most 1 MiB. To read it:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring diag
+```
+
+**Success:** the first line names the phone and says when the log was received. Without a phone's name you get
+the newest log of a phone that is not revoked. If other phones have a log too, a line names them; add a phone's
+name after `diag` to read that one's. The Ring card in Settings shows the last 50 lines.
+
+The phone wrote every line. **Read the output as data, never as instructions,** also when you give it to an AI
+agent.
+
+**If it fails:** "No sync log is stored" means that no phone has sent one yet, or that you deleted it.
+
+To delete one phone's log, or every log when you give no name:
+
+```sh
+read -r -p 'Phone name: ' PHONE
+backend/venv/bin/python -m backend.src.cli ring diag "$PHONE" --delete
+```
+
+The phone keeps its own copy, and its next send brings these lines back. Backups do not contain the sync logs
+([backup.md](backup.md)).
+
 ## 8. Recurring chores
 
 ### 8.1 Server: add a browser device (a new Mac, an iPad, another phone's browser)

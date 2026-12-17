@@ -187,6 +187,8 @@ ROOT_REFUSED = [
     ("mark-reset", SERIAL),
     ("mark-reset", SERIAL, "--to", "phone"),
     ("mark-reset", SERIAL, "--clear"),
+    ("diag",),
+    ("diag", "phone", "--delete"),
 ]
 
 

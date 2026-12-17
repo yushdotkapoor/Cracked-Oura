@@ -25,7 +25,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional
 
-from . import db, devices, keys, role, store, wire
+from . import db, devices, keys, role, store, synclog, wire
 from .errors import RingError
 
 logger = logging.getLogger("RingService")
@@ -560,7 +560,8 @@ def freshness() -> Optional[dict]:
 def status(include_devices: bool) -> dict:
     """
     `GET status` (A4): every ring object, the backup's last success and the failed imports kept for
-    retry; the device list only when asked (session and launch-token callers). No reading value.
+    retry; the device list and the sync log (a31) only when asked (session and launch-token callers). No
+    reading value.
 
     A damaged ring file does not fail the status: while ring_keys.json cannot be read every key block
     is `UNKNOWN_KEY_BLOCK`; while ring_devices.json cannot be read `devices` is null (and stays absent
@@ -581,5 +582,6 @@ def status(include_devices: bool) -> dict:
     }
     if include_devices:
         out["devices"] = _device_rows(unreadable)
+        out["sync_log"] = synclog.summary()
     unreadable.warn()
     return out
