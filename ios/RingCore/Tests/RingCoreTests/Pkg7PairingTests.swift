@@ -155,6 +155,24 @@ final class Pkg7PairingTests: XCTestCase {
         XCTAssertEqual(w.state.rings[w.serial]?.cleanBeforeMs, before)
     }
 
+    /// A ring's pending registration, retried while another ring's wizard is open past R2, reports no clean time: the
+    /// snapshot is the other ring's.
+    func testAnotherRingsRetryDoesNotReportThisWizardsSnapshot() throws {
+        let w = PairingWorld()
+        w.server.knowsCleanTimes = true
+        w.owner.script["confirmReset"] = [.no]
+        _ = w.run()
+        XCTAssertNotNil(w.wizard?.resetPage)
+        w.server.rings["OTHER0001"] = FakeServer.ring("OTHER0001")
+        var other = newRingState()
+        other.registrationPending = true
+        try w.store.update { $0.rings["OTHER0001"] = other }
+        let flow = w.flow
+        XCTAssertEqual(w.sim.run { await flow.retryPending(serial: "OTHER0001"); return true }, true)
+        XCTAssertEqual(w.server.cleanTimes.map(\.cleanBeforeMs), [nil])
+        XCTAssertNil(w.state.rings["OTHER0001"]?.cleanBeforeMs)
+    }
+
     // MARK: The take-over (RA6, RA7)
 
     /// A new entry has none of PKG-7's fields after RA6; RA7 reports no clean time and adopts the server's, 10 min
@@ -287,5 +305,19 @@ final class Pkg7PairingTests: XCTestCase {
         ring.serial = "OTHER0001"
         try w.store.noteCutovers([ring], phoneNowMs: w.now, mono: mono)
         XCTAssertNil(w.state.rings["OTHER0001"])
+    }
+
+    /// The migration adopts nothing while the phone's and the server's clocks are more than 5 min apart, either way.
+    func testNoteCutoversAdoptsNothingOverFiveMinutesOfSkew() throws {
+        let w = PairingWorld()
+        try w.store.update { $0.rings[w.serial] = newRingState() }
+        var ring = FakeServer.ring(w.serial, state: "registered")
+        ring.cleanBeforeMs = Self.served
+        ring.serverNowMs = w.now
+        for phone in [w.now + 300_001, w.now - 300_001] {
+            try w.store.noteCutovers([ring], phoneNowMs: phone, mono: MonoReading(bootId: "b", ms: 50))
+            XCTAssertNil(w.state.rings[w.serial]?.cleanBeforeMs)
+            XCTAssertNil(w.state.rings[w.serial]?.cleanFrame)
+        }
     }
 }

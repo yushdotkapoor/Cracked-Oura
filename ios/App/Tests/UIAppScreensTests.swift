@@ -287,6 +287,25 @@ final class UIAppScreensTests: XCTestCase {
         XCTAssertEqual(fourth, .status(ServerStatus(role: "live", serverTimeMs: 5, rings: [], backupLastOkMs: nil)))
     }
 
+    /// PKG-7: the wizard's register call hands the clean time and the phone's clock on to the server.
+    func testRegisterSendsTheCleanTime() async throws {
+        let backend = InMemoryKeychain(), transport = ScriptedTransport()
+        let credentials = CredentialStore(keychain: KeychainStore(backend: backend), accounts: backend,
+                                          identities: FakeIdentityKeychain(), ids: SequenceIDs(), digest: CryptoKitDigest())
+        let generation = try credentials.install(
+            try PairingBundleParser.parse(BundleParts().bytes),
+            identity: FakeIdentity(certificateDER: madeUpCertificate(notAfter: "300101000000Z", seed: 1)), certificateNotAfterMs: nil)
+        XCTAssertEqual(try credentials.confirmCandidate(generation: generation), .complete)
+        let api = CurrentServerAPI(credentials: credentials, connections: FakeConnections(transport))
+        transport.then(json(200, ServerClientTests.ringObject))
+        _ = try await api.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "UTC",
+                                   utcOffsetSeconds: 0, startHintMs: nil, cleanBeforeMs: 1_800_000_000_000,
+                                   phoneNowMs: 1_800_000_060_000)
+        let body = try JSONSerialization.jsonObject(with: Data(try XCTUnwrap(transport.requests.first?.body))) as? [String: Any]
+        XCTAssertEqual((body?["clean_before_ms"] as? NSNumber)?.uint64Value, 1_800_000_000_000)
+        XCTAssertEqual((body?["phone_now_ms"] as? NSNumber)?.uint64Value, 1_800_000_060_000)
+    }
+
     /// The certificate's expiry is read with the credentials by each status refresh and kept, so drawing the
     /// lines reads no Keychain; a refresh with no credentials forgets it.
     func testTheStatusRefreshKeepsTheCertificatesExpiry() async throws {
