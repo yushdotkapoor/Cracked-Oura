@@ -40,6 +40,7 @@ final class ProjectSettingsTests: XCTestCase {
             "SWIFT_STRICT_CONCURRENCY: complete",
             "NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.",
             "NSLocalNetworkUsageDescription: Connects to your own server on your home network.",
+            "NSFaceIDUsageDescription: Checks that it is you before your dashboard is shown.",
             "- bluetooth-central",
             "- fetch",
             "- org.crackedoura.ring.refresh",
@@ -97,6 +98,7 @@ final class ProjectSettingsTests: XCTestCase {
         // CRACKED_OURA_BUNDLE_ID and the team reach it as they reach the app: the project's one configFiles.
         XCTAssertEqual(lines.filter { $0.hasPrefix("configFiles") }, ["configFiles:"])
         XCTAssertLessThan(try XCTUnwrap(lines.firstIndex(of: "configFiles:")), try XCTUnwrap(lines.firstIndex(of: "targets:")))
+        XCTAssertFalse(target.contains { $0.contains("NSFaceIDUsageDescription") }, "only the app asks for Face ID")
         XCTAssertFalse(target.contains { $0.contains("UIBackgroundModes") || $0.contains("BGTaskScheduler") })
         guard let scheme = lines.firstIndex(of: "OuraRing (J test):") else { return XCTFail("no J test scheme") }
         XCTAssertEqual(Array(lines[scheme...].prefix(6)),
@@ -134,6 +136,7 @@ final class ProjectSettingsTests: XCTestCase {
         // The team lives in the untracked Local.xcconfig; there are no entitlements; only two background modes.
         XCTAssertFalse(lines.contains { $0.hasPrefix("DEVELOPMENT_TEAM") })
         XCTAssertFalse(lines.contains { $0.lowercased().contains("entitlements:") })
+        XCTAssertFalse(lines.contains { $0.contains("keychain-access-groups") })
         XCTAssertFalse(lines.contains { $0.contains("CODE_SIGN_IDENTITY") || $0.contains("PROVISIONING_PROFILE") })
         let modes = ["- audio", "- location", "- voip", "- remote-notification", "- processing",
                      "- bluetooth-peripheral", "- external-accessory"]

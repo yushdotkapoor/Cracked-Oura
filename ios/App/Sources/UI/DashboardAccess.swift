@@ -71,23 +71,24 @@ public enum DashboardAccessFailure: Equatable, Sendable, CaseIterable {
 
 /// What one request for a token came to.
 public enum DashboardGrant: Sendable {
-    /// `device`: the name in the credentials the request was made with, which the token belongs to.
-    case granted(DashboardToken, device: String)
+    /// With the connection the request went over, which the token belongs to.
+    case granted(DashboardToken, DashboardConnection)
     case noServer
     case failed(DashboardAccessFailure)
 }
 
-/// Where the dashboard token is kept, under the name this phone has on its server (`ServerCredentials.deviceName`).
-/// The server never uses a name twice, so after the import of a new bundle the old token is not found. On the phone
-/// it is a Keychain item only Face ID or the passcode opens (WP-DASH-LOCK); in tests and the scripted fakes, memory.
+/// Where the dashboard token is kept, together with the connection it was issued over: it is given out for that one
+/// only, and a token of any other is deleted. On the phone it is a Keychain item only Face ID or the passcode opens
+/// (KeychainDashboardTokens); in the scripted fakes, memory.
 public protocol DashboardTokenStore: Sendable {
     /// Whether this phone can keep a token: a passcode is set.
     func canStore() -> Bool
-    /// Whether a token is kept for `device`. Never asks the owner.
-    func hasToken(device: String) throws -> Bool
-    /// The token, once the owner has passed Face ID or typed the passcode; nil when none is kept. Throws when the
-    /// owner was refused or cancelled.
-    func read(device: String) async throws -> DashboardToken?
-    /// Keeps `token` for `device` in place of every other, also those of other names.
-    func store(_ token: DashboardToken, device: String) throws
+    /// Whether a token is kept under the connection's device name; one of another name is deleted. Never asks the
+    /// owner, so the rest of the connection may only be found to differ by `read`.
+    func hasToken(for connection: DashboardConnection) throws -> Bool
+    /// The token, once the owner has passed Face ID or typed the passcode; nil when none is kept for this connection.
+    /// Throws when the owner was refused or cancelled.
+    func read(for connection: DashboardConnection) async throws -> DashboardToken?
+    /// Keeps `token` for `connection` in place of every other.
+    func store(_ token: DashboardToken, for connection: DashboardConnection) throws
 }

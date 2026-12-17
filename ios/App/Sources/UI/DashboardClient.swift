@@ -171,17 +171,17 @@ public struct CurrentDashboardServer: DashboardServer {
         do { current = try credentials.current() } catch { return .failed(.noUsableAnswer) }
         guard let current else { return .noServer }
         guard let client = current.client(connections: connections) else { return .failed(.noUsableAnswer) }
-        return await client.grant(code, device: current.deviceName, log: log)
+        return await client.grant(code, over: DashboardConnection(current), log: log)
     }
 }
 
 extension ServerClient {
     /// `dashboardToken(code:)` as the dashboard reads it. Logs the status only.
-    func grant(_ code: DashboardCode, device: String, log: Log) async -> DashboardGrant {
+    func grant(_ code: DashboardCode, over connection: DashboardConnection, log: Log) async -> DashboardGrant {
         switch await dashboardToken(code: code) {
         case .ok(let token):
             log.note("dashboard", "access: a token came")
-            return .granted(token, device: device)
+            return .granted(token, connection)
         case .refused(let error):
             log.note("dashboard", "access: refused, status \(error.status.map(String.init) ?? "-")")
             return .failed(.of(error))

@@ -203,6 +203,48 @@ final class DashboardAccessTests: XCTestCase {
         }
     }
 
+    private static func wait(_ done: () -> Bool) {
+        let deadline = Date() + 5
+        while !done(), Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+    }
+
+    /// Today is shown again while the code is out, and the token is kept just as the store is searched: it stays.
+    func testATokenKeptDuringASearchIsNotDeleted() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport, keychain = w.tokens.keychain
+        transport.hold()
+        transport.then(json(200, Self.granted))
+        let run = Task { await model.submit("ABCD-EFGH") }
+        await waitUntil("the request") { transport.waiting == 1 }
+        keychain.onNotFound = {
+            transport.release()
+            Self.wait { keychain.adds == 1 }
+        }
+        await model.refresh()
+        transport.release()
+        await run.value
+        XCTAssertEqual(w.tokens.kept, [testDevice: testDashboardToken])
+        XCTAssertEqual(model.state, .locked)
+    }
+
+    /// The search began before the code was sent: what it finds missing does not end the asking.
+    func testASearchFromBeforeTheCodeDoesNotEndTheAsking() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport, tokens = w.tokens
+        transport.hold()
+        transport.then(Self.error(409, "dashboard_not_granted"))
+        tokens.keychain.onNotFound = {
+            Task { await model.submit("ABCD-EFGH") }
+            Self.wait { transport.waiting == 1 }
+            tokens.hasPasscode = false
+        }
+        await model.refresh()
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(model.state, .asking)
+        transport.release()
+        await waitUntil("the answer") { model.state == .accessFailed(.notGranted) }
+    }
+
     // MARK: The passcode
 
     func testWithoutAPasscodeNoCodeIsAskedForOrSent() async throws {
@@ -257,12 +299,14 @@ final class DashboardAccessTests: XCTestCase {
 
     func testStoringReplacesEveryOtherNameAndANewNameIsNotSetUp() async throws {
         let w = try World()
-        w.tokens.kept = ["old-phone": testDashboardToken]
+        w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         await w.model.refresh()
         XCTAssertEqual(w.model.state, .noAccess(device: testDevice), "another name's token is not this phone's")
+        XCTAssertEqual(w.tokens.keychain.items, [:], "and is deleted")
+        w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         w.model.getAccess()
         await w.submit(json(200, Self.granted))
-        XCTAssertEqual(Array(w.tokens.kept.keys), [testDevice])
+        XCTAssertEqual(Array(w.tokens.keychain.items.keys), [testDevice])
         w.transport.then(json(200, dashboardPage("2026-12-10")))
         await w.model.unlock()
         // A new bundle while unlocked: its name has no token, so nothing is asked with the old one.
@@ -361,7 +405,7 @@ final class DashboardAccessTests: XCTestCase {
             read.insert(name)
             if text.contains("dashboardToken(") { callers.insert(name) }
             if ["AppDelegate.swift", "BackgroundCoordinator.swift", "Uploader.swift"].contains(name) {
-                XCTAssertFalse(text.contains("Dashboard") || text.contains("dashboard"), name)
+                for word in ["Dashboard", "dashboard", "ProtectedKeychain", "OwnerAuthentication"] { XCTAssertFalse(text.contains(word), "\(name): \(word)") }
             }
         }
         XCTAssertTrue(read.isSuperset(of: ["AppDelegate.swift", "BackgroundCoordinator.swift", "Uploader.swift"]))
@@ -385,8 +429,8 @@ final class DashboardAccessTests: XCTestCase {
         let code = try XCTUnwrap(DashboardCode(typed: Self.typed))
         var printed = w.app.log.text + "\(code)" + String(reflecting: code)
         dump(code, to: &printed)
-        dump(DashboardGrant.granted(testDashboardToken, device: testDevice), to: &printed)
-        printed += "\(DashboardGrant.granted(testDashboardToken, device: testDevice))" + String(reflecting: testDashboardToken)
+        dump(DashboardGrant.granted(testDashboardToken, testConnection), to: &printed)
+        printed += "\(DashboardGrant.granted(testDashboardToken, testConnection))" + String(reflecting: testDashboardToken)
         dump(w.transport.requests, to: &printed)
         for secret in ["ABCDEFGH", Self.typed, "0123abcd", "BBBB", "yyyy", "AAAA"] { XCTAssertFalse(printed.contains(secret), "a secret is shown") }
     }

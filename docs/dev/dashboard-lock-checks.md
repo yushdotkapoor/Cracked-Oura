@@ -1,0 +1,58 @@
+# The dashboard's Face ID lock: what only a Mac and an iPhone can show
+
+The dashboard token is kept in one Keychain item that iOS opens only after Face ID or the passcode, only on this
+phone, and only for the server it was issued for (`ios/App/Sources/ProtectedKeychain.swift`,
+`OwnerAuthentication.swift`, `UI/DashboardTokens.swift`). The rules are tested on Linux. How iOS itself behaves is not:
+these are the checks for it.
+
+## 1. On the Mac
+
+Run this in your Mac's checkout of the repo: the folder that holds `ios/scripts/mac-check.sh`. To find it:
+
+```sh
+find ~ -maxdepth 6 -path '*ios/scripts/mac-check.sh' 2>/dev/null
+```
+
+It prints the script's path: `cd` into the part before `/ios/scripts/mac-check.sh`, in double quotes if the path holds a
+space. If it prints nothing, allow Terminal's access prompt or raise the 6. If you refused that prompt earlier, macOS
+won't ask again: allow Terminal under System Settings > Privacy & Security > Files and Folders. If it prints more than one
+path, use the one you update the phone from. Then, one line at a time:
+
+```sh
+git switch main
+git pull --ff-only
+ios/scripts/mac-check.sh --sim-run --sim-test
+pbcopy < "ios/mac-results/$(git rev-parse --short=12 HEAD)/summary.md"
+```
+
+Then paste the summary into the chat. It is redacted, but read it first. It installs nothing on the iPhone.
+
+Expected: no failed step. Two tests matter most:
+
+- `testDeletingAServiceLeavesTheOthers`: deleting the dashboard token leaves the ring key and the server's credentials
+  alone. If it fails, send the summary and install nothing.
+- `testAnItemOfTheOwnerIsNotReadWithoutAsking`: if it is listed as skipped, the simulator keeps no item that needs a
+  passcode, and only section 2 can show this. If it fails because the item could be read without asking, send the summary:
+  the simulator is then no proof either way, and check 2 decides.
+
+## 2. On the iPhone
+
+**Not yet:** these need the dashboard's screens (WP-DASH-UI) and an install, which waits for its own go-ahead. The
+iPhone must have a passcode and Face ID.
+
+Get a code on the server with `cli ring grant-dashboard` (setup.md 7.6) for checks 1 and 6.
+
+| # | do | expected | it is a problem when |
+|---|---|---|---|
+| 1 | Today > **Get access**, type the code, **Continue** | Today says it is locked. Neither Face ID nor the passcode was asked for between **Continue** and that | iOS asks while the token is being saved |
+| 2 | Tap **Unlock** | The first time, iOS asks to allow Face ID, with "Checks that it is you before your dashboard is shown." Then Face ID once, and Today loads | Face ID is asked for twice, or Today stays locked after Face ID passed |
+| 3 | Close the app in the app switcher, open it on **Status**, wait, then go to Today | Nothing asks on Status. On Today: Face ID at most once, and never "Dashboard access is not set up" | iOS asks on Status, or the token is not found |
+| 4 | At the Face ID question, cancel | Today stays locked and shows no value; Status and Ring still work | any health value shows |
+| 5 | Cover the camera until iOS offers the passcode, and type it | Today loads | the passcode is not offered |
+| 6 | With a new code: **Continue**, and lock the phone with the side button at once. Wait a minute, unlock, open the app | One of three. (a) The locked Today, and Face ID opens it. (b) "Access could not be saved on this iPhone. Run the command again for a new code.", and a new code then works. (c) "No usable answer from your server. The code may be used up: if it is refused now, run the command again.", and the same code or a new one then works | any other text, or a locked Today that does not open |
+
+Check 6 is a matter of timing. iOS still lets the app save for about 10 seconds after the phone is locked, and it may stop
+the app before the answer comes, so (b) may never appear. Not seeing (b) proves nothing: note which one you saw, and do
+not repeat the check to get it.
+
+Do not turn the passcode off to test that case: iOS then also removes the cards in Wallet and other items.

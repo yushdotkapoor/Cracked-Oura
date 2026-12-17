@@ -228,10 +228,11 @@ else
 fi
 
 # The tests run as you, on your real home. They run only from a test binary just built that links
-# nothing able to reach your Keychain or ask you for Bluetooth, notifications or background time
-# (the app's live parts are iOS-only: KeychainStore.swift, BundleImport.swift, BLETransport.swift).
+# nothing able to reach your Keychain or ask you for Face ID, Bluetooth, notifications or background time
+# (the app's live parts are iOS-only: KeychainStore.swift, ProtectedKeychain.swift, OwnerAuthentication.swift,
+# BundleImport.swift, BLETransport.swift).
 # shellcheck disable=SC2016 # a regex: its $ are literal
-unsafe='_SecItem(Add|CopyMatching|Update|Delete)$|_SecPKCS12Import$|_SecKeychain|_OBJC_CLASS_\$_(CBCentralManager|CBPeripheralManager|UNUserNotificationCenter|BGTaskScheduler)$'
+unsafe='_SecItem(Add|CopyMatching|Update|Delete)$|_SecPKCS12Import$|_SecKeychain|_SecAccessControlCreateWithFlags$|_OBJC_CLASS_\$_(CBCentralManager|CBPeripheralManager|UNUserNotificationCenter|BGTaskScheduler|LAContext)$'
 # Only Mach-O files (thin or fat, by their first bytes): Xcode 26's SwiftPM puts <Name>.dSYM in
 # Contents/MacOS too, whose Info.plist and .yml nm refuses, and whose DWARF copy is not the code.
 guarded_test() (
