@@ -148,13 +148,15 @@ fi
 # --- 5: the install.
 
 # The identifier of the one paired iPhone, from devicectl's JSON; nothing when there is not exactly one.
+# Simulators are listed as paired iPhones too; their transport is sameMachine.
 device=
 if xcrun devicectl list devices --json-output "$logs/devices.json" >"$logs/devices.log" 2>&1; then
     device=$(python3 -I -c 'import json, sys
 found = []
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
     hw, conn = d.get("hardwareProperties") or {}, d.get("connectionProperties") or {}
-    if hw.get("platform") == "iOS" and hw.get("deviceType") == "iPhone" and conn.get("pairingState") == "paired":
+    if hw.get("platform") == "iOS" and hw.get("deviceType") == "iPhone" and conn.get("pairingState") == "paired" \
+            and conn.get("transportType") != "sameMachine":
         found.append(d.get("identifier") or "")
 if len(found) == 1 and found[0]:
     print(found[0])' "$logs/devices.json" 2>/dev/null)
