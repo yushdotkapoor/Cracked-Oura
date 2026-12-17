@@ -297,17 +297,20 @@ def _update_attributes(conn: sqlite3.Connection, ring_id: int, attrs: Dict[str, 
 
 
 def _take_clean_before(conn: sqlite3.Connection, ring: Dict[str, Any], clean_before_ms: Optional[int],
-                       phone_now_ms: Optional[int], now_ms: int) -> None:
+                       phone_now_ms: Optional[int], now_ms: int, device_id: str) -> None:
     """
     Stores the phone's clean time (PKG-7a, rule CLEAN) when its clock is within CLEAN_SKEW_MS of the server's and
-    the time has passed; otherwise nothing changes, without an error. A stored one moves only while a reset is
-    recorded: the ring is being paired again after it.
+    the time has passed; otherwise nothing changes, without an error. While a reset is recorded, the time is also no
+    later than the record plus CLEAN_SKEW_MS, and only then may a stored one move: by the device the record names to
+    set the ring up again. A late clean time could let a later reset erase records the server never got.
     """
     if clean_before_ms is None or phone_now_ms is None:
         return
-    if ring["clean_before_ms"] is not None and ring["reset_at_ms"] is None:
+    reset_at_ms = ring["reset_at_ms"]
+    if ring["clean_before_ms"] is not None and (reset_at_ms is None or ring["repair_device_id"] != device_id):
         return
-    if abs(phone_now_ms - now_ms) <= CLEAN_SKEW_MS and clean_before_ms <= now_ms:
+    latest_ms = now_ms if reset_at_ms is None else min(now_ms, reset_at_ms + CLEAN_SKEW_MS)
+    if abs(phone_now_ms - now_ms) <= CLEAN_SKEW_MS and clean_before_ms <= latest_ms:
         conn.execute("UPDATE ring_device SET clean_before_ms = ? WHERE id = ?", (clean_before_ms, ring["id"]))
 
 
@@ -340,7 +343,7 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
     ring_id = ring["id"]
     if ring["cutover_utc_ms"] is not None:
         _update_attributes(conn, ring_id, attrs)
-        _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms)
+        _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms, device_id)
         return
     if conn.execute("SELECT 1 FROM ring_device WHERE id != ? AND cutover_utc_ms IS NOT NULL AND end_utc_ms IS NULL "
                     "LIMIT 1", (ring_id,)).fetchone() is not None:
@@ -365,7 +368,7 @@ def register_ring(conn: sqlite3.Connection, serial: str, attrs: dict, tz: str, n
         offset = int(_utc(cutover).astimezone(zone).utcoffset().total_seconds())
 
     _update_attributes(conn, ring_id, attrs)
-    _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms)
+    _take_clean_before(conn, ring, clean_before_ms, phone_now_ms, now_ms, device_id)
     conn.execute(
         "UPDATE ring_device SET cutover_utc_ms = ?, cutover_at = ?, cutover_clamped_from_ms = ?, "
         "registered_at_ms = ? WHERE id = ?",

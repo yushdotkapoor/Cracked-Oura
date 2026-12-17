@@ -1118,10 +1118,24 @@ After exit 3, and after any run cut off from the restart on (a closed terminal, 
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
-**Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update, run
-`cli ring set-clean-before <SERIAL>`. It prints the time it set and the batch it took it from. Do not type
-a time with `--at-ms` unless asked: a time later than the one the command works out is refused, and a
-time once set is not moved by this command.
+**Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
+store the time before its last reset. Run it first without `--write`. Only use it if the ring's first
+upload reached this server soon after its reset, and not after restoring an archive from before that
+upload.
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL>
+```
+
+It prints a time (in UTC) and the batch it came from, and writes nothing. Compare the printed time with
+your own note of the reset: it must be **before** it. If it is not, stop and tell us. If it is, store it:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --write
+```
+
+The command cannot change a stored time. Do not add `--at-ms` unless asked.
 
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only

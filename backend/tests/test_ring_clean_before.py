@@ -24,6 +24,8 @@ from test_ring_store import (
     HOUR,
     LISBON,
     NOW,
+    OTHER,
+    SECOND,
     SERIAL,
     authorise,
     make_body,
@@ -32,6 +34,7 @@ from test_ring_store import (
     one,
     rec,
     register,
+    rows,
     snapshot,
     tx,
 )
@@ -47,10 +50,21 @@ def stored():
     return one("SELECT clean_before_ms FROM ring_device WHERE serial = ?", (SERIAL,))[0]
 
 
-def offer(clean, phone_now, now=NOW):
+def clean_times():
+    return dict(rows("SELECT serial, clean_before_ms FROM ring_device"))
+
+
+def offer(clean, phone_now, now=NOW, device=DEVICE):
     with tx() as conn:
         store.register_ring(
-            conn, SERIAL, {}, LISBON, now, clean_before_ms=clean, phone_now_ms=phone_now
+            conn,
+            SERIAL,
+            {},
+            LISBON,
+            now,
+            device_id=device,
+            clean_before_ms=clean,
+            phone_now_ms=phone_now,
         )
 
 
@@ -104,6 +118,7 @@ def test_the_migration_adds_the_column_once_and_keeps_the_rows(tmp_path):
         (CLEAN, NOW - SKEW - 1, False),
         (NOW, NOW, True),
         (NOW + 1, NOW, False),
+        (NOW + 1, NOW + SKEW, False),  # the server's clock decides, not the phone's
         (0, NOW, True),
         (None, NOW, False),
         (CLEAN, None, False),
@@ -157,6 +172,40 @@ def test_a_recorded_reset_lets_the_next_registration_replace_it_under_the_same_c
         store.clear_reset(conn, SERIAL)
     offer(CLEAN, NOW)
     assert stored() == NOW
+
+
+@pytest.mark.parametrize("stored_before", [CLEAN, None])
+@pytest.mark.parametrize("late, kept", [(SKEW, True), (SKEW + 1, False)])
+def test_while_a_reset_is_recorded_the_clean_time_is_at_most_5_min_after_it(
+    env, stored_before, late, kept
+):
+    """Also when none was stored yet: the record says when the buffer was emptied at the latest."""
+    register()
+    offer(stored_before, NOW)
+    with tx() as conn:
+        store.record_reset(conn, SERIAL, DEVICE, DEVICE, NOW)
+    later = NOW + DAY
+    offer(NOW + late, later, now=later)
+    assert stored() == (NOW + late if kept else stored_before)
+
+
+def test_only_the_device_that_sets_the_ring_up_again_replaces_it(env):
+    """The record names two devices: the one that reset the ring, and the one that may set it up again."""
+    register()
+    offer(CLEAN, NOW)
+    with tx() as conn:
+        store.record_reset(conn, SERIAL, DEVICE, SECOND, NOW)
+    offer(NOW, NOW, device=DEVICE)
+    assert stored() == CLEAN
+    offer(NOW, NOW, device=SECOND)
+    assert stored() == NOW
+
+
+def test_registration_writes_only_its_own_rings_clean_time(env):
+    authorise(OTHER)
+    register()
+    offer(CLEAN, NOW)
+    assert clean_times() == {OTHER: None, SERIAL: CLEAN}
 
 
 def test_set_cutover_and_end_ownership_leave_the_clean_time(env):
@@ -256,6 +305,9 @@ OWN_S = (
 )  # the second the phone set the clock to in the first session
 OWN = OWN_S * 1000 - ZERO  # the counter at that session's own clock record
 BOUND = RESET + 99_000 - HOUR
+YEAR_2020 = 1_577_836_800_000
+TYPED = ("--at-ms", str(YEAR_2020))
+MODES = [(), ("--write",), TYPED, (*TYPED, "--write")]
 NO_OWN = (
     "the ring's first upload holds no clock record of its own (it took more than one read, or the ring did not log "
     "that session's clock), so the time of its first record after the reset is not known"
@@ -272,7 +324,9 @@ def upload(records, clock_s=OWN_S, **header_args):
     """One stored batch whose session set the ring's clock to `clock_s` (None: it did not)."""
     header = make_header(**header_args)
     if clock_s is not None:
-        header["clock_set"] = {"unix_s": clock_s, "tz_byte": 0, "at_ms": clock_s * 1000}
+        # As a phone sends it: at_ms has the milliseconds that the second lacks.
+        at_ms = clock_s * 1000 + 437
+        header["clock_set"] = {"unix_s": clock_s, "tz_byte": 0, "at_ms": at_ms}
     with tx() as conn:
         store.ingest(
             conn, DEVICE, "s" * 64, wire.parse_batch(make_body(header, records)), NOW
@@ -324,14 +378,22 @@ def test_set_clean_before_works_the_time_out_from_the_first_upload(
     upload(
         [rec(1), clock_rec(OWN + DAY, OWN_S + DAY // 1000)], clock_s=OWN_S + DAY // 1000
     )
+    before = snapshot()
+    shown = set_clean(capsys, monkeypatch)
+    assert shown.code == 0 and shown.err == "" and BOUND < RESET
+    assert f"{BOUND} (2027-01-06 10:01:39 UTC)" in shown.out
+    assert f"(batch {batch_pk})" in shown.out
+    assumption = "assumes the ring wrote that record within an hour of its reset"
+    assert assumption in shown.out and "Nothing was written." in shown.out
+    assert snapshot() == before
+
     others = "SELECT cutover_utc_ms, cutover_at, registered_at_ms, created_at_ms FROM ring_device"
-    before = one(others)
-    r = set_clean(capsys, monkeypatch)
-    assert r.code == 0 and r.err == ""
-    assert stored() == BOUND and BOUND < RESET
-    assert str(BOUND) in r.out and f"(batch {batch_pk})" in r.out
-    assert "assumes the ring wrote that record within an hour of its reset" in r.out
-    assert one(others) == before
+    kept = one(others)
+    r = set_clean(capsys, monkeypatch, "--write")
+    assert r.code == 0 and r.err == "" and stored() == BOUND
+    assert f"now set to {BOUND} (2027-01-06 10:01:39 UTC)" in r.out
+    assert assumption in r.out and "Nothing was written" not in r.out
+    assert one(others) == kept
 
 
 def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(
@@ -339,28 +401,64 @@ def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(
 ):
     first_upload()
     late = "is later than an hour before the ring's first record after its reset"
-    refused(capsys, monkeypatch, f"{BOUND + 1} {late}", "--at-ms", str(BOUND + 1))
-    refused(capsys, monkeypatch, late, "--at-ms", str(RESET + 2 * HOUR))
-    refused(capsys, monkeypatch, "0 or later", "--at-ms", "-1")
-    assert (
-        set_clean(capsys, monkeypatch, "--at-ms", str(BOUND)).code == 0
-        and stored() == BOUND
-    )
+    for write in ((), ("--write",)):
+        for n in (BOUND + 1, RESET + 2 * HOUR):
+            refused(capsys, monkeypatch, f"{n} {late}", "--at-ms", str(n), *write)
+    for n in (BOUND, BOUND - DAY):
+        before = snapshot()
+        shown = set_clean(capsys, monkeypatch, "--at-ms", str(n))
+        assert shown.code == 0 and "Nothing was written." in shown.out
+        assert str(n) in shown.out and str(BOUND) in shown.out
+        assert snapshot() == before
+        r = set_clean(capsys, monkeypatch, "--at-ms", str(n), "--write")
+        assert r.code == 0 and stored() == n and f"now set to {n} (" in r.out
+        with tx() as conn:
+            conn.execute("UPDATE ring_device SET clean_before_ms = NULL")
+
+
+@pytest.mark.parametrize("write", [(), ("--write",)], ids=["print", "write"])
+def test_at_ms_refuses_a_time_before_2020_as_seconds(env, capsys, monkeypatch, write):
+    first_upload()
+    for n in (YEAR_2020 - 1, BOUND // 1000, 0, -1):
+        text = f"--at-ms {n} is before 2020: it looks like seconds, not milliseconds."
+        refused(capsys, monkeypatch, text, "--at-ms", str(n), *write)
+    assert set_clean(capsys, monkeypatch, *TYPED, *write).code == 0
+    assert stored() == (YEAR_2020 if write else None)
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["earlier first", "later first"])
+def test_of_several_own_clock_records_the_latest_counter_gives_the_bound(
+    env, capsys, monkeypatch, order
+):
+    register()
+    own = [clock_rec(OWN, OWN_S), clock_rec(OWN + 900, OWN_S)][::order]
+    upload([rec(FIRST), *own])
+    assert set_clean(capsys, monkeypatch, "--write").code == 0
+    assert stored() == BOUND - 900
+
+
+def test_set_clean_before_reads_and_writes_only_the_named_ring(
+    env, capsys, monkeypatch
+):
+    """The other ring's first batch is older and would give another time."""
+    register(OTHER)
+    upload([rec(FIRST - HOUR), clock_rec(OWN, OWN_S)], serial=OTHER)
     with tx() as conn:
-        conn.execute("UPDATE ring_device SET clean_before_ms = NULL")
-    r = set_clean(capsys, monkeypatch, "--at-ms", str(BOUND - DAY))
-    assert r.code == 0 and stored() == BOUND - DAY
-    assert str(BOUND - DAY) in r.out and str(BOUND) in r.out
+        store.end_ownership(conn, OTHER, CREATED + 2 * HOUR, NOW, force=False)
+    register(now=CREATED + 3 * HOUR)
+    upload([rec(FIRST), clock_rec(OWN, OWN_S)])
+    assert set_clean(capsys, monkeypatch, "--write").code == 0
+    assert clean_times() == {OTHER: None, SERIAL: BOUND}
 
 
-@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize("argv", MODES, ids=" ".join)
 def test_set_clean_before_never_moves_a_stored_time(env, capsys, monkeypatch, argv):
     first_upload()
     offer(0, NOW)  # zero is a time too
     refused(capsys, monkeypatch, "it already has one, 0 (", *argv)
 
 
-@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize("argv", MODES, ids=" ".join)
 def test_set_clean_before_refuses_a_first_upload_that_does_not_show_the_reset(
     env, capsys, monkeypatch, argv
 ):
@@ -369,7 +467,7 @@ def test_set_clean_before_refuses_a_first_upload_that_does_not_show_the_reset(
     refused(capsys, monkeypatch, "the ring has uploaded nothing yet", *argv)
 
 
-@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize("argv", MODES, ids=" ".join)
 def test_set_clean_before_refuses_a_first_upload_not_read_from_the_start(
     env, capsys, monkeypatch, argv
 ):
@@ -383,7 +481,7 @@ def test_set_clean_before_refuses_a_first_upload_not_read_from_the_start(
     )
 
 
-@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize("argv", MODES, ids=" ".join)
 def test_set_clean_before_refuses_a_split_first_fetch_whose_second_part_arrived_first(
     env, capsys, monkeypatch, argv
 ):
@@ -398,7 +496,7 @@ def test_set_clean_before_refuses_a_split_first_fetch_whose_second_part_arrived_
     refused(capsys, monkeypatch, text, *argv)
 
 
-@pytest.mark.parametrize("argv", [(), ("--at-ms", "1")], ids=["computed", "typed"])
+@pytest.mark.parametrize("argv", MODES, ids=" ".join)
 @pytest.mark.parametrize(
     "case",
     ["two reads", "clock not set", "only damaged", "no records", "nonsense clock"],
