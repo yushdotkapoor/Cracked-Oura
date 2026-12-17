@@ -18,8 +18,8 @@ final class SteppedClock: RingClock, @unchecked Sendable {
 
     init(_ now: UInt64) { (self.now, reading) = (now, Self.reading(now)) }
 
-    /// A boot's monotonic reading that goes with the phone's time.
-    static func reading(_ ms: UInt64) -> MonoReading { MonoReading(bootId: "boot-1", ms: ms) }
+    /// The monotonic reading that goes with the phone's time.
+    static func reading(_ ms: UInt64) -> MonoReading { MonoReading(ms: ms) }
 
     func nowMs() -> UInt64 { lock.withLock { now } }
     func monotonic() -> MonoReading? { lock.withLock { reading } }
@@ -33,7 +33,7 @@ final class SteppedClock: RingClock, @unchecked Sendable {
     /// Both clocks move on by `ms`, however far apart they are.
     func pass(_ ms: UInt64) {
         let (time, mono) = lock.withLock { (now, reading) }
-        set(time + ms, monotonic: mono.map { MonoReading(bootId: $0.bootId, ms: $0.ms + ms) })
+        set(time + ms, monotonic: mono.map { MonoReading(ms: $0.ms + ms) })
     }
 
     /// The owner sets the phone's clock back: the monotonic one goes on.

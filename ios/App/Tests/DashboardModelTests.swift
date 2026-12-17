@@ -4,7 +4,7 @@
 import Foundation
 import XCTest
 @testable import OuraRing
-import RingCore
+@testable import RingCore
 
 final class DashboardLockPolicyTests: XCTestCase {
     private let start: UInt64 = 1_800_000_000_000
@@ -62,7 +62,7 @@ final class DashboardLockPolicyTests: XCTestCase {
             ("set forward, after a minute", start + 86_400_000, at(60_000), false),
             ("one millisecond short", start, at(299_999), false), ("the limit", start, at(300_000), true),
             ("no reading", start + 1_000, nil, true), ("a reading that went back", start + 1_000, SteppedClock.reading(start - 1), true),
-            ("another boot", start + 1_000, MonoReading(bootId: "boot-2", ms: start + 1_000), true),
+            ("another process", start + 1_000, MonoReading(ms: start + 1_000, process: UUID()), true),
         ]
         for (what, wall, reading, locks) in cases {
             let clock = SteppedClock(start)

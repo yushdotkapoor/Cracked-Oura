@@ -285,9 +285,9 @@ public final class StatusModel: @unchecked Sendable {
     public func refresh() async {
         // PKG-7's device check A3 (docs/dev/ring-device-tests.md): the phone's two clocks, side by side.
         if let mono = clock.monotonic() {
-            log.note("background", "clocks: wall \(clock.nowMs()) ms, monotonic \(mono.ms) ms, boot \(mono.bootId.prefix(4))")
+            log.note("background", "clocks: wall \(clock.nowMs()) ms, monotonic \(mono.ms) ms, no boot id")
         } else {
-            log.note("background", "clocks: no monotonic reading")
+            log.note("background", "clocks: wall \(clock.nowMs()) ms, no monotonic clock")
         }
         let answer = await server()
         if case .status(let status) = answer, (try? state.noteCutovers(status.rings)) == nil {

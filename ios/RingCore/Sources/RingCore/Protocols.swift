@@ -1,6 +1,8 @@
 // The injected protocols (design v3 G4 as replaced by amendment 3 C3-G4, with amendment 14 G-4).
 // RingCore declares them; the app implements all of them (WP6a to WP6d). Nothing here touches the system.
 
+import Foundation
+
 /// One Bluetooth link to one ring. The app creates one transport per ring, constructed with that ring's
 /// stored `peripheral_id`, so `connect()` takes no argument (amendment 14 G-4).
 public protocol RingTransport: AnyObject, Sendable {
@@ -52,14 +54,22 @@ extension RingClock {
     public func monotonic() -> MonoReading? { nil }
 }
 
-/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone) and the phone boot
-/// it belongs to. Two readings of the same boot measure elapsed time that no clock setting changes.
+/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone), for this process only.
+/// iOS tells an app no id of the phone's boot, so readings of two launches cannot be compared: never `Codable`, never stored.
 public struct MonoReading: Equatable, Sendable {
-    public var bootId: String
-    public var ms: UInt64
-    public init(bootId: String, ms: UInt64) {
-        self.bootId = bootId
-        self.ms = ms
+    private static let thisProcess = UUID()
+
+    public let ms: UInt64
+    private let process: UUID
+
+    public init(ms: UInt64) { self.init(ms: ms, process: Self.thisProcess) }
+
+    /// For tests: a reading of another process.
+    init(ms: UInt64, process: UUID) { (self.ms, self.process) = (ms, process) }
+
+    /// The time from `earlier` to this reading, which no clock setting changes; nil when the two cannot be compared.
+    public func elapsedMs(since earlier: MonoReading) -> UInt64? {
+        process == earlier.process && ms >= earlier.ms ? ms - earlier.ms : nil
     }
 }
 
