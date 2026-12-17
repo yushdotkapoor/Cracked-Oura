@@ -111,6 +111,13 @@ extension DashboardModel {
     func comeBack() async { if enterForeground() { await refresh() } }
 }
 
+/// The texts of everything a value holds, as a debugger would list it.
+func held(_ model: DashboardModel) -> String {
+    var out = ""
+    dump(model, to: &out)
+    return out
+}
+
 final class DashboardModelTests: XCTestCase {
     private static let start: UInt64 = 1_800_000_000_000
     private static let noData = "{\"detail\": \"No data for this day.\", \"code\": \"no_data\"}"
@@ -150,13 +157,6 @@ final class DashboardModelTests: XCTestCase {
         }
 
         var queries: [String?] { transport.requests.map(\.url.query) }
-    }
-
-    /// The texts of everything a value holds, as a debugger would list it.
-    private func held(_ model: DashboardModel) -> String {
-        var out = ""
-        dump(model, to: &out)
-        return out
     }
 
     // MARK: The states

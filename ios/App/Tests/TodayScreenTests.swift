@@ -130,6 +130,7 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertNil(w.today.phaseChanged(to: .inactive))
         XCTAssertNil(w.today.face.page)
         XCTAssertTrue(w.today.face.isLocked)
+        XCTAssertFalse(held(w.model).contains("2026-12"), "a response is still in memory")
         XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
         w.answerToday("2026-12-11")
         await w.today.phaseChanged(to: .active)?.value
@@ -152,6 +153,10 @@ final class TodayScreenTests: XCTestCase {
             pass(LockPolicy.backgroundLimitMs + 60_000)
             if byTheTimer { await waitUntil("the lock") { model.state == .locked } }
             XCTAssertNil(w.today.face.page)
+            // Away again and back: by then the page is also out of memory (review N4).
+            w.today.phaseChanged(to: .background)
+            XCTAssertNil(w.today.phaseChanged(to: .inactive))
+            XCTAssertFalse(held(model).contains("2026-12"), "a response is still in memory, by the timer: \(byTheTimer)")
             XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
             w.answerToday("2026-12-11")
             await w.today.phaseChanged(to: .active)?.value
