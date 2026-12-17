@@ -300,16 +300,22 @@ def _take_clean_before(conn: sqlite3.Connection, ring: Dict[str, Any], clean_bef
                        phone_now_ms: Optional[int], now_ms: int, device_id: str) -> None:
     """
     Stores the phone's clean time (PKG-7a, rule CLEAN) when its clock is within CLEAN_SKEW_MS of the server's and
-    the time has passed; otherwise nothing changes, without an error. While a reset is recorded, the time is also no
-    later than the record plus CLEAN_SKEW_MS, and only then may a stored one move: by the device the record names to
-    set the ring up again. A late clean time could let a later reset erase records the server never got.
+    the time has passed; otherwise nothing changes, without an error. A stored one never moves, except while a reset
+    is recorded: then only the device the record names to set the ring up again may store one, replacing any, and no
+    later than the record plus CLEAN_SKEW_MS. A late clean time could let a later reset erase records the server
+    never got.
     """
     if clean_before_ms is None or phone_now_ms is None:
         return
     reset_at_ms = ring["reset_at_ms"]
-    if ring["clean_before_ms"] is not None and (reset_at_ms is None or ring["repair_device_id"] != device_id):
-        return
-    latest_ms = now_ms if reset_at_ms is None else min(now_ms, reset_at_ms + CLEAN_SKEW_MS)
+    if reset_at_ms is None:
+        if ring["clean_before_ms"] is not None:
+            return
+        latest_ms = now_ms
+    else:
+        if ring["repair_device_id"] != device_id:
+            return
+        latest_ms = min(now_ms, reset_at_ms + CLEAN_SKEW_MS)
     if abs(phone_now_ms - now_ms) <= CLEAN_SKEW_MS and clean_before_ms <= latest_ms:
         conn.execute("UPDATE ring_device SET clean_before_ms = ? WHERE id = ?", (clean_before_ms, ring["id"]))
 

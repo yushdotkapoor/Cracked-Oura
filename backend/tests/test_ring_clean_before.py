@@ -189,14 +189,18 @@ def test_while_a_reset_is_recorded_the_clean_time_is_at_most_5_min_after_it(
     assert stored() == (NOW + late if kept else stored_before)
 
 
-def test_only_the_device_that_sets_the_ring_up_again_replaces_it(env):
-    """The record names two devices: the one that reset the ring, and the one that may set it up again."""
+@pytest.mark.parametrize("stored_before", [CLEAN, None])
+@pytest.mark.parametrize("reporter", [DEVICE, "cli"])
+def test_while_a_reset_is_recorded_only_the_repair_device_stores_a_clean_time(
+    env, stored_before, reporter
+):
+    """The record names two devices: the one that reported the reset, and the one that may set the ring up again."""
     register()
-    offer(CLEAN, NOW)
+    offer(stored_before, NOW)
     with tx() as conn:
-        store.record_reset(conn, SERIAL, DEVICE, SECOND, NOW)
+        store.record_reset(conn, SERIAL, reporter, SECOND, NOW)
     offer(NOW, NOW, device=DEVICE)
-    assert stored() == CLEAN
+    assert stored() == stored_before
     offer(NOW, NOW, device=SECOND)
     assert stored() == NOW
 
