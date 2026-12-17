@@ -514,8 +514,8 @@ The server need not answer.
 
    The `grep` must print nothing. The last command prints one line per reading, oldest first: the log's own
    time, then the reading, with `difference` = wall - monotonic in ms. Match the lines to your notes by their
-   order and time; reading c's time may show either the set hour or the real one. If `clocks-1.txt` has no
-   `clocks:` line at all, the phone runs an older build: repeat from step 1.
+   order and time; reading c's time may show either the set hour or the real one. If
+   neither the `grep` nor the last command prints anything, the phone runs an older build: repeat from step 1.
 
 ### Part 2: the rate over three days
 
