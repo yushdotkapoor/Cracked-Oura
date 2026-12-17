@@ -216,6 +216,9 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   else. It may also keep saying `Fewer than two confirmed copies of this ring's key exist.`, because the
   archive is older than the app's report that your written copy was confirmed. Run `cli ring
   confirm-key <SERIAL>` and type the key from your written copy: once it matches, that warning goes.
+- **Made before `ring set-clean-before … --write` (step 7.1):** the time before the ring's last reset is gone
+  again. Store it again as in 7.1, but only if the archive already holds the ring's first upload after its
+  reset. If you don't know, ask.
 - **Made before you ended an earlier ring's ownership:** the registration gets 409
   `another_ring_active` and uploads stay paused. Run `cli ring end-ownership <old serial> --at <time>`
   again, with the end it had.

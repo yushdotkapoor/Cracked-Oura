@@ -1121,7 +1121,8 @@ marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) 
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
 **Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
-store the time before its last reset. Run it first without `--write`. Only use it if the ring's first
+store the time before its last reset. Both commands below need the updated server: run them only after
+`deploy/update.sh` has ended with exit 0. Run it first without `--write`. Only use it if the ring's first
 upload reached this server soon after its reset, and not after restoring an archive from before that
 upload.
 
@@ -1139,10 +1140,18 @@ RESET='<your note of the reset>'
 backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET"
 ```
 
-It writes nothing. It prints your reset in UTC, the batch it used and the clean time it would store. Compare
-the printed time with your own note of the reset: the reset must be the one you noted, and the clean time
-must be at least an hour **before** it. If it is not, or the command refuses, stop and tell us. Otherwise
-store it, in the same terminal:
+It writes nothing. It prints three lines: two calculated times, and the clean time it would store. Check:
+
+1. **Your reset,** in the brackets after "An hour before the reset you gave": the year, the day and the hour,
+   in UTC. The example above shows as `2027-01-16 05:30:00 UTC`: 8 hours later, so on the next day. Use the
+   offset of the clock you read the note from, not the server's.
+2. **The two calculated times,** each in brackets after a long number: "an hour before the first record … is …"
+   in the first line, and "An hour before the reset you gave … is …" in the second. They must be within 30
+   minutes of each other. A wrong year or a wrong offset shows here.
+
+The command does not warn about a time that is too early. If one of the two is not so, or the command refuses,
+stop and tell us. If you send its output, replace the serial with `<SERIAL>`. Otherwise store it, in the same
+terminal:
 
 ```sh
 backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET" --write
@@ -1343,8 +1352,22 @@ and must be revoked again ([disaster-restore.md](disaster-restore.md)).
 it has its own certificate. Keep the profile if you still open the dashboard in Safari or from the home-screen
 icon on this phone: of the dashboard, Ring Sync shows only **Today**. If you don't need that, retire the
 phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), never by the app name you gave
-`add-app` in 5.2, which would stop the uploads. Then, on the iPhone, remove the profile (Settings > General >
-VPN & Device Management) and the home-screen icon. To have it back, do 8.1 for this phone.
+`add-app` in 5.2, which would stop the uploads. Check the name first:
+
+```sh
+cd ~/Oura
+deploy/remote-access/oura-access.sh list
+backend/venv/bin/python -m backend.src.cli ring list-devices
+```
+
+The browser name is in the first list and **not** in the second. A name that is in both is the app:
+`revoke-device` does not ask, and ends its uploads at once.
+
+Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only your dashboard's
+entries under **Configuration Profile**: "Cracked Oura access (…)" with the browser name and, if it is there,
+"Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is Ring Sync, and
+deleting it loses the ring's key. Remove the home-screen icon only if iOS says **Delete Bookmark**; if it says
+**Remove App** or **Delete App**, cancel. To have it back, do 8.1 for this phone.
 
 ### 7.7 iPhone, then Server: send and read the sync log
 
