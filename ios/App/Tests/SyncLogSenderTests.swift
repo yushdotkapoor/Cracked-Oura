@@ -223,4 +223,20 @@ final class SyncLogSenderTests: XCTestCase {
         XCTAssertEqual(delegate.components(separatedBy: "SystemLog(").count, 3, "nothing else there logs past the file")
         XCTAssertFalse(scripted.contains("yncLog"), "the scripted run never writes the file")
     }
+
+    /// Audit m4: a log line is written to the file before `note` returns. When iOS ends the refresh task, the upload is
+    /// cancelled first. By the text, as no Linux build has this file; the ring session's expiry is in BackgroundCoordinator.
+    func testAnExpiryCancelsBeforeItLogs() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/")
+        for (file, handler, request, line) in [
+            ("AppDelegate.swift", "task.expirationHandler = {", "upload?.cancel()", "log.note(\"background\", \"refresh task: expired\")"),
+            ("BackgroundCoordinator.swift", "await runTime { [self] in", "expiredTasks.insert(id)", "log.note(\"background\", running ? \"expiry: "),
+        ] {
+            let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+            let body = try XCTUnwrap(text.range(of: handler).map { text[$0.upperBound...] }, file)
+            let asked = try XCTUnwrap(body.range(of: request), file), logged = try XCTUnwrap(body.range(of: line), file)
+            XCTAssertLessThan(asked.lowerBound, logged.lowerBound, file)
+            XCTAssertFalse(body[..<asked.lowerBound].contains("log.note"), "\(file): nothing is logged before it")
+        }
+    }
 }
