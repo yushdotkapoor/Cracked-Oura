@@ -23,7 +23,7 @@ import XCTest
 
 final class ServerContractCrossCheckTests: XCTestCase {
     static let script = """
-    import json, os
+    import base64, json, os, sys
     from pathlib import Path
     data = os.environ["CRACKED_OURA_DATA_DIR"]
     from backend.src import database
@@ -40,6 +40,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         r = ring_error(status, code, retry_after)
         return {"status": r.status_code, "code": code, "body": r.body.decode(), "retry_after": r.headers.get("retry-after")}
 
+    sent = json.loads(sys.stdin.read())
     role.write_role("live")
     serial = "MADEUP0007"
     conn = db.connect()
@@ -47,11 +48,14 @@ final class ServerContractCrossCheckTests: XCTestCase {
     store.authorise_ring(conn, serial, store.clock_ms())
     conn.execute("COMMIT")
     conn.close()
-    keys.escrow(serial, bytes(range(16)), "0000abcd")
+    service.escrow_key("0000abcd", serial, sent["escrow"].encode())
     out = {"ring": body(service.get_ring(serial)), "status": body(service.status(False))}
     registration = json.dumps({"hardware_id": "HW5TEST", "firmware": "2.10.4", "bootloader": None, "api": None,
                                "tz": "Europe/Berlin", "utc_offset_s": 3600}).encode()
     out["register"] = body(service.register("0000abcd", serial, registration))
+    headers = {name.lower(): value for name, value in sent["batch_headers"].items()}
+    service.check_upload_headers(headers)
+    out["receipts"] = [body(service.upload("0000abcd", headers, base64.b64decode(sent["batch"]))) for _ in range(2)]
     (Path(data) / keys.FILE_NAME).write_text("{not json")
     out["ring_unknown_key"] = body(service.get_ring(serial))
     out["status_unknown_key"] = body(service.status(False))
@@ -67,7 +71,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
         guard let python = CrossCheck.python() else {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
         }
-        let answers = try Self.backend(python, Self.script)
+        // The app's own escrow body and upload, as ServerClient sends them.
+        let batchId = "00000000-0000-4000-8000-000000000007", transport = ScriptedTransport([plain(204)])
+        _ = await ServerClient(address: testAddress, token: testToken, transport: transport).upload(batch: sealedBatch(batchId, serial: "MADEUP0007"))
+        let upload = try XCTUnwrap(transport.requests.first)
+        let sent: [String: Any] = [
+            "escrow": await Self.sent { try await $0.escrowKey(serial: "MADEUP0007", keyHex: Self.key.map { String(format: "%02x", $0) }.joined()) },
+            "batch": Data(upload.body ?? []).base64EncodedString(), "batch_headers": upload.headers.filter { $0.key != "Authorization" },
+        ]
+        let answers = try Self.backend(python, Self.script, input: Array(try JSONSerialization.data(withJSONObject: sent)))
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
         let client = Self.client
 
@@ -89,6 +101,16 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertEqual(registered.state, "registered")
         XCTAssertNotNil(registered.cutoverUtcMs)
         XCTAssertEqual(registered.keyEscrowed, true)
+
+        // The receipts of that upload, and of the same batch again.
+        let receipts = try XCTUnwrap(answers["receipts"] as? [String]).map { UploadReceipt.parse(Array($0.utf8)) }
+        XCTAssertEqual(receipts.map { $0?.status }, ["stored", "duplicate"])
+        for receipt in receipts {
+            XCTAssertEqual(receipt?.batchId, batchId)
+            XCTAssertEqual(receipt?.received, goldenRecords.count)
+            XCTAssertGreaterThan(receipt?.serverTimeMs ?? 0, 1_700_000_000_000)
+        }
+        XCTAssertEqual(receipts.first??.new, goldenRecords.count)
 
         // m-D6: ring_keys.json unreadable. The flags are unknown; status, ring and register still decode.
         let unknownRing = try await client(json(200, try text("ring_unknown_key"))).ring(serial: "MADEUP0007")
