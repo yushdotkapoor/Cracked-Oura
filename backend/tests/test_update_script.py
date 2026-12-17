@@ -36,8 +36,8 @@ UNIT = "wp-ops-test-unit"
 DEPLOYED = "refs/cracked-oura/deployed"
 
 pytestmark = pytest.mark.skipif(
-    not all(shutil.which(tool) for tool in ("bash", "git", "curl", "sqlite3", "flock")),
-    reason="needs bash, git, curl, sqlite3 and flock",
+    not all(shutil.which(tool) for tool in ("bash", "git", "curl", "sqlite3", "flock", "timeout")),
+    reason="needs bash, git, curl, sqlite3, flock and timeout",
 )
 
 RING_DECODE_STATE = (
@@ -63,6 +63,7 @@ def flush():
             journal(time.time(), line)
 '''
 
+# A commit's behaviour "journal:<lines>" logs these lines and is healthy; "journal-down:<lines>" logs them and is not.
 # Health values: down; up; up-after:<epoch>; up-inactive (something answers, but the unit is not active).
 FAKE_SYSTEMCTL = r'''#!{python}
 import json, os, sqlite3, subprocess, sys, time
@@ -134,13 +135,14 @@ if verb == "restart":
     # The new process logs after restart returned: its lines are stamped when the journal is next touched.
     with open(state + "/pending", "a") as f:
         f.write("[INFO] API: Schema v1 (was 1): 0 table(s), 0 column(s), 0 index(es) added.\n")
-        if behaviour.startswith("journal:"):
-            f.write(behaviour[len("journal:"):] + "\n")
+        if behaviour.startswith(("journal:", "journal-down:")):
+            f.write(behaviour.split(":", 1)[1] + "\n")
     if behaviour == "slow":
         health("up-after:%f" % (time.time() + 2))
     elif behaviour == "inactive":
         health("up-inactive")
-    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "schema-nullable", "schema-meta-broken") or \
+    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "journal-slow", "schema-nullable",
+                       "schema-meta-broken") or \
             behaviour.startswith("journal:"):
         health("up")
     else:
@@ -169,8 +171,13 @@ with open(state + "/calls.log", "a") as log:
 if "--user" not in args or args[args.index("-u") + 1] != "{unit}":
     sys.exit(97)
 with open(os.environ["FAKE_CHECKOUT"] + "/behaviour") as f:
-    if f.read().strip() == "journal-unreadable":
-        sys.exit("Failed to open the journal")
+    behaviour = f.read().strip()
+if behaviour.endswith("journal-unreadable"):  # also down-journal-unreadable
+    sys.exit("Failed to open the journal")
+if behaviour == "down-journal-hangs":
+    time.sleep(60)
+if behaviour == "journal-slow":
+    time.sleep(11)
 flush()
 since = args[args.index("--since") + 1] if "--since" in args else "@0"
 minutes = re.fullmatch(r"-(\d+) ?min", since)
@@ -397,6 +404,15 @@ class Server:
         _git(self.srv, "update-ref", "-d", DEPLOYED)
         self.record.unlink()
 
+    @staticmethod
+    def journal_command(result: subprocess.CompletedProcess) -> str:
+        """The command update.sh printed for the whole log."""
+        (line,) = (line.strip() for line in result.stderr.splitlines() if line.strip().startswith("journalctl "))
+        return line
+
+    def paste(self, command: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", "-c", command], env=self.env(1), capture_output=True, text=True, timeout=60)
+
     def calls(self) -> list:
         return [json.loads(line) for line in (self.state / "calls.log").read_text().splitlines()]
 
@@ -600,6 +616,34 @@ def test_health_that_never_answers_rolls_back_to_the_deployed_commit(server):
     assert f"done: {server.old[:7]} → {fix[:7]}" in again.stdout
 
 
+def test_a_server_that_does_not_start_says_why_in_the_printed_reason(server):
+    """A denied ALTER: the server stops at every start (database.init_db), so only its journal has the reason."""
+    alter = "[WARNING] Migrations: Could not add column ring_device.clean_before_ms: DatabaseError"
+    start = ["[WARNING] Auth: the setup code is MADE-UP1", alter,
+             "[ERROR] Database: Failed to initialize database: the database update "
+             "did not finish", "ERROR:    Traceback (most recent call last):",
+             "ERROR:    Application startup failed. Exiting."]
+    server.commit("journal-down:" + "\n".join(start * 2), "cannot add the column")  # systemd has tried it twice
+    (server.state / "noisy-shutdown").write_text("")  # the old process's last lines are not the reason
+    result = server.run(wait_s=2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    lines = result.stderr.splitlines()
+    (at,) = (i for i, line in enumerate(lines) if "did not answer within 2s" in line)
+    assert lines[at + 1:at + 6] == start[1:] + [alter]  # five lines at most, the first ones since the restart
+    assert "Failed to initialize" not in lines[at + 6] and "Could not reach the ring" not in result.stderr
+    assert "while shutting down" in (server.state / "journal").read_text()
+    assert "while shutting down" not in result.stderr
+    assert "MADE-UP1" not in result.stderr  # only lines of the filter: the rest can hold the setup code
+    # The command for the whole log, pasted as it is printed: the new process's lines come first.
+    assert "do not post it" in lines[at + 6] and server.journal_command(result) == lines[at + 7].strip()
+    pasted = server.paste(lines[at + 7])
+    first, *rest = pasted.stdout.splitlines()
+    assert first.startswith("[INFO] API: Schema v1") and rest[:2 * len(start)] == start * 2
+    assert "ROLLED BACK" in result.stderr
+    assert server.head() == server.old and server.deployed() == server.old
+    assert not server.marker.exists()
+
+
 @pytest.mark.parametrize("line", [
     "[ERROR] Sync: the sync loop stopped",
     "Traceback (most recent call last):",
@@ -625,11 +669,50 @@ def test_the_old_process_shutdown_lines_are_not_scanned(server):
     assert server.deployed() == new
 
 
+@pytest.mark.parametrize("behaviour", ["down-journal-unreadable", "down-journal-hangs", "down"])
+def test_no_answer_and_nothing_from_the_journal_rolls_back_with_the_plain_reason(server, behaviour):
+    """Also a journalctl that hangs, which is ended after 10 s, and a server that logs nothing of the filter."""
+    server.commit(behaviour, "does not start")
+    began = time.monotonic()
+    result = server.run(wait_s=1)
+    assert time.monotonic() - began < 40  # the hanging one sleeps for 60 s
+    assert result.returncode == 1, result.stdout + result.stderr
+    lines = result.stderr.splitlines()
+    (at,) = (i for i, line in enumerate(lines) if line.endswith("/api/health did not answer within 1s"))
+    assert "do not post it" in lines[at + 1] and server.journal_command(result) == lines[at + 2].strip()
+    assert "ROLLED BACK" in result.stderr
+    assert server.head() == server.old and server.deployed() == server.old
+    assert not server.marker.exists()
+
+
+def test_without_timeout_nothing_changes(server, tmp_path):
+    """It ends a hanging journalctl, so it is checked with the other tools, before anything runs."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for folder in server.env(1)["PATH"].split(os.pathsep):
+        for tool in Path(folder).glob("*"):
+            if tool.name != "timeout" and not (tools / tool.name).exists():
+                (tools / tool.name).symlink_to(tool)
+    server.commit("ok", "second")
+    result = subprocess.run([shutil.which("bash"), str(server.srv / "deploy" / "update.sh")],
+                            env={**server.env(1), "PATH": str(tools)}, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2 and "timeout is not installed" in result.stderr
+    assert server.head() == server.old and not (server.state / "calls.log").exists()
+
+
 def test_a_journal_that_cannot_be_read_rolls_back(server):
     server.commit("journal-unreadable", "journal unreadable")
     result = server.run()
     assert result.returncode == 1, result.stdout + result.stderr
     assert "its journal could not be read" in result.stderr and "ROLLED BACK" in result.stderr
+
+
+def test_a_slow_journal_does_not_roll_back_a_healthy_update(server):
+    """The 10 s limit is for a rollback already decided; here the scan waits, and the update stays."""
+    new = server.commit("journal-slow", "healthy, with a slow journal")
+    result = server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert server.head() == new and server.deployed() == new
 
 
 def test_a_unit_that_is_not_active_rolls_back(server):

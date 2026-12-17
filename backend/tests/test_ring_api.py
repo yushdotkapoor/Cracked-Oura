@@ -427,7 +427,7 @@ def test_length_required_too_large_and_bad_media_type(api):
     for path in (f"/rings/{REAL}", f"/rings/{REAL}/key", f"/rings/{REAL}/key/verified"):
         assert_error(client.put(BASE + path, content=chunks(b"{}")), 411, "length_required")
     # A declared length above the limit is refused before the body is read.
-    assert_error(upload(client, b"\x00" * (ring_routes.MAX_BATCH_BYTES + 1)), 413, "too_large")
+    assert_error(upload(client, b"\x00" * (2_097_152 + 1)), 413, "too_large")
     # Media type and encoding.
     assert_error(client.post(f"{BASE}/batches", content=body), 415, "bad_media_type")
     assert_error(client.post(f"{BASE}/batches", content=body, headers={"Content-Type": "application/json"}), 415,
@@ -435,7 +435,7 @@ def test_length_required_too_large_and_bad_media_type(api):
     assert_error(upload(client, body, **{"Content-Encoding": "gzip"}), 415, "bad_media_type")
     assert rows("SELECT COUNT(*) FROM ring_upload_batch") == [(0,)]
     # The exact limit is accepted as a length (and then fails as a container); a parameter is allowed.
-    assert_error(upload(client, b"\x00" * ring_routes.MAX_BATCH_BYTES), 400, "bad_container")
+    assert_error(upload(client, b"\x00" * 2_097_152), 400, "bad_container")
     res = client.post(f"{BASE}/batches", content=body, headers={"Content-Type": MEDIA.upper() + "; v=1"})
     assert res.status_code == 200
 

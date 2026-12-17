@@ -396,6 +396,22 @@ def test_a_dashboard_token_elsewhere_gets_scope(env, anon, path):
         _assert_ring_error(anon.request(method, path, headers=_headers(dash_token)), 403, "scope", dash_token)
 
 
+def test_only_an_allowed_get_records_the_first_use(env, anon):
+    """The timestamp says that the token reached its endpoint; a refused request changes no file."""
+    _, _, _, dash_token = _phone(env)
+    before = devices._path().read_bytes()
+    for method in ALL_METHODS:
+        for path in (FACADE, FACADE + "/", "/api/ring/v1/status", "/api/health"):
+            if (method, path) != ("GET", FACADE):
+                _assert_ring_error(anon.request(method, path, headers=_headers(dash_token)), 403, "scope", dash_token)
+    with pytest.raises(WebSocketDisconnect):
+        with anon.websocket_connect(FACADE, headers=_headers(dash_token)):
+            pass
+    assert devices._path().read_bytes() == before
+    assert anon.get(FACADE, headers=_headers(dash_token)).status_code == 200
+    assert _by_name()["phone-dash"]["first_used_at"] is not None
+
+
 def test_every_route_but_the_facade_refuses_a_dashboard_token(env, app, anon):
     """The route table, swept: every path the app serves under /api, with every method, but GET on the facade."""
     _, _, _, dash_token = _phone(env)

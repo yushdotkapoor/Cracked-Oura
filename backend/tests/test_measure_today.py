@@ -234,7 +234,9 @@ def test_a_wal_database_is_left_alone(data_dir):
         conn.close()
 
 
-@pytest.mark.parametrize("kind", ["missing", "empty", "not-sqlite", "a-file"])
+@pytest.mark.parametrize(
+    "kind", ["missing", "empty", "not-sqlite", "a-file", "other-sqlite", "some-tables"]
+)
 def test_it_refuses_what_is_not_a_data_directory(tmp_path, kind):
     target = tmp_path / "target"
     if kind == "a-file":
@@ -243,6 +245,13 @@ def test_it_refuses_what_is_not_a_data_directory(tmp_path, kind):
         target.mkdir(mode=0o755)
     if kind == "not-sqlite":
         (target / "oura_database.db").write_text("not a database")
+    if kind in ("other-sqlite", "some-tables"):
+        conn = sqlite3.connect(target / "oura_database.db")
+        tables = ["notes"] if kind == "other-sqlite" else ["sleep", "workout"]
+        for table in tables:
+            conn.execute(f"CREATE TABLE {table} (id TEXT, day DATE)")
+        conn.commit()
+        conn.close()
     before = _state(tmp_path)
     done = _run(target)
     assert done.returncode == 1 and done.stdout == ""
