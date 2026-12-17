@@ -2,6 +2,8 @@
 // (NSObject's `value(forKey:)`, XCTestCase's `wait(for:timeout:)`, `name`, ...) hides a file-scope function or
 // constant of the same name, so a call that builds on Linux fails on the Mac. The first Mac build's 42 errors
 // were the test helper `value(of:)`. This reads the test sources of both packages for such names.
+// Linux also builds with names that iOS lacks: one declared under `#if os(Linux) || os(macOS)`, or `Process`, used
+// outside such a region stops the build of Xcode's test target. App/Tests is read for those too.
 
 import Foundation
 import XCTest
@@ -100,5 +102,58 @@ final class TestHelperNamesTests: XCTestCase {
         XCTAssertNotNil(declared["leb128"], "RingCore/Tests was read")
         let hidden = declared.filter { Self.isTaken($0.key) }.map { "\($0.value): \($0.key)" }.sorted()
         XCTAssertEqual(hidden, [], "inside a test class on Apple platforms, these names mean NSObject's or XCTestCase's member")
+    }
+
+    /// In files (name: text) of one target, the uses on iOS of a name that iOS lacks: Foundation's, or one declared under
+    /// `#if os(Linux) || os(macOS)` as deep as that `#if` stands (not the members of a type declared there).
+    static func missingOnIOS(_ files: [String: String]) -> [String] {
+        var missing: Set = ["Process", "homeDirectoryForCurrentUser"]
+        var onIOS: [(place: String, code: String)] = []
+        for (file, text) in files {
+            var open: [(off: Bool, indent: Substring)] = []   // each open #if: whether iOS leaves its region out
+            for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let indent = line.prefix { $0 == " " }, code = line.dropFirst(indent.count)
+                if code.hasPrefix("#if ") {
+                    let terms = code.dropFirst(4).components(separatedBy: "//")[0].components(separatedBy: "||")
+                    open.append((terms.allSatisfy { ["os(Linux)", "os(macOS)"].contains($0.trimmingCharacters(in: .whitespaces)) }, indent))
+                } else if code.hasPrefix("#else") {   // and #elseif
+                    open[open.count - 1].off = false
+                } else if code.hasPrefix("#endif") {
+                    open.removeLast()
+                } else if let region = open.last(where: \.off) {
+                    let declared = #"^([@\w()]+ )*(enum|struct|class|actor|protocol|typealias|func|let|var) \w+"#
+                    if indent == region.indent, let found = code.range(of: declared, options: .regularExpression) {
+                        missing.insert(String(code[found].split(separator: " ").last!))
+                    }
+                } else {
+                    onIOS.append(("\(file):\(index + 1)", String(code)))
+                }
+            }
+        }
+        // Not in a comment, nor as a string of its own (the two names above).
+        let use = #"^((?!(?<!:)//).)*(?<!")\b("# + missing.sorted().joined(separator: "|") + #")\b(?!")"#
+        return onIOS.filter { $0.code.range(of: use, options: .regularExpression) != nil }.map(\.place).sorted()
+    }
+
+    func testTheRegionReader() {
+        let helpers = ["#if os(Linux) || os(macOS)", "enum Runner {", "    static let root = 1", "}", "#else", "let other = 1", "#endif"]
+        let uses = ["let a = Runner.root", "// Runner", "let root = other   // Runner", "let b = \"https://a\" + Runner.name",
+                    "final class C {", "    #if os(macOS)", "    private static let script = 1", "    #if DEBUG", "    let c = Runner.root",
+                    "    #endif", "    #endif", "    let d = Self.script", "    let e = " + "Process" + "()", "}"]
+        XCTAssertEqual(Self.missingOnIOS(["A": helpers.joined(separator: "\n"), "B": uses.joined(separator: "\n")]),
+                       ["B:1", "B:12", "B:13", "B:4"])
+    }
+
+    func testNoTestUsesANameThatIOSLacks() throws {
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: tests.path) else {
+            throw XCTSkip("the test sources are not readable here: \(tests.path)")
+        }
+        var files: [String: String] = [:]
+        for name in names where name.hasSuffix(".swift") {
+            files[name] = try String(contentsOf: tests.appendingPathComponent(name), encoding: .utf8)
+        }
+        XCTAssertNotNil(files["ServerTestDoubles.swift"], "App/Tests was read")
+        XCTAssertEqual(Self.missingOnIOS(files), [], "these lines do not build for iOS: Xcode's test target")
     }
 }
