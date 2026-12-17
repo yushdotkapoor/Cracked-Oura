@@ -141,7 +141,8 @@ if verb == "restart":
         health("up-after:%f" % (time.time() + 2))
     elif behaviour == "inactive":
         health("up-inactive")
-    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "schema-nullable", "schema-meta-broken") or \
+    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "journal-slow", "schema-nullable",
+                       "schema-meta-broken") or \
             behaviour.startswith("journal:"):
         health("up")
     else:
@@ -175,6 +176,8 @@ if behaviour.endswith("journal-unreadable"):  # also down-journal-unreadable
     sys.exit("Failed to open the journal")
 if behaviour == "down-journal-hangs":
     time.sleep(60)
+if behaviour == "journal-slow":
+    time.sleep(11)
 flush()
 since = args[args.index("--since") + 1] if "--since" in args else "@0"
 minutes = re.fullmatch(r"-(\d+) ?min", since)
@@ -702,6 +705,14 @@ def test_a_journal_that_cannot_be_read_rolls_back(server):
     result = server.run()
     assert result.returncode == 1, result.stdout + result.stderr
     assert "its journal could not be read" in result.stderr and "ROLLED BACK" in result.stderr
+
+
+def test_a_slow_journal_does_not_roll_back_a_healthy_update(server):
+    """The 10 s limit is for a rollback already decided; here the scan waits, and the update stays."""
+    new = server.commit("journal-slow", "healthy, with a slow journal")
+    result = server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert server.head() == new and server.deployed() == new
 
 
 def test_a_unit_that_is_not_active_rolls_back(server):

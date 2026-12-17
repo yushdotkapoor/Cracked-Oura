@@ -339,10 +339,11 @@ disarm() {
 }
 
 # The unit's journal lines since $1 (epoch seconds) that say something went wrong, at most 5. Returns 1 when the
-# journal cannot be read within 10 s: a hanging journalctl must not hold up a rollback.
+# journal cannot be read. The other arguments go before journalctl, as a command that runs it.
 journal_errors() {
-    local lines
-    lines=$(timeout 10 journalctl --user -u "$UNIT" --since "@$1" --no-pager -o cat 2>>"$LOG") || return 1
+    local lines since=$1
+    shift
+    lines=$("$@" journalctl --user -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || return 1
     printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5 || true
 }
 
@@ -361,7 +362,9 @@ check_service() {
     until curl -fsS --max-time 2 "$HEALTH_URL" >>"$LOG" 2>&1; do
         if ((SECONDS >= deadline)); then
             WHY="$HEALTH_URL did not answer within ${HEALTH_WAIT_S}s"
-            found=$(journal_errors "$since") || found=""
+            # The rollback is decided: a hanging journalctl must not hold it up. The scan below has no limit: a slow
+            # one must not roll back a healthy update.
+            found=$(journal_errors "$since" timeout 10) || found=""
             [ -z "$found" ] || WHY+="; its journal since the restart has these lines:"$'\n'"$found"
             # Not printed itself: lines outside the filter can hold the setup code.
             WHY+=$'\n'"This shows the service's whole log since then (it can hold the setup code: do not post it):"
