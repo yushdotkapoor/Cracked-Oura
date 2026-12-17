@@ -88,18 +88,19 @@ final class CodecUploadActionTests: XCTestCase {
         XCTAssertEqual(action(nil, "anything", 30), .backoff)
     }
 
-    /// Answers outside the table never move or delete a file.
+    /// Answers outside the table never move or delete a file. A code the app does not know is the server's own text: the
+    /// action, whose code is shown and logged, names it by a fixed word.
     func testAnswersOutsideTheTable() {
         XCTAssertEqual(action(401, nil), .stopAuth(code: "401"))
-        XCTAssertEqual(action(401, "other"), .stopAuth(code: "other"))
+        XCTAssertEqual(action(401, "other"), .stopAuth(code: "unknown code"))
         XCTAssertEqual(action(400, nil), .showBug(code: "400"))
-        XCTAssertEqual(action(400, "other"), .showBug(code: "other"))
+        XCTAssertEqual(action(400, "other"), .showBug(code: "unknown code"))
         XCTAssertEqual(action(403, nil), .showBug(code: "403"))
         XCTAssertEqual(action(409, nil), .showBug(code: "409"))
         XCTAssertEqual(action(201, nil), .showBug(code: "201"))
         XCTAssertEqual(action(204, nil), .showBug(code: "204"))
         XCTAssertEqual(action(302, nil), .showBug(code: "302"))
-        XCTAssertEqual(action(418, "teapot"), .showBug(code: "teapot"))
+        XCTAssertEqual(action(418, "teapot"), .showBug(code: "unknown code"))
         XCTAssertEqual(action(501, nil), .backoff)
         XCTAssertEqual(action(599, nil), .backoff)
     }

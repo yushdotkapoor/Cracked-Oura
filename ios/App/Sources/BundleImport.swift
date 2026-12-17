@@ -1357,7 +1357,7 @@ public struct BundleImporter: Sendable {
         case .ok:
             return nil
         case .refused(let error):
-            log.note("upload", "bundle test call \(when): \(error.status.map(String.init) ?? "-") \(error.code ?? "-")")
+            log.note("upload", "bundle test call \(when): \(error.status.map(String.init) ?? "-") \(error.code.map(ServerError.label) ?? "-")")
             return .serverRefused(error)
         case .noAnswer(let failure):
             log.note("upload", "bundle test call \(when): no answer (\(failure))")

@@ -57,6 +57,9 @@ final class ServerContractCrossCheckTests: XCTestCase {
     out["status_unknown_key"] = body(service.status(False))
     out["errors"] = [error(507, "disk_low"), error(503, "busy", 30), error(429, "rate", 7), error(404, "unknown_ring"),
                      error(403, "ring_not_registered"), error(404, "not_found"), error(401, "bad_token")]
+    from backend.src.api import app_routes
+    from backend.src.ring import errors
+    out["codes"] = sorted({*errors.ERRORS, *errors.UNLISTED_ERRORS, *app_routes.ERRORS})
     print(json.dumps(out))
     """
 
@@ -98,6 +101,11 @@ final class ServerContractCrossCheckTests: XCTestCase {
             XCTAssertNil(info.keyFingerprint)
             XCTAssertEqual(info.confirmedCopies, 0)
         }
+
+        // Audit M1: the log and the screen name every code the server has.
+        let codes = try XCTUnwrap(answers["codes"] as? [String])
+        XCTAssertGreaterThan(codes.count, 30)
+        for code in codes { XCTAssertEqual(ServerError.label(code), code) }
 
         // The error answers: their code and Retry-After as the uploader reads them, then A3's action.
         let errors = try XCTUnwrap(answers["errors"] as? [[String: Any]])

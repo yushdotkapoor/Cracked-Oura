@@ -2188,19 +2188,19 @@ public final class PairingFlow: @unchecked Sendable {
             }
             return "Your server could not be reached. Nothing was sent to the ring; try again."
         }
+        let label = e.code.map(ServerError.label)
         switch (status, e.code ?? "") {
         case (400, "bad_body"): return "The app and the server disagree (bad_body). Nothing was sent to the ring."
         case (401, _), (403, "scope"): return "Reconnect this phone to your server. Nothing was sent to the ring."
-        case (403, let code): return "Your server refused the pairing (\(code)). Nothing was sent to the ring."
+        case (403, _), (409, _): return "Your server refused the pairing (\(label ?? "")). Nothing was sent to the ring."
         case (404, "unknown_ring"): return unknownRingText
-        case (409, let code): return "Your server refused the pairing (\(code)). Nothing was sent to the ring."
-        default: return "Your server answered \(status)\(e.code.map { " (\($0))" } ?? ""). Nothing was sent to the ring; try again."
+        default: return "Your server answered \(status)\(label.map { " (\($0))" } ?? ""). Nothing was sent to the ring; try again."
         }
     }
 
     static func describeServer(_ error: Error) -> String {
         guard let e = error as? ServerError else { return "no response" }
-        return "\(e.status.map(String.init) ?? "no status") \(e.code ?? "")"
+        return "\(e.status.map(String.init) ?? "no status") \(e.code.map(ServerError.label) ?? "")"
     }
 
     // MARK: Holding the connection (amendment 17 G-5 rule 6)

@@ -484,7 +484,7 @@ public enum UploadOutcome: Equatable, Sendable {
 enum ErrorBody {
     /// The `code` of `{"detail": ..., "code": ...}` (design v3 A3), when it is a plain machine code: 1 to
     /// 64 characters of `a-z`, `0-9` and `_`. Anything else (no JSON, no code, odd text from a proxy)
-    /// gives nil, so that what reaches a pause reason, the screen or a log is never arbitrary text.
+    /// gives nil. It is still the server's text: the app decides on it, and prints `ServerError.label` of it.
     static func code(_ body: [UInt8]) -> String? {
         struct Wire: Decodable { let code: String? }
         guard let code = (try? JSONDecoder().decode(Wire.self, from: Data(body)))?.code,

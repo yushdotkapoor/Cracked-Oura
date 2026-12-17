@@ -1427,7 +1427,7 @@ final class OSLogTests: XCTestCase {
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
-                     "not_found", "-"]
+                     "not_found", "unknown code", "-"]
         let bytes = (0 ... 255).map { String(format: "%02x", $0) }
         // R7 and R13 log the bundling probe's reply with each byte after its label (Pairing.swift `labelledBytes`;
         // RingCore's PairingFlowTests pins that form): replies of 4 to 40 bytes, every byte value in every place.
@@ -1444,10 +1444,10 @@ final class OSLogTests: XCTestCase {
             "s.ignored": counts, "s.releasedCount": counts, "s.releasedFetched": counts, "summary.count": counts,
             "parse.records.count": counts, "parse.skipped.count": counts, "parse.records.count + parse.skipped.count": counts,
             "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
-            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
-            #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
+            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code.map(ServerError.label) ?? "-""#: codes,
+            #"error.code.map(ServerError.label) ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
             "Self.name(action)": ["done", "reject bad_record", "stop 401", "pause ring_not_authorised",
-                                  "retry after 30 s", "back off", "bug not_found"],
+                                  "retry after 30 s", "back off", "bug not_found", "bug unknown code"],
             "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled", "tls, refused by this app",
                         "tls, error -1200", "tls, error -1200, stream -9802", "network, error -1004, stream 61",
                         "closedWithoutResponse, error -1005, stream 54"],
@@ -1574,7 +1574,7 @@ final class OSLogTests: XCTestCase {
         // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped),
         // the name in backticks and a comment before `(` (the review of 1c9617b: so too); and a message of
         // another form, which is reported, not skipped.
-        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
+        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code.map(ServerError.label) ?? "-"), \(when)")"# + "\n"
             + #"log.note("ble", "new \(unsampled)")"# + "\n"
             + #"log?.note ("ble", "reviewer probe \(unsampled)")"# + "\n"
             + "log?.note\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"

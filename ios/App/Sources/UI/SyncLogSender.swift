@@ -88,7 +88,7 @@ public final class SyncLogSender: @unchecked Sendable {
         case (429, "rate"): return "Your server takes 6 logs an hour. Try again later."
         case (429, "byte_budget"): return "Your server has taken all the data it accepts today. Try again tomorrow."
         case (500, _), (503, _): return "Your server could not store the log. Try again later."
-        default: return "Your server did not take the log (\(status)\(code.map { " " + $0 } ?? ""))."
+        default: return "Your server did not take the log (\(status)\(code.map { " " + ServerError.label($0) } ?? ""))."
         }
     }
 }
