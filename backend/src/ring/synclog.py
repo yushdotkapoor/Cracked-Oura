@@ -49,13 +49,17 @@ def _path(device_id: str) -> Path:
     return _dir() / f"{device_id}.log"
 
 
-def _may_store(device_id: str) -> bool:
+def may_store(device_id: str) -> bool:
+    """True for an unrevoked ring device bound to a certificate (amendment 31, section 4)."""
     try:
         listed = devices.list_devices()
     except devices.DeviceFileError:
         return False
     return any(
-        d["id"] == device_id and d["scope"] == devices.SCOPE and not d["revoked"]
+        d["id"] == device_id
+        and d["scope"] == devices.SCOPE
+        and not d["revoked"]
+        and d["cert_sha1"] is not None
         for d in listed
     )
 
@@ -63,7 +67,7 @@ def _may_store(device_id: str) -> bool:
 def store(device_id: str, body: bytes) -> None:
     """
     Replaces the device's log with `body`. RingError 400 `bad_body` when any byte does not fit, without saying
-    which; 401 `bad_token` when the device is no longer an unrevoked one. That is looked at under the lock
+    which; 401 `bad_token` when the device may not send (any longer). That is looked at under the lock
     `delete` takes, so a body that was still arriving cannot come back after `revoke-device` and a delete.
     """
     if not _BODY_RE.fullmatch(body):
@@ -71,7 +75,7 @@ def store(device_id: str, body: bytes) -> None:
     path = _path(device_id)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with devices.file_lock(path):
-        if not _may_store(device_id):
+        if not may_store(device_id):
             raise RingError(401, "bad_token")
         devices.write_private(path, body.decode("ascii"))
 

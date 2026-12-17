@@ -186,6 +186,20 @@ def test_3_only_a_ring_token_with_its_certificate_may_send(api):
     assert_error(_send(api.owner()), 403, "scope")
 
 
+def test_3_a_device_without_a_certificate_may_not_send(api):
+    """Only a scratch instance can have one. Nothing is read, counted or stored for it."""
+    api.role("scratch")
+    device_id, client = api.device("bare", None)
+    for headers in ({}, {"X-Client-Fingerprint": CERT}):
+        res = client.post(URL, content=LINE, headers=headers)
+        assert_error(res, 401, "bad_token")
+    status, _, reads = _drive(api, client, [LINE], length=len(LINE))
+    assert status == 401 and reads == 0
+    assert not _dir().exists() and device_id not in ring_routes.limits._sync_logs
+    # Its other calls stay as they are.
+    assert client.get(f"{BASE}/status").status_code == 200
+
+
 def test_4_nothing_reads_the_log_back(api):
     _, client = api.device()
     assert _send(client).status_code == 204
