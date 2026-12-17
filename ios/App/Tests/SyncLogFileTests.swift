@@ -251,6 +251,21 @@ final class SyncLogFileTests: XCTestCase {
         XCTAssertEqual(leftOut, 3_000 - fitting)
     }
 
+    /// The server's 1 MiB to the byte: 2,048 lines of 512 bytes go whole, and one byte more drops the oldest line.
+    func testTheBodyLimitIsExact() throws {
+        func lines(_ count: Int, _ size: Int = 512) -> String {
+            let start = "\(time) ble "
+            return String(repeating: start + String(repeating: "x", count: size - start.utf8.count - 1) + "\n", count: count)
+        }
+        try store.append(SyncLogFile.older, Array(lines(1_024).utf8))
+        try store.append(SyncLogFile.current, Array(lines(1_024).utf8))
+        let whole = file.outgoing()
+        XCTAssertEqual([whole.body.count, whole.leftOut], [1_048_576, 0])
+        try store.writeDurably(SyncLogFile.current, Array((lines(1_023) + lines(1, 513)).utf8))
+        let over = file.outgoing()
+        XCTAssertEqual([over.body.count, over.leftOut], [1_048_576 - 511, 1])
+    }
+
     /// Both files are read under one hold of the lock: a line that would roll the file waits, and no line is missed.
     func testALineThatRollsTheFileWaitsForASend() throws {
         try store.append(SyncLogFile.older, Array((0 ..< 1_000).map(longLine).joined().utf8))

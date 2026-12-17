@@ -138,7 +138,7 @@ public final class ServerModel: @unchecked Sendable {
         case .hostNotConfirmed:
             return "Not imported: the server was not confirmed. Nothing changed."
         case .serverRefused(let error):
-            return "Not imported: the server refused the test call (\(error.status.map(String.init) ?? "no status")\(error.code.map { " " + $0 } ?? "")). Nothing changed."
+            return "Not imported: the server refused the test call (\(error.status.map(String.init) ?? "no status")\(error.code.map { " " + ServerError.label($0) } ?? "")). Nothing changed."
         case .serverUnreachable(let failure):
             return "Not imported: the server did not answer the test call (\(failure)). Nothing changed."
         case .notStored:

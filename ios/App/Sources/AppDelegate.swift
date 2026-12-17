@@ -63,8 +63,8 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         scheduleRefresh()
         let upload = services?.wake()
         task.expirationHandler = {
+            upload?.cancel()   // before the line, whose write to the file is waited for
             log.note("background", "refresh task: expired")
-            upload?.cancel()
         }
         nonisolated(unsafe) let finished = task
         Task {

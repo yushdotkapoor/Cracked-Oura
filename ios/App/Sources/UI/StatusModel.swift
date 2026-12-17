@@ -125,7 +125,7 @@ public enum StatusLines {
 
     /// The line for the answer that stopped the last upload pass, unless a pause line shows it already.
     static func stopText(_ answer: ServerAnswer) -> String? {
-        let named = String(answer.status) + (answer.code.map { " " + $0 } ?? "")
+        let named = String(answer.status) + (answer.code.map { " " + ServerError.label($0) } ?? "")
         let bug = "Your server's answer to an upload (\(named)) \(notTheRingService) Ring data is kept on this phone."
         if answer.status == 200 { return bug }   // a 200 that is not this batch's receipt
         switch uploadAction(status: answer.status, code: answer.code, retryAfter: nil) {
@@ -212,7 +212,7 @@ public enum StatusLines {
             lines.append(StatusLine(.warning, "Your server's status could not be read (\(failure)): the secure connection failed, or your server closed it without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`)."))
         case .refused(let error)?:
             let status = error.status ?? 0
-            let named = String(status) + (error.code.map { " " + $0 } ?? "")
+            let named = String(status) + (error.code.map { " " + ServerError.label($0) } ?? "")
             // A 200 that is not the status object (bad_response), a redirect, a 404: not the ring service.
             lines.append(status == 200 || (300 ..< 400).contains(status) || status == 404
                 ? StatusLine(.warning, "Your server's answer to a status request (\(named)) \(notTheRingService)")

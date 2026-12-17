@@ -21,6 +21,8 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     var unreadable = false, failsToAdd = false, failsToDelete = false
     /// Runs after a search that found nothing, before its answer is out.
     var onNotFound: (() -> Void)?
+    /// Runs after a read, before its answer is out.
+    var onRead: (() -> Void)?
 
     var items: [String: [UInt8]] {
         get { lock.withLock { _items } }
@@ -40,6 +42,7 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     func read(service: String, account: String, proof: OwnerProof) throws -> [UInt8]? {
         XCTAssertEqual(service, "dashboard-token")
         XCTAssertTrue(proof is FakeOwnerProof)
+        defer { onRead?() }
         return lock.withLock {
             _reads += 1
             return _items[account]
@@ -93,11 +96,11 @@ final class OwnedTokens: DashboardTokenStore, @unchecked Sendable {
 
     init(_ token: DashboardToken?) {
         store = KeychainDashboardTokens(keychain: keychain, owner: owner, digest: CryptoKitDigest())
-        if let token { keychain.items = [testDevice: store.binding(to: testConnection) + Array(token.value.utf8)] }
+        if let token { keychain.items = [store.account(of: testConnection): store.binding(to: testConnection) + Array(token.value.utf8)] }
     }
 
-    /// The tokens in the Keychain, by device name.
-    var kept: [String: DashboardToken] { keychain.items.compactMapValues { DashboardToken(String(decoding: $0.dropFirst(32), as: UTF8.self)) } }
+    /// The tokens in the Keychain.
+    var kept: [DashboardToken] { keychain.items.values.compactMap { DashboardToken(String(decoding: $0.dropFirst(32), as: UTF8.self)) } }
     /// How often the owner was asked, and a token was to be stored.
     var asked: Int { owner.asked }
     var stores: Int { keychain.adds }
@@ -112,7 +115,11 @@ final class OwnedTokens: DashboardTokenStore, @unchecked Sendable {
     func canStore() -> Bool { store.canStore() }
     func hasToken(for connection: DashboardConnection) throws -> Bool { try store.hasToken(for: connection) }
     func read(for connection: DashboardConnection) async throws -> DashboardToken? { try await store.read(for: connection) }
-    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { try store.store(token, for: connection) }
+    func store(_ token: DashboardToken, for connection: DashboardConnection, while isInForce: () -> Bool) throws {
+        try store.store(token, for: connection, while: isInForce)
+    }
+    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { try store(token, for: connection) { true } }
+    func deleteOthers(than connection: DashboardConnection) throws { try store.deleteOthers(than: connection) }
 }
 
 final class DashboardTokensTests: XCTestCase {
@@ -140,19 +147,73 @@ final class DashboardTokensTests: XCTestCase {
         }
     }
 
-    /// A token of another connection is not given out, and is deleted: no import back brings it again.
+    /// A token of another connection is not given out, and is deleted once that one is in force, without the owner: no
+    /// import back brings it again.
     func testATokenOfAnotherConnectionIsDeleted() async throws {
         for (what, other) in Self.others {
             let tokens = OwnedTokens(testDashboardToken)
             let read = try await tokens.read(for: other)
             XCTAssertNil(read, what)
-            if what == "name" {   // never reached through the model: the search finds it first, without Face ID
-                XCTAssertFalse(try tokens.hasToken(for: other))
-                XCTAssertEqual(tokens.asked, 1)
-            }
+            XCTAssertEqual(tokens.asked, 1)
+            try tokens.deleteOthers(than: testConnection)
+            XCTAssertEqual(tokens.kept, [testDashboardToken], what)
+            try tokens.deleteOthers(than: other)
             XCTAssertEqual(tokens.keychain.items, [:], what)
             XCTAssertFalse(try tokens.hasToken(for: testConnection), what)
+            XCTAssertEqual(tokens.asked, 1, "no owner for it")
         }
+    }
+
+    /// The connection sealed with the token is compared too, should an item of another one ever have this account.
+    func testTheSealedConnectionIsComparedToo() async throws {
+        for (what, other) in Self.others {
+            let tokens = OwnedTokens(nil)
+            tokens.keychain.items = [tokens.store.account(of: testConnection): tokens.store.binding(to: other) + Array(testDashboardTokenText.utf8)]
+            XCTAssertTrue(try tokens.hasToken(for: testConnection))
+            let read = try await tokens.read(for: testConnection)
+            XCTAssertNil(read, what)
+            XCTAssertEqual(tokens.keychain.items, [:], what)
+        }
+    }
+
+    /// Audit M2: a save and a new bundle go in one order. The save that has found its connection in force ends before the
+    /// deletion begins, which then finds it; the one that comes after finds the new connection in force.
+    func testASaveAndANewBundleGoInOneOrder() async throws {
+        let tokens = OwnedTokens(nil), other = Self.others[0].1
+        let deleted = ResultFlag()
+        try tokens.store(testDashboardToken, for: testConnection) {
+            Thread.detachNewThread {
+                try? tokens.deleteOthers(than: other)
+                deleted.set()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+            return true
+        }
+        await waitUntil("the deletion") { deleted.isSet }
+        XCTAssertEqual(tokens.keychain.items, [:])
+        XCTAssertThrowsError(try tokens.store(testDashboardToken, for: testConnection) { false })
+        XCTAssertEqual(tokens.keychain.items, [:])
+    }
+
+    /// Audit m1: looking whether there is a token deletes nothing, and a read deletes only what it has read: a token kept
+    /// meanwhile stays.
+    func testOnlyWhatWasReadIsDeleted() async throws {
+        let tokens = OwnedTokens(testDashboardToken)
+        XCTAssertFalse(try tokens.hasToken(for: Self.others[0].1))
+        XCTAssertEqual(tokens.kept, [testDashboardToken])
+        tokens.keychain.items = [tokens.store.account(of: testConnection): [1]]
+        let saved = ResultFlag()
+        tokens.keychain.onRead = {
+            Thread.detachNewThread {
+                try? tokens.store(testDashboardToken, for: testConnection)
+                saved.set()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let read = try await tokens.read(for: testConnection)
+        XCTAssertNil(read)
+        await waitUntil("the save") { saved.isSet }
+        XCTAssertEqual(tokens.kept, [testDashboardToken])
     }
 
     /// When it cannot be deleted it is still not given out.
@@ -165,7 +226,7 @@ final class DashboardTokensTests: XCTestCase {
                 XCTAssertNil(read, what)
             } catch {}
         }
-        XCTAssertThrowsError(try tokens.hasToken(for: Self.connection("phone-2")))
+        XCTAssertThrowsError(try tokens.deleteOthers(than: Self.connection("phone-2")))
         let read = try await tokens.read(for: testConnection)
         XCTAssertEqual(read, testDashboardToken)
     }
@@ -173,13 +234,13 @@ final class DashboardTokensTests: XCTestCase {
     func testWhatIsNotATokenIsDeleted() async throws {
         for odd in [[], [1], Array(repeating: 0, count: 32), Array(testDashboardTokenText.utf8)] as [[UInt8]] {
             let tokens = OwnedTokens(nil)
-            tokens.keychain.items = [testDevice: odd]
+            tokens.keychain.items = [tokens.store.account(of: testConnection): odd]
             let read = try await tokens.read(for: testConnection)
             XCTAssertNil(read)
             XCTAssertEqual(tokens.keychain.items, [:])
         }
         let tokens = OwnedTokens(nil)
-        tokens.keychain.items = [testDevice: tokens.store.binding(to: testConnection) + Array(testTokenText.utf8)]
+        tokens.keychain.items = [tokens.store.account(of: testConnection): tokens.store.binding(to: testConnection) + Array(testTokenText.utf8)]
         let ring = try await tokens.read(for: testConnection)
         XCTAssertNil(ring, "a ring token is not a dashboard token")
     }
@@ -196,7 +257,7 @@ final class DashboardTokensTests: XCTestCase {
                 XCTFail("given out")
             } catch {}
             XCTAssertEqual(tokens.keychain.reads, 0)
-            XCTAssertEqual(tokens.kept, [testDevice: testDashboardToken])
+            XCTAssertEqual(tokens.kept, [testDashboardToken])
         }
     }
 
@@ -205,21 +266,21 @@ final class DashboardTokensTests: XCTestCase {
         tokens.keychain.items["old-phone"] = [1, 2, 3]
         let newer = try XCTUnwrap(DashboardToken("cod1_89abcdef_" + String(repeating: "C", count: 43)))
         try tokens.store(newer, for: Self.others[0].1)
-        XCTAssertEqual(tokens.kept, [testDevice: newer])
+        XCTAssertEqual(tokens.kept, [newer])
         XCTAssertEqual(tokens.keychain.items.count, 1)
         let read = try await tokens.read(for: Self.others[0].1)
         XCTAssertEqual(read, newer)
         // A phone that is locked (an answer that came late) or has no passcode.
         tokens.failsToStore = true
         XCTAssertThrowsError(try tokens.store(newer, for: testConnection))
-        XCTAssertEqual(tokens.kept, [:])
+        XCTAssertEqual(tokens.kept, [])
     }
 
     /// One wrong byte of the 32, wherever it is, is another connection.
     func testEveryByteOfTheBindingCounts() async throws {
         for index in 0 ..< 32 {
             let tokens = OwnedTokens(testDashboardToken)
-            tokens.keychain.items[testDevice]![index] ^= 1
+            tokens.keychain.items[tokens.store.account(of: testConnection)]![index] ^= 1
             let read = try await tokens.read(for: testConnection)
             XCTAssertNil(read, "byte \(index)")
             XCTAssertEqual(tokens.keychain.items, [:])

@@ -135,7 +135,7 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     static let token = DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43))!
 
     let log: Log
-    /// The kinds of section it sends; nil for all.
+    /// The kinds of section it sends, and the verdict after them, which a page needs; nil for all.
     var kinds: Set<String>?
     /// Off: no request is answered.
     var network = ScriptedNetwork()
@@ -173,7 +173,8 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
     private func body(_ index: Int) -> [UInt8] {
         let all = Array(Self.page(index).utf8)
         guard let kinds, var page = try? JSONSerialization.jsonObject(with: Data(all)) as? [String: Any] else { return all }
-        page["sections"] = (page["sections"] as? [[String: Any]])?.filter { kinds.contains($0["kind"] as? String ?? "") }
+        let sections = page["sections"] as? [[String: Any]] ?? []
+        page["sections"] = sections.filter { kinds.contains($0["kind"] as? String ?? "") } + sections.filter { $0["kind"] as? String == "verdict" }
         return (try? JSONSerialization.data(withJSONObject: page)).map(Array.init) ?? all
     }
 
@@ -280,7 +281,10 @@ final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
         if refuses { throw Refused() }
         return token(for: connection)
     }
-    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { lock.withLock { kept = (token, connection) } }
+    func store(_ token: DashboardToken, for connection: DashboardConnection, while isInForce: () -> Bool) throws {
+        lock.withLock { if isInForce() { kept = (token, connection) } }
+    }
+    func deleteOthers(than connection: DashboardConnection) throws { _ = self.token(for: connection) }
 }
 
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.

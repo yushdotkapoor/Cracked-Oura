@@ -26,11 +26,11 @@ final class DashboardLockPolicyTests: XCTestCase {
             var policy = LockPolicy(clock: clock)
             policy.unlock()
             policy.enterBackground()
-            XCTAssertTrue(policy.isInBackground)
+            XCTAssertTrue(policy.isAway)
             clock.set(start + away)
             XCTAssertEqual(policy.enterForeground(), locks, "\(away) ms")
             XCTAssertEqual(policy.isLocked, locks, "\(away) ms")
-            XCTAssertFalse(policy.isInBackground)
+            XCTAssertFalse(policy.isAway)
         }
     }
 
@@ -52,12 +52,33 @@ final class DashboardLockPolicyTests: XCTestCase {
         XCTAssertTrue(policy.enterForeground())
     }
 
-    func testAClockSetBackLocks() {
+    /// The phone's time can be set in any direction during a stay; only the monotonic clock measures it, and a reading
+    /// that cannot measure it locks.
+    func testOnlyTheMonotonicClockMeasuresAStay() {
+        func at(_ ms: UInt64) -> MonoReading { SteppedClock.reading(start + ms) }
+        let cases: [(String, wall: UInt64, MonoReading?, locks: Bool)] = [
+            ("set back by two of six minutes", start + 240_000, at(360_000), true),
+            ("set back past the start, after a minute", start - 3_600_000, at(60_000), false),
+            ("set forward, after a minute", start + 86_400_000, at(60_000), false),
+            ("one millisecond short", start, at(299_999), false), ("the limit", start, at(300_000), true),
+            ("no reading", start + 1_000, nil, true), ("a reading that went back", start + 1_000, SteppedClock.reading(start - 1), true),
+            ("another boot", start + 1_000, MonoReading(bootId: "boot-2", ms: start + 1_000), true),
+        ]
+        for (what, wall, reading, locks) in cases {
+            let clock = SteppedClock(start)
+            var policy = LockPolicy(clock: clock)
+            policy.unlock()
+            policy.enterBackground()
+            clock.set(wall, monotonic: reading)
+            XCTAssertEqual(policy.enterForeground(), locks, what)
+        }
+        // No reading when the app left: nothing measures the stay.
         let clock = SteppedClock(start)
+        clock.set(start, monotonic: nil)
         var policy = LockPolicy(clock: clock)
         policy.unlock()
         policy.enterBackground()
-        clock.set(start - 1)
+        clock.set(start + 1_000)
         XCTAssertTrue(policy.enterForeground())
     }
 }
@@ -67,9 +88,12 @@ private final class HandClock: RingClock, @unchecked Sendable {
     private let lock = NSLock()
     private var now: UInt64
     private var sleeps: [CheckedContinuation<Void, Never>?] = []
+    private let reading: MonoReading
 
-    init(_ now: UInt64) { self.now = now }
+    init(_ now: UInt64) { (self.now, reading) = (now, SteppedClock.reading(now)) }
     func nowMs() -> UInt64 { lock.withLock { now } }
+    /// Stands still: by this clock no stay is ever too long.
+    func monotonic() -> MonoReading? { reading }
     func set(_ time: UInt64) { lock.withLock { now = time } }
     /// How many sleeps have started.
     var started: Int { lock.withLock { sleeps.count } }
@@ -85,6 +109,13 @@ private final class HandClock: RingClock, @unchecked Sendable {
 extension DashboardModel {
     /// The app on the screen again with Today up, as TodayScreen does it (without asking for Face ID).
     func comeBack() async { if enterForeground() { await refresh() } }
+}
+
+/// The texts of everything a value holds, as a debugger would list it.
+func held(_ model: DashboardModel) -> String {
+    var out = ""
+    dump(model, to: &out)
+    return out
 }
 
 final class DashboardModelTests: XCTestCase {
@@ -128,13 +159,6 @@ final class DashboardModelTests: XCTestCase {
         var queries: [String?] { transport.requests.map(\.url.query) }
     }
 
-    /// The texts of everything a value holds, as a debugger would list it.
-    private func held(_ model: DashboardModel) -> String {
-        var out = ""
-        dump(model, to: &out)
-        return out
-    }
-
     // MARK: The states
 
     func testWhatIsMissingIsShownInOrder() async throws {
@@ -155,7 +179,7 @@ final class DashboardModelTests: XCTestCase {
         unreadable.tokens.unreadable = true
         await unreadable.model.refresh()
         XCTAssertEqual(unreadable.model.state, .locked, "a store that cannot tell is not one without a token")
-        XCTAssertEqual(unreadable.tokens.kept, [testDevice: testDashboardToken], "and deletes nothing")
+        XCTAssertEqual(unreadable.tokens.kept, [testDashboardToken], "and deletes nothing")
         for w in [bare, noToken, ready, unreadable] { XCTAssertEqual(w.transport.requests.count, 0, "nothing is asked while locked") }
     }
 
@@ -242,6 +266,33 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(page.sections.first?.fallback, "Newer.")
     }
 
+    /// Audit m2: once the server says that a day has no data, the page it had is not shown as an old one either, by its
+    /// date or as the latest day; another day's stays. An answer for the latest day says that there is no day at all.
+    func testADayWithoutDataLeavesNoOldPage() async throws {
+        let w = try await World.loaded()
+        w.transport.then(json(200, dashboardPage("2026-12-09", next: "2026-12-10")))
+        await w.model.previousDay()
+        w.transport.then(json(404, Self.noData))
+        await w.model.nextDay()
+        XCTAssertEqual(w.model.state, .noData)
+        for _ in 0 ..< 3 { w.transport.then(.failure(.network)) }
+        await w.model.refresh()
+        XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "by its date")
+        await w.model.latestDay()
+        XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "as the latest day")
+
+        let other = try await World.loaded()
+        other.transport.then(json(404, Self.noData))
+        await other.model.previousDay()
+        other.transport.then(.failure(.network))
+        await other.model.nextDay()
+        XCTAssertEqual(other.shownDay, "2026-12-10 (stale)")
+        other.transport.then(json(404, Self.noData))
+        await other.model.latestDay()
+        XCTAssertEqual(other.model.state, .noData)
+        XCTAssertFalse(held(other.model).contains("A section."), "no page is left")
+    }
+
     func testARefusalDropsThePages() async throws {
         let w = try await World.loaded()
         w.transport.then(errorBody(401, "bad_token"))
@@ -272,17 +323,19 @@ final class DashboardModelTests: XCTestCase {
             let w = try await World.loaded()
             _ = try w.credentials.useServer(bundle, seed: seed)
             await w.model.refresh()
-            XCTAssertEqual(w.model.state, what == "name" ? .noAccess(device: "phone-2") : .locked, what)
+            XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), "\(what): the token is not this connection's")
             XCTAssertEqual(w.model.day, SelectedDay(), what)
             XCTAssertFalse(held(w.model).contains("2026-12"), what)
             await w.model.refresh()
             await w.model.latestDay()
             XCTAssertEqual(w.transport.requests.count, 1, what)
-            XCTAssertEqual(w.tokens.asked, 1, what)
-            // Face ID does not give the new server the old token either: it is deleted.
+            // Nor is the owner asked for a token that would not be given out.
             await w.model.unlock()
+            XCTAssertEqual(w.tokens.asked, 1, what)
             XCTAssertEqual(w.transport.requests.count, 1, what)
-            XCTAssertEqual(w.tokens.kept, [:], what)
+            XCTAssertEqual(w.tokens.kept, [testDashboardToken], "\(what): looking deletes nothing")
+            try w.model.bundleChanged()   // as the importer does
+            XCTAssertEqual(w.tokens.kept, [], what)
             XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), what)
         }
         // The same bundle again changes nothing. A move by day and a return from the background find the change too.
@@ -293,13 +346,13 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(same.shownDay, "2026-12-10")
         _ = try same.credentials.useServer(Self.otherBundles()[0].1)
         await same.model.previousDay()
-        XCTAssertEqual(same.model.state, .locked)
+        XCTAssertEqual(same.model.state, .noAccess(device: testDevice))
         XCTAssertEqual(same.transport.requests.count, 2)
         let away = try await World.loaded()
         away.model.enterBackground()
         _ = try away.credentials.useServer(Self.otherBundles()[0].1)
         await away.model.comeBack()
-        XCTAssertEqual(away.model.state, .locked)
+        XCTAssertEqual(away.model.state, .noAccess(device: testDevice))
         XCTAssertEqual(away.transport.requests.count, 1)
     }
 
@@ -314,7 +367,7 @@ final class DashboardModelTests: XCTestCase {
         _ = try w.credentials.useServer(Self.otherBundles()[0].1)
         transport.release()
         await run.value
-        XCTAssertEqual(model.state, .locked)
+        XCTAssertEqual(model.state, .noAccess(device: testDevice))
         XCTAssertFalse(held(model).contains("2026-12"))
     }
 
@@ -328,7 +381,7 @@ final class DashboardModelTests: XCTestCase {
         _ = try w.credentials.useServer(Self.otherBundles()[0].1)
         tokens.release()
         await run.value
-        XCTAssertEqual(model.state, .locked)
+        XCTAssertEqual(model.state, .noAccess(device: testDevice))
         XCTAssertEqual(w.transport.requests.count, 0)
     }
 
@@ -418,6 +471,19 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(w.model.state, .stale(since: nil, reached: false), "no page was kept")
     }
 
+    /// Audit B1: suspended for six minutes, with the phone's time set back by two of them. The timer has not run.
+    func testASuspendedStayWithTheClockSetBackLocks() async throws {
+        let w = try await World.loaded()
+        w.model.enterBackground()
+        w.clock.set(Self.start + 240_000, monotonic: SteppedClock.reading(Self.start + 360_000))
+        XCTAssertEqual(w.model.state, .locked, "a view drawn before the app's phase is told")
+        XCTAssertEqual(w.model.day, SelectedDay())
+        await w.model.comeBack()
+        XCTAssertEqual(w.model.state, .locked)
+        XCTAssertFalse(held(w.model).contains("2026-12"), "a response is still in memory")
+        XCTAssertEqual(w.transport.requests.count, 1, "no token is left to ask with")
+    }
+
     /// An app that still runs in the background (a ring sync) locks there, not only when it is seen again.
     func testItLocksWhileStillInTheBackground() async throws {
         let w = try await World.loaded()
@@ -444,7 +510,7 @@ final class DashboardModelTests: XCTestCase {
         return model
     }
 
-    /// The timer's end locks whatever the phone's clock says then: it woke early, or the clock was set back.
+    /// The timer's end locks whatever the phone's clocks say then.
     func testTheTimerLocksWhateverTheClockSays() async throws {
         for now in [Self.start + 299_999, Self.start + 60_000, Self.start, Self.start - 3_600_000] {
             let clock = HandClock(Self.start)

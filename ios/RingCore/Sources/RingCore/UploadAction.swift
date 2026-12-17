@@ -22,7 +22,8 @@ public enum UploadAction: Equatable, Sendable {
 /// The action for one upload response. `status` is nil when no response arrived (network error, timeout,
 /// TLS failure, or a connection closed without a response, as nginx's 444). `code` is the `code` of the
 /// JSON error body when there is one; a response without one (from a proxy) uses the status as text
-/// (C3-A3). `retryAfter` is the `Retry-After` header in seconds. It is passed through unchanged, zero or
+/// (C3-A3). The action is shown and logged, and its code can become the pause's reason: it carries the app's label
+/// of the code (`ServerError.label`), never text the app does not know. `retryAfter` is the `Retry-After` header in seconds. It is passed through unchanged, zero or
 /// less included; `StateStore` clamps it, once, where it becomes a wait (amendment 18 K).
 ///
 /// Answers outside the table are handled conservatively, so that no file is ever moved or deleted on an
@@ -30,7 +31,7 @@ public enum UploadAction: Equatable, Sendable {
 /// everything else is shown as a bug with the file kept in the outbox.
 public func uploadAction(status: Int?, code: String?, retryAfter: Int?) -> UploadAction {
     guard let status else { return .backoff }
-    let named = code ?? String(status)
+    let named = code.map(ServerError.label) ?? String(status)
     /// "wait that long" when the header is there; without it the back-off applies.
     func waitOrBackoff() -> UploadAction {
         if let retryAfter { return .retryAfter(seconds: retryAfter) }

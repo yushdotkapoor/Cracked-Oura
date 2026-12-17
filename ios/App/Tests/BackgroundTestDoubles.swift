@@ -12,19 +12,28 @@ import XCTest
 final class SteppedClock: RingClock, @unchecked Sendable {
     private let lock = NSLock()
     private var now: UInt64
+    private var reading: MonoReading?
     private var sleepers: [Int: (deadline: UInt64, wake: CheckedContinuation<Void, Never>)] = [:]
     private var next = 0
 
-    init(_ now: UInt64) { self.now = now }
+    init(_ now: UInt64) { (self.now, reading) = (now, Self.reading(now)) }
+
+    /// A boot's monotonic reading that goes with the phone's time.
+    static func reading(_ ms: UInt64) -> MonoReading { MonoReading(bootId: "boot-1", ms: ms) }
 
     func nowMs() -> UInt64 { lock.withLock { now } }
+    func monotonic() -> MonoReading? { lock.withLock { reading } }
 
     /// How many `sleep` calls are waiting.
     var sleeping: Int { lock.withLock { sleepers.count } }
 
-    func set(_ time: UInt64) {
+    /// Both clocks move together.
+    func set(_ time: UInt64) { set(time, monotonic: Self.reading(time)) }
+
+    /// The phone's time, which ends the sleeps, apart from its monotonic clock.
+    func set(_ time: UInt64, monotonic: MonoReading?) {
         let due: [CheckedContinuation<Void, Never>] = lock.withLock {
-            now = time
+            (now, reading) = (time, monotonic)
             let ids = sleepers.filter { $0.value.deadline <= time }.map(\.key)
             return ids.compactMap { sleepers.removeValue(forKey: $0)?.wake }
         }

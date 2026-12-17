@@ -1427,12 +1427,13 @@ final class OSLogTests: XCTestCase {
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
-                     "not_found", "-"]
+                     "not_found", "unknown code", "-"]
         let bytes = (0 ... 255).map { String(format: "%02x", $0) }
-        // R7 and R13 log the bundling probe's reply with each byte after its label (Pairing.swift `labelledBytes`;
-        // RingCore's PairingFlowTests pins that form): replies of 4 to 40 bytes, every byte value in every place.
-        let labelled = [4, 8, 12, 40].flatMap { n in
-            (0 ... 255).map { b in (0 ..< n).map { "byte\($0)=\(bytes[($0 * 37 + b) % 256])" }.joined(separator: " ") }
+        // R7 and R13 log the bundling probe's reply (Pairing.swift `bundlingReplyText`; RingCore's PairingWarningTests
+        // pins these forms): every byte value in every field.
+        let bundling = bytes.indices.flatMap { b in
+            ["mode \(bytes[b]), status \(bytes[(b * 37 + 5) % 256]), state \(bytes[255 - b]), \(b % 250 + 5) bytes",
+             "refused, code \(bytes[b])", "not recognised, \(b) bytes"]
         }
         let fields = ["v", "name", "base_url", "ca_der_b64", "p12_b64", "token"]
         let steps = (1 ... 5).map { "p\($0)" } + (1 ... 17).map { "r\($0)" } + (1 ... 9).map { "ra\($0)" } + ["syncWait"]
@@ -1444,10 +1445,10 @@ final class OSLogTests: XCTestCase {
             "s.ignored": counts, "s.releasedCount": counts, "s.releasedFetched": counts, "summary.count": counts,
             "parse.records.count": counts, "parse.skipped.count": counts, "parse.records.count + parse.skipped.count": counts,
             "receipt.new": counts, "certificateFailuresInARow": counts, "elapsed": durations, "elapsedMs": durations,
-            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code ?? "-""#: codes,
-            #"error.code ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
+            "status": statuses, "receipt.status": ["stored", "duplicate"], #"code.map(ServerError.label) ?? "-""#: codes,
+            #"error.code.map(ServerError.label) ?? "-""#: codes, #"error.status.map(String.init) ?? "-""#: statuses + ["-"],
             "Self.name(action)": ["done", "reject bad_record", "stop 401", "pause ring_not_authorised",
-                                  "retry after 30 s", "back off", "bug not_found"],
+                                  "retry after 30 s", "back off", "bug not_found", "bug unknown code"],
             "failure": ["tls", "closedWithoutResponse", "timeout", "network", "cancelled", "tls, refused by this app",
                         "tls, error -1200", "tls, error -1200, stream -9802", "network, error -1004, stream 61",
                         "closedWithoutResponse, error -1005, stream 54"],
@@ -1468,7 +1469,8 @@ final class OSLogTests: XCTestCase {
             "probe.rawValue": [ProbeClass.r02, .keyed, .battery, .other].map(\.rawValue),
             "attempt": ["1", "2"], "count": counts, "p.count": counts, "reply.payload.count": counts,
             "Self.hexByte(p[1])": bytes,
-            "Self.labelledBytes(reply)": labelled, "Self.labelledBytes(frame)": labelled,
+            "Self.maxBytes": ["524288"],
+            "Self.bundlingReplyText(reply)": bundling, "Self.bundlingReplyText(frame)": bundling,
             #"frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none""#: bytes + ["none"],
             #"lost ? "link lost" : unread ?? "no reply""#: ["link lost", "no reply"]
                 + counts.map { "a 25 reply of \($0) bytes, no other status" },
@@ -1573,7 +1575,7 @@ final class OSLogTests: XCTestCase {
         // interpolation; a space or a line break before `(` (the review of 4f78752: such a call was skipped),
         // the name in backticks and a comment before `(` (the review of 1c9617b: so too); and a message of
         // another form, which is reported, not skipped.
-        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code ?? "-"), \(when)")"# + "\n"
+        let sample = #"log.note("upload", ok ? "in \(elapsed) ms" : "x " + "\(code.map(ServerError.label) ?? "-"), \(when)")"# + "\n"
             + #"log.note("ble", "new \(unsampled)")"# + "\n"
             + #"log?.note ("ble", "reviewer probe \(unsampled)")"# + "\n"
             + "log?.note\n" + #"    ("ble", "reviewer probe \(unsampled)")"# + "\n"

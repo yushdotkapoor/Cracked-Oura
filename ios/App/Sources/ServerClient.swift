@@ -249,13 +249,18 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
     public var body: [UInt8]?
     /// The idle timeout of the request.
     public var timeoutSeconds: Double
+    /// The most the app takes of the answer's body: one that is larger is given up while it arrives
+    /// (`TransportFailure.tooLarge`). Nil for the ring's endpoints: no limit.
+    public var maxAnswerBytes: Int?
 
-    public init(method: String, url: URL, headers: [String: String], body: [UInt8]?, timeoutSeconds: Double) {
+    public init(method: String, url: URL, headers: [String: String], body: [UInt8]?, timeoutSeconds: Double,
+                maxAnswerBytes: Int? = nil) {
         self.method = method
         self.url = url
         self.headers = headers
         self.body = body
         self.timeoutSeconds = timeoutSeconds
+        self.maxAnswerBytes = maxAnswerBytes
     }
 
     /// Method, path and size only: the headers hold the token, and a body can hold a ring key.
@@ -298,12 +303,13 @@ public struct HTTPResponse: Sendable {
 
     public func header(_ name: String) -> String? { headers[name.lowercased()] }
 
-    /// What a URLSession completion handler delivered, as the transport's result. `challengeRefused` is
+    /// What a URLSession completion handler or `LimitedAnswers` delivered, as the transport's result. `challengeRefused` is
     /// true when the TLS delegate cancelled a challenge of this task: that is a TLS failure whatever the
     /// error says (a cancelled challenge surfaces as "cancelled"), and it is never a response.
     public static func from(data: Data?, response: URLResponse?, error: Error?, challengeRefused: Bool)
         -> Result<HTTPResponse, TransportFailure> {
         if challengeRefused { return .failure(.refusedByThisApp) }
+        if let failure = error as? TransportFailure { return .failure(failure) }
         if let error { return .failure(.from(error as NSError)) }
         guard let http = response as? HTTPURLResponse else { return .failure(.closedWithoutResponse) }
         var headers: [String: String] = [:]
@@ -314,14 +320,14 @@ public struct HTTPResponse: Sendable {
     }
 }
 
-/// Why no HTTP response arrived. Each of the five is "no answer" to the table of A3 (back off and keep the
+/// Why no HTTP response arrived, or none the app takes. Each but `tooLarge` is "no answer" to the table of A3 (back off and keep the
 /// file); `tls` and `closedWithoutResponse` also count towards "certificate problem" (A3's last row:
 /// nginx closes the connection with 444 for a missing or revoked client certificate).
 ///
 /// The numbers are for the owner's eyes only (amendment 31 §7): `==` compares the name alone, so no decision
 /// depends on them. Nothing else is taken from the error, whose text and other keys hold the URL and the host.
 public struct TransportFailure: Error, Equatable, Sendable, CustomStringConvertible {
-    private enum Name: String { case tls, closedWithoutResponse, timeout, network, cancelled }
+    private enum Name: String { case tls, closedWithoutResponse, timeout, network, cancelled, tooLarge }
 
     /// The handshake failed, a certificate was refused, or the TLS delegate refused a challenge. Without a number:
     /// no connection could be made from the credentials.
@@ -334,6 +340,9 @@ public struct TransportFailure: Error, Equatable, Sendable, CustomStringConverti
     public static let network = TransportFailure(.network)
     /// The app cancelled the request (the task was cancelled). Not an answer, and not recorded.
     public static let cancelled = TransportFailure(.cancelled)
+    /// The server answered with more than the request's `maxAnswerBytes`, and the app stopped reading. Never for the
+    /// ring's endpoints, which set no limit.
+    static let tooLarge = TransportFailure(.tooLarge)
     /// `tls`: the app's own check cancelled the connection (TLSDelegate.swift).
     static let refusedByThisApp = TransportFailure(.tls, refused: true)
 
@@ -475,7 +484,7 @@ public enum UploadOutcome: Equatable, Sendable {
 enum ErrorBody {
     /// The `code` of `{"detail": ..., "code": ...}` (design v3 A3), when it is a plain machine code: 1 to
     /// 64 characters of `a-z`, `0-9` and `_`. Anything else (no JSON, no code, odd text from a proxy)
-    /// gives nil, so that what reaches a pause reason, the screen or a log is never arbitrary text.
+    /// gives nil. It is still the server's text: the app decides on it, and prints `ServerError.label` of it.
     static func code(_ body: [UInt8]) -> String? {
         struct Wire: Decodable { let code: String? }
         guard let code = (try? JSONDecoder().decode(Wire.self, from: Data(body)))?.code,
@@ -617,6 +626,9 @@ public struct ServerClient: ServerAPI {
     /// Code of a `ServerError` for an expected status whose body is not the documented object.
     public static let badResponse = "bad_response"
 
+    /// For the answers that hold a token or nothing (the dashboard token, the sync log), and their errors.
+    static let smallAnswerBytes = 16 * 1024
+
     public static let uploadTimeoutSeconds = 60.0
     public static let callTimeoutSeconds = 20.0
 
@@ -715,7 +727,7 @@ public struct ServerClient: ServerAPI {
     /// changes nothing about the uploads, and the body of its 200 is a credential: read here, never logged.
     public func dashboardToken(code: DashboardCode) async -> ServerCallResult<DashboardToken> {
         let body = JSONBody.object([("code", .string(code.value))])
-        return await call("POST", "/dashboard-token", body: body, expect: 200) { body in
+        return await call("POST", "/dashboard-token", body: body, expect: 200, maxAnswerBytes: Self.smallAnswerBytes) { body in
             struct Wire: Decodable {
                 let contract: Int
                 let token: String
@@ -731,7 +743,7 @@ public struct ServerClient: ServerAPI {
     /// only the owner's tap sends it, and its answer changes nothing about the uploads.
     public func sendSyncLog(_ body: [UInt8]) async -> ServerCallResult<Void> {
         await call("POST", "/diagnostics", body: body, type: "text/plain; charset=utf-8", expect: 204,
-                   timeoutSeconds: Self.uploadTimeoutSeconds) { _ in () }
+                   timeoutSeconds: Self.uploadTimeoutSeconds, maxAnswerBytes: Self.smallAnswerBytes) { _ in () }
     }
 
     // MARK: Plumbing
@@ -752,14 +764,16 @@ public struct ServerClient: ServerAPI {
     }
 
     private func call<Value: Sendable>(_ method: String, _ path: String, body: [UInt8]?, type: String = "application/json",
-                                       expect: Int, timeoutSeconds: Double = Self.callTimeoutSeconds, parse: ([UInt8]) -> Value?) async -> ServerCallResult<Value> {
+                                       expect: Int, timeoutSeconds: Double = Self.callTimeoutSeconds, maxAnswerBytes: Int? = nil,
+                                       parse: ([UInt8]) -> Value?) async -> ServerCallResult<Value> {
         guard let url = address.url(path: Self.pathPrefix + path) else { return .noAnswer(.network) }
         var headers = ["Authorization": token.authorization, "Accept": "application/json"]
         if let body {
             headers["Content-Type"] = type
             headers["Content-Length"] = String(body.count)
         }
-        let request = HTTPRequest(method: method, url: url, headers: headers, body: body, timeoutSeconds: timeoutSeconds)
+        let request = HTTPRequest(method: method, url: url, headers: headers, body: body, timeoutSeconds: timeoutSeconds,
+                                  maxAnswerBytes: maxAnswerBytes)
         switch await transport.send(request) {
         case .failure(let failure):
             return .noAnswer(failure)
@@ -774,6 +788,117 @@ public struct ServerClient: ServerAPI {
             }
             return .ok(value)
         }
+    }
+}
+
+// MARK: - One request over a URLSession
+
+/// The answers with a size limit that are arriving, by task. The session's delegate hands on what it hears of each;
+/// a task without a limit ends in its completion handler and is not known here.
+final class LimitedAnswers: @unchecked Sendable {
+    /// As a data task's completion handler.
+    typealias Done = @Sendable (Data?, URLResponse?, Error?) -> Void
+
+    private struct Answer {
+        let limit: Int
+        let done: Done
+        var response: URLResponse?
+        var body = Data()
+        var isTooLarge = false
+    }
+
+    private let lock = NSLock()
+    private var arriving: [Int: Answer] = [:]
+
+    /// Before the task is resumed.
+    func expect(_ task: Int, limit: Int, done: @escaping Done) { lock.withLock { arriving[task] = Answer(limit: limit, done: done) } }
+
+    /// False when the server announces more than the limit: the task must be cancelled. A missing length says nothing,
+    /// and a false one is found out as the body arrives.
+    func takes(_ response: URLResponse, of task: Int) -> Bool {
+        lock.withLock {
+            guard var answer = arriving[task] else { return true }
+            answer.response = response
+            if response.expectedContentLength > Int64(answer.limit) { answer.isTooLarge = true }
+            arriving[task] = answer
+            return !answer.isTooLarge
+        }
+    }
+
+    /// False when the body would pass the limit with this chunk, which is not kept: the task must be cancelled.
+    func takes(_ chunk: Data, of task: Int) -> Bool {
+        lock.withLock {
+            guard let room = arriving[task].map({ $0.isTooLarge ? -1 : $0.limit - $0.body.count }) else { return true }
+            guard chunk.count <= room else {
+                arriving[task]?.isTooLarge = true
+                arriving[task]?.body = Data()
+                return false
+            }
+            arriving[task]?.body.append(chunk)
+            return true
+        }
+    }
+
+    /// The task has ended, also by the cancel above.
+    func ended(_ task: Int, error: Error?) {
+        guard let answer = lock.withLock({ arriving.removeValue(forKey: task) }) else { return }
+        answer.done(answer.body, answer.response, answer.isTooLarge ? TransportFailure.tooLarge : error)
+    }
+}
+
+/// How `PinnedURLSessionTransport` sends one request: apart from it, so that the Linux tests run it too.
+enum SessionCall {
+    /// `limited`: what the session's delegate hands its tasks' answers to. `takeRefusal`: whether the delegate refused
+    /// a challenge of the task.
+    static func send(_ request: HTTPRequest, over session: URLSession, limited: LimitedAnswers,
+                     takeRefusal: @escaping @Sendable (Int) -> Bool) async -> Result<HTTPResponse, TransportFailure> {
+        guard let urlRequest = request.urlRequest() else { return .failure(.network) }   // not https: not sent
+        let holder = TaskHolder()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<HTTPResponse, TransportFailure>, Never>) in
+                let done: LimitedAnswers.Done = { data, response, error in
+                    let refused = takeRefusal(holder.identifier)
+                    continuation.resume(returning: HTTPResponse.from(data: data, response: response, error: error,
+                                                                     challengeRefused: refused))
+                }
+                guard let limit = request.maxAnswerBytes else {
+                    return holder.start(session.dataTask(with: urlRequest, completionHandler: done))
+                }
+                let task = session.dataTask(with: urlRequest)
+                limited.expect(task.taskIdentifier, limit: limit, done: done)
+                holder.start(task)
+            }
+        } onCancel: {
+            holder.cancel()
+        }
+    }
+}
+
+/// The data task of one `send`, so that a cancelled Swift task cancels it, also before it started.
+private final class TaskHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    var identifier: Int { lock.withLock { task?.taskIdentifier ?? -1 } }
+
+    /// Resumes the task, and cancels it at once when the Swift task was already cancelled (a cancelled
+    /// data task still calls its completion handler, so the continuation is always resumed).
+    func start(_ task: URLSessionDataTask) {
+        let cancelNow: Bool = lock.withLock {
+            self.task = task
+            return cancelled
+        }
+        task.resume()
+        if cancelNow { task.cancel() }
+    }
+
+    func cancel() {
+        let task: URLSessionDataTask? = lock.withLock {
+            cancelled = true
+            return self.task
+        }
+        task?.cancel()
     }
 }
 
@@ -821,50 +946,7 @@ public final class PinnedURLSessionTransport: HTTPTransport, @unchecked Sendable
     deinit { session.invalidateAndCancel() }
 
     public func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
-        guard let urlRequest = request.urlRequest() else { return .failure(.network) }   // not https: not sent
-        let holder = TaskHolder()
-        let delegate = self.delegate
-        let session = self.session
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Result<HTTPResponse, TransportFailure>, Never>) in
-                let task = session.dataTask(with: urlRequest) { data, response, error in
-                    let refused = delegate.takeRefusal(taskIdentifier: holder.identifier)
-                    continuation.resume(returning: HTTPResponse.from(data: data, response: response, error: error,
-                                                                     challengeRefused: refused))
-                }
-                holder.start(task)
-            }
-        } onCancel: {
-            holder.cancel()
-        }
-    }
-}
-
-/// The data task of one `send`, so that a cancelled Swift task cancels it, also before it started.
-private final class TaskHolder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: URLSessionDataTask?
-    private var cancelled = false
-
-    var identifier: Int { lock.withLock { task?.taskIdentifier ?? -1 } }
-
-    /// Resumes the task, and cancels it at once when the Swift task was already cancelled (a cancelled
-    /// data task still calls its completion handler, so the continuation is always resumed).
-    func start(_ task: URLSessionDataTask) {
-        let cancelNow: Bool = lock.withLock {
-            self.task = task
-            return cancelled
-        }
-        task.resume()
-        if cancelNow { task.cancel() }
-    }
-
-    func cancel() {
-        let task: URLSessionDataTask? = lock.withLock {
-            cancelled = true
-            return self.task
-        }
-        task?.cancel()
+        await SessionCall.send(request, over: session, limited: delegate.limited) { [delegate] in delegate.takeRefusal(taskIdentifier: $0) }
     }
 }
 

@@ -23,8 +23,12 @@ final class DashboardSectionsTests: XCTestCase {
 
     static let known = ["verdict", "night", "tiles", "alerts", "week", "tags", "workouts"]
 
-    private func page(_ sections: String) throws -> TodayPage {
-        try XCTUnwrap(TodayPage.parse(Array("{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(sections)]}".utf8)))
+    private static let verdict = "{\"kind\": \"verdict\", \"fallback\": \"v\"}"
+
+    /// The sections as they read in a page, which also has the verdict it needs.
+    private func sections(_ sections: String) throws -> [TodaySection] {
+        let body = "{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(sections), \(Self.verdict)]}"
+        return try XCTUnwrap(TodayPage.parse(Array(body.utf8))).sections.dropLast()
     }
 
     /// A decoded page shows exactly what its JSON says: every section typed, with every item's label and display.
@@ -140,25 +144,25 @@ final class DashboardSectionsTests: XCTestCase {
     }
 
     func testAnUnknownKindIsItsFallbackText() throws {
-        let p = try page("""
+        let p = try sections("""
         {"kind": "hologram", "fallback": "Something new.", "items": [1, 2], "sentence": 4},
         {"kind": "week", "fallback": "A week.", "week_start": "2026-12-04", "week_end": "2026-12-10", "headline": "A week.", "sentences": []}
         """)
-        XCTAssertEqual(p.sections.map(\.kind), ["hologram", "week"])
-        XCTAssertEqual(p.sections[0].fallback, "Something new.")
-        XCTAssertNil(p.sections[0].content)
-        XCTAssertNotNil(p.sections[1].content)
+        XCTAssertEqual(p.map(\.kind), ["hologram", "week"])
+        XCTAssertEqual(p[0].fallback, "Something new.")
+        XCTAssertNil(p[0].content)
+        XCTAssertNotNil(p[1].content)
     }
 
     func testUnknownFieldsAreIgnoredAndUnknownWordsRead() throws {
         let item = "{\"id\": \"x\", \"label\": \"X\", \"display\": \"3 x\", \"value\": 3, \"unit\": \"x\", \"value_kind\": \"spectrum\", \"new\": {\"a\": [1]}}"
         let score = "{\"kind\": \"sleep\", \"label\": \"Sleep\", \"display\": \"80\", \"vs_usual\": \"sideways\", \"new\": null}"
-        let p = try page("""
+        let p = try sections("""
         {"kind": "night", "fallback": "f", "items": [\(item)], "new": 1},
         {"kind": "verdict", "fallback": "f", "sentence": "s", "scores": [\(score)], "new": []}
         """)
-        guard case .night(let night)? = p.sections[0].content, case .verdict(let verdict)? = p.sections[1].content
-        else { return XCTFail("\(p.sections)") }
+        guard case .night(let night)? = p[0].content, case .verdict(let verdict)? = p[1].content
+        else { return XCTFail("\(p)") }
         XCTAssertEqual(night.items.map(\.valueKind), [.number])
         XCTAssertEqual(night.items.map(\.value), [3])
         XCTAssertEqual(verdict.scores.map(\.vsUsual), [.unknown])
@@ -166,14 +170,14 @@ final class DashboardSectionsTests: XCTestCase {
 
     /// A known section the app cannot read does not take the page with it.
     func testASectionThatDoesNotReadIsItsFallbackText() throws {
-        let p = try page("""
+        let p = try sections("""
         {"kind": "tiles", "fallback": "HRV 50 ms", "items": [{"id": "night.average_hrv", "label": 5}]},
         {"kind": "week", "fallback": "A week."}, {"kind": "tags", "fallback": 7}, {"fallback": "no kind"}, "text", null, 3,
         {"kind": "workouts", "fallback": "Workouts: Run", "items": []}
         """)
-        XCTAssertEqual(p.sections.map(\.kind), ["tiles", "week", "tags", "workouts"])
-        XCTAssertEqual(p.sections.map(\.fallback), ["HRV 50 ms", "A week.", "", "Workouts: Run"])
-        XCTAssertEqual(p.sections.map { $0.content == nil }, [true, true, true, false])
+        XCTAssertEqual(p.map(\.kind), ["tiles", "week", "tags", "workouts"])
+        XCTAssertEqual(p.map(\.fallback), ["HRV 50 ms", "A week.", "", "Workouts: Run"])
+        XCTAssertEqual(p.map { $0.content == nil }, [true, true, true, false])
     }
 
     // MARK: Hostile values
@@ -216,9 +220,9 @@ final class DashboardSectionsTests: XCTestCase {
     /// Each section is its fallback text, and the one after it is still read.
     private func fallsBack(_ sections: [String], file: StaticString = #filePath, line: UInt = #line) throws {
         for section in sections {
-            let p = try page(section + ", {\"kind\": \"workouts\", \"fallback\": \"w\", \"items\": []}")
-            XCTAssertEqual(p.sections.map(\.fallback), ["f", "w"], file: file, line: line)
-            XCTAssertEqual(p.sections.map { $0.content == nil }, [true, false], section, file: file, line: line)
+            let p = try self.sections(section + ", {\"kind\": \"workouts\", \"fallback\": \"w\", \"items\": []}")
+            XCTAssertEqual(p.map(\.fallback), ["f", "w"], file: file, line: line)
+            XCTAssertEqual(p.map { $0.content == nil }, [true, false], section, file: file, line: line)
         }
     }
 
@@ -228,7 +232,7 @@ final class DashboardSectionsTests: XCTestCase {
                         Self.tile(value: "-3.5"), Self.night(), Self.night(value: "23.9999", kind: "time_of_day"), Self.night(value: "24"),
                         Self.night(stages: "{\"deep_s\": 1}"), Self.verdict("value", "80"), Self.event("2026-12-09", "2026-12-10"),
                         Self.week("2026-12-04", "2026-12-10")] {
-            XCTAssertNotNil(try page(section).sections.first?.content, section)
+            XCTAssertNotNil(try sections(section).first?.content, section)
         }
     }
 
@@ -240,7 +244,7 @@ final class DashboardSectionsTests: XCTestCase {
         }
         // Not JSON: no page, and no crash.
         for word in ["NaN", "Infinity", "-Infinity"] {
-            XCTAssertNil(TodayPage.parse(Array("{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(Self.tile(value: word))]}".utf8)))
+            XCTAssertNil(TodayPage.parse(Array("{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(Self.tile(value: word)), \(Self.verdict)]}".utf8)))
         }
     }
 
@@ -290,18 +294,21 @@ final class DashboardSectionsTests: XCTestCase {
         }
     }
 
-    func testThePageNeedsOnlyItsContractDayAndSections() throws {
-        let bare = try page("")
-        XCTAssertEqual(bare.sections, [])
+    /// Audit m2: a page also needs its verdict, as text at least.
+    func testThePageNeedsOnlyItsContractDayAndVerdict() throws {
+        func parse(_ text: String) -> TodayPage? { TodayPage.parse(Array(text.utf8)) }
+        let bare = try XCTUnwrap(parse("{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\(Self.verdict)]}"))
+        XCTAssertEqual(bare.sections.map(\.fallback), ["v"])
         XCTAssertNil(bare.prevDay)
         XCTAssertNil(bare.freshness)
-        func parse(_ text: String) -> TodayPage? { TodayPage.parse(Array(text.utf8)) }
-        let odd = parse("{\"contract\": 1, \"day\": \"2026-12-10\", \"prev_day\": \"../x\", \"next_day\": 4, \"freshness\": [], \"sections\": []}")
+        let odd = parse("{\"contract\": 1, \"day\": \"2026-12-10\", \"prev_day\": \"../x\", \"next_day\": 4, \"freshness\": [], \"sections\": [\(Self.verdict)]}")
         XCTAssertNotNil(odd)
         XCTAssertNil(odd?.prevDay, "a day that is not one is not offered")
         XCTAssertNil(odd?.nextDay)
-        for bad in ["{\"contract\": 2, \"day\": \"2026-12-10\", \"sections\": []}", "{\"day\": \"2026-12-10\", \"sections\": []}",
-                    "{\"contract\": 1, \"sections\": []}", "{\"contract\": 1, \"day\": \"2026-12-10\"}", "[]", ""] {
+        for bad in ["{\"contract\": 2, \"day\": \"2026-12-10\", \"sections\": [\(Self.verdict)]}", "{\"day\": \"2026-12-10\", \"sections\": [\(Self.verdict)]}",
+                    "{\"contract\": 1, \"sections\": [\(Self.verdict)]}", "{\"contract\": 1, \"day\": \"2026-12-10\"}", "[]", ""]
+            + ["", "{\"kind\": \"week\", \"fallback\": \"A week.\"}", "{\"kind\": \"verdict\"}", "{\"kind\": \"verdict\", \"fallback\": \"\"}", "{\"fallback\": \"v\"}"]
+            .map({ "{\"contract\": 1, \"day\": \"2026-12-10\", \"sections\": [\($0)]}" }) {
             XCTAssertNil(parse(bad), bad)
         }
     }

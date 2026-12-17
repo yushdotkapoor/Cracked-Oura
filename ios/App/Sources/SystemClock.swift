@@ -24,7 +24,7 @@ public struct SystemClock: RingClock {
     }
 
     /// PKG-7 (S11): `CLOCK_MONOTONIC`, which keeps counting while the phone sleeps and which no clock setting moves, with
-    /// the kernel's id of this boot. Only logged so far; PKG-7 will measure with it, so never a clock that stops in sleep
+    /// the kernel's id of this boot. The dashboard's lock measures with it (LockPolicy), so never a clock that stops in sleep
     /// (`CLOCK_UPTIME_RAW`, `mach_absolute_time`, `systemUptime`). Nil off Apple's systems (the Linux tests).
     public func monotonic() -> MonoReading? {
         #if canImport(Darwin)
