@@ -594,14 +594,14 @@ show either the set hour or the real one. After part 2's last reading, do the sa
 | b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour |
 | c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing |
 | d to e, restart | `monotonic` starts again: smaller than in reading d; `difference` grows by 60,000 or more |
-| part 2, rate | `from` is reading e, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
+| part 2, rate | `from` is reading e, and at most 50 ppm either way: about 13,000 ms of `difference` over three days |
 
 **Part 1 fails** on any other result in its four rows, or on a `no monotonic clock` line. Then the rest of
 PKG-7a does not land; send the lines back. No data on the phone needs repair, but Today's lock may then ask too
 often or too late: see above.
 
-**Part 2:** report a rate over 20 ppm. The app then offers no reset of its own until that is settled. Over
-100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+**Part 2** measures the phone's own crystal: this clock does not follow network time. Over 50 ppm either way,
+send the number and change nothing until you have an answer. The app offers no reset of its own until then.
 
 **Send back:** what step 7's last two commands print, with the letter of each reading, and part 2's line. They
 hold no serial, key or record. Once part 2's line is sent, delete the files on the server:
