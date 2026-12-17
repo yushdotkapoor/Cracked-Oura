@@ -707,17 +707,18 @@ def _dashboard_entry(token: Any, fingerprint_header: Optional[str]) -> Optional[
     return (device_id, entry) if _dashboard_accepts(entry, token, fingerprint_header) else None
 
 
-def verify_dashboard(token: str, fingerprint_header: Optional[str]) -> Optional[str]:
+def verify_dashboard(token: str, fingerprint_header: Optional[str], record_use: bool = True) -> Optional[str]:
     """
     `verify` for a dashboard token (`cod1_`): the device id when the entry has scope "dashboard", is not
     revoked and is bound to the certificate `fingerprint_header` names; None otherwise, also for an entry
-    without a certificate. The first success records `first_used_at`.
+    without a certificate. The first success records `first_used_at`, unless `record_use` is False (a request
+    that will be refused).
     """
     found = _dashboard_entry(token, fingerprint_header)
     if found is None:
         return None
     device_id, entry = found
-    if entry.get("first_used_at") is None:
+    if record_use and entry.get("first_used_at") is None:
         return _record_first_use(device_id, token, fingerprint_header, _dashboard_accepts)
     return device_id
 
