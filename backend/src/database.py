@@ -68,13 +68,15 @@ def init_db():
     """
     Initializes the database schema.
     Creates all tables defined in `models.py` if they do not already exist, then brings an
-    existing database up to date (missing columns and indexes, see migrations.py).
+    existing database up to date (missing columns and indexes, see migrations.py). Raises when a
+    column the server cannot run without is still missing, so the server does not start.
     """
-    from .migrations import run_migrations
+    from .migrations import require_columns, run_migrations
 
     try:
         Base.metadata.create_all(bind=engine)
         run_migrations(engine)
+        require_columns(engine)
         logger.info(f"Database initialized at {DB_PATH}")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
