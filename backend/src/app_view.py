@@ -23,9 +23,13 @@ Contract 1, for the app's decoder:
 - Every item with value_kind "time_of_day" carries hours after local midnight, in [0, 24), and its display
   is format_clock(value). The catalogue's night.bedtime is hours after 18:00: it is converted here (_item),
   and any later endpoint must convert it too.
+- An answer is at most MAX_ANSWER_BYTES. Imported text (tag and workout names, and the sentences insights builds
+  from them) is cut to MAX_LABEL or MAX_SENTENCE, ending in "…". If the answer is still over, a section of
+  TEXT_SECTIONS is sent as {"kind", "fallback"} only, which the app shows as that one line of text.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import date, datetime, timedelta
@@ -41,6 +45,12 @@ SPARK_DAYS = 30
 MAX_POINTS = 400   # per series; /today's only series are the 30-day sparklines
 MAX_ITEMS = 20     # anomalies, tags and workouts in one list
 ALERTS = 5         # the "stood out" anomalies shown
+MAX_LABEL = 80     # bytes of one imported name as sent (_json_bytes)
+MAX_SENTENCE = 480  # the same, of one sentence that repeats imported names
+# The size target of docs/dev/app-today-timing.md, about three times a full day's answer; the app refuses 512 KiB.
+MAX_ANSWER_BYTES = 40 * 1024
+# The sections whose size depends on imported text. The others hold numbers and fixed words: they always fit.
+TEXT_SECTIONS = ("alerts", "week", "tags", "workouts")
 
 TODAY_TILES = (
     "night.average_hrv",
@@ -327,6 +337,35 @@ def measured_sentence(items: List[Dict[str, str]]) -> Optional[str]:
 
 # --- the Today screen -------------------------------------------------------------------------------
 
+def _json_bytes(value: Any) -> int:
+    """The size of `value` as JSONResponse sends it: UTF-8, with quotes and control characters escaped."""
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _clip(s: Optional[str], limit: int) -> Optional[str]:
+    """`s`, or as much of its start as takes `limit` bytes in the answer, then "…"."""
+    if s is None or _json_bytes(s[:limit + 1]) - 2 <= limit:  # every character takes a byte or more
+        return s
+    size = end = 0
+    while (size := size + _json_bytes(s[end]) - 2) <= limit:
+        end += 1
+    return s[:end] + "…"
+
+
+def _within_limit(page: dict) -> dict:
+    """`page`, with its largest TEXT_SECTIONS reduced to a line of text until it is at most MAX_ANSWER_BYTES."""
+    sections = list(page["sections"])
+    page = {**page, "sections": sections}
+    while _json_bytes(page) > MAX_ANSWER_BYTES:
+        whole = [i for i, s in enumerate(sections) if s["kind"] in TEXT_SECTIONS and len(s) > 2]
+        if not whole:
+            break
+        i = max(whole, key=lambda i: _json_bytes(sections[i]))
+        kind = sections[i]["kind"]
+        sections[i] = {"kind": kind, "fallback": f"{kind.capitalize()}: too much text to show for this day."}
+    return page
+
+
 def value_kind(mid: str) -> str:
     """The axis a value is drawn on: duration, time_of_day or number."""
     kind = CATALOG[mid].kind
@@ -458,7 +497,7 @@ def _alerts(day: date) -> Optional[dict]:
     items = []
     for a in stood_out:
         info = _info(a["id"])
-        reasons = [f"after {t}" for t in a["tags"]] + \
+        reasons = [f"after {_clip(t, MAX_LABEL)}" for t in a["tags"]] + \
             ([EVENT_TITLES.get(a["event"], a["event"]).lower()] if a["event"] else [])
         items.append({**_item(a["id"], CATALOG[a["id"]].label.replace(" (contributor)", ""), a["value"]),
                       "baseline": a["baseline"],
@@ -468,7 +507,8 @@ def _alerts(day: date) -> Optional[dict]:
     ev = None
     if event is not None:
         ev = {"kind": event["kind"], "title": EVENT_TITLES.get(event["kind"], EVENT_TITLES["poor_recovery"]),
-              "start": event["start"], "end": event["end"], "days": event["days"], "summary": event["summary"],
+              "start": event["start"], "end": event["end"], "days": event["days"],
+              "summary": _clip(event["summary"], MAX_SENTENCE),
               "note": EVENT_NOTES.get(event["kind"])}
     lines = [f"{i['label']} {i['display']}" + (f" ({i['usual']})" if i["usual"] else "") for i in items]
     parts = ([f"{ev['title']}: {ev['summary']}"] if ev else []) + \
@@ -478,22 +518,23 @@ def _alerts(day: date) -> Optional[dict]:
 
 def _week(day: date) -> dict:
     summary = insights.weekly_summary(day.isoformat())
-    return {"kind": "week", "fallback": summary["headline"], "week_start": summary["week_start"],
-            "week_end": summary["week_end"], "headline": summary["headline"],
-            "sentences": summary["sentences"][:2]}
+    headline = _clip(summary["headline"], MAX_SENTENCE)
+    return {"kind": "week", "fallback": headline, "week_start": summary["week_start"],
+            "week_end": summary["week_end"], "headline": headline,
+            "sentences": [_clip(s, MAX_SENTENCE) for s in summary["sentences"][:2]]}
 
 
 def _tag(t: dict) -> dict:
-    return {"label": t["label"], "code": t["code"], "time": clock_from_local(t["start_time"])}
+    return {"label": _clip(t["label"], MAX_LABEL), "code": _clip(t["code"], MAX_LABEL),
+            "time": clock_from_local(t["start_time"])}
 
 
 def _tags(detail: dict) -> Optional[dict]:
-    night, day = detail["night_tags"][:MAX_ITEMS], detail["tags"][:MAX_ITEMS]
+    night, day = ([_tag(t) for t in detail[key][:MAX_ITEMS]] for key in ("night_tags", "tags"))
     if not night and not day:
         return None
-    labels = [t["label"] for t in night + day]
-    return {"kind": "tags", "fallback": "Tags: " + ", ".join(labels), "night_tags": [_tag(t) for t in night],
-            "tags": [_tag(t) for t in day]}
+    return {"kind": "tags", "fallback": "Tags: " + ", ".join(t["label"] for t in night + day), "night_tags": night,
+            "tags": day}
 
 
 def _title(s: str) -> str:
@@ -513,13 +554,14 @@ def _workouts(detail: dict) -> Optional[dict]:
     items = []
     for w in detail["workouts"][:MAX_ITEMS]:
         minutes = _minutes(w["start_time"], w["end_time"])
+        activity, intensity = _clip(w["activity"], MAX_LABEL), _clip(w["intensity"], MAX_LABEL)
         details = [
-            _title(w["intensity"]) if w["intensity"] else None,
+            _title(intensity) if intensity else None,
             format_hm(minutes) if minutes else None,
             f"{format_number(w['calories'])} kcal" if w["calories"] is not None else None,
             f"{format_number(w['distance'] / 1000, 1)} km" if w["distance"] else None,
         ]
-        items.append({"label": _title(w["activity"] or "Workout"), "intensity": w["intensity"],
+        items.append({"label": _title(activity or "Workout"), "intensity": intensity,
                       "start_time": w["start_time"], "end_time": w["end_time"],
                       "time": clock_from_local(w["start_time"]),
                       "minutes": round(minutes, 1) if minutes else None, "calories": w["calories"],
@@ -560,11 +602,11 @@ def today(day: str, ring: Optional[dict]) -> dict:
     last_day = rng["last"] if rng else detail["day"]
     sections = [_verdict(detail, base), _night(detail), _tiles(detail, base, d), _alerts(d), _week(d),
                 _tags(detail), _workouts(detail)]
-    return {
+    return _within_limit({
         "contract": CONTRACT,
         "day": detail["day"],
         "prev_day": detail["prev_day"],
         "next_day": detail["next_day"],
         "freshness": _freshness(ring, last_day),
         "sections": [s for s in sections if s is not None],
-    }
+    })

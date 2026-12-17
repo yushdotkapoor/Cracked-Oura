@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -618,6 +619,124 @@ def test_tags_and_workouts_are_capped_at_twenty():
     assert len(workouts["items"]) == 20
     assert app_view._tags({"night_tags": [], "tags": []}) is None
     assert app_view._workouts({"workouts": []}) is None
+
+
+# --- imported text is bounded, and so is the whole answer --------------------------------------------
+
+LONG_TEXTS = {"ascii": "x" * 300_000, "utf8": "\U0001F3C3" * 100_000, "escaped": "\x01\"\\" * 100_000}
+
+
+def _json_size(value):
+    """The bytes JSONResponse sends for `value`."""
+    return len(JSONResponse(value).body)
+
+
+def _strings(value):
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return [value] if isinstance(value, str) else []
+
+
+@pytest.mark.parametrize("long", list(LONG_TEXTS))
+def test_long_imported_text_never_takes_the_answer_over_its_limit(owner, ring_env, tmp_path, monkeypatch, long):
+    """A full day (every section, 20 workouts and 40 tags) where each imported text is far too long."""
+    from backend.src.database import engine
+
+    try:
+        _seed_test_database(tmp_path)
+        with engine.begin() as conn:
+            for i in range(25):
+                at = {"w": f"w-long-{i}", "day": ALL_KINDS_DAY, "t": f"{ALL_KINDS_DAY} 12:{i:02d}:00.000000",
+                      "night": f"2026-08-08 20:{i:02d}:00.000000", "s": f"{i}{LONG_TEXTS[long]}"}
+                conn.execute(text("INSERT INTO workout (id, day, start_time, end_time, activity, intensity, calories) "
+                                  "VALUES (:w, :day, :t, NULL, :s, :s, 100)"), at)
+                for key in ("t", "night"):
+                    conn.execute(text("INSERT INTO tag (id, start_time, tag_type_code) VALUES (:id, :at, :s)"),
+                                 {"id": f"{key}-long-{i}", "at": at[key], "s": at["s"]})
+        insights.invalidate_cache()
+        res = owner.get(f"{FACADE}?day={ALL_KINDS_DAY}")
+        assert res.status_code == 200
+        assert len(res.content) <= app_view.MAX_ANSWER_BYTES == MAX_BYTES
+        body = res.json()
+        validate(body)  # the fields' own limits are enough here: no section lost its items
+        assert [s["kind"] for s in body["sections"]] == ORDER
+        assert len(_section(body, "tags")["tags"]) == 20 and len(_section(body, "workouts")["items"]) == 20
+        assert _section(body, "workouts")["items"][0]["label"].endswith("\u2026")
+
+        # The limit of the whole answer holds by itself too, if a text ever gets past the fields' limits.
+        monkeypatch.setattr(app_view, "MAX_LABEL", 10_000_000)
+        res = owner.get(f"{FACADE}?day={ALL_KINDS_DAY}")
+        assert res.status_code == 200 and len(res.content) <= MAX_BYTES
+        sections = res.json()["sections"]
+        assert [s["kind"] for s in sections] == ORDER
+        assert sections[-1] == {"kind": "workouts", "fallback": "Workouts: too much text to show for this day."}
+    finally:
+        _empty_data_tables()
+        insights.invalidate_cache()
+
+
+@pytest.mark.parametrize("long", list(LONG_TEXTS))
+def test_clip_bounds_the_encoded_bytes_and_leaves_what_fits(long):
+    clipped = app_view._clip(LONG_TEXTS[long], 80)
+    assert clipped.endswith("\u2026") and 80 - 8 < _json_size(clipped) - 2 <= 80 + 3
+    assert LONG_TEXTS[long].startswith(clipped[:-1])
+    for fits in ("", "Alcohol", "x" * 80, "\U0001F3C3" * 20, '"' * 40, None):
+        assert app_view._clip(fits, 80) == fits
+    assert app_view._clip("x" * 81, 80) == "x" * 80 + "\u2026"
+
+
+@pytest.mark.parametrize("long", list(LONG_TEXTS))
+def test_text_passed_through_from_insights_is_bounded(monkeypatch, long):
+    """Tag labels come back inside an anomaly's reasons, an event's summary and the week's sentences."""
+    s, d = LONG_TEXTS[long], DAY.isoformat()
+    event = {"kind": "great_recovery", "start": d, "end": d, "days": 1, "metrics": [], "summary": s}
+    found = [{**_anomaly(z), "tags": [s] * 25} for z in range(1, 8)]
+    monkeypatch.setattr(insights, "anomalies", lambda start, end: {"anomalies": found, "events": [event]})
+    monkeypatch.setattr(insights, "weekly_summary", lambda day: {
+        "week_start": d, "week_end": d, "headline": s, "sentences": [s] * 5})
+    alerts, week = app_view._alerts(DAY), app_view._week(DAY)
+    for text_sent in _strings(alerts) + _strings(week):
+        assert _json_size(text_sent) < 1_200
+    assert _json_size(alerts) < 16_000 and _json_size(week) < 2_500
+    assert len(alerts["items"]) == 5 and len(alerts["items"][0]["reasons"]) == 20
+
+
+def test_an_answer_still_over_the_limit_keeps_every_section_as_a_line_of_text():
+    """The phone shows a known kind without its fields as its fallback text (ios DashboardSectionsTests)."""
+    def big(kind, size):
+        return {"kind": kind, "fallback": "f", "items": ["x" * size]}
+
+    small = [{"kind": kind, "fallback": "f", "items": []} for kind in ("verdict", "night", "tiles")]
+    page = {"contract": 1, "sections": small + [big("alerts", 9_000), big("week", 10), big("tags", 30_000),
+                                                big("workouts", 15_000)]}
+    out = app_view._within_limit(page)
+    assert _json_size(out) <= MAX_BYTES and [s["kind"] for s in out["sections"]] == ORDER
+    # The largest goes first, and nothing more than is needed.
+    assert out["sections"][5] == {"kind": "tags", "fallback": "Tags: too much text to show for this day."}
+    assert out["sections"][:5] == page["sections"][:5] and out["sections"][6] == page["sections"][6]
+    # At the limit exactly nothing is replaced, one byte over it something is.
+    for over in (0, 1):
+        page = {"contract": 1, "sections": small + [big("workouts", 0)]}
+        page["sections"][3]["items"] = ["x" * (MAX_BYTES - _json_size(page) + over)]
+        assert _json_size(page) == MAX_BYTES + over
+        assert (app_view._within_limit(page) == page) is (over == 0)
+
+
+def test_the_sections_no_imported_text_reaches_always_fit():
+    """Every number as long as JSON writes one: what _within_limit never replaces is under the limit by itself."""
+    long = -1.2345678901234567e-300
+    spark = {"start": "2026-12-10", "end": "2026-12-10", "v": [long] * 30, "low": [long] * 30, "high": [long] * 30}
+    tile = {**{key: long for key in TILE_KEYS}, "sentence": "x" * 200, "spark": spark}
+    item = {key: "x" * 40 for key in ITEM_KEYS}
+    score = {key: "x" * 30 for key in SCORE_KEYS}
+    page = {"contract": 1, "day": "2026-12-10", "prev_day": "2026-12-10", "next_day": "2026-12-10",
+            "freshness": {key: "x" * 40 for key in FRESHNESS_KEYS}, "sections": [
+                {"kind": "verdict", "fallback": "x" * 300, "sentence": "x" * 300, "scores": [score] * 3},
+                {"kind": "night", "fallback": "x" * 200, "items": [item] * 7},
+                {"kind": "tiles", "fallback": "x" * 400, "items": [tile] * 10}]}
+    assert _json_size(page) < MAX_BYTES
 
 
 def _detail(sleep=None, readiness=None, activity=None):
