@@ -1119,6 +1119,34 @@ After exit 3, and after any run cut off from the restart on (a closed terminal, 
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
+**Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
+store the time before its last reset. Run it first without `--write`. Only use it if the ring's first
+upload reached this server soon after its reset, and not after restoring an archive from before that
+upload.
+
+`--reset-at` is your own note of when you last reset the ring: the local time, then your UTC offset on that
+day. For example, 9:30 in the evening in Pacific winter time is `--reset-at 2027-01-15T21:30:00-08:00` (in
+summer time, `-07:00`). With the offset, a note in local time is safe: the command turns it into UTC itself,
+and refuses a time without one. It also refuses a time that is clearly too late: more than 10 minutes after
+the ring's first record. If you are not sure, give the earliest time it can have been.
+
+```sh
+cd ~/Oura
+RESET='<your note of the reset>'
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET"
+```
+
+It writes nothing. It prints your reset in UTC, the batch it used and the clean time it would store. Compare
+the printed time with your own note of the reset: the reset must be the one you noted, and the clean time
+must be at least an hour **before** it. If it is not, or the command refuses, stop and tell us. Otherwise
+store it, in the same terminal:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET" --write
+```
+
+The command cannot change a stored time. Do not add `--at-ms` unless asked.
+
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
 then start the service. Never start it before the restore: that would run the deployed commit on the
