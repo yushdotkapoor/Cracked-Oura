@@ -21,6 +21,8 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     var unreadable = false, failsToAdd = false, failsToDelete = false
     /// Runs after a search that found nothing, before its answer is out.
     var onNotFound: (() -> Void)?
+    /// Runs after a read, before its answer is out.
+    var onRead: (() -> Void)?
 
     var items: [String: [UInt8]] {
         get { lock.withLock { _items } }
@@ -40,6 +42,7 @@ final class FakeProtectedKeychain: ProtectedKeychain, @unchecked Sendable {
     func read(service: String, account: String, proof: OwnerProof) throws -> [UInt8]? {
         XCTAssertEqual(service, "dashboard-token")
         XCTAssertTrue(proof is FakeOwnerProof)
+        defer { onRead?() }
         return lock.withLock {
             _reads += 1
             return _items[account]
@@ -190,6 +193,27 @@ final class DashboardTokensTests: XCTestCase {
         XCTAssertEqual(tokens.keychain.items, [:])
         XCTAssertThrowsError(try tokens.store(testDashboardToken, for: testConnection) { false })
         XCTAssertEqual(tokens.keychain.items, [:])
+    }
+
+    /// Audit m1: looking whether there is a token deletes nothing, and a read deletes only what it has read: a token kept
+    /// meanwhile stays.
+    func testOnlyWhatWasReadIsDeleted() async throws {
+        let tokens = OwnedTokens(testDashboardToken)
+        XCTAssertFalse(try tokens.hasToken(for: Self.others[0].1))
+        XCTAssertEqual(tokens.kept, [testDashboardToken])
+        tokens.keychain.items = [tokens.store.account(of: testConnection): [1]]
+        let saved = ResultFlag()
+        tokens.keychain.onRead = {
+            Thread.detachNewThread {
+                try? tokens.store(testDashboardToken, for: testConnection)
+                saved.set()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let read = try await tokens.read(for: testConnection)
+        XCTAssertNil(read)
+        await waitUntil("the save") { saved.isSet }
+        XCTAssertEqual(tokens.kept, [testDashboardToken])
     }
 
     /// When it cannot be deleted it is still not given out.

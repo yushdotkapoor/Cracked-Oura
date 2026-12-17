@@ -78,12 +78,12 @@ public enum DashboardGrant: Sendable {
 }
 
 /// Where the dashboard token is kept, together with the connection it was issued over: it is given out for that one
-/// only, and a token of any other is deleted. On the phone it is a Keychain item only Face ID or the passcode opens
-/// (KeychainDashboardTokens); in the scripted fakes, memory.
+/// only, and a token of any other is deleted. What adds or deletes runs one at a time. On the phone it is a Keychain
+/// item only Face ID or the passcode opens (KeychainDashboardTokens); in the scripted fakes, memory.
 public protocol DashboardTokenStore: Sendable {
     /// Whether this phone can keep a token: a passcode is set.
     func canStore() -> Bool
-    /// Whether a token is kept for this connection; one of another is deleted. Never asks the owner.
+    /// Whether a token is kept for this connection. Never asks the owner, and changes nothing.
     func hasToken(for connection: DashboardConnection) throws -> Bool
     /// The token, once the owner has passed Face ID or typed the passcode; nil when none is kept for this connection.
     /// Throws when the owner was refused or cancelled.

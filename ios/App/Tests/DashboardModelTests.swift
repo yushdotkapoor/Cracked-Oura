@@ -306,6 +306,8 @@ final class DashboardModelTests: XCTestCase {
             await w.model.unlock()
             XCTAssertEqual(w.tokens.asked, 1, what)
             XCTAssertEqual(w.transport.requests.count, 1, what)
+            XCTAssertEqual(w.tokens.kept, [testDashboardToken], "\(what): looking deletes nothing")
+            try w.model.bundleChanged()   // as the importer does
             XCTAssertEqual(w.tokens.kept, [], what)
             XCTAssertEqual(w.model.state, .noAccess(device: bundle.name), what)
         }

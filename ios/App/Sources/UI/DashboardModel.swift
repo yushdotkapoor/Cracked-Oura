@@ -170,7 +170,8 @@ public final class DashboardModel: @unchecked Sendable {
     private var selected = SelectedDay()
     private var kept: [DashboardDay: DashboardState.Kept] = [:]
     private var shown = DashboardState.locked
-    /// Counts the calls, the locks and the moves to the background; what started under an older one is dropped.
+    /// Counts the calls, the locks, the moves to the background and the answers to a code; what started under an older one
+    /// is dropped.
     private var epoch = 0
     private var call: Task<DashboardAnswer, Never>?
     private var unlocking = false
@@ -243,8 +244,7 @@ public final class DashboardModel: @unchecked Sendable {
 
     /// With no token in memory: what is missing, in the order the owner sets it up.
     private func showAccess() {
-        // Not while a code is out: a search from before its token is kept would delete the token just kept.
-        guard lock.withLock({ shown != .asking }) else { return }
+        let began = lock.withLock { epoch }
         var state = DashboardState.locked   // also when the Keychain cannot tell now
         do {
             if let connection = try server.connection() {
@@ -256,7 +256,7 @@ public final class DashboardModel: @unchecked Sendable {
             }
         } catch {}
         lock.withLock {
-            guard open == nil, shown != .asking else { return }
+            guard open == nil, shown != .asking, epoch == began else { return }
             if shown.isGettingAccess, state != .noServer, state != .noPasscode { return }
             shown = state
         }
@@ -446,7 +446,10 @@ public final class DashboardModel: @unchecked Sendable {
         case .noServer: next = .noServer
         case .failed(let failure): next = .accessFailed(failure)
         }
-        lock.withLock { shown = next }
+        lock.withLock {
+            shown = next
+            epoch += 1   // a search from before the token was kept says nothing
+        }
         if next == .locked { showAccess() } else { notify() }
     }
 

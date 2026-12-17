@@ -243,6 +243,22 @@ final class DashboardAccessTests: XCTestCase {
         XCTAssertEqual(model.state, .locked)
     }
 
+    /// Audit m1: the search began before the code was sent, and its answer comes after the token is kept: the token stays,
+    /// and the old answer is not shown.
+    func testASearchThatEndsAfterTheTokenIsKeptChangesNothing() async throws {
+        let w = try await World.entering()
+        let model = w.model, transport = w.transport
+        w.tokens.keychain.onNotFound = {
+            transport.then(json(200, Self.granted))
+            Task { await model.submit("ABCD-EFGH") }
+            Self.wait { model.state == .locked }
+        }
+        await model.refresh()
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(w.tokens.kept, [testDashboardToken])
+        XCTAssertEqual(model.state, .locked)
+    }
+
     /// The search began before the code was sent: what it finds missing does not end the asking.
     func testASearchFromBeforeTheCodeDoesNotEndTheAsking() async throws {
         let w = try await World.entering()
@@ -318,8 +334,7 @@ final class DashboardAccessTests: XCTestCase {
         w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
         await w.model.refresh()
         XCTAssertEqual(w.model.state, .noAccess(device: testDevice), "another name's token is not this phone's")
-        XCTAssertEqual(w.tokens.keychain.items, [:], "and is deleted")
-        w.tokens.keychain.items = ["old-phone": [1, 2, 3]]
+        XCTAssertEqual(w.tokens.keychain.items.count, 1, "looking deletes nothing")
         w.model.getAccess()
         await w.submit(json(200, Self.granted))
         XCTAssertEqual(Array(w.tokens.keychain.items.keys), [w.tokens.store.account(of: testConnection)])

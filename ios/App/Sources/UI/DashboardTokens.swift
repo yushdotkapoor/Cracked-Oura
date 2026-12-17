@@ -34,22 +34,22 @@ public struct KeychainDashboardTokens: DashboardTokenStore {
     public func canStore() -> Bool { owner.passcodeIsSet() }
 
     public func hasToken(for connection: DashboardConnection) throws -> Bool {
-        if try keychain.contains(service: Self.service, account: account(of: connection)) { return true }
-        try keychain.deleteAll(service: Self.service)
-        return false
+        try keychain.contains(service: Self.service, account: account(of: connection))
     }
 
     /// The connection is also sealed with the token: compared once more when the owner has passed.
     public func read(for connection: DashboardConnection) async throws -> DashboardToken? {
         guard case .passed(let proof) = await owner.ask(Self.reason) else { throw OwnerRefused() }
-        guard let data = try keychain.read(service: Self.service, account: account(of: connection), proof: proof) else { return nil }
-        let binding = binding(to: connection)
-        guard data.starts(with: binding), let token = DashboardToken(String(decoding: data.dropFirst(binding.count), as: UTF8.self))
-        else {
-            try keychain.deleteAll(service: Self.service)
-            return nil
+        return try changing.withLock {
+            guard let data = try keychain.read(service: Self.service, account: account(of: connection), proof: proof) else { return nil }
+            let binding = binding(to: connection)
+            guard data.starts(with: binding), let token = DashboardToken(String(decoding: data.dropFirst(binding.count), as: UTF8.self))
+            else {
+                try keychain.deleteAll(service: Self.service)
+                return nil
+            }
+            return token
         }
-        return token
     }
 
     public func store(_ token: DashboardToken, for connection: DashboardConnection, while isInForce: () -> Bool) throws {
