@@ -1123,16 +1123,21 @@ store the time before its last reset. Run it first without `--write`. Only use i
 upload reached this server soon after its reset, and not after restoring an archive from before that
 upload.
 
+`RESET` is your own note of when you last reset the ring, with your UTC offset on that day, for example
+`2027-01-15T21:30:00+01:00`. If you are not sure, give the earliest time it can have been.
+
 ```sh
 cd ~/Oura
-backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL>
+RESET='<your note of the reset>'
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET"
 ```
 
-It prints a time (in UTC) and the batch it came from, and writes nothing. Compare the printed time with
-your own note of the reset: it must be **before** it. If it is not, stop and tell us. If it is, store it:
+It writes nothing. It prints your reset in UTC, the batch it used and the clean time it would store, which
+is at least an hour before your reset. If it refuses, or a printed time is not what you expect, stop and
+tell us. Otherwise store it, in the same terminal:
 
 ```sh
-backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --write
+backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --reset-at "$RESET" --write
 ```
 
 The command cannot change a stored time. Do not add `--at-ms` unless asked.

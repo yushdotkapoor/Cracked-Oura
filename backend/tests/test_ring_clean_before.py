@@ -6,6 +6,7 @@ Every time, counter and record is invented.
 """
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine
@@ -311,7 +312,19 @@ OWN = OWN_S * 1000 - ZERO  # the counter at that session's own clock record
 BOUND = RESET + 99_000 - HOUR
 YEAR_2020 = 1_577_836_800_000
 TYPED = ("--at-ms", str(YEAR_2020))
-MODES = [(), ("--write",), TYPED, (*TYPED, "--write")]
+
+
+def noted(at_ms, hours=-8):
+    """--reset-at with this instant, written in the zone `hours` from UTC."""
+    at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=at_ms)
+    return ("--reset-at", at.astimezone(timezone(timedelta(hours=hours))).isoformat())
+
+
+# The reset noted at the first record itself, so the first upload's own bound is what counts.
+NOTE = noted(BOUND + HOUR)
+WRITE = (*NOTE, "--write")
+MODES = [(), NOTE, WRITE, TYPED, (*TYPED, *WRITE)]
+MODE_IDS = ["print", "print noted", "write", "typed", "typed write"]
 NO_OWN = (
     "the ring's first upload holds no clock record of its own (it took more than one read, or the ring did not log "
     "that session's clock), so the time of its first record after the reset is not known"
@@ -324,7 +337,7 @@ def clock_rec(ring_ms, unix_s):
     )
 
 
-def upload(records, clock_s=OWN_S, **header_args):
+def upload(records, clock_s=OWN_S, received=NOW, **header_args):
     """One stored batch whose session set the ring's clock to `clock_s` (None: it did not)."""
     header = make_header(**header_args)
     if clock_s is not None:
@@ -333,7 +346,11 @@ def upload(records, clock_s=OWN_S, **header_args):
         header["clock_set"] = {"unix_s": clock_s, "tz_byte": 0, "at_ms": at_ms}
     with tx() as conn:
         store.ingest(
-            conn, DEVICE, "s" * 64, wire.parse_batch(make_body(header, records)), NOW
+            conn,
+            DEVICE,
+            "s" * 64,
+            wire.parse_batch(make_body(header, records)),
+            received,
         )
 
 
@@ -393,7 +410,7 @@ def test_set_clean_before_works_the_time_out_from_the_first_upload(
 
     others = "SELECT cutover_utc_ms, cutover_at, registered_at_ms, created_at_ms FROM ring_device"
     kept = one(others)
-    r = set_clean(capsys, monkeypatch, "--write")
+    r = set_clean(capsys, monkeypatch, *WRITE)
     assert r.code == 0 and r.err == "" and stored() == BOUND
     assert f"now set to {BOUND} (2027-01-06 10:01:39 UTC)" in r.out
     assert assumption in r.out and "Nothing was written" not in r.out
@@ -405,22 +422,22 @@ def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(
 ):
     first_upload()
     late = "is later than an hour before the ring's first record after its reset"
-    for write in ((), ("--write",)):
+    for write in ((), WRITE):
         for n in (BOUND + 1, RESET + 2 * HOUR):
             refused(capsys, monkeypatch, f"{n} {late}", "--at-ms", str(n), *write)
     for n in (BOUND, BOUND - DAY):
         before = snapshot()
         shown = set_clean(capsys, monkeypatch, "--at-ms", str(n))
         assert shown.code == 0 and "Nothing was written." in shown.out
-        assert str(n) in shown.out and str(BOUND) in shown.out
+        assert str(BOUND) in shown.out
         assert snapshot() == before
-        r = set_clean(capsys, monkeypatch, "--at-ms", str(n), "--write")
+        r = set_clean(capsys, monkeypatch, "--at-ms", str(n), *WRITE)
         assert r.code == 0 and stored() == n and f"now set to {n} (" in r.out
         with tx() as conn:
             conn.execute("UPDATE ring_device SET clean_before_ms = NULL")
 
 
-@pytest.mark.parametrize("write", [(), ("--write",)], ids=["print", "write"])
+@pytest.mark.parametrize("write", [(), WRITE], ids=["print", "write"])
 def test_at_ms_refuses_a_time_before_2020_as_seconds(env, capsys, monkeypatch, write):
     first_upload()
     for n in (YEAR_2020 - 1, BOUND // 1000, 0, -1):
@@ -437,7 +454,7 @@ def test_of_several_own_clock_records_the_latest_counter_gives_the_bound(
     register()
     own = [clock_rec(OWN, OWN_S), clock_rec(OWN + 900, OWN_S)][::order]
     upload([rec(FIRST), *own])
-    assert set_clean(capsys, monkeypatch, "--write").code == 0
+    assert set_clean(capsys, monkeypatch, *WRITE).code == 0
     assert stored() == BOUND - 900
 
 
@@ -451,18 +468,18 @@ def test_set_clean_before_reads_and_writes_only_the_named_ring(
         store.end_ownership(conn, OTHER, CREATED + 2 * HOUR, NOW, force=False)
     register(now=CREATED + 3 * HOUR)
     upload([rec(FIRST), clock_rec(OWN, OWN_S)])
-    assert set_clean(capsys, monkeypatch, "--write").code == 0
+    assert set_clean(capsys, monkeypatch, *WRITE).code == 0
     assert clean_times() == {OTHER: None, SERIAL: BOUND}
 
 
-@pytest.mark.parametrize("argv", MODES, ids=" ".join)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
 def test_set_clean_before_never_moves_a_stored_time(env, capsys, monkeypatch, argv):
     first_upload()
     offer(0, NOW)  # zero is a time too
     refused(capsys, monkeypatch, "it already has one, 0 (", *argv)
 
 
-@pytest.mark.parametrize("argv", MODES, ids=" ".join)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
 def test_set_clean_before_refuses_a_first_upload_that_does_not_show_the_reset(
     env, capsys, monkeypatch, argv
 ):
@@ -471,7 +488,7 @@ def test_set_clean_before_refuses_a_first_upload_that_does_not_show_the_reset(
     refused(capsys, monkeypatch, "the ring has uploaded nothing yet", *argv)
 
 
-@pytest.mark.parametrize("argv", MODES, ids=" ".join)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
 def test_set_clean_before_refuses_a_first_upload_not_read_from_the_start(
     env, capsys, monkeypatch, argv
 ):
@@ -485,7 +502,7 @@ def test_set_clean_before_refuses_a_first_upload_not_read_from_the_start(
     )
 
 
-@pytest.mark.parametrize("argv", MODES, ids=" ".join)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
 def test_set_clean_before_refuses_a_split_first_fetch_whose_second_part_arrived_first(
     env, capsys, monkeypatch, argv
 ):
@@ -500,7 +517,7 @@ def test_set_clean_before_refuses_a_split_first_fetch_whose_second_part_arrived_
     refused(capsys, monkeypatch, text, *argv)
 
 
-@pytest.mark.parametrize("argv", MODES, ids=" ".join)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
 @pytest.mark.parametrize(
     "case",
     ["two reads", "clock not set", "only damaged", "no records", "nonsense clock"],
@@ -529,3 +546,107 @@ def test_set_clean_before_refuses_a_first_upload_without_its_own_clock_record(
     else:  # the bound would lie before 1970
         upload([rec(FIRST), clock_rec(OWN, 1)], clock_s=1)
     refused(capsys, monkeypatch, NO_OWN, *argv)
+
+
+# --- --reset-at: the owner's note of the reset caps the clean time (z7i) ------------------------------
+
+
+def test_write_needs_the_owners_note_of_the_reset(env, capsys, monkeypatch):
+    first_upload()
+    for argv in (("--write",), (*TYPED, "--write")):
+        refused(capsys, monkeypatch, "--write needs --reset-at", *argv)
+    for write in ((), ("--write",)):
+        for text, says in (
+            ("2027-01-06T11:00:00", "has no UTC offset"),
+            ("yesterday", "is not an ISO 8601 time"),
+            ("2019-12-31T23:59:59Z", "is before 2020: check its year"),
+            ("0001-01-01T00:00:00Z", "is before 2020: check its year"),
+        ):
+            refused(capsys, monkeypatch, says, "--reset-at", text, *write)
+    assert set_clean(capsys, monkeypatch).code == 0 and stored() is None
+
+
+def test_the_earlier_of_the_note_and_the_first_upload_counts(env, capsys, monkeypatch):
+    first_upload()
+    before = snapshot()
+    shown = set_clean(capsys, monkeypatch, *noted(RESET))
+    cap = RESET - HOUR
+    assert shown.code == 0 and "Nothing was written." in shown.out
+    assert f"would be {cap} (2027-01-06 10:00:00 UTC)" in shown.out
+    assert f"is {BOUND} (2027-01-06 10:01:39 UTC)" in shown.out
+    assert "the reset you gave (2027-01-06 11:00:00 UTC)" in shown.out
+    assert snapshot() == before
+
+    late = "is later than an hour before the reset you gave"
+    for write in ((), ("--write",)):
+        argv = ("--at-ms", str(cap + 1), *noted(RESET), *write)
+        refused(capsys, monkeypatch, f"{cap + 1} {late} ({cap})", *argv)
+    argv = ("--at-ms", str(cap), *noted(RESET), "--write")
+    assert set_clean(capsys, monkeypatch, *argv).code == 0 and stored() == cap
+
+
+@pytest.mark.parametrize("write", [(), ("--write",)], ids=["print", "write"])
+def test_a_note_more_than_10_min_after_the_first_record_is_refused(
+    env, capsys, monkeypatch, write
+):
+    first_upload()
+    latest = RESET + 99_000 + 600_000
+    text = "the ring's first upload holds records from before the reset you gave"
+    for late in (latest + 1, RESET + 3 * HOUR):  # 3 h: the note in the wrong zone
+        refused(capsys, monkeypatch, text, *noted(late), *write)
+    assert set_clean(capsys, monkeypatch, *noted(latest), *write).code == 0
+    assert stored() == (BOUND if write else None)
+
+
+FAST = "the phone's clock was more than 5 minutes ahead of this server's in the ring's first upload"
+
+
+@pytest.mark.parametrize(
+    "received, kept",
+    [
+        (OWN_S * 1000 - SKEW, True),
+        (OWN_S * 1000 - SKEW - 1, False),
+        (OWN_S * 1000 + 3 * HOUR, True),  # it waited offline
+    ],
+)
+@pytest.mark.parametrize("argv", MODES, ids=MODE_IDS)
+def test_a_first_upload_from_a_fast_clock_is_refused(
+    env, capsys, monkeypatch, argv, received, kept
+):
+    register()
+    upload([rec(FIRST), clock_rec(OWN, OWN_S)], received=received)
+    if kept:
+        assert set_clean(capsys, monkeypatch, *argv).code == 0
+        assert (stored() is not None) == ("--write" in argv)
+    else:
+        refused(capsys, monkeypatch, FAST, *argv)
+
+
+NOTED = 1_799_964_000_000  # the reviewer's reset
+MINUTE = 60_000
+
+
+@pytest.mark.parametrize(
+    "first, own, counter_off, clock_off, bound",
+    [
+        (MINUTE, 12 * HOUR, 0, 0, 1_799_960_460_000),
+        (5 * HOUR + MINUTE, 12 * HOUR, 0, 0, 1_799_978_460_000),
+        (MINUTE, 12 * HOUR, -4 * HOUR, 0, 1_799_974_860_000),
+        (MINUTE, HOUR, 0, 3 * HOUR, None),
+    ],
+    ids=["normal", "older records dropped", "counter 4 h low", "phone 3 h fast"],
+)
+def test_the_reviewers_cases_never_give_a_time_after_the_reset(
+    env, capsys, monkeypatch, first, own, counter_off, clock_off, bound
+):
+    """`first` and `own` are times after the reset; the counter started a day before it."""
+    register()
+    clock_s = (NOTED + own + clock_off) // 1000
+    records = [rec(DAY + first), clock_rec(DAY + own + counter_off, clock_s)]
+    upload(records, clock_s=clock_s, received=NOTED + own)
+    if bound is None:
+        refused(capsys, monkeypatch, FAST, *noted(NOTED), "--write")
+        return
+    assert f"is {bound} (" in set_clean(capsys, monkeypatch).out
+    assert set_clean(capsys, monkeypatch, *noted(NOTED), "--write").code == 0
+    assert stored() == 1_799_960_400_000 == NOTED - HOUR

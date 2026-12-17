@@ -20,7 +20,7 @@ Ring upload (design B1, C and A5):
     python -m backend.src.cli ring authorise <serial>          Allow uploads for this ring serial
     python -m backend.src.cli ring set-cutover <serial> <time> --force [--allow-overlap]
                                                          Move the ring's start (ISO time with its UTC offset)
-    python -m backend.src.cli ring set-clean-before <serial> [--at-ms N] [--write]
+    python -m backend.src.cli ring set-clean-before <serial> [--reset-at TIME] [--at-ms N] [--write]
                                                          Show the time before its last reset; --write sets it, once
     python -m backend.src.cli ring end-ownership <serial> [--at <time>] [--force]
                                                          End the ring's interval (default: now)
@@ -587,7 +587,8 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ONE_MS = timedelta(milliseconds=1)
 _HOUR_MS = 3_600_000
 AHEAD_MOST_MS = 14 * _HOUR_MS          # UTC+14, the first zone to reach a local date
-_YEAR_2020_MS = 1_577_836_800_000      # no ring time is older; Unix seconds typed as milliseconds are far below it
+_YEAR_2020_MS = 1_577_836_800_000      # no reset is older; Unix seconds typed as milliseconds are far below it
+_NOTE_SLACK_MS = 600_000               # z7i: a noted reset may lie this far after the ring's first record
 BACKUP_WARNING_MS = 48 * _HOUR_MS      # design C: warn when the last backup is older than 48 hours
 _SERIAL_FORM = "A ring serial is 1 to 32 letters and digits."
 _TIME_FORM = "an ISO 8601 time with its UTC offset, such as 2027-01-15T21:30:00+01:00 (or Z for UTC)"
@@ -805,17 +806,18 @@ def _cmd_ring_set_cutover(args: argparse.Namespace) -> int:
 
 def _clean_before_bound(conn: sqlite3.Connection, ring_id: int) -> Tuple[int, int]:
     """
-    (bound, batch id) of rule CLEAN (PKG-7a): an hour before the first record the ring wrote after its reset, in the
-    reporting phone's clock. Only the ring's first stored batch can give it; _Refused says why it does not. Of several
-    own clock records the one with the largest counter counts: it gives the earliest, so the safest, bound.
+    (bound, batch id) of rule CLEAN (PKG-7a): an hour before the oldest record of the ring's first stored batch, in
+    the reporting phone's clock. _Refused says why that batch does not give it. Of several own clock records the one
+    with the largest counter counts: it gives the earliest, so the safest, bound. The ring may have dropped older
+    records, so the bound alone can lie after the reset: the owner's note of the reset caps it (z7i).
     """
-    from backend.src.ring import layouts, wire
+    from backend.src.ring import layouts, store, wire
 
-    first = conn.execute("SELECT id, cursor_start_ms, session_seq, header FROM ring_upload_batch WHERE ring_id = ? "
-                         "ORDER BY id LIMIT 1", (ring_id,)).fetchone()
+    first = conn.execute("SELECT id, cursor_start_ms, session_seq, header, received_at_ms FROM ring_upload_batch "
+                         "WHERE ring_id = ? ORDER BY id LIMIT 1", (ring_id,)).fetchone()
     if first is None:
         raise _Refused("the ring has uploaded nothing yet")
-    batch_pk, cursor_start_ms, session_seq, header = first
+    batch_pk, cursor_start_ms, session_seq, header, received_at_ms = first
     if cursor_start_ms != 0:
         raise _Refused("the ring's first upload did not read it from the start")
     if session_seq != 0:
@@ -831,6 +833,10 @@ def _clean_before_bound(conn: sqlite3.Connection, ring_id: int) -> Tuple[int, in
             if layouts.decode_record(tag, body).unix_s == clock_set.unix_s:
                 own.append(ring_ms)
     if own:
+        # An upload cannot arrive before it was read; one that arrives late only waited offline.
+        if clock_set.unix_s * 1000 > received_at_ms + store.CLEAN_SKEW_MS:
+            raise _Refused("the phone's clock was more than 5 minutes ahead of this server's in the ring's first "
+                           "upload, so the time of its first record after the reset is not known")
         bound = clock_set.unix_s * 1000 - max(own) + min(r[1] for r in records) - _HOUR_MS
         if bound > 0:
             return bound, batch_pk
@@ -841,9 +847,15 @@ def _clean_before_bound(conn: sqlite3.Connection, ring_id: int) -> Tuple[int, in
 def _cmd_ring_set_clean_before(args: argparse.Namespace) -> int:
     if _refuse_root("set-clean-before"):
         return 1
-    serial, at_ms = args.serial, args.at_ms
+    serial, at_ms, reset_ms = args.serial, args.at_ms, None
     try:
         _check_serial(serial)
+        if args.reset_at is not None:
+            reset_ms = _instant_ms(args.reset_at, "--reset-at")
+            if reset_ms < _YEAR_2020_MS:
+                raise _Refused(f"--reset-at {args.reset_at!r} is before 2020: check its year.")
+        elif args.write:
+            raise _Refused("--write needs --reset-at, your own note of when the ring was last reset.")
         if at_ms is not None and at_ms < _YEAR_2020_MS:
             raise _Refused(f"--at-ms {at_ms} is before 2020: it looks like seconds, not milliseconds.")
     except _Refused as e:
@@ -857,26 +869,32 @@ def _cmd_ring_set_clean_before(args: argparse.Namespace) -> int:
             if stored_ms is not None:
                 raise _Refused(f"it already has one, {stored_ms} ({_when(stored_ms)}), which this command never moves")
             bound_ms, batch_pk = _clean_before_bound(conn, ring_id)
-            if at_ms is not None and at_ms > bound_ms:
-                raise _Refused(f"{at_ms} is later than an hour before the ring's first record after its reset "
-                               f"({bound_ms})")
-            clean_ms = bound_ms if at_ms is None else at_ms
+            if reset_ms is not None and reset_ms > bound_ms + _HOUR_MS + _NOTE_SLACK_MS:
+                raise _Refused("the ring's first upload holds records from before the reset you gave")
+            latest_ms = bound_ms if reset_ms is None else min(bound_ms, reset_ms - _HOUR_MS)
+            if at_ms is not None and at_ms > latest_ms:
+                what = ("the ring's first record after its reset" if latest_ms == bound_ms else "the reset you gave")
+                raise _Refused(f"{at_ms} is later than an hour before {what} ({latest_ms})")
+            clean_ms = latest_ms if at_ms is None else at_ms
             if args.write:
                 conn.execute("UPDATE ring_device SET clean_before_ms = ? WHERE id = ?", (clean_ms, ring_id))
     except _Refused as e:
         return _error(f"Ring {serial} gets no clean time: {e}. Nothing was changed.")
     except sqlite3.Error as e:
         return _database_error(e)
-    print(f"Ring {serial}: the latest its clean time can be is {bound_ms} ({_utc_text(bound_ms)}), an hour before the "
-          f"first record of the ring's first upload (batch {batch_pk}). This assumes the ring wrote that record within "
-          "an hour of its reset.")
+    print(f"Ring {serial}: an hour before the first record of its first upload (batch {batch_pk}) is {bound_ms} "
+          f"({_utc_text(bound_ms)}). This assumes the ring wrote that record within an hour of its reset.")
+    if reset_ms is None:
+        print("Nothing was written. Run the command again with --reset-at, your own note of when the ring was last "
+              "reset, to see the clean time it gives.")
+        return 0
+    print(f"An hour before the reset you gave ({_utc_text(reset_ms)}) is {reset_ms - _HOUR_MS} "
+          f"({_utc_text(reset_ms - _HOUR_MS)}). The clean time is never later than the earlier of the two.")
     if args.write:
         print(f"Its clean time is now set to {clean_ms} ({_utc_text(clean_ms)}). This command cannot change it again.")
         return 0
-    if at_ms is not None:
-        print(f"The time given with --at-ms, {at_ms} ({_utc_text(at_ms)}), is not later than that.")
-    print(f"Nothing was written. Compare {_utc_text(clean_ms)} with your own note of the reset: it must be before it. "
-          "Only then run the command again with --write.")
+    print(f"Its clean time would be {clean_ms} ({_utc_text(clean_ms)}). Nothing was written. To store it, run the same "
+          "command again with --write.")
     return 0
 
 
@@ -1695,6 +1713,9 @@ def _add_ring_commands(commands) -> None:
         "set-clean-before", help="show the time before a ring's last reset, worked out from its first upload; "
                                  "--write sets it, once")
     set_clean_before.add_argument("serial")
+    set_clean_before.add_argument("--reset-at", metavar="TIME",
+                                  help="your own note of when the ring was last reset, ISO 8601 with its UTC offset: "
+                                       "2027-01-15T21:30:00+01:00; --write needs it")
     set_clean_before.add_argument("--at-ms", type=int, metavar="N",
                                   help="an earlier time in Unix milliseconds; a later one is refused")
     set_clean_before.add_argument("--write", action="store_true",
