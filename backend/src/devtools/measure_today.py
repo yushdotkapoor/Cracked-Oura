@@ -61,6 +61,20 @@ def _check_data_dir() -> None:
         raise Refused(NOT_A_DATA_DIR)
 
 
+def _check_tables() -> None:
+    """Refuses another program's SQLite file. Every start of the server creates these tables."""
+    from backend.src import data_api
+    from backend.src.ring import db
+
+    conn = db.connect()  # read-only here, like every connection of this command
+    try:
+        found = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        conn.close()
+    if not found.issuperset(data_api.DAY_TABLES):
+        raise Refused(NOT_A_DATA_DIR)
+
+
 def _call(day: str) -> Tuple[int, bytes, float]:
     """One call of the route's own function: (status, body, milliseconds)."""
     from starlette.requests import Request
@@ -141,6 +155,7 @@ def _run() -> None:
 
     if database.READ_ONLY_URI is None:
         raise Refused("the database is already open for writing in this process.")
+    _check_tables()
     import pandas
 
     print(f"Python {platform.python_version()}, pandas {pandas.__version__}")
