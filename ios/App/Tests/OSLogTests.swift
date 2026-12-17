@@ -1549,16 +1549,29 @@ final class OSLogTests: XCTestCase {
             .map { "ok (\($0))" }
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
         // PKG-7: the lines the epoch steps return, which FINAL logs after its commit (`"\(line)"`).
+        // Every literal of the three steps is read, and their code may give a line in the forms below only, so that a line
+        // that is not a literal of theirs fails here instead of reaching the log unread (N6).
         var epochLines: [String] = []
-        for opening in ["lines.append(", "return [\"", "return lines + [\""] {
-            for start in drain.indices where drain[start...].starts(with: opening) {
-                let open = start + opening.count - 1   // the `(`, or the literal's `"`
-                let range = drain[open] == "(" ? open + 1 ..< groupEnd(drain, open) - 1 : open ..< literalEnd(drain, open)
-                let place = "DrainEngine.swift:\(drain[..<start].filter { $0 == "\n" }.count + 1)"
-                epochLines += try XCTUnwrap(templates(drain, range), place).flatMap { fill($0, at: place) }
+        for step in ["epochStep", "aboveTheCounter", "aheadOfTheCounter"] {
+            let name = try XCTUnwrap(drain.indices.first { drain[$0...].starts(with: "func \(step)(") }, step)
+            let parameters = try XCTUnwrap(drain[name...].firstIndex(of: "("))
+            let open = try XCTUnwrap(drain[groupEnd(drain, parameters)...].firstIndex(of: "{"))
+            let (code, literals) = codeAndLiterals(drain, from: open)
+            for literal in literals {
+                let place = "DrainEngine.swift:\(drain[..<literal.lowerBound].filter { $0 == "\n" }.count + 1)"
+                epochLines += try XCTUnwrap(templates(drain, literal), place).flatMap { fill($0, at: place) }
             }
+            XCTAssertEqual(uses(of: ["lines", "return"], in: code, allowed: [
+                "varlines:[String]=[]", "lines.append(\"\")", "lines.append(counterBack?\"\":\"\")", "returnlines}",
+                "returnlines+[\"\"]}", "return[\"\"]}", "return[]}", "returnaboveTheCounter(",
+            ]), [], "\(step) gives a line in a form this test does not read")
         }
         values["DrainEngine.swift: line"] = epochLines
+        // FINAL logs the lines of these steps and no others.
+        let engine = codeAndLiterals(drain, from: nil).code
+        XCTAssertEqual(uses(of: ["epochLines"], in: engine, allowed: [
+            "varepochLines=epochStep(", "epochLines+=aheadOfTheCounter(", "epochLines{deps.log.note(\"\",\"\")}",
+        ]), [], "FINAL's epoch lines come from elsewhere too")
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
         let body = try XCTUnwrap(protocols.range(of: "public protocol Log:")).upperBound
@@ -1945,6 +1958,44 @@ private func literalEnd(_ s: [Character], _ start: Int) -> Int {
         if s[i] == "\\", s[i + 1] == "(" { i = groupEnd(s, i + 1) } else { i += s[i] == "\\" ? 2 : 1 }
     }
     return i + 1
+}
+
+/// The code from the `{` at `open` to the `}` that closes it, or the whole text: without comments and white space, each
+/// string literal as `""`; and where those literals are, the ones inside an interpolation left to the literal around them.
+private func codeAndLiterals(_ s: [Character], from open: Int?) -> (code: String, literals: [Range<Int>]) {
+    var code = "", literals: [Range<Int>] = [], depth = 0, i = open ?? 0
+    while i < s.count {
+        if s[i] == "/", i + 1 < s.count, s[i + 1] == "/" {
+            while i < s.count, s[i] != "\n" { i += 1 }
+            continue
+        }
+        if s[i] == "\"" {
+            let end = literalEnd(s, i)
+            literals.append(i ..< end)
+            code += "\"\""
+            i = end
+            continue
+        }
+        if !s[i].isWhitespace { code.append(s[i]) }
+        if s[i] == "{" { depth += 1 } else if s[i] == "}" { depth -= 1 }
+        i += 1
+        if open != nil, depth == 0 { break }
+    }
+    return (code, literals)
+}
+
+/// The places in `code` (as `codeAndLiterals` gives it) that use one of `names` in none of the `allowed` forms.
+private func uses(of names: [String], in code: String, allowed: [String]) -> [String] {
+    var rest = Substring(code), found: [String] = []
+    while !rest.isEmpty {
+        if let form = allowed.first(where: { rest.hasPrefix($0) }) {
+            rest = rest.dropFirst(form.count)
+        } else {
+            if names.contains(where: { rest.hasPrefix($0) }) { found.append(String(rest.prefix(60))) }
+            rest = rest.dropFirst()
+        }
+    }
+    return found
 }
 
 /// The index just past the `)` that closes the `(` at `start`, literals skipped.
