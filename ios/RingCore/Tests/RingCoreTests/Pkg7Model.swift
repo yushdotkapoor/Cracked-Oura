@@ -63,19 +63,25 @@ enum Pkg7Model {
     /// z7 (G4), z7e (H1, strict): `cli ring set-clean-before`'s own bound, rule CLEAN for the migration, from what the
     /// server stores. Only the ring's first upload batch counts (the first the server stored), and only when it read
     /// from 0 (`cursor_start_ms` 0), is its session's first batch (`seq` 0, the Project Agent's #3007c930: part 1 of a
-    /// split fetch) and holds the ring's own 0x42 (the 0x42 record whose seconds are the header's `clock_set.unix_s`):
+    /// split fetch) and holds the ring's own 0x42 (the 0x42 record whose seconds are the header's `clock_set.unix_s`; of
+    /// several, the one with the largest `ring_ms`, which gives the earliest bound, as the server's CLI does, D2):
     /// that record's epoch (`unix_s * 1000 - ring_ms`) plus the batch's smallest `ring_ms` (its rows, all
     /// first-inserted), less 1 h. The CLI sets this value, or refuses an owner's `--at-ms` above it. Nil (refuse)
     /// otherwise: a first read of more than one fetch puts the own 0x42 in a later batch, whose smallest `ring_ms` need
     /// not be the boot's first (the checker's B10), and so does a split fetch's later part that arrived first.
     static func cliCleanBound(_ w: DrainWorld) -> UInt64? {
-        guard let batch = w.arrivedBatches().first, (batch.session["cursor_start_ms"] as? NSNumber)?.uint64Value == 0,
-              (batch.session["seq"] as? NSNumber)?.intValue == 0,
-              let cs = batch.header["clock_set"] as? [String: Any], let unixS = (cs["unix_s"] as? NSNumber)?.uint64Value,
-              let own = batch.records.first(where: { r in
+        w.arrivedBatches().first.flatMap { cliCleanBound(header: $0.header, records: $0.records) }
+    }
+
+    /// The bound from the ring's first stored batch.
+    static func cliCleanBound(header: [String: Any], records: [RingRecord]) -> UInt64? {
+        guard let session = header["session"] as? [String: Any], (session["cursor_start_ms"] as? NSNumber)?.uint64Value == 0,
+              (session["seq"] as? NSNumber)?.intValue == 0,
+              let cs = header["clock_set"] as? [String: Any], let unixS = (cs["unix_s"] as? NSNumber)?.uint64Value,
+              let own = records.filter({ r in
                   r.tag == 0x42 && r.body.count >= 4 && UInt64(r.body[0]) | UInt64(r.body[1]) << 8 | UInt64(r.body[2]) << 16 | UInt64(r.body[3]) << 24 == unixS
-              }),
-              let smallest = batch.records.map(\.ringMs).min() else { return nil }
+              }).max(by: { $0.ringMs < $1.ringMs }),
+              let smallest = records.map(\.ringMs).min() else { return nil }
         let value = Int64(unixS * 1000) - Int64(own.ringMs) + Int64(smallest) - 3_600_000
         return value > 0 ? UInt64(value) : nil
     }

@@ -473,6 +473,24 @@ final class Pkg7AttackTests: XCTestCase {
         }
     }
 
+    /// D2 (ruled): two own 0x42s with the header's seconds in the first batch. The bound is the one with the larger
+    /// `ring_ms`'s, the earlier of the two, whichever was stored first.
+    func testTheCliBoundTakesTheLatestOfTwoMatchingClockRecords() {
+        let unixS: UInt64 = 1_800_000_000
+        func clock(_ ringMs: UInt64, _ seconds: UInt64) -> RingRecord {
+            RingRecord(ringMs: ringMs, tag: 0x42, ctl: 0, body: littleEndianBytes(seconds, count: 4) + [0, 0, 0, 0])
+        }
+        let header: [String: Any] = ["session": ["cursor_start_ms": 0, "seq": 0], "clock_set": ["unix_s": unixS]]
+        let oldest = RingRecord(ringMs: 1_000, tag: 0x60, ctl: 0, body: [0xaa])
+        let early = clock(5_000, unixS), late = clock(65_000, unixS), other = clock(90_000, unixS + 1)
+        let want = unixS * 1000 - 65_000 + 1_000 - hour
+        for pair in [[early, late], [late, early]] {
+            XCTAssertEqual(Pkg7Model.cliCleanBound(header: header, records: [oldest] + pair + [other]), want, "\(pair.map(\.ringMs))")
+        }
+        XCTAssertEqual(Pkg7Model.cliCleanBound(header: header, records: [oldest, early]), want + 60_000)
+        XCTAssertNil(Pkg7Model.cliCleanBound(header: header, records: [oldest, other]))
+    }
+
     /// The batches as the server stores them, for the Python CLI's cross-check (cli_bound_check.py); `bound` nil when the
     /// CLI refuses.
     private func cliDump(_ w: DrainWorld, label: String, order: SimRing.Order, bound: UInt64?, resetAt: UInt64) {
