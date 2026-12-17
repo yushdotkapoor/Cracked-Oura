@@ -315,8 +315,9 @@ final class ServerContractCrossCheckTests: XCTestCase {
     keys.escrow(serial, bytes(range(16)), "0000abcd")
     out = {}
     for name in ("first", "second"):
-        service.register("0000abcd", serial, bodies[name].encode())
+        out[name + "_register"] = body(service.register("0000abcd", serial, bodies[name].encode()))
         out[name] = body(service.get_ring(serial))
+    out["status"] = body(service.status(False))
     print(json.dumps(out))
     """
 
@@ -343,7 +344,13 @@ final class ServerContractCrossCheckTests: XCTestCase {
             rings.append(try XCTUnwrap(ring))
             XCTAssertEqual(rings.last?.cleanBeforeMs, Self.cleanMs, name)
             XCTAssertEqual(rings.last?.serverNowMs, Self.cleanNowMs, name)
+            let registered = try await Self.client(json(200, try XCTUnwrap(answers[name + "_register"] as? String))).register(
+                serial: Self.serial, hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "Europe/Berlin",
+                utcOffsetSeconds: 3600, phoneNowMs: phoneNowMs)
+            XCTAssertEqual(registered, rings.last, "the registration's answer is the ring's")
         }
+        let status = try await Self.client(json(200, try XCTUnwrap(answers["status"] as? String))).status()
+        XCTAssertEqual(status.rings, [rings[1]], "the status's ring object is the ring's")
 
         let root = NSTemporaryDirectory() + "ouraring-clean-" + UUID().uuidString.lowercased()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -351,7 +358,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
         try store.update { $0.rings[Self.serial] = FakeOutbox.ring(pending: false) }
         let mono = MonoReading(bootId: "b", ms: 50)
-        try store.noteCutovers([rings[0]], phoneNowMs: phoneNowMs, mono: mono)
+        try store.noteCutovers(status.rings, phoneNowMs: phoneNowMs, mono: mono)
         let entry = try XCTUnwrap(try store.read().rings[Self.serial])
         XCTAssertEqual(entry.cleanBeforeMs, Self.cleanMs - 600_000)
         XCTAssertEqual(entry.cleanFrame, PhoneReading(wallMs: phoneNowMs, mono: mono))

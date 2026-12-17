@@ -1733,7 +1733,8 @@ final class OSLogTests: XCTestCase {
     /// The calls that log one variable and nothing else, each with every function that builds the line (amendment 31
     /// §10, App 13). Whoever reviews an entry checks that no function is missing from it.
     private static let passedWhole = [
-        // Read by PKG-7a's implementer: these three put seconds and fixed words into their lines, nothing else.
+        // Read by hand in PKG-7a's independent review (34435d6): these three put only seconds and fixed words into their
+        // lines, and no other function builds them.
         PassedWhole(file: "DrainEngine.swift", expression: "line", builtBy: ["epochStep", "aboveTheCounter", "aheadOfTheCounter"]),
     ]
 
