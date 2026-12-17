@@ -112,6 +112,9 @@ final class UploaderTests: XCTestCase {
             Row(name: "network error", answer: .failure(.network), action: .backoff, file: "kept"),
             Row(name: "timeout", answer: .failure(.timeout), action: .backoff, file: "kept"),
             Row(name: "TLS failure", answer: .failure(.tls), action: .backoff, file: "kept"),
+            Row(name: "TLS failure with its numbers",
+                answer: .failure(.from(NSError(domain: NSURLErrorDomain, code: -1200, userInfo: ["_kCFStreamErrorCodeKey": -9802]))),
+                action: .backoff, file: "kept"),
             Row(name: "closed without a response (444)", answer: .failure(.closedWithoutResponse), action: .backoff,
                 file: "kept"),
             // Answers the table does not name: the file is never deleted or moved.
@@ -681,7 +684,10 @@ final class UploaderTests: XCTestCase {
     func testCertificateProblemAfterFiveTLSFailuresInARow() async {
         let id = testBatchId(1)
         outbox.add(id, body: sealedBatch(id))
-        let failures: [TransportFailure] = [.tls, .closedWithoutResponse, .network, .tls, .timeout, .tls]
+        // With the numbers a real error has, which change no decision (amendment 31 §7).
+        let failures: [TransportFailure] = [.refusedByThisApp, .closedWithoutResponse, .network,
+                                            .from(NSError(domain: NSURLErrorDomain, code: -1200, userInfo: ["_kCFStreamErrorCodeKey": -9802])),
+                                            .from(NSError(domain: NSURLErrorDomain, code: -1001)), .tls]
         for (index, failure) in failures.enumerated() {
             transport.then(.failure(failure))
             _ = await uploader.uploadPass()

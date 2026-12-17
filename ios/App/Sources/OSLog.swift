@@ -1045,6 +1045,18 @@ public struct SystemLog: Log {
     }
 }
 
+/// The same lines to two sinks: the system log and the file the owner can send (SyncLogFile.swift).
+public struct BothLogSinks: LogSink {
+    private let first: LogSink, second: LogSink
+
+    public init(_ first: LogSink, _ second: LogSink) { (self.first, self.second) = (first, second) }
+
+    public func write(category: String, message: String) {
+        first.write(category: category, message: message)
+        second.write(category: category, message: message)
+    }
+}
+
 /// The unified system log on Apple platforms; standard error elsewhere.
 public struct SystemLogSink: LogSink {
     public init() {}

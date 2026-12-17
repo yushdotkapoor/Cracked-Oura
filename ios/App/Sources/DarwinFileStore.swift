@@ -106,21 +106,48 @@ public struct DarwinFileStore: FileStore {
             // The mode given to `open` counts only when the file is created; an existing file is tightened.
             guard fchmod(fd, 0o600) == 0 else { throw FileStoreError.io(operation: "fchmod", code: errno) }
             try protect(full, isDirectory: false)
-            var offset = 0
-            while offset < data.count {
-                let count = data.withUnsafeBytes { Self.sysWrite(fd, $0.baseAddress! + offset, data.count - offset) }
-                if count < 0 {
-                    if errno == EINTR { continue }
-                    throw FileStoreError.io(operation: "write", code: errno)
-                }
-                offset += count
-            }
+            try write(data, to: fd)
             try force(fd, .file(full))
         } catch {
             close(fd)
             throw error
         }
         guard close(fd) == 0 else { throw FileStoreError.io(operation: "close", code: errno) }
+    }
+
+    /// Adds `data` to the end of the file, which is made when it is missing (and its missing parent directories).
+    /// Nothing is forced to the medium: for the sync log, which a crash may cut short (amendment 31 §2).
+    public func append(_ path: String, _ data: [UInt8]) throws {
+        let full = try resolveFile(path)
+        var fd = open(full, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW)
+        if fd < 0, errno == ENOENT {
+            try makeDirectories(Self.parent(full))
+            fd = open(full, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            if fd >= 0 {
+                do {
+                    try protect(full, isDirectory: false)
+                } catch {   // the next append makes it again, protected
+                    close(fd)
+                    unlink(full)
+                    throw error
+                }
+            }
+        }
+        guard fd >= 0 else { throw FileStoreError.io(operation: "open", code: errno) }
+        defer { close(fd) }
+        try write(data, to: fd)
+    }
+
+    private func write(_ data: [UInt8], to fd: Int32) throws {
+        var offset = 0
+        while offset < data.count {
+            let count = data.withUnsafeBytes { Self.sysWrite(fd, $0.baseAddress! + offset, data.count - offset) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FileStoreError.io(operation: "write", code: errno)
+            }
+            offset += count
+        }
     }
 
     /// Atomic; replaces a file at `to`. The destination's missing parent directories are created. The

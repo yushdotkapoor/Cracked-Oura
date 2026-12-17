@@ -28,6 +28,8 @@ public final class AppScreens: @unchecked Sendable {
     public let wizard: WizardModel
     public let status: StatusModel
     public let server: ServerModel
+    /// The Status screen's "Send sync log".
+    public let syncLog: SyncLogSender
     /// The Today tab, over the process's one dashboard.
     public let today: TodayScreen
     private let importer: BundleImporter
@@ -77,6 +79,7 @@ public final class AppScreens: @unchecked Sendable {
         importer = BundleImporter(pkcs12: pkcs12, confirmer: hosts, connections: parts.connections,
                                   credentials: services.credentials, uploads: services.state, cleaner: cleaner, log: parts.log)
         self.server = ServerModel(importer: importer, holding: holding, hosts: hosts, imported: { await dashboard.refresh() })
+        syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock)
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
