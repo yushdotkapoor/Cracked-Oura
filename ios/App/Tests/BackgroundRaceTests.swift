@@ -80,6 +80,29 @@ final class BackgroundRaceTests: XCTestCase {
         w.gate.endSession(serial: "BUSY")
     }
 
+    /// The same for the delayed connect: the wait begins while it is being armed (review F7, M5).
+    func testPairingWaitCannotBeginWhileTheDelayedConnectIsArmed() async throws {
+        let w = try BackgroundWorld()
+        try w.addRing("RINGA", nextAttemptMs: BackgroundWorld.start + BackgroundWorld.hour)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        w.links.onArm = {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(w.gate.beginSession(serial: "BUSY", fromPairing: false), .started)
+        let arm = Task.detached { [coordinator = w.coordinator!] in coordinator.start() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        let wizard = Task { await w.gate.enterPairing() }
+        await waitUntil("the gate to wait") { w.gate.pairingWaits }
+        resume.signal()
+        await arm.value
+        XCTAssertEqual(w.links.events, ["arm RINGA in 3600 s", "cancel RINGA"])
+        XCTAssertEqual(w.counters.armed, 0)
+        wizard.cancel()
+        _ = await wizard.value
+        w.gate.endSession(serial: "BUSY")
+    }
+
     /// The same, when the wizard enters (the gate is free) in that window: its observer's cancel runs after
     /// the arming, and nothing stays pending once `enterPairing()` has returned.
     func testPairingEntryBetweenCheckAndArmLeavesNothingPending() async throws {

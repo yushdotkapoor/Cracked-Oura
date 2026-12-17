@@ -934,14 +934,17 @@ func assertThrows(_ expected: BLEError, file: StaticString = #filePath, line: UI
 final class FakeDriver: BLEDriver, @unchecked Sendable {
     private let lock = NSLock()
     private let answersStart: Bool
+    private let failsStart: BLEError?
     private var handler: (@Sendable (UInt64, BLEEvent) -> Void)?
     private var _starts: [(attempt: UInt64, peripheralId: String?, afterMs: UInt64)] = []
     private var _writes: [(attempt: UInt64, bytes: [UInt8])] = []
     private var _cancels = 0
     private var _prepares = 0
 
-    init(answersStart: Bool = false) {
+    /// `failsStart`: every attempt fails with it at once, its delay not waited for.
+    init(answersStart: Bool = false, failsStart: BLEError? = nil) {
         self.answersStart = answersStart
+        self.failsStart = failsStart
     }
 
     var starts: [(attempt: UInt64, peripheralId: String?, afterMs: UInt64)] { lock.withLock { _starts } }
@@ -957,12 +960,13 @@ final class FakeDriver: BLEDriver, @unchecked Sendable {
     func start(attempt: UInt64, peripheralId: String?, afterMs: UInt64) {
         let handler: (@Sendable (UInt64, BLEEvent) -> Void)? = lock.withLock {
             _starts.append((attempt, peripheralId, afterMs))
-            return answersStart && afterMs == 0 ? self.handler : nil
+            return failsStart != nil || (answersStart && afterMs == 0) ? self.handler : nil
         }
         // Never from inside this method: the central calls it under its lock.
         if let handler {
             let ring = peripheralId ?? BLETransportTests.ringId
-            DispatchQueue.global().async { handler(attempt, .ready(peripheralId: ring)) }
+            let answer = failsStart.map { BLEEvent.failed($0) } ?? .ready(peripheralId: ring)
+            DispatchQueue.global().async { handler(attempt, answer) }
         }
     }
 

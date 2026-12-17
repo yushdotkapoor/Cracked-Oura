@@ -157,15 +157,17 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.links.delayedUntil("RINGA"), W.start + 6 * W.minute)
     }
 
-    /// Should iOS not keep the delay, sessions must not follow each other without a pause: none runs, and nothing is
-    /// armed until the next arming moment.
-    func testAConnectLongBeforeItsTimeRunsNoSessionAndArmsNothing() async throws {
+    /// Should iOS not keep the delay, sessions must not follow each other without a pause: none runs, and after the second
+    /// such connect nothing is armed until the next arming moment.
+    func testConnectsLongBeforeTheirTimeRunNoSessionAndEndAfterTwo() async throws {
         let w = try W()
         try w.addRing("RINGA", nextAttemptMs: W.start + 3 * W.hour)
         w.coordinator.start()
         XCTAssertTrue(w.links.iOSConnects("RINGA", early: true))
+        XCTAssertTrue(w.links.iOSConnects("RINGA", early: true))
         await w.coordinator.idle()
         XCTAssertEqual(w.ok("RINGA").runs, [])
+        XCTAssertGreaterThan(w.timers.count, 0, "the app's own timer, if it still runs")
         XCTAssertEqual(w.counters.connectedPeripherals, 0)
         XCTAssertEqual(w.counters.pendingConnects, 0)
         w.coordinator.recheckArming()

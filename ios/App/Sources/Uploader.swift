@@ -170,7 +170,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     /// A3: "after 5 in a row show 'certificate problem'".
     public static let certificateProblemAfter = 5
 
-    private let outbox: UploadOutbox
+    let outbox: UploadOutbox
     private let servers: UploadServerSource
     private let clock: RingClock
     private let log: Log

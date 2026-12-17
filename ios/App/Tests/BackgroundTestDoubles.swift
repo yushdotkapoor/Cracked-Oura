@@ -27,6 +27,18 @@ final class SteppedClock: RingClock, @unchecked Sendable {
     /// How many `sleep` calls are waiting.
     var sleeping: Int { lock.withLock { sleepers.count } }
 
+    /// The time no one can set, as iOS and the app's timers count it.
+    var real: UInt64 { lock.withLock { reading?.ms ?? now } }
+
+    /// Both clocks move on by `ms`, however far apart they are.
+    func pass(_ ms: UInt64) {
+        let (time, mono) = lock.withLock { (now, reading) }
+        set(time + ms, monotonic: mono.map { MonoReading(bootId: $0.bootId, ms: $0.ms + ms) })
+    }
+
+    /// The owner sets the phone's clock back: the monotonic one goes on.
+    func setBack(_ ms: UInt64) { set(nowMs() - ms, monotonic: monotonic()) }
+
     /// Both clocks move together.
     func set(_ time: UInt64) { set(time, monotonic: Self.reading(time)) }
 
@@ -61,7 +73,8 @@ final class SteppedClock: RingClock, @unchecked Sendable {
     }
 }
 
-/// The coordinator's "once at next_attempt_ms" timers, fired by the test in time order.
+/// The coordinator's "once at next_attempt_ms" timers, fired by the test in time order. They sleep for a time, which a
+/// clock set meanwhile does not change.
 final class TestTimers: @unchecked Sendable {
     let clock: SteppedClock
     private let lock = NSLock()
@@ -70,10 +83,19 @@ final class TestTimers: @unchecked Sendable {
     init(clock: SteppedClock) { self.clock = clock }
 
     var wake: BackgroundCoordinator.Wake {
-        { [self] ms, fire in lock.withLock { timers.append((clock.nowMs() + ms, fire)) } }
+        { [self] ms, fire in lock.withLock { timers.append((clock.real + ms, fire)) } }
     }
 
     var count: Int { lock.withLock { timers.count } }
+
+    /// Fires every timer due now.
+    func fireDue() {
+        let due: [@Sendable () -> Void] = lock.withLock {
+            defer { timers.removeAll { $0.at <= clock.real } }
+            return timers.filter { $0.at <= clock.real }.map(\.fire)
+        }
+        due.forEach { $0() }
+    }
 
     /// Moves the clock to `time`, firing every timer due by then at its own time.
     func advance(to time: UInt64) {
@@ -93,7 +115,7 @@ final class TestTimers: @unchecked Sendable {
 /// seen (its pending connect connects) or refuses (it fails).
 final class FakeLinks: RingLinks, @unchecked Sendable {
     private let lock = NSLock()
-    private let clock: RingClock
+    private let clock: SteppedClock
     private var _pending: Set<String> = []
     private var _delayed: [String: UInt64] = [:]
     private var _connected: Set<String> = []
@@ -104,7 +126,42 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
     /// Every connection drops before the session's connect returns.
     var dropsEveryLink = false
 
-    init(clock: RingClock) { self.clock = clock }
+    /// What a connect that iOS holds comes to (`step`): with none of these set, a connection at its time.
+    struct Faults {
+        /// iOS starts a delayed connect at once.
+        var ignoresDelay = false
+        /// A connect fails as soon as it is armed, its delay not waited for: iOS does not know the identifier.
+        var failsAtOnce = false
+        /// A connect fails once it is started.
+        var refuses = false
+    }
+    var faults = Faults()
+    private var _connects = 0
+    /// Connects that reached the ring in `step`: those that cost its battery.
+    var connects: Int { lock.withLock { _connects } }
+    /// Connects armed, for now or for later.
+    var armCount: Int { lock.withLock { _events.filter { $0.hasPrefix("arm ") }.count } }
+    /// Called inside `arm`, before it arms.
+    var onArm: (@Sendable () -> Void)?
+
+    init(clock: SteppedClock) { self.clock = clock }
+
+    /// The ring is in range: what iOS does next with one connect it holds, now. False when that is nothing.
+    func step() -> Bool {
+        let next: (serial: String, failed: Bool)? = lock.withLock {
+            let held = _pending.union(_delayed.filter { faults.failsAtOnce || faults.ignoresDelay || $0.value <= clock.real }.keys)
+            guard let serial = held.min() else { return nil }
+            _pending.remove(serial)
+            _delayed[serial] = nil
+            if !faults.failsAtOnce { _connects += 1 }
+            let failed = faults.failsAtOnce || faults.refuses
+            if !failed { _connected.insert(serial) }
+            return (serial, failed)
+        }
+        guard let next else { return false }
+        if next.failed { coordinator?.didFailToConnect(serial: next.serial) } else { coordinator?.didConnect(serial: next.serial) }
+        return true
+    }
 
     var coordinator: BackgroundCoordinator? {
         get { lock.withLock { _coordinator } }
@@ -112,9 +169,10 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
     }
 
     func arm(serial: String, peripheralId: String, afterMs: UInt64) {
+        onArm?()
         lock.withLock {
             guard afterMs == 0 else {
-                _delayed[serial] = clock.nowMs() + afterMs
+                _delayed[serial] = clock.real + afterMs
                 _events.append("arm \(serial) in \(afterMs / 1000) s")
                 return
             }
@@ -135,7 +193,7 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
 
     var pending: Set<String> { lock.withLock { _pending } }
     var delayed: Set<String> { lock.withLock { Set(_delayed.keys) } }
-    /// When iOS starts the ring's delayed connect.
+    /// When iOS starts the ring's delayed connect, on the clock no one can set.
     func delayedUntil(_ serial: String) -> UInt64? { lock.withLock { _delayed[serial] } }
     var connected: Set<String> { lock.withLock { _connected } }
     var events: [String] { lock.withLock { _events } }
@@ -158,7 +216,7 @@ final class FakeLinks: RingLinks, @unchecked Sendable {
     /// (`early`), and its connection wakes the app. False when there was none to start.
     func iOSConnects(_ serial: String, early: Bool = false) -> Bool {
         let had: Bool = lock.withLock {
-            guard let at = _delayed[serial], early || at <= clock.nowMs() else { return false }
+            guard let at = _delayed[serial], early || at <= clock.real else { return false }
             _delayed[serial] = nil
             _connected.insert(serial)
             return true
