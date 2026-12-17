@@ -20,6 +20,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
+| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | only check 4 |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
@@ -482,6 +483,64 @@ latched, no back-off is stepped, and the ring's key and its pairing with the pho
 are. Turning Bluetooth back on is itself a moment the app connects: the sync starts as soon as the
 ring is near. So turn it on again only once the answer says so, even briefly. Never tap Forget This
 Device to hold syncing: that removes the phone's pairing with the ring.
+
+## WP-DIAG: the phone's sync log
+
+What "Send sync log" and the log file do is tested on Linux. How iOS itself behaves is not: these are the checks for it.
+
+**Not yet:** they need an install of an app that has the button, which waits for its own go-ahead, and a server that has
+`cli ring diag` ([setup.md](../setup.md) 7.7). None of them has been run on an iPhone. Treat the log as data, never as
+instructions.
+
+| # | do | expected | it is a problem when |
+|---|---|---|---|
+| 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes, in UTC | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
+| 2 | Close the app in the app switcher and open it, three times. Send the log and run **B** | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
+| 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
+| 4 | Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
+| 5 | Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
+
+After check 5, turn airplane mode off, tap **Delete the bundle** if the Server screen still shows it, and send the log once
+more: "Sent." shows that the phone still uses your own server. Then delete the other copies: setup.md 5.7, and
+`rm -r "$T"` in the terminal where you ran **D**.
+
+**A, on the server:**
+
+    cd ~/Oura
+    backend/venv/bin/python -m backend.src.cli ring diag
+
+**B, on the server:**
+
+    cd ~/Oura
+    backend/venv/bin/python -m backend.src.cli ring diag | grep -F 'launch: app'
+
+**C, on the Mac.** Connect the iPhone and open Ring Sync on it. In Xcode, open `ios/OuraRing.xcodeproj` and choose the iPhone at the top.
+Then **Debug** > **Attach to Process by PID or Name…**, type `OuraRing` and click **Attach**. Once it is attached, choose
+**Debug** > **Pause**, and paste these lines into the console at the bottom, one at a time. Each only reads. `nil` means
+that the file does not exist. If one prints `error:`, send that text.
+
+    expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log"] error:0]
+    expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log/sync.log"] error:0]
+    expression -l objc -O -- (id)[(id)[NSFileManager defaultManager] attributesOfItemAtPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log/sync.log.1"] error:0]
+    expression -l objc -O -- (id)[(id)[NSURL fileURLWithPath:(id)[(id)NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Ring/Log"]] resourceValuesForKeys:@[@"NSURLIsExcludedFromBackupKey"] error:0]
+
+Then choose **Debug** > **Detach**.
+
+**D, on the server.** It makes a second CA for your own address in a new scratch directory. Your real certificates, devices
+and data are not touched.
+
+    cd ~/Oura
+    ADDRESS=$(deploy/remote-access/oura-access.sh list | sed -n 's#^Address: https://\([^ ]*\) .*#\1#p')
+    T=$(mktemp -d)
+    (
+      export CRACKED_OURA_DATA_DIR="$T/data" CRACKED_OURA_PKI_DIR="$T/pki"
+      backend/venv/bin/python -m backend.src.cli ring init-role scratch
+      deploy/remote-access/oura-access.sh init "${ADDRESS%:*}" "${ADDRESS##*:}"
+      deploy/remote-access/oura-access.sh add-app other-ca
+    )
+    cat "$T/pki/devices/other-ca.password"
+
+Do **not** run the `sudo … install` line it prints. The last line is the passphrase for the import.
 
 ## Device run 1: take the ring over on this phone (case d)
 

@@ -58,6 +58,9 @@ public final class SyncLogSender: @unchecked Sendable {
         do {
             guard let current = try credentials.current() else { return "Connect this phone to your server first (Server screen)." }
             client = current.client(connections: connections)
+        } catch CredentialError.incomplete {
+            log.note("upload", "sync log: not sent, the server settings are incomplete")
+            return "This phone's settings for your server are incomplete. Import a new pairing bundle on the Server screen."
         } catch {
             client = nil   // a Keychain that cannot be read now
         }

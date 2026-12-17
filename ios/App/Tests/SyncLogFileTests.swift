@@ -85,20 +85,29 @@ final class SyncLogFileTests: XCTestCase {
         XCTAssertEqual(system.lines.map { "\(time) \($0.category) \($0.message)\n" }.joined(), text, "the system log has the same text")
     }
 
-    /// Nothing but `SystemLog.note` writes to a sink, so nothing unscrubbed reaches the file.
+    /// Nothing but `SystemLog.note` writes to a sink, and nothing but the sink appends to a file or names the log's, so
+    /// nothing unscrubbed reaches it.
     func testOnlyTheScrubbedLogWritesToASink() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
-        var writes: [String] = []
-        for case let url as URL in FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)! where url.pathExtension == "swift" {
-            for line in try String(contentsOf: url, encoding: .utf8).split(separator: "\n") where line.contains(".write(category:") {
-                writes.append(url.lastPathComponent + ": " + line.trimmingCharacters(in: .whitespaces))
-            }
-        }
-        XCTAssertEqual(writes, [
-            "OSLog.swift: sink.write(category: LogScrubber.category(category), message: LogScrubber.scrub(message))",
+        XCTAssertEqual(logWrites(in: try logSources()), [
             "OSLog.swift: first.write(category: category, message: message)",    // BothLogSinks passes on what it was given
             "OSLog.swift: second.write(category: category, message: message)",
+            "OSLog.swift: sink.write(category: LogScrubber.category(category), message: LogScrubber.scrub(message))",
+            "SyncLogFile.swift: files.append(Self.current, line)",
         ])
+        for text in [
+            #"log.write(category: "ble", message: serial)"#,
+            "syncLog.write(\n    category: \"ble\", message: serial)",
+            "syncLog.write( // c\n    category: \"ble\", message: serial)",
+            #"try files.append("Log/sync.log", line)"#,
+            "try files.append(\n    place, line)",
+            #"try files.writeDurably("Log/sync.log", line)"#,
+            "try files.writeDurably(SyncLogFile.current, line)",
+            "try files.writeDurably(SyncLogFile.older, line)",
+        ] {
+            XCTAssertFalse(logWrites(in: [("Sample.swift", Array(text))]).isEmpty, text)
+        }
+        let others = "lines.append(Line(a, b)); try files.writeDurably(path, bytes); file.write(data)"
+        XCTAssertEqual(logWrites(in: [("Sample.swift", Array(others))]), [])
     }
 
     func testTheLineForm() throws {

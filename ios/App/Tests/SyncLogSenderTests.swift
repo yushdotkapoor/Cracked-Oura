@@ -86,6 +86,23 @@ final class SyncLogSenderTests: XCTestCase {
         XCTAssertEqual(w.log.lines.last, "[upload] sync log: no answer (tls)")
     }
 
+    /// Trying again cannot help there; a new bundle does.
+    func testIncompleteCredentialsAskForANewBundle() async throws {
+        let keychain = FailingKeychain(), transport = ScriptedTransport()
+        let w = try UIAppScreensTests.World(backend: keychain, transport: transport, keepsSyncLog: true)
+        let generation = try w.services.credentials.useServer()
+        w.services.parts.log.note("ble", "one")
+        try keychain.inner.delete(service: CredentialStore.tokenService, account: generation)
+        await w.screens.syncLog.send()
+        XCTAssertEqual(w.screens.syncLog.said, "This phone's settings for your server are incomplete. Import a new pairing bundle on the Server screen.")
+        XCTAssertEqual(w.log.lines.last, "[upload] sync log: not sent, the server settings are incomplete")
+        XCTAssertEqual(transport.requests.count, 0)
+        // Before the first unlock the same Keychain is only unreadable.
+        keychain.inner.failWith = .status(-25308)
+        await w.screens.syncLog.send()
+        XCTAssertEqual(w.screens.syncLog.said, "No answer from your server (tls).")
+    }
+
     private static func failure(_ code: Int, stream: Int? = nil) -> ScriptedTransport.Answer {
         HTTPResponse.from(data: nil, response: nil, error: NSError(domain: NSURLErrorDomain, code: code, userInfo: stream.map { ["_kCFStreamErrorCodeKey": $0] } ?? [:]),
                           challengeRefused: false)

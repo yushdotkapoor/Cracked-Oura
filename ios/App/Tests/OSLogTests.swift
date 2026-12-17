@@ -1697,7 +1697,8 @@ final class OSLogTests: XCTestCase {
 
     /// The scrubber does not stop a host name, a serial, a passphrase or a health value: only the callers' rule keeps
     /// them out (amendment 31 §3). No value with such a name is logged, as a message or as a drain outcome's reason.
-    /// It reads names, not values.
+    /// It reads names, not values. A variable joined to other text inside a function that `passedWhole` lists is not
+    /// followed: whoever reviews an entry reads those functions for it.
     func testNoLogCallUsesAPrivateName() throws {
         let sources = try logSources()
         XCTAssertGreaterThan(sources.reduce(0) { $0 + logCalls($1.text).count }, 160)
@@ -1725,6 +1726,24 @@ final class OSLogTests: XCTestCase {
             XCTAssertEqual(found(text), [], text)
         }
         XCTAssertEqual(found(#"log.note("ble", message)"#).count, 1, "a message of another form is not skipped")
+        for text in [
+            #"return .error(reason:"hr \(bpm)")"#,
+            "return .error(reason:\n    \"hr \\(bpm)\")",
+            #"return .error(reason: late ? "hr \(bpm)" : "late")"#,
+            "return .error(reason: late\n    ? \"hr \\(bpm)\" : \"late\")",
+            #"return .error(reason: "hr " + "\(bpm)")"#,
+            #"return .error(reason: "hr " + rate)"#,
+            #"return .error(reason: worded(bpm))"#,
+            "let reason = \"hr \\(bpm)\"\nreturn .error(reason: reason)",
+            "let reason = late\n    ? \"hr \\(bpm)\" : \"late\"\nreturn .error(reason: reason)",
+            "let reason: String = \"hr \\(bpm)\"\nreturn .error(reason: reason)",
+        ] {
+            XCTAssertEqual(found(text).count, 1, "\(text): \(found(text))")
+        }
+        for text in ["func end(_ n: Int, reason: String) {}", "var reason: String\nvar n = 1", "return .error(reason: Self.lost)",
+                     "let reason = \"lost\"\nreturn .error(reason: reason)", "if reason == other {}", "// the reason: worded(bpm)"] {
+            XCTAssertEqual(found(text), [], text)
+        }
 
         // A message that is one variable: only with the functions that build it, which are then read.
         let call = #"log.note("drain", "\(line)")"# + "\n"
@@ -2036,7 +2055,7 @@ final class RecordingSink: LogSink, @unchecked Sendable {
 private enum Piece { case text(String), value(String) }
 
 /// The app's and RingCore's sources.
-private func logSources() throws -> [(name: String, text: [Character])] {
+func logSources() throws -> [(name: String, text: [Character])] {
     let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     var sources: [(name: String, text: [Character])] = []
     for directory in ["App/Sources", "RingCore/Sources"] {
@@ -2082,6 +2101,25 @@ private func logCalls(_ s: [Character], _ methods: [String] = ["note"]) -> [(sta
     }
 }
 
+/// Every write to a log sink, every append to a file (the only `append` of two values), and, outside SyncLogFile.swift,
+/// every use of the sync log's path: `<file>: <call>`.
+func logWrites(in sources: [(name: String, text: [Character])]) -> [String] {
+    var found: [String] = []
+    for (name, s) in sources {
+        for (start, open) in logCalls(s, ["write", "append"]) {
+            let end = groupEnd(s, open), arguments = split(s, open + 1 ..< end - 1, at: ",")
+            let appends = String(s[start ..< open]).contains("append") && arguments.count == 2
+            guard appends || s[codeStart(s, open + 1)...].starts(with: "category") else { continue }
+            let receiver = s[..<start].lastIndex { !$0.isLetter && !$0.isNumber && $0 != "_" }.map { $0 + 1 } ?? 0
+            found.append("\(name): " + String(s[receiver ..< end]).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        }
+        guard name != "SyncLogFile.swift" else { continue }
+        let text = String(s)
+        for path in ["Log/", "sync.log", "SyncLogFile.current", "SyncLogFile.older"] where text.contains(path) { found.append("\(name): \(path)") }
+    }
+    return found.sorted()
+}
+
 /// A log call whose message is one variable and nothing else, with every function that builds the line.
 private struct PassedWhole {
     let file: String, expression: String, builtBy: [String]
@@ -2093,7 +2131,40 @@ private let privateWords = [
     "identifier", "peripheral", "battery", "percent", "bpm", "hrv", "temperature", "heart", "sleep", "reading", "localizedDescription",
 ]
 
-/// The faults of every log call and of every `reason: "..."`, which reaches the log with a drain's outcome.
+/// The reasons that are neither a literal nor a name, each read by a reviewer: none puts a value into its text.
+private let reviewedReasons: Set<String> = [
+    #"DrainEngine.swift: weight == Self.authSilenceWeight ? "no authentication result" : "link lost""#,
+    #"Pairing.swift: reason + " " + Self.noForgetText"#,
+    "Pairing.swift: withoutResetAdvice(reason)",
+    "TodayView.swift: scenePhase == .active ? [] : .privacy",   // SwiftUI's `redacted(reason:)`
+]
+
+/// The value of each `reason:` and `reason =`, however it is spaced, outside `//` comments. It ends at a `,`, a closing
+/// parenthesis, a brace, or a line break that no operator follows.
+private func reasons(_ s: [Character]) -> [Range<Int>] {
+    func inName(_ i: Int) -> Bool { s.indices.contains(i) && (s[i].isLetter || s[i].isNumber || s[i] == "_") }
+    return s.indices.filter { s[$0] == "r" && !inName($0 - 1) && s[$0...].starts(with: "reason") && !inName($0 + 6) }.compactMap { start in
+        let line = s[..<start].lastIndex(of: "\n").map { $0 + 1 } ?? 0
+        let mark = codeStart(s, start + 6)
+        guard !String(s[line ..< start]).contains("//"), mark < s.count,
+              s[mark] == ":" || s[mark] == "=" && !s[mark...].starts(with: "==") else { return nil }
+        let first = codeStart(s, mark + 1)
+        var i = first
+        while i < s.count, !",){};".contains(s[i]) {
+            if s[i] == "\"" { i = literalEnd(s, i); continue }
+            if s[i] == "(" { i = groupEnd(s, i); continue }
+            if s[i] == "\n" || s[i...].starts(with: "//") {
+                let next = codeStart(s, i)
+                guard next < s.count, "?:+.".contains(s[next]) else { break }
+                i = next
+            }
+            i += 1
+        }
+        return split(s, first ..< i, at: ",")[0]
+    }
+}
+
+/// The faults of every log call and of every `reason:`, which reaches the log with a drain's outcome.
 private func privateNames(in sources: [(name: String, text: [Character])], listed: [PassedWhole], words: [String] = privateWords) -> [String] {
     var faults: [String] = [], met: Set<Int> = []
     func check(_ expressions: [String], _ place: String) {
@@ -2122,8 +2193,13 @@ private func privateNames(in sources: [(name: String, text: [Character])], liste
                 }
             }
         }
-        for start in s.indices where s[start] == "r" && s[start...].starts(with: "reason: \"") {
-            for pieces in templates(s, start + 8 ..< literalEnd(s, start + 8)) ?? [] { check(values(pieces), place(start)) }
+        for reason in reasons(s) {
+            let text = String(s[reason])
+            if !reason.isEmpty, s[reason.lowerBound] == "\"", literalEnd(s, reason.lowerBound) == reason.upperBound {
+                for pieces in templates(s, reason) ?? [] { check(values(pieces), place(reason.lowerBound)) }
+            } else if text.isEmpty || !text.allSatisfy({ $0.isLetter || $0.isNumber || "_.".contains($0) }), !reviewedReasons.contains("\(name): \(text)") {
+                faults.append("\(place(reason.lowerBound)): a reason of another form: \(text)")
+            }
         }
     }
     for (index, entry) in listed.enumerated() {
