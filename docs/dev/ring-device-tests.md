@@ -22,7 +22,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
 | A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
-| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | only check 4 |
+| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | checks 4 and 6 |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
