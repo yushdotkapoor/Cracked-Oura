@@ -317,7 +317,12 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// of rule 3 is read again once the connect is armed: a wait, a pairing or a session that began in
     /// between withdraws it at once, and it never counts as armed (WP6d review finding 1).
     private func arm(_ serial: String, _ state: AppState) {
-        guard gateAllows(serial), Schedule.due(state, serial: serial, nowMs: clock.nowMs()),
+        let now = clock.nowMs()
+        if gateAllows(serial), Schedule.mayArm(state, serial: serial), let ring = state.rings[serial] {
+            let waitS = (Schedule.waitMs(ring, nowMs: now) + 999) / 1000
+            if waitS > 0 { log.note("background", "not due: the next attempt is in \(waitS) s") }
+        }
+        guard gateAllows(serial), Schedule.due(state, serial: serial, nowMs: now),
               inFlight[serial] == nil, let ring = state.rings[serial],
               !links.pending.contains(serial), !links.delayed.contains(serial), !links.connected.contains(serial)
         else { return }

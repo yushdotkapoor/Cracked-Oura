@@ -189,6 +189,7 @@ and its real sync. It does not block the reset.
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
    | `armed a connect in N s` | the same for the next sync: iOS starts it N seconds later, also when the app is suspended |
+   | `not due: the next attempt is in N s` | nothing was armed for now, as the next sync is N seconds away |
    | `connected before the next attempt: link cancelled` | iOS did not keep that delay: no session, and nothing is armed until the app is opened or refreshed. Report it |
    | `connected: session started` | the ring was in range and a sync session began |
    | `session ended: ok (…)` | that session ended cleanly; how: `caught up` (it drained the ring to the top), `stopped below the top` (the next session reads on), `the pass limit`, `the wizard waits` or `the background time ran out` (other endings: `error (…)` and `latched (…)`) |
@@ -196,6 +197,7 @@ and its real sync. It does not block the reset.
    | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
    | `link cancelled after a skipped session` | a skipped session's link was dropped |
    | `connect failed` | a pending connect failed |
+   | `refresh task: asked for in N s or later` | the app asked iOS for a background refresh; iOS decides whether and when |
    | `refresh task: started` | iOS ran the background refresh task (M 19: how often) |
    | `refresh task: completed after N ms` | how long that wake lasted |
    | `refresh task: expired` | iOS ended the wake first; a `completed after N ms` line still follows once the cancelled upload has returned |

@@ -129,6 +129,8 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.counters.pendingConnects, 0, "the wizard needs the link")
         try w.setNextAttempt("RINGA", w.now + 3 * W.hour)   // the wizard's own session: ok
         w.gate.leavePairing()
+        XCTAssertTrue(w.log.lines.contains { $0.contains("not due: the next attempt is in 10800 s") }, "\(w.log.lines)")
+        XCTAssertTrue(w.log.lines.contains { $0.contains("armed a connect in 10800 s") }, "\(w.log.lines)")
         for n in UInt64(1) ... 6 {
             let due = W.start + n * 3 * W.hour
             XCTAssertEqual(w.links.delayedUntil("RINGA"), due, "sync \(n)")
