@@ -5,7 +5,8 @@
 // They never touch the Keychain (the ring keys and the server credentials are kept in memory), the app's
 // state directory (state, outbox and the held bundle go to a new temporary directory), Bluetooth (the
 // central's driver is `ScriptedRingDriver`, which plays the scripted ring) or the network (the wizard's and
-// the status screen's server is the scripted one, and the connection factory makes no connection).
+// the status screen's server is the scripted one, the dashboard's is `ScriptedDashboardServer`, and the
+// connection factory makes no connection).
 // The ring is RING0001; the scripted server has authorised it.
 //
 // Debug builds only: a release build compiles none of this, and its app has no choice but the live parts.
@@ -122,6 +123,136 @@ struct NoBackupExclusion: BackupExcluding {
     func excludeFromBackup(_ directory: URL) throws {}
 }
 
+// MARK: - The dashboard
+
+/// The facade with three made-up days: a whole page a day, with every kind of section and one kind the app does
+/// not know. Its answers are JSON read through the real clients; any token is accepted.
+struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
+    static let days = ["2026-12-08", "2026-12-09", "2026-12-10"]
+
+    /// The one code that is granted, every time; any other is refused.
+    static let code = "ABCD-EFGH"
+    static let token = DashboardToken("cod1_00000000_" + String(repeating: "A", count: 43))!
+
+    let log: Log
+    static let connection = DashboardConnection(device: "iphone", address: ServerAddress.parse("https://scripted.example")!,
+                                                caDER: [], certificateDER: [])
+    private var address: ServerAddress { Self.connection.address }
+    func connection() throws -> DashboardConnection? { Self.connection }
+
+    init(log: Log) { self.log = log }
+
+    func access(_ code: DashboardCode) async -> DashboardGrant {
+        await ServerClient(address: address, token: DeviceToken("cor1_00000000_" + String(repeating: "A", count: 43))!, transport: self)
+            .grant(code, over: Self.connection, log: log)
+    }
+
+    func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer {
+        await DashboardClient(address: address, token: token, transport: self, log: log).today(day)
+    }
+
+    func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
+        if request.method == "POST" {
+            return .success(request.body == Array(#"{"code":"ABCDEFGH"}"#.utf8)
+                ? HTTPResponse(status: 200, headers: [:], body: Array("{\"contract\": 1, \"token\": \"\(Self.token.value)\"}".utf8))
+                : HTTPResponse(status: 409, headers: [:], body: Array(#"{"detail": "scripted", "code": "dashboard_not_granted"}"#.utf8)))
+        }
+        let query = request.url.query ?? ""
+        let index = query == "day=latest" ? Self.days.count - 1 : Self.days.firstIndex { query == "day=" + $0 }
+        guard let index else {
+            return .success(HTTPResponse(status: 404, headers: [:],
+                                         body: Array(#"{"detail": "No data for this day.", "code": "no_data"}"#.utf8)))
+        }
+        return .success(HTTPResponse(status: 200, headers: [:], body: Array(Self.page(index).utf8)))
+    }
+
+    /// The shapes of backend/src/app_view.py (UIScriptedPartsTests compares the keys with its captured page).
+    static func page(_ index: Int) -> String {
+        func day(_ i: Int) -> String { days.indices.contains(i) ? "\"\(days[i])\"" : "null" }
+        func spark(_ usual: Int, _ spread: Int) -> String {
+            let v = (0 ..< 30).map { $0 == 11 ? "null" : String(usual + ($0 * 7 + index * 3) % (2 * spread + 1) - spread) }
+            func flat(_ bound: Int) -> String { Array(repeating: String(bound), count: 30).joined(separator: ", ") }
+            return """
+            {"start": "2026-11-\(index == 0 ? "09" : String(9 + index))", "end": \(day(index)),
+             "v": [\(v.joined(separator: ", "))], "low": [\(flat(usual - spread / 2))], "high": [\(flat(usual + spread / 2))]}
+            """
+        }
+        func tile(_ id: String, _ label: String, _ value: Int, _ unit: String, _ place: String, good: String, spread: Int) -> String {
+            let usual = value - 4
+            return """
+            {"id": "\(id)", "source": "\(id)", "label": "\(label)", "display": "\(value) \(unit)", "value": \(value),
+             "unit": "\(unit)", "value_kind": "number", "vs_usual": "\(place)",
+             "sentence": "\(value) \(unit), against your usual \(usual) \(unit).", "diff": "4 \(unit) above your usual \(usual) \(unit)",
+             "baseline": \(usual), "low": \(usual - spread / 2), "high": \(usual + spread / 2),
+             "usual": "\(usual - spread / 2)–\(usual + spread / 2) \(unit)", "good": \(good), "note": null, "spark": \(spark(usual, spread))}
+            """
+        }
+        func score(_ kind: String, _ label: String, _ value: Int, _ place: String) -> String {
+            """
+            {"kind": "\(kind)", "id": "\(kind).score", "label": "\(label)", "value": \(value), "display": "\(value)",
+             "baseline": 80.0, "low": 76.0, "high": 85.0, "vs_usual": "\(place)", "good": null, "value_kind": "number"}
+            """
+        }
+        let verdict = "Sleep is above your usual; readiness and activity are in their usual range."
+        return """
+        {"contract": 1, "day": \(day(index)), "prev_day": \(day(index - 1)), "next_day": \(day(index + 1)),
+         "freshness": {"server_time_ms": null, "last_upload_at_ms": null, "last_record_local": "2026-12-10T07:05:00",
+                       "data_last_day": "2026-12-10", "text": "Data up to Thu, Dec 10, 07:05"},
+         "sections": [
+          {"kind": "verdict", "fallback": "\(verdict)", "sentence": "\(verdict)",
+           "scores": [\(score("sleep", "Sleep", 86 + index, "above")), \(score("readiness", "Readiness", 81 + index, "within")),
+                      \(score("activity", "Activity", 78 + index, "within"))],
+           "resilience": {"level": "solid", "label": "Solid"}},
+          {"kind": "night", "fallback": "Last night: 22:50 to 06:40, 7h 10m asleep.", "bedtime_start": "2026-12-09T22:50:00",
+           "bedtime_end": "2026-12-10T06:40:00", "stages": {"deep_s": 5400, "rem_s": 5700, "light_s": 14700, "awake_s": 2400},
+           "items": [
+            {"id": "night.total_sleep", "label": "Asleep", "display": "7h 10m", "value": 25800, "unit": "s", "value_kind": "duration"},
+            {"id": "night.efficiency", "label": "Efficiency", "display": "91%", "value": 91, "unit": "%", "value_kind": "number"},
+            {"id": "night.bedtime", "label": "Bedtime", "display": "22:50", "value": 22.8333, "unit": "h", "value_kind": "time_of_day"},
+            {"id": "night.wake_time", "label": "Wake time", "display": "06:40", "value": 6.6667, "unit": "h", "value_kind": "time_of_day"}]},
+          {"kind": "tiles", "fallback": "HRV \(58 + index) ms; Resting HR \(50 + index) bpm",
+           "items": [\(tile("night.average_hrv", "HRV", 58 + index, "ms", "above", good: "null", spread: 6)),
+                     \(tile("night.lowest_heart_rate", "Resting HR", 50 + index, "bpm", "well-above", good: "false", spread: 3))]},
+          {"kind": "alerts", "fallback": "Great recovery: HRV stayed above your usual. Stood out: Sleep efficiency 91% (usual 84%).",
+           "event": {"kind": "great_recovery", "title": "Great recovery", "start": \(day(index)), "end": \(day(index)), "days": 1,
+                     "summary": "HRV stayed above your usual.", "note": null},
+           "items": [{"id": "night.efficiency", "label": "Sleep efficiency", "display": "91%", "value": 91.0, "unit": "%",
+                      "value_kind": "number", "baseline": 84.0, "usual": "usual 84%", "z": 2.7, "direction": "up", "good": true,
+                      "reasons": ["great recovery"]}]},
+          {"kind": "week", "fallback": "A steady week.", "week_start": "2026-12-04", "week_end": "2026-12-10",
+           "headline": "A steady week.", "sentences": ["You slept 7 h 08 min a night on average, in line with your usual."]},
+          {"kind": "tags", "fallback": "Tags: Caffeine", "night_tags": [],
+           "tags": [{"label": "Caffeine", "code": "tag_generic_caffeine", "time": "14:00"}]},
+          {"kind": "workouts", "fallback": "Workouts: Cycling",
+           "items": [{"label": "Cycling", "intensity": "hard", "start_time": "2026-12-10T17:30:00", "end_time": "2026-12-10T18:35:00",
+                      "time": "17:30", "minutes": 65.0, "calories": 780.0, "distance_m": 9100.0,
+                      "display": "Hard · 1h 5m · 780 kcal · 9.1 km", "value_kind": "duration"}]},
+          {"kind": "from_a_newer_server", "fallback": "A section this app does not know yet."}]}
+        """
+    }
+}
+
+/// A dashboard token's store in memory. The owner is never asked.
+final class MemoryDashboardTokens: DashboardTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var kept: (token: DashboardToken, connection: DashboardConnection)?
+
+    init() {}
+    init(_ token: DashboardToken, for connection: DashboardConnection) { kept = (token, connection) }
+
+    private func token(for connection: DashboardConnection) -> DashboardToken? {
+        lock.withLock {
+            if kept?.connection != connection { kept = nil }
+            return kept?.token
+        }
+    }
+
+    func canStore() -> Bool { true }
+    func hasToken(for connection: DashboardConnection) throws -> Bool { token(for: connection) != nil }
+    func read(for connection: DashboardConnection) async throws -> DashboardToken? { token(for: connection) }
+    func store(_ token: DashboardToken, for connection: DashboardConnection) throws { lock.withLock { kept = (token, connection) } }
+}
+
 /// The scripted parts, and the scripted server and bundle folder the screens use with them.
 struct ScriptedFakes {
     static let argument = "-scriptedFakes"
@@ -131,6 +262,8 @@ struct ScriptedFakes {
     let ring: UIRing
     let server: UIServer
     let holding: BundleHolding
+    /// Today over the scripted facade, with a token on the phone: locked at first, and any unlock succeeds.
+    let dashboard: DashboardModel
     /// The temporary directory everything is kept in.
     let root: String
 
@@ -148,6 +281,8 @@ struct ScriptedFakes {
         server.backupLastOkMs = clock.nowMs()
         holding = BundleHolding(directory: URL(fileURLWithPath: root + "/PairingBundle", isDirectory: true),
                                 backup: NoBackupExclusion())
+        dashboard = DashboardModel(server: ScriptedDashboardServer(log: log),
+                                   tokens: MemoryDashboardTokens(ScriptedDashboardServer.token, for: ScriptedDashboardServer.connection), clock: clock)
         var parts = AppServices.Parts(
             files: files, directory: files.root, keychain: KeychainStore(backend: keychain), accounts: keychain,
             identities: MemoryIdentities(), connections: NoConnections(), cipher: XorCipher(), digest: CryptoKitDigest(),

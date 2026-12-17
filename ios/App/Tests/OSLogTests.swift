@@ -1500,6 +1500,9 @@ final class OSLogTests: XCTestCase {
             "StatusModel.swift: action.name": [StatusAction.clearLatch(Pause(reason: "any", atMs: 0)), .tryAgainUploads,
                                                 .resumeSync, .retryRejected].map(\.name),
             "WizardModel.swift: Self.describe(outcome)": ["finished", "latched"] + steps.map { "stopped at \($0)" },
+            // The dashboard: a facade answer's status and size.
+            "DashboardClient.swift: response.status": statuses + ["307", "404"],
+            "DashboardClient.swift: response.body.count": ["0", "59", "24047", "524289"],
             "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause"],
         ]
         var missing: [String] = []
@@ -1845,6 +1848,7 @@ final class OSLogTests: XCTestCase {
         XCTAssertEqual(LogScrubber.category("upload"), "upload")
         XCTAssertEqual(LogScrubber.category("pairing"), "pairing", "gap-g4-6")
         XCTAssertEqual(LogScrubber.category("background"), "background", "gap-g4-6")
+        XCTAssertEqual(LogScrubber.category("dashboard"), "dashboard")
         XCTAssertEqual(LogScrubber.category("BLE"), "other")
         XCTAssertEqual(LogScrubber.category("x\ny"), "other")
     }
