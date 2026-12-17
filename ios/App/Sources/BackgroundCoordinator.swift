@@ -375,7 +375,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             return
         }
         counters.armed += 1
-        log.note("background", afterMs == 0 ? "armed a connect" : "armed a connect in \(afterMs / 1000) s")
+        log.note("background", afterMs == 0 ? "armed a connect" : "armed a connect in \((afterMs + 999) / 1000) s")
     }
 
     private func gateAllows(_ serial: String) -> Bool {

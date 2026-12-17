@@ -217,6 +217,15 @@ final class BackgroundConnectRateTests: XCTestCase {
         XCTAssertEqual(w.ok("RINGA").runs.count, 2)
     }
 
+    /// The two log lines about one wait give the same number, rounded up as the driver does.
+    func testBothLogLinesRoundTheWaitUp() throws {
+        let w = try world(nextAttemptMs: W.start + 59_001)
+        w.coordinator.start()
+        for line in ["not due: the next attempt is in 60 s", "armed a connect in 60 s"] {
+            XCTAssertTrue(w.log.lines.contains { $0.contains(line) }, "\(line): \(w.log.lines)")
+        }
+    }
+
     // MARK: The phone's clock set back
 
     /// P5: the delayed connect comes at its time, though the phone's clock says it is an hour early. P5b: a connect for now,
