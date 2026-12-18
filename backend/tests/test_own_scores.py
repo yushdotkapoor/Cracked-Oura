@@ -293,7 +293,7 @@ def test_no_suggestion_names_an_own_id(near):
     assert "own." not in str(e.value)
 
 
-def test_metric_ids_take_own_ids_only_with_allow_own():
+def test_metric_ids_take_own_ids_only_with_allow_own(ring_days):
     for mid in OWN_IDS:
         with pytest.raises(InsightsError):
             insights_data.metric_id(mid)
