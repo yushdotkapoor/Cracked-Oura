@@ -14,7 +14,7 @@ final class CodecStateTests: XCTestCase {
         "battery_at_ms", "cutover_utc_ms", "offline_copy_confirmed",
         "clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",   // PKG-7
         "reset_read_id", "reset_read_done",   // PKG-7 z7e (H3)
-        "read_again_asked_ms",   // PKG-7a, the owner's "Read the ring again from the start"
+        "read_again_asked_ms", "read_again_mark_ms",   // PKG-7a, the owner's "Read the ring again from the start"
     ]
     static let outboxKeys: Set<String> = [
         "batch_id", "serial", "file", "attempts", "next_try_ms", "fetched_at_ms", "own_clock_records", "tz_at_ms",
@@ -81,6 +81,7 @@ final class CodecStateTests: XCTestCase {
         ring.resetReadId = "READ-2"
         ring.resetReadDone = "READ-1"
         ring.readAgainAskedMs = 1_700_000_000_123
+        ring.readAgainMarkMs = 1_700_000_000_100
         ring.unreachableSuspected = true
         ring.lastEvidenceMs = 1798761600000
         ring.lastNewDataMs = 1798761600001
@@ -149,7 +150,7 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(Set(ring.keys), Self.ringKeys)
         for key in ["hardware_id", "firmware", "bootloader", "api", "marker", "battery_percent", "battery_at_ms",
                     "clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",
-                    "reset_read_id", "reset_read_done", "read_again_asked_ms"] {
+                    "reset_read_id", "reset_read_done", "read_again_asked_ms", "read_again_mark_ms"] {
             XCTAssertTrue(ring[key] is NSNull, "ring \(key) must be null")
         }
         let entry = try XCTUnwrap((top["outbox"] as? [Any])?.first as? [String: Any])
@@ -300,11 +301,11 @@ final class CodecStateTests: XCTestCase {
         XCTAssertEqual(oldFrame, PhoneReading(wallMs: 7, mono: nil))
         XCTAssertEqual(Set(try XCTUnwrap(object["restart"] as? [String: Any]).keys), ["old_top_ms", "crossover_done", "counter_back", "ahead"])
         for key in ["clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",
-                    "reset_read_id", "reset_read_done", "read_again_asked_ms"] { XCTAssertNotNil(object.removeValue(forKey: key)) }
+                    "reset_read_id", "reset_read_done", "read_again_asked_ms", "read_again_mark_ms"] { XCTAssertNotNil(object.removeValue(forKey: key)) }
         let bare = try JSONDecoder().decode(RingState.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertNil(bare.clockEpoch); XCTAssertNil(bare.cleanBeforeMs); XCTAssertNil(bare.restartSeenMs); XCTAssertNil(bare.restart)
         XCTAssertNil(bare.cleanFrame); XCTAssertNil(bare.frozenSinceMs); XCTAssertNil(bare.resetReadId); XCTAssertNil(bare.resetReadDone)
-        XCTAssertNil(bare.readAgainAskedMs)
+        XCTAssertNil(bare.readAgainAskedMs); XCTAssertNil(bare.readAgainMarkMs)
 
         let z5Epoch = try JSONDecoder().decode(ClockEpoch.self, from: Data(#"{"epoch_ms": -5, "at_ms": 7}"#.utf8))
         XCTAssertEqual(z5Epoch, ClockEpoch(epochMs: -5, atMs: 7, offsetMs: 0, mono: nil, spanMs: 0))
@@ -318,7 +319,7 @@ final class CodecStateTests: XCTestCase {
         var top = try object(expected)
         var ring = try XCTUnwrap((top["rings"] as? [String: Any])?["SYNTHETIC0001"] as? [String: Any])
         for key in ["clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",
-                    "reset_read_id", "reset_read_done", "read_again_asked_ms"] { XCTAssertNotNil(ring.removeValue(forKey: key), key) }
+                    "reset_read_id", "reset_read_done", "read_again_asked_ms", "read_again_mark_ms"] { XCTAssertNotNil(ring.removeValue(forKey: key), key) }
         top["rings"] = ["SYNTHETIC0001": ring]
         var wizard = try XCTUnwrap(top["wizard"] as? [String: Any])
         XCTAssertEqual(Set(try XCTUnwrap(wizard.removeValue(forKey: "reset_page") as? [String: Any]).keys), ["wall_ms"])
@@ -326,7 +327,7 @@ final class CodecStateTests: XCTestCase {
         expected.wizard?.resetPage = nil
         var r = try XCTUnwrap(expected.rings["SYNTHETIC0001"])
         r.clockEpoch = nil; r.cleanBeforeMs = nil; r.restartSeenMs = nil; r.restart = nil
-        r.cleanFrame = nil; r.frozenSinceMs = nil; r.resetReadId = nil; r.resetReadDone = nil; r.readAgainAskedMs = nil
+        r.cleanFrame = nil; r.frozenSinceMs = nil; r.resetReadId = nil; r.resetReadDone = nil; r.readAgainAskedMs = nil; r.readAgainMarkMs = nil
         expected.rings = ["SYNTHETIC0001": r]
         XCTAssertEqual(try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: top)), expected)
     }

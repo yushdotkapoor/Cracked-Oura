@@ -310,10 +310,12 @@ public final class DrainEngine: @unchecked Sendable {
     /// PKG-7a (the Project Agent's ruling of 2026-12-18, option A): Status offers "Read the ring again from the start" only
     /// while a restart is marked that no counter going back proved (`restart_seen_ms` set, its note's `counter_back`
     /// false): a phone clock set forward after a relaunch leaves records below the cursor that nothing else re-reads. A
-    /// frozen reference (a step back) heals once the phone's clock is right, so it is not offered there. Nor again while
-    /// an ask waits for its session.
+    /// frozen reference (a step back) heals once the phone's clock is right, so it is not offered there. #0a8eaab2 (N1):
+    /// nor while any re-read runs (a second tap would start it again from 0), nor again for the mark an ask already
+    /// covered (`read_again_mark_ms`: its ask waiting, its re-read running or done). A new mark offers it again.
     public static func readAgainOffered(_ ring: RingState) -> Bool {
-        ring.restartSeenMs != nil && ring.restart?.counterBack == false && ring.readAgainAskedMs == nil
+        ring.restartSeenMs != nil && ring.restart?.counterBack == false && !ring.replaying
+            && ring.readAgainMarkMs != ring.restartSeenMs
     }
 
     /// The owner's tap: notes the ask, and nothing else; the next session's start runs E2's re-read
@@ -323,6 +325,7 @@ public final class DrainEngine: @unchecked Sendable {
     public static func askReadAgain(_ ring: inout RingState, nowMs: UInt64) -> Bool {
         guard readAgainOffered(ring) else { return false }
         ring.readAgainAskedMs = nowMs
+        ring.readAgainMarkMs = ring.restartSeenMs
         return true
     }
 

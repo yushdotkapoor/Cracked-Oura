@@ -99,12 +99,28 @@ final class UIStatusTests: XCTestCase {
         XCTAssertNil(StatusAction.syncNow.confirmation)
         var asked = s
         asked.rings[serial]?.readAgainAskedMs = Self.now
+        asked.rings[serial]?.readAgainMarkMs = seen
         XCTAssertEqual(warnings(asked), [StatusLine(.warning, notRead)])
         XCTAssertTrue(lines(asked).contains(StatusLine(.info, "The ring will be read again from the start at the next sync.")))
         XCTAssertFalse(lines(s).contains { $0.text.hasPrefix("The ring will be read again") })
         var back = s
         back.rings[serial]?.restart?.counterBack = true
         XCTAssertEqual(warnings(back), [StatusLine(.warning, notRead)], "counter back: the same one line, no button")
+        // N1 (#0a8eaab2): no button while any re-read runs; for the mark an owner's re-read covered, none again: while it
+        // runs, a line says so; once done (its re-anchor refused), the line says nothing more is needed. A new mark offers it.
+        var running = s
+        running.rings[serial]?.replaying = true
+        XCTAssertEqual(warnings(running), [StatusLine(.warning, notRead)], "E2's re-read running: no button")
+        running.rings[serial]?.readAgainMarkMs = seen
+        XCTAssertEqual(warnings(running), [StatusLine(.warning, notRead)])
+        XCTAssertTrue(lines(running).contains(StatusLine(.info, "The ring is being read again from the start; this can take a few syncs.")))
+        var done = running
+        done.rings[serial]?.replaying = false
+        XCTAssertEqual(warnings(done), [])
+        XCTAssertTrue(lines(done).contains(StatusLine(.info, "The ring restarted, or its clock jumped, on t\(seen). It has been read again from the start since; nothing more is needed.")))
+        XCTAssertFalse(lines(done).contains { $0.action == .readAgain(serial) || $0.text.hasPrefix("The ring is being read") })
+        done.rings[serial]?.restartSeenMs = seen + 1
+        XCTAssertEqual(warnings(done).first?.action, .readAgain(serial), "a new mark")
         var frozen = state()
         frozen.rings[serial]?.frozenSinceMs = seen
         frozen.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)

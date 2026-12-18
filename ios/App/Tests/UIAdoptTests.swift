@@ -115,7 +115,7 @@ final class UIAdoptStatusTests: XCTestCase {
             ("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true, true,
              ["[pairing] status: the ring's clock re-checked; the next sync measures it afresh", asked], String?.none),
             ("no clean time", Self.now, nil, true, false,
-             ["[pairing] status: the ring's clock was not re-checked (no reset time on the server, no monotonic clock, or a re-read under way)", asked], nil),
+             ["[pairing] status: the ring's clock was not re-checked (no reset time or no time from your server, or no monotonic clock)", asked], nil),
             ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, true, false,
              ["[pairing] status: the ring's clock was not re-checked: the phone's clock is over 5 min off your server's; nothing asked"],
              "Not read again: this phone's clock is more than 5 minutes off your server's. Set it right first (Settings, General, Date & Time, Set Automatically), then try again."),
@@ -180,6 +180,43 @@ final class UIAdoptStatusTests: XCTestCase {
             XCTAssertEqual(log.lines.count, lines, label)
             XCTAssertEqual(woken.value, 1, label)
         }
+    }
+
+    /// N3 (#0a8eaab2): a re-read that starts while the tap waits for the server's answer (a session's E2 crossover sets
+    /// `replaying`) leaves the tap nothing to ask: nothing recorded, no re-anchor, no wake, and a log line that says so.
+    func testReadAgainRecordsNothingWhenAReReadStartedMeanwhile() async throws {
+        let serial = self.serial
+        let root = NSTemporaryDirectory() + "ouraring-readagain-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        try store.update {
+            var r = entry("p")
+            r.restartSeenMs = Self.now - 3_600_000
+            r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
+            r.cleanBeforeMs = Self.now - 86_400_000 - 600_000
+            $0.rings[serial] = r
+        }
+        let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
+                            keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 2,
+                            cleanBeforeMs: Self.now - 86_400_000, serverNowMs: Self.now)
+        let log = RecordingLog()
+        final class Count: @unchecked Sendable { var value = 0 }
+        let woken = Count()
+        let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
+                            server: {
+                                try? store.update { $0.rings[serial]?.replaying = true }   // a session's crossover, meanwhile
+                                return .status(ServerStatus(role: "live", serverTimeMs: Self.now, rings: [ring], backupLastOkMs: nil))
+                            },
+                            wake: { woken.value += 1 })
+        await m.readAgain(serial: serial)
+        let after = try XCTUnwrap(try store.read().rings[serial])
+        XCTAssertNil(after.readAgainAskedMs)
+        XCTAssertNil(after.readAgainMarkMs)
+        XCTAssertNotNil(after.restartSeenMs, "no re-anchor")
+        XCTAssertEqual(woken.value, 0)
+        XCTAssertEqual(log.lines.filter { $0.hasPrefix("[pairing]") },
+                       ["[pairing] status: nothing asked: the ring is already being read again, or its restart mark changed"])
     }
 }
 

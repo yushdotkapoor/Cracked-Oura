@@ -140,6 +140,12 @@ public enum StatusLines {
     static func restartText(_ date: String) -> String {
         "The ring restarted, or its clock jumped, on \(date). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
     }
+    /// PKG-7a (#0a8eaab2, N1): the mark an owner's re-read covered, once it completed and its re-anchor was refused (no
+    /// reset time on the server, no monotonic clock): every record on the ring was read since, so nothing is left to do.
+    static func restartReadAgainText(_ date: String) -> String {
+        "The ring restarted, or its clock jumped, on \(date). It has been read again from the start since; nothing more is needed."
+    }
+    static let readingAgainText = "The ring is being read again from the start; this can take a few syncs."
     /// PKG-7a: why the owner's last "Read the ring again from the start" recorded nothing (the re-check refused).
     static let readAgainNoAnswerText = "Not read again: your server did not answer, so the ring's clock could not be re-checked. Try again when your server can be reached."
     static let readAgainClockOffText = "Not read again: this phone's clock is more than 5 minutes off your server's. Set it right first (Settings, General, Date & Time, Set Automatically), then try again."
@@ -220,9 +226,16 @@ public enum StatusLines {
                 lines.append(StatusLine(.warning, "The ring may hold data this app cannot read."))
             }
             if let seen = ring.restartSeenMs {
-                // One line, one button (#00ad2ed0); with the counter gone back E2 re-reads by itself: no button.
-                lines.append(StatusLine(.warning, restartText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil))
+                // One line, one button (#00ad2ed0); with the counter gone back E2 re-reads by itself: no button. N1: none
+                // while any re-read runs or for a mark an owner's re-read covered; once that re-read is done, it says so.
+                let covered = ring.readAgainMarkMs == seen
+                if covered, ring.readAgainAskedMs == nil, !ring.replaying {
+                    lines.append(StatusLine(.info, restartReadAgainText(time(seen))))
+                } else {
+                    lines.append(StatusLine(.warning, restartText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil))
+                }
                 if let refused = refusals[serial] { lines.append(StatusLine(.info, refused)) }
+                if covered, ring.readAgainAskedMs == nil, ring.replaying { lines.append(StatusLine(.info, readingAgainText)) }
             }
             if ring.readAgainAskedMs != nil { lines.append(StatusLine(.info, readAgainAskedText)) }
             if ring.cleanBeforeMs == nil { lines.append(StatusLine(.info, noCleanTimeText)) }
@@ -373,10 +386,13 @@ public final class StatusModel: @unchecked Sendable {
             log.note("pairing", "status: the owner's readAgain could not be saved")
             return
         }
-        guard asked else { return }
+        guard asked else {   // a re-read started, or the mark changed, while the server answered
+            log.note("pairing", "status: nothing asked: the ring is already being read again, or its restart mark changed")
+            return
+        }
         lock.withLock { refusals[serial] = nil }
         log.note("pairing", done ? "status: the ring's clock re-checked; the next sync measures it afresh"
-            : "status: the ring's clock was not re-checked (no reset time on the server, no monotonic clock, or a re-read under way)")
+            : "status: the ring's clock was not re-checked (no reset time or no time from your server, or no monotonic clock)")
         log.note("pairing", "status: the owner asked to read the ring again from the start; the next sync does it")
         wake()
     }
