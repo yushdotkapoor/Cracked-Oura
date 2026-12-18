@@ -209,3 +209,88 @@ def test_a_series_start_off_the_bedtime_start_misaligns_the_night():
     """An item-1 "no" for sleep: the series is stamped from its own start, an hour after bedtime_start."""
     n = _importer_night("2026-11-01T00:00:00-04:00")
     assert n["slots"][:120] == [None] * 120 and None not in n["slots"][120:]
+
+
+# --- Review c823757e item 5: the surviving mutants ---
+
+def _days(layers: dict, era="ring") -> dict:
+    """{back: values} -> {D - back: {"era": era, **values}}; a value "era" in a layer overrides it."""
+    return {D - timedelta(days=b): {"era": era, **v} for b, v in layers.items()}
+
+
+def test_body_temperature_spread_reads_its_own_era_only():
+    """S46: the D-1 ... D-60 deviations of the other era do not count (6.6)."""
+    n = _days({0: {"temperature_deviation": 0.2, "era": "oura"},
+               **{b: {"temperature_deviation": 0.0} for b in range(1, 8)}})
+    assert readiness.body_temperature(D, n) is None
+    for b in range(1, 8):
+        n[D - timedelta(days=b)]["era"] = "oura"
+    assert readiness.body_temperature(D, n) == pytest.approx(35)        # d = -2
+
+
+def test_sleep_balance_reads_its_own_era_only():
+    """S60: 9 ring nights and 1 Oura night in D-13 ... D are 9, below 10."""
+    n = _days({**{b: {"tst_s": 6.5 * 3600} for b in range(9)}, 9: {"tst_s": 6.5 * 3600, "era": "oura"}})
+    assert readiness.sleep_balance(D, n) is None
+    n[D - timedelta(days=9)]["era"] = "ring"
+    assert readiness.sleep_balance(D, n) is not None
+
+
+def _required(monkeypatch, rhr, hrv):
+    for name, value in (("resting_heart_rate", rhr), ("hrv_balance", hrv), ("body_temperature", 80),
+                        ("early_hrv", 80), ("sleep_balance", 80)):
+        monkeypatch.setattr(readiness, name, lambda day, nights, v=value: v)
+    monkeypatch.setattr(sleep, "raw_score", lambda day, nights: (None, {}))
+
+
+def test_readiness_needs_hrv_balance_too(monkeypatch):
+    """S48: HRV balance is required (3.7), not only resting HR."""
+    _required(monkeypatch, 80, None)
+    assert readiness.score(D, {D: {"era": "ring"}})[0] is None
+    _required(monkeypatch, None, 80)
+    assert readiness.score(D, {D: {"era": "ring"}})[0] is None
+    _required(monkeypatch, 80, 80)
+    assert readiness.score(D, {D: {"era": "ring"}})[0] == 80
+
+
+def test_hrv_long_mean_ends_at_d_minus_7():
+    """S43: D-6 is short only. Long D-8 ... D-13 (6) plus D-6 are not 7 long values."""
+    n = _days({**{b: {"ln_rmssd": 3.0} for b in range(8, 14)}, **{b: {"ln_rmssd": 2.95} for b in range(5)},
+               6: {"ln_rmssd": 3.0}})
+    assert readiness.hrv_balance(D, n) is None
+    n[D - timedelta(days=7)] = {"era": "ring", "ln_rmssd": 3.0}
+    assert readiness.hrv_balance(D, n) is not None
+
+
+def test_early_hrv_reads_both_eras_until_m14():
+    """S50: early HRV, like HRV balance, ignores the era while HRV_ERA_SPLIT is False (3.7's exception)."""
+    assert c.HRV_ERA_SPLIT is False
+    n = _days({0: {"early_ln_rmssd": 3.0}, **{b: {"early_ln_rmssd": 3.0, "era": "oura"} for b in range(1, 8)}})
+    assert readiness.early_hrv(D, n) == pytest.approx(90)
+
+
+def test_previous_night_is_rounded_before_the_unrounded_contributors_are_weighted(monkeypatch):
+    """S49 (choice 7: the rounded own sleep score) and S57 (weights act on unrounded contributors):
+    (70.4 + 70.4 + 71) / 3 = 70.6 -> 71; with the sleep score unrounded 70.47 -> 70; all rounded 70.33 -> 70."""
+    for name, value in (("resting_heart_rate", 70.4), ("hrv_balance", 70.4), ("body_temperature", None),
+                        ("early_hrv", None), ("sleep_balance", None)):
+        monkeypatch.setattr(readiness, name, lambda day, nights, v=value: v)
+    monkeypatch.setattr(sleep, "raw_score", lambda day, nights: (70.6, {}))
+    assert readiness.score(D, {D: {"era": "ring"}}) == (71, {"resting_heart_rate": 70, "hrv_balance": 70,
+                                                             "body_temperature": None, "early_hrv": None,
+                                                             "sleep_balance": None, "previous_night": 71})
+
+
+def test_hr_rule_looks_up_each_minute_at_its_centre():
+    """S30: minute j's HR window is the one holding start + 60 j + 30 s. A window [1:00, 6:00) flips minutes 1-5,
+    a window [30:30, 35:30) minutes 30-34; a lookup at the minute's start or end shifts one of them."""
+    hr = [(at(1), 100), (at(30.5), 100)] + [(at(60 + 5 * k), 50) for k in range(6)]
+    out = sw.hr_rule([False] * 90, [True] * 180, hr, T0, 90 * 60)
+    assert [j for j, v in enumerate(out) if v] == [1, 2, 3, 4, 5, 30, 31, 32, 33, 34]
+
+
+@pytest.mark.parametrize("seconds, slot", [(0, 0), (29, 0), (30, 1), (59, 1), (60, 2)])
+def test_a_stamp_lands_in_the_slot_it_falls_in(seconds, slot):
+    """S58: slot k holds [start + 30k s, start + 30(k+1) s): floored, not rounded or shifted."""
+    raw = [{"timestamp": (T0 + timedelta(seconds=seconds)).isoformat(), "value": 2}]
+    assert night.slots(raw, T0, 3) == [True if k == slot else None for k in range(3)]

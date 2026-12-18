@@ -445,6 +445,25 @@ def test_a_failed_held_out_run_leaves_the_ledger_byte_identical(tmp_path, capsys
     assert meta["ledger_sha256"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
 
 
+def test_a_change_to_the_wal_alone_is_a_database_change(tmp_path, capsys, monkeypatch):
+    """N6: immutable=1 ignores the -wal, so a write that lands only there must still stop the run."""
+    db = make_db(tmp_path / "db.sqlite")
+    wal = Path(str(db) + "-wal")
+    wal.write_bytes(b"\0" * 32)
+    real, calls = FakeScores.features, []
+
+    def features(self, conn, row, era):
+        if not calls:
+            calls.append(1)
+            with wal.open("ab") as f:
+                f.write(b"\0" * 32)
+        return real(self, conn, row, era)
+
+    monkeypatch.setattr(FakeScores, "features", features)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "development")
+    assert (code, [x["value"] for x in lines]) == (1, ["DatabaseChanged"])
+
+
 def test_an_opening_recorded_by_another_run_meanwhile_is_refused(tmp_path):
     ledger = tmp_path / "ledger.json"
     parts = {"development": [date(2026, 1, 1)], "h1": [date(2026, 2, 1)], "h2": [date(2026, 3, 1)]}
