@@ -101,15 +101,19 @@ final class UIAdoptStatusTests: XCTestCase {
                                    "[background] clocks: wall 1800000000000 ms, no monotonic clock"])
     }
 
-    /// PKG-7a landing condition 2: a phone clock set forward after a relaunch reads as a ring restart. The Status line
-    /// names the way out ("Re-check the ring's clock"); the tap asks the server afresh and re-anchors on its clean time.
-    /// Refused, with the mark kept, while the phone's clock is over 5 min off the server's, and when the server has no
-    /// clean time.
-    func testRecheckTheRingsClockClearsAnUnprovedRestart() async throws {
-        for (label, serverNow, clean, cleared) in [("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true),
-                                                   ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, false),
-                                                   ("no clean time", Self.now, nil, false)] {
-            let root = NSTemporaryDirectory() + "ouraring-recheck-" + UUID().uuidString.lowercased()
+    /// PKG-7a (the ruling of 2026-12-18, option A, one button): a phone clock set forward after a relaunch reads as a ring
+    /// restart with no counter going back. The line's one button is "Read the ring again from the start": it notes the
+    /// ask (the next session's start re-reads from 0), asks the server afresh and re-anchors on its clean time, then
+    /// wakes. Re-anchor is refused, with the mark kept, while the phone's clock is over 5 min off the server's, when the
+    /// server has no clean time, and with no answer; the ask stands in every case. A second tap does nothing.
+    func testReadAgainReanchorsWhenTheServerAllowsAndAlwaysAsks() async throws {
+        let refused = "[pairing] status: the ring's clock was not re-checked (the phone's clock over 5 min off the server's, no reset time on the server, or a restart the ring's counter proved)"
+        for (label, serverNow, clean, answers, cleared, last) in [
+            ("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true, true, "[pairing] status: the ring's clock re-checked; the next sync measures it afresh"),
+            ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, true, false, refused),
+            ("no clean time", Self.now, nil, true, false, refused),
+            ("no answer", Self.now, Self.now - 86_400_000, false, false, "[pairing] status: the ring's clock was not re-checked: no answer from your server")] {
+            let root = NSTemporaryDirectory() + "ouraring-readagain-" + UUID().uuidString.lowercased()
             defer { try? FileManager.default.removeItem(atPath: root) }
             let files = try DarwinFileStore(root: root + "/Ring")
             let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
@@ -119,6 +123,8 @@ final class UIAdoptStatusTests: XCTestCase {
                 r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
                 r.cleanBeforeMs = Self.now - 86_400_000 - 600_000
                 r.clockEpoch = ClockEpoch(epochMs: 1, atMs: Self.now - 3_600_000, offsetMs: 0, mono: nil, spanMs: 10_800_000)
+                r.cursorMs = 50
+                r.marker = Marker(tag: 0x60, ringMs: 49, bodySha256: "ab")
                 $0.rings[serial] = r
             }
             let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
@@ -128,24 +134,36 @@ final class UIAdoptStatusTests: XCTestCase {
             final class Count: @unchecked Sendable { var value = 0 }
             let woken = Count()
             let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
-                                server: { .status(ServerStatus(role: "live", serverTimeMs: serverNow, rings: [ring], backupLastOkMs: nil)) },
+                                server: { answers ? .status(ServerStatus(role: "live", serverTimeMs: serverNow, rings: [ring], backupLastOkMs: nil)) : .unreachable },
                                 wake: { woken.value += 1 })
-            let line = try XCTUnwrap(m.lines.first { $0.action == .recheckClock(serial) }, label)
-            XCTAssertTrue(line.text.contains("then tap Re-check the ring's clock."), label)
-            XCTAssertEqual(line.action?.title, "Re-check the ring's clock")
-            await m.recheckClock(serial: serial)
+            let buttons = m.lines.compactMap(\.action).filter { $0 != .syncNow }
+            XCTAssertEqual(buttons, [.readAgain(serial)], "\(label): one button")
+            let before = try XCTUnwrap(try store.read().rings[serial])
+            await m.readAgain(serial: serial)
             let after = try XCTUnwrap(try store.read().rings[serial])
+            XCTAssertEqual(after.readAgainAskedMs, Self.now, "\(label): the ask stands")
+            XCTAssertEqual(after.cursorMs, before.cursorMs, "\(label): the rebase waits for the next session")
+            XCTAssertEqual(after.marker, before.marker, label)
+            XCTAssertFalse(after.replaying, label)
             XCTAssertEqual(after.restartSeenMs == nil, cleared, label)
             XCTAssertEqual(after.clockEpoch == nil, cleared, label)
-            XCTAssertEqual(m.lines.contains { $0.action == .recheckClock(serial) }, !cleared, label)
-            XCTAssertEqual(woken.value, cleared ? 1 : 0, label)
-            XCTAssertEqual(log.lines.last, cleared ? "[pairing] status: the ring's clock re-checked; the next sync measures it afresh"
-                : "[pairing] status: the ring's clock was not re-checked (the phone's clock over 5 min off the server's, no reset time on the server, or a restart the ring's counter proved)", label)
+            XCTAssertFalse(m.lines.contains { $0.action == .readAgain(serial) }, label)
+            XCTAssertEqual(woken.value, 1, label)
+            XCTAssertEqual(log.lines.filter { $0.hasPrefix("[pairing]") },
+                           ["[pairing] status: the owner asked to read the ring again from the start; the next sync does it", last], label)
             if cleared {
                 XCTAssertEqual(after.cleanBeforeMs, Self.now - 86_400_000 - 600_000)
                 XCTAssertEqual(after.cleanFrame?.wallMs, Self.now)
                 XCTAssertNotNil(after.cleanFrame?.mono, "in memory, within this process")
+            } else {
+                XCTAssertEqual(after.cleanBeforeMs, before.cleanBeforeMs, label)
+                XCTAssertNil(after.cleanFrame, label)
             }
+            let lines = log.lines.count
+            await m.readAgain(serial: serial)
+            XCTAssertEqual(try store.read().rings[serial], after, "\(label): a second tap does nothing")
+            XCTAssertEqual(log.lines.count, lines, label)
+            XCTAssertEqual(woken.value, 1, label)
         }
     }
 }

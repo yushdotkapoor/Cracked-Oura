@@ -74,7 +74,7 @@ final class UIStatusTests: XCTestCase {
     func testTheRestartAndNoCleanTimeLines() {
         var s = state()
         s.rings[serial]?.restartSeenMs = Self.now - 5
-        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet, and a controlled reset is unavailable. If this phone's clock was changed, set it right (Settings, General, Date & Time, Set Automatically), then tap Re-check the ring's clock.", .recheckClock(serial)))
+        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet, and a controlled reset is unavailable."))
         let none = StatusLine(.info, "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server.")
         XCTAssertFalse(lines(s).contains(none))
         s.rings[serial]?.restartSeenMs = nil
@@ -89,61 +89,45 @@ final class UIStatusTests: XCTestCase {
     /// while an ask waits, with a line that says so.
     func testTheReadAgainLineAndItsOffer() {
         let seen = Self.now - 5
-        let notRead = "Some records may not have been read since t\(seen)."
+        let notRead = "The ring restarted, or its clock jumped, on t\(seen), and a controlled reset is unavailable. Some records may not have been read since t\(seen)."
         var s = state()
         s.rings[serial]?.restartSeenMs = seen
         s.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
-        XCTAssertEqual(warnings(s).last, StatusLine(.warning, notRead, .readAgain(serial)))
+        XCTAssertEqual(warnings(s), [StatusLine(.warning, notRead, .readAgain(serial))], "one line, one button")
         XCTAssertEqual(StatusAction.readAgain(serial).title, "Read the ring again from the start")
         XCTAssertEqual(StatusAction.readAgain(serial).confirmation, "This reads every record on the ring again, from the start. It takes longer than a normal sync. Nothing is lost: your server discards the records it already has. A sync running now finishes first; the next one reads from the start.")
-        XCTAssertNil(StatusAction.recheckClock(serial).confirmation)
         XCTAssertNil(StatusAction.syncNow.confirmation)
         var asked = s
         asked.rings[serial]?.readAgainAskedMs = Self.now
-        XCTAssertEqual(warnings(asked).last, StatusLine(.warning, notRead))
+        XCTAssertEqual(warnings(asked), [StatusLine(.warning, notRead)])
         XCTAssertTrue(lines(asked).contains(StatusLine(.info, "The ring will be read again from the start at the next sync.")))
         XCTAssertFalse(lines(s).contains { $0.text.hasPrefix("The ring will be read again") })
         var back = s
         back.rings[serial]?.restart?.counterBack = true
-        XCTAssertFalse(lines(back).contains { $0.text == notRead || $0.action == .readAgain(serial) }, "counter back")
+        XCTAssertEqual(warnings(back), [StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(seen). Records it made since may not all be readable yet, and a controlled reset is unavailable.")], "counter back: no button")
         var frozen = state()
         frozen.rings[serial]?.frozenSinceMs = seen
         frozen.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
-        XCTAssertFalse(lines(frozen).contains { $0.text.hasPrefix("Some records") || $0.action == .readAgain(serial) }, "frozen")
+        XCTAssertFalse(lines(frozen).contains { $0.text.contains("Some records") || $0.action == .readAgain(serial) }, "frozen")
     }
 
-    /// The tap (after the owner confirmed) notes the ask and wakes the background; nothing else changes, so a running
-    /// session is not touched (the engine takes it at the next session's start). A stale tap, or one where it is not
-    /// offered, does nothing.
-    func testTheReadAgainTapNotesTheAskOnly() throws {
-        for counterBack in [false, true] {
-            let root = NSTemporaryDirectory() + "ouraring-readagain-" + UUID().uuidString.lowercased()
-            defer { try? FileManager.default.removeItem(atPath: root) }
-            let files = try DarwinFileStore(root: root + "/Ring")
-            let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
-            let syncs = Syncs()
-            let log = RecordingLog()
-            let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
-                                server: { .unreachable }, wake: { syncs.add() }, time: { "t\($0)" })
-            try store.update {
-                $0.rings[serial] = ring {
-                    $0.restartSeenMs = Self.now - 5
-                    $0.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: counterBack)
-                    $0.cursorMs = 50
-                    $0.marker = Marker(tag: 0x60, ringMs: 49, bodySha256: "ab")
-                }
+    /// The tap (after the owner confirmed) goes through `StatusModel.readAgain` (UIAdoptStatusTests has its re-anchor
+    /// cases). Where it is not offered (the counter went back) the action does nothing: no ask, no server call, no wake.
+    /// `perform` with a button not on the screen does nothing either.
+    func testTheReadAgainTapIsRefusedWhereNotOffered() async throws {
+        let (m, store, _, syncs, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try store.update {
+            $0.rings[serial] = ring {
+                $0.restartSeenMs = Self.now - 5
+                $0.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: true)
             }
-            let before = try XCTUnwrap(try store.read().rings[serial])
-            m.perform(.readAgain(serial))
-            var expected = before
-            if !counterBack { expected.readAgainAskedMs = Self.now }
-            XCTAssertEqual(try store.read().rings[serial], expected, "counter back \(counterBack)")
-            XCTAssertEqual(syncs.value, counterBack ? 0 : 1)
-            XCTAssertEqual(log.lines, counterBack ? [] : ["[pairing] status: the owner asked to read the ring again from the start; the next sync does it"])
-            m.perform(.readAgain(serial))   // stale: the button is gone while the ask waits
-            XCTAssertEqual(syncs.value, counterBack ? 0 : 1)
-            XCTAssertEqual(try store.read().rings[serial], expected)
         }
+        let before = try store.read()
+        m.perform(.readAgain(serial))
+        await m.readAgain(serial: serial)
+        XCTAssertEqual(try store.read(), before)
+        XCTAssertEqual(syncs.value, 0)
     }
 
     // MARK: - M4: the uploader, the credentials, the server's answer

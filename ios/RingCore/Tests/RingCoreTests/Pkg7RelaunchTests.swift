@@ -237,9 +237,11 @@ final class Pkg7RelaunchTests: XCTestCase {
     /// The forward case (link 4, relaunch +3 h): through session 20 the 38 records stay unread, with the restart marked and
     /// no counter going back. The owner's ask is offered; it changes nothing but the ask until the next session's start,
     /// which runs E2's re-read from 0 (logged without a count). From that one session on nothing is unsealed, in sorted and in filter
-    /// order, and CR4 still refuses (the mark stays: re-anchor is its way out).
+    /// order. The same button re-anchors when the server's answer allows it (StatusModel.readAgain): refused with the
+    /// phone's clock still 3 h off, so the mark stays and CR4 refuses; with the clock set right it clears the mark, the
+    /// next FINAL links afresh, and nothing is unsealed either (`report` fails on CR4 holding over an unsealed record).
     func testLink4ForwardStepTheOwnersReadAgainReadsEverything() {
-        for order in [SimRing.Order.sorted, .filter] {
+        for (order, clockSetRight) in [(SimRing.Order.sorted, false), (.filter, false), (.sorted, true), (.filter, true)] {
             let (w, all) = link4("read again", order, relaunch: true, step: 3 * 3_600_000)
             XCTAssertEqual(all.last!.unsealed, 38, "\(order): the old behaviour")
             XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order)")
@@ -251,19 +253,28 @@ final class Pkg7RelaunchTests: XCTestCase {
             expected.readAgainAskedMs = w.now
             XCTAssertEqual(w.ringState, expected, "\(order): the tap notes the ask, nothing else")
             XCTAssertFalse(DrainEngine.readAgainOffered(w.ringState), "\(order): not offered again while the ask waits")
+            if clockSetRight { w.phone.offsetMs = 0 }
+            let value = w.ringState.cleanBeforeMs
+            var anchored = false
+            w.setRing { anchored = DrainEngine.reanchor(&$0, serverValueMs: value, serverNowMs: w.now,
+                                                         phoneNowMs: w.phone.nowMs(), mono: w.phone.monotonic()) }
+            XCTAssertEqual(anchored, clockSetRight, "\(order): re-anchor only with the phone's clock within 5 min")
+            XCTAssertEqual(w.ringState.restartSeenMs == nil, clockSetRight)
+            XCTAssertNotNil(w.ringState.readAgainAskedMs, "re-anchor keeps the ask")
             var unsealed: [Int] = []
             for n in 1 ... 2 {
                 live(w, hours: 3, each: 20)
                 let seen = report("read again", w)
                 unsealed.append(seen.unsealed)
-                XCTAssertFalse(seen.pred, "\(order): CR4 refuses")
+                if !clockSetRight { XCTAssertFalse(seen.pred, "\(order): CR4 refuses") }
                 let started = seen.lines.filter { $0.contains("the owner asked to read the ring again") }
                 XCTAssertEqual(started, n == 1 ? ["drain: rebase: the owner asked to read the ring again; this session reads from the start"] : [], "\(order)")
             }
-            print("RELAUNCH read again \(order): unsealed \(unsealed)")
+            print("RELAUNCH read again \(order) clock set right \(clockSetRight): unsealed \(unsealed), restartSeen \(w.ringState.restartSeenMs != nil)")
             XCTAssertEqual(unsealed, [0, 0], "\(order): nothing unsealed from the first session after the ask")
             XCTAssertNil(w.ringState.readAgainAskedMs)
             XCTAssertFalse(w.ringState.replaying, "\(order): the re-read completed")
+            XCTAssertEqual(w.ringState.restartSeenMs == nil, clockSetRight, "\(order): no new mark after re-anchor")
         }
     }
 
