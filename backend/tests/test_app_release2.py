@@ -402,6 +402,7 @@ def test_the_error_table():
     ("/night/latest?session=", "bad_query"), ("/night/latest?session=0&session=1", "bad_query"),
     ("/metric/night.average_hrv?days=7", "bad_query"), ("/metric/night.average_hrv?days=", "bad_query"),
     ("/metric/night.average_hrv?days=30&days=90", "bad_query"), ("/metric/night.average_hrv?days=366", "bad_query"),
+    ("/metric/night.average_hrv?days=400", "bad_query"), ("/metric/night.average_hrv?days=0", "bad_query"),
     ("/metric/night.average_hrv?end=<script>", "bad_day"), ("/metric/night.average_hrv?end=", "bad_day"),
     ("/week?week_end=2026-13-01", "bad_day"), ("/week?week_end=x&week_end=y", "bad_day"),
     ("/metric/not.a.metric", "not_found"), ("/metric/<b>x</b>", "not_found"),
@@ -475,7 +476,7 @@ def test_a_night_series_breaks_at_a_gap_and_keeps_nulls():
     assert app_detail.night_series([{"t": "2026-12-10T01:00:00", "v": None}]) is None
     assert app_detail.night_series([]) is None
     # Many gaps: one null each, still under the cap.
-    many = [p for i in range(200) for p in _points(1, start=datetime(2026, 12, 9) + timedelta(hours=i))]
+    many = [p for i in range(400) for p in _points(1, start=datetime(2026, 12, 9) + timedelta(hours=i))]
     assert len(app_detail.night_series(many)["t"]) <= 400
 
 
