@@ -1393,6 +1393,18 @@ agent.
 
 **If it fails:** "No sync log is stored" means that no phone has sent one yet, or that you deleted it.
 
+To read the same log as a short summary, night by night (background syncs while the phone was locked, the loop
+sign, and the drift of the phone's two clocks):
+
+```sh
+backend/venv/bin/python -m backend.src.devtools.sync_log_summary
+```
+
+It prints counts, durations and times only, never a line of the log, so its output is safe to paste. Its last two
+lines are the verdicts: `Clock check: PASS`, `REVERT (...)` or `NO DATA (...)`, and on how many locked nights a
+background sync was seen. A night is 00:00 to 07:00 server time; it counts as locked when the app was not opened
+in it. It changes nothing, and it does not need the service.
+
 To delete one phone's log:
 
 ```sh
