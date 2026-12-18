@@ -182,6 +182,53 @@ final class UIAdoptStatusTests: XCTestCase {
         }
     }
 
+    /// N7 (#fe40e89c): a refusal shown under the restart line goes away with the next recorded ask, also one whose re-anchor
+    /// is refused for want of a clean time (the mark stays), and whenever the mark changes or clears; it never comes back
+    /// for a later mark.
+    func testTheReadAgainRefusalClearsWithAnAskOrANewMark() async throws {
+        let serial = self.serial
+        let noAnswer = "Not read again: your server did not answer, so the ring's clock could not be re-checked. Try again when your server can be reached."
+        for next in ["an ask, no clean time", "a new mark", "the mark cleared"] {
+            let root = NSTemporaryDirectory() + "ouraring-readagain-" + UUID().uuidString.lowercased()
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let files = try DarwinFileStore(root: root + "/Ring")
+            let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+            try store.update {
+                var r = entry("p")
+                r.restartSeenMs = Self.now - 3_600_000
+                r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
+                r.cleanBeforeMs = Self.now - 86_400_000 - 600_000
+                $0.rings[serial] = r
+            }
+            let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
+                                keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 2,
+                                cleanBeforeMs: nil, serverNowMs: Self.now)
+            final class Answers: @unchecked Sendable { var up = false }
+            let answers = Answers()
+            let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: RecordingLog(),
+                                server: { answers.up ? .status(ServerStatus(role: "live", serverTimeMs: Self.now, rings: [ring], backupLastOkMs: nil)) : .unreachable },
+                                wake: {})
+            await m.readAgain(serial: serial)
+            XCTAssertTrue(m.lines.contains(StatusLine(.info, noAnswer)), next)
+            switch next {
+            case "an ask, no clean time":
+                answers.up = true
+                await m.readAgain(serial: serial)
+                XCTAssertNotNil(try store.read().rings[serial]?.readAgainAskedMs, next)
+                XCTAssertNotNil(try store.read().rings[serial]?.restartSeenMs, "\(next): the mark stays")
+            case "a new mark":
+                try store.update { $0.rings[serial]?.restartSeenMs = Self.now - 60_000 }
+            default:
+                try store.update { $0.rings[serial]?.restartSeenMs = nil }
+            }
+            XCTAssertFalse(m.lines.contains { $0.text.hasPrefix("Not read again") }, next)
+            if next != "an ask, no clean time" {   // and never back for the old mark's value either
+                try store.update { $0.rings[serial]?.restartSeenMs = Self.now - 3_600_000 }
+                XCTAssertFalse(m.lines.contains { $0.text.hasPrefix("Not read again") }, "\(next), then the old mark again")
+            }
+        }
+    }
+
     /// N3 (#0a8eaab2): a re-read that starts while the tap waits for the server's answer (a session's E2 crossover sets
     /// `replaying`) leaves the tap nothing to ask: nothing recorded, no re-anchor, no wake, and a log line that says so.
     func testReadAgainRecordsNothingWhenAReReadStartedMeanwhile() async throws {

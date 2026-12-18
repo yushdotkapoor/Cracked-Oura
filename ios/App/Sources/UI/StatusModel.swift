@@ -306,7 +306,8 @@ public final class StatusModel: @unchecked Sendable {
     /// The phone's clocks as the last status answer arrived: re-anchor's frame (in memory only, as every reading).
     private var answeredAt: (wallMs: UInt64, mono: MonoReading?)?
     /// PKG-7a: per ring, why the owner's last read-again tap recorded nothing; in memory until a tap records the ask.
-    private var refusals: [String: String] = [:]
+    /// N7 (#fe40e89c): with the restart mark it was given for; dropped once that mark changes or clears.
+    private var refusals: [String: (markMs: UInt64, text: String)] = [:]
 
     /// `server` asks `GET status` with the credentials in force; `extras` reads the facts held in memory each
     /// time the lines are drawn; `wake` (AppServices.wake) re-arms the background and kicks the uploader
@@ -330,7 +331,10 @@ public final class StatusModel: @unchecked Sendable {
         guard let now = try? state.read() else { return [StatusLine(.warning, "The app's state cannot be read now. Unlock the phone and try again.")] }
         let rejected = ((try? files.list(state.rejectedDirectory)) ?? []).filter { $0.hasSuffix(".orb") }.count
         return StatusLines.lines(state: now, rejected: rejected, server: lock.withLock { report }, extras: extras(),
-                                 nowMs: clock.nowMs(), time: time, refusals: lock.withLock { refusals })
+                                 nowMs: clock.nowMs(), time: time, refusals: lock.withLock {
+            refusals = refusals.filter { now.rings[$0.key]?.restartSeenMs == $0.value.markMs }
+            return refusals.mapValues(\.text)
+        })
     }
 
     /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2) and, when
@@ -360,17 +364,17 @@ public final class StatusModel: @unchecked Sendable {
     /// session. Then the background is woken. Batches take their dating from the session's own clock record, never from
     /// the chain re-anchor drops, so re-anchoring before the re-read dates nothing differently. Logs each outcome.
     public func readAgain(serial: String) async {
-        guard let ring = try? state.read().rings[serial], DrainEngine.readAgainOffered(ring) else { return }
+        guard let ring = try? state.read().rings[serial], DrainEngine.readAgainOffered(ring), let mark = ring.restartSeenMs else { return }
         await refresh()
         let (answer, at) = lock.withLock { (report, answeredAt) }
         guard case .status(let status)? = answer, let at, let info = status.rings.first(where: { $0.serial == serial }) else {
             log.note("pairing", "status: the ring's clock was not re-checked: no answer from your server; nothing asked")
-            lock.withLock { refusals[serial] = StatusLines.readAgainNoAnswerText }
+            lock.withLock { refusals[serial] = (mark, StatusLines.readAgainNoAnswerText) }
             return
         }
         if let serverNow = info.serverNowMs, (at.wallMs > serverNow ? at.wallMs - serverNow : serverNow - at.wallMs) > DrainEngine.maxSkewMs {
             log.note("pairing", "status: the ring's clock was not re-checked: the phone's clock is over 5 min off your server's; nothing asked")
-            lock.withLock { refusals[serial] = StatusLines.readAgainClockOffText }
+            lock.withLock { refusals[serial] = (mark, StatusLines.readAgainClockOffText) }
             return
         }
         var asked = false, done = false
