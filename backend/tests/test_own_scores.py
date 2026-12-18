@@ -132,7 +132,7 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     assert day["scores"]["sleep"]["score"] == 70  # Oura's, untouched
     own = day["own_scores"]
     assert set(own) == {"version", "sleep", "readiness", "activity"}
-    assert own["version"] == "own-1" and own["activity"] is None
+    assert own["version"] == "own-2" and own["activity"] is None
     # Sleep: total sleep 6 h -> 66 2/3; efficiency 100 %, latency 0, WASO 0 with no awakening, midpoint 03:00 at
     # the usual 03:00: each 100. (2 x 66.67 + 4 x 100) / 6 = 88.9 -> 89.
     sleep = own["sleep"]
@@ -153,11 +153,15 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     assert {c["key"]: (c["score"], c["input"], c["unit"]) for c in ready["contributors"]} == {
         "resting_heart_rate": (35, 52, "bpm"), "hrv_balance": (90, 40, "ms"), "body_temperature": (None, None, "°C"),
         "early_hrv": (None, None, "ms"), "sleep_balance": (100, None, None), "previous_night": (89, None, None)}
+    # own-2: early HRV weighs 0, so it is shown as not counted; the others keep their plain labels
+    assert {c["key"]: c["label"] for c in ready["contributors"]}["early_hrv"] == "Early-night HRV (not counted)"
+    assert [c["label"] for c in ready["contributors"] if "not counted" in c["label"]] == \
+        ["Early-night HRV (not counted)"]
 
 
 def test_the_switch_is_off_by_default_and_each_component_shows_alone(ring_days, switch):
     assert own_scores.shown() == set()
-    assert _block(LAST) == {"version": "own-1", "sleep": None, "readiness": None, "activity": None}
+    assert _block(LAST) == {"version": "own-2", "sleep": None, "readiness": None, "activity": None}
     switch(["sleep"])
     own = _block(LAST)
     assert own["sleep"]["score"] == 89 and own["readiness"] is None

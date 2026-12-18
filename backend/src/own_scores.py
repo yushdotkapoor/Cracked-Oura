@@ -132,8 +132,9 @@ def component(kind: str, day: date, found: dict) -> dict:
             return {**entry, "reason": f"Calibrating: {n} of {c.BASELINE_MIN_VALUES} nights"}
     score, values = scores.score(kind, day, found)
     inputs = _inputs(kind, day, found)
-    entry["contributors"] = [{"key": k, "label": LABELS[k], "score": v, "input": inputs[k][0], "unit": inputs[k][1]}
-                             for k, v in values.items()]
+    weights = c.READINESS_WEIGHTS if kind == "readiness" else c.SLEEP_WEIGHTS
+    entry["contributors"] = [{"key": k, "label": LABELS[k] + (" (not counted)" if weights[k] == 0 else ""),
+                              "score": v, "input": inputs[k][0], "unit": inputs[k][1]} for k, v in values.items()]
     if score is None:
         missing = [LABELS[k].lower() for k in REQUIRED[kind] if values.get(k) is None]
         entry["reason"] = "Not enough data: " + (", ".join(missing) if missing else "too few contributors")

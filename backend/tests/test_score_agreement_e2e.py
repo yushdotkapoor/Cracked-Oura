@@ -64,7 +64,7 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
     assert ("sleep", "score") in v1 and ("readiness", "score") in v1
     v2 = {(line["component"], line["metric"]) for line in lines if line["section"] == "V2"}
     assert {("items-motion-1", "tst"), ("own-sw-1", "tst")} <= v2
-    assert {"value": "own-1", "statistic": "version"}.items() <= next(
+    assert {"value": "own-2", "statistic": "version"}.items() <= next(
         line for line in lines if line["statistic"] == "version").items()
 
     for candidate in sa.CANDIDATES:

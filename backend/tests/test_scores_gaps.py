@@ -64,8 +64,8 @@ def test_readiness_weights_all_six_contributors():
         if b < 5:
             n[D - timedelta(days=b)]["ln_rmssd"] = 2.95
     n[D].update({"lowest_hr": 50, "skin_plateau": 34.15, "early_ln_rmssd": 2.9, "efficiency": 85, "latency_s": 600})
-    # 90, 65, 50, 35, 60, 92: 392 / 6 = 65.33
-    assert scores.score("readiness", D, n) == (65, {"resting_heart_rate": 90, "hrv_balance": 65,
+    # own-2: early HRV (35) is reported but weighs 0: 90, 65, 50, 60, 92: 357 / 5 = 71.4 (own-1, all six: 65)
+    assert scores.score("readiness", D, n) == (71, {"resting_heart_rate": 90, "hrv_balance": 65,
                                                     "body_temperature": 50, "early_hrv": 35, "sleep_balance": 60,
                                                     "previous_night": 92})
 
