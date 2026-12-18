@@ -114,6 +114,15 @@ public final class TodayScreen: @unchecked Sendable {
     }
 }
 
+extension TodayFace {
+    /// The same face with other words: a detail screen's for the same state.
+    func saying(_ words: String?) -> TodayFace {
+        var face = self
+        face.text = words
+        return face
+    }
+}
+
 /// What Today shows for a state of the dashboard.
 public struct TodayFace: Equatable, Sendable {
     public enum Tap: Equatable, Sendable { case unlock, connect, getAccess, reload }

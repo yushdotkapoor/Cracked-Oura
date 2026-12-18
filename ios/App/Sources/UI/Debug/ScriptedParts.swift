@@ -155,6 +155,11 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
         await DashboardClient(address: address, token: token, transport: self, log: log).today(day)
     }
 
+    /// The Sleep and Trends tabs and the metric screens: no data (any path but Today's answers 404 `no_data`).
+    func fetch(_ path: DashboardPath, token: DashboardToken, over connection: DashboardConnection) async -> DashboardFetch {
+        await DashboardClient(address: address, token: token, transport: self, log: log).fetch(path)
+    }
+
     func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
         guard network.isOn else { return .failure(.timeout) }
         if request.method == "POST" {

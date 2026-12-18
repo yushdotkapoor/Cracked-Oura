@@ -405,7 +405,7 @@ def _assert_error(res, code, *secrets):
 def test_the_error_statuses_are_the_contracts():
     """_assert_error compares with the table itself, so the statuses the app acts on are written out here."""
     assert {code: status for code, (status, _) in app_routes.ERRORS.items()} == {
-        "bad_day": 400, "no_data": 404, "not_found": 404, "internal": 500}
+        "bad_day": 400, "bad_query": 400, "no_data": 404, "not_found": 404, "internal": 500}
 
 
 @pytest.mark.parametrize("query", [

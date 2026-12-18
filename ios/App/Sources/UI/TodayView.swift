@@ -18,14 +18,18 @@ struct TodayView: View {
     let follow: (SyncStrip.Kind) -> Void
     /// To the Server screen.
     let connect: () -> Void
+    /// To a metric, the night on Sleep or the week on Trends.
+    let go: (DashboardLink) -> Void
     @StateObject private var redraw: Redraw
     @State private var tick = 0
     @Environment(\.scenePhase) private var scenePhase
 
-    init(screen: TodayScreen, follow: @escaping (SyncStrip.Kind) -> Void, connect: @escaping () -> Void) {
+    init(screen: TodayScreen, follow: @escaping (SyncStrip.Kind) -> Void, connect: @escaping () -> Void,
+         go: @escaping (DashboardLink) -> Void) {
         self.screen = screen
         self.follow = follow
         self.connect = connect
+        self.go = go
         _redraw = StateObject(wrappedValue: Redraw(screen.dashboard.onChange))
     }
 
@@ -43,7 +47,7 @@ struct TodayView: View {
                 if face.showsDays { DayHeader(title: screen.dayTitle, day: screen.dashboard.day, dashboard: screen.dashboard) }
                 StateCard(face: face, dashboard: screen.dashboard, perform: perform)
                 if let page = face.page {
-                    PageView(page: page)
+                    PageView(page: page, go: go)
                         .privacySensitive()
                         .opacity(scenePhase == .active ? 1 : 0)   // a chart is not redacted
                 }
@@ -143,8 +147,8 @@ private struct DayHeader: View {
     }
 }
 
-/// What a state says and offers; nothing while the page is simply up.
-private struct StateCard: View {
+/// What a state says and offers; nothing while the page is simply up. Also over the Sleep and Trends tabs.
+struct StateCard: View {
     let face: TodayFace
     let dashboard: DashboardModel
     let perform: (TodayFace.Tap) -> Void
@@ -197,7 +201,7 @@ private struct CodeEntry: View {
 
 // MARK: - The page
 
-private struct Card<Content: View>: View {
+struct Card<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -208,7 +212,7 @@ private struct Card<Content: View>: View {
     }
 }
 
-private struct CardTitle: View {
+struct CardTitle: View {
     let title: String
     init(_ title: String) { self.title = title }
     var body: some View {
@@ -218,16 +222,23 @@ private struct CardTitle: View {
 
 private struct PageView: View {
     let page: TodayPage
+    let go: (DashboardLink) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(page.sections.enumerated()), id: \.offset) { _, section in
                 switch section.drawn {
                 case .verdict(let verdict)?: VerdictCard(verdict: verdict)
-                case .night(let night)?: NightCard(night: night)
-                case .tiles(let tiles)?: TileGrid(tiles: tiles.items)
-                case .alerts(let alerts)?: AlertsCard(alerts: alerts)
-                case .week(let week)?: WeekCard(week: week)
+                case .night(let night)?:
+                    Button { go(.night(page.day)) } label: { NightCard(night: night) }.buttonStyle(.plain).accessibilityHint("Opens Sleep")
+                case .tiles(let tiles)?: TileGrid(tiles: tiles.items, day: page.day, go: go)
+                case .alerts(let alerts)?: AlertsCard(alerts: alerts, day: page.day, go: go)
+                case .week(let week)?:
+                    if let link = week.link {
+                        Button { go(link) } label: { WeekCard(week: week) }.buttonStyle(.plain).accessibilityHint("Opens Trends")
+                    } else {
+                        WeekCard(week: week)
+                    }
                 case .tags(let tags)?: TagsCard(tags: tags)
                 case .workouts(let workouts)?: WorkoutsCard(workouts: workouts.items)
                 case nil: if !section.fallback.isEmpty { Card { Text(verbatim: section.fallback) } }
@@ -351,10 +362,18 @@ private extension Color {
 
 private struct TileGrid: View {
     let tiles: [Tiles.Tile]
+    let day: DashboardDay
+    let go: (DashboardLink) -> Void
 
     var body: some View {
         Columns(minimum: 150) {
-            ForEach(Array(tiles.enumerated()), id: \.offset) { _, tile in TileView(tile: tile) }
+            ForEach(Array(tiles.enumerated()), id: \.offset) { _, tile in
+                if let link = tile.link(day) {
+                    Button { go(link) } label: { TileView(tile: tile) }.buttonStyle(.plain)
+                } else {
+                    TileView(tile: tile)
+                }
+            }
         }
     }
 }
@@ -447,6 +466,8 @@ private struct SparkDescriptor: AXChartDescriptorRepresentable {
 
 private struct AlertsCard: View {
     let alerts: Alerts
+    let day: DashboardDay
+    let go: (DashboardLink) -> Void
 
     var body: some View {
         Card {
@@ -459,20 +480,34 @@ private struct AlertsCard: View {
             if !alerts.items.isEmpty {
                 CardTitle("Stood out")
                 ForEach(Array(alerts.items.enumerated()), id: \.offset) { _, alert in
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: alert.label + " " + alert.display)
-                            let more = ([alert.usual].compactMap { $0 } + alert.reasons).joined(separator: " · ")
-                            if !more.isEmpty { Text(verbatim: more).font(.caption).foregroundStyle(.secondary) }
-                        }
-                    } icon: {
-                        Image(systemName: alert.direction == "down" ? "arrow.down" : "arrow.up")
-                            .foregroundStyle(alert.good == true ? Color.green : alert.good == false ? Color.orange : Color.secondary)
+                    if let link = alert.link(day) {
+                        Button { go(link) } label: { AlertRow(alert: alert) }.buttonStyle(.plain)
+                    } else {
+                        AlertRow(alert: alert)
                     }
-                    .accessibilityElement(children: .combine)
                 }
             }
         }
+    }
+}
+
+private struct AlertRow: View {
+    let alert: Alerts.Alert
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: alert.label + " " + alert.display)
+                let more = ([alert.usual].compactMap { $0 } + alert.reasons).joined(separator: " · ")
+                if !more.isEmpty { Text(verbatim: more).font(.caption).foregroundStyle(.secondary) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } icon: {
+            Image(systemName: alert.direction == "down" ? "arrow.down" : "arrow.up")
+                .foregroundStyle(alert.good == true ? Color.green : alert.good == false ? Color.orange : Color.secondary)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
