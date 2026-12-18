@@ -21,7 +21,7 @@ from sqlalchemy.engine import Connection
 
 from . import scores
 from .devtools.score_agreement import MAIN_NIGHTS
-from .ring.intervals import intervals
+from .ring.intervals import first_cutover_local, intervals
 from .scores import constants as c
 from .scores.night import lookback
 from .scores.readiness import deviation
@@ -52,11 +52,18 @@ def shown() -> set:
 
 
 def nights(conn: Connection, start: date, end: date) -> dict:
-    """{day: features} of the main long nights in [start - LOOKBACK_DAYS, end], both eras (ring- ids are ring)."""
+    """
+    {day: features} of the main long nights in [start - LOOKBACK_DAYS, end], both eras (ring- ids are ring), but
+    none older than LOOKBACK_DAYS before the first ring cutover; {} without a ring or before its first night.
+    """
+    cutover = first_cutover_local(conn)
+    if cutover is None or end <= cutover.date():  # only days after a cutover score
+        return {}
+    lo = max(start, cutover.date()) - timedelta(days=LOOKBACK_DAYS)
     raw = conn.connection.driver_connection
     cursor = raw.cursor()
     cursor.row_factory = sqlite3.Row
-    rows = cursor.execute(_NIGHTS, ((start - timedelta(days=LOOKBACK_DAYS)).isoformat(), end.isoformat()))
+    rows = cursor.execute(_NIGHTS, (lo.isoformat(), end.isoformat()))
     out = {}
     for row in rows.fetchall():
         session = dict(row)
