@@ -96,3 +96,30 @@ test('OWN_SCORE_INFO agrees with the catalogue rows of the own ids', () => {
         assert.deepEqual({ id, unit, kind, decimals }, cases.metrics[id]);
     }
 });
+
+/** Web-only (the phone says "sleep (own)" from app_view): an own score is named "own" in the Today sentence. */
+test('the hero sentence names our own scores, and Oura days read as before', () => {
+    assert.equal(
+        text.heroSentence([
+            { kind: 'sleep', score: 82, where: 'above', own: true },
+            { kind: 'readiness', score: null, where: 'unknown' },
+            { kind: 'activity', score: 70, where: 'above' },
+        ]),
+        'Own sleep and activity are above your usual.',
+    );
+    assert.equal(
+        text.heroSentence([
+            { kind: 'sleep', score: 82, where: 'above', own: true },
+            { kind: 'readiness', score: 60, where: 'within', own: true },
+            { kind: 'activity', score: 70, where: 'below' },
+        ]),
+        'Own sleep is above your usual; activity is below your usual; own readiness is in its usual range.',
+    );
+    const oura = [
+        { kind: 'sleep', score: 82, where: 'above' },
+        { kind: 'readiness', score: 60, where: 'within' },
+        { kind: 'activity', score: 70, where: 'above' },
+    ] as const;
+    assert.equal(text.heroSentence([...oura]), 'Sleep and activity are above your usual; readiness is in its usual range.');
+    assert.equal(text.heroSentence(oura.map(i => ({ ...i, own: false }))), text.heroSentence([...oura]));
+});

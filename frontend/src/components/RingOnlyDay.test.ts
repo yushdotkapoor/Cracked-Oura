@@ -408,3 +408,93 @@ describe('own scores in the advisor (R5, R6, R8)', () => {
         assert.match(questions(dayBody({ readiness: 40 }, ownBlock(null, own('readiness', 90)))), /Why was my readiness low/);
     });
 });
+
+// --- The pages' own-score wiring (TodayPage, SleepPage), rendered with seeded queries ------------
+
+describe('own scores through the pages', () => {
+    type Pages = { today: typeof import('@/pages/TodayPage'); sleep: typeof import('@/pages/SleepPage') };
+    let pages: Pages;
+    before(async () => {
+        pages = {
+            today: await vite.ssrLoadModule('/src/pages/TodayPage.tsx') as Pages['today'],
+            sleep: await vite.ssrLoadModule('/src/pages/SleepPage.tsx') as Pages['sleep'],
+        };
+    });
+
+    // Each test seeds its own day, so the shared query cache never carries one test's data into another.
+    const ownSleepDay = (day: string) => ({ ...dayBody({ activity: 70 }, ownBlock(own('sleep', 82), null)), day });
+    const baselinesBody = (day: string, metrics: BaselineMetric[]) => ({ day, window_days: 28, metrics });
+    const SENTENCE = /<p class="text-\[15px\] leading-snug text-glow-text">([^<]*)<\/p>/;
+    const today = (day: string) => renderToStaticMarkup(createElement(pages.today.TodayPage, { day }));
+    const sleep = (day: string) => renderToStaticMarkup(createElement(pages.sleep.SleepPage, { day }));
+
+    test('Today, own baselines not loaded: the sentence waits (skeleton) and the own ring has no chip', () => {
+        const day = '2026-12-01';
+        query.seedQuery(`day:${day}`, ownSleepDay(day));
+        query.seedQuery(`baselines:${day}`, baselinesBody(day, OURA_BASELINES));
+        const out = today(day);
+        assert.match(out, OWN_ARIA);
+        assert.doesNotMatch(out, SENTENCE, 'the sentence waits for the own usual');
+        assert.deepEqual(chips(out), ['Up 8'], 'activity only');
+    });
+
+    test('Today, own baselines loaded (n >= 7): the own chip and the sentence show', () => {
+        const day = '2026-12-02';
+        query.seedQuery(`day:${day}`, ownSleepDay(day));
+        query.seedQuery(`baselines:${day}`, baselinesBody(day, OURA_BASELINES));
+        query.seedQuery(`baselines:own:${day}`, baselinesBody(day, [usual(OWN_SLEEP, 75, 10)]));
+        const out = today(day);
+        assert.deepEqual(chips(out), ['Up 7', 'Up 8']);
+        assert.equal(SENTENCE.exec(out)?.[1], 'Own sleep and activity are above your usual.');
+    });
+
+    test('Today, switch off: the own baselines are never read', () => {
+        const day = '2026-12-03';
+        query.seedQuery(`day:${day}`, { ...dayBody({ sleep: 71, readiness: 66, activity: 80 }, ownBlock(null, null)), day });
+        query.seedQuery(`baselines:${day}`, baselinesBody(day, OURA_BASELINES));
+        // Not seeded: reading baselines:own:<day> would leave the sentence pending.
+        const out = today(day);
+        assert.equal(SENTENCE.exec(out)?.[1], 'Sleep and activity are above your usual; readiness is in its usual range.');
+        assert.doesNotMatch(out, /· own|border-dashed/);
+    });
+
+    test('Sleep page: the own score, caption and own chip (n >= 7)', () => {
+        const day = '2026-12-04';
+        query.seedQuery(`day:${day}`, ownSleepDay(day));
+        query.seedQuery(`baselines:sleep:${day}`, baselinesBody(day, OURA_BASELINES));
+        query.seedQuery(`baselines:own:${day}`, baselinesBody(day, [usual(OWN_SLEEP, 80, 10)]));
+        const out = sleep(day);
+        assert.match(out, OWN_ARIA);
+        assert.match(visible(out), /Sleep · own/);
+        assert.deepEqual(chips(out), ['Up 2']);
+    });
+
+    test('Sleep page, switch off: Oura\'s score on Oura\'s usual', () => {
+        const day = '2026-12-05';
+        query.seedQuery(`day:${day}`, { ...dayBody({ sleep: 64 }, null), day });
+        query.seedQuery(`baselines:sleep:${day}`, baselinesBody(day, OURA_BASELINES));
+        const out = sleep(day);
+        assert.match(out, /aria-label="Sleep score: 64 out of 100/);
+        assert.doesNotMatch(out, /· own|border-dashed/);
+        assert.deepEqual(chips(out), ['Up 4']);
+    });
+});
+
+describe('the drill-down of an own id without its block', () => {
+    test('shows no block and never Oura\'s', () => {
+        const day = '2026-12-06';
+        query.seedQuery(`day:${day}`, {
+            ...dayBody({ readiness: 77 }, ownBlock(own('sleep', 80), null)), day,
+            scores: {
+                ...dayBody({}).scores,
+                readiness: { score: 77, temperature_deviation: null, contributors: [{ key: 'hrv_balance', label: 'HRV balance', value: 66, id: null }] },
+            },
+        });
+        const out = renderToStaticMarkup(createElement(sheet.DrilldownBody, {
+            info: metrics.OWN_SCORE_INFO[OWN_READY], day, byId: undefined, onDrill: noop, onOpenDay: noop,
+        }));
+        assert.match(out, /aria-label="Own readiness score, computed by this app, not Oura&#x27;s: no data"/);
+        assert.doesNotMatch(out, /aria-valuenow="77"|HRV balance/);
+        assert.match(visible(out), /No contributors recorded for this day\./);
+    });
+});
