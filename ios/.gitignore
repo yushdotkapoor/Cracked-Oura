@@ -12,10 +12,13 @@ mac-results/
 # Local.env that held the team: never committed.
 Local.xcconfig
 Local.env
-# Their editor, swap and backup copies (Local.xcconfig~, .Local.xcconfig.swp, "Local.xcconfig copy"), and the
-# secret-bearing files the set-up hands around (pairing bundles, client keys, backup archives), as any copy.
+# Their editor, swap and backup copies (Local.xcconfig~, .Local.xcconfig.swp, "Local.xcconfig copy", Emacs's
+# #Local.xcconfig#), and the secret-bearing files the set-up hands around (pairing bundles, client keys,
+# backup archives), as any copy.
 Local.xcconfig*
 .Local.xcconfig*
+\#Local.xcconfig*
+\#Local.env*
 Local.env*
 .Local.env*
 *.ouraring*

@@ -589,6 +589,56 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB"])
     }
 
+    // MARK: The background refresh task's end (app-sync-4, review A-1)
+
+    /// Expiry completes the task at once, as failed, while the pass it waited for still waits for the running
+    /// one; it does not cancel that pass, which other kicks may have joined. The pass's end completes nothing more.
+    func testRefreshTaskExpiryCompletesAtOnceAndCancelsNothing() async {
+        let running = AsyncGate()
+        await running.acquire()   // the pass already running
+        let queued = Task { await running.acquire(); running.release() }
+        let completions = CallList()
+        let end = RefreshTaskEnd(waitingFor: queued) { completions.add("\($0)") }
+        let refresh = Task { await end.run() }
+
+        XCTAssertTrue(end.expire())
+        XCTAssertEqual(completions.all, ["false"], "at once, the running pass not ended")
+        XCTAssertFalse(queued.isCancelled, "the shared pass is not cancelled")
+        XCTAssertFalse(end.expire())
+
+        running.release()
+        let completedByRun = await refresh.value
+        XCTAssertFalse(completedByRun)
+        XCTAssertEqual(completions.all, ["false"], "exactly once")
+    }
+
+    /// The pass's end completes the task as successful; a later expiry does nothing.
+    func testRefreshTaskCompletesOnceWhenThePassEnds() async {
+        for upload in [Task<Void, Never> {}, nil] {
+            let completions = CallList()
+            let end = RefreshTaskEnd(waitingFor: upload) { completions.add("\($0)") }
+            let completedByRun = await end.run()
+            XCTAssertTrue(completedByRun)
+            XCTAssertFalse(end.expire())
+            XCTAssertEqual(completions.all, ["true"])
+        }
+    }
+
+    /// Expiry and the pass's end racing on different threads complete the task exactly once.
+    func testRefreshTaskRaceCompletesExactlyOnce() async {
+        for _ in 0 ..< 500 {
+            let completions = CallList()
+            let end = RefreshTaskEnd(waitingFor: nil) { completions.add("\($0)") }
+            let won = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { end.expire() }
+                group.addTask { await end.run() }
+                return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+            }
+            XCTAssertEqual(won, 1)
+            XCTAssertEqual(completions.all.count, 1)
+        }
+    }
+
     // MARK: didConnect: the session first, then retryPending (C3-G5), then an upload pass, inside a background task
 
     func testRetryPendingRunsAfterTheSessionAndInsideTheRunTime() async throws {

@@ -61,17 +61,17 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         let startedAt = Date()
         log.note("background", "refresh task: started")
         scheduleRefresh()
-        let upload = services?.wake()
-        task.expirationHandler = {
-            upload?.cancel()   // before the line, whose write to the file is waited for
-            log.note("background", "refresh task: expired")
-        }
+        // Completed once, at once on expiry, which cancels nothing (RefreshTaskEnd, BackgroundCoordinator.swift).
         nonisolated(unsafe) let finished = task
+        let end = RefreshTaskEnd(waitingFor: services?.wake()) { success in finished.setTaskCompleted(success: success) }
+        task.expirationHandler = {
+            // Completed before the line, whose write to the file is waited for.
+            if end.expire() { log.note("background", "refresh task: expired") }
+        }
         Task {
-            await upload?.value
+            guard await end.run() else { return }
             let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
             log.note("background", "refresh task: completed after \(ms) ms")
-            finished.setTaskCompleted(success: true)
         }
     }
 

@@ -123,9 +123,12 @@ public enum StatusLines {
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
 
-    static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server's own certificate may have expired (renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`), or your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
-    /// The upload pause reasons of `UploadAction.stopAuth`: 401 (its known codes, or none) and 403 `scope`.
-    static let credentialCodes: Set<String> = ["no_credentials", "bad_token", "scope", "401"]
+    /// The renewal's `init` with the arguments it requires (oura-access.sh's usage; docs/setup.md 2.1).
+    static let initCommand = "`oura-access.sh init` with your server's DNS name and port, as at set-up,"
+    static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server's own certificate may have expired (renew it on the server with \(initCommand) and `sudo oura-access.sh install`), or your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
+    /// The upload pause reasons of `UploadAction.stopAuth`: every 401 (its known codes, an unknown code, or
+    /// none) and 403 `scope`. Only a 401 pauses with "unknown code" (`uploadAction`).
+    static let credentialCodes: Set<String> = ["no_credentials", "bad_token", "scope", "401", "unknown code"]
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
     static let noKeyRecoveryText = " To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."
     static let notTheRingService = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app."
@@ -172,7 +175,7 @@ public enum StatusLines {
         if extras.certificateProblem { lines.append(StatusLine(.warning, certificateProblemText)) }
         if let stop = extras.lastStop, let text = stopText(stop) { lines.append(StatusLine(.warning, text)) }
         if let expiry = extras.serverCertificateNotAfterMs, CertificateValidity.expiresSoon(notAfterMs: expiry, nowMs: nowMs) {
-            let renew = "Renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`; the phone needs no new bundle."
+            let renew = "Renew it on the server with \(initCommand) and `sudo oura-access.sh install`; the phone needs no new bundle."
             lines.append(StatusLine(.warning, expiry <= nowMs
                 ? "Your server's certificate expired on \(time(expiry)): uploads fail until it is renewed. " + renew
                 : "Your server's certificate expires on \(time(expiry)). " + renew))
