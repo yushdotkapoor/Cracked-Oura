@@ -150,3 +150,87 @@ def test_a_missing_database_prints_only_the_class_name(tmp_path):
     done = _run(tmp_path)
     assert (done.returncode, done.stdout, done.stderr) == (1, "FileNotFoundError\n", "")
     assert os.listdir(tmp_path) == []
+
+
+# --- Gaps that mutants and review 52f026ab (B-2) left open ---
+
+@pytest.mark.parametrize("column, good, bad", [
+    ("status", ["decoded", "decoded (0x24 only)", "stored only"], ["decodedX", "stored", "decoded (0x24)", ""]),
+    ("upload_day", ["2025-12-06"], ["2025-1-06", "2025-12-6", "25-12-06", "2025-12-06 01"]),
+    ("interval_s", ["<=0", ">600", "other", "0", "10", "90", "100", "590", "600"],
+     ["5", "05", "605", "610", "700", "1000", "-10", "<0", ">60"]),
+    ("tag", ["0x00", "0xff"], ["0xFF", "0x1", "43"]),
+])
+def test_cell_allow_lists(column, good, bad):
+    pattern = own_scores_count._ALLOWED[column]
+    assert all(pattern.fullmatch(v) for v in good)
+    assert not any(pattern.fullmatch(v) for v in bad)
+
+
+def _edge_db(tmp_path) -> Path:
+    db = tmp_path / "edge.db"
+    engine = create_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    conn = sqlite3.connect(db)
+    # Delivery order: ring 1 [0, 600000], ring 2 [5000000, 5060000], ring 1 [600000 again, another body]
+    for pk, ring, records in ((1, 1, [0, 600_000]), (2, 2, [5_000_000, 5_060_000]), (3, 1, [600_000])):
+        conn.execute(
+            "INSERT INTO ring_upload_batch (id, batch_id, device_id, ring_id, session_id, session_seq, final, "
+            "captured_at_ms, received_at_ms, record_count, new_count, max_ring_ms, body_sha256, cursor_start_ms, "
+            "cursor_end_ms, header) VALUES (?, ?, 'd', ?, 's', ?, 1, 0, ?, 1, 1, NULL, ?, 0, 0, '{}')",
+            (pk, f"b{pk}", ring, pk, DAY1_MS, "0" * 64))
+        for seq, ring_ms in enumerate(records):
+            conn.execute("INSERT INTO ring_record (ring_id, tag, ring_ms, body, ctl, flags, batch_pk, seq) "
+                         "VALUES (?, 70, ?, ?, 0, 0, ?, ?)", (ring, ring_ms, bytes([pk]), pk, seq))
+    conn.commit()
+    conn.close()
+    return db
+
+
+def test_zero_interval_600_s_boundary_and_one_partition_per_ring(tmp_path):
+    lines = own_scores_count.run(_edge_db(tmp_path))
+    cadence = lines[lines.index("tag\tinterval_s\tpairs") + 1:]
+    cadence = cadence[:cadence.index("")]
+    # ring 1: 600 s exactly is bin 600 (not '>600'), then a repeat at the same ring_ms is '<=0'; ring 2: 60
+    assert cadence == ["0x46\t60\t1", "0x46\t600\t1", "0x46\t<=0\t1"]
+
+
+def test_the_connection_is_read_only(tmp_path, monkeypatch):
+    db = _edge_db(tmp_path)
+    conn = own_scores_count.connect(db)
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("CREATE TABLE x (a)")
+    conn.close()
+    seen = []
+    monkeypatch.setattr(own_scores_count.sqlite3, "connect", lambda target, **kw: seen.append((target, kw)))
+    own_scores_count.connect(db)
+    uri, kw = seen[0]
+    assert kw == {"uri": True} and uri.startswith("file:")
+    assert set(uri.split("?", 1)[1].split("&")) == {"mode=ro", "immutable=1"}
+
+
+def test_a_database_changed_during_the_run_prints_only_the_class_name(planted, monkeypatch, capsys):
+    from backend.src import paths
+
+    db = planted / "oura_database.db"
+    monkeypatch.setattr(paths, "READ_ONLY", paths.READ_ONLY)
+    monkeypatch.setattr(paths, "get_user_data_dir", lambda: planted)
+    real = own_scores_count.run
+
+    def run_then_write(path):
+        out = real(path)
+        st = os.stat(db)
+        os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        return out
+
+    monkeypatch.setattr(own_scores_count, "run", run_then_write)
+    assert own_scores_count.main() == 1
+    assert capsys.readouterr() == ("DatabaseChanged\n", "")
+
+
+def test_a_fresh_data_dir_is_not_created(tmp_path):
+    fresh = tmp_path / "fresh"
+    done = _run(fresh)
+    assert (done.returncode, done.stdout, done.stderr) == (1, "FileNotFoundError\n", "")
+    assert not fresh.exists()
