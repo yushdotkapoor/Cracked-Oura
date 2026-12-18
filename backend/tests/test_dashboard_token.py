@@ -35,6 +35,9 @@ PASSWORD = "correct horse battery"
 CERT = "0123456789abcdef0123456789abcdef01234567"
 OTHER_CERT = "fedcba9876543210fedcba9876543210fedcba98"
 FACADE = "/api/app/v1/today"
+# Release 2's paths, one per pattern of auth._DASHBOARD_ENDPOINTS after the first.
+RELEASE2 = ["/api/app/v1/night/latest", "/api/app/v1/night/2026-12-10", "/api/app/v1/metric/night.average_hrv",
+            "/api/app/v1/week", "/api/app/v1/metrics"]
 ALL_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
 REPO = Path(__file__).resolve().parents[2]
 BEFORE = "163ac3a"  # main before dashboard tokens
@@ -385,7 +388,13 @@ def test_a_dashboard_token_may_only_get(env, anon, method):
 
 @pytest.mark.parametrize("path", [
     FACADE + "/", "/api/app/v1", "/api/app/v1/", "/api/app/v1//today", "/api/app/v1/TODAY", "/api/app/v1/todayx",
-    "/api/app/v1/today/x", "/api/app/v2/today", "/api/app/v1/night/latest", "/api/app/v1/metrics",
+    "/api/app/v1/today/x", "/api/app/v2/today",
+    "/api/app/v1/night", "/api/app/v1/night/", "/api/app/v1/night/latest/", "/api/app/v1/night/Latest",
+    "/api/app/v1/night/2026-1-01", "/api/app/v1/night/x2026-12-10", "/api/app/v1/night/latest/x",
+    "/api/app/v1/metric", "/api/app/v1/metric/", "/api/app/v1/metric/sleep", "/api/app/v1/metric/Sleep.score",
+    "/api/app/v1/metric/sleep.score/", "/api/app/v1/metric/sleep.score.x", "/api/app/v1/metric/sleep..score",
+    "/api/app/v1/week/", "/api/app/v1/weeks", "/api/app/v1/metrics/", "/api/app/v1/metricsx",
+    "/api/app/v2/night/latest", "/api/app/v1/nights/latest",
     "/api/ring/v1/status", "/api/ring/v1/batches", "/api/ring/v1/rings/ABC123", "/api/auth/status", "/api/health",
     "/api/advisor/status", "/api/automation/status", "/api/settings", "/api/day/latest", "/api/days",
     "/api/query", "/api/schema", "/api/insights/baselines", "/api/nights/latest", "/api/metrics", "/docs",
@@ -427,7 +436,27 @@ def test_every_route_but_the_facade_refuses_a_dashboard_token(env, app, anon):
                 allowed.append((method, path, res.status_code))
             else:
                 _assert_ring_error(res, 403, "scope", dash_token)
-    assert allowed == ([("GET", FACADE, 200)] if FACADE in paths else [])
+    # The route table's "x" fills no Release 2 pattern for /night and /metric: those are swept just below.
+    open_paths = [p for p in [FACADE] + RELEASE2 if p in paths]
+    assert allowed == [("GET", p, 200) for p in sorted(open_paths)]
+    assert {"/api/app/v1/week", "/api/app/v1/metrics", "/api/app/v1/night/x", "/api/app/v1/metric/x"} <= paths
+
+
+@pytest.mark.parametrize("path", RELEASE2)
+def test_a_dashboard_token_gets_each_release2_path_and_nothing_else_there(env, anon, path):
+    _, ring_token, dash_id, dash_token = _phone(env)
+    res = anon.get(path, headers=_headers(dash_token))
+    assert res.status_code == 200 and res.json()["method"] == "dashboard" and res.json()["device_id"] == dash_id
+    assert anon.get(path + "?days=90&end=2026-12-10&session=1", headers=_headers(dash_token)).status_code == 200
+    for method in ALL_METHODS:
+        if method != "GET":  # no write method, nor HEAD or OPTIONS
+            _assert_ring_error(anon.request(method, path, headers=_headers(dash_token)), 403, "scope", dash_token)
+        # The ring token: refused with every method.
+        _assert_ring_error(anon.request(method, path, headers=_headers(ring_token)), 403, "scope", ring_token)
+        # A forged or missing fingerprint: the token is not accepted at all.
+        for cert in (None, OTHER_CERT, CERT[:-1] + "0", "junk"):
+            _assert_ring_error(anon.request(method, path, headers=_headers(dash_token, cert)), 401, "bad_token",
+                               dash_token)
 
 
 def test_a_dashboard_token_on_a_websocket_elsewhere_is_closed(env, anon):

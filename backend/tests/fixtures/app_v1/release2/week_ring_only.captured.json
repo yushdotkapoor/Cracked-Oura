@@ -1,0 +1,29 @@
+{
+ "contract": 1,
+ "week_start": "2027-01-03",
+ "week_end": "2027-01-09",
+ "prev_week_end": "2027-01-02",
+ "next_week_end": null,
+ "headline": "Here's your week. Baselines need a few more weeks of data.",
+ "sentences": [
+  "You slept 7 h 54 min a night on average, in line with your usual.",
+  "Your HRV averaged 59 ms, 10% above your usual.",
+  "Your resting heart rate averaged 50 bpm, 2 bpm above your usual."
+ ],
+ "highlights": [
+  {
+   "kind": "metric",
+   "text": "Your HRV averaged 59 ms, 10% above your usual.",
+   "day": null,
+   "id": "night.average_hrv"
+  },
+  {
+   "kind": "metric",
+   "text": "Your resting heart rate averaged 50 bpm, 2 bpm above your usual.",
+   "day": null,
+   "id": "night.lowest_heart_rate"
+  }
+ ],
+ "events": [],
+ "anomalies": []
+}

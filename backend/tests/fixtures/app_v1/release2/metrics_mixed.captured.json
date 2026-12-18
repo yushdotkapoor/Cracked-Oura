@@ -1,0 +1,680 @@
+{
+ "contract": 1,
+ "day": "2027-01-09",
+ "groups": [
+  {
+   "category": "sleep",
+   "label": "Sleep",
+   "metrics": [
+    {
+     "id": "sleep.score",
+     "label": "Sleep score",
+     "display": "91",
+     "value": 91.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "sleep.deep_sleep",
+     "label": "Deep sleep (contributor)",
+     "display": "100",
+     "value": 100.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "sleep.efficiency",
+     "label": "Efficiency (contributor)",
+     "display": "85",
+     "value": 85.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    },
+    {
+     "id": "sleep.latency",
+     "label": "Latency (contributor)",
+     "display": "100",
+     "value": 100.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "sleep.rem_sleep",
+     "label": "REM sleep (contributor)",
+     "display": "87",
+     "value": 87.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "sleep.restfulness",
+     "label": "Restfulness",
+     "display": "66",
+     "value": 66.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "sleep.timing",
+     "label": "Timing",
+     "display": "97",
+     "value": 97.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "sleep.total_sleep",
+     "label": "Total sleep (contributor)",
+     "display": "100",
+     "value": 100.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    }
+   ]
+  },
+  {
+   "category": "readiness",
+   "label": "Readiness",
+   "metrics": [
+    {
+     "id": "readiness.score",
+     "label": "Readiness score",
+     "display": "84",
+     "value": 84.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "readiness.activity_balance",
+     "label": "Activity balance",
+     "display": "67",
+     "value": 67.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "readiness.body_temperature",
+     "label": "Body temperature (contributor)",
+     "display": "86",
+     "value": 86.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-below",
+     "good": false
+    },
+    {
+     "id": "readiness.hrv_balance",
+     "label": "HRV balance",
+     "display": "83",
+     "value": 83.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    },
+    {
+     "id": "readiness.previous_day_activity",
+     "label": "Previous day activity",
+     "display": "75",
+     "value": 75.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "readiness.previous_night",
+     "label": "Previous night",
+     "display": "88",
+     "value": 88.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "readiness.recovery_index",
+     "label": "Recovery index",
+     "display": "85",
+     "value": 85.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "readiness.resting_heart_rate",
+     "label": "Resting heart rate (contributor)",
+     "display": "94",
+     "value": 94.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "readiness.sleep_balance",
+     "label": "Sleep balance",
+     "display": "85",
+     "value": 85.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    }
+   ]
+  },
+  {
+   "category": "activity",
+   "label": "Activity",
+   "metrics": [
+    {
+     "id": "activity.score",
+     "label": "Activity score",
+     "display": "73",
+     "value": 73.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.meet_daily_targets",
+     "label": "Meet daily targets",
+     "display": "99",
+     "value": 99.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.move_every_hour",
+     "label": "Move every hour",
+     "display": "72",
+     "value": 72.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.recovery_time",
+     "label": "Recovery time",
+     "display": "60",
+     "value": 60.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.stay_active",
+     "label": "Stay active",
+     "display": "64",
+     "value": 64.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.training_frequency",
+     "label": "Training frequency",
+     "display": "66",
+     "value": 66.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.training_volume",
+     "label": "Training volume",
+     "display": "63",
+     "value": 63.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    },
+    {
+     "id": "activity.steps",
+     "label": "Steps",
+     "display": "6,853",
+     "value": 6853.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.active_calories",
+     "label": "Active calories",
+     "display": "592 kcal",
+     "value": 592.0,
+     "unit": "kcal",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.total_calories",
+     "label": "Total calories",
+     "display": "2,492 kcal",
+     "value": 2492.0,
+     "unit": "kcal",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.high_activity_time",
+     "label": "High activity",
+     "display": "0 min",
+     "value": 0.0,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.medium_activity_time",
+     "label": "Medium activity",
+     "display": "1h 11m",
+     "value": 70.9,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "activity.low_activity_time",
+     "label": "Low activity",
+     "display": "2h 38m",
+     "value": 158.4,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "below",
+     "good": null
+    },
+    {
+     "id": "activity.sedentary_time",
+     "label": "Sedentary time",
+     "display": "11h 37m",
+     "value": 11.61,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    }
+   ]
+  },
+  {
+   "category": "night",
+   "label": "Night",
+   "metrics": [
+    {
+     "id": "night.total_sleep",
+     "label": "Total sleep",
+     "display": "7h 50m",
+     "value": 7.83,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.deep_sleep",
+     "label": "Deep sleep",
+     "display": "1h 50m",
+     "value": 1.833,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.rem_sleep",
+     "label": "REM sleep",
+     "display": "1h 35m",
+     "value": 1.583,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.light_sleep",
+     "label": "Light sleep",
+     "display": "4h 45m",
+     "value": 4.75,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "night.awake_time",
+     "label": "Awake time",
+     "display": "36 min",
+     "value": 36.2,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "below",
+     "good": null
+    },
+    {
+     "id": "night.time_in_bed",
+     "label": "Time in bed",
+     "display": "8h 26m",
+     "value": 8.433,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.latency",
+     "label": "Time to fall asleep",
+     "display": "17 min",
+     "value": 17.3,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.efficiency",
+     "label": "Sleep efficiency",
+     "display": "93%",
+     "value": 93.0,
+     "unit": "%",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.average_hrv",
+     "label": "HRV (night average)",
+     "display": "47 ms",
+     "value": 47.0,
+     "unit": "ms",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.average_heart_rate",
+     "label": "Heart rate (night average)",
+     "display": "60.0 bpm",
+     "value": 60.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.lowest_heart_rate",
+     "label": "Resting heart rate (lowest)",
+     "display": "49 bpm",
+     "value": 49.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.average_breath",
+     "label": "Respiratory rate",
+     "display": "13.6/min",
+     "value": 13.56,
+     "unit": "/min",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "below",
+     "good": null
+    },
+    {
+     "id": "night.restless_periods",
+     "label": "Restless periods",
+     "display": "214",
+     "value": 214.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.bedtime",
+     "label": "Bedtime",
+     "display": "22:48",
+     "value": 22.8,
+     "unit": "h",
+     "value_kind": "time_of_day",
+     "day": "2027-01-09",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "night.wake_time",
+     "label": "Wake time",
+     "display": "07:14",
+     "value": 7.233,
+     "unit": "h",
+     "value_kind": "time_of_day",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.lowest_hr_raw",
+     "label": "Lowest heart rate (raw readings)",
+     "display": "46 bpm",
+     "value": 46.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    }
+   ]
+  },
+  {
+   "category": "body",
+   "label": "Body",
+   "metrics": [
+    {
+     "id": "readiness.temperature_deviation",
+     "label": "Temperature deviation",
+     "display": "+0.22°C",
+     "value": 0.22,
+     "unit": "°C",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": null
+    },
+    {
+     "id": "sleep.average_spo2",
+     "label": "Blood oxygen (SpO2)",
+     "display": "96.7%",
+     "value": 96.69,
+     "unit": "%",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "sleep.breathing_disturbance_index",
+     "label": "Breathing disturbance index",
+     "display": "5",
+     "value": 5.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": false
+    },
+    {
+     "id": "body.vascular_age",
+     "label": "Cardiovascular age",
+     "display": "29 years",
+     "value": 29.0,
+     "unit": "years",
+     "value_kind": "number",
+     "day": "2026-11-15",
+     "vs_usual": "unknown",
+     "good": null
+    },
+    {
+     "id": "body.skin_temp",
+     "label": "Skin temperature (night)",
+     "display": "33.39°C",
+     "value": 33.39,
+     "unit": "°C",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "body.skin_temp_deviation",
+     "label": "Skin temperature vs usual",
+     "display": "−0.08°C",
+     "value": -0.077,
+     "unit": "°C",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    }
+   ]
+  },
+  {
+   "category": "stress",
+   "label": "Stress",
+   "metrics": [
+    {
+     "id": "stress.stress_high",
+     "label": "High stress time",
+     "display": "1h 26m",
+     "value": 85.9,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "stress.recovery_high",
+     "label": "High recovery time",
+     "display": "1h 41m",
+     "value": 100.8,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "stress.resilience_level",
+     "label": "Resilience level",
+     "display": "Exceptional",
+     "value": 5.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "stress.sleep_recovery",
+     "label": "Sleep recovery (resilience)",
+     "display": "100",
+     "value": 100.0,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "well-above",
+     "good": true
+    },
+    {
+     "id": "stress.daytime_recovery",
+     "label": "Daytime recovery (resilience)",
+     "display": "67",
+     "value": 67.2,
+     "unit": "",
+     "value_kind": "number",
+     "day": "2026-11-30",
+     "vs_usual": "above",
+     "good": null
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,189 @@
+{
+ "contract": 1,
+ "id": "sleep.score",
+ "label": "Sleep score",
+ "category": "sleep",
+ "description": "",
+ "higher_is_better": true,
+ "end": "2026-11-30",
+ "days": 30,
+ "current": {
+  "id": "sleep.score",
+  "label": "Sleep score",
+  "display": "91",
+  "value": 91.0,
+  "unit": "",
+  "value_kind": "number",
+  "vs_usual": "above",
+  "sentence": "91 is a little above your usual range (79–88).",
+  "diff": "8 above your usual 84",
+  "baseline": 83.5,
+  "low": 79.0,
+  "high": 88.0,
+  "usual": "79–88",
+  "good": null,
+  "note": null
+ },
+ "series": {
+  "id": "sleep.score",
+  "start": "2026-11-01",
+  "end": "2026-11-30",
+  "v": [
+   68.0,
+   91.0,
+   84.0,
+   77.0,
+   81.0,
+   97.0,
+   91.0,
+   79.0,
+   87.0,
+   91.0,
+   78.0,
+   73.0,
+   86.0,
+   80.0,
+   63.0,
+   95.0,
+   82.0,
+   83.0,
+   91.0,
+   86.0,
+   93.0,
+   81.0,
+   79.0,
+   86.0,
+   84.0,
+   76.0,
+   87.0,
+   81.0,
+   73.0,
+   91.0
+  ],
+  "low": [
+   78.8,
+   77.5,
+   78.8,
+   78.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   77.8,
+   76.8,
+   77.8,
+   77.8,
+   77.8,
+   78.0,
+   78.0,
+   78.0,
+   78.8,
+   79.0,
+   79.0,
+   79.8,
+   79.0,
+   79.0,
+   79.0,
+   79.0
+  ],
+  "high": [
+   90.0,
+   89.2,
+   90.0,
+   90.0,
+   89.2,
+   89.2,
+   90.2,
+   91.0,
+   91.0,
+   90.2,
+   91.0,
+   90.2,
+   90.2,
+   90.2,
+   87.8,
+   87.8,
+   90.2,
+   90.2,
+   87.8,
+   90.2,
+   87.8,
+   90.2,
+   90.2,
+   90.2,
+   90.2,
+   90.2,
+   90.2,
+   88.0,
+   88.0,
+   88.0
+  ]
+ },
+ "stats": {
+  "best": {
+   "day": "2026-11-06",
+   "value": 97.0,
+   "display": "97"
+  },
+  "worst": {
+   "day": "2026-11-15",
+   "value": 63.0,
+   "display": "63"
+  },
+  "average": {
+   "value": 83.13333333333334,
+   "display": "83"
+  },
+  "count": 30
+ },
+ "contributors": [
+  {
+   "id": "sleep.deep_sleep",
+   "label": "Deep sleep",
+   "value": 100,
+   "display": "100"
+  },
+  {
+   "id": "sleep.efficiency",
+   "label": "Efficiency",
+   "value": 85,
+   "display": "85"
+  },
+  {
+   "id": "sleep.latency",
+   "label": "Latency",
+   "value": 100,
+   "display": "100"
+  },
+  {
+   "id": "sleep.rem_sleep",
+   "label": "REM sleep",
+   "value": 87,
+   "display": "87"
+  },
+  {
+   "id": "sleep.restfulness",
+   "label": "Restfulness",
+   "value": 66,
+   "display": "66"
+  },
+  {
+   "id": "sleep.timing",
+   "label": "Timing",
+   "value": 97,
+   "display": "97"
+  },
+  {
+   "id": "sleep.total_sleep",
+   "label": "Total sleep",
+   "value": 100,
+   "display": "100"
+  }
+ ]
+}

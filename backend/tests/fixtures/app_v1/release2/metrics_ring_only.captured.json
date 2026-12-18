@@ -1,0 +1,161 @@
+{
+ "contract": 1,
+ "day": "2027-01-09",
+ "groups": [
+  {
+   "category": "night",
+   "label": "Night",
+   "metrics": [
+    {
+     "id": "night.total_sleep",
+     "label": "Total sleep",
+     "display": "7h 50m",
+     "value": 7.83,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.awake_time",
+     "label": "Awake time",
+     "display": "36 min",
+     "value": 36.2,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "below",
+     "good": null
+    },
+    {
+     "id": "night.time_in_bed",
+     "label": "Time in bed",
+     "display": "8h 26m",
+     "value": 8.433,
+     "unit": "h",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.latency",
+     "label": "Time to fall asleep",
+     "display": "17 min",
+     "value": 17.3,
+     "unit": "min",
+     "value_kind": "duration",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.efficiency",
+     "label": "Sleep efficiency",
+     "display": "93%",
+     "value": 93.0,
+     "unit": "%",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.average_hrv",
+     "label": "HRV (night average)",
+     "display": "47 ms",
+     "value": 47.0,
+     "unit": "ms",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.average_heart_rate",
+     "label": "Heart rate (night average)",
+     "display": "60.0 bpm",
+     "value": 60.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.lowest_heart_rate",
+     "label": "Resting heart rate (lowest)",
+     "display": "49 bpm",
+     "value": 49.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.bedtime",
+     "label": "Bedtime",
+     "display": "22:48",
+     "value": 22.8,
+     "unit": "h",
+     "value_kind": "time_of_day",
+     "day": "2027-01-09",
+     "vs_usual": "above",
+     "good": null
+    },
+    {
+     "id": "night.wake_time",
+     "label": "Wake time",
+     "display": "07:14",
+     "value": 7.233,
+     "unit": "h",
+     "value_kind": "time_of_day",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "night.lowest_hr_raw",
+     "label": "Lowest heart rate (raw readings)",
+     "display": "46 bpm",
+     "value": 46.0,
+     "unit": "bpm",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    }
+   ]
+  },
+  {
+   "category": "body",
+   "label": "Body",
+   "metrics": [
+    {
+     "id": "body.skin_temp",
+     "label": "Skin temperature (night)",
+     "display": "33.39°C",
+     "value": 33.39,
+     "unit": "°C",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    },
+    {
+     "id": "body.skin_temp_deviation",
+     "label": "Skin temperature vs usual",
+     "display": "−0.08°C",
+     "value": -0.077,
+     "unit": "°C",
+     "value_kind": "number",
+     "day": "2027-01-09",
+     "vs_usual": "within",
+     "good": null
+    }
+   ]
+  }
+ ]
+}
