@@ -56,7 +56,7 @@ and if the name is still taken it fails.
 
 **Refusals.** The script refuses and writes nothing at all (exit code 2) in these cases:
 `backup.conf` is missing; `RECIPIENT` is unset or is not a full fingerprint; `KEEP` is not a whole
-number from 1 to 999999; the key is not in this account's keyring, is revoked or expired, or cannot
+number from 1 to 999999; `S3` is set but malformed; the key is not in this account's keyring, is revoked or expired, or cannot
 encrypt; `DEST` lies inside the data directory or inside the repository, or cannot be read, written or
 created; the path of the data directory or of `DEST`, or `HOME`, contains a newline.
 
@@ -181,13 +181,14 @@ deploy/backup-data.sh --check
 `FPR` is the one set in step 3, in this terminal. Replace `$HOME/backups/cracked-oura` with a directory
 on another disk if this machine has one (see "Same disk" above).
 
-`backup.conf` holds up to three settings, one per line:
+`backup.conf` holds up to four settings, one per line:
 
 - `RECIPIENT` is required. It must be the full fingerprint; spaces as gpg prints them are fine.
 - `DEST` is optional and defaults to `~/backups/cracked-oura`. It must be an absolute path or start
   with `~/`, and must lie outside the data directory and outside the repository.
 - `KEEP` is optional and defaults to 30: how many archives to keep (a whole number from 1 to 999999).
   An empty `KEEP=` also means 30. See "Old archives".
+- `S3` is optional: an S3 location each new archive is also uploaded to. See "Off-machine copy to S3".
 
 The file is never run as shell code, so `$HOME` in it is not expanded. It must be owned by you and not
 writable by others.
@@ -233,6 +234,45 @@ rsync -a --ignore-existing --exclude '.*' <server>:backups/cracked-oura/ ~/Crack
 
 `--exclude '.*'` skips the partial file of a backup that is still running. Because the archives land
 next to the private key, this is also where you test a restore.
+
+#### Off-machine copy to S3 (optional)
+
+With `S3` set in `backup.conf`, every run also uploads the one archive it just wrote to that location,
+with `aws s3 cp`. Only that new `.tar.gpg` is sent, and it is encrypted to your key, whose private half
+is not on the server, so the bucket only ever holds ciphertext. Add one line (your bucket and prefix in
+place of these):
+
+```sh
+printf 'S3=%s\n' 's3://<bucket>/<prefix>/' >> "$DATA/backup.conf"
+deploy/backup-data.sh --check          # prints "ok: copies each new archive to s3://…"
+```
+
+- The value must be `s3://<bucket>/` or `s3://<bucket>/<prefix>/`: a lower-case bucket name, a prefix of
+  letters, digits, `.`, `_`, `-` and `/`, ending in `/`, without spaces, quotes or `..`. Anything else
+  is refused before the run writes anything.
+- The script runs the `aws` CLI found on `PATH`, else `/snap/bin/aws` or `/usr/local/bin/aws` (the
+  timer's `PATH` may lack `/snap/bin`). It uses your default AWS profile (`aws configure`, as the user
+  the timer runs as); the script never reads the credentials itself. The profile needs only
+  `s3:PutObject` on that prefix.
+- If the upload fails, times out (15 minutes) or `aws` is missing, the local archive stays, nothing is
+  deleted, the run prints `the archive is kept at <path>; the S3 copy failed with exit <n>.` and exits
+  with code 3. `backup_status.json` still records the local archive. The next run uploads only its own
+  archive, so copy a missed one by hand if you need it.
+- The script never deletes anything in S3. Let the bucket expire old archives with a lifecycle rule on
+  that prefix, for example "expire current versions after 14 days" (and, if versioning is on, also
+  noncurrent versions). Keep the objects in **S3 Standard**: for a retention this short it is the
+  cheapest class, as Standard-IA and Glacier Instant/Flexible Retrieval bill a minimum of 30 or 90 days
+  per object.
+
+**Restore from S3** (on the Mac, where the private key is), with the archive's name in place of
+`cracked-oura-<time>.tar.gpg`:
+
+```sh
+aws s3 ls s3://<bucket>/<prefix>/                      # pick the newest name
+aws s3 cp s3://<bucket>/<prefix>/cracked-oura-<time>.tar.gpg ~/CrackedOuraBackups/
+```
+
+Then decrypt and check it exactly as in "Test a restore" below.
 
 ## Test a restore (Mac)
 
@@ -419,4 +459,6 @@ Run these on the server after setup, from the checkout the service runs from (`~
 | `…/pki … symbolic link` / `not a regular file or directory` | move that entry out of `pki/` (or make `pki/` a real directory again) |
 | `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the line the message prints, `cd -- <pki> && [ "$(pwd -P)" = <pki> ] && sudo find . -xdev -user 0 \( -type d -o -links 1 \) -execdir chown -h -- <you>: {} +`, with `<pki>` the real path of `pki/`. Not `chown -R`: as root, a hard link in `pki/` would hand you any root-owned file. The `pwd -P` check and `-execdir` keep `find` and `chown` from following a link out of `pki/`. If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
 | `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
+| `S3 in … must look like s3://<bucket>/` | fix the `S3=` line: lower-case bucket, ending in `/`; see "Off-machine copy to S3" |
+| `the archive is kept at …; the S3 copy failed with exit <n>` (exit code 3) | the local backup is fine. 127: `aws` not found; 124: the upload took over 15 minutes; other codes: run `aws s3 cp` by hand to see why (credentials, network, bucket policy) |
 | warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |
