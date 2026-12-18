@@ -7,6 +7,8 @@
 // - "The ring may hold data this app cannot read." when `unreachable_suspected` is set and no batch of that
 //   ring waits in the outbox, or `last_evidence_ms` is 24 hours old or more (X G-1);
 // - PKG-7: a ring restart seen (`restart_seen_ms`, "Re-check the ring's clock"), and an entry with no clean time;
+//   PKG-7a: with no counter going back (`counter_back` false), "Some records may not have been read since …" and
+//   "Read the ring again from the start", asked to confirm, taken at the next session's start;
 // - registration pending (a1 G1-2's text) and verification pending (A28 minor 9's text);
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
 // - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
@@ -51,6 +53,8 @@ public enum StatusAction: Equatable, Sendable {
     case syncNow
     /// PKG-7 (re-anchor, section 4.7): the ring's restart mark that no counter going back proved, for one ring.
     case recheckClock(String)
+    /// PKG-7a (the ruling of 2026-12-18, option A): E2's re-read from 0, at the next session's start, for one ring.
+    case readAgain(String)
 
     public var title: String {
         switch self {
@@ -60,7 +64,14 @@ public enum StatusAction: Equatable, Sendable {
         case .retryRejected: return "Retry rejected"
         case .syncNow: return "Sync now"
         case .recheckClock: return "Re-check the ring's clock"
+        case .readAgain: return "Read the ring again from the start"
         }
+    }
+
+    /// The question StatusView asks before `perform`; nil for an action that needs none.
+    public var confirmation: String? {
+        guard case .readAgain = self else { return nil }
+        return StatusLines.readAgainConfirmText
     }
 
     /// Its name in the log, without the latch it carries.
@@ -72,6 +83,7 @@ public enum StatusAction: Equatable, Sendable {
         case .retryRejected: return "retryRejected"
         case .syncNow: return "syncNow"
         case .recheckClock: return "recheckClock"
+        case .readAgain: return "readAgain"
         }
     }
 }
@@ -130,6 +142,11 @@ public enum StatusLines {
     static func restartText(_ date: String) -> String {
         "The ring restarted, or its clock jumped, on \(date). Records it made since may not all be readable yet, and a controlled reset is unavailable. If this phone's clock was changed, set it right (Settings, General, Date & Time, Set Automatically), then tap Re-check the ring's clock."
     }
+
+    /// PKG-7a: the phone cannot know how many records, so no count.
+    static func notReadText(_ date: String) -> String { "Some records may not have been read since \(date)." }
+    static let readAgainAskedText = "The ring will be read again from the start at the next sync."
+    static let readAgainConfirmText = "This reads every record on the ring again, from the start. It takes longer than a normal sync. Nothing is lost: your server discards the records it already has. A sync running now finishes first; the next one reads from the start."
 
     static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
@@ -205,6 +222,10 @@ public enum StatusLines {
                 lines.append(StatusLine(.warning, "The ring may hold data this app cannot read."))
             }
             if let seen = ring.restartSeenMs { lines.append(StatusLine(.warning, restartText(time(seen)), .recheckClock(serial))) }
+            if let seen = ring.restartSeenMs, ring.restart?.counterBack == false {
+                lines.append(StatusLine(.warning, notReadText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil))
+            }
+            if ring.readAgainAskedMs != nil { lines.append(StatusLine(.info, readAgainAskedText)) }
             if ring.cleanBeforeMs == nil { lines.append(StatusLine(.info, noCleanTimeText)) }
             lines.append(StatusLine(.info, "Batches waiting: \(waiting)."))
             if ring.registrationPending { lines.append(StatusLine(.warning, registrationPendingText)) }
@@ -355,6 +376,14 @@ public final class StatusModel: @unchecked Sendable {
             case .recheckClock(let serial):
                 Task { await self.recheckClock(serial: serial) }
                 return
+            case .readAgain(let serial):
+                // Only noted here: the engine takes it at the next session's start, never in a running one.
+                let now = clock.nowMs()
+                try state.update { s in
+                    guard var ring = s.rings[serial], DrainEngine.askReadAgain(&ring, nowMs: now) else { throw GuardError.notAllowed }
+                    s.rings[serial] = ring
+                }
+                log.note("pairing", "status: the owner asked to read the ring again from the start; the next sync does it")
             case .syncNow:
                 let now = clock.nowMs()
                 try state.update { s in

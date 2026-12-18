@@ -228,6 +228,8 @@ struct WizardView: View {
 struct StatusView: View {
     let model: StatusModel
     @State private var tick = 0
+    /// An action whose `confirmation` the owner is asked first.
+    @State private var asking: StatusAction?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { _ in
@@ -240,6 +242,7 @@ struct StatusView: View {
                     }
                     if let action = line.action {
                         Button(action.title) {
+                            if action.confirmation != nil { asking = action; return }
                             model.perform(action)
                             tick += 1
                         }
@@ -247,6 +250,16 @@ struct StatusView: View {
                 }
             }
             .id(tick)   // a tap or a refresh reads the lines again
+            .confirmationDialog(asking?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+                                titleVisibility: .visible, presenting: asking) { action in
+                Button(action.title) {
+                    model.perform(action)
+                    tick += 1
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { action in
+                Text(verbatim: action.confirmation ?? "")
+            }
             .refreshable {
                 await model.refresh()
                 tick += 1

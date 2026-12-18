@@ -2,6 +2,15 @@
 // the epoch's, the clean frame's and R2's page reading stay in memory only. Each link a stored reading gave across
 // launches is lost; each test shows the same shape linked (one process) and after `relaunchApp()` (iOS ended the app,
 // the phone did not restart), and that after the relaunch CR4 refuses or the rule falls back to the safe side.
+// Every link the old boot id gave (each `bootId ==` check before the ruling):
+// 1. epochStep: the stored epoch's reading and this session's own 0x42 (testLink1...);
+// 2. rule CLEAN at a first link: the clean frame's reading and the first own 0x42 (testLink2...; through the wizard in
+//    Pkg7PairingTests);
+// 3. R15: R2's page reading and the report (`reportableCleanBefore`; Pkg7PairingTests);
+// 4. aheadOfTheCounter: the stored epoch's reading and now (testLink4..., and its way out, "Read the ring again");
+// 5. CR4: the epoch's reading and the session's start (testLink5...);
+// 6. CR4's token: the completing FINAL's reading and the judgement (testLink6...).
+// The other two checks compared two readings of one session (G2's bound and #e759ca13's), never across launches.
 import XCTest
 @testable import RingCore
 
@@ -98,6 +107,36 @@ final class Pkg7RelaunchTests: XCTestCase {
                                                 token: .init(id: "x", serial: "x", mono: at), nowMono: at), .syncAgain)
     }
 
+    // MARK: Link 6, CR4's token: the completing FINAL's reading and the judgement's
+
+    /// The old boot id also linked CR4's token (the reading of the FINAL that completed the read) to the judgement. The token
+    /// lives in the engine's memory only: the same process judges it held; after a relaunch the new engine has none, and
+    /// the same read is refused (`judgedLate`), never held.
+    func testLink6CR4sTokenAfterARelaunch() {
+        for relaunch in [false, true] {
+            let w = world()
+            Pkg7Model.seed(w)
+            w.ring.add(100)
+            report("link 6", w)
+            live(w, hours: 3, each: 5)
+            report("link 6", w)
+            live(w, hours: 3, each: 5)
+            var read = DrainEngine.ResetRead(fromMs: 0, id: "")
+            w.setRing { read = DrainEngine.beginResetRead(&$0) }
+            var start: UInt64, startMono: MonoReading?, sessions = 0
+            repeat {
+                sessions += 1
+                start = w.phone.nowMs(); startMono = w.phone.monotonic()
+                XCTAssertEqual(w.session(resetRead: read), .ok)
+            } while w.lastEnd == .passLimit && sessions < 10
+            XCTAssertEqual(w.lastEnd, .caughtUp)
+            XCTAssertFalse(w.ringState.replaying)
+            if relaunch { w.relaunchApp() }
+            let term = w.engine.resetRefusal(serial: w.serial, end: .caughtUp, sessionStartMs: start, sessionStartMono: startMono, read: read)
+            XCTAssertEqual(term, relaunch ? .judgedLate : nil, "relaunch \(relaunch)")
+        }
+    }
+
     // MARK: Link 2, rule CLEAN at a first link: the clean frame and the first link's own 0x42
 
     /// A take-over's new entry adopts the server's clean time with this moment's reading. Linked, the first link takes
@@ -148,30 +187,13 @@ final class Pkg7RelaunchTests: XCTestCase {
                                         ("linked +3 h", false, 3 * 3_600_000), ("linked -1 h", false, -3_600_000),
                                         ("relaunch +3 h", true, 3 * 3_600_000), ("relaunch -1 h", true, -3_600_000)] {
             for order in [SimRing.Order.sorted, .filter] {
-                let w = world(order)
-                Pkg7Model.seed(w)
-                w.ring.add(100)
-                report(label, w)
-                live(w, hours: 3, each: 20)
-                w.ring.addStored(ringMs: w.ring.counterNow() + 2 * hour)
-                w.ring.logsClock = { _ in false }
-                if relaunch { w.relaunchApp() }
-                w.phone.offsetMs = step
-                var all = [report(label, w)]
-                w.ring.logsClock = { _ in true }
-                for _ in 3 ... 6 {
-                    w.pass(30 * 60_000)
-                    w.ring.add(10)
-                    all.append(report(label, w))
-                }
-                for _ in 7 ... 20 {
-                    live(w, hours: 3, each: 20)
-                    all.append(report(label, w))
-                }
+                let (w, all) = link4(label, order, relaunch: relaunch, step: step)
                 let noted = all.contains { $0.lines.contains { $0.contains("ahead: the cursor lies") } }
                 print("RELAUNCH link 4 \(label) \(order): note \(noted), holds \(all.indices.filter { all[$0].pred }.map { $0 + 2 }), unsealed \(all.map(\.unsealed)), restartSeen \(w.ringState.restartSeenMs != nil)")
                 let kept = relaunch && step != 0
                 XCTAssertEqual(all.last!.unsealed, kept ? 38 : 0, "\(label) \(order)")
+                // PKG-7a (the ruling of 2026-12-18): "Read the ring again from the start" only for the forward step.
+                XCTAssertEqual(DrainEngine.readAgainOffered(w.ringState), relaunch && step > 0, "\(label) \(order): the offer")
                 XCTAssertEqual(all.contains { $0.pred }, !kept, "\(label) \(order)")
                 if order == .sorted { XCTAssertEqual(noted, !(relaunch && step > 0), "\(label): the note") }
                 if kept && step < 0 {   // the owner sets the clock right: the reference follows, the crossover re-reads
@@ -182,6 +204,165 @@ final class Pkg7RelaunchTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Link 4's shape through session 20 (index 0 is session 2): a record stored 2 h ahead, the own 0x42 hidden in the
+    /// first session, then the phone's clock `step` away, after a relaunch or not.
+    private func link4(_ label: String, _ order: SimRing.Order, relaunch: Bool, step: Int64) -> (DrainWorld, [Seen]) {
+        let w = world(order)
+        Pkg7Model.seed(w)
+        w.ring.add(100)
+        report(label, w)
+        live(w, hours: 3, each: 20)
+        w.ring.addStored(ringMs: w.ring.counterNow() + 2 * hour)
+        w.ring.logsClock = { _ in false }
+        if relaunch { w.relaunchApp() }
+        w.phone.offsetMs = step
+        var all = [report(label, w)]
+        w.ring.logsClock = { _ in true }
+        for _ in 3 ... 6 {
+            w.pass(30 * 60_000)
+            w.ring.add(10)
+            all.append(report(label, w))
+        }
+        for _ in 7 ... 20 {
+            live(w, hours: 3, each: 20)
+            all.append(report(label, w))
+        }
+        return (w, all)
+    }
+
+    // MARK: Link 4's way out: "Read the ring again from the start" (the ruling of 2026-12-18, option A)
+
+    /// The forward case (link 4, relaunch +3 h): through session 20 the 38 records stay unread, with the restart marked and
+    /// no counter going back. The owner's ask is offered; it changes nothing but the ask until the next session's start,
+    /// which runs E2's re-read from 0 (logged without a count). From that one session on nothing is unsealed, in sorted and in filter
+    /// order, and CR4 still refuses (the mark stays: re-anchor is its way out).
+    func testLink4ForwardStepTheOwnersReadAgainReadsEverything() {
+        for order in [SimRing.Order.sorted, .filter] {
+            let (w, all) = link4("read again", order, relaunch: true, step: 3 * 3_600_000)
+            XCTAssertEqual(all.last!.unsealed, 38, "\(order): the old behaviour")
+            XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order)")
+            let before = w.ringState
+            var asked = false
+            w.setRing { asked = DrainEngine.askReadAgain(&$0, nowMs: w.now) }
+            XCTAssertTrue(asked)
+            var expected = before
+            expected.readAgainAskedMs = w.now
+            XCTAssertEqual(w.ringState, expected, "\(order): the tap notes the ask, nothing else")
+            XCTAssertFalse(DrainEngine.readAgainOffered(w.ringState), "\(order): not offered again while the ask waits")
+            var unsealed: [Int] = []
+            for n in 1 ... 2 {
+                live(w, hours: 3, each: 20)
+                let seen = report("read again", w)
+                unsealed.append(seen.unsealed)
+                XCTAssertFalse(seen.pred, "\(order): CR4 refuses")
+                let started = seen.lines.filter { $0.contains("the owner asked to read the ring again") }
+                XCTAssertEqual(started, n == 1 ? ["drain: rebase: the owner asked to read the ring again; this session reads from the start"] : [], "\(order)")
+            }
+            print("RELAUNCH read again \(order): unsealed \(unsealed)")
+            XCTAssertEqual(unsealed, [0, 0], "\(order): nothing unsealed from the first session after the ask")
+            XCTAssertNil(w.ringState.readAgainAskedMs)
+            XCTAssertFalse(w.ringState.replaying, "\(order): the re-read completed")
+        }
+    }
+
+    /// A tap while a session runs: noted only. That session goes on as it would have (cursor, marker, `replaying` as
+    /// without the tap); the next session's start takes the ask.
+    func testReadAgainTappedDuringASessionWaitsForTheNext() {
+        func run(tap: Bool) -> (RingState, [String], DrainWorld) {
+            let (w, _) = link4("deferred", .sorted, relaunch: true, step: 3 * 3_600_000)
+            live(w, hours: 3, each: 20)
+            var tapped = false
+            if tap {
+                w.sink.onSealed = { _ in
+                    guard !tapped else { return }
+                    tapped = true
+                    var asked = false
+                    w.setRing { asked = DrainEngine.askReadAgain(&$0, nowMs: w.now) }
+                    XCTAssertTrue(asked, "asked mid-session")
+                }
+            }
+            let seen = report("deferred", w)
+            w.sink.onSealed = nil
+            XCTAssertEqual(tapped, tap, "the tap came while the session ran")
+            return (w.ringState, seen.lines, w)
+        }
+        let (plain, _, _) = run(tap: false)
+        let (ring, lines, w) = run(tap: true)
+        XCTAssertNotNil(ring.readAgainAskedMs, "still waiting after the session")
+        XCTAssertEqual(ring.cursorMs, plain.cursorMs)
+        XCTAssertEqual(ring.marker, plain.marker)
+        XCTAssertEqual(ring.replaying, plain.replaying)
+        XCTAssertFalse(ring.replaying)
+        XCTAssertFalse(lines.contains { $0.contains("the owner asked to read the ring again") })
+        let next = report("deferred", w)
+        XCTAssertTrue(next.lines.contains("drain: rebase: the owner asked to read the ring again; this session reads from the start"))
+        XCTAssertNil(w.ringState.readAgainAskedMs)
+    }
+
+    /// The offer: only with a restart marked and its note's `counter_back` false, and no ask waiting. Not with no restart,
+    /// a note whose counter went back (E2 re-reads by itself once it passes the old top), a note without a mark (after
+    /// re-anchor), or a frozen reference (the back step, which heals once the phone's clock is right).
+    func testTheReadAgainOffer() {
+        var r = newRingState()
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "no restart")
+        r.frozenSinceMs = 5
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "frozen")
+        r.frozenSinceMs = nil
+        r.restartSeenMs = 5
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "a mark with no note")
+        r.restart = RestartNote(oldTopMs: 9, crossoverDone: false, counterBack: true)
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "counter back")
+        XCTAssertFalse(DrainEngine.askReadAgain(&r, nowMs: 7))
+        XCTAssertNil(r.readAgainAskedMs)
+        r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: true, ahead: true)
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "counter back, an ahead note")
+        r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
+        XCTAssertTrue(DrainEngine.readAgainOffered(r), "no counter going back")
+        r.restartSeenMs = nil
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "the mark cleared (re-anchor)")
+        r.restartSeenMs = 5
+        r.cursorMs = 50
+        r.marker = Marker(tag: 0x60, ringMs: 49, bodySha256: "ab")
+        r.fetchBackMs = 3
+        let unchanged = r
+        XCTAssertFalse(DrainEngine.takeReadAgain(&r), "no ask: nothing")
+        XCTAssertEqual(r, unchanged)
+        XCTAssertTrue(DrainEngine.askReadAgain(&r, nowMs: 7))
+        XCTAssertEqual(r.readAgainAskedMs, 7)
+        XCTAssertEqual(r.cursorMs, 50, "the ask alone changes nothing else")
+        XCTAssertFalse(DrainEngine.readAgainOffered(r), "an ask waits")
+        XCTAssertTrue(DrainEngine.takeReadAgain(&r))
+        var e2 = unchanged
+        DrainEngine.readFromStart(&e2)
+        XCTAssertEqual(r, e2, "exactly E2's re-read")
+        XCTAssertEqual(r.cursorMs, 0); XCTAssertNil(r.marker); XCTAssertEqual(r.fetchBackMs, 0); XCTAssertTrue(r.replaying)
+        XCTAssertNil(r.readAgainAskedMs)
+        XCTAssertEqual(r.restartSeenMs, 5, "the mark stays")
+    }
+
+    /// CR4 stays refused while the re-read runs (`replaying`): a state CR4 holds on is refused once the ask is taken.
+    /// The controlled reset itself stays off.
+    func testCR4IsRefusedWhileTheOwnersReadAgainRuns() {
+        XCTAssertFalse(DrainEngine.controlledResetOffered)
+        let w = world()
+        Pkg7Model.seed(w)
+        w.ring.add(100)
+        report("cr4", w)
+        live(w, hours: 3, each: 5)
+        let start = w.phone.nowMs(), startMono = w.phone.monotonic()
+        XCTAssertTrue(report("cr4", w).pred)
+        var r = w.ringState
+        XCTAssertTrue(Pkg7Model.cr4(r, start, startMono))
+        r.readAgainAskedMs = 1
+        XCTAssertTrue(DrainEngine.takeReadAgain(&r))
+        XCTAssertFalse(Pkg7Model.cr4(r, start, startMono))
+        let at = MonoReading(ms: 0, process: UUID())
+        r.resetReadDone = "x"
+        XCTAssertEqual(DrainEngine.resetRefusal(ring: r, end: .caughtUp, sessionStartMs: start, sessionStartMono: startMono,
+                                                read: .init(fromMs: 0, id: "x"), serial: "x",
+                                                token: .init(id: "x", serial: "x", mono: at), nowMono: at), .reReadIncomplete)
     }
 
     // MARK: Condition 3, the drift of CLOCK_MONOTONIC_RAW

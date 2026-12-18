@@ -513,13 +513,19 @@ phone is wrong after a failed check. But the app decides several things by this 
   the phone sleeps, Today can stay open for longer than 5 minutes.
 - **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
 - **With PKG-7a, the ring's clock.** Within one launch the app measures how far the phone's clock was moved, and
-  takes it out of the comparison with the ring's clock. Drift of up to 50 ppm between this clock and network time
-  (2 s plus 50 ppm of the time between two syncs) is not logged as `the phone's clock moved`. After the app was
-  closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a ring
-  restart. Status then says "The ring restarted, or its clock jumped, on …" and ends with "then tap Re-check the
-  ring's clock". Set the phone's clock right (Settings, General, Date & Time, Set Automatically), then tap
+  takes it out of the comparison with the ring's clock. A gap of up to 2 s between the two clocks is whole seconds
+  and reading time: it counts as no move at all. A larger gap is taken out, but up to 2 s plus 50 ppm of the time
+  between two syncs (this clock's drift against network time) it is not logged as `the phone's clock moved`. After
+  the app was closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a
+  ring restart. Status then says "The ring restarted, or its clock jumped, on …" and ends with "then tap Re-check
+  the ring's clock". Set the phone's clock right (Settings, General, Date & Time, Set Automatically), then tap
   **Re-check the ring's clock** on that line. The line goes away if your server's clock and the phone's are within
   5 minutes of each other. If it stays, the log says why (`status: the ring's clock was not re-checked …`).
+  Records the ring stored while this went on can stay unread. Status says so on the next line, "Some records may
+  not have been read since …", with **Read the ring again from the start**. It asks first; the next sync then
+  reads every record on the ring again. That takes longer than a normal sync and loses nothing: the server
+  discards the records it already has. A sync running at the tap finishes first. A phone clock set back heals by
+  itself once the clock is right, so that line does not show then.
 
 Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
 

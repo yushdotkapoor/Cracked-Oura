@@ -297,6 +297,42 @@ public final class DrainEngine: @unchecked Sendable {
         return true
     }
 
+    /// PKG-7 (E2, R1/R2): the re-read from 0 once a restart's counter passed the old top: cursor 0, no marker, no back-off,
+    /// `replaying` (so rule W learns no window).
+    static func readFromStart(_ ring: inout RingState) {
+        ring.cursorMs = 0
+        ring.marker = nil
+        ring.fetchBackMs = 0
+        ring.replaying = true
+    }
+
+    /// PKG-7a (the Project Agent's ruling of 2026-12-18, option A): Status offers "Read the ring again from the start" only
+    /// while a restart is marked that no counter going back proved (`restart_seen_ms` set, its note's `counter_back`
+    /// false): a phone clock set forward after a relaunch leaves records below the cursor that nothing else re-reads. A
+    /// frozen reference (a step back) heals once the phone's clock is right, so it is not offered there. Nor again while
+    /// an ask waits for its session.
+    public static func readAgainOffered(_ ring: RingState) -> Bool {
+        ring.restartSeenMs != nil && ring.restart?.counterBack == false && ring.readAgainAskedMs == nil
+    }
+
+    /// The owner's tap: notes the ask, and nothing else; the next session's start runs E2's re-read
+    /// (`takeReadAgain`), so a session running now is never changed in its middle. False, with nothing changed, when
+    /// it is not offered.
+    @discardableResult
+    public static func askReadAgain(_ ring: inout RingState, nowMs: UInt64) -> Bool {
+        guard readAgainOffered(ring) else { return false }
+        ring.readAgainAskedMs = nowMs
+        return true
+    }
+
+    /// At a session's start, before it reads the ring: an owner's ask becomes E2's re-read, and is cleared.
+    static func takeReadAgain(_ ring: inout RingState) -> Bool {
+        guard ring.readAgainAskedMs != nil else { return false }
+        ring.readAgainAskedMs = nil
+        readFromStart(&ring)
+        return true
+    }
+
     /// PKG-7 (rule CLEAN, R15): the snapshot this phone may report to the server, only while its monotonic clock shows
     /// that the phone clock did not step since the snapshot (by more than the 2 s of whole seconds and reading).
     public static func reportableCleanBefore(snapshotMs: UInt64, snapshotMono: MonoReading?, nowMs: UInt64,
@@ -440,7 +476,14 @@ public final class DrainEngine: @unchecked Sendable {
         var battery: BatchHeader.Battery?
         do {
             let zone = deps.zone.current()
-            let state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
+            var state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
+            if state.rings[serial]?.readAgainAskedMs != nil {   // PKG-7a: the owner's ask, here and never mid-session
+                state = try deps.state.update { s in
+                    guard var r = s.rings[serial], Self.takeReadAgain(&r) else { return }
+                    s.rings[serial] = r
+                }
+                deps.log.note("drain", "rebase: the owner asked to read the ring again; this session reads from the start")
+            }
             guard let ring = state.rings[serial] else { throw StateStoreError.unreadable }
             let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing,
                                   finishSoon: finishSoon)
@@ -1450,10 +1493,7 @@ public final class DrainEngine: @unchecked Sendable {
         if let note = ring.restart, !note.crossoverDone, ownMs > note.oldTopMs {
             ring.restart?.crossoverDone = true
             if !s.rebaseUsed, note.counterBack {
-                ring.cursorMs = 0
-                ring.marker = nil
-                ring.fetchBackMs = 0
-                ring.replaying = true
+                Self.readFromStart(&ring)
                 lines.append("rebase: the counter passed the old top (a restart's, or a record stored ahead of it); the next session reads from 0 again")
             }
         }
