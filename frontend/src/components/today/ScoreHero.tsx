@@ -3,8 +3,8 @@ import { ChevronRight, ShieldCheck } from 'lucide-react';
 import { GlassCard, Skeleton, type ScoreKind } from '@/components/glow';
 import { ScoreRingDelta } from '@/components/drilldown/ScoreRingDelta';
 import { vsUsual } from '@/components/drilldown/describe';
-import { heroSentence, measuredSentence } from './text';
-import { SCORE_IDS } from '@/components/drilldown/metrics';
+import { OWN_FOOTNOTE, heroSentence, measuredSentence, ownCaption, ownNote } from './text';
+import { SCORE_IDS, shownScore } from '@/components/drilldown/metrics';
 import type { DayDetail, ResilienceLevel } from '@/lib/data-api';
 import type { BaselineMetric } from '@/lib/insights-api';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
@@ -26,18 +26,22 @@ const RESILIENCE_LABEL: Record<ResilienceLevel, string> = {
     exceptional: 'Exceptional',
 };
 
-export function ScoreHero({ detail, baselines, baselinesPending, onOpen }: {
+/** `ownBaselines`: the own ids' baselines; an own ring's chip uses only these. */
+export function ScoreHero({ detail, baselines, ownBaselines, baselinesPending, onOpen }: {
     detail: DayDetail | undefined;
     baselines: BaselineMetric[] | undefined;
+    ownBaselines?: BaselineMetric[] | undefined;
     baselinesPending: boolean;
     onOpen: (metricId: string) => void;
 }) {
     const wide = useMediaQuery('(min-width: 1024px)');
     const items = KINDS.map(kind => {
-        const b = baselines?.find(m => m.id === SCORE_IDS[kind]) ?? null;
-        const score = detail?.scores[kind].score ?? null;
-        return { kind, score, b, where: vsUsual(b ? { ...b, value: score } : null) };
+        const { score, own } = shownScore(detail, kind);
+        const id = own ? own.id : SCORE_IDS[kind];
+        const b = (own ? ownBaselines : baselines)?.find(m => m.id === id) ?? null;
+        return { kind, score, own, id, b, where: vsUsual(b ? { ...b, value: score } : null) };
     });
+    const anyOwn = items.some(i => i.own);
     const resilience = detail?.resilience ?? null;
     const noScores = items.every(i => i.score == null);
     const sentence = !noScores
@@ -56,8 +60,11 @@ export function ScoreHero({ detail, baselines, baselinesPending, onOpen }: {
                                 kind={item.kind}
                                 value={item.score}
                                 baseline={item.b}
+                                own={!!item.own}
+                                label={item.own ? ownCaption(item.kind) : undefined}
+                                note={item.own && ownNote(item.own)}
                                 size={wide ? 'lg' : 'md'}
-                                onClick={() => onOpen(SCORE_IDS[item.kind])}
+                                onClick={() => onOpen(item.id)}
                                 // Phones: shrink the md ring to fit three across (the stroke and number keep their size).
                                 className="max-sm:[&>div:first-child]:!h-[min(124px,26vw)] max-sm:[&>div:first-child]:!w-[min(124px,26vw)]"
                             />
@@ -77,7 +84,10 @@ export function ScoreHero({ detail, baselines, baselinesPending, onOpen }: {
                     <Skeleton className="h-4 w-4/5" />
                 )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs text-glow-faint">Chips show the change vs your usual (28-day median). Tap a ring for details.</span>
+                    <span className="text-xs text-glow-faint">
+                        Chips show the change vs your usual (28-day median). Tap a ring for details.
+                        {anyOwn && <span className="mt-1 block">{OWN_FOOTNOTE}</span>}
+                    </span>
                     {resilience && (
                         <button
                             type="button"

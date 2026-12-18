@@ -87,3 +87,12 @@ test('the shared wording cases match describe.ts, text.ts, format.ts and data.ts
     }
     if (write) writeFileSync(CASES, `${JSON.stringify(cases, null, 1)}\n`);
 });
+
+/** The own ids are not in /api/metrics; their static info must agree with the server catalogue's (pytest checks the cases). */
+test('OWN_SCORE_INFO agrees with the catalogue rows of the own ids', () => {
+    const cases = JSON.parse(readFileSync(CASES, 'utf8'));
+    for (const id of Object.values(metrics.OWN_SCORE_IDS)) {
+        const { unit, kind, decimals } = metrics.OWN_SCORE_INFO[id];
+        assert.deepEqual({ id, unit, kind, decimals }, cases.metrics[id]);
+    }
+});

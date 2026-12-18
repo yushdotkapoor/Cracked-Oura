@@ -5,9 +5,10 @@ import { GlassCard, SegmentedControl, Skeleton } from '@/components/glow';
 import { ScoreRingDelta } from '@/components/drilldown/ScoreRingDelta';
 import { describeVsUsual } from '@/components/drilldown/describe';
 import { clockFromLocal, formatSeconds } from '@/components/drilldown/format';
-import { explain } from '@/components/drilldown/metrics';
+import { OWN_SCORE_INFO, explain } from '@/components/drilldown/metrics';
+import { ownCaption, ownNote } from '@/components/today/text';
 import { TagLink } from '@/components/today/TagLink';
-import type { MetricInfo, NightSession, TagRef } from '@/lib/data-api';
+import type { MetricInfo, NightSession, OwnScore, TagRef } from '@/lib/data-api';
 import type { BaselineMetric } from '@/lib/insights-api';
 import { StageBreakdown } from './StageBreakdown';
 
@@ -63,15 +64,20 @@ export function TimelineCard({ sessions, session, onSelect }: {
     );
 }
 
-export function ScoreStagesCard({ score, info, baselines, session, isMain, onOpen }: {
+/** `own`: our own sleep score stands in (Oura's is missing); `score` is then its score, compared with `ownBaselines`. */
+export function ScoreStagesCard({ score, info: ouraInfo, baselines, own, ownBaselines, session, isMain, onOpen }: {
     score: number | null | undefined;
     info: MetricInfo | undefined;
     baselines: BaselineMetric[] | undefined;
+    own?: OwnScore | null;
+    ownBaselines?: BaselineMetric[] | undefined;
     session: NightSession | undefined;
     isMain: boolean;
     onOpen: (id: string) => void;
 }) {
-    const b = baselines?.find(m => m.id === 'sleep.score') ?? null;
+    const id = own ? own.id : 'sleep.score';
+    const info = own ? OWN_SCORE_INFO[own.id] : ouraInfo;
+    const b = (own ? ownBaselines : baselines)?.find(m => m.id === id) ?? null;
     return (
         <GlassCard className="flex h-full flex-col gap-4 p-4 sm:p-5">
             {isMain && (
@@ -79,14 +85,23 @@ export function ScoreStagesCard({ score, info, baselines, session, isMain, onOpe
                     {score === undefined ? (
                         <Skeleton className="h-[76px] w-[76px] shrink-0 rounded-full" />
                     ) : (
-                        <ScoreRingDelta kind="sleep" value={score} baseline={b} size="sm" onClick={() => onOpen('sleep.score')} />
+                        <ScoreRingDelta
+                            kind="sleep"
+                            value={score}
+                            baseline={b}
+                            size="sm"
+                            own={!!own}
+                            label={own ? ownCaption('sleep') : undefined}
+                            note={own && ownNote(own)}
+                            onClick={() => onOpen(id)}
+                        />
                     )}
                     <div className="min-w-0 flex-1">
                         <h2 className="text-[15px] font-semibold text-glow-text">Sleep score</h2>
                         {info && b ? (
                             <p className="mt-0.5 text-[13px] leading-snug text-glow-muted">{describeVsUsual(info, { ...b, value: score ?? null })}</p>
                         ) : (
-                            <p className="mt-0.5 text-[13px] leading-snug text-glow-muted">{explain('sleep.score')}</p>
+                            <p className="mt-0.5 text-[13px] leading-snug text-glow-muted">{explain(id)}</p>
                         )}
                     </div>
                 </div>

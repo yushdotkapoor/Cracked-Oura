@@ -6,7 +6,7 @@
 import { useEffect, useState } from 'react';
 import { subDays } from 'date-fns';
 import { isAbortError } from '@/lib/api';
-import { dataApi, type MetricInfo } from '@/lib/data-api';
+import { dataApi, type DayDetail, type MetricInfo } from '@/lib/data-api';
 import { toDay } from '@/components/glow';
 
 export interface AdvisorDataContext {
@@ -24,6 +24,14 @@ export type AdvisorDataState =
     | { status: 'loading'; data: AdvisorDataContext | null }
     | { status: 'ready'; data: AdvisorDataContext }
     | { status: 'error'; data: AdvisorDataContext | null };
+
+/**
+ * Oura's readiness only, never our own score: the suggestions' 70 / 85 cut-offs are on Oura's scale
+ * (pinned by RingOnlyDay.test.ts).
+ */
+export function latestReadiness(day: Pick<DayDetail, 'day' | 'scores'>): { day: string; readiness: number | null } {
+    return { day: day.day, readiness: day.scores.readiness.score };
+}
 
 const CACHE_MS = 5 * 60 * 1000;
 let cache: { at: number; data: AdvisorDataContext } | null = null;
@@ -53,7 +61,7 @@ async function load(signal: AbortSignal): Promise<AdvisorDataContext> {
         byLabel,
         range: metrics.data_range,
         topTag: pick ? { code: pick.code ?? '', label: pick.label } : null,
-        latest: latest ? { day: latest.day, readiness: latest.scores.readiness.score } : null,
+        latest: latest ? latestReadiness(latest) : null,
     };
 }
 

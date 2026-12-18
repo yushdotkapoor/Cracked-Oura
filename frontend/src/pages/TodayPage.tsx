@@ -12,7 +12,7 @@ import { LastNightCard } from '@/components/today/LastNightCard';
 import { NoDataForDay, Onboarding, PageError } from '@/components/today/PageStates';
 import { ScoreHero } from '@/components/today/ScoreHero';
 import { WeekTeaser } from '@/components/today/WeekTeaser';
-import { useDayPager, useRefreshOnSync, useSlideDirection } from '@/components/today/pageHooks';
+import { useDayPager, useOwnBaselines, useRefreshOnSync, useSlideDirection } from '@/components/today/pageHooks';
 import { dataApi } from '@/lib/data-api';
 import { insightsApi } from '@/lib/insights-api';
 
@@ -47,6 +47,7 @@ export function TodayPage({ day: urlDay }: { day?: string }) {
     // Everything else for the day, in parallel.
     const nightQ = useQuery(day ? `night:${day}` : null, signal => dataApi.night(day!, signal));
     const baseQ = useQuery(day ? `baselines:${day}` : null, signal => insightsApi.baselines({ day: day! }, signal));
+    const ownBaseQ = useOwnBaselines(day, detail);
     const alertStart = day ? shiftDay(day, -30) : '';
     const alertsQ = useQuery(day ? `anomalies:${alertStart}:${day}` : null, signal =>
         insightsApi.anomalies({ start: alertStart, end: day! }, signal),
@@ -97,7 +98,13 @@ export function TodayPage({ day: urlDay }: { day?: string }) {
                 )}
                 <div className="grid gap-4 md:gap-5 lg:grid-cols-12">
                     <Reveal className="lg:col-span-7">
-                        <ScoreHero detail={detail} baselines={baseQ.data?.metrics} baselinesPending={baseQ.pending} onOpen={openMetric} />
+                        <ScoreHero
+                            detail={detail}
+                            baselines={baseQ.data?.metrics}
+                            ownBaselines={ownBaseQ.data?.metrics}
+                            baselinesPending={baseQ.pending || ownBaseQ.pending}
+                            onOpen={openMetric}
+                        />
                     </Reveal>
                     <Reveal className="lg:col-span-5">
                         {day && (

@@ -84,6 +84,18 @@
    "unit": "%",
    "kind": "number",
    "decimals": 1
+  },
+  "own.sleep_score": {
+   "id": "own.sleep_score",
+   "unit": "",
+   "kind": "score",
+   "decimals": 0
+  },
+  "own.readiness_score": {
+   "id": "own.readiness_score",
+   "unit": "",
+   "kind": "score",
+   "decimals": 0
   }
  },
  "tiles": {
@@ -416,6 +428,11 @@
    "id": "night.average_breath",
    "v": 0.05,
    "expect": "0.1/min"
+  },
+  {
+   "id": "own.sleep_score",
+   "v": 82.4,
+   "expect": "82"
   }
  ],
  "range": [
@@ -846,6 +863,42 @@
     "baseline": null
    },
    "expect": "84 is right in your usual range (79–88)."
+  },
+  {
+   "id": "own.sleep_score",
+   "b": {
+    "value": 82,
+    "low": 75,
+    "high": 85,
+    "status": "normal",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "82 is right in your usual range (75–85)."
+  },
+  {
+   "id": "own.readiness_score",
+   "b": {
+    "value": 91,
+    "low": 70,
+    "high": 80,
+    "status": "above",
+    "good": true,
+    "baseline": null
+   },
+   "expect": "91 is well above your usual range (70–80): a good sign."
+  },
+  {
+   "id": "own.sleep_score",
+   "b": {
+    "value": 82,
+    "low": null,
+    "high": null,
+    "status": "unknown",
+    "good": null,
+    "baseline": null
+   },
+   "expect": "Not enough history yet for a usual range: it needs at least 7 of the previous 28 days."
   }
  ],
  "diff": [

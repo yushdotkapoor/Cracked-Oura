@@ -51,6 +51,26 @@ export interface ScoreBlock {
     contributors: Contributor[];
 }
 
+/** One of our own scores (get_day's `own_scores`): computed by this app from ring data, not on Oura's scale. */
+export interface OwnScore {
+    /** "own.sleep_score" / "own.readiness_score"; not in /api/metrics (see OWN_SCORE_INFO). */
+    id: string;
+    score: number | null;
+    /** Shown, but its baselines are still settling (7-13 nights). */
+    calibrating: boolean;
+    /** Why the score is missing or calibrating ("No night recorded", "Calibrating: 4 of 7 nights"). */
+    reason: string | null;
+    contributors: { key: string; label: string; score: number | null; input: number | string | null; unit: string | null }[];
+}
+
+/** Null outside ring intervals; a component the owner hasn't turned on is null. */
+export interface OwnScores {
+    version: string;
+    sleep: OwnScore | null;
+    readiness: OwnScore | null;
+    activity: OwnScore | null;
+}
+
 export interface TagRef {
     id: string;
     code: string | null;
@@ -93,6 +113,8 @@ export interface DayDetail {
         readiness: ScoreBlock & { temperature_deviation: number | null };
         activity: ScoreBlock;
     };
+    /** Our own scores; absent from older servers, null outside ring intervals. Oura's `scores` win wherever present. */
+    own_scores?: OwnScores | null;
     /** Metric id -> value in display units (see MetricInfo.unit). */
     metrics: Record<string, number | null>;
     night: NightGlance | null;
