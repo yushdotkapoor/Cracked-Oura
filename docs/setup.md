@@ -1397,15 +1397,18 @@ To read the same log as a short summary, night by night (background syncs while 
 sign, and the drift of the phone's two clocks):
 
 ```sh
-backend/venv/bin/python -m backend.src.devtools.sync_log_summary
+backend/venv/bin/python -m backend.src.devtools.sync_log_summary --zone Europe/Berlin
 ```
 
-It prints counts, durations and times only, never a line of the log, so its output is safe to paste. Its last two
-lines are the verdicts: `Clock check: PASS`, `REVERT (...)` or `NO DATA (...)`, and on how many locked nights a
-background sync was seen. A night is 00:00 to 07:00 server time; it counts as locked when the app was not opened
-in it. `REVERT` means the phone's monotonic clock stopped while the phone slept: across a night, the phone's two
-clocks drifted apart by more than 5 s plus 1 s for every 5,000 s between the two app opens around it. A long gap
-between app opens is allowed for. It changes nothing, and it does not need the service.
+Give `--zone` the time zone the phone lives in (an IANA name such as the example's); without it the server's is
+used. It reads the newest log, prints counts, durations and times only, never a line of the log, so its output is
+safe to paste. A night is 00:00 to 07:00 in that zone; it counts as locked when the app was not opened in it, and
+as synced when a sync that started in it ended well. Its last two lines are the verdicts: `Clock check: PASS`,
+`UNSURE (...)`, `REVERT (...)` or `NO DATA (...)`, and on how many locked nights a background sync was seen.
+`REVERT` means the phone's monotonic clock stops while the phone sleeps: on most nights, the phone's two clocks
+drifted apart by more than 5 s plus 1 s for every 5,000 s between the two app opens around the night. A long gap
+between app opens is allowed for. `UNSURE` means only one night, or a few, drifted that far: most likely the phone
+restarted. It changes nothing, and it does not need the service.
 
 To delete one phone's log:
 
