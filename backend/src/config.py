@@ -20,9 +20,9 @@ DEFAULT_MAX_UPLOAD_MB = 2048
 
 logger = logging.getLogger("ConfigManager")
 
-# A writer waits at most this long for another process's write of the same file (which holds the lock for one
-# small read and an fsync'd write: milliseconds), then fails that one write. Short, because the service writes
-# from its event loop: a stopped process holding the lock (Ctrl-Z, a debugger) stalls it 5 s, never for good.
+# A writer waits at most this long with no write of the file by anyone (another process's write holds the lock
+# for one small read and an fsync'd write: milliseconds), then fails that one write. Short, because the service
+# writes from its event loop: a stopped process holding the lock (Ctrl-Z, a debugger) stalls it 5 s, not for good.
 LOCK_WAIT_S = 5.0
 LOCK_POLL_S = 0.002  # short: a busy writer frees the lock only for microseconds between its writes
 
@@ -31,17 +31,31 @@ class ConfigLockTimeout(RuntimeError):
     """Another process held a configuration file's write lock past LOCK_WAIT_S; nothing was written."""
 
 
+def _version(path: str):
+    """The file's inode and mtime: a write replaces the file, so either changes."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns
+
+
 @contextlib.contextmanager
 def _write_lock(path: str):
-    """ring.devices.file_lock on `<path>.lock`, polled until LOCK_WAIT_S has passed instead of waited on."""
-    deadline = time.monotonic() + LOCK_WAIT_S
+    """
+    ring.devices.file_lock on `<path>.lock`, polled instead of waited on. It gives up once LOCK_WAIT_S passes with
+    no write of the file by anyone: a stuck holder fails this write, busy writers only delay it.
+    """
+    deadline, last = time.monotonic() + LOCK_WAIT_S, _version(path)
     while True:
         try:
             with file_lock(Path(path), wait=False):
                 yield
             return
         except _Busy:
-            if time.monotonic() >= deadline:
+            if _version(path) != last:  # another write finished: the holder is not stuck
+                deadline, last = time.monotonic() + LOCK_WAIT_S, _version(path)
+            elif time.monotonic() >= deadline:
                 logger.error("Gave up waiting for the write lock %s.lock; that write was not made.", path)
                 raise ConfigLockTimeout(f"{os.path.basename(path)} is locked by another process.") from None
             time.sleep(LOCK_POLL_S)

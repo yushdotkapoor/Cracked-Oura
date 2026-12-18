@@ -111,3 +111,35 @@ def test_a_stopped_lock_holder_blocks_no_reader_and_fails_a_writer_in_time(tmp_p
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_a_writer_keeps_waiting_while_other_writes_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: tmp_path)
+    manager = config.ConfigManager()
+    monkeypatch.setattr(config, "LOCK_WAIT_S", 1.0)
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, manager.config_path + ".lock"],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline() == "held\n"
+        began = time.monotonic()
+        stop = began + 2.5
+
+        def progress():  # the file is replaced every 0.3 s for 2.5 s, as a busy holder's writes would
+            while time.monotonic() < stop:
+                tmp = manager.config_path + ".progress"
+                Path(tmp).write_text(Path(manager.config_path).read_text())
+                os.replace(tmp, manager.config_path)
+                time.sleep(0.3)
+
+        writes = threading.Thread(target=progress, daemon=True)
+        writes.start()
+        try:
+            manager.set_fields(x=1)
+            raise AssertionError("the write went through while the lock was held")
+        except config.ConfigLockTimeout:
+            pass
+        assert time.monotonic() - began >= 2.5  # 1 s after the last progress, not 1 s after the start
+        writes.join()
+    finally:
+        holder.kill()
+        holder.wait()
