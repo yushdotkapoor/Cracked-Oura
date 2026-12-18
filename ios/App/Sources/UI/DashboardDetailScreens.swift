@@ -313,7 +313,7 @@ struct MetricFace: Equatable {
         let current = page.current
         title = page.label
         display = current.display
-        sentence = current.sentence ?? current.vsUsual.phrase
+        sentence = current.sentence ?? (current.value == nil ? "No value for this day" : current.vsUsual.phrase)
         usual = current.usual.map { "Usual " + $0 }
         line = SparkLine(page.series.spark)
         let s = page.stats

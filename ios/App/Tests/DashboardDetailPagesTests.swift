@@ -303,7 +303,7 @@ final class DashboardDetailPagesTests: XCTestCase {
         let face = MetricFace(metric)
         XCTAssertNil(face.line, "no chart")
         XCTAssertEqual(face.display, "–")
-        XCTAssertEqual(face.sentence, "No usual range yet")
+        XCTAssertEqual(face.sentence, "No value for this day")
         XCTAssertEqual(face.stats.map(\.title), ["No value"])
         XCTAssertEqual(face.text(at: 0), "Sun, Nov 1, 2026: no value")
         let integers = try edited("metric_export_only") { json in
@@ -346,6 +346,72 @@ final class DashboardDetailPagesTests: XCTestCase {
             json["groups"] = groups
         }
         XCTAssertNotNil(DetailBody.parse(list, for: .metrics))
+    }
+
+    /// The reviewer's list (d2231c96), one fixture edit each: every case parses.
+    func testEachLooseShapeTheReviewNamedParses() throws {
+        func edited(_ name: String, _ change: (inout [String: Any]) -> Void) throws -> [UInt8] {
+            var json = try Self.raw(try Self.fixture(name))
+            change(&json)
+            return Array(try JSONSerialization.data(withJSONObject: json))
+        }
+        func inner(_ json: inout [String: Any], _ key: String, _ change: (inout [String: Any]) -> Void) {
+            var object = json[key] as? [String: Any] ?? [:]
+            change(&object)
+            json[key] = object
+        }
+        func nulls(_ count: Int) -> [Any] { Array(repeating: NSNull(), count: count) }
+        let score = try XCTUnwrap(MetricID("sleep.score"))
+        let night = DashboardPath.night(.latest, session: nil)
+        let metric = DashboardPath.metric(score, end: .latest, days: .thirty)
+        let week = DashboardPath.week(end: .latest)
+        let cases: [(String, [UInt8], DashboardPath)] = [
+            ("an int current.value", try edited("metric_export_only") { inner(&$0, "current") { $0["value"] = 91 } }, metric),
+            ("a contributor with id null and an int value", try edited("metric_export_only") {
+                $0["contributors"] = [["id": NSNull(), "label": "Timing", "value": 97, "display": "97"]]
+            }, metric),
+            ("prev_day absent, next_day null", try edited("night_mixed") {
+                $0.removeValue(forKey: "prev_day")
+                $0["next_day"] = NSNull()
+            }, night),
+            ("bedtime_end absent", try edited("night_mixed") { json in
+                inner(&json, "session") { $0.removeValue(forKey: "bedtime_end") }
+                var rows = json["sessions"] as? [[String: Any]] ?? []
+                rows[0].removeValue(forKey: "bedtime_end")
+                json["sessions"] = rows
+            }, night),
+            ("an event without a note", try edited("week_mixed") {
+                $0["events"] = [["kind": "poor_recovery", "title": "T", "start": "2026-12-08", "end": "2026-12-09", "days": 2, "summary": "S"]]
+            }, week),
+            ("a highlight without a day or id", try edited("week_mixed") { $0["highlights"] = [["kind": "metric", "text": "B"]] }, week),
+            ("an unknown session type", try edited("night_mixed") { json in
+                inner(&json, "session") { $0["type"] = "some_future_type" }
+                var rows = json["sessions"] as? [[String: Any]] ?? []
+                rows[0]["type"] = "some_future_type"
+                json["sessions"] = rows
+            }, night),
+            ("a /metric 200 with an all-null series and count 0", try edited("metric_export_only") { json in
+                inner(&json, "current") { $0["value"] = NSNull() }
+                inner(&json, "series") { s in
+                    let n = (s["v"] as? [Any])?.count ?? 30
+                    (s["v"], s["low"], s["high"]) = (nulls(n), nulls(n), nulls(n))
+                }
+                json["stats"] = ["best": NSNull(), "worst": NSNull(), "average": NSNull(), "count": 0]
+            }, metric),
+            ("a /week 200 with no data and empty lists", try edited("week_mixed") {
+                $0["headline"] = "No data for this week."
+                for key in ["sentences", "highlights", "events"] { $0[key] = [] as [Any] }
+            }, week),
+            ("a 200 night with every series and the bedtimes null", try edited("night_mixed") { json in
+                inner(&json, "session") { s in
+                    for key in ["heart_rate", "hrv", "stages", "bedtime_start", "bedtime_end"] { s[key] = NSNull() }
+                }
+                var rows = json["sessions"] as? [[String: Any]] ?? []
+                for i in rows.indices { (rows[i]["bedtime_start"], rows[i]["bedtime_end"]) = (NSNull(), NSNull()) }
+                json["sessions"] = rows
+            }, night),
+        ]
+        for (what, body, path) in cases { XCTAssertNotNil(DetailBody.parse(body, for: path), what) }
     }
 
     func testLocalTimes() {
