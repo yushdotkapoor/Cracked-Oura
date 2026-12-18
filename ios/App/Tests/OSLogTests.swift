@@ -1608,7 +1608,7 @@ final class OSLogTests: XCTestCase {
                            "tail: 3 new left for the next session", "flush: 3 sent, 7 released, 0 also fetched",
                            "yield: the background time ran out", "expiry: the session will finish at the next safe point",
                            "final: replay no, replaying kept, confirmation none, anchor none (the background time ran out)",
-                           "clock record known: the ring logs the clock command", "refresh task: expired",
+                           "clock record known: the ring logs the clock command", "refresh task: expired after 146435 ms",
                            "refresh task: completed after 146435 ms"])
             .isSubset(of: messages), "\(calls) calls, \(messages.count) messages")
         return messages

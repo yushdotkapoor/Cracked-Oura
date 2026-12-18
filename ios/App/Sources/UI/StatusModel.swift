@@ -127,7 +127,9 @@ public enum StatusLines {
     static let initCommand = "`oura-access.sh init` with your server's DNS name and port, as at set-up,"
     static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server's own certificate may have expired (renew it on the server with \(initCommand) and `sudo oura-access.sh install`), or your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
     /// The upload pause reasons of `UploadAction.stopAuth`: every 401 (its known codes, an unknown code, or
-    /// none) and 403 `scope`. Only a 401 pauses with "unknown code" (`uploadAction`).
+    /// none) and 403 `scope`. A 401 pauses with "unknown code"; so could three 411/413/415 rejections in a row
+    /// carrying a code the app does not know (`uploadAction`, StateStore's rejection pause), which this screen
+    /// then shows as a credentials problem. Neither our server nor nginx sends one.
     static let credentialCodes: Set<String> = ["no_credentials", "bad_token", "scope", "401", "unknown code"]
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
     static let noKeyRecoveryText = " To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."

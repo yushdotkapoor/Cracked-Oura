@@ -225,11 +225,11 @@ final class SyncLogSenderTests: XCTestCase {
     }
 
     /// Audit m4: a log line is written to the file before `note` returns. When iOS ends the refresh task, the task is
-    /// completed first (review A-1; it cancels nothing). By the text, as no Linux build has this file; the ring session's expiry is in BackgroundCoordinator.
-    func testAnExpiryCancelsBeforeItLogs() throws {
+    /// completed first (review A-1; it cancels nothing), then the expiry is logged with the run's length in ms. By the text, as no Linux build has this file; the ring session's expiry is in BackgroundCoordinator.
+    func testAnExpiryActsBeforeItLogsAndTheRefreshLineHasItsMs() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/")
         for (file, handler, request, line) in [
-            ("AppDelegate.swift", "task.expirationHandler = {", "end.expire()", "log.note(\"background\", \"refresh task: expired\")"),
+            ("AppDelegate.swift", "task.expirationHandler = {", "end.expire()", "log.note(\"background\", \"refresh task: expired after \\(ms) ms\")"),
             ("BackgroundCoordinator.swift", "await runTime { [self] in", "expiredTasks.insert(id)", "log.note(\"background\", running ? \"expiry: "),
         ] {
             let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)

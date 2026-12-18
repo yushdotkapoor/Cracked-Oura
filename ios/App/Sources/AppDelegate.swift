@@ -66,7 +66,9 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         let end = RefreshTaskEnd(waitingFor: services?.wake()) { success in finished.setTaskCompleted(success: success) }
         task.expirationHandler = {
             // Completed before the line, whose write to the file is waited for.
-            if end.expire() { log.note("background", "refresh task: expired") }
+            guard end.expire() else { return }
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            log.note("background", "refresh task: expired after \(ms) ms")
         }
         Task {
             guard await end.run() else { return }
