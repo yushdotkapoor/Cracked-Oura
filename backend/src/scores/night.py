@@ -181,9 +181,10 @@ def features(conn, session: dict, era: str) -> dict:
                          if conn is not None and start and end else None),
         "temperature_deviation": None,
     }
-    if session.get("hr_data") is not None and len(night["hr"]) < c.HR_RULE_MIN_VALUES:
+    if (era != "oura" or _json(session.get("hr_data")) is not None) and len(night["hr"]) < c.HR_RULE_MIN_VALUES:
         # 6.6: below 6 HR values resting HR and HRV are missing. derive stores them from one value; in the Oura era
-        # Oura's own values are dropped too when its HR series shows so few (no series: Oura's values stand).
+        # Oura's own values are dropped too when its HR series shows so few, an empty one included. An Oura night
+        # with no series (absent, None, or the JSON 'null' the database stores for None) keeps Oura's values.
         night.update({"lowest_hr": None, "ln_rmssd": None, "early_ln_rmssd": None})
     if era == "oura":
         # V1 inputs (5.2): Oura's own durations, its hypnogram's WASO, onset = bedtime_start + latency.
