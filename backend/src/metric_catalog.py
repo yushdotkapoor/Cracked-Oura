@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+from types import MappingProxyType
 from datetime import date, datetime, timedelta
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Mapping, Optional
 
 import pandas as pd
 from sqlalchemy import text
@@ -30,7 +31,7 @@ class Metric:
     id: str
     label: str
     unit: str  # display unit; "" for unitless scores
-    category: str  # sleep | readiness | activity | night | stress | body
+    category: str  # sleep | readiness | activity | night | stress | body | own
     table: str
     column: str  # SQL column; for JSON contributors this is the JSON column
     json_key: Optional[str] = None  # key inside a JSON column
@@ -39,6 +40,8 @@ class Metric:
     decimals: int = 0
     description: str = ""
     kind: str = "number"  # number | score | duration | time_of_day | ordinal
+    # An own score (own_scores.py): looked up by id only, never in a catalogue-wide loop (those use SHARED).
+    own: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -54,6 +57,8 @@ def _scores(category: str, table: str, keys: Dict[str, str]) -> List[Metric]:
 
 # Metrics on this pseudo-table are computed from raw readings by raw_metrics.load, not read from a column.
 RAW_TABLE = "raw"
+# ... and these by own_scores.load: our own scores, computed on read from ring nights and never stored.
+OWN_TABLE = "own"
 
 _METRICS: List[Metric] = [
     # --- Scores ---
@@ -151,9 +156,20 @@ _METRICS: List[Metric] = [
            kind="score"),
     Metric("stress.daytime_recovery", "Daytime recovery (resilience)", "", "stress", "resilience",
            "daytime_recovery", kind="score"),
+    # --- Own scores (own_scores.py): only in get_day's own_scores block, the own baselines and the own history ---
+    Metric("own.sleep_score", "Sleep score (own)", "", "own", OWN_TABLE, "sleep_score", kind="score", own=True,
+           description="Computed by Cracked Oura from the ring's own data; not Oura's score and not on its scale"),
+    Metric("own.readiness_score", "Readiness score (own)", "", "own", OWN_TABLE, "readiness_score", kind="score",
+           own=True,
+           description="Computed by Cracked Oura from the ring's own data; not Oura's score and not on its scale"),
+    Metric("own.activity_score", "Activity score (own)", "", "own", OWN_TABLE, "activity_score", kind="score",
+           own=True, description="Not computed yet"),
 ]
 
 CATALOG: Dict[str, Metric] = {m.id: m for m in _METRICS}
+# Every metric but the own scores, in catalogue order: what every catalogue-wide loop iterates (pickers,
+# correlations, get_day's metrics, the advisor's list). tests/test_catalog_loops.py refuses any other.
+SHARED: Mapping[str, Metric] = MappingProxyType({mid: m for mid, m in CATALOG.items() if not m.own})
 
 RESILIENCE_LEVELS = {"limited": 1, "adequate": 2, "solid": 3, "strong": 4, "exceptional": 5}
 
@@ -264,10 +280,10 @@ def load_daily(metric_ids: Iterable[str], start: date, end: date, engine: Option
     with engine.connect() as conn:
         for table, ms in by_table.items():
             columns = {m.column for m in ms}
-            if table == RAW_TABLE:
-                from backend.src import raw_metrics
+            if table in (RAW_TABLE, OWN_TABLE):
+                from backend.src import own_scores, raw_metrics
 
-                computed = raw_metrics.load(conn, columns, start, end)
+                computed = (raw_metrics if table == RAW_TABLE else own_scores).load(conn, columns, start, end)
                 for m in ms:
                     values = computed.get(m.column)
                     if values is not None and not values.empty:

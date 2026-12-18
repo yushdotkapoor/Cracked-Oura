@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pandas as pd
 
-from backend.src.metric_catalog import CATALOG, data_range, load_daily, load_tag_events
+from backend.src.metric_catalog import CATALOG, SHARED, data_range, load_daily, load_tag_events
 
 
 def test_every_metric_loads_with_values(seeded_db):
@@ -13,7 +13,7 @@ def test_every_metric_loads_with_values(seeded_db):
     assert len(df) == (end - start).days + 1
     assert list(df.columns) == list(CATALOG)
     empty = [c for c in df.columns if df[c].isna().all()]
-    assert empty == []
+    assert empty == [mid for mid in CATALOG if mid not in SHARED]  # own scores: ring nights only, none here
 
 
 def test_units_and_transforms(seeded_db):
@@ -43,3 +43,14 @@ def test_planted_alcohol_effect_is_visible(seeded_db):
     without = hrv[~hrv.index.isin(alcohol_nights)].mean()
     assert with_alcohol < without * 0.9
     assert isinstance(tags, pd.DataFrame)
+
+
+def test_own_scores_featurize_nothing_without_a_ring(seeded_db, monkeypatch):
+    from backend.src import data_api, scores
+
+    calls = []
+    monkeypatch.setattr(scores, "features", lambda *a, **k: calls.append(1))
+    start, end = seeded_db["start"], seeded_db["end"]
+    df = load_daily(["own.sleep_score", "own.readiness_score"], start, end)  # 240 export nights
+    assert df.isna().all().all() and data_api.get_day(end.isoformat())["own_scores"] is None
+    assert calls == []

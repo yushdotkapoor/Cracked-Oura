@@ -28,8 +28,8 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-from . import metric_catalog
-from .metric_catalog import CATALOG, RESILIENCE_LEVELS, data_range, load_daily, load_tag_events
+from . import metric_catalog, own_scores
+from .metric_catalog import RESILIENCE_LEVELS, SHARED, data_range, load_daily, load_tag_events
 from .ring.db import sql_datetime
 from .ring.intervals import first_cutover_local
 
@@ -174,7 +174,7 @@ def _parse_ids(ids: Union[str, Iterable[str], None]) -> List[str]:
                            "(see /api/metrics).")
     if len(parts) > MAX_SERIES_IDS:
         raise InvalidInput(f"Too many metric ids ({len(parts)}): at most {MAX_SERIES_IDS} per request.")
-    unknown = [p for p in parts if p not in CATALOG]
+    unknown = [p for p in parts if p not in SHARED]
     if unknown:
         listed = ", ".join(_clip(u) for u in unknown[:5]) + (" ..." if len(unknown) > 5 else "")
         raise InvalidInput(f"Unknown metric id(s): {listed} (see /api/metrics).")
@@ -297,7 +297,7 @@ def metrics_overview() -> dict:
             "higher_is_better": m.higher_is_better, "decimals": m.decimals, "description": m.description,
             "kind": m.kind,
         }
-        for m in CATALOG.values()
+        for m in SHARED.values()
     ]
     rng = data_range(_engine())
     return {
@@ -351,7 +351,7 @@ def _contributors(category: str, raw: Any) -> List[dict]:
     data = _json(raw)
     if not isinstance(data, dict):
         return []
-    known = [m for m in CATALOG.values() if m.category == category and m.json_key]
+    known = [m for m in SHARED.values() if m.category == category and m.json_key]
     out, seen = [], set()
     for m in known:
         if m.json_key in data:
@@ -400,8 +400,10 @@ def get_day(day: DateLike) -> dict:
         ), params).fetchall()
         level = conn.execute(text("SELECT level FROM resilience WHERE day = :d"), params).scalar()
 
-    row = load_daily(list(CATALOG), d, d, engine=engine).iloc[0]
-    metrics = {metric_id: _float(row[metric_id]) for metric_id in CATALOG}
+        own_scores_block = own_scores.block(conn, d)
+
+    row = load_daily(list(SHARED), d, d, engine=engine).iloc[0]
+    metrics = {metric_id: _float(row[metric_id]) for metric_id in SHARED}
 
     night = None
     main = _main_session(sessions)
@@ -436,6 +438,7 @@ def get_day(day: DateLike) -> dict:
             "activity": {"score": _int(activity.score) if activity else None,
                          "contributors": _contributors("activity", activity.contributors) if activity else []},
         },
+        "own_scores": own_scores_block,
         "metrics": metrics,
         "night": night,
         "tags": [_tag_dict(t) for t in tags.itertuples() if t.day == d],

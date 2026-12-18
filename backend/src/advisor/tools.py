@@ -244,13 +244,17 @@ def _catalog():
 
 
 def resolve_metric(value: Any) -> str:
-    catalog = _catalog().CATALOG
+    catalog = _catalog().SHARED
     if not isinstance(value, str) or not value.strip():
         raise ToolArgError("Metric ids are strings like 'night.average_hrv'.")
     raw = value.strip()
     if raw in catalog:
         return raw
     key = re.sub(r"[\s\-]+", "_", raw.lower())
+    # The own scores are not metric ids. Caught by prefix before the aliases, which would map
+    # "own.sleep_score" or "own_scores.sleep" to Oura's score; no alias or category starts with "own".
+    if key.split(".")[0].startswith("own"):
+        raise ToolArgError("Own scores are not metric ids; get_day returns them under own_scores.")
     if key in catalog:
         return key
     if key in METRIC_ALIASES:
@@ -506,7 +510,7 @@ def t_list_metrics(category: Optional[str] = None) -> ToolOutput:
     mc = _catalog()
     rng = mc.data_range()
     groups: Dict[str, List[str]] = {}
-    for m in mc.CATALOG.values():
+    for m in mc.SHARED.values():
         if category and m.category != category:
             continue
         unit = "clock time" if m.kind == "time_of_day" else m.unit
@@ -664,6 +668,20 @@ def _contributors(block: Any) -> Any:
     return block
 
 
+OWN_SCORES_NOTE = "computed by this app from ring data; not Oura's score and not on Oura's scale"
+
+
+def _own_scores(block: Any) -> Optional[Dict[str, Any]]:
+    """get_day's own_scores for the model, with its note; None when no component is shown."""
+    if not isinstance(block, dict):
+        return None
+    own = {kind: {**{k: v for k, v in entry.items() if k not in ("id", "contributors")},
+                  "contributors": {c.get("key"): c.get("score") for c in entry.get("contributors") or []
+                                   if isinstance(c, dict)}}
+           for kind, entry in block.items() if kind != "version" and isinstance(entry, dict)}
+    return {"note": OWN_SCORES_NOTE, **own} if own else None
+
+
 def t_get_day(day: date) -> ToolOutput:
     result = _call("data_api", "get_day", day.isoformat())
     if not isinstance(result, dict):
@@ -673,9 +691,8 @@ def t_get_day(day: date) -> ToolOutput:
         if isinstance(block, dict):
             scores[name] = {**block, "contributors": _contributors(block.get("contributors"))}
     metrics = {}
-    catalog = _catalog().CATALOG
-    for mid, value in (result.get("metrics") or {}).items():
-        m = catalog.get(mid)
+    for mid, value in (result.get("metrics") or {}).items():  # get_day's metrics hold shared ids only
+        m = _catalog().CATALOG.get(mid)
         # Scores and their contributors are already under "scores".
         if value is None or (m is not None and (m.json_key or m.id.endswith(".score"))):
             continue
@@ -695,6 +712,7 @@ def t_get_day(day: date) -> ToolOutput:
         "prev_day": result.get("prev_day"),
         "next_day": result.get("next_day"),
         "scores": scores,
+        "own_scores": _own_scores(result.get("own_scores")),
         "metrics": metrics,
         "night": night,
         "tags_logged_this_day": tags(result.get("tags")),
@@ -705,9 +723,14 @@ def t_get_day(day: date) -> ToolOutput:
     })
     score_text = ", ".join(f"{k} {v.get('score')}" for k, v in scores.items()
                            if isinstance(v, dict) and v.get("score") is not None)
-    summary = f"{payload.get('day', day.isoformat())}: {score_text or 'no scores'}"
+    own = payload.get("own_scores") or {}
+    own_text = ", ".join(f"own {k} {v['score']}" for k, v in own.items() if isinstance(v, dict) and "score" in v)
+    summary = f"{payload.get('day', day.isoformat())}: " + (", ".join(t for t in (score_text, own_text) if t)
+                                                            or "no scores")
     data = {"kind": "day", "day": payload.get("day"),
             "scores": {k: v.get("score") for k, v in scores.items() if isinstance(v, dict)}}
+    if own:
+        data["own_scores"] = {k: v.get("score") for k, v in own.items() if isinstance(v, dict)}
     return ToolOutput(payload, summary, data)
 
 

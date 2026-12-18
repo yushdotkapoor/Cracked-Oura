@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from backend.src import app_detail, app_view, data_api, insights
 from backend.src.api import app_routes
-from backend.src.metric_catalog import CATALOG
+from backend.src.metric_catalog import CATALOG, SHARED
 
 from conftest import _empty_data_tables, _ring_env_context, _seed_test_database
 from test_app_today import (ALL_KINDS_DAY, ERROR_KEYS, EVENT_KEYS, ITEM_KEYS, RING_FIRST, RING_LAST,
@@ -549,7 +549,7 @@ def test_the_largest_metrics_list_fits(monkeypatch):
         "id": mid, "value": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER, "status": "above",
         "good": True} for mid in ids})
     body = app_detail.metrics()
-    assert sum(len(g["metrics"]) for g in body["groups"]) == len(CATALOG)
+    assert sum(len(g["metrics"]) for g in body["groups"]) == len(SHARED)  # the own scores are not listed
     assert len(JSONResponse(body).body) <= MAX_BYTES
 
 

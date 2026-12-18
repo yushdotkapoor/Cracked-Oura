@@ -19,13 +19,14 @@ def status_of(z: Optional[float], n: int) -> str:
     return "normal"
 
 
-def baselines(day: DateLike = None, ids=None) -> dict:
+def baselines(day: DateLike = None, ids=None, allow_own: bool = False) -> dict:
     """
     Each metric's value on `day` (default: the last data day) against its personal baseline:
     median and 25th-75th percentile of the 28 days before, robust z and a status.
+    Own score ids are accepted only with allow_own (the web's two routes; the advisor never passes it).
     """
     snap = snapshot()
-    ids = metric_ids(ids)
+    ids = metric_ids(ids, allow_own=allow_own)
     d = as_date(day, "day")
     if d is None:
         d = snap.last
@@ -54,9 +55,9 @@ def baselines(day: DateLike = None, ids=None) -> dict:
     return {"day": d.isoformat(), "window_days": C.BASELINE_WINDOW_DAYS, "metrics": out}
 
 
-def baseline_series(metric_id: str, start: DateLike = None, end: DateLike = None) -> dict:
-    """Daily values with the rolling baseline band (median, 25th-75th percentile) for charts."""
-    mid = parse_metric_id(metric_id, "id")
+def baseline_series(metric_id: str, start: DateLike = None, end: DateLike = None, allow_own: bool = False) -> dict:
+    """Daily values with the rolling baseline band (median, 25th-75th percentile) for charts; allow_own as above."""
+    mid = parse_metric_id(metric_id, "id", allow_own=allow_own)
     snap = snapshot()
     s, e = resolve_range(snap, start, end, C.DEFAULT_WINDOW_DAYS)
     result = {**meta(mid), "points": []}
