@@ -164,3 +164,48 @@ def test_temperature_spread_reads_d_minus_60_not_61():
     assert readiness.body_temperature(D, inside) == pytest.approx(50)
     outside = by_back({**{b: {"temperature_deviation": 0.0} for b in range(55, 62)}, **tonight}, era="oura")
     assert readiness.body_temperature(D, outside) is None
+
+
+# --- The night adapter on what the importer stores (review e3ac142b item 1: the series-start invariant) ---
+
+def _importer_night(series_anchor: str, time_in_bed=9 * 3600):
+    """A night across the 2026-11-01 fall-back, stamped by the importer's own helpers under a New York zone map."""
+    import pandas as pd
+
+    from backend.src.ingestion.base import IngestionBase
+    from backend.src.ingestion.timezones import TimezoneMap
+
+    base = IngestionBase(None)
+    base.tz = TimezoneMap.from_frame(pd.DataFrame({"timestamp": ["2025-01-01T00:00:00+00:00"],
+                                                   "identifier": ["America/New_York"], "offset": [0]}))
+    start = base._parse_datetime("2026-10-31T23:00:00-04:00")  # what SleepProcessor stores as bedtime_start
+
+    def stamped(values, interval):
+        return base._parse_sequence_to_timestamped_list(
+            json.dumps({"timestamp": series_anchor, "interval": interval, "items": values}), start, interval)
+
+    return night.features(None, {
+        "day": "2026-11-01", "bedtime_start": start.isoformat(),
+        "bedtime_end": base._parse_datetime("2026-11-01T07:00:00-05:00").isoformat(), "time_in_bed": time_in_bed,
+        "movement_30_sec": stamped([1] * 1080, 30), "hr_data": stamped([55] * 108, 300),
+        "hrv_data": stamped([40] * 108, 300)}, "oura")
+
+
+def test_a_dst_night_lines_up_when_the_series_start_is_the_bedtime_start():
+    """Stored times are naive wall clock, series stamps are start + elapsed: slots, HR windows and the early-HRV
+    window agree all night, the fall-back hour included, when item 1's invariant holds."""
+    n = _importer_night("2026-10-31T23:00:00-04:00")
+    assert n["start"] == datetime(2026, 10, 31, 23) and len(n["slots"]) == 1080 and None not in n["slots"]
+    assert all(night.window_at(n["hr"], n["start"] + timedelta(seconds=30 * k)) for k in range(1080))
+    assert n["early_ln_rmssd"] == pytest.approx(math.log(40))
+
+
+def test_a_dst_night_without_the_stored_time_in_bed_is_an_hour_short():
+    """Design choice 12: end - start in wall clock loses the repeated hour, so the stored time_in_bed comes first."""
+    assert _importer_night("2026-10-31T23:00:00-04:00", time_in_bed=None)["time_in_bed_s"] == 8 * 3600
+
+
+def test_a_series_start_off_the_bedtime_start_misaligns_the_night():
+    """An item-1 "no" for sleep: the series is stamped from its own start, an hour after bedtime_start."""
+    n = _importer_night("2026-11-01T00:00:00-04:00")
+    assert n["slots"][:120] == [None] * 120 and None not in n["slots"][120:]
