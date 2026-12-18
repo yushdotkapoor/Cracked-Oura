@@ -567,8 +567,14 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.coordinator.start()
         w.links.seen("RINGA")   // a completed sync: next in 3 hours
         w.links.refuse("RINGB")
+        // A's session ends before time moves on, so B's next connect is armed delayed, as after any session (a test
+        // race before: it ended at a time load decided, and the second failure found a pending connect or none).
+        await w.coordinator.idle()
+        XCTAssertEqual(w.links.delayed, ["RINGB"])
         w.timers.advance(to: W.start + W.minute)
-        w.links.refuse("RINGB")   // two failures in a row: the next attempt 5 minutes later
+        w.links.faults.refuses = true
+        XCTAssertTrue(w.links.step(), "iOS starts B's delayed connect at its time")   // and it fails
+        XCTAssertEqual(try w.ring("RINGB").retryStep, 2, "two failures in a row: the next attempt 5 minutes later")
         await w.coordinator.idle()
 
         // Killed; opened again 2 minutes later: nothing is due, so only the earliest next attempt is armed, for its time.
