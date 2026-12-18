@@ -10,7 +10,8 @@ allow-listed aggregates, as JSON lines that emit() checks: never a day, a night'
 Oura-era slots vs Oura's values; stages are stubbed) on one part of the Oura-era nights: the oldest 60 % are
 `development`, then `h1` (20 %) and `h2` (the newest 20 %). h1 and h2 are held out: each opens once, and the
 ledger (--ledger, default ~/own-scores-ledger.json, mode 0600, never inside the repository) records the opening
-before anything is computed; h2 opens only after h1.
+once the run has succeeded and before anything is printed; a failed run (DatabaseChanged included) leaves the
+ledger as it was, so it can be run again. h2 opens only after h1.
 `ring` runs V3 (the same quantities in both eras: the last 60 Oura nights vs the first 28·k ring nights) and,
 with --diary, V4 (the candidate's TST and latency vs a morning diary). Both report only at 28·k nights. `ring`
 neither reads nor writes a ledger and prints no Oura score, contributor or agreement statistic.
@@ -434,8 +435,7 @@ def check_ledger_path(ledger: Path) -> None:
             raise LedgerInRepo
 
 
-def _write_private(path: Path, data: dict) -> bytes:
-    body = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode()
+def _write_private(path: Path, body: bytes) -> None:
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
@@ -444,14 +444,16 @@ def _write_private(path: Path, data: dict) -> bytes:
         os.fsync(f.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
-    return body
 
 
 def open_part(ledger: Path, part: str, parts: dict, version: str, package: str) -> tuple:
-    """Records one held-out opening; returns (ledger_id, opening, ledger_sha256). Refuses a part opened before."""
+    """Checks one held-out opening; returns (ledger_id, opening, ledger_sha256, record). Refuses a part opened before.
+    Nothing is written here: record() writes the opening once the run has succeeded (5.3: before anything is
+    printed), so a run that fails, DatabaseChanged included, leaves the ledger byte-identical and can be re-run."""
     boundaries = {name: [days[0].isoformat(), days[-1].isoformat()] if days else None for name, days in parts.items()}
-    if ledger.exists():
-        data = json.loads(ledger.read_text())
+    before = ledger.read_bytes() if ledger.exists() else None
+    if before is not None:
+        data = json.loads(before)
         if data["boundaries"] != boundaries:
             raise LedgerMismatch
     else:
@@ -462,13 +464,20 @@ def open_part(ledger: Path, part: str, parts: dict, version: str, package: str) 
         raise H1NotOpened
     data["openings"].append({"part": part, "version": version, "package_sha256": package,
                              "utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-    body = _write_private(ledger, data)
-    return data["ledger_id"], len(data["openings"]), hashlib.sha256(body).hexdigest()
+    body = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode()
+
+    def record() -> None:
+        if (ledger.read_bytes() if ledger.exists() else None) != before:
+            raise LedgerRefused  # another run recorded an opening meanwhile
+        _write_private(ledger, body)
+
+    return data["ledger_id"], len(data["openings"]), hashlib.sha256(body).hexdigest(), record
 
 
 # --- The sections ---
 
-def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> None:
+def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[Callable[[], None]]:
+    """V1 and V2; returns the held-out part's ledger record() for the caller to run after the database guard."""
     version = scores.version()
     package = package_sha256(repo_root())
     nights = main_nights(conn)["oura"]
@@ -476,7 +485,7 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> None:
     if part != "development":
         ledger = ledger or default_ledger()
         check_ledger_path(ledger)
-        ledger_id, opening, ledger_sha = open_part(ledger, part, parts, version, package)
+        ledger_id, opening, ledger_sha, record = open_part(ledger, part, parts, version, package)
     _line("meta", None, None, "package_sha256", package)
     _line("meta", None, None, "version", version)
     _line("meta", None, None, "part", part)
@@ -511,6 +520,7 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> None:
             _agreement("V2", name, metric, {d: o.get(f"{metric}_s", o.get(metric)) for d, o in out.items()},
                        {d: features[d].get(f"{metric}_s", features[d].get(metric)) for d in days},
                        ("r", "rho", "bias", "ba_low", "ba_high", "mae_debiased"), gate, days)
+    return None if part == "development" else record
 
 
 def v3_gate(d: float) -> str:
@@ -597,7 +607,9 @@ def _work(argv: list) -> None:
     conn = connect(db)
     try:
         if args.command == "oura":
-            guarded(db, lambda: _v1_v2(conn, scores, args.part, args.ledger))
+            record = guarded(db, lambda: _v1_v2(conn, scores, args.part, args.ledger))
+            if record:
+                record()  # only now: a failed or torn run leaves the ledger as it was
         else:
             guarded(db, lambda: _v3_v4(conn, scores, args.candidate, args.diary))
     finally:
