@@ -140,10 +140,10 @@ public enum StatusLines {
     static func restartText(_ date: String) -> String {
         "The ring restarted, or its clock jumped, on \(date). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
     }
-    /// PKG-7a (#0a8eaab2, N1): the mark an owner's re-read covered, once it completed and its re-anchor was refused (no
-    /// reset time on the server, no monotonic clock): every record on the ring was read since, so nothing is left to do.
-    static func restartReadAgainText(_ date: String) -> String {
-        "The ring restarted, or its clock jumped, on \(date). It has been read again from the start since; nothing more is needed."
+    /// PKG-7a (#07f51326): after the restart line, once an owner's re-read began after the mark and the mark still stands
+    /// (its re-anchor refused). True whether or not the ring restarted again since, so it never says nothing is left.
+    static func readAgainOnText(_ date: String) -> String {
+        "It was read again from the start on \(date). If the ring restarted again after that, read it again."
     }
     static let readingAgainText = "The ring is being read again from the start; this can take a few syncs."
     /// PKG-7a: why the owner's last "Read the ring again from the start" recorded nothing (the re-check refused).
@@ -226,16 +226,19 @@ public enum StatusLines {
                 lines.append(StatusLine(.warning, "The ring may hold data this app cannot read."))
             }
             if let seen = ring.restartSeenMs {
-                // One line, one button (#00ad2ed0); with the counter gone back E2 re-reads by itself: no button. N1: none
-                // while any re-read runs or for a mark an owner's re-read covered; once that re-read is done, it says so.
-                let covered = ring.readAgainMarkMs == seen
-                if covered, ring.readAgainAskedMs == nil, !ring.replaying {
-                    lines.append(StatusLine(.info, restartReadAgainText(time(seen))))
+                // One line, one button (#00ad2ed0); with the counter gone back E2 re-reads by itself: no button. None while
+                // an ask waits or any re-read runs (N1). Once an owner's re-read since the mark is done, the line says when,
+                // and the button stays: the mark is sticky, so a later forward step may need another (#07f51326, F1).
+                let button: StatusAction? = DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil
+                let readSince = ring.readAgainStartedMs.flatMap { $0 >= seen ? $0 : nil }
+                if let started = readSince, ring.readAgainAskedMs == nil, !ring.replaying {
+                    lines.append(StatusLine(.warning, restartText(time(seen))))
+                    lines.append(StatusLine(.info, readAgainOnText(time(started)), button))
                 } else {
-                    lines.append(StatusLine(.warning, restartText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil))
+                    lines.append(StatusLine(.warning, restartText(time(seen)), button))
                 }
                 if let refused = refusals[serial] { lines.append(StatusLine(.info, refused)) }
-                if covered, ring.readAgainAskedMs == nil, ring.replaying { lines.append(StatusLine(.info, readingAgainText)) }
+                if readSince != nil, ring.readAgainAskedMs == nil, ring.replaying { lines.append(StatusLine(.info, readingAgainText)) }
             }
             if ring.readAgainAskedMs != nil { lines.append(StatusLine(.info, readAgainAskedText)) }
             if ring.cleanBeforeMs == nil { lines.append(StatusLine(.info, noCleanTimeText)) }
@@ -390,8 +393,8 @@ public final class StatusModel: @unchecked Sendable {
             log.note("pairing", "status: the owner's readAgain could not be saved")
             return
         }
-        guard asked else {   // a re-read started, or the mark changed, while the server answered
-            log.note("pairing", "status: nothing asked: the ring is already being read again, or its restart mark changed")
+        guard asked else {   // an ask or a re-read started, or the mark cleared, while the server answered
+            log.note("pairing", "status: nothing asked: an ask already waits, the ring is already being read again, or its restart mark cleared")
             return
         }
         lock.withLock { refusals[serial] = nil }

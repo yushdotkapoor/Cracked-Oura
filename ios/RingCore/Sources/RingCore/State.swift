@@ -134,9 +134,10 @@ public struct RingState: Codable, Equatable, Sendable {
     /// ring again from the start. The next session's start takes it: E2's re-read (`DrainEngine.readFromStart`), then nil.
     /// Never in the middle of a session. Absent from a state.json written before it.
     public var readAgainAskedMs: UInt64?
-    /// PKG-7a (#0a8eaab2, N1): the `restart_seen_ms` the owner's last ask covered; the button is not offered again for that
-    /// mark (a re-read under way, or done for it). A new mark offers it again. Absent from a state.json written before it.
-    public var readAgainMarkMs: UInt64?
+    /// PKG-7a (#07f51326): the phone time a session last started an owner's re-read; Status tells the owner when the ring
+    /// was read again. Display only: it gates nothing. Absent from a state.json written before it (and `read_again_mark_ms`,
+    /// its predecessor on this branch, is ignored).
+    public var readAgainStartedMs: UInt64?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
@@ -148,7 +149,7 @@ public struct RingState: Codable, Equatable, Sendable {
                 offlineCopyConfirmed: Bool? = nil, clockEpoch: ClockEpoch? = nil, cleanBeforeMs: UInt64? = nil,
                 restartSeenMs: UInt64? = nil, restart: RestartNote? = nil, cleanFrame: PhoneReading? = nil,
                 frozenSinceMs: UInt64? = nil, resetReadId: String? = nil, resetReadDone: String? = nil,
-                readAgainAskedMs: UInt64? = nil, readAgainMarkMs: UInt64? = nil) {
+                readAgainAskedMs: UInt64? = nil, readAgainStartedMs: UInt64? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -184,7 +185,7 @@ public struct RingState: Codable, Equatable, Sendable {
         self.resetReadId = resetReadId
         self.resetReadDone = resetReadDone
         self.readAgainAskedMs = readAgainAskedMs
-        self.readAgainMarkMs = readAgainMarkMs
+        self.readAgainStartedMs = readAgainStartedMs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -201,7 +202,7 @@ public struct RingState: Codable, Equatable, Sendable {
         case clockEpoch = "clock_epoch", cleanBeforeMs = "clean_before_ms", restartSeenMs = "restart_seen_ms", restart
         case cleanFrame = "clean_frame", frozenSinceMs = "frozen_since_ms"
         case resetReadId = "reset_read_id", resetReadDone = "reset_read_done"
-        case readAgainAskedMs = "read_again_asked_ms", readAgainMarkMs = "read_again_mark_ms"
+        case readAgainAskedMs = "read_again_asked_ms", readAgainStartedMs = "read_again_started_ms"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -241,7 +242,7 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(resetReadId, forKey: .resetReadId)
         try c.encode(resetReadDone, forKey: .resetReadDone)
         try c.encode(readAgainAskedMs, forKey: .readAgainAskedMs)
-        try c.encode(readAgainMarkMs, forKey: .readAgainMarkMs)
+        try c.encode(readAgainStartedMs, forKey: .readAgainStartedMs)
     }
 }
 

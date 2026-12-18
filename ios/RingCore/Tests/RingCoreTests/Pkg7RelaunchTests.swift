@@ -252,8 +252,7 @@ final class Pkg7RelaunchTests: XCTestCase {
             XCTAssertTrue(asked)
             var expected = before
             expected.readAgainAskedMs = w.now
-            expected.readAgainMarkMs = before.restartSeenMs
-            XCTAssertEqual(w.ringState, expected, "\(order): the tap notes the ask and the mark it covers, nothing else")
+            XCTAssertEqual(w.ringState, expected, "\(order): the tap notes the ask, nothing else")
             XCTAssertFalse(DrainEngine.readAgainOffered(w.ringState), "\(order): not offered again while the ask waits")
             w.phone.offsetMs = 0   // the owner set the clock right first; else the tap records nothing
             let value = reanchored ? w.ringState.cleanBeforeMs : nil
@@ -280,7 +279,54 @@ final class Pkg7RelaunchTests: XCTestCase {
             XCTAssertNil(w.ringState.readAgainAskedMs)
             XCTAssertFalse(w.ringState.replaying, "\(order): the re-read completed")
             XCTAssertEqual(w.ringState.restartSeenMs == nil, reanchored, "\(order): no new mark after re-anchor")
-            XCTAssertFalse(DrainEngine.readAgainOffered(w.ringState), "\(order): not again for the same mark")
+            XCTAssertNotNil(w.ringState.readAgainStartedMs, "\(order): when the re-read started, for Status")
+            // #07f51326 (F1): with the mark kept (re-anchor refused) the button is offered again once the re-read is done.
+            XCTAssertEqual(DrainEngine.readAgainOffered(w.ringState), !reanchored, "\(order)")
+        }
+    }
+
+    /// #07f51326 (review 0a55c2dd, F1): the reviewer's probe. Link 4's forward step, the owner's ask, its re-anchor refused
+    /// (no clean time on the server), the re-read done: the mark stays (sticky). Then a SECOND forward step after another
+    /// relaunch, with a record stored ahead again: records are stranded under the same mark. The button must be there
+    /// after the first re-read, and a second ask reads everything. In sorted and in filter order.
+    func testASecondForwardStepUnderAKeptMarkCanBeReadAgain() {
+        for order in [SimRing.Order.sorted, .filter] {
+            let (w, _) = link4("second", order, relaunch: true, step: 3 * 3_600_000)
+            let ask = {
+                var asked = false
+                w.setRing { asked = DrainEngine.askReadAgain(&$0, nowMs: w.now) }
+                XCTAssertTrue(asked, "\(order): offered and asked")
+                var done = true
+                w.setRing { done = DrainEngine.reanchor(&$0, serverValueMs: nil, serverNowMs: w.now,
+                                                        phoneNowMs: w.phone.nowMs(), mono: w.phone.monotonic()) }
+                XCTAssertFalse(done, "\(order): the re-anchor refused, no clean time")
+            }
+            w.phone.offsetMs = 0
+            ask()
+            var first: [Int] = []
+            for _ in 1 ... 2 { live(w, hours: 3, each: 20); first.append(report("second", w).unsealed) }
+            XCTAssertEqual(first, [0, 0], "\(order): the first re-read")
+            let mark = w.ringState.restartSeenMs
+            XCTAssertNotNil(mark, "\(order): the mark stays")
+            XCTAssertFalse(w.ringState.replaying)
+            XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order): the button after the first re-read")
+            // The second forward event: link 4's shape again.
+            w.ring.addStored(ringMs: w.ring.counterNow() + 2 * hour)
+            w.ring.logsClock = { _ in false }
+            w.relaunchApp()
+            w.phone.offsetMs = 3 * 3_600_000
+            var stranded: [Int] = [report("second", w).unsealed]
+            w.ring.logsClock = { _ in true }
+            for _ in 1 ... 12 { live(w, hours: 3, each: 20); stranded.append(report("second", w).unsealed) }
+            print("RELAUNCH second step \(order): unsealed \(stranded)")
+            XCTAssertGreaterThan(stranded.last!, 0, "\(order): records stranded by the second step: \(stranded)")
+            XCTAssertEqual(w.ringState.restartSeenMs, mark, "\(order): under the same mark")
+            XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order): the way out is still offered")
+            w.phone.offsetMs = 0
+            ask()
+            var second: [Int] = []
+            for _ in 1 ... 2 { live(w, hours: 3, each: 20); second.append(report("second", w).unsealed) }
+            XCTAssertEqual(second, [0, 0], "\(order): the second ask reads everything")
         }
     }
 
@@ -344,27 +390,24 @@ final class Pkg7RelaunchTests: XCTestCase {
         r.marker = Marker(tag: 0x60, ringMs: 49, bodySha256: "ab")
         r.fetchBackMs = 3
         let unchanged = r
-        XCTAssertFalse(DrainEngine.takeReadAgain(&r), "no ask: nothing")
+        XCTAssertFalse(DrainEngine.takeReadAgain(&r, nowMs: 8), "no ask: nothing")
         XCTAssertEqual(r, unchanged)
         XCTAssertTrue(DrainEngine.askReadAgain(&r, nowMs: 7))
         XCTAssertEqual(r.readAgainAskedMs, 7)
         XCTAssertEqual(r.cursorMs, 50, "the ask alone changes nothing else")
-        XCTAssertEqual(r.readAgainMarkMs, 5, "the mark it covers")
         XCTAssertFalse(DrainEngine.readAgainOffered(r), "an ask waits")
-        XCTAssertTrue(DrainEngine.takeReadAgain(&r))
+        XCTAssertTrue(DrainEngine.takeReadAgain(&r, nowMs: 8))
         var e2 = unchanged
         DrainEngine.readFromStart(&e2)
-        e2.readAgainMarkMs = 5
+        e2.readAgainStartedMs = 8
         XCTAssertEqual(r, e2, "exactly E2's re-read")
         XCTAssertEqual(r.cursorMs, 0); XCTAssertNil(r.marker); XCTAssertEqual(r.fetchBackMs, 0); XCTAssertTrue(r.replaying)
         XCTAssertNil(r.readAgainAskedMs)
         XCTAssertEqual(r.restartSeenMs, 5, "the mark stays")
         XCTAssertFalse(DrainEngine.readAgainOffered(r), "a re-read runs")
-        // N1 (#0a8eaab2): no button while any re-read runs, nor for the mark already covered; a new mark offers it again.
+        // N1 (#0a8eaab2): no button while any re-read runs; #07f51326 (F1): once it is done, offered again for the same mark.
         r.replaying = false
-        XCTAssertFalse(DrainEngine.readAgainOffered(r), "the same mark, its re-read done")
-        r.restartSeenMs = 6
-        XCTAssertTrue(DrainEngine.readAgainOffered(r), "a new mark")
+        XCTAssertTrue(DrainEngine.readAgainOffered(r), "the same mark, its re-read done")
         r.replaying = true
         XCTAssertFalse(DrainEngine.readAgainOffered(r), "any re-read running (E2's too)")
         // M14: re-anchor is refused while a re-read runs, with nothing changed.
@@ -415,10 +458,10 @@ final class Pkg7RelaunchTests: XCTestCase {
     }
 
     /// N1 (#0a8eaab2), the reviewer's large ring (12k records, 20 a fetch): the re-read the owner asked for takes several
-    /// sessions (the pass limit, then caught up). The button is absent while it runs and after it for the same mark (its
-    /// re-anchor refused: no clean time on the server), and comes back for a new mark (after a re-anchor, a phone clock set
-    /// forward after another relaunch).
-    func testTheReadAgainButtonDuringAndAfterALongReRead() {
+    /// sessions (the pass limit, then caught up). The button is absent while it runs, and back once it is done (#07f51326:
+    /// the mark stays, its re-anchor refused for want of a clean time on the server), and for a new mark (after a
+    /// re-anchor, a phone clock set forward after another relaunch).
+    func testTheReadAgainButtonDuringAndAfterALongReRead() throws {
         let (w, _) = link4("long", .sorted, relaunch: true, step: 3 * 3_600_000)
         w.ring.perFetch = 20
         w.ring.add(12_000 - w.ring.store.count)
@@ -438,9 +481,9 @@ final class Pkg7RelaunchTests: XCTestCase {
         } while w.ringState.replaying && ends.count < 20
         print("RELAUNCH long re-read: ends \(ends)")
         XCTAssertEqual(ends, ["passLimit", "passLimit", "passLimit", "caughtUp"])
-        XCTAssertEqual(offered, [false, false, false, false], "no button during the re-read, nor after it for the same mark")
+        XCTAssertEqual(offered, [false, false, false, true], "no button during the re-read; back once it is done")
         XCTAssertNotNil(w.ringState.restartSeenMs)
-        XCTAssertEqual(w.ringState.readAgainMarkMs, w.ringState.restartSeenMs)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(w.ringState.readAgainStartedMs), try XCTUnwrap(w.ringState.restartSeenMs))
         let value = w.ringState.cleanBeforeMs
         XCTAssertTrue({ var done = false; w.setRing { done = DrainEngine.reanchor(&$0, serverValueMs: value, serverNowMs: w.now,
                                                                                   phoneNowMs: w.phone.nowMs(), mono: w.phone.monotonic()) }; return done }())
@@ -451,7 +494,6 @@ final class Pkg7RelaunchTests: XCTestCase {
         live(w, hours: 3, each: 20)
         report("long", w)
         XCTAssertNotNil(w.ringState.restartSeenMs, "a new mark")
-        XCTAssertNotEqual(w.ringState.readAgainMarkMs, w.ringState.restartSeenMs)
         XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "offered again for the new mark")
     }
 
@@ -481,7 +523,7 @@ final class Pkg7RelaunchTests: XCTestCase {
         r.readAgainAskedMs = 1   // #00ad2ed0: asked, its session not started yet
         XCTAssertFalse(Pkg7Model.cr4(r, start, startMono), "an ask pending")
         XCTAssertEqual(term(r), .reReadIncomplete)
-        XCTAssertTrue(DrainEngine.takeReadAgain(&r))
+        XCTAssertTrue(DrainEngine.takeReadAgain(&r, nowMs: 2))
         XCTAssertFalse(Pkg7Model.cr4(r, start, startMono), "the re-read running")
         XCTAssertEqual(term(r), .reReadIncomplete)
     }

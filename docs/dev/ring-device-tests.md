@@ -522,9 +522,9 @@ phone is wrong after a failed check. But the app decides several things by this 
   server's, it stops, records nothing, and says why under the line (`status: the ring's clock was not re-checked: …;
   nothing asked`). Otherwise the next sync reads every record on the ring again: it takes longer than a normal sync
   and loses nothing, because the server discards the records it already has. A sync running at the tap finishes
-  first. Once the re-check has passed, the line is gone. The button does not show while a re-read runs, nor again for
-  the same restart: if the re-check could not pass (no reset time on your server), the line says after the re-read
-  that nothing more is needed. When the ring itself restarted (its counter went back), the
+  first. Once the re-check has passed, the line is gone. The button does not show while a re-read waits or runs. If
+  the re-check could not pass (no reset time on your server), the line stays after the re-read, followed by "It was
+  read again from the start on …. If the ring restarted again after that, read it again." and the button. When the ring itself restarted (its counter went back), the
   same line shows without the button: the app reads the ring again by itself. A phone clock set back heals by itself
   once the clock is right.
 

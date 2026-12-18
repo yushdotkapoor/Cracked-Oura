@@ -310,12 +310,12 @@ public final class DrainEngine: @unchecked Sendable {
     /// PKG-7a (the Project Agent's ruling of 2026-12-18, option A): Status offers "Read the ring again from the start" only
     /// while a restart is marked that no counter going back proved (`restart_seen_ms` set, its note's `counter_back`
     /// false): a phone clock set forward after a relaunch leaves records below the cursor that nothing else re-reads. A
-    /// frozen reference (a step back) heals once the phone's clock is right, so it is not offered there. #0a8eaab2 (N1):
-    /// nor while any re-read runs (a second tap would start it again from 0), nor again for the mark an ask already
-    /// covered (`read_again_mark_ms`: its ask waiting, its re-read running or done). A new mark offers it again.
+    /// frozen reference (a step back) heals once the phone's clock is right, so it is not offered there. Nor while an ask
+    /// waits or any re-read runs (#0a8eaab2, N1: a second tap would start it again from 0). #07f51326 (F1): offered
+    /// again once a re-read is done, even for the same mark: the mark is sticky until a re-anchor clears it, and a
+    /// second forward step under it would strand records with no way out. An extra re-read costs only time.
     public static func readAgainOffered(_ ring: RingState) -> Bool {
-        ring.restartSeenMs != nil && ring.restart?.counterBack == false && !ring.replaying
-            && ring.readAgainMarkMs != ring.restartSeenMs
+        ring.restartSeenMs != nil && ring.restart?.counterBack == false && !ring.replaying && ring.readAgainAskedMs == nil
     }
 
     /// The owner's tap: notes the ask, and nothing else; the next session's start runs E2's re-read
@@ -325,14 +325,15 @@ public final class DrainEngine: @unchecked Sendable {
     public static func askReadAgain(_ ring: inout RingState, nowMs: UInt64) -> Bool {
         guard readAgainOffered(ring) else { return false }
         ring.readAgainAskedMs = nowMs
-        ring.readAgainMarkMs = ring.restartSeenMs
         return true
     }
 
-    /// At a session's start, before it reads the ring: an owner's ask becomes E2's re-read, and is cleared.
-    static func takeReadAgain(_ ring: inout RingState) -> Bool {
+    /// At a session's start, before it reads the ring: an owner's ask becomes E2's re-read, and is cleared;
+    /// `read_again_started_ms` keeps when, for Status.
+    static func takeReadAgain(_ ring: inout RingState, nowMs: UInt64) -> Bool {
         guard ring.readAgainAskedMs != nil else { return false }
         ring.readAgainAskedMs = nil
+        ring.readAgainStartedMs = nowMs
         readFromStart(&ring)
         return true
     }
@@ -483,7 +484,7 @@ public final class DrainEngine: @unchecked Sendable {
             var state = try deps.state.recordZone(name: zone.name, utcOffsetS: zone.utcOffsetSeconds, nowMs: deps.clock.nowMs())
             if state.rings[serial]?.readAgainAskedMs != nil {   // PKG-7a: the owner's ask, here and never mid-session
                 state = try deps.state.update { s in
-                    guard var r = s.rings[serial], Self.takeReadAgain(&r) else { return }
+                    guard var r = s.rings[serial], Self.takeReadAgain(&r, nowMs: deps.clock.nowMs()) else { return }
                     s.rings[serial] = r
                 }
                 deps.log.note("drain", "rebase: the owner asked to read the ring again; this session reads from the start")
@@ -1618,8 +1619,12 @@ public final class DrainEngine: @unchecked Sendable {
         // amendment 17, C-1; ORDER 4 ruling 2): the re-read it would end may not be done. Nor does one after a
         // rollback that committed no marker past it (round 3 item 10).
         let clearReplaying = s.freshAfterEmpty && entered != .yield && !s.replayingByRollback
-        // PKG-7 (F11): the epoch step runs on the snapshot first, so that the header's `cursor_end` and the log line say
-        // what the commit writes (the session holds the gate: the commit's ring is the snapshot's).
+        // PKG-7 (F11): the epoch step runs on the snapshot first, for the header's `cursor_end` and the log line. The commit
+        // runs it again on the ring it reads inside the update, not on the snapshot: a Status re-anchor that landed in
+        // between (it does not take the gate) is kept; its reset time, read after this session's clock reading, is then
+        // dropped (the safe side: CR4 refuses until a status refresh brings it back). The header and log lines may then
+        // describe the snapshot;
+        // `cursor_end` is diagnosis only on the server (#0a8eaab2, N4; test AReanchorBetweenFinalsSnapshotAndItsCommitSurvives).
         var after = ring
         if clearReplaying { after.replaying = false }
         let monoNow = deps.clock.monotonic()   // z7: read once, so that the snapshot's step and the commit's agree (F11)

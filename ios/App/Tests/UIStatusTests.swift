@@ -87,7 +87,7 @@ final class UIStatusTests: XCTestCase {
     /// the ring again from the start", which asks first. The same line without a button with the counter gone back
     /// (E2 re-reads by itself) and while an ask waits (with a line that says so); no line with no restart (a frozen
     /// reference included).
-    func testTheReadAgainLineAndItsOffer() {
+    func testTheReadAgainLineAndItsOffer() throws {
         let seen = Self.now - 5
         let notRead = "The ring restarted, or its clock jumped, on t\(seen). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
         var s = state()
@@ -99,28 +99,31 @@ final class UIStatusTests: XCTestCase {
         XCTAssertNil(StatusAction.syncNow.confirmation)
         var asked = s
         asked.rings[serial]?.readAgainAskedMs = Self.now
-        asked.rings[serial]?.readAgainMarkMs = seen
         XCTAssertEqual(warnings(asked), [StatusLine(.warning, notRead)])
         XCTAssertTrue(lines(asked).contains(StatusLine(.info, "The ring will be read again from the start at the next sync.")))
         XCTAssertFalse(lines(s).contains { $0.text.hasPrefix("The ring will be read again") })
         var back = s
         back.rings[serial]?.restart?.counterBack = true
         XCTAssertEqual(warnings(back), [StatusLine(.warning, notRead)], "counter back: the same one line, no button")
-        // N1 (#0a8eaab2): no button while any re-read runs; for the mark an owner's re-read covered, none again: while it
-        // runs, a line says so; once done (its re-anchor refused), the line says nothing more is needed. A new mark offers it.
+        // N1 (#0a8eaab2): no button while any re-read runs; while an owner's re-read since the mark runs, a line says so.
+        // #07f51326 (F1): once it is done and the mark stays (its re-anchor refused), the restart line, then when it was
+        // read again, with the button; never "nothing more is needed". A re-read before the mark (an older one) says nothing.
         var running = s
         running.rings[serial]?.replaying = true
         XCTAssertEqual(warnings(running), [StatusLine(.warning, notRead)], "E2's re-read running: no button")
-        running.rings[serial]?.readAgainMarkMs = seen
+        XCTAssertFalse(lines(running).contains { $0.text.hasPrefix("The ring is being read") }, "not the owner's")
+        running.rings[serial]?.readAgainStartedMs = seen + 2
         XCTAssertEqual(warnings(running), [StatusLine(.warning, notRead)])
         XCTAssertTrue(lines(running).contains(StatusLine(.info, "The ring is being read again from the start; this can take a few syncs.")))
         var done = running
         done.rings[serial]?.replaying = false
-        XCTAssertEqual(warnings(done), [])
-        XCTAssertTrue(lines(done).contains(StatusLine(.info, "The ring restarted, or its clock jumped, on t\(seen). It has been read again from the start since; nothing more is needed.")))
-        XCTAssertFalse(lines(done).contains { $0.action == .readAgain(serial) || $0.text.hasPrefix("The ring is being read") })
-        done.rings[serial]?.restartSeenMs = seen + 1
-        XCTAssertEqual(warnings(done).first?.action, .readAgain(serial), "a new mark")
+        let restartAt = try XCTUnwrap(lines(done).firstIndex(of: StatusLine(.warning, notRead)), "the restart line, no button")
+        XCTAssertEqual(lines(done)[restartAt + 1], StatusLine(.info, "It was read again from the start on t\(seen + 2). If the ring restarted again after that, read it again.", .readAgain(serial)), "then when, then the button")
+        XCTAssertEqual(lines(done).filter { $0.action == .readAgain(serial) }.count, 1, "one button")
+        XCTAssertFalse(lines(done).contains { $0.text.contains("nothing more is needed") || $0.text.hasPrefix("The ring is being read") })
+        done.rings[serial]?.restartSeenMs = seen + 3
+        XCTAssertEqual(warnings(done), [StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(seen + 3). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically).", .readAgain(serial))], "a mark after the re-read: the plain line")
+        XCTAssertFalse(lines(done).contains { $0.text.hasPrefix("It was read again") })
         var frozen = state()
         frozen.rings[serial]?.frozenSinceMs = seen
         frozen.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)

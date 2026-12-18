@@ -259,11 +259,11 @@ final class UIAdoptStatusTests: XCTestCase {
         await m.readAgain(serial: serial)
         let after = try XCTUnwrap(try store.read().rings[serial])
         XCTAssertNil(after.readAgainAskedMs)
-        XCTAssertNil(after.readAgainMarkMs)
+        XCTAssertNil(after.readAgainStartedMs)
         XCTAssertNotNil(after.restartSeenMs, "no re-anchor")
         XCTAssertEqual(woken.value, 0)
         XCTAssertEqual(log.lines.filter { $0.hasPrefix("[pairing]") },
-                       ["[pairing] status: nothing asked: the ring is already being read again, or its restart mark changed"])
+                       ["[pairing] status: nothing asked: an ask already waits, the ring is already being read again, or its restart mark cleared"])
     }
 }
 
