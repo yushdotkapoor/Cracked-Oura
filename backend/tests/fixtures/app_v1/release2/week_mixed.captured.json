@@ -1,0 +1,16 @@
+{
+ "contract": 1,
+ "week_start": "2026-12-04",
+ "week_end": "2026-12-10",
+ "prev_week_end": "2026-12-03",
+ "next_week_end": "2026-12-17",
+ "headline": "A steady week, close to your usual.",
+ "sentences": [
+  "You slept 8 h 03 min a night on average.",
+  "Your HRV averaged 56 ms, in line with your usual.",
+  "Your resting heart rate averaged 49 bpm."
+ ],
+ "highlights": [],
+ "events": [],
+ "anomalies": []
+}

@@ -466,6 +466,10 @@ _DEVICE_ONLY_ENDPOINTS = (
 # (api/app_routes.py). No trailing slash, no other path under /api/app/v1, nothing else on the server.
 _DASHBOARD_ENDPOINTS = (
     re.compile(r"/api/app/v1/today"),
+    re.compile(r"/api/app/v1/night/(?:latest|[0-9]{4}-[0-9]{2}-[0-9]{2})"),
+    re.compile(r"/api/app/v1/metric/[a-z_]+\.[a-z0-9_]+"),
+    re.compile(r"/api/app/v1/week"),
+    re.compile(r"/api/app/v1/metrics"),
 )
 
 

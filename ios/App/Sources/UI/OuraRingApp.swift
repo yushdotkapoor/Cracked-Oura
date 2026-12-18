@@ -1,4 +1,5 @@
-// The app's entry point, its three tabs (Today, in TodayView.swift, Status and Ring) and the Server screen Status
+// The app's entry point, its five tabs (Today, Sleep and Trends, in TodayView.swift, SleepView.swift and
+// TrendsView.swift, Status and Ring) and the Server screen Status
 // pushes, drawn from the platform-independent models (TodayScreen, AppNavigation, StatusModel, WizardModel,
 // ServerModel; tested on Linux). The views hold no logic of their own: they draw the model's page and pass the
 // owner's taps back. Compiled only with Apple's SDK; not built on Linux.
@@ -84,11 +85,25 @@ private struct RootView: View {
 
     var body: some View {
         TabView(selection: $navigation.pane) {
-            NavigationStack {
-                TodayView(screen: screens.today, follow: { navigation.follow($0) }, connect: { navigation.showServer() })
+            NavigationStack(path: $navigation.todayPath) {
+                TodayView(screen: screens.today, follow: { navigation.follow($0) }, connect: { navigation.showServer() },
+                          go: { navigation.go($0) })
+                    .navigationDestination(for: MetricRoute.self) { metric($0) }
             }
             .tabItem { Label("Today", systemImage: "sun.max") }
             .tag(AppNavigation.Pane.today)
+            NavigationStack(path: $navigation.sleepPath) {
+                SleepView(dashboard: dashboard, choice: $navigation.night, go: { navigation.go($0) }, connect: { navigation.showServer() })
+                    .navigationDestination(for: MetricRoute.self) { metric($0) }
+            }
+            .tabItem { Label("Sleep", systemImage: "bed.double") }
+            .tag(AppNavigation.Pane.sleep)
+            NavigationStack(path: $navigation.trendsPath) {
+                TrendsView(dashboard: dashboard, weekEnd: $navigation.weekEnd, go: { navigation.go($0) }, connect: { navigation.showServer() })
+                    .navigationDestination(for: MetricRoute.self) { metric($0) }
+            }
+            .tabItem { Label("Trends", systemImage: "chart.line.uptrend.xyaxis") }
+            .tag(AppNavigation.Pane.trends)
             NavigationStack(path: $navigation.statusPath) {
                 StatusView(model: screens.status)
                     .navigationTitle("Status")
@@ -121,6 +136,12 @@ private struct RootView: View {
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }
         #endif
+    }
+
+    private var dashboard: DashboardModel { screens.today.dashboard }
+
+    private func metric(_ route: MetricRoute) -> some View {
+        MetricView(route: route, dashboard: dashboard, connect: { navigation.showServer() })
     }
 }
 

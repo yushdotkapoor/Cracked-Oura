@@ -1,0 +1,155 @@
+{
+ "contract": 1,
+ "week_start": "2026-08-03",
+ "week_end": "2026-08-09",
+ "prev_week_end": "2026-08-02",
+ "next_week_end": "2026-08-16",
+ "headline": "A tough week for recovery.",
+ "sentences": [
+  "You slept 7 h 08 min a night on average, in line with your usual.",
+  "Your sleep score averaged 78, 6 points below your usual 84.",
+  "Your readiness averaged 73, 5 points below your usual 78.",
+  "Your HRV averaged 52 ms, in line with your usual.",
+  "Your resting heart rate averaged 50 bpm, in line with your usual.",
+  "You averaged 10,697 steps a day, in line with your usual.",
+  "Readiness stayed well below your usual on Aug 8–9, averaging 64 against a usual 78, with a higher resting heart rate, lower HRV and lower sleep scores, after Alcohol.",
+  "Best night: Wed, Aug 5, with a sleep score of 83 and 7 h 15 min of sleep.",
+  "Toughest night: Sun, Aug 9, with a sleep score of 74 and 6 h 35 min of sleep, after Alcohol.",
+  "You logged Alcohol twice. Typically, after Alcohol, your readiness is 14 points lower and your resting heart rate 5 bpm higher."
+ ],
+ "highlights": [
+  {
+   "kind": "metric",
+   "text": "Your sleep score averaged 78, 6 points below your usual 84.",
+   "day": null,
+   "id": "sleep.score"
+  },
+  {
+   "kind": "metric",
+   "text": "Your readiness averaged 73, 5 points below your usual 78.",
+   "day": null,
+   "id": "readiness.score"
+  },
+  {
+   "kind": "event",
+   "text": "Readiness stayed well below your usual on Aug 8–9, averaging 64 against a usual 78, with a higher resting heart rate, lower HRV and lower sleep scores, after Alcohol.",
+   "day": "2026-08-08",
+   "id": null
+  },
+  {
+   "kind": "best_night",
+   "text": "Best night: Wed, Aug 5, with a sleep score of 83 and 7 h 15 min of sleep.",
+   "day": "2026-08-05",
+   "id": "sleep.score"
+  },
+  {
+   "kind": "worst_night",
+   "text": "Toughest night: Sun, Aug 9, with a sleep score of 74 and 6 h 35 min of sleep, after Alcohol.",
+   "day": "2026-08-09",
+   "id": "sleep.score"
+  },
+  {
+   "kind": "tag",
+   "text": "You logged Alcohol twice. Typically, after Alcohol, your readiness is 14 points lower and your resting heart rate 5 bpm higher.",
+   "day": null,
+   "id": "readiness.score"
+  },
+  {
+   "kind": "tag",
+   "text": "You logged Late meal twice. Typically, after Late meal, your time to fall asleep is 13 min longer and your sleep efficiency 3 points lower.",
+   "day": null,
+   "id": "night.latency"
+  },
+  {
+   "kind": "anomaly",
+   "text": "Unusual on Sun, Aug 9: sleep efficiency 98% (usual 94%).",
+   "day": "2026-08-09",
+   "id": "night.efficiency"
+  },
+  {
+   "kind": "anomaly",
+   "text": "Unusual on Mon, Aug 3: breathing rate 14.9 breaths/min (usual 14.1 breaths/min).",
+   "day": "2026-08-03",
+   "id": "night.average_breath"
+  }
+ ],
+ "events": [
+  {
+   "kind": "poor_recovery",
+   "title": "Recovery has been low",
+   "start": "2026-08-08",
+   "end": "2026-08-09",
+   "days": 2,
+   "summary": "Readiness stayed well below your usual on Aug 8–9, averaging 64 against a usual 78, with a higher resting heart rate, lower HRV and lower sleep scores, after Alcohol.",
+   "note": null
+  }
+ ],
+ "anomalies": [
+  {
+   "id": "night.efficiency",
+   "label": "Sleep efficiency",
+   "display": "98%",
+   "value": 98.0,
+   "unit": "%",
+   "value_kind": "number",
+   "day": "2026-08-09",
+   "baseline": 94.0,
+   "usual": "usual 94%",
+   "z": 2.67,
+   "direction": "up",
+   "good": true,
+   "reasons": []
+  },
+  {
+   "id": "night.average_breath",
+   "label": "Respiratory rate",
+   "display": "14.9/min",
+   "value": 14.94,
+   "unit": "/min",
+   "value_kind": "number",
+   "day": "2026-08-03",
+   "baseline": 14.08,
+   "usual": "usual 14.1/min",
+   "z": 2.52,
+   "direction": "up",
+   "good": null,
+   "reasons": []
+  },
+  {
+   "id": "readiness.score",
+   "label": "Readiness score",
+   "display": "62",
+   "value": 62.0,
+   "unit": "",
+   "value_kind": "number",
+   "day": "2026-08-09",
+   "baseline": 78.0,
+   "usual": "usual 78",
+   "z": -3.6,
+   "direction": "down",
+   "good": false,
+   "reasons": [
+    "after Alcohol",
+    "recovery has been low"
+   ]
+  },
+  {
+   "id": "readiness.score",
+   "label": "Readiness score",
+   "display": "65",
+   "value": 65.0,
+   "unit": "",
+   "value_kind": "number",
+   "day": "2026-08-08",
+   "baseline": 78.0,
+   "usual": "usual 78",
+   "z": -2.92,
+   "direction": "down",
+   "good": false,
+   "reasons": [
+    "after Alcohol",
+    "recovery has been low"
+   ]
+  }
+ ]
+}

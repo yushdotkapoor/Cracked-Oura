@@ -25,7 +25,7 @@ extension ServerError {
         "ring_not_authorised", "ring_not_registered", "synthetic_serial", "role_mismatch", "unknown_ring", "not_found",
         "batch_conflict", "key_exists", "key_mismatch", "another_ring_active", "not_repair_device", "reset_not_allowed",
         "dashboard_not_granted", "length_required", "too_large", "bad_media_type", "rate", "byte_budget", "busy",
-        "role_not_set", "disk_low", "internal", "bad_day", "no_data",
+        "role_not_set", "disk_low", "internal", "bad_day", "bad_query", "no_data",
         noServer, "bad_argument", "bad_response",
     ]
 

@@ -502,7 +502,7 @@ final class TodayViewSourceTests: XCTestCase {
 
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
         let view = try source("TodayView.swift")
-        XCTAssertTrue(view.contains("PageView(page: page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
+        XCTAssertTrue(view.contains("PageView(page: page, go: go) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
         XCTAssertTrue(view.contains(".redacted(reason: scenePhase == .active ? [] : .privacy)"))
         XCTAssertEqual(view.components(separatedBy: ".privacySensitive() .opacity(scenePhase == .active ? 1 : 0)").count, 3, "the page and the typed code")
         XCTAssertEqual(view.components(separatedBy: "PageView(page:").count, 2, "the page is drawn in one place")
