@@ -186,7 +186,8 @@ final class DashboardDetailModelTests: XCTestCase {
         let first = Task { await model.load(.metrics) }
         await waitUntil("the call") { transport.waiting == 1 }
         let second = Task { await model.load(.metrics) }
-        await waitUntil("the second load joined") { changes.value == 1 }   // a joined load says so, then waits
+        // Each load notifies once it has its call, the first one too: the second's notice is the second.
+        await waitUntil("the second load joined") { changes.value == 2 }
         transport.release()
         await first.value
         await second.value
@@ -201,7 +202,10 @@ final class DashboardDetailModelTests: XCTestCase {
         private var sent = 0
         /// Set: every request answers this at once (a request that should not have been sent must not hang the test).
         private var passing: ScriptedTransport.Answer?
+        /// Set: Today's call waits too, instead of answering a page at once.
+        private var gatesToday = false
         var count: Int { lock.withLock { sent } }
+        func holdToday() { lock.withLock { gatesToday = true } }
         func answerAll(_ answer: ScriptedTransport.Answer) { lock.withLock { passing = answer } }
         func isHeld(_ path: String) -> Bool { lock.withLock { gates[path] != nil } }
         func open(_ path: String, _ answer: ScriptedTransport.Answer) { lock.withLock { gates.removeValue(forKey: path) }?.resume(returning: answer) }
@@ -211,7 +215,7 @@ final class DashboardDetailModelTests: XCTestCase {
                 sent += 1
                 return passing
             }) { return passing }
-            if request.url.path == DashboardClient.todayPath { return json(200, dashboardPage("2026-12-10")) }
+            if request.url.path == DashboardClient.todayPath, !lock.withLock({ gatesToday }) { return json(200, dashboardPage("2026-12-10")) }
             return await withCheckedContinuation { gate in lock.withLock { gates[request.url.path] = gate } }
         }
     }
@@ -254,6 +258,23 @@ final class DashboardDetailModelTests: XCTestCase {
         await w.model.load(Self.week)
         await w.model.load(.metrics)
         XCTAssertEqual(w.transport.count, sent)
+    }
+
+    /// Review N2: a detail screen's 401 also drops Today's call in flight; its late 200 must not bring the page back.
+    func testARefusalDropsTodaysCallToo() async throws {
+        let w = try await Gated()
+        w.transport.holdToday()
+        let model = w.model, transport = w.transport
+        let today = Task { await model.refresh() }
+        await waitUntil("Today's call") { transport.isHeld(DashboardClient.todayPath) }
+        let metrics = await w.start(.metrics)
+        transport.open("/api/app/v1/metrics", errorBody(401, "bad_token"))
+        await metrics.value
+        XCTAssertEqual(model.state, .refused(device: testDevice))
+        transport.open(DashboardClient.todayPath, json(200, dashboardPage("2026-12-10")))
+        await today.value
+        XCTAssertEqual(model.state, .refused(device: testDevice), "Today's late 200 brought the page back")
+        XCTAssertEqual(model.state.accessButton, .getAccess)
     }
 
     /// M10: a lock during a call drops it, whatever locks: five minutes away, or another bundle seen by Today's call.
