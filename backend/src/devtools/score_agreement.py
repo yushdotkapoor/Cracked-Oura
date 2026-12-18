@@ -34,7 +34,7 @@ import sys
 import warnings
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Protocol
 
 import numpy as np
 
@@ -240,18 +240,36 @@ def _distribution(section, component, metric, values: list) -> Optional[tuple]:
 
 # --- The scores package (WP-OS1-OS3), behind one small interface ---
 
-class Scores:
+class Scores(Protocol):
     """
-    What the script needs from backend/src/scores. Until that package lands, `load_scores` raises; tests pass a
-    fake with the same methods.
-      version() -> str                                     SCORE_VERSION, e.g. "own-1"
-      features(conn, session: dict, era: str) -> dict      the night adapter: keys tst_s, efficiency, latency_s,
-                                                           waso_s, lowest_hr, ln_rmssd, early_ln_rmssd,
-                                                           skin_plateau (None when missing), and what the
-                                                           candidates and formulas need
-      score(kind, day, nights: dict[date, dict]) -> (score, {contributor: value})   kind "sleep" / "readiness"
-      candidate(name, night: dict) -> dict                 tst_s, efficiency, latency_s, waso_s, moving_share
+    Everything the script needs from backend/src/scores (WP-OS1-OS3), in this one place: wiring the real package
+    is load_scores() returning an object with these four methods. Tests pass a fake. A night is a plain dict.
     """
+
+    def version(self) -> str:
+        """SCORE_VERSION, e.g. "own-1" (design 3.1)."""
+
+    def features(self, conn: sqlite3.Connection, session: dict, era: str) -> dict:
+        """
+        The night adapter (3.4) for one main-night sleep_session row (all columns), era "oura" or "ring". Keys the
+        script reads, None when missing: tst_s, efficiency (%), latency_s, waso_s (Oura era: Oura's TST,
+        efficiency, latency and hypnogram WASO, 5.2), lowest_hr (bpm), ln_rmssd, early_ln_rmssd (3.7),
+        skin_plateau (°C). It also carries whatever score() and candidate() need: the 30-s binary slots (3.2),
+        the 5-min HR series with its era's alignment (3.3), onset, final wake, midpoint, awakenings, temperature
+        deviation. conn is read-only.
+        """
+
+    def score(self, kind: str, day: date, nights: dict) -> tuple:
+        """
+        kind "sleep" (3.5) or "readiness" (3.7) for `day`; nights is {day: features(...)} of the same era, so the
+        baselines can look back. Returns (score or None, {contributor key: value}), keys as in 3.5 / 3.7.
+        """
+
+    def candidate(self, name: str, night: dict) -> dict:
+        """
+        Sleep/wake candidate "items-motion-1" or "own-sw-1" (3.3) on one night's features. Returns tst_s,
+        efficiency (%), latency_s, waso_s and moving_share (moving / known slots, 0-1), None when coverage < 80 %.
+        """
 
 
 def load_scores() -> Scores:
