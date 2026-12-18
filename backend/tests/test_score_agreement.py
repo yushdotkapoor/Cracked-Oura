@@ -408,6 +408,74 @@ def test_a_database_changed_during_the_run_prints_only_the_class_name(tmp_path, 
                                   "value": "DatabaseChanged", "n_bin": None}])
 
 
+def _torn_or_failing(monkeypatch, db, how):
+    """The review's probe (c823757e A1): the database's mtime moves (or an error is raised) during features()."""
+    real, calls = FakeScores.features, []
+
+    def features(self, conn, row, era):
+        if not calls:
+            calls.append(1)
+            if how == "torn":
+                st = os.stat(db)
+                os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            else:
+                raise KeyError("2026-11-03")
+        return real(self, conn, row, era)
+
+    monkeypatch.setattr(FakeScores, "features", features)
+
+
+@pytest.mark.parametrize("how, error", [("torn", "DatabaseChanged"), ("error", "KeyError")])
+@pytest.mark.parametrize("opened", [False, True])
+def test_a_failed_held_out_run_leaves_the_ledger_byte_identical(tmp_path, capsys, monkeypatch, how, error, opened):
+    """A1: the opening is written only after the guard's after-check, so "run it again" opens the part."""
+    db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
+    if opened:
+        assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    part = "h2" if opened else "h1"
+    before = ledger.read_bytes() if opened else None
+    _torn_or_failing(monkeypatch, db, how)
+    code, lines = run(capsys, "--db", db, "oura", "--part", part, "--ledger", ledger)
+    assert (code, [x["value"] for x in lines]) == (1, [error])
+    assert (ledger.read_bytes() if ledger.exists() else None) == before
+    assert not ledger.with_name("ledger.json.tmp").exists()
+    code, lines = run(capsys, "--db", db, "oura", "--part", part, "--ledger", ledger)
+    meta = {x["statistic"]: x["value"] for x in lines if x["section"] == "meta"}
+    assert (code, meta["part"], meta["opening"]) == (0, part, 2 if opened else 1)
+    assert meta["ledger_sha256"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
+
+
+def test_a_change_to_the_wal_alone_is_a_database_change(tmp_path, capsys, monkeypatch):
+    """N6: immutable=1 ignores the -wal, so a write that lands only there must still stop the run."""
+    db = make_db(tmp_path / "db.sqlite")
+    wal = Path(str(db) + "-wal")
+    wal.write_bytes(b"\0" * 32)
+    real, calls = FakeScores.features, []
+
+    def features(self, conn, row, era):
+        if not calls:
+            calls.append(1)
+            with wal.open("ab") as f:
+                f.write(b"\0" * 32)
+        return real(self, conn, row, era)
+
+    monkeypatch.setattr(FakeScores, "features", features)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "development")
+    assert (code, [x["value"] for x in lines]) == (1, ["DatabaseChanged"])
+
+
+def test_an_opening_recorded_by_another_run_meanwhile_is_refused(tmp_path):
+    ledger = tmp_path / "ledger.json"
+    parts = {"development": [date(2026, 1, 1)], "h1": [date(2026, 2, 1)], "h2": [date(2026, 3, 1)]}
+    *_, first = sa.open_part(ledger, "h1", parts, "own-1", "0" * 64)
+    *_, second = sa.open_part(ledger, "h1", parts, "own-1", "0" * 64)
+    first()
+    body = ledger.read_bytes()
+    with pytest.raises(sa.LedgerRefused):
+        second()
+    assert ledger.read_bytes() == body
+
+
 def test_the_ledger_never_lies_inside_the_repository(tmp_path, capsys, monkeypatch):
     db = make_db(tmp_path / "db.sqlite")
     monkeypatch.chdir(REPO_ROOT)

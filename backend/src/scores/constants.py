@@ -39,7 +39,7 @@ B_MIN_KNOWN = 4                  # design choice: fewer known minutes in the win
 B_WAKE_S = 3                     # design choice: wake candidate at S >= 3
 RESCORE_RULES = ((10, 3), (4, 1))  # design choice, unconfirmed [L-WEBSTER-RULES]: after >= 10 wake -> 3, >= 4 -> 1
 HR_RULE_BPM = 10                 # design choice [L-STEIN][L-TRINDER]: HR >= night median + 10
-HR_RULE_MIN_VALUES = 6           # design choice: the HR rule is off below 6 values
+HR_RULE_MIN_VALUES = 6           # design choice: below 6 HR values the HR rule is off and RHR, HRV are null (6.6)
 HR_WINDOW = timedelta(minutes=5)
 RING_HR_STAMP = "end"            # [M 12] default: a ring value stamped ts covers [ts - 5 min, ts); Oura: [ts, ts + 5)
 ONSET_SLEEP_MINUTES = 10         # design choice: onset = the first run of 10 sleep minutes
@@ -77,6 +77,8 @@ TEMP_DEVIATION_DAYS = 28                     # as raw_metrics.TEMP_BASELINE_DAYS
 TEMP_DEVIATION_MIN = 7                       # as raw_metrics.TEMP_BASELINE_MIN
 MIN_SKIN_TEMP = 30.0                         # as raw_metrics.MIN_SKIN_TEMP
 MIN_TEMP_READINGS = 30                       # as raw_metrics.MIN_TEMP_READINGS
+# 0.95 is inherited from raw_metrics, where it was checked against Oura's own temperature deviation on real data
+# (the warm plateau tracks it far better than the median or mean); the design adopts it as is (3.7), not refitted.
 SKIN_TEMP_QUANTILE = 0.95                    # as raw_metrics.SKIN_TEMP_QUANTILE
 EARLY_HRV_START = timedelta(minutes=30)      # [L-PIETILA], confirmed (full text)
 EARLY_HRV_END = timedelta(minutes=210)       # 30 min + 3 h [L-PIETILA]

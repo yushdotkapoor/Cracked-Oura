@@ -192,7 +192,7 @@ def test_oura_adapter_reads_oura_values_and_the_hypnogram():
     assert (f["waso_s"], f["awakenings"]) == (600, 1)
     assert f["onset"] == at(10) and f["final_wake"] == at(40) and f["midpoint"] == at(25)
     assert f["hr"] == [(at(0), 50), (at(5), 70)]
-    assert f["lowest_hr"] == 48 and f["ln_rmssd"] == pytest.approx(math.log(40))
+    assert f["lowest_hr"] is None and f["ln_rmssd"] is None   # 2 HR values (< 6): B1, see the test below
     assert f["temperature_deviation"] == 0.3 and f["skin_plateau"] is None and f["early_ln_rmssd"] is None
 
 
@@ -215,7 +215,45 @@ def test_ring_adapter_reads_items_by_slot_and_shifts_hr():
     # 130 s -> 5 slots (the partial last slot counts); the sixth item lies outside the window
     assert f["slots"] == [False, None, True, True, False]
     assert f["hr"] == [(at(-5), 50), (at(0), 70)]
-    assert f["temperature_deviation"] is None and f["lowest_hr"] == 51
+    assert f["temperature_deviation"] is None and f["lowest_hr"] is None   # 2 HR values
+
+
+def _hr(count: int) -> str:
+    return json.dumps([{"timestamp": iso(5 * k), "value": 50 + k} for k in range(count)] + HR[2:])
+
+
+@pytest.mark.parametrize("session, era", [(oura_session, "oura"), (ring_session, "ring")])
+def test_resting_hr_and_hrv_need_6_hr_values(session, era):
+    """Review c823757e B1 (design 6.6): below 6 HR values (zeros and nulls not counted) RHR and HRV are null."""
+    hrv = json.dumps([{"timestamp": iso(30 + 5 * k), "value": 40} for k in range(36)])
+    five = night.features(None, session(hr_data=_hr(5), hrv_data=hrv, time_in_bed=4 * 3600), era)
+    six = night.features(None, session(hr_data=_hr(6), hrv_data=hrv, time_in_bed=4 * 3600), era)
+    assert (five["lowest_hr"], five["ln_rmssd"], five["early_ln_rmssd"]) == (None, None, None)
+    assert six["lowest_hr"] == (48 if era == "oura" else 51) and six["ln_rmssd"] is not None
+    assert six["early_ln_rmssd"] == pytest.approx(math.log(40))
+    no_series = night.features(None, session(hr_data=None), era)        # no HR series: the stored values stand
+    assert no_series["lowest_hr"] is not None and no_series["ln_rmssd"] is not None
+
+
+def test_a_night_below_6_hr_values_has_its_readiness_contributors_missing():
+    """Resting HR and early HRV are missing (None, not 0), so readiness (RHR required) is None. HRV balance, a mean
+    of >= 5 of the last 7 nights, still stands on the other six."""
+    def history(f):
+        return {D - timedelta(days=b): {**f, "day": D - timedelta(days=b), "lowest_hr": 50 + b % 3,
+                                        "ln_rmssd": 3.0 + b % 3 / 100, "early_ln_rmssd": 3.0 + b % 2 / 100}
+                for b in range(1, 20)}
+
+    hrv = json.dumps([{"timestamp": iso(30 + 5 * k), "value": 40} for k in range(36)])
+    for count, missing in ((5, True), (6, False)):
+        f = night.features(None, oura_session(hr_data=_hr(count), hrv_data=hrv, time_in_bed=4 * 3600), "oura")
+        nights = {**history(f), D: f}
+        total, parts = scores.score("readiness", D, nights)
+        values = [parts[k] for k in ("resting_heart_rate", "early_hrv")]
+        assert parts["hrv_balance"] is not None
+        if missing:
+            assert total is None and values == [None, None]
+        else:
+            assert total is not None and None not in values
 
 
 def test_adapter_reads_the_night_skin_plateau_of_its_era(tmp_path):
