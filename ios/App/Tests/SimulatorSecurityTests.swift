@@ -110,7 +110,7 @@ final class SimulatorSecurityTests: XCTestCase {
         for account in ["a", "b"] { XCTAssertFalse(try keychain.contains(service: Self.service, account: account)) }
         try keychain.deleteAll(service: Self.service) // none left: not an error
         // Last, and only with no failure above: a skip must not hide one.
-        if handedOver, (testRun?.failureCount ?? 0) == 0 {
+        if handedOver, (testRun?.totalFailureCount ?? 0) == 0 {
             throw XCTSkip("the simulator handed over a protected item without asking; check 2 on the iPhone decides")
         }
     }
