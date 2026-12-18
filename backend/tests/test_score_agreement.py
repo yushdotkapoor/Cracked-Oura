@@ -12,6 +12,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import types
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 from sqlalchemy import create_engine
 
+from backend.src import paths
 from backend.src.devtools import score_agreement as sa
 from backend.src.models import Base
 
@@ -51,6 +53,7 @@ class FakeScores:
 @pytest.fixture(autouse=True)
 def fake_scores(monkeypatch):
     monkeypatch.setattr(sa, "SCORES_FACTORY", FakeScores)
+    monkeypatch.setattr(paths, "READ_ONLY", paths.READ_ONLY)  # main() sets it; keep it out of the session DB
 
 
 def make_db(path: Path, oura: int = 100, ring: int = 0) -> Path:
@@ -217,7 +220,8 @@ def test_v4_diary_needs_28_matched_nights(tmp_path, capsys):
 
 # --- The ledger ---
 
-def test_ledger_openings(tmp_path, capsys):
+def test_ledger_openings(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     db = make_db(tmp_path / "db.sqlite")
     ledger = tmp_path / "ledger.json"
 
@@ -239,8 +243,9 @@ def test_ledger_openings(tmp_path, capsys):
     code, other = run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", tmp_path / "new-ledger.json")
     assert code == 0 and meta(other)["opening"] == 1 and meta(other)["ledger_id"] != meta(h1)["ledger_id"]
 
-    code, missing = run(capsys, "--db", db, "oura", "--part", "h2")
-    assert (code, missing[0]["value"]) == (1, "ArgumentError")
+    # Without --ledger: the default ledger in the home directory, where h2 cannot open before h1.
+    code, early = run(capsys, "--db", db, "oura", "--part", "h2")
+    assert (code, early[0]["value"]) == (1, "H1NotOpened") and len(early) == 1
 
 
 def test_v3_after_h2_runs_and_leaves_the_ledger_alone(tmp_path, capsys):
@@ -319,3 +324,174 @@ def test_synthetic_export_golden_sha256_still_matches():
     assert header.endswith(";met")
     met = json.loads(rows[0].rsplit(";", 1)[1][1:-1].replace('""', '"'))
     assert len(met["items"]) == 1440 and met["timestamp"].endswith("T00:00:00.000-05:00")
+
+
+# --- Review e3ac142b: rounding, read-only, torn reads, ledger location, load order, gates, closed sets ---
+
+def _number_line(statistic, value, metric="score", section="V3"):
+    return {"section": section, "component": "ring_era", "metric": metric, "statistic": statistic, "value": value,
+            "n_bin": "20-39"}
+
+
+@pytest.mark.parametrize("statistic, metric, on_grid, off_grid", [
+    ("r", "score", 0.7, 0.705), ("rho", "tst", -0.33, 0.333), ("kappa", "score", 0.41, 0.415),
+    ("d", "tst", -0.5, -0.55), ("d", "tst", 7.6, 7.65), ("within5", "score", 15, 12), ("within10", "score", 100, 99),
+    ("accuracy", "tst", 85, 86), ("sensitivity", "tst", 5, 2.5), ("opening", None, 2, 1.5),
+    ("mean", "score", 61, 61.5), ("mean", "tst", 380, 385), ("sd", "latency", 40, 41),
+    ("q1", "efficiency", 90, 92), ("median", "moving_share", 25, 27), ("q3", "lowest_hr", 48, 48.5),
+    ("bias", "ln_rmssd", 3.95, 3.92), ("ba_low", "early_ln_rmssd", -0.05, -0.04), ("mae_debiased", "waso", 0, 5),
+    ("mean", "skin_plateau", 35.1, 35.15), ("bias", "latency", -10, -9), ("r", "efficiency", 0.5, 0.555),
+])
+def test_emit_refuses_numbers_off_their_grid(statistic, metric, on_grid, off_grid):
+    sa.emit(_number_line(statistic, on_grid, metric))
+    with pytest.raises(ValueError):
+        sa.emit(_number_line(statistic, off_grid, metric))
+    sa._OUT.clear()
+
+
+@pytest.mark.parametrize("metric", ["total_sleep", "latency", "efficiency", "score"])
+def test_v1_contributors_take_the_score_grid(metric):
+    """In V1 "latency" and "efficiency" are contributors (grid 1); elsewhere the measures (10 min, 5 points)."""
+    sa.emit(_number_line("bias", 7, metric, "V1"))
+    with pytest.raises(ValueError):
+        sa.emit(_number_line("bias", 7.5, metric, "V1"))
+    if metric != "score":
+        with pytest.raises(ValueError):
+            sa.emit(_number_line("bias", 7, metric, "V2"))
+    sa._OUT.clear()
+
+
+def test_emit_refuses_a_number_without_a_grid():
+    with pytest.raises(ValueError):
+        sa.emit(_number_line("mean", 1, metric=None))
+    sa._OUT.clear()
+
+
+def test_unrounded_v3_and_d_are_refused(tmp_path, capsys, monkeypatch):
+    """Mutants M14 / M16: V3's distribution or d printed unrounded now stop the run with a class name."""
+    db = make_db(tmp_path / "db.sqlite", oura=100, ring=28)
+    monkeypatch.setattr(sa, "grid", lambda x, step: x)
+    code, lines = run(capsys, "--db", db, "ring", "--candidate", "items-motion-1")
+    assert (code, [x["value"] for x in lines]) == (1, ["ValueError"])
+
+
+def test_the_connection_is_read_only(tmp_path, monkeypatch):
+    db = make_db(tmp_path / "db.sqlite", oura=1)
+    conn = sa.connect(db)
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("CREATE TABLE x (a)")
+    conn.close()
+    seen = []
+    monkeypatch.setattr(sa.sqlite3, "connect",
+                        lambda target, **kw: seen.append((target, kw)) or types.SimpleNamespace())
+    sa.connect(db)
+    target, kw = seen[0]
+    assert kw == {"uri": True} and target.startswith("file:")
+    assert set(target.split("?", 1)[1].split("&")) == {"mode=ro", "immutable=1"}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_database_changed_during_the_run_prints_only_the_class_name(tmp_path, capsys, monkeypatch, fail):
+    db = make_db(tmp_path / "db.sqlite")
+    real = sa._v1_v2
+
+    def v1_v2_then_write(*args):
+        st = os.stat(db)
+        os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        if fail:
+            raise KeyError("2026-11-03")
+        real(*args)
+
+    monkeypatch.setattr(sa, "_v1_v2", v1_v2_then_write)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "development")
+    assert (code, lines) == (1, [{"section": "meta", "component": None, "metric": None, "statistic": "error",
+                                  "value": "DatabaseChanged", "n_bin": None}])
+
+
+def test_the_ledger_never_lies_inside_the_repository(tmp_path, capsys, monkeypatch):
+    db = make_db(tmp_path / "db.sqlite")
+    monkeypatch.chdir(REPO_ROOT)
+    for ledger in ("own-ledger.json", "backend/own-ledger.json", REPO_ROOT / "own-ledger.json"):
+        code, lines = run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)
+        assert (code, [x["value"] for x in lines]) == (1, ["LedgerInRepo"])
+    assert not (REPO_ROOT / "own-ledger.json").exists() and not (REPO_ROOT / "backend/own-ledger.json").exists()
+    with pytest.raises(sa.LedgerInRepo):    # a ledger outside whose .tmp would land inside: impossible, but checked
+        sa.check_ledger_path(REPO_ROOT / "x" / ".." / "own-ledger.json")
+
+
+def test_the_default_ledger_is_in_the_home_directory(tmp_path, capsys, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    assert sa.default_ledger() == home / "own-scores-ledger.json"
+    code, lines = run(capsys, "--db", make_db(tmp_path / "db.sqlite"), "oura", "--part", "h1")
+    assert code == 0 and (home / "own-scores-ledger.json").exists()
+    assert os.stat(home / "own-scores-ledger.json").st_mode & 0o777 == 0o600
+
+
+def test_read_only_is_set_before_the_scores_load(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(paths, "READ_ONLY", False)
+    seen = []
+
+    def factory():
+        seen.append(paths.READ_ONLY)
+        return FakeScores()
+
+    monkeypatch.setattr(sa, "SCORES_FACTORY", factory)
+    assert run(capsys, "--db", make_db(tmp_path / "db.sqlite"), "oura", "--part", "development")[0] == 0
+    assert seen == [True]
+
+
+def test_the_scripts_create_nothing_in_a_fresh_data_dir(tmp_path):
+    fresh = tmp_path / "fresh"
+    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(fresh)}
+    for argv in (["score_agreement", "oura", "--part", "development"], ["score_agreement", "ring", "--candidate",
+                 "own-sw-1"], ["export_anchor_check", str(tmp_path / "missing.zip")], ["own_scores_count"]):
+        done = subprocess.run([sys.executable, "-m", f"backend.src.devtools.{argv[0]}", *argv[1:]], cwd=REPO_ROOT,
+                              env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        assert (done.returncode, done.stderr) == (1, ""), argv
+        assert "FileNotFoundError" in done.stdout
+        assert not fresh.exists(), argv
+
+
+def test_gates_are_decided_on_unrounded_values():
+    assert (sa.v3_gate(-0.55), sa.v3_gate(0.55), sa.v3_gate(-0.5), sa.v3_gate(0.5)) == ("fail",) * 2 + ("pass",) * 2
+    seen = []
+    days = [date(2025, 1, 1) + timedelta(days=i) for i in range(25)]
+    ours = {d: float(i) + (i % 3) * 0.37 for i, d in enumerate(days)}
+    theirs = {d: float(i) for i, d in enumerate(days)}
+    sa._agreement("V1", "sleep", "score", ours, theirs, ("r",), {"r": lambda v: seen.append(v) or True})
+    printed = [json.loads(line)["value"] for line in sa._OUT if json.loads(line)["statistic"] == "r"]
+    sa._OUT.clear()
+    assert seen and seen[0] != printed[0] and printed[0] == round(seen[0], 2)
+
+
+def test_the_closed_sets():
+    assert sa.SECTIONS == {"V1", "V2", "V3", "V4", "meta", "anchors"}
+    assert sa.METRICS == {None, "score", "total_sleep", "efficiency", "latency", "restfulness", "timing",
+                          "resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
+                          "previous_night", "tst", "waso", "moving_share", "lowest_hr", "ln_rmssd",
+                          "early_ln_rmssd", "skin_plateau", "sleep_heart_rate", "sleep_hrv", "activity_met"}
+    assert sa.COMPONENTS == {None, "sleep", "readiness", "activity", "stages", "oura_era", "ring_era",
+                             "items-motion-1", "own-sw-1"}
+    for section in sorted(sa.SECTIONS):
+        sa.emit({"section": section, "component": None, "metric": None, "statistic": "error", "value": "X",
+                 "n_bin": None})
+    with pytest.raises(ValueError):
+        sa.emit({"section": "V5", "component": None, "metric": None, "statistic": "error", "value": "X",
+                 "n_bin": None})
+    with pytest.raises(ValueError):  # M10: a metric outside the set, on a line without a number grid
+        sa.emit({"section": "V1", "component": "sleep", "metric": "steps", "statistic": "gate", "value": "pass",
+                 "n_bin": "20-39"})
+    sa._OUT.clear()
+
+
+def test_warnings_are_errors(capsys):
+    import warnings
+
+    def work(argv):
+        warnings.warn("2026-11-03")
+
+    assert sa.wrapped(work, []) == 1
+    out, err = capsys.readouterr()
+    assert err == "" and json.loads(out)["value"] == "UserWarning"

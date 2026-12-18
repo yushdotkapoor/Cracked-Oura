@@ -3,18 +3,20 @@ WP-OS4: the own scores' agreement script. The owner runs it on the server and pa
 allow-listed aggregates, as JSON lines that emit() checks: never a day, a night's value or an error text.
 
     backend/venv/bin/python -m backend.src.devtools.score_agreement oura --part development
-    backend/venv/bin/python -m backend.src.devtools.score_agreement oura --part h1 --ledger PATH
+    backend/venv/bin/python -m backend.src.devtools.score_agreement oura --part h1 [--ledger PATH]
     backend/venv/bin/python -m backend.src.devtools.score_agreement ring --candidate items-motion-1 [--diary PATH]
 
 `oura` runs V1 (our formulas on Oura's per-night features vs Oura's scores) and V2 (both sleep/wake candidates on
 Oura-era slots vs Oura's values; stages are stubbed) on one part of the Oura-era nights: the oldest 60 % are
 `development`, then `h1` (20 %) and `h2` (the newest 20 %). h1 and h2 are held out: each opens once, and the
-ledger (--ledger, mode 0600) records the opening before anything is computed.
+ledger (--ledger, default ~/own-scores-ledger.json, mode 0600, never inside the repository) records the opening
+before anything is computed; h2 opens only after h1.
 `ring` runs V3 (the same quantities in both eras: the last 60 Oura nights vs the first 28·k ring nights) and,
 with --diary, V4 (the candidate's TST and latency vs a morning diary). Both report only at 28·k nights. `ring`
 neither reads nor writes a ledger and prints no Oura score, contributor or agreement statistic.
 
-The database is opened read-only (mode=ro&immutable=1); best on a restored copy (--db). On any error only
+The database is opened read-only (mode=ro&immutable=1); best on a restored copy (--db). If the file or its -wal
+changes during the run, only a DatabaseChanged error is printed: run it again. On any error only
 {"section": "meta", "statistic": "error", "value": <exception class name>} is printed, and the exit code is 1.
 """
 
@@ -84,12 +86,29 @@ def _value_ok(statistic: str, value) -> bool:
     }[statistic](value))
 
 
+# The rounding grid of each number statistic (5.5); the others take their metric's grid in UNITS.
+STAT_GRID = {"r": 0.01, "rho": 0.01, "kappa": 0.01, "d": 0.1, "within5": 5, "within10": 5, "accuracy": 5,
+             "sensitivity": 5, "opening": 1}
+
+
+def _on_grid(statistic: str, section, metric, value) -> bool:
+    """A number statistic's value is a multiple of its grid step (defence in depth: the callers round)."""
+    if statistic not in NUMBER_STATISTICS:
+        return True
+    step = STAT_GRID.get(statistic) or unit(section, metric)[1]
+    if step is None:
+        return False
+    q = value / step
+    return abs(q - round(q)) <= 1e-6
+
+
 def emit(line: dict) -> None:
     """Checks one output line against the allow-list and queues it; raises ValueError (no text) otherwise."""
     ok = (isinstance(line, dict) and tuple(sorted(line)) == tuple(sorted(KEYS))
           and line["section"] in SECTIONS and line["component"] in COMPONENTS and line["metric"] in METRICS
           and line["statistic"] in STATISTICS and line["n_bin"] in N_BINS
-          and _value_ok(line["statistic"], line["value"]))
+          and _value_ok(line["statistic"], line["value"])
+          and _on_grid(line["statistic"], line["section"], line["metric"], line["value"]))
     if not ok:
         raise ValueError
     _OUT.append(json.dumps({k: line[k] for k in KEYS}))
@@ -142,7 +161,12 @@ def wrapped(work: Callable[[list], None], argv: Optional[list] = None) -> int:
 UNITS = {"score": (1, 1), "tst": (1 / 60, 10), "latency": (1 / 60, 10), "waso": (1 / 60, 10),
          "efficiency": (1, 5), "moving_share": (100, 5), "lowest_hr": (1, 1), "ln_rmssd": (1, 0.05),
          "early_ln_rmssd": (1, 0.05), "skin_plateau": (1, 0.1)}
-UNITS.update({key: (1, 1) for key in SLEEP_CONTRIBUTORS + READINESS_CONTRIBUTORS})
+
+
+def unit(section, metric) -> tuple:
+    """(factor, step) of a metric; V1's metrics are all scores or contributors (1), and "latency" and
+    "efficiency" name a contributor there but the measure (10 min, 5 points) in V2-V4."""
+    return (1, 1) if section == "V1" else UNITS.get(metric, (None, None))
 
 
 def grid(x: float, step: float):
@@ -198,7 +222,7 @@ def _agreement(section, component, metric, ours: dict, theirs: dict, stats, gate
                   and theirs.get(d) is not None)
     if len(days) < 20:
         return
-    factor, step = UNITS[metric]
+    factor, step = unit(section, metric)
     x = np.array([ours[d] for d in days], dtype=float) * factor
     y = np.array([theirs[d] for d in days], dtype=float) * factor
     diff = x - y
@@ -219,8 +243,8 @@ def _agreement(section, component, metric, ours: dict, theirs: dict, stats, gate
         if math.isfinite(values[stat]):
             shown[stat] = grid(values[stat], rounding.get(stat, step))
             _line(section, component, metric, stat, shown[stat], n_bin(kappa_n if stat == "kappa" else len(days)))
-    if gates:
-        passed = all(stat in shown and test(shown[stat]) for stat, test in gates.items())
+    if gates:  # decided on the unrounded values; the rounded ones are printed
+        passed = all(math.isfinite(values[stat]) and test(values[stat]) for stat, test in gates.items())
         _line(section, component, metric, "gate", "pass" if passed else "fail", n_bin(len(days)))
 
 
@@ -229,7 +253,7 @@ def _distribution(section, component, metric, values: list) -> Optional[tuple]:
     values = [v for v in values if v is not None]
     if len(values) < 20:
         return None
-    factor, step = UNITS[metric]
+    factor, step = unit(section, metric)
     a = np.array(values, dtype=float) * factor
     mean, sd = float(a.mean()), float(a.std(ddof=1))
     q1, median, q3 = (float(q) for q in np.percentile(a, [25, 50, 75]))
@@ -302,6 +326,36 @@ def default_db() -> Path:
     return paths.get_user_data_dir() / "oura_database.db"
 
 
+class DatabaseChanged(Exception):
+    """The database file or its -wal changed during the run: an immutable=1 read may be torn. Run it again."""
+
+
+def db_signature(db: Path) -> tuple:
+    """(mtime_ns, size) of the database and its -wal, as insights.data._db_signature (measure_today's guard)."""
+    parts = []
+    for suffix in ("", "-wal"):
+        try:
+            st = os.stat(str(db) + suffix)
+            parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def guarded(db: Path, work: Callable[[], object]):
+    """work() with the signature checked before and after; a change, even under an error, is DatabaseChanged."""
+    before = db_signature(db)
+    try:
+        result = work()
+    except Exception:
+        if db_signature(db) != before:
+            raise DatabaseChanged from None
+        raise
+    if db_signature(db) != before:
+        raise DatabaseChanged
+    return result
+
+
 def connect(db: Path) -> sqlite3.Connection:
     if not db.is_file():
         raise FileNotFoundError
@@ -361,6 +415,25 @@ class LedgerMismatch(Exception):
     """The ledger's part boundaries differ from this database's: the split moved."""
 
 
+class LedgerInRepo(Exception):
+    """The ledger (or its .tmp) would lie inside the git work tree, untracked and not ignored."""
+
+
+class H1NotOpened(Exception):
+    """h2 opens only after h1 (5.3)."""
+
+
+def default_ledger() -> Path:
+    return Path.home() / "own-scores-ledger.json"
+
+
+def check_ledger_path(ledger: Path) -> None:
+    root = repo_root().resolve()
+    for path in (ledger, ledger.with_name(ledger.name + ".tmp")):
+        if path.resolve().is_relative_to(root):
+            raise LedgerInRepo
+
+
 def _write_private(path: Path, data: dict) -> bytes:
     body = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode()
     tmp = path.with_name(path.name + ".tmp")
@@ -385,6 +458,8 @@ def open_part(ledger: Path, part: str, parts: dict, version: str, package: str) 
         data = {"ledger_id": secrets.token_hex(16), "boundaries": boundaries, "openings": []}
     if any(o["part"] == part for o in data["openings"]):
         raise LedgerRefused
+    if part == "h2" and not any(o["part"] == "h1" for o in data["openings"]):
+        raise H1NotOpened
     data["openings"].append({"part": part, "version": version, "package_sha256": package,
                              "utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     body = _write_private(ledger, data)
@@ -399,8 +474,8 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> None:
     nights = main_nights(conn)["oura"]
     parts = split(list(nights))
     if part != "development":
-        if ledger is None:
-            raise ArgumentError
+        ledger = ledger or default_ledger()
+        check_ledger_path(ledger)
         ledger_id, opening, ledger_sha = open_part(ledger, part, parts, version, package)
     _line("meta", None, None, "package_sha256", package)
     _line("meta", None, None, "version", version)
@@ -436,6 +511,11 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> None:
             _agreement("V2", name, metric, {d: o.get(f"{metric}_s", o.get(metric)) for d, o in out.items()},
                        {d: features[d].get(f"{metric}_s", features[d].get(metric)) for d in days},
                        ("r", "rho", "bias", "ba_low", "ba_high", "mae_debiased"), gate, days)
+
+
+def v3_gate(d: float) -> str:
+    """|d| <= 0.5 on the unrounded d (5.4)."""
+    return "pass" if abs(d) <= 0.5 else "fail"
 
 
 def _steps(days: list) -> list:
@@ -482,9 +562,9 @@ def _v3_v4(conn, scores: Scores, candidate: str, diary: Optional[Path]) -> None:
                 pooled = math.sqrt((s1 ** 2 + s2 ** 2) / 2)
                 if pooled == 0:
                     continue
-                d = grid((m2 - m1) / pooled, 0.1)
-                _line("V3", component, metric, "d", d, n_bin(min(n1, n2)))
-                _line("V3", component, metric, "gate", "pass" if abs(d) <= 0.5 else "fail", n_bin(min(n1, n2)))
+                d = (m2 - m1) / pooled
+                _line("V3", component, metric, "d", grid(d, 0.1), n_bin(min(n1, n2)))
+                _line("V3", component, metric, "gate", v3_gate(d), n_bin(min(n1, n2)))
     if diary is not None:
         # V4: the candidate on ring nights vs the morning diary, at 28·k matched nights.
         entries = read_diary(diary)
@@ -509,13 +589,17 @@ def _work(argv: list) -> None:
     ring.add_argument("--candidate", required=True)
     ring.add_argument("--diary", type=Path)
     args = parser.parse_args(argv)
+    from backend.src import paths
+
+    paths.READ_ONLY = True  # before anything loads: get_user_data_dir creates and chmods nothing
     scores = SCORES_FACTORY()
-    conn = connect(args.db or default_db())
+    db = args.db or default_db()
+    conn = connect(db)
     try:
         if args.command == "oura":
-            _v1_v2(conn, scores, args.part, args.ledger)
+            guarded(db, lambda: _v1_v2(conn, scores, args.part, args.ledger))
         else:
-            _v3_v4(conn, scores, args.candidate, args.diary)
+            guarded(db, lambda: _v3_v4(conn, scores, args.candidate, args.diary))
     finally:
         conn.close()
 

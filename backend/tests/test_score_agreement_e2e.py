@@ -14,6 +14,7 @@ import pytest
 from conftest import _empty_data_tables, _seed_test_database
 from test_ring_pipeline import Ring, rows
 
+from backend.src import paths
 from backend.src.devtools import score_agreement as sa
 from backend.src.devtools import synthetic_ring as sr
 from backend.src.ring import pipeline
@@ -26,6 +27,7 @@ START = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)   # after the export's
 def both_eras(ring_env, monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "CHUNK_PAUSE_S", 0)
     monkeypatch.setattr(sa, "SCORES_FACTORY", sa.load_scores)
+    monkeypatch.setattr(paths, "READ_ONLY", paths.READ_ONLY)  # main() sets it; keep it out of the session DB
     _empty_data_tables()
     _seed_test_database(tmp_path)
     syn = sr.generate(3, START, nights=32, serial=SERIAL)
