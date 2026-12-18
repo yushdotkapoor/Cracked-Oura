@@ -160,10 +160,14 @@ final class BackgroundLinksTests: XCTestCase {
         let s = try setUp(rings: ["RINGA": Self.ringA], due: false)
         s.coordinator.start()
         XCTAssertEqual(s.links.pending, [])
+        // The ring is not due, so its delayed connect comes first. Waited for: it reaches the driver from a task, and
+        // would else be counted or not as the tasks happen to run.
+        await waitUntil("the delayed connect to start") { s.driver.starts.count == 1 }
         try s.world.setNextAttempt("RINGA", s.world.now)
         s.driver.emit(.poweredOn, attempt: 0)
         XCTAssertEqual(s.links.pending, ["RINGA"])
-        await waitUntil("the driver to start") { s.driver.starts.count == 1 }
+        await waitUntil("the connect for now to start") { s.driver.starts.count == 2 }
+        XCTAssertEqual(s.driver.starts.map(\.afterMs), [W.hour, 0])
     }
 
     func testASecondRingIsNotArmedWhileTheFirstHoldsTheLinkAndThatIsNoFailure() async throws {
