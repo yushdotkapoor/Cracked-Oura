@@ -1,0 +1,152 @@
+"""
+WP-OS0 (backend/src/devtools/own_scores_count.py and .sql): on a planted database it prints counts, tags,
+upload days and interval bins only, with hand-counted values, and leaves the database file unchanged.
+"""
+
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+
+from backend.src.devtools import own_scores_count
+from backend.src.models import Base
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SECRET = b"SNH;PLANTED-SERIAL"  # a hand-made 0x43 body; must never show
+DAY1_MS = 1_765_000_000_000  # 2025-12-06 05:46:40 UTC
+DAY2_MS = DAY1_MS + 86_400_000
+
+
+def _batch(conn, pk: int, received_ms: int, records: list) -> None:
+    """One batch, records inserted as the store does: seq = index in delivery order (here ring_ms order)."""
+    conn.execute(
+        "INSERT INTO ring_upload_batch (id, batch_id, device_id, ring_id, session_id, session_seq, final, "
+        "captured_at_ms, received_at_ms, record_count, new_count, max_ring_ms, body_sha256, cursor_start_ms, "
+        "cursor_end_ms, header) VALUES (?, ?, 'd', 1, 's', ?, 1, 0, ?, ?, ?, NULL, ?, 0, 0, '{}')",
+        (pk, f"b{pk}", pk, received_ms, len(records), len(records), "0" * 64))
+    for seq, (ring_ms, tag, body) in enumerate(sorted(records)):
+        conn.execute("INSERT INTO ring_record (ring_id, tag, ring_ms, body, ctl, flags, batch_pk, seq) "
+                     "VALUES (1, ?, ?, ?, 0, 0, ?, ?)", (tag, ring_ms, body, pk, seq))
+
+
+def _every(tag: int, start: int, step: int, n: int, jitter: bool = False) -> list:
+    return [(start + i * step + ((300 if i % 2 else -300) if jitter else 0), tag, bytes([i % 256, 1]))
+            for i in range(n)]
+
+
+@pytest.fixture
+def planted(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    db = data / "oura_database.db"
+    engine = create_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    conn = sqlite3.connect(db)
+    # Boot A, part 1: 0x46 every 60 s, 0x47 every 30 s, 0x6c every 20 min, 0x43 at hand-picked intervals.
+    t0 = 1_000_000
+    part1 = _every(0x46, t0, 60_000, 100) + _every(0x47, t0, 30_000, 200) + _every(0x6c, t0, 1_200_000, 3)
+    part1.append((500, 0x41, b"\x01"))
+    gaps = (9_600, 20_400, 30_000, 44_900, 45_000, 70_000, 80_000, 84_900)  # bins 10 20 30 40 50 70 80 80
+    at = t0
+    part1.append((at, 0x43, SECRET))
+    for gap in gaps:
+        at += gap
+        part1.append((at, 0x43, SECRET + bytes([gap % 251])))
+    _batch(conn, 1, DAY1_MS, part1)
+    # Boot A, part 2, after a 61-minute gap, with +-300 ms jitter.
+    t1 = t0 + 99 * 60_000 + 61 * 60_000
+    _batch(conn, 2, DAY1_MS + 3_600_000, _every(0x46, t1, 60_000, 50, True) + _every(0x47, t1, 30_000, 100, True))
+    # A reboot: boot B, ring_ms restarting near 0, uploaded the next day.
+    _batch(conn, 3, DAY2_MS, [(400, 0x41, b"\x02")] + _every(0x46, 10_000, 60_000, 40, True)
+           + _every(0x47, 10_000, 30_000, 80, True))
+    sessions = [("r1", "ring-motion-1", "long_sleep", 25_000), ("r2", "ring-motion-1", "long_sleep", None),
+                ("r3", "ring-motion-1", "long_sleep", 24_000), ("r4", "ring-motion-1", "short_sleep", None),
+                ("o1", None, "long_sleep", None)]
+    conn.executemany("INSERT INTO sleep_session (id, day, sleep_algorithm_version, type, total_sleep_duration) "
+                     "VALUES (?, '2025-12-06', ?, ?, ?)", sessions)
+    conn.commit()
+    conn.close()
+    return data
+
+
+def _run(data_dir: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(data_dir), "TZ": "UTC"}
+    return subprocess.run([sys.executable, "-m", "backend.src.devtools.own_scores_count"], cwd=REPO_ROOT,
+                          env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+
+
+def _tables(stdout: str) -> list:
+    """The three printed tables, each a list of tuples, header first."""
+    blocks = [b for b in stdout.strip("\n").split("\n\n")]
+    return [[tuple(line.split("\t")) for line in block.splitlines()] for block in blocks]
+
+
+def test_hand_counted_output_and_unchanged_file(planted):
+    db = planted / "oura_database.db"
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    done = _run(planted)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+    assert sorted(os.listdir(planted)) == ["oura_database.db"]
+    presence, cadence, nights = _tables(done.stdout)
+    assert presence == [
+        ("tag", "status", "upload_day", "records"),
+        ("0x41", "stored only", "2025-12-06", "1"), ("0x41", "stored only", "2025-12-07", "1"),
+        ("0x43", "stored only", "2025-12-06", "9"),
+        ("0x6c", "stored only", "2025-12-06", "3"),
+        ("0x46", "decoded", "2025-12-06", "150"), ("0x46", "decoded", "2025-12-07", "40"),
+        ("0x47", "decoded", "2025-12-06", "300"), ("0x47", "decoded", "2025-12-07", "80"),
+    ]
+    # Delivery order keeps the boots apart: one '<=0' pair for the reboot, one '>600' for the gap.
+    assert cadence == [
+        ("tag", "interval_s", "pairs"),
+        ("0x41", "<=0", "1"),
+        ("0x43", "80", "2"), ("0x43", "10", "1"), ("0x43", "20", "1"), ("0x43", "30", "1"),
+        ("0x43", "40", "1"), ("0x43", "50", "1"), ("0x43", "other", "1"),
+        ("0x46", "60", "187"), ("0x46", "<=0", "1"), ("0x46", ">600", "1"),
+        ("0x47", "30", "377"), ("0x47", "<=0", "1"), ("0x47", ">600", "1"),
+        ("0x6c", ">600", "2"),
+    ]
+    assert nights == [("ring_nights", "null_tst_nights"), ("3", "1")]
+
+
+def test_output_holds_only_counts_bins_tags_and_days(planted):
+    out = _run(planted).stdout
+    assert "SNH" not in out and "PLANTED" not in out
+    cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
+                      r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights")
+    for line in out.splitlines():
+        for value in filter(None, line.split("\t")):
+            assert cell.fullmatch(value), value
+    # No planted ring_ms (all >= 400) or interval over 600 s shows as a count by accident.
+    assert max(int(v) for v in re.findall(r"(?<![0-9-])[0-9]+(?![0-9-])", out)) <= 600
+
+
+def test_sql_is_select_only():
+    words = (r"\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|ATTACH|DETACH|PRAGMA|REPLACE|VACUUM|REINDEX|BEGIN|COMMIT"
+             r"|TEMP|body)\b")
+    for sql in own_scores_count.statements(own_scores_count.SQL_PATH.read_text()):
+        assert re.match(r"(SELECT|WITH)\b", sql)
+        assert not re.search(words, sql, re.IGNORECASE), sql
+
+
+def test_a_cell_outside_the_allow_list_prints_only_the_class_name(planted, tmp_path, monkeypatch):
+    sql = tmp_path / "leak.sql"
+    sql.write_text("SELECT body AS tag FROM ring_record WHERE tag = 0x43;\n")
+    monkeypatch.setattr(own_scores_count, "SQL_PATH", sql)
+    with pytest.raises(ValueError) as caught:
+        own_scores_count.run(planted / "oura_database.db")
+    assert str(caught.value) == ""
+
+
+def test_a_missing_database_prints_only_the_class_name(tmp_path):
+    done = _run(tmp_path)
+    assert (done.returncode, done.stdout, done.stderr) == (1, "FileNotFoundError\n", "")
+    assert os.listdir(tmp_path) == []
