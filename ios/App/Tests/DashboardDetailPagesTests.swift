@@ -1,0 +1,248 @@
+// Release 2's answers: the decoders against the server's 16 captured bodies (backend/tests/fixtures/app_v1/release2),
+// compared with the raw JSON; the requests' exact paths; what each error answer means; and the bodies refused.
+
+import Foundation
+import XCTest
+@testable import OuraRing
+import RingCore
+
+final class DashboardDetailPagesTests: XCTestCase {
+    static let databases = ["export_only", "ring_only", "mixed"]
+
+    static func fixture(_ name: String) throws -> [UInt8] {
+        [UInt8](try Data(contentsOf: try DashboardSectionsTests.fixtures().appendingPathComponent("release2/" + name + ".captured.json")))
+    }
+
+    static func raw(_ body: [UInt8]) throws -> [String: Any] {
+        try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])
+    }
+
+    /// The path a body answers, as the app asks for the latest.
+    static func path(_ endpoint: String, _ body: [UInt8]) throws -> DashboardPath {
+        switch endpoint {
+        case "night": return .night(.latest, session: nil)
+        case "metric":
+            let json = try raw(body)
+            return .metric(try XCTUnwrap(MetricID(json["id"] as? String ?? "")), end: .latest,
+                           days: try XCTUnwrap(MetricDays(rawValue: json["days"] as? Int ?? 0)))
+        case "week": return .week(end: .latest)
+        default: return .metrics
+        }
+    }
+
+    func testEveryRelease2FixtureDecodes() throws {
+        var count = 0
+        for endpoint in ["night", "metric", "week", "metrics"] {
+            let empty = try Self.fixture(endpoint + "_empty")
+            XCTAssertEqual(DashboardClient.fetched(status: 404, body: empty), .noData, endpoint)
+            count += 1
+            for database in Self.databases {
+                let name = endpoint + "_" + database
+                let body = try Self.fixture(name)
+                let parsed = try XCTUnwrap(DetailBody.parse(body, for: try Self.path(endpoint, body)), name)
+                try Self.compare(parsed, with: try Self.raw(body), name)
+                count += 1
+            }
+        }
+        XCTAssertEqual(count, 16)
+    }
+
+    /// What was decoded is all there was: counts and values against the raw JSON.
+    static func compare(_ parsed: DetailBody, with json: [String: Any], _ name: String) throws {
+        func list(_ value: Any?) -> [Any] { value as? [Any] ?? [] }
+        func object(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }
+        switch parsed {
+        case .night(let page):
+            let session = object(json["session"])
+            XCTAssertEqual(page.day.text, json["day"] as? String, name)
+            XCTAssertEqual(page.sessions.count, list(json["sessions"]).count, name)
+            XCTAssertEqual(page.session.totals.map(\.id), list(session["totals"]).map { object($0)["id"] as? String ?? "" }, name)
+            XCTAssertEqual(page.session.totals.map(\.display), list(session["totals"]).map { object($0)["display"] as? String ?? "" }, name)
+            XCTAssertEqual(page.session.heartRate?.t.count, (session["heart_rate"] as? [String: Any]).map { list($0["t"]).count }, name)
+            XCTAssertEqual(page.session.hrv?.v.count, (session["hrv"] as? [String: Any]).map { list($0["v"]).count }, name)
+            XCTAssertEqual(page.session.stages?.stage.count, (session["stages"] as? [String: Any]).map { list($0["stage"]).count }, name)
+            XCTAssertEqual(page.session.score?.display, (session["score"] as? [String: Any])?["display"] as? String, name)
+            XCTAssertEqual(page.schedule.map(\.item.id), list(json["schedule"]).map { object($0)["id"] as? String ?? "" }, name)
+            XCTAssertEqual(page.schedule.map(\.series.v.count), list(json["schedule"]).map { list(object(object($0)["series"])["v"]).count }, name)
+        case .metric(let page):
+            XCTAssertEqual(page.id.text, json["id"] as? String, name)
+            XCTAssertEqual(page.current.display, object(json["current"])["display"] as? String, name)
+            XCTAssertEqual(page.series.v.count, page.days.rawValue, name)
+            let stats = object(json["stats"])
+            XCTAssertEqual(page.stats.count, stats["count"] as? Int, name)
+            XCTAssertEqual(page.stats.best?.display, (stats["best"] as? [String: Any])?["display"] as? String, name)
+            XCTAssertEqual(page.stats.worst?.display, (stats["worst"] as? [String: Any])?["display"] as? String, name)
+            XCTAssertEqual(page.stats.average?.display, (stats["average"] as? [String: Any])?["display"] as? String, name)
+            XCTAssertEqual(page.contributors.map(\.label), list(json["contributors"]).map { object($0)["label"] as? String ?? "" }, name)
+        case .week(let page):
+            XCTAssertEqual(page.headline, json["headline"] as? String, name)
+            XCTAssertEqual(page.sentences.count, list(json["sentences"]).count, name)
+            XCTAssertEqual(page.highlights.count, list(json["highlights"]).count, name)
+            XCTAssertEqual(page.events.count, list(json["events"]).count, name)
+            XCTAssertEqual(page.anomalies.map(\.display), list(json["anomalies"]).map { object($0)["display"] as? String ?? "" }, name)
+            XCTAssertEqual(page.prevWeekEnd?.text, json["prev_week_end"] as? String, name)
+        case .metrics(let page):
+            XCTAssertEqual(page.groups.map(\.label), list(json["groups"]).map { object($0)["label"] as? String ?? "" }, name)
+            XCTAssertEqual(page.groups.map(\.metrics.count), list(json["groups"]).map { list(object($0)["metrics"]).count }, name)
+        }
+    }
+
+    func testTheFixturesCoverWhatTheScreensBranchOn() throws {
+        func night(_ database: String) throws -> NightPage {
+            guard case .night(let page)? = DetailBody.parse(try Self.fixture("night_" + database), for: .night(.latest, session: nil))
+            else { throw XCTSkip("unreadable") }
+            return page
+        }
+        XCTAssertNotNil(try night("export_only").session.stages, "an export night has stages")
+        XCTAssertNil(try night("ring_only").session.stages, "a ring night has none")
+        XCTAssertEqual(try night("ring_only").session.source, "ring")
+        XCTAssertTrue(try night("ring_only").session.heartRate?.v.contains(nil) == true, "a gap")
+    }
+
+    // MARK: The requests
+
+    func testEachPathIsExact() throws {
+        let day = try XCTUnwrap(DashboardDay("2026-12-10")), hrv = try XCTUnwrap(MetricID("night.average_hrv"))
+        let cases: [(DashboardPath, String, String)] = [
+            (.today(.latest), "/api/app/v1/today?day=latest", "today"),
+            (.night(.latest, session: nil), "/api/app/v1/night/latest", "night"),
+            (.night(day, session: 2), "/api/app/v1/night/2026-12-10?session=2", "night"),
+            (.night(day, session: 20), "/api/app/v1/night/2026-12-10", "night"),
+            (.night(day, session: -1), "/api/app/v1/night/2026-12-10", "night"),
+            (.metric(hrv, end: day, days: .ninety), "/api/app/v1/metric/night.average_hrv?end=2026-12-10&days=90", "metric"),
+            (.metric(hrv, end: .latest, days: .year), "/api/app/v1/metric/night.average_hrv?end=latest&days=365", "metric"),
+            (.week(end: day), "/api/app/v1/week?week_end=2026-12-10", "week"),
+            (.metrics, "/api/app/v1/metrics", "metrics"),
+        ]
+        for (path, target, name) in cases {
+            XCTAssertEqual(path.target, target)
+            XCTAssertEqual(path.name, name)
+        }
+        XCTAssertEqual(MetricDays.allCases.map(\.rawValue), [30, 90, 365])
+        XCTAssertEqual(MetricDays.allCases.map(\.title), ["30 days", "90 days", "1 year"])
+    }
+
+    /// Nothing the server names can change a URL: an id is small letters, digits and `_` in parts joined by dots.
+    func testOnlyACatalogueShapedIdIsAMetric() {
+        for good in ["sleep.score", "night.average_hrv", "readiness.temperature_deviation", "a.b.c", "x1.y_2"] {
+            XCTAssertNotNil(MetricID(good), good)
+        }
+        for bad in ["", "sleep", "sleep.", ".score", "sleep..score", "Sleep.score", "sleep.score?days=1", "sleep/score", "../metrics",
+                    "sleep.score ", "sleep.sco%72e", "sleep.scöre", String(repeating: "a.", count: 32) + "aa"] {
+            XCTAssertNil(MetricID(bad), bad)
+        }
+        XCTAssertNil(MetricRoute("night.total sleep", end: .latest))
+    }
+
+    func testTheRequestCarriesTheTokenAndLogsNoDayOrId() async throws {
+        let transport = ScriptedTransport([json(200, "{}")]), log = RecordingLog()
+        let client = DashboardClient(address: testAddress, token: testDashboardToken, transport: transport, log: log)
+        let answer = await client.fetch(.metric(try XCTUnwrap(MetricID("night.average_hrv")), end: try XCTUnwrap(DashboardDay("2026-12-10")), days: .thirty))
+        XCTAssertEqual(answer, .body(Array("{}".utf8)))
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.method, "GET")
+        XCTAssertEqual(request.url.path, "/api/app/v1/metric/night.average_hrv")
+        XCTAssertEqual(request.url.query, "end=2026-12-10&days=30")
+        XCTAssertEqual(request.headers["Authorization"], "Bearer " + testDashboardTokenText)
+        XCTAssertEqual(request.maxAnswerBytes, DashboardClient.maxBytes)
+        XCTAssertEqual(log.lines, ["[dashboard] metric: status 200, 2 bytes"])
+        XCTAssertFalse(log.text.contains("2026") || log.text.contains("hrv") || log.text.contains(testDashboardTokenText))
+    }
+
+    /// Every answer of the contract, and the transport's failures.
+    func testEachAnswerIsAFetch() async throws {
+        func code(_ status: Int, _ code: String) -> ScriptedTransport.Answer { errorBody(status, code) }
+        let cases: [(ScriptedTransport.Answer, DashboardFetch)] = [
+            (code(404, "no_data"), .noData), (code(401, "bad_token"), .refused), (code(403, "scope"), .needsUpdate),
+            (code(404, "not_found"), .needsUpdate), (code(400, "bad_query"), .failed), (code(400, "bad_day"), .failed),
+            (code(500, "internal"), .failed), (code(404, "other"), .failed), (json(503, "busy"), .failed),
+            (.failure(.network), .unreachable), (.failure(.timeout), .unreachable), (.failure(.tooLarge), .failed),
+        ]
+        for (answer, expected) in cases {
+            let client = DashboardClient(address: testAddress, token: testDashboardToken, transport: ScriptedTransport([answer]), log: RecordingLog())
+            let fetched = await client.fetch(.metrics)
+            XCTAssertEqual(fetched, expected, "\(answer)")
+        }
+        let over = Array(repeating: UInt8(ascii: " "), count: DashboardClient.maxBytes + 1)
+        XCTAssertEqual(DashboardClient.fetched(status: 200, body: over), .failed)
+    }
+
+    // MARK: The bodies refused
+
+    func testABodyForAnotherRequestOrUndrawableIsNoPage() throws {
+        let night = try Self.fixture("night_export_only"), metric = try Self.fixture("metric_export_only"), week = try Self.fixture("week_export_only")
+        let other = try XCTUnwrap(DashboardDay("2020-01-01"))
+        XCTAssertNil(DetailBody.parse(night, for: .night(other, session: nil)), "another day")
+        XCTAssertNil(DetailBody.parse(night, for: .night(.latest, session: 1)), "another session")
+        XCTAssertNotNil(DetailBody.parse(night, for: .night(.latest, session: 0)))
+        XCTAssertNil(DetailBody.parse(night, for: .metrics), "another endpoint")
+        XCTAssertNil(DetailBody.parse(night, for: .today(.latest)))
+        let score = try XCTUnwrap(MetricID("sleep.score"))
+        XCTAssertNotNil(DetailBody.parse(metric, for: .metric(score, end: .latest, days: .thirty)))
+        XCTAssertNil(DetailBody.parse(metric, for: .metric(score, end: .latest, days: .ninety)), "other days")
+        XCTAssertNil(DetailBody.parse(metric, for: .metric(try XCTUnwrap(MetricID("sleep.other")), end: .latest, days: .thirty)), "another id")
+        XCTAssertNil(DetailBody.parse(metric, for: .metric(score, end: other, days: .thirty)), "another end")
+        XCTAssertNil(DetailBody.parse(week, for: .week(end: other)), "another week")
+
+        func edited(_ body: [UInt8], _ change: (inout [String: Any]) -> Void) throws -> [UInt8] {
+            var json = try Self.raw(body)
+            change(&json)
+            return Array(try JSONSerialization.data(withJSONObject: json))
+        }
+        func session(_ change: @escaping (inout [String: Any]) -> Void) -> (inout [String: Any]) -> Void {
+            { json in
+                var s = json["session"] as? [String: Any] ?? [:]
+                change(&s)
+                json["session"] = s
+            }
+        }
+        let latest = DashboardPath.night(.latest, session: nil)
+        let refused: [(String, [UInt8], DashboardPath)] = [
+            ("contract 2", try edited(night) { $0["contract"] = 2 }, latest),
+            ("no sessions", try edited(night) { $0["sessions"] = [] as [Any] }, latest),
+            ("a session out of the list", try edited(night, session { $0["index"] = 3 }), latest),
+            ("times out of order", try edited(night, session { s in
+                var hr = s["heart_rate"] as? [String: Any] ?? [:]
+                hr["t"] = (hr["t"] as? [Int] ?? []).reversed() as [Int]
+                s["heart_rate"] = hr
+            }), latest),
+            ("a series shorter than its times", try edited(night, session { s in
+                var hr = s["hrv"] as? [String: Any] ?? [:]
+                hr["v"] = [1.0]
+                s["hrv"] = hr
+            }), latest),
+            ("a start that is not a time", try edited(night, session { $0["bedtime_start"] = "yesterday" }), latest),
+            ("a clock time past the day", try edited(night) { json in
+                var schedule = json["schedule"] as? [[String: Any]] ?? []
+                schedule[0]["value"] = 24.0
+                json["schedule"] = schedule
+            }, latest),
+            ("a band shorter than its values", try edited(metric) { json in
+                var series = json["series"] as? [String: Any] ?? [:]
+                series["low"] = [1.0]
+                json["series"] = series
+            }, .metric(score, end: .latest, days: .thirty)),
+            ("days that are not the series'", try edited(metric) { $0["days"] = 90 }, .metric(score, end: .latest, days: .ninety)),
+            ("an event without days", try edited(week) { json in
+                var events = json["events"] as? [[String: Any]] ?? []
+                events[0]["start"] = "soon"
+                json["events"] = events
+            }, .week(end: .latest)),
+            ("a week end that is not a day", try edited(week) { $0["week_end"] = "2026-02-30" }, .week(end: .latest)),
+        ]
+        for (what, body, path) in refused { XCTAssertNil(DetailBody.parse(body, for: path), what) }
+        // Keys the contract adds later are read past.
+        XCTAssertNotNil(DetailBody.parse(try edited(night) { $0["own_scores"] = ["sleep": 80] }, for: latest))
+    }
+
+    func testLocalTimes() {
+        XCTAssertEqual(LocalTime.seconds("1970-01-01T00:00:00"), 0)
+        XCTAssertEqual(LocalTime.seconds("2026-12-10T07:16:00"), 1_796_886_960)
+        XCTAssertEqual(LocalTime.seconds("2024-03-01T00:00:00").map { $0 - LocalTime.seconds("2024-02-28T00:00:00")! }, 2 * 86_400, "a leap day")
+        for bad in ["2026-12-10 07:16:00", "2026-12-10T7:16:00", "2026-12-10T24:00:00", "2026-12-10T07:60:00", "2026-13-10T07:16:00", "x"] {
+            XCTAssertNil(LocalTime.seconds(bad), bad)
+        }
+        XCTAssertEqual(LocalTime.clock(1_796_886_960), "07:16")
+        XCTAssertEqual(LocalTime.clock(-60), "23:59")
+    }
+}

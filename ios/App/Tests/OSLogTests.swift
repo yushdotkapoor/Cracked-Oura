@@ -1511,6 +1511,7 @@ final class OSLogTests: XCTestCase {
             // The dashboard: a facade answer's status and size.
             "DashboardClient.swift: response.status": statuses + ["307", "404"],
             "DashboardClient.swift: response.body.count": ["0", "59", "24047", "524289"],
+            "DashboardClient.swift: endpoint": ["today", "night", "metric", "week", "metrics"],
             "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause"],
         ]
         var missing: [String] = []
@@ -2144,6 +2145,9 @@ private let reviewedReasons: Set<String> = [
     #"Pairing.swift: reason + " " + Self.noForgetText"#,
     "Pairing.swift: withoutResetAdvice(reason)",
     "TodayView.swift: scenePhase == .active ? [] : .privacy",   // SwiftUI's `redacted(reason:)`
+    "SleepView.swift: scenePhase == .active ? [] : .privacy",
+    "TrendsView.swift: scenePhase == .active ? [] : .privacy",
+    "MetricView.swift: scenePhase == .active ? [] : .privacy",
 ]
 
 /// The value of each `reason:` and `reason =`, however it is spaced, outside `//` comments. It ends at a `,`, a closing

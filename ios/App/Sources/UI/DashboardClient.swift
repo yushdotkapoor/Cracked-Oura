@@ -67,6 +67,88 @@ public enum DashboardAnswer: Equatable, Sendable {
     case failed
 }
 
+/// What one call of the facade came to, before its body is read: the answers every screen shares.
+public enum DashboardFetch: Equatable, Sendable {
+    /// A 200 answer's body, within the cap.
+    case body([UInt8])
+    case noData, refused, needsUpdate, otherConnection, unreachable, failed
+}
+
+extension DashboardAnswer {
+    /// Today's page of `fetched`, which must be `day` unless the latest was asked for.
+    init(_ fetched: DashboardFetch, day: DashboardDay?) {
+        switch fetched {
+        case .body(let body):
+            guard let page = TodayPage.parse(body), day == nil || day == .latest || page.day == day else { self = .failed; return }
+            self = .page(page)
+        case .noData: self = .noData
+        case .refused: self = .refused
+        case .needsUpdate: self = .needsUpdate
+        case .otherConnection: self = .otherConnection
+        case .unreachable: self = .unreachable
+        case .failed: self = .failed
+        }
+    }
+}
+
+/// A metric's catalogue id as the facade takes it, "night.average_hrv": small letters, digits and `_` in two or more
+/// parts joined by `.`. Nothing else can be made, so an id the server names can never change the request's URL.
+public struct MetricID: Hashable, Sendable {
+    public let text: String
+
+    public init?(_ text: String) {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard text.utf8.count <= 64, parts.count >= 2, parts.allSatisfy({ part in
+            !part.isEmpty && part.utf8.allSatisfy { (0x61 ... 0x7A).contains($0) || (0x30 ... 0x39).contains($0) || $0 == 0x5F }
+        }) else { return nil }
+        self.text = text
+    }
+}
+
+/// The metric screen's 30, 90 or 365 days: the only values the facade takes.
+public enum MetricDays: Int, CaseIterable, Hashable, Sendable {
+    case thirty = 30, ninety = 90, year = 365
+
+    /// The picker's titles.
+    public var title: String { self == .year ? "1 year" : "\(rawValue) days" }
+}
+
+/// What the facade is asked for. Every part of the URL comes from a checked value.
+public enum DashboardPath: Hashable, Sendable {
+    case today(DashboardDay)
+    /// The night of a day and one of its sessions (by its index; nil: the main one).
+    case night(DashboardDay, session: Int?)
+    case metric(MetricID, end: DashboardDay, days: MetricDays)
+    case week(end: DashboardDay)
+    case metrics
+
+    static let prefix = "/api/app/v1"
+
+    /// The path and its query.
+    var target: String {
+        switch self {
+        case .today(let day): return DashboardClient.todayPath + "?day=" + day.text
+        case .night(let day, let session):
+            // The server keeps at most 20 sessions a night (app_detail.MAX_SESSIONS).
+            return Self.prefix + "/night/" + day.text + (session.map { (0 ..< 20).contains($0) ? "?session=\($0)" : "" } ?? "")
+        case .metric(let id, let end, let days): return Self.prefix + "/metric/" + id.text + "?end=" + end.text + "&days=\(days.rawValue)"
+        case .week(let end): return Self.prefix + "/week?week_end=" + end.text
+        case .metrics: return Self.prefix + "/metrics"
+        }
+    }
+
+    /// For the log: never a day or an id.
+    var name: String {
+        switch self {
+        case .today: return "today"
+        case .night: return "night"
+        case .metric: return "metric"
+        case .week: return "week"
+        case .metrics: return "metrics"
+        }
+    }
+}
+
 public struct DashboardClient: Sendable {
     public static let todayPath = "/api/app/v1/today"
     /// The server's target is 40 KB (backend/tests/test_app_today.py).
@@ -85,30 +167,34 @@ public struct DashboardClient: Sendable {
     }
 
     /// `GET /api/app/v1/today?day=latest|YYYY-MM-DD`.
-    public func today(_ day: DashboardDay) async -> DashboardAnswer {
-        guard let url = address.url(path: Self.todayPath + "?day=" + day.text) else { return .unreachable }
+    public func today(_ day: DashboardDay) async -> DashboardAnswer { DashboardAnswer(await fetch(.today(day)), day: day) }
+
+    /// One GET of the facade.
+    public func fetch(_ path: DashboardPath) async -> DashboardFetch {
+        guard let url = address.url(path: path.target) else { return .unreachable }
+        let endpoint = path.name
         let request = HTTPRequest(method: "GET", url: url,
                                   headers: ["Authorization": token.authorization, "Accept": "application/json"],
                                   body: nil, timeoutSeconds: ServerClient.callTimeoutSeconds, maxAnswerBytes: Self.maxBytes)
         switch await transport.send(request) {
         case .failure(.tooLarge):
-            log.note("dashboard", "today: the answer is larger than \(Self.maxBytes) bytes")
+            log.note("dashboard", "\(endpoint): the answer is larger than \(Self.maxBytes) bytes")
             return .failed
         case .failure(let failure):
-            log.note("dashboard", "today: no answer (\(failure))")
+            log.note("dashboard", "\(endpoint): no answer (\(failure))")
             return .unreachable
         case .success(let response):
-            log.note("dashboard", "today: status \(response.status), \(response.body.count) bytes")
-            let answer = Self.answer(status: response.status, body: response.body)
-            if case .page(let page) = answer, day != .latest, page.day != day { return .failed }
-            return answer
+            log.note("dashboard", "\(endpoint): status \(response.status), \(response.body.count) bytes")
+            return Self.fetched(status: response.status, body: response.body)
         }
     }
 
-    static func answer(status: Int, body: [UInt8]) -> DashboardAnswer {
+    static func answer(status: Int, body: [UInt8]) -> DashboardAnswer { DashboardAnswer(fetched(status: status, body: body), day: nil) }
+
+    static func fetched(status: Int, body: [UInt8]) -> DashboardFetch {
         // The transport stopped reading at the same limit; this holds whatever transport is used.
         guard body.count <= maxBytes else { return .failed }
-        if status == 200 { return TodayPage.parse(body).map { .page($0) } ?? .failed }
+        if status == 200 { return .body(body) }
         switch (status, ErrorBody.code(body)) {
         case (404, "no_data"): return .noData
         case (401, "bad_token"): return .refused
@@ -141,6 +227,8 @@ public protocol DashboardServer: Sendable {
     /// Sends `token` over `connection` only: when another one is in force, before the call or after it, the answer
     /// is `otherConnection`.
     func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer
+    /// Any GET of the facade, on the same terms as `today`.
+    func fetch(_ path: DashboardPath, token: DashboardToken, over connection: DashboardConnection) async -> DashboardFetch
     /// Asks for a dashboard token with the owner's code: one request, never repeated.
     func access(_ code: DashboardCode) async -> DashboardGrant
 }
@@ -161,12 +249,16 @@ public struct CurrentDashboardServer: DashboardServer {
     public func connection() throws -> DashboardConnection? { try credentials.current().map { DashboardConnection($0) } }
 
     public func today(_ day: DashboardDay, token: DashboardToken, over connection: DashboardConnection) async -> DashboardAnswer {
+        DashboardAnswer(await fetch(.today(day), token: token, over: connection), day: day)
+    }
+
+    public func fetch(_ path: DashboardPath, token: DashboardToken, over connection: DashboardConnection) async -> DashboardFetch {
         let current: ServerCredentials?
         do { current = try credentials.current() } catch { return .unreachable }
         guard let current, DashboardConnection(current) == connection else { return .otherConnection }
         guard let transport = connections.transport(address: current.address, caDER: current.caDER, identity: current.identity)
         else { return .unreachable }
-        let answer = await DashboardClient(address: current.address, token: token, transport: transport, log: log).today(day)
+        let answer = await DashboardClient(address: current.address, token: token, transport: transport, log: log).fetch(path)
         do { if try self.connection() != connection { return .otherConnection } } catch {}   // unreadable is no change
         return answer
     }

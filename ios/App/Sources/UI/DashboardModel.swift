@@ -178,7 +178,11 @@ public final class DashboardModel: @unchecked Sendable {
     /// Locks at the end of the 5 minutes of the stay away with this number.
     private var relock: Task<Void, Never>?
     private var stay = 0
-    private var changed: @Sendable () -> Void = {}
+    /// What the Sleep and Trends tabs and the metric screens loaded, by path; dropped with the token.
+    private var details: [DashboardPath: DetailState] = [:]
+    private var detailCalls: [DashboardPath: Task<DashboardFetch, Never>] = [:]
+    private var visit = 0
+    private var changed: [@Sendable () -> Void] = []
 
     /// Over the app's one set of services.
     public convenience init(services: AppServices, tokens: DashboardTokenStore) {
@@ -196,7 +200,9 @@ public final class DashboardModel: @unchecked Sendable {
 
     deinit { relock?.cancel() }
 
-    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
+    /// Every view of the dashboard tabs listens. shortcut: a listener is never removed (each holds its view weakly, so a
+    /// gone one does nothing); a list keyed by its view if pushing metric screens ever runs into the thousands.
+    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed.append(body) } }
 
     /// Locked as soon as a stay away is too long: a view may be drawn before the lock has dropped what it held.
     public var state: DashboardState { lock.withLock { isOverdue ? .locked : shown } }
@@ -205,7 +211,7 @@ public final class DashboardModel: @unchecked Sendable {
     /// Unlocked, and the stay away is too long. Called with `lock` held.
     private var isOverdue: Bool { open != nil && policy.isOverdue }
 
-    private func notify() { lock.withLock { changed }() }
+    private func notify() { for body in lock.withLock({ changed }) { body() } }
 
     // MARK: Loading
 
@@ -286,6 +292,7 @@ public final class DashboardModel: @unchecked Sendable {
             shown = .noData
         case .refused:
             kept = [:]
+            details = [:]
             shown = .refused(device: open?.connection.device ?? "")
         case .needsUpdate: shown = .needsUpdate
         case .otherConnection: break   // `refresh` locks
@@ -340,6 +347,7 @@ public final class DashboardModel: @unchecked Sendable {
             guard let read, epoch == began else { return }   // refused, or gone to the background meanwhile
             open = read
             policy.unlock()
+            visit += 1
         }
         await refresh()
     }
@@ -350,6 +358,8 @@ public final class DashboardModel: @unchecked Sendable {
         drop()
         open = nil
         kept = [:]
+        dropDetails()
+        details = [:]
         selected = SelectedDay()
         if !shown.isGettingAccess { shown = .locked }
     }
@@ -360,6 +370,7 @@ public final class DashboardModel: @unchecked Sendable {
         lock.withLock {
             guard !policy.isAway else { return }
             drop()
+            dropDetails()
             policy.enterBackground()
             stay += 1
             relock = Task { [weak self, clock, stay] in
@@ -394,15 +405,15 @@ public final class DashboardModel: @unchecked Sendable {
     /// after which what Today shows must be asked for again; `.inactive` and back changes nothing. Not async, so that a
     /// background that follows at once finds the stay ended.
     public func enterForeground() -> Bool {
-        let (returned, locks): (Bool, Bool) = lock.withLock {
-            guard policy.isAway else { return (false, false) }
+        let returned: Bool = lock.withLock {
+            guard policy.isAway else { return false }
             relock?.cancel()
             relock = nil
-            let locks = policy.enterForeground()
-            if locks { lockNow() }
-            return (true, locks)
+            if policy.enterForeground() { lockNow() }
+            visit += 1
+            return true
         }
-        if locks { notify() }
+        if returned { notify() }   // also when it locked; the detail screens load again on a new visit
         return returned
     }
 
@@ -461,5 +472,117 @@ public final class DashboardModel: @unchecked Sendable {
     public func cancelAccess() {
         lock.withLock { if case .enteringCode = shown { shown = .locked } }
         showAccess()
+    }
+}
+
+// MARK: - The detail screens
+
+/// What a detail screen (Sleep, Trends, a metric) shows for one path.
+public enum DetailState: Equatable, Sendable {
+    public struct Kept: Equatable, Sendable {
+        public let body: DetailBody
+        /// The phone time it came at.
+        public let atMs: UInt64
+    }
+
+    /// The dashboard is not open: Today's lock or access state, which every dashboard tab shows alike.
+    case access(DashboardState)
+    case loading
+    case loaded(Kept)
+    /// The last call failed; `since` is what this session loaded of the path, if anything.
+    case stale(since: Kept?, reached: Bool)
+    case noData, needsUpdate
+}
+
+extension DashboardState {
+    /// The dashboard cannot show anything: it is locked, not set up, or its token was refused.
+    var closesDetails: Bool {
+        switch self {
+        case .loading, .loaded, .stale, .needsUpdate, .noData: return false
+        default: return true
+        }
+    }
+}
+
+extension DashboardModel {
+    /// Counts the unlocks and the returns from the background: a detail screen loads again on each.
+    public var visits: Int { lock.withLock { visit } }
+
+    /// The face of `path`, its times written as the phone's.
+    public func face(_ path: DashboardPath) -> DetailFace { DetailFace(detail(path), time: SyncStrip.phoneTime(nowMs: clock.nowMs())) }
+
+    /// What `path` shows now. Locked as soon as a stay away is too long.
+    public func detail(_ path: DashboardPath) -> DetailState {
+        lock.withLock {
+            if isOverdue { return .access(.locked) }
+            guard open != nil, !shown.closesDetails else { return .access(shown) }
+            return details[path] ?? .loading
+        }
+    }
+
+    /// A detail screen came up, or asks again: Face ID first when the dashboard is locked (nothing when the app is not
+    /// active or the owner is already asked), then each path. Nothing is asked of the server before the unlock.
+    public func show(_ paths: [DashboardPath]) async {
+        if lock.withLock({ open == nil }) {
+            await refresh()   // without the token: finds what is missing, as Today does before it asks
+            await unlock()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for path in paths { group.addTask { await self.load(path) } }
+        }
+    }
+
+    /// Asks the server for `path`, while unlocked and in front. What it showed stays up until the answer is there; a
+    /// call for the same path already under way is joined, not sent again. Not a child of the caller's task, as `refresh`.
+    func load(_ path: DashboardPath) async {
+        let call: Task<DashboardFetch, Never>? = lock.withLock {
+            guard let open, !policy.isAway, !shown.closesDetails else { return nil }
+            if let running = detailCalls[path] { return running }
+            let call = Task { [server] in await server.fetch(path, token: open.token, over: open.connection) }
+            detailCalls[path] = call
+            return call
+        }
+        guard let call else { return }
+        notify()
+        let answer = await call.value
+        let locks: Bool = lock.withLock {
+            guard detailCalls[path] == call else { return false }   // dropped by a lock or a move away, or joined
+            detailCalls[path] = nil
+            guard answer != .otherConnection else {
+                lockNow()
+                return true
+            }
+            record(answer, for: path)
+            return false
+        }
+        if locks { showAccess() } else { notify() }
+    }
+
+    /// Called with `lock` held.
+    private func record(_ answer: DashboardFetch, for path: DashboardPath) {
+        let before: DetailState.Kept?
+        switch details[path] {
+        case .loaded(let kept)?, .stale(since: let kept?, _)?: before = kept
+        default: before = nil
+        }
+        switch answer {
+        case .body(let body):
+            if let parsed = DetailBody.parse(body, for: path) {
+                details[path] = .loaded(DetailState.Kept(body: parsed, atMs: clock.nowMs()))
+            } else {
+                details[path] = .stale(since: before, reached: true)
+            }
+        case .noData: details[path] = .noData
+        case .refused: show(.refused, for: selected.day)   // as Today's own call: everything goes, "Get access"
+        case .needsUpdate: details[path] = .needsUpdate
+        case .otherConnection: break   // `load` locks
+        case .unreachable, .failed: details[path] = .stale(since: before, reached: answer == .failed)
+        }
+    }
+
+    /// Cancels the detail calls in flight, whose requests hold the token, and drops their answers. Called with `lock` held.
+    private func dropDetails() {
+        for call in detailCalls.values { call.cancel() }
+        detailCalls = [:]
     }
 }
