@@ -218,6 +218,24 @@ def _create_missing_indexes(engine: Engine, result: dict) -> None:
             result["errors"].append(f"{name}: {e.__class__.__name__}")
 
 
+# Columns without which every ring upload fails (ring/store.py): the server must not start, and so report itself
+# healthy, while one is missing.
+REQUIRED_COLUMNS = (("ring_device", "clean_before_ms"),)
+
+
+def require_columns(engine: Engine) -> None:
+    """RuntimeError, worded for the operator, when run_migrations could not add one of REQUIRED_COLUMNS."""
+    with engine.connect() as conn:
+        missing = [f"{table}.{column}" for table, column in REQUIRED_COLUMNS
+                   if column not in _existing_columns(conn, _quote(engine, table))]
+    if missing:
+        raise RuntimeError(
+            f"the database update did not finish: {', '.join(missing)} is missing (a \"Could not add column\" line "
+            "above has the reason), and without it no ring upload can be stored, so the server does not start. No data "
+            "was lost, and the phone keeps its records. Check that there is free disk space and that no other program "
+            "is using the database, then restart the server: it tries the update again on every start.")
+
+
 def run_migrations(engine: Optional[Engine] = None) -> dict:
     """
     Brings the database schema up to date. Safe to run on every start, on an empty file and on

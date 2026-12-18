@@ -130,11 +130,52 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertNil(w.today.phaseChanged(to: .inactive))
         XCTAssertNil(w.today.face.page)
         XCTAssertTrue(w.today.face.isLocked)
+        XCTAssertFalse(held(w.model).contains("2026-12"), "a response is still in memory")
         XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
         w.answerToday("2026-12-11")
         await w.today.phaseChanged(to: .active)?.value
         XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [2, 2])
         XCTAssertEqual(w.today.face.page?.day.text, "2026-12-11")
+    }
+
+    /// Audit B1: the stay lasts until the app is active, so the 5 minutes can end while it is inactive: by the time
+    /// `.active` comes, or with the timer that runs on.
+    func testAStayThatEndsWhileInactiveLocks() async throws {
+        for byTheTimer in [false, true] {
+            let w = try await World.shown()
+            let clock = w.app.clock, start = clock.nowMs(), model = w.model
+            w.today.phaseChanged(to: .background)
+            await waitUntil("the timer") { clock.sleeping > 0 }
+            func pass(_ ms: UInt64) { clock.set(byTheTimer ? start + ms : start, monotonic: SteppedClock.reading(start + ms)) }
+            pass(LockPolicy.backgroundLimitMs - 1_000)
+            XCTAssertNil(w.today.phaseChanged(to: .inactive))
+            XCTAssertNotNil(w.today.face.page, "not yet")
+            pass(LockPolicy.backgroundLimitMs + 60_000)
+            if byTheTimer { await waitUntil("the lock") { model.state == .locked } }
+            XCTAssertNil(w.today.face.page)
+            // Away again and back: by then the page is also out of memory (review N4).
+            w.today.phaseChanged(to: .background)
+            XCTAssertNil(w.today.phaseChanged(to: .inactive))
+            XCTAssertFalse(held(model).contains("2026-12"), "a response is still in memory, by the timer: \(byTheTimer)")
+            XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [1, 1], "nothing is asked before the app is active")
+            w.answerToday("2026-12-11")
+            await w.today.phaseChanged(to: .active)?.value
+            XCTAssertEqual([w.tokens.asked, w.transport.requests.count], [2, 2])
+        }
+    }
+
+    /// Away, inactive and away again is one stay.
+    func testInactiveDoesNotStartTheStayAgain() async throws {
+        let w = try await World.shown()
+        let start = w.app.clock.nowMs()
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(start + 200_000)
+        w.today.phaseChanged(to: .inactive)
+        w.today.phaseChanged(to: .background)
+        w.app.clock.set(start + 200_001, monotonic: SteppedClock.reading(start + LockPolicy.backgroundLimitMs))
+        w.answerToday("2026-12-11")
+        await w.today.phaseChanged(to: .active)?.value
+        XCTAssertEqual(w.tokens.asked, 2)
     }
 
     /// The tab comes up while the app is inactive (a notification over it): nothing loads or asks yet.
@@ -172,6 +213,7 @@ final class TodayScreenTests: XCTestCase {
             await waitUntil("the load") { transport.waiting == 1 }
             leave(w.today)
             _ = try w.app.services.credentials.useServer(seed: 10)   // the load then locks: another certificate
+            w.tokens.unreadable = true                               // and does not know that its token is none for it
             transport.release()
             await load?.value
             XCTAssertEqual(w.model.state, .locked)
@@ -308,23 +350,83 @@ final class TodayScreenTests: XCTestCase {
 
     /// Another server's bundle: what came from the old one is dropped at once, not when Today is next shown.
     func testAnImportRefreshesTheDashboard() async throws {
-        for finishes in [true, false] { try await anImportRefreshesTheDashboard(finishes: finishes) }
+        for finishes in [true, false] { _ = try await anImport(finishes: finishes) }
     }
 
-    /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch.
-    private func anImportRefreshesTheDashboard(finishes: Bool) async throws {
+    /// Audit M2: a bundle of the same name with another certificate deletes the old token at once, without the owner,
+    /// also while the dashboard is locked: no import back brings it again. The same certificate keeps it.
+    func testAnImportDeletesTheTokenOfTheBundleLeft() async throws {
+        for unlocked in [true, false] {
+            let app = try await anImport(unlocked: unlocked)
+            XCTAssertEqual(app.tokens.keychain.items, [:], "unlocked \(unlocked)")
+            XCTAssertEqual(app.tokens.asked, unlocked ? 1 : 0)
+            await app.screens.today.dashboard.refresh()
+            XCTAssertEqual(app.screens.today.dashboard.state, .noAccess(device: testDevice))
+        }
+        let same = try await anImport(unlocked: false, seed: 9)
+        XCTAssertEqual(same.tokens.keychain.items.count, 1)
+        await same.screens.today.dashboard.refresh()
+        XCTAssertEqual(same.screens.today.dashboard.state, .locked)
+    }
+
+    /// Review N1: a Keychain that refuses then, or an app that ends before it is asked. Every launch tries again, whether
+    /// or not it has an import to complete.
+    func testALaunchDeletesTheTokenAnImportLeftBehind() async throws {
+        for finishes in [false, true] {
+            let late = try await anImport(finishes: finishes, deletes: false)
+            let refused = "[dashboard] access: an old token could not be looked for or deleted"
+            XCTAssertEqual(late.tokens.keychain.items.count, 1)
+            XCTAssertEqual(late.log.lines.filter { $0 == refused }.count, 1, "\(late.log.lines)")
+            late.screens.launch()
+            XCTAssertEqual(late.tokens.keychain.items.count, 1)
+            XCTAssertEqual(late.log.lines.filter { $0 == refused }.count, 2, "\(late.log.lines)")
+            late.tokens.keychain.failsToDelete = false
+            late.screens.launch()
+            XCTAssertEqual(late.tokens.keychain.items, [:], "finishes \(finishes)")
+        }
+    }
+
+    /// The token of the server in force outlives every launch: also when the Keychain cannot be read then, when the
+    /// credentials cannot, and without a server.
+    func testALaunchKeepsTheTokenInForce() async throws {
+        let app = try await anImport(unlocked: false, seed: 9)
+        let kept = app.tokens.keychain.items
+        XCTAssertEqual(kept.count, 1)
+        app.screens.launch()
+        XCTAssertEqual(app.tokens.keychain.items, kept)
+        app.tokens.keychain.unreadable = true
+        app.screens.launch()
+        app.tokens.keychain.unreadable = false
+        XCTAssertEqual(app.tokens.keychain.items, kept)
+
+        let backend = FailingKeychain()
+        let locked = try UIAppScreensTests.World(backend: backend, dashboardToken: testDashboardToken)
+        locked.screens.launch()
+        XCTAssertEqual(locked.tokens.keychain.items, kept, "no server")
+        _ = try locked.services.credentials.useServer()
+        backend.inner.failWith = .status(-25308)
+        locked.screens.launch()
+        XCTAssertEqual(locked.tokens.keychain.items, kept, "the credentials cannot be read")
+    }
+
+    /// `finishes: false`: the old credentials cannot be deleted, so the import ends at the next launch. `seed`: the
+    /// certificate imported; the one in force before is 9. `deletes: false`: the dashboard's Keychain deletes nothing.
+    private func anImport(finishes: Bool = true, unlocked: Bool = true, seed: UInt8 = 11, deletes: Bool = true) async throws -> UIAppScreensTests.World {
         let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
         let transport = ScriptedTransport()
-        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: 11))
+        let identity = FakeIdentity(certificateDER: madeUpCertificate(notAfter: "270115213000Z", seed: seed))
         let backend = FailingKeychain()
         let app = try UIAppScreensTests.World(holding: holding, backend: backend, transport: transport,
                                               pkcs12: FakePKCS12(passphrase: "correct horse", identity: identity), dashboardToken: testDashboardToken)
         _ = try app.services.credentials.useServer()
-        transport.then(json(200, dashboardPage("2026-12-10")))
-        await app.screens.today.dashboard.unlock()
-        XCTAssertNotNil(app.screens.today.face.page)
+        app.tokens.keychain.failsToDelete = !deletes
+        if unlocked {
+            transport.then(json(200, dashboardPage("2026-12-10")))
+            await app.screens.today.dashboard.unlock()
+            XCTAssertNotNil(app.screens.today.face.page)
+        }
         app.screens.today.disappeared()
 
         let received = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-received-" + UUID().uuidString.lowercased() + ".ouraring")
@@ -337,7 +439,8 @@ final class TodayScreenTests: XCTestCase {
         // Refused first: nothing changed, and the page stays.
         let refused = Task { await app.screens.server.importBundle(passphrase: "wrong") }
         await refused.value
-        XCTAssertNotNil(app.screens.today.face.page)
+        XCTAssertEqual(app.screens.today.face.page != nil, unlocked)
+        XCTAssertEqual(app.tokens.keychain.items.count, 1)
         let decided = Flag()
         backend.failWhen = { operation, service, account in
             if operation == "update", service == "server-config", account == "pending" { decided.set() }
@@ -352,6 +455,8 @@ final class TodayScreenTests: XCTestCase {
         XCTAssertEqual(message.contains("The import finishes when the app next starts"), !finishes)
         XCTAssertNil(app.screens.today.face.page)
         XCTAssertFalse(transport.requests.dropFirst().contains { $0.url.path == DashboardClient.todayPath }, "the old token went nowhere")
+        backend.failWhen = nil
+        return app
     }
 
     func testWhereTheTapsLead() {

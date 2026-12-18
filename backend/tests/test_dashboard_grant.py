@@ -268,6 +268,27 @@ def test_either_revoke_withdraws_an_open_grant(phone, capsys, name, had_token):
     assert all(revoked for _, scope, revoked in _entries() if scope == "dashboard")
 
 
+def test_revoke_names_a_dashboard_token_made_just_before_its_lock(
+    phone, capsys, monkeypatch
+):
+    """The phone uses its code after the command has started and before the command's write has the lock."""
+    _, client = phone
+    code, made = _grant(), []
+    real = devices._mutate
+
+    def mutate(fn, *args, **kwargs):
+        if not made:
+            made.append(None)  # the phone's own write comes through here too
+            made[0] = _ask(client, code).json()["token"]
+        return real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(devices, "_mutate", mutate)
+    assert cli.main(["ring", "revoke-device", "phone"]) == 0
+    out = capsys.readouterr().out
+    assert "Its dashboard token phone-dash is revoked too." in out
+    assert devices.verify_dashboard(made[0], CERT) is None
+
+
 def test_revoking_a_revoked_dashboard_again_withdraws_a_new_grant(phone):
     """The grant is then the only thing that changes in the file, so it alone must cause the write."""
     device_id, client = phone

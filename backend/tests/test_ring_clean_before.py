@@ -5,12 +5,17 @@ PKG-7a's server part, rule CLEAN: `ring_device.clean_before_ms`, what may set it
 Every time, counter and record is invented.
 """
 
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import text as sql
 
+from backend.src import cli, database
 from backend.src.migrations import run_migrations
 from backend.src.models import Base
 from backend.src.ring import layouts, store, wire
@@ -103,6 +108,63 @@ def test_the_migration_adds_the_column_once_and_keeps_the_rows(tmp_path):
         assert conn.execute(row).fetchall() == [(SERIAL, 1, 2, CLEAN)]
     finally:
         conn.close()
+        engine.dispose()
+
+
+def update_script_pattern():
+    """The grep of deploy/update.sh over the journal: a line that matches makes it roll back."""
+    script = Path(__file__).resolve().parents[2] / "deploy" / "update.sh"
+    (pattern,) = re.findall(r"\| grep -E '([^']+)' \| head", script.read_text())
+    return re.compile(pattern)
+
+
+def test_the_server_does_not_start_without_the_column_and_starts_once_it_is_added(
+    app, tmp_path, monkeypatch, caplog
+):
+    path = tmp_path / "old.db"
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(sql("ALTER TABLE ring_device DROP COLUMN clean_before_ms"))
+        conn.execute(
+            sql("INSERT INTO ring_device (serial, created_at_ms) VALUES ('X', 1)")
+        )
+    engine.dispose()
+    denying = [True]
+
+    @event.listens_for(engine, "connect")
+    def refuse_the_alter(connection, _record):
+        def authorizer(action, _database, table, *_rest):
+            refused = action == sqlite3.SQLITE_ALTER_TABLE and table == "ring_device"
+            return sqlite3.SQLITE_DENY if refused and denying else sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorizer)
+
+    def state():
+        with engine.connect() as conn:
+            names = [c["name"] for c in inspect(conn).get_columns("ring_device")]
+            kept = conn.execute(sql("SELECT serial FROM ring_device")).scalars().all()
+        return "clean_before_ms" in names, kept
+
+    monkeypatch.setattr(database, "engine", engine)
+    try:
+        # As uvicorn starts it: the lifespan ends before any request is answered.
+        with pytest.raises(RuntimeError, match="ring_device.clean_before_ms") as failed:
+            with TestClient(app) as client:
+                client.get("/api/health")
+        for advice in ("no ring upload can be stored", "free disk space", "restart"):
+            assert advice in str(failed.value)
+        assert state() == (False, ["X"])
+        logged = [r.getMessage() for r in caplog.records]
+        alter = "Could not add column ring_device.clean_before_ms: DatabaseError"
+        assert alter in logged and update_script_pattern().search(alter)
+        assert any("Failed to initialize database" in m for m in logged)
+
+        denying.clear()
+        with TestClient(app) as client:
+            assert client.get("/api/health").status_code == 200
+        assert state() == (True, ["X"])
+    finally:
         engine.dispose()
 
 
@@ -415,6 +477,39 @@ def test_set_clean_before_works_the_time_out_from_the_first_upload(
     assert f"now set to {BOUND} (2027-01-06 10:01:39 UTC)" in r.out
     assert assumption in r.out and "Nothing was written" not in r.out
     assert one(others) == kept
+
+
+@pytest.mark.parametrize("write", [(), NOTE, WRITE], ids=["print", "noted", "write"])
+def test_only_write_holds_the_database_against_other_writers(
+    env, capsys, monkeypatch, write
+):
+    """An upload's transaction, at the moment the command works the bound out."""
+    first_upload()
+    other = sqlite3.connect(database.DB_PATH, timeout=0, isolation_level=None)
+    real, outcome = cli._clean_before_bound, []
+
+    def bound(conn, ring_id):
+        assert conn.in_transaction  # the preview reads one state of the database too
+        found = real(conn, ring_id)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE ring_device SET created_at_ms = created_at_ms")
+            outcome.append("written")
+        except sqlite3.OperationalError as e:
+            outcome.append(str(e))
+        return found
+
+    monkeypatch.setattr(cli, "_clean_before_bound", bound)
+    try:
+        assert set_clean(capsys, monkeypatch, *write).code == 0
+        if write == WRITE:
+            assert outcome == ["database is locked"] and stored() == BOUND
+        else:
+            assert outcome == ["written"]
+            other.execute("COMMIT")
+            assert stored() is None
+    finally:
+        other.close()
 
 
 def test_at_ms_sets_an_earlier_time_and_the_bound_itself_but_nothing_later(

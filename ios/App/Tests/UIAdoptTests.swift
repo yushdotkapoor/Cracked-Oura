@@ -76,12 +76,12 @@ final class UIAdoptStatusTests: XCTestCase {
         // PKG-7's migration: the clean time, 10 min earlier, with the phone's clocks at the answer.
         XCTAssertEqual(try store.read().rings[serial]?.cleanBeforeMs, Self.now - 602_000)
         XCTAssertEqual(try store.read().rings[serial]?.cleanFrame,
-                       PhoneReading(wallMs: Self.now, mono: MonoReading(bootId: "stepped", ms: Self.now)))
-        XCTAssertEqual(log.lines, ["[background] clocks: wall \(Self.now) ms, monotonic \(Self.now) ms, boot step"])
+                       PhoneReading(wallMs: Self.now, mono: MonoReading(ms: Self.now)))
+        XCTAssertEqual(log.lines, ["[background] clocks: wall \(Self.now) ms, monotonic \(Self.now) ms, no boot id"])
     }
 
     /// Device check A3's line: each refresh logs the wall clock and the monotonic clock, each as itself, also when the
-    /// server does not answer; or that the phone gives no monotonic reading.
+    /// server does not answer; or that the monotonic clock is the missing part.
     func testTheStatusRefreshLogsBothClocks() async throws {
         struct Clock: RingClock {
             let mono: MonoReading?
@@ -94,11 +94,11 @@ final class UIAdoptStatusTests: XCTestCase {
         let files = try DarwinFileStore(root: root + "/Ring")
         let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
         let log = RecordingLog()
-        for mono in [MonoReading(bootId: "0A1B2C3D-0000", ms: 259_200_000), nil] {
+        for mono in [MonoReading(ms: 259_200_000), nil] {
             await StatusModel(state: store, files: files, clock: Clock(mono: mono), log: log, server: { .unreachable }, wake: {}).refresh()
         }
-        XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, boot 0A1B",
-                                   "[background] clocks: no monotonic reading"])
+        XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, no boot id",
+                                   "[background] clocks: wall 1800000000000 ms, no monotonic clock"])
     }
 }
 
@@ -361,7 +361,7 @@ final class UIAdoptLinkTests: XCTestCase {
         try w.services.state.update { $0.wizard?.scan = true }
         XCTAssertEqual(first?.reusable(), false, "a flow on the entry's identifier once scan is set")
         let cancels = w.driver.cancels
-        w.services.links.arm(serial: serial, peripheralId: Self.i1)   // the background's pending connect
+        w.services.links.arm(serial: serial, peripheralId: Self.i1, afterMs: 0)   // the background's pending connect
         XCTAssertEqual(w.services.links.pending, [serial])
         first = nil   // Start replaces the model's flow
         let second = AppScreens.flow(serial: serial, services: w.services, owner: SilentOwner())
@@ -461,7 +461,7 @@ final class UIAdoptScreensTests: XCTestCase {
         XCTAssertEqual(model.page.text, PairingFlow.takeOverIdentifierText + " " + PairingFlow.noForgetText)
         XCTAssertEqual(try w.services.state.read().wizard?.scan, true)
 
-        w.services.links.arm(serial: serial, peripheralId: Self.i1)   // a background connect, pending
+        w.services.links.arm(serial: serial, peripheralId: Self.i1, afterMs: 0)   // a background connect, pending
         await waitUntil("the arm's connect starts") { w.driver.starts.count == 2 }   // arm's connect runs in its Task
         let retry = Task { await model.perform(try! XCTUnwrap(model.page.button(.retry))) }
         await drive(w, "RA4 scans") { w.driver.starts.count == 3 }

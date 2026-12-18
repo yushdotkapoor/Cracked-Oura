@@ -98,7 +98,7 @@ enum Pkg7Model {
     static func cr4(_ ring: RingState, _ startMs: UInt64, _ startMono: MonoReading?) -> Bool {
         var r = ring
         r.resetReadDone = "pre-check"
-        let at = MonoReading(bootId: "pre-check", ms: 0)
+        let at = MonoReading(run: "pre-check", ms: 0)
         return DrainEngine.resetSafe(ring: r, end: .caughtUp, sessionStartMs: startMs, sessionStartMono: startMono,
                                      read: .init(fromMs: 0, id: "pre-check"), serial: "pre-check",
                                      token: .init(id: "pre-check", serial: "pre-check", mono: at), nowMono: at)

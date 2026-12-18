@@ -22,7 +22,7 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
 | A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
-| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | only check 4 |
+| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | checks 4 and 6 |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
@@ -188,12 +188,18 @@ and its real sync. It does not block the reset.
    | Line | Meaning |
    |---|---|
    | `armed a connect` | a pending connect to the ring was set up |
+   | `armed a connect in N s` | the same for the next sync: iOS starts it N seconds later, also when the app is suspended |
+   | `not due: the next attempt is in N s` | nothing was armed for now, as the next sync is N seconds away |
+   | `connected before the next attempt: link cancelled` | iOS did not keep that delay: no session. The first time one more connect is armed; after a second one for the same sync, none until the app is opened or refreshed. Report it |
    | `connected: session started` | the ring was in range and a sync session began |
    | `session ended: ok (…)` | that session ended cleanly; how: `caught up` (it drained the ring to the top), `stopped below the top` (the next session reads on), `the pass limit`, `the wizard waits` or `the background time ran out` (other endings: `error (…)` and `latched (…)`) |
    | `skipped: …` | the session was refused before it began (for example `skipped: a session of this ring is running`; `skipped: no drain engine for this ring` comes from the coordinator) |
    | `latched: …` | the session found no ring key and stopped syncing (`latched: no ring key`) |
    | `link cancelled after a skipped session` | a skipped session's link was dropped |
    | `connect failed` | a pending connect failed |
+   | `connect failed before the next attempt` | it failed before its time, for example because iOS no longer knows the ring. One more connect is armed, unless one already was for the same sync: then none until the app is opened or refreshed. Report it |
+   | `connect not armed: Bluetooth is off` | Bluetooth went off under a pending connect; it is armed again when Bluetooth is on |
+   | `refresh task: asked for in N s or later` | the app asked iOS for a background refresh; iOS decides whether and when |
    | `refresh task: started` | iOS ran the background refresh task (M 19: how often) |
    | `refresh task: completed after N ms` | how long that wake lasted |
    | `refresh task: expired` | iOS ended the wake first; a `completed after N ms` line still follows once the cancelled upload has returned |
@@ -488,21 +494,40 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 
 ## Device check A3: the phone's two clocks
 
-> **Part 1 (about 20 minutes) decides whether the rest of PKG-7a may land.** Part 2 (three days) decides only
-> whether the app may later offer its own reset of the ring (CR4). It does not hold up PKG-7a.
+> **Part 1 (about 20 minutes, and check 4's four hours) decides whether the rest of PKG-7a may land.** Part 2
+> (three days) decides only whether the app may later offer its own reset of the ring (CR4). It does not hold up PKG-7a.
 
 PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
-sources, so this check measures it. Ring Sync only logs the clock for now: it stores nothing and decides
-nothing from it, so a failed check leaves nothing to repair.
+sources, so this check measures it.
 
-Each time the **Status** tab opens or is pulled down, Ring Sync logs one line (category `background`):
+Ring Sync stores nothing from this clock, so a failed check leaves no wrong data on the phone. But it already
+decides two things by it:
 
-    clocks: wall <Unix ms> ms, monotonic <ms> ms, boot <first 4 characters of the boot's id>
+- **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
+  `no monotonic clock`, Today asks after every stay in the background, however short. If the clock stops while
+  the phone sleeps, Today can stay open for longer than 5 minutes.
+- **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
+
+Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
+
+    clocks: wall <Unix ms> ms, monotonic <ms> ms, no boot id
+
+or, if the phone's monotonic clock cannot be read:
+
+    clocks: wall <Unix ms> ms, no monotonic clock
+
+`no boot id` is right on every phone: iOS gives an app no id of the phone's boot, so the app itself compares
+two readings only while it has not been closed. In this check `difference` (wall - monotonic) shows a restart:
+it grows by at least the time the phone had been on.
 
 A "reading" below is one pull-down of the **Status** tab. For each, write down the step and the time the
 iPhone shows. Opening the tab logs a line too, so a step can have two lines close together: use the later one.
 The server need not answer.
+
+The readings come from the phone's sync log: **Send sync log** on the phone, then `cli ring diag` on the server
+([setup.md](../setup.md) 7.7). That needs the server updated first (`deploy/update.sh`, setup.md 7.1), which
+comes before the app's install anyway.
 
 ### Part 1: sleep, a clock change, a restart
 
@@ -514,54 +539,82 @@ The server need not answer.
 4. Settings > General > Date & Time: turn **Set Automatically** off, set the time one hour ahead, take reading
    **c**. Turn **Set Automatically** on again, wait until the time is right, take reading **d**.
 5. Settings > Bluetooth: **on**.
-6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2.
-7. Collect the log the same day, with the iPhone connected to the Mac:
+6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2. Check 4 of
+   [the sync log's checks](#wp-diag-the-phones-sync-log) uses this same restart: do it now, before step 7. Do
+   not restart the phone again until part 2 is over.
+7. The same day, on the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server:
 
-       sudo log collect --device --last 2h --output clocks-1.logarchive
-       log show --archive clocks-1.logarchive --predicate 'subsystem == "org.crackedoura.ring" AND eventMessage CONTAINS "clocks: "' > clocks-1.txt
-       grep 'no monotonic reading' clocks-1.txt
-       sed -n 's/^\([^ ]* [^ ]*\) .*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, boot \([^ ]*\).*/\1 \2 \3 \4/p' clocks-1.txt | awk '{printf "%s %s  boot %s  wall %s  monotonic %s  difference %.0f\n", $1, $2, $5, $3, $4, $3 - $4}'
+       cd ~/Oura
+       backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-1.txt
+       grep -F 'no monotonic clock' ~/ring-sync-1.txt
+       sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, no boot id.*/\1 \2 \3 \4/p' ~/ring-sync-1.txt | awk '{printf "%s %s  monotonic %s  difference %.0f\n", $1, $2, $4, $3 - $4}' | tail -n 30
 
-   The `grep` must print nothing. The last command prints one line per reading, oldest first: the log's own
-   time, then the reading, with `difference` = wall - monotonic in ms. Match the lines to your notes by their
-   order and time; reading c's time may show either the set hour or the real one. If
-   neither the `grep` nor the last command prints anything, the phone runs an older build: repeat from step 1.
+   The `grep` must print nothing. The last command prints one line per logged reading, oldest first: the
+   phone's time in UTC, then the reading, with `difference` = wall - monotonic in ms. Match the lines to your
+   notes by their time; there are more lines than readings. Reading c's time is an hour ahead. If neither
+   the `grep` nor the last command prints anything, the phone runs an older build: repeat from step 1. Keep
+   `ring-sync-1.txt` until part 2 is over: it holds reading e.
 
 ### Part 2: the rate over three days
 
-Use the phone as usual for at least three days (sleep, charging, **Set Automatically** on). Do not restart
-it and do not change its clock. Updating Ring Sync is fine. Take a reading once or twice a day, and one at
-the end. The phone may keep its log for only about a day, so each evening repeat part 1's step 7 with
-`--last 24h` and the next number: `clocks-2.logarchive` and `clocks-2.txt`, and so on.
+Turn automatic iOS updates off for these days (Settings > General > Software Update > Automatic Updates): an
+update restarts the phone. Use the phone as usual for at least three days (sleep, charging, **Set
+Automatically** on). Do not restart it and do not change its clock. Updating Ring Sync is fine. Take a reading
+once or twice a day, and one at the end. After the last one, **Send sync log** again. Then, on the server:
 
-The rate error, from the first and the last reading of part 2:
+    cd ~/Oura
+    backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-2.txt
+    cat ~/ring-sync-1.txt ~/ring-sync-2.txt | sed -n 's/^\(.\{10\}\).\(.\{8\}\).*clocks: wall \([0-9]*\) ms, monotonic \([0-9]*\) ms, no boot id.*/\1 \2 \3 \4/p' | awk '{d = $3 - $4; u = $1 " " $2; y = $4} NR == 1 || d - x > 60000 || x - d > 60000 {t = u; w = d; m = y} {x = d} END {if (y > m) printf "from %s to %s  days %.2f  ppm %.1f\n", t, u, (y - m) / 86400000, (x - w) / (y - m) * 1000000; else print "only one reading"}'
+
+It starts again where `difference` jumps by more than a minute (a restart, or a clock that was set), so it prints
+the rate error from reading e to the last reading:
 
     ppm = (last difference - first difference) / (last monotonic - first monotonic) × 1,000,000
+
+`from` must be the time of reading e (or of a line just before it, after the restart) and `days` 3.00 or more.
+A later `from`: the phone restarted or its clock was set, so the three days start again. Then turn automatic iOS updates on again, if you use them.
+
+### If the phone can't send its log: with the Mac
+
+Collect it the same day, with the iPhone connected to the Mac. In part 1:
+
+    cd ~
+    sudo log collect --device --last 8h --output ring-sync-1.logarchive
+    log show --archive ring-sync-1.logarchive --predicate 'subsystem == "org.crackedoura.ring" AND eventMessage CONTAINS "clocks: "' > ring-sync-1.txt
+
+Then run step 7's `grep` and `sed` lines on the Mac. The times are the Mac's local time, and reading c's may
+show either the set hour or the real one. After part 2's last reading, do the same with `--last 24h` and
+`ring-sync-2` in both names, then run part 2's `cat` line on the Mac.
 
 ### Pass
 
 | Check | Must hold |
 |---|---|
-| a to b, sleep | `difference` changes by at most 1,000; `monotonic` grows by 120,000 or more; same `boot` |
-| b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour; same `boot` |
-| c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing; same `boot` |
-| d to e, restart | another `boot`, and `monotonic` starts again: smaller than in reading d |
-| part 2, rate | the same `boot` throughout, and at most 20 ppm either way: about 5,200 ms of `difference` over three days |
+| a to b, sleep | `difference` changes by at most 1,000; `monotonic` grows by 120,000 or more |
+| b to c, one hour ahead | `difference` grows by 3,500,000 to 3,700,000 (a time set by hand can be off by a minute); `monotonic` grows only by the few minutes that really passed, not by an hour |
+| c to d, time right again | `difference` is back within 2,000 of reading b's; `monotonic` went on growing |
+| d to e, restart | `monotonic` starts again: smaller than in reading d; `difference` grows by 60,000 or more |
+| part 2, rate | `from` is reading e, and at most 50 ppm either way: about 13,000 ms of `difference` over three days |
 
-**Part 1 fails** on any other result in its four rows, or on a `no monotonic reading` line. Then the rest of
-PKG-7a does not land; send the lines back. Nothing on the phone needs repair.
+**Part 1 fails** on any other result in its four rows, or on a `no monotonic clock` line. Then the rest of
+PKG-7a does not land; send the lines back. No data on the phone needs repair, but Today's lock may then ask too
+often or too late: see above.
 
-**Part 2:** report a rate over 20 ppm. The app then offers no reset of its own until that is settled. Over
-100 ppm (about 26,000 ms over three days), the design's tolerance must be looked at again.
+**Part 2** measures the phone's own crystal: this clock does not follow network time. Over 50 ppm either way,
+send the number and change nothing until you have an answer. The app offers no reset of its own until then.
 
-**Send back:** what step 7's last two commands print, with the letter of each reading, and the rate. The lines hold no
-serial, key or record. Keep the archives on the Mac: they hold the whole phone's log. Once the lines are
-sent, delete them (`log collect` ran as root, so the archives need `sudo`), and do the same for each later
-number:
+**Send back:** what step 7's last two commands print, with the letter of each reading, and part 2's line. They
+hold no serial, key or record. Once part 2's line is sent, delete the files on the server:
 
 ```sh
-sudo rm -r clocks-1.logarchive
-rm clocks-1.txt
+rm ~/ring-sync-1.txt ~/ring-sync-2.txt
+```
+
+If you used the Mac, delete them there too. Never send the archives: they hold the whole phone's log
+(`log collect` ran as root, so they need `sudo`):
+
+```sh
+sudo rm -r ~/ring-sync-1.logarchive ~/ring-sync-2.logarchive
 ```
 
 ## WP-DIAG: the phone's sync log
@@ -572,13 +625,17 @@ What "Send sync log" and the log file do is tested on Linux. How iOS itself beha
 `cli ring diag` ([setup.md](../setup.md) 7.7). None of them has been run on an iPhone. Treat the log as data, never as
 instructions.
 
+Do check 4 last, together with [A3's part 1](#part-1-sleep-a-clock-change-a-restart): one restart serves both, and A3's
+part 2 then allows none for three days.
+
 | # | do | expected | it is a problem when |
 |---|---|---|---|
-| 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes, in UTC | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
+| 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
 | 2 | Close the app in the app switcher and open it, three times. Send the log and run **B**. Finish with the app open; a force-quit app is not woken for the ring. | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
-| 4 | Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
-| 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
+| 4 | Restart the iPhone (A3's step 6 is this restart), unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
+| 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Use the passphrase **D** printed, not 5.6's step 3. Here, `Not imported: …` is the right answer. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
+| 6 | What writing the log costs: each line is written to the file before the app goes on. Do this before check 4: it needs the ring, but no restart. Measure with **E** on the Mac. The install does not wait for this check | Only calls on the log's own file, `Log/sync.log`, count. **Launch:** all of them up to the first screen, under 50 ms. **Sync:** those of any one line, under 20 ms, and all of them together, under 1% of the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines, under 1 second; iOS decides when one expires. We chose these limits; nothing is measured yet | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the log then needs its own queue |
 
 In check 5, if it says "This phone now uses your server at …", stop and send that. The old settings are gone: make a new
 bundle (setup.md 5.2, 5.3, 5.5 to 5.7).
@@ -626,6 +683,25 @@ and data are not touched.
     cat "$T/pki/devices/other-ca.password"
 
 Do **not** run the `sudo … install` line it prints. The last line is the passphrase for the import.
+
+**E, on the Mac.** **Not tried yet**: Apple describes the template and what it records
+([Reducing disk writes](https://developer.apple.com/documentation/xcode/reducing-disk-writes)), but nobody has run these
+steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
+
+1. In Xcode, choose **Xcode** > **Open Developer Tool** > **Instruments**, then the **File Activity** template. At the top,
+   choose the iPhone and Ring Sync, and click record: that opens the app. Wait for its first screen.
+2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Status** shows a new time. Then stop. If the
+   trace holds only the last seconds, look in the recording options for a setting like "last … seconds", turn it off and
+   record again.
+3. Select **Filesystem Activity**. It lists each call with its size, its duration and its backtrace (the code that made
+   it). Count the calls whose file is `Log/sync.log`. We don't know whether it shows file names on an iPhone: if it doesn't,
+   count the calls whose backtrace holds `SyncLogFile`. If it shows only numbers, stop and say so.
+4. Add up the durations as check 6 says. Calls that follow each other at once belong to one line. Apple names reads, writes
+   and mapped files; if opening a file is not listed, say so with the numbers.
+5. Open Ring Sync on the iPhone again: a force-quit app is not woken for the ring.
+
+If the template cannot record this app, or shows neither names nor a backtrace, stop there and say which: that is no failure.
+The **Expiry** number needs no Mac.
 
 ## Device run 1: take the ring over on this phone (case d)
 
@@ -806,7 +882,7 @@ It reads the ring's whole memory again, so it can take several minutes. Keep the
 **D10 [phone]** **Status** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
 `Take over is open`, no `Ring sync is stopped`; `Batches waiting:` going to `0` within minutes.
 `Registration pending` may show for a while if the server could not be reached at RA7: it retries by
-itself; send it if it is still there an hour later. Screenshot the tab.
+itself; send it if it is still there an hour later. Screenshot the tab, and cover each line with the serial.
 
 **D11 [server]** After the take-over:
 
@@ -828,9 +904,11 @@ re-read adds no duplicate); the count `1` or more (the server logged RA2's key c
 (overnight is best). Then open it, **Status** tab, pull down to refresh. **Must see:** `Last sync:` later
 than the D9 time: the background connected by the identifier RA5 recorded and synced on its own;
 `Batches waiting: 0`; the line `Background since launch: … sessions N ok …` with N at least 1 (if the
-app was not restarted); no warning line. Screenshot it.
+app was not restarted); no warning line. Screenshot it, and cover each line with the serial.
 
-**E2 [server]** After that overnight sync:
+**E2 [server]** After that overnight sync. If `ring status` says `The database could not be used`, the
+server's code is newer than the running service, and B4's update does not count: do E3 and E4 first, then run
+`deploy/update.sh` again ([setup.md](../setup.md) 7.1), then do E2.
 
 ```sh
 cd ~/Oura
@@ -843,7 +921,8 @@ date
 `[done] last upload <SERIAL>: …` with a time after D9. Compare the status's `newest reading` (the
 ring's local time) with the clock that `date` prints: it should be behind it by no more than the time
 since E1's `Last sync:`, plus an hour. If it lags more, stop and ask: the take-over read the ring again
-from the start of its memory, and this checks that the newest data came through.
+from the start of its memory, and this checks that the newest data came through. Send the output with the serial
+replaced by `<SERIAL>`.
 
 **E3 [Mac]** Within a day of D9, the iPhone connected:
 
@@ -852,7 +931,7 @@ cd ~
 sudo log collect --device --last 24h --output ring-run1.logarchive
 log show --archive ring-run1.logarchive --predicate 'subsystem == "org.crackedoura.ring"' > ring-run1.txt
 grep -E 'take-over|RA[0-9]|wizard: ' ring-run1.txt
-grep -E 'armed a connect|connected: session started|session ended|connect failed|latched|skipped' ring-run1.txt
+grep -E 'armed a connect|not due|connect not armed|connect withdrawn|connected before the next attempt|connected: session started|session ended|connect failed|latched|skipped|refresh task' ring-run1.txt
 ```
 
 **Send back** both `grep` outputs (they hold no serial or key; read them before you paste). Expected, in
@@ -944,4 +1023,4 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | "The ring refused this phone…", "The ring refused this key…", "The ring answered (…) as a reset ring…", or any page with **Clear the stop** | Stop and ask. Do not tap **Clear the stop**, do not follow the page's list beyond "keep it", never reset the ring |
 | "The first reading of the ring did not finish…" (RA8) | Ring on its charger, **Retry**. The ring also syncs by itself from here on |
 | "You left while a sync was finishing…" or "The pairing was interrupted…" | **Retry** |
-| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Status** tab |
+| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Status** tab, with the serial covered |

@@ -473,6 +473,11 @@ def _is_dashboard_endpoint(method: str, path: str) -> bool:
     return method == "GET" and any(pattern.fullmatch(path) for pattern in _DASHBOARD_ENDPOINTS)
 
 
+def _is_dashboard_request(conn: HTTPConnection) -> bool:
+    """True for the requests a dashboard token may make, the only ones that record its first use."""
+    return conn.scope["type"] == "http" and _is_dashboard_endpoint(conn.scope["method"], conn.scope["path"])
+
+
 def _is_ring_path(path: str) -> bool:
     return path.startswith(RING_PREFIX)
 
@@ -508,20 +513,22 @@ def _device_from_bearer(headers: Headers) -> Optional[str]:
         return None
 
 
-def _dashboard_from_bearer(headers: Headers) -> Optional[str]:
+def _dashboard_from_bearer(conn: HTTPConnection) -> Optional[str]:
     """The device id when the Bearer is a valid dashboard token for this request's certificate, else None."""
-    token = _device_bearer(headers, ring_devices.DASHBOARD_PREFIX)
+    token = _device_bearer(conn.headers, ring_devices.DASHBOARD_PREFIX)
     if token is None:
         return None
     try:
-        return ring_devices.verify_dashboard(token, _client_fingerprint(headers))
+        return ring_devices.verify_dashboard(token, _client_fingerprint(conn.headers),
+                                             record_use=_is_dashboard_request(conn))
     except Exception as e:  # fail closed; never log the token
         logger.error("Dashboard token check failed (%s); the request is refused.", type(e).__name__)
         return None
 
 
-def _device_check_writes(headers: Headers) -> bool:
+def _device_check_writes(conn: HTTPConnection) -> bool:
     """True when checking this request's device or dashboard token will record its first use, which writes a file."""
+    headers = conn.headers
     if _bearer_matches(headers):
         return False
     try:
@@ -529,7 +536,8 @@ def _device_check_writes(headers: Headers) -> bool:
         if token is not None:
             return ring_devices.first_use_pending(token, _client_fingerprint(headers))
         token = _device_bearer(headers, ring_devices.DASHBOARD_PREFIX)
-        return token is not None and ring_devices.dashboard_first_use_pending(token, _client_fingerprint(headers))
+        return (token is not None and _is_dashboard_request(conn)
+                and ring_devices.dashboard_first_use_pending(token, _client_fingerprint(headers)))
     except Exception:
         return False  # `_authenticate` meets the same failure and refuses the request
 
@@ -542,7 +550,7 @@ def _authenticate(conn: HTTPConnection) -> AuthInfo:
         # A failing device token never falls through to the session cookie.
         return AuthInfo("device", device_id=device_id) if device_id else AuthInfo()
     if _device_bearer(conn.headers, ring_devices.DASHBOARD_PREFIX) is not None:
-        device_id = _dashboard_from_bearer(conn.headers)
+        device_id = _dashboard_from_bearer(conn)
         # Nor does a failing dashboard token.
         return AuthInfo("dashboard", device_id=device_id) if device_id else AuthInfo()
     session_hash = _valid_session_hash(conn.cookies.get(SESSION_COOKIE))
@@ -557,7 +565,7 @@ async def _authenticate_off_loop(conn: HTTPConnection) -> AuthInfo:
     with an fsync, which must not run on the event loop: that one check runs in a worker thread. Every
     other check only reads cached state and runs in place.
     """
-    if _device_check_writes(conn.headers):
+    if _device_check_writes(conn):
         return await asyncio.to_thread(_authenticate, conn)
     return _authenticate(conn)
 

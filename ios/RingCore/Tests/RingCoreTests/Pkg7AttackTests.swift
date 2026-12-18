@@ -336,7 +336,7 @@ final class Pkg7AttackTests: XCTestCase {
     func testAdoptCleanBefore() {
         var r = newRingState(lastEvidenceMs: 0)
         r.clockEpoch = ClockEpoch(epochMs: 1, atMs: 2)
-        let server: UInt64 = 1_800_000_000_000, mono = MonoReading(bootId: "b", ms: 9)
+        let server: UInt64 = 1_800_000_000_000, mono = MonoReading(run: "b", ms: 9)
         XCTAssertFalse(DrainEngine.adoptCleanBefore(&r, serverValueMs: server - day, serverNowMs: server, phoneNowMs: server, mono: nil))
         XCTAssertNotNil(r.clockEpoch)
         XCTAssertTrue(DrainEngine.adoptCleanBefore(&r, serverValueMs: server - day, serverNowMs: server, phoneNowMs: server, mono: mono))
@@ -691,7 +691,7 @@ final class Pkg7AttackTests: XCTestCase {
             return r
         }
         // z7f (J1, fix 2): the token its FINAL handed back, and a judgement at that FINAL's monotonic reading.
-        let tok = DrainEngine.ResetReadToken(id: "t6", serial: "T6", mono: MonoReading(bootId: "b1", ms: 1_000)), atFinal = tok.mono
+        let tok = DrainEngine.ResetReadToken(id: "t6", serial: "T6", mono: MonoReading(run: "b1", ms: 1_000)), atFinal = tok.mono
         func ok(_ r: RingState, start: UInt64? = nil) -> Bool {
             DrainEngine.resetSafe(ring: r, end: .caughtUp, sessionStartMs: start ?? r.clockEpoch!.atMs, read: .init(fromMs: 0, id: "t6"),
                                   serial: "T6", token: tok, nowMono: atFinal)
@@ -727,14 +727,14 @@ final class Pkg7AttackTests: XCTestCase {
             DrainEngine.resetSafe(ring: r, end: .caughtUp, sessionStartMs: clean, sessionStartMono: start, read: .init(fromMs: 0, id: "t6"),
                                   serial: "T6", token: tok, nowMono: atFinal)
         }
-        XCTAssertTrue(okMono(monoRing(MonoReading(bootId: "b1", ms: 500)), MonoReading(bootId: "b1", ms: 400)))
-        XCTAssertFalse(okMono(monoRing(MonoReading(bootId: "b1", ms: 500)), MonoReading(bootId: "b1", ms: 600)))
-        XCTAssertFalse(okMono(monoRing(MonoReading(bootId: "b1", ms: 500)), MonoReading(bootId: "b1", ms: 500)))
-        XCTAssertFalse(okMono(monoRing(MonoReading(bootId: "b0", ms: 500)), MonoReading(bootId: "b1", ms: 400)))
-        XCTAssertFalse(okMono(monoRing(nil), MonoReading(bootId: "b1", ms: 400)))
+        XCTAssertTrue(okMono(monoRing(MonoReading(run: "b1", ms: 500)), MonoReading(run: "b1", ms: 400)))
+        XCTAssertFalse(okMono(monoRing(MonoReading(run: "b1", ms: 500)), MonoReading(run: "b1", ms: 600)))
+        XCTAssertFalse(okMono(monoRing(MonoReading(run: "b1", ms: 500)), MonoReading(run: "b1", ms: 500)))
+        XCTAssertFalse(okMono(monoRing(MonoReading(run: "b0", ms: 500)), MonoReading(run: "b1", ms: 400)))
+        XCTAssertFalse(okMono(monoRing(nil), MonoReading(run: "b1", ms: 400)))
         XCTAssertTrue(okMono(monoRing(nil), nil))   // no monotonic clock: the time term alone
         // z7 (G5): a reading at PREP but none at the session's start (a failed read) refuses; no whole-second fallback.
-        XCTAssertFalse(okMono(monoRing(MonoReading(bootId: "b1", ms: 500)), nil))
+        XCTAssertFalse(okMono(monoRing(MonoReading(run: "b1", ms: 500)), nil))
         // z7e (H3): a read whose id is not the completed one (a kept `ResetRead`, or none completed) refuses.
         XCTAssertFalse(DrainEngine.resetSafe(ring: ring(epochBefore: 61 * 60_000), end: .caughtUp, sessionStartMs: clean,
                                              read: .init(fromMs: 0, id: "t5"), serial: "T6", token: tok, nowMono: atFinal))
@@ -759,10 +759,10 @@ final class Pkg7AttackTests: XCTestCase {
         // z7f (J1, fix 2): the completing FINAL's token, for this ring, judged within `resetFreshMs` of its monotonic
         // reading, in the same phone boot (T41 runs the shapes on the engine).
         let f = DrainEngine.resetFreshMs
-        XCTAssertNil(term(good, nowMono: MonoReading(bootId: "b1", ms: 1_000 + f)))
-        XCTAssertEqual(term(good, nowMono: MonoReading(bootId: "b1", ms: 1_001 + f)), .judgedLate)
-        XCTAssertEqual(term(good, nowMono: MonoReading(bootId: "b1", ms: 999)), .judgedLate)
-        XCTAssertEqual(term(good, nowMono: MonoReading(bootId: "b2", ms: 1_000)), .judgedLate)   // a phone restart
+        XCTAssertNil(term(good, nowMono: MonoReading(run: "b1", ms: 1_000 + f)))
+        XCTAssertEqual(term(good, nowMono: MonoReading(run: "b1", ms: 1_001 + f)), .judgedLate)
+        XCTAssertEqual(term(good, nowMono: MonoReading(run: "b1", ms: 999)), .judgedLate)
+        XCTAssertEqual(term(good, nowMono: MonoReading(run: "b2", ms: 1_000)), .judgedLate)   // a phone restart
         XCTAssertEqual(term(good, nowMono: nil), .judgedLate)                                   // no reading now
         XCTAssertEqual(term(good, token: nil), .judgedLate)   // no token: the app restarted, another session, no monotonic clock
         XCTAssertEqual(term(good, token: .init(id: "t5", serial: "T6", mono: tok.mono)), .judgedLate)   // another read's token
@@ -785,8 +785,8 @@ final class Pkg7AttackTests: XCTestCase {
         XCTAssertEqual(term(back), .restart)
         back.restart!.crossoverDone = true
         XCTAssertNil(term(back))
-        XCTAssertEqual(term(monoRing(MonoReading(bootId: "b1", ms: 500)), mono: MonoReading(bootId: "b1", ms: 600)), .syncAgain)
-        XCTAssertEqual(term(monoRing(MonoReading(bootId: "b1", ms: 500))), .syncAgain)
+        XCTAssertEqual(term(monoRing(MonoReading(run: "b1", ms: 500)), mono: MonoReading(run: "b1", ms: 600)), .syncAgain)
+        XCTAssertEqual(term(monoRing(MonoReading(run: "b1", ms: 500))), .syncAgain)
         XCTAssertEqual(term(ring(epochBefore: 59 * 60_000)), .cleanTerm)
     }
 
@@ -804,8 +804,8 @@ final class Pkg7AttackTests: XCTestCase {
 
     func testReportableCleanBefore() {
         let snap: UInt64 = 1_800_000_000_000
-        let a = MonoReading(bootId: "b1", ms: 5_000)
-        func mono(_ ms: UInt64, _ boot: String = "b1") -> MonoReading { MonoReading(bootId: boot, ms: ms) }
+        let a = MonoReading(run: "b1", ms: 5_000)
+        func mono(_ ms: UInt64, _ boot: String = "b1") -> MonoReading { MonoReading(run: boot, ms: ms) }
         XCTAssertEqual(DrainEngine.reportableCleanBefore(snapshotMs: snap, snapshotMono: a, nowMs: snap + 60_000, nowMono: mono(65_000)), snap)
         XCTAssertEqual(DrainEngine.reportableCleanBefore(snapshotMs: snap, snapshotMono: a, nowMs: snap + 62_000, nowMono: mono(65_000)), snap)
         XCTAssertNil(DrainEngine.reportableCleanBefore(snapshotMs: snap, snapshotMono: a, nowMs: snap + 62_001, nowMono: mono(65_000)))
@@ -959,7 +959,7 @@ final class Pkg7AttackTests: XCTestCase {
     /// go, and the server's value less 10 min is adopted with this moment's frame.
     func testReanchorGuards() {
         let now: UInt64 = 1_800_000_000_000
-        let m = MonoReading(bootId: "b1", ms: 5_000)
+        let m = MonoReading(run: "b1", ms: 5_000)
         func marked() -> RingState {
             var r = newRingState(lastEvidenceMs: now)
             r.clockEpoch = ClockEpoch(epochMs: 1, atMs: now - 3_600_000, offsetMs: 0, mono: m, spanMs: 0)
@@ -969,7 +969,7 @@ final class Pkg7AttackTests: XCTestCase {
             return r
         }
         func tap(_ r: inout RingState, server: UInt64? = now - 86_400_000, serverNow: UInt64? = now,
-                 phone: UInt64 = now, mono: MonoReading? = MonoReading(bootId: "b1", ms: 9_000)) -> Bool {
+                 phone: UInt64 = now, mono: MonoReading? = MonoReading(run: "b1", ms: 9_000)) -> Bool {
             DrainEngine.reanchor(&r, serverValueMs: server, serverNowMs: serverNow, phoneNowMs: phone, mono: mono)
         }
         let refusals: [(String, (inout RingState) -> Bool)] = [
@@ -998,7 +998,7 @@ final class Pkg7AttackTests: XCTestCase {
         XCTAssertNil(r.clockEpoch)
         XCTAssertNil(r.restartSeenMs)
         XCTAssertEqual(r.cleanBeforeMs, now - 86_400_000 - 600_000)
-        XCTAssertEqual(r.cleanFrame, PhoneReading(wallMs: now + 300_000, mono: MonoReading(bootId: "b1", ms: 9_000)))
+        XCTAssertEqual(r.cleanFrame, PhoneReading(wallMs: now + 300_000, mono: MonoReading(run: "b1", ms: 9_000)))
         XCTAssertEqual(r.restart, marked().restart, "the recovery note stays")
     }
 
@@ -1679,14 +1679,14 @@ final class Pkg7AttackTests: XCTestCase {
         // The guard on a hand-made state: the freeze mark alone lets re-anchor run, and it is cleared with the chain.
         let now: UInt64 = 1_800_000_000_000
         var f = newRingState(lastEvidenceMs: now)
-        f.clockEpoch = ClockEpoch(epochMs: 1, atMs: now - 3_600_000, offsetMs: 0, mono: MonoReading(bootId: "b1", ms: 5_000), spanMs: 0)
+        f.clockEpoch = ClockEpoch(epochMs: 1, atMs: now - 3_600_000, offsetMs: 0, mono: MonoReading(run: "b1", ms: 5_000), spanMs: 0)
         f.cleanBeforeMs = now - 86_400_000
         var none = f
         XCTAssertFalse(DrainEngine.reanchor(&none, serverValueMs: now - 86_400_000, serverNowMs: now, phoneNowMs: now,
-                                            mono: MonoReading(bootId: "b1", ms: 9_000)), "no mark: refused")
+                                            mono: MonoReading(run: "b1", ms: 9_000)), "no mark: refused")
         f.frozenSinceMs = now - 600_000
         XCTAssertTrue(DrainEngine.reanchor(&f, serverValueMs: now - 86_400_000, serverNowMs: now, phoneNowMs: now,
-                                           mono: MonoReading(bootId: "b1", ms: 9_000)))
+                                           mono: MonoReading(run: "b1", ms: 9_000)))
         XCTAssertNil(f.frozenSinceMs); XCTAssertNil(f.clockEpoch); XCTAssertNil(f.restartSeenMs)
         XCTAssertEqual(f.cleanBeforeMs, now - 86_400_000 - 600_000)
     }
@@ -2344,7 +2344,7 @@ extension Pkg7AttackTests {
             XCTAssertNotNil(now)
             XCTAssertEqual(t?.id, b.read.id)
             XCTAssertEqual(t?.serial, b.w.serial)
-            XCTAssertEqual(t?.mono.bootId, now?.bootId)
+            XCTAssertEqual(t?.mono.process, now?.process)
             XCTAssertLessThanOrEqual(t?.mono.ms ?? .max, now?.ms ?? 0)
         }
         for step in [Int64(2 * hour), -Int64(2 * hour)] {

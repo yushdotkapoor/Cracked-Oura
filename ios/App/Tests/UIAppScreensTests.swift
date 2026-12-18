@@ -147,6 +147,8 @@ final class UIAppScreensTests: XCTestCase {
         while true {
             let last = answered
             await waitUntil("a new question or the run's end") {
+                // The wizard may look at the gate again after `gateLookMs`, on this clock.
+                if w.clock.sleeping > 0 { w.clock.set(w.clock.nowMs() + PairingFlow.gateLookMs) }
                 let page = model.page
                 return page.kind == .question ? page.questionId != last : [.stopped, .latched, .finished].contains(page.kind)
             }
@@ -258,7 +260,7 @@ final class UIAppScreensTests: XCTestCase {
 
         // Amendment 29 §5.10 item 3: a flow with no identifier releases the ring first, so its scan can adopt the
         // ring: `releaseRing` cancels a pending connect (before: `dropIdle` alone kept it).
-        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB)
+        w.services.links.arm(serial: "RING0002", peripheralId: BackgroundLinksTests.ringB, afterMs: 0)
         XCTAssertEqual(w.services.links.pending, ["RING0002"])
         _ = AppScreens.flow(serial: "RING0002", services: w.services, owner: w.screens.prompt)
         XCTAssertEqual(w.services.links.pending, [])

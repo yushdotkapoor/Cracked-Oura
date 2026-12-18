@@ -62,7 +62,8 @@ public enum DashboardAnswer: Equatable, Sendable {
     case otherConnection
     /// No HTTP answer, or credentials that cannot be read or used now.
     case unreachable
-    /// Any other answer: a server fault, a body over the cap, or a 200 that is not the documented object.
+    /// Any other answer: a server fault, a body over the cap, or a 200 that is not the documented object or is another
+    /// day's.
     case failed
 }
 
@@ -88,20 +89,24 @@ public struct DashboardClient: Sendable {
         guard let url = address.url(path: Self.todayPath + "?day=" + day.text) else { return .unreachable }
         let request = HTTPRequest(method: "GET", url: url,
                                   headers: ["Authorization": token.authorization, "Accept": "application/json"],
-                                  body: nil, timeoutSeconds: ServerClient.callTimeoutSeconds)
+                                  body: nil, timeoutSeconds: ServerClient.callTimeoutSeconds, maxAnswerBytes: Self.maxBytes)
         switch await transport.send(request) {
+        case .failure(.tooLarge):
+            log.note("dashboard", "today: the answer is larger than \(Self.maxBytes) bytes")
+            return .failed
         case .failure(let failure):
             log.note("dashboard", "today: no answer (\(failure))")
             return .unreachable
         case .success(let response):
             log.note("dashboard", "today: status \(response.status), \(response.body.count) bytes")
-            return Self.answer(status: response.status, body: response.body)
+            let answer = Self.answer(status: response.status, body: response.body)
+            if case .page(let page) = answer, day != .latest, page.day != day { return .failed }
+            return answer
         }
     }
 
     static func answer(status: Int, body: [UInt8]) -> DashboardAnswer {
-        // shortcut: the transport has the whole body in memory by now, so this bounds what is parsed and kept, not
-        // the download; cap it in PinnedURLSessionTransport if the download must be bounded too.
+        // The transport stopped reading at the same limit; this holds whatever transport is used.
         guard body.count <= maxBytes else { return .failed }
         if status == 200 { return TodayPage.parse(body).map { .page($0) } ?? .failed }
         switch (status, ErrorBody.code(body)) {

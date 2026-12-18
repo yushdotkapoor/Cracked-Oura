@@ -560,7 +560,7 @@ final class PairingAdoptTests: XCTestCase {
         // Every other RA2 server error keeps the wizard as before.
         let w = world(entry: true)
         w.server.failures["checkKey"] = ServerError(status: 400, code: "other", retryAfter: nil)
-        XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: "Your server answered 400 (other). Nothing was sent to the ring; try again. " + Self.warn))
+        XCTAssertEqual(w.run(), .stopped(at: .ra2, reason: "Your server answered 400 (unknown code). Nothing was sent to the ring; try again. " + Self.warn))
         XCTAssertNotNil(w.wizard)
     }
 

@@ -1,6 +1,8 @@
 // The injected protocols (design v3 G4 as replaced by amendment 3 C3-G4, with amendment 14 G-4).
 // RingCore declares them; the app implements all of them (WP6a to WP6d). Nothing here touches the system.
 
+import Foundation
+
 /// One Bluetooth link to one ring. The app creates one transport per ring, constructed with that ring's
 /// stored `peripheral_id`, so `connect()` takes no argument (amendment 14 G-4).
 public protocol RingTransport: AnyObject, Sendable {
@@ -52,27 +54,46 @@ extension RingClock {
     public func monotonic() -> MonoReading? { nil }
 }
 
-/// PKG-7: the phone's wall clock and monotonic clock read at one moment.
+/// PKG-7: the phone's wall clock and monotonic clock read at one moment. Only `wallMs` is stored (the ruling of
+/// 2026-12-17): `mono` holds for this process only, so state.json never carries it and a decoded reading has none;
+/// StateStore puts it back from memory while the process that read it runs.
 public struct PhoneReading: Codable, Equatable, Sendable {
     public var wallMs: UInt64
-    public var mono: MonoReading
-    public init(wallMs: UInt64, mono: MonoReading) {
+    public var mono: MonoReading?
+    public init(wallMs: UInt64, mono: MonoReading?) {
         self.wallMs = wallMs
         self.mono = mono
     }
-    enum CodingKeys: String, CodingKey { case wallMs = "wall_ms", mono }
+    enum CodingKeys: String, CodingKey { case wallMs = "wall_ms" }
+    public init(from decoder: Decoder) throws {
+        wallMs = try decoder.container(keyedBy: CodingKeys.self).decode(UInt64.self, forKey: .wallMs)
+        mono = nil
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(wallMs, forKey: .wallMs)
+    }
 }
 
-/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone) and the phone boot
-/// it belongs to. Two readings of the same boot measure elapsed time that no clock setting changes.
-public struct MonoReading: Codable, Equatable, Sendable {
-    public var bootId: String
-    public var ms: UInt64
-    public init(bootId: String, ms: UInt64) {
-        self.bootId = bootId
-        self.ms = ms
+/// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone), for this process only.
+/// iOS tells an app no id of the phone's boot, so readings of two launches cannot be compared: never `Codable`, never stored.
+public struct MonoReading: Equatable, Sendable {
+    private static let thisProcess = UUID()
+
+    public let ms: UInt64
+    /// Internal: tests compare it; the App never sees it.
+    let process: UUID
+
+    /// Only for a value read from the clock now, never a saved one.
+    public init(ms: UInt64) { self.init(ms: ms, process: Self.thisProcess) }
+
+    /// For tests: a reading of another process.
+    init(ms: UInt64, process: UUID) { (self.ms, self.process) = (ms, process) }
+
+    /// The time from `earlier` to this reading, which no clock setting changes; nil when the two cannot be compared.
+    public func elapsedMs(since earlier: MonoReading) -> UInt64? {
+        process == earlier.process && ms >= earlier.ms ? ms - earlier.ms : nil
     }
-    enum CodingKeys: String, CodingKey { case bootId = "boot_id", ms }
 }
 
 public protocol TimeZoneProvider: Sendable {

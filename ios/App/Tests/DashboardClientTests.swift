@@ -14,7 +14,7 @@ let testDashboardToken = DashboardToken(testDashboardTokenText)!
 func dashboardPage(_ day: String, prev: String? = nil, next: String? = nil, fallback: String = "A section.") -> String {
     func quoted(_ text: String?) -> String { text.map { "\"\($0)\"" } ?? "null" }
     return "{\"contract\": 1, \"day\": \"\(day)\", \"prev_day\": \(quoted(prev)), \"next_day\": \(quoted(next)), "
-        + "\"sections\": [{\"kind\": \"new\", \"fallback\": \"\(fallback)\"}]}"
+        + "\"sections\": [{\"kind\": \"verdict\", \"fallback\": \"\(fallback)\"}]}"
 }
 
 /// A credential store over a fake Keychain, with no server yet.
@@ -97,8 +97,22 @@ final class DashboardClientTests: XCTestCase {
         guard case .page = atTheCap else { return XCTFail("exactly 512 KiB is accepted") }
         let over = await client(transport).today(.latest)
         XCTAssertEqual(over, .failed)
+        // Given up by the transport: the server was reached, and the log says why no page came.
+        let givenUp = await client(ScriptedTransport([.failure(.tooLarge)])).today(.latest)
+        XCTAssertEqual(givenUp, .failed)
+        XCTAssertEqual(log.lines.last, "[dashboard] today: the answer is larger than 524288 bytes")
         let error = "{\"code\": \"no_data\"}"
         XCTAssertEqual(DashboardClient.answer(status: 404, body: Array((error + String(repeating: " ", count: 524_289 - error.utf8.count)).utf8)), .failed)
+    }
+
+    /// Audit m2: a page of another day than the one asked for is not that day's.
+    func testAPageOfAnotherDayIsNotShown() async throws {
+        let transport = ScriptedTransport(["2026-12-09", "2026-12-10", "2026-12-10"].map { json(200, dashboardPage($0)) })
+        let asked = try XCTUnwrap(DashboardDay("2026-12-09"))
+        guard case .page = await client(transport).today(asked) else { return XCTFail("the day asked for") }
+        let other = await client(transport).today(asked)
+        XCTAssertEqual(other, .failed)
+        guard case .page = await client(transport).today(.latest) else { return XCTFail("the server says which day is the latest") }
     }
 
     func testWhatEachAnswerMeans() async {

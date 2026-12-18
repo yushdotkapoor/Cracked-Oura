@@ -176,14 +176,30 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertTrue(w.ring.writes.contains([0x2f, 0x02, 0x20, 0x05]), "the probe was read")
     }
 
-    /// [M 5] R7 and R13 log every byte of the bundling probe's reply, so that reset day records its layout
-    /// (WP-J). App/Tests/UILogTests checks that the app's log scrubber keeps such a line.
-    func testR7AndR13LogTheBundlingReplyBytes() {
+    /// [M 5] R7 and R13 log the bundling probe's fields and its length, so that reset day records them (WP-J). Audit m3:
+    /// of a reply of another shape only the length, and of a longer one no byte behind the fields. App/Tests/OSLogTests
+    /// checks that the app's log scrubber keeps such a line.
+    func testR7AndR13LogTheBundlingReplysFieldsOnly() {
+        for (reply, expected) in [
+            (nil, "mode 01, status 00, state 01, 6 bytes"),
+            ([0x2f, 0x0a, 0x21, 0x05, 1, 0, 1, 0xde, 0xad, 0xbe, 0xef, 0xc4], "mode 01, status 00, state 01, 10 bytes"),
+            ([0x2f, 0x06, 0x21, 0x02, 0xde, 0xad, 0xbe, 0xef], "not recognised, 6 bytes"),
+            ([0x2f, 0x04, 0x21, 0x05, 0xde, 0xad], "not recognised, 4 bytes"),
+        ] as [([UInt8]?, String)] {
+            let w = PairingWorld()
+            w.ring.bundlingOff = false
+            w.ring.bundlingReply = reply
+            XCTAssertEqual(w.run(), .finished)
+            XCTAssertEqual(w.log.lines.filter { $0.contains("bundling probe reply") },
+                           ["pairing: R7 bundling probe reply: " + expected, "pairing: R13 bundling probe reply: " + expected])
+            for byte in ["de", "ad", "be", "ef", "c4"] { XCTAssertFalse(w.log.lines.contains { $0.contains("=" + byte) || $0.contains(" " + byte + " ") }, byte) }
+        }
+        // R7 takes any `2f` frame as the reply; what it holds is not logged.
         let w = PairingWorld()
         w.ring.bundlingOff = false
-        XCTAssertEqual(w.run(), .finished)
-        let bytes = "bundling probe reply: byte0=2f byte1=06 byte2=21 byte3=05 byte4=01 byte5=00 byte6=01 byte7=00"
-        XCTAssertEqual(w.log.lines.filter { $0.contains("bundling probe reply") }, ["pairing: R7 " + bytes, "pairing: R13 " + bytes])
+        w.ring.bundlingReply = [0x2f, 0x11, 0x2d] + (0xa0 ... 0xaf)
+        _ = w.run()
+        XCTAssertTrue(w.log.lines.contains("pairing: R7 bundling probe reply: not recognised, 17 bytes"), "\(w.log.lines)")
     }
 
     /// Review MR36: R14 waits 1 s on the link after `12 09` before it sends `0c 00`.

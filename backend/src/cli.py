@@ -412,19 +412,11 @@ def _cmd_ring_list_devices(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _active_dashboards() -> set:
-    return {d["name"] for d in ring_devices.list_devices()
-            if d["scope"] == ring_devices.DASHBOARD_SCOPE and not d["revoked"]}
-
-
 def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
     if _refuse_root("revoke-device"):
         return 1
-    dash = args.name + ring_devices.DASHBOARD_SUFFIX
     try:
-        before = _active_dashboards()
-        revoked = ring_devices.revoke_device(args.name)
-        dash_revoked = dash in before - _active_dashboards()
+        revoked, dash_revoked = ring_devices.revoke_with_dashboard(args.name)
     except ring_devices.DeviceError as e:
         return _error(str(e))
     except OSError as e:
@@ -434,7 +426,7 @@ def _cmd_ring_revoke_device(args: argparse.Namespace) -> int:
         return EXIT_NO_SUCH_DEVICE
     print(f"Device {args.name} is revoked: its token is no longer accepted.")
     if dash_revoked:
-        print(f"Its dashboard token {dash} is revoked too.")
+        print(f"Its dashboard token {args.name}{ring_devices.DASHBOARD_SUFFIX} is revoked too.")
     return 0
 
 
@@ -655,16 +647,17 @@ def _ago(age_ms: int) -> str:
 
 
 @contextlib.contextmanager
-def _ring_transaction(commit: bool) -> Iterator[sqlite3.Connection]:
+def _ring_transaction(commit: bool, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """
     One `BEGIN IMMEDIATE` transaction on a ring.db connection (D2): committed when `commit` is true and the
-    block ends normally, rolled back otherwise, also when the block raises.
+    block ends normally, rolled back otherwise, also when the block raises. With `read_only` (the block only
+    reads) it is a plain `BEGIN`, which does not take the write lock.
     """
     from backend.src.ring import db
 
     conn = db.connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
         try:
             yield conn
         except BaseException:
@@ -864,7 +857,7 @@ def _cmd_ring_set_clean_before(args: argparse.Namespace) -> int:
     except _Refused as e:
         return _error(f"{e} Nothing was changed.")
     try:
-        with _ring_transaction(commit=args.write) as conn:
+        with _ring_transaction(commit=args.write, read_only=not args.write) as conn:
             ring = conn.execute("SELECT id, clean_before_ms FROM ring_device WHERE serial = ?", (serial,)).fetchone()
             if ring is None:
                 raise _Refused("it is not authorised on this server")

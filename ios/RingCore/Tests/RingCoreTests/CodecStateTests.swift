@@ -71,11 +71,11 @@ final class CodecStateTests: XCTestCase {
         ring.ownClockMissed = true
         ring.replaying = true
         ring.clockEpoch = ClockEpoch(epochMs: 1_797_000_000_000, atMs: 1_798_700_000_000, offsetMs: -12_000,
-                                     mono: MonoReading(bootId: "BOOT-1", ms: 86_400_000), spanMs: 10_800_000)
+                                     mono: MonoReading(run: "BOOT-1", ms: 86_400_000), spanMs: 10_800_000)
         ring.cleanBeforeMs = 1_797_500_000_000
         ring.restartSeenMs = 1_798_600_000_000
         ring.restart = RestartNote(oldTopMs: 153_020_402, crossoverDone: true, counterBack: true)
-        ring.cleanFrame = PhoneReading(wallMs: 1_797_400_000_000, mono: MonoReading(bootId: "BOOT-0", ms: 5_000))
+        ring.cleanFrame = PhoneReading(wallMs: 1_797_400_000_000, mono: MonoReading(run: "BOOT-0", ms: 5_000))
         ring.frozenSinceMs = 1_797_500_000_000
         ring.resetReadId = "READ-2"
         ring.resetReadDone = "READ-1"
@@ -115,7 +115,7 @@ final class CodecStateTests: XCTestCase {
         wizard.ouraAppCutOffConfirmed = true
         wizard.forgottenConfirmed = true
         wizard.installRefusedOnly = true
-        wizard.resetPage = PhoneReading(wallMs: 1_798_700_000_000, mono: MonoReading(bootId: "BOOT-0", ms: 4_000))
+        wizard.resetPage = PhoneReading(wallMs: 1_798_700_000_000, mono: MonoReading(run: "BOOT-0", ms: 4_000))
         var state = allNil()
         state.rings["SYNTHETIC0001"] = ring
         state.outbox[0].tzAtMs = [1798700000000, 1798750000000]
@@ -173,7 +173,11 @@ final class CodecStateTests: XCTestCase {
     func testFullStateRoundTripsWithItsValues() throws {
         let state = Self.full()
         let data = try JSONEncoder().encode(state)
-        XCTAssertEqual(try JSONDecoder().decode(AppState.self, from: data), state)
+        var stored = state   // the ruling of 2026-12-17: no monotonic reading is stored
+        stored.rings["SYNTHETIC0001"]?.clockEpoch?.mono = nil
+        stored.rings["SYNTHETIC0001"]?.cleanFrame?.mono = nil
+        stored.wizard?.resetPage?.mono = nil
+        XCTAssertEqual(try JSONDecoder().decode(AppState.self, from: data), stored)
         let top = try object(state)
         XCTAssertEqual(Set(top.keys), Self.appKeys)
         let ring = try XCTUnwrap((top["rings"] as? [String: Any])?["SYNTHETIC0001"] as? [String: Any])
@@ -276,11 +280,22 @@ final class CodecStateTests: XCTestCase {
     /// false and false.
     func testThePkg7KeysRoundTripAndDecodeWhenAbsent() throws {
         let full = try XCTUnwrap(Self.full().rings["SYNTHETIC0001"])
-        XCTAssertEqual(try JSONDecoder().decode(RingState.self, from: JSONEncoder().encode(full)), full)
+        // The ruling of 2026-12-17: the monotonic readings are never stored, so they do not come back.
+        var stored = full
+        stored.clockEpoch?.mono = nil
+        stored.cleanFrame?.mono = nil
+        XCTAssertNotNil(full.clockEpoch?.mono)
+        XCTAssertNotNil(full.cleanFrame?.mono)
+        XCTAssertEqual(try JSONDecoder().decode(RingState.self, from: JSONEncoder().encode(full)), stored)
         var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(full)) as? [String: Any])
         let epoch = try XCTUnwrap(object["clock_epoch"] as? [String: Any])
-        XCTAssertEqual(Set(epoch.keys), ["epoch_ms", "at_ms", "offset_ms", "mono", "span_ms"])
-        XCTAssertEqual(Set(try XCTUnwrap(epoch["mono"] as? [String: Any]).keys), ["boot_id", "ms"])
+        XCTAssertEqual(Set(epoch.keys), ["epoch_ms", "at_ms", "offset_ms", "span_ms"])
+        XCTAssertEqual(Set(try XCTUnwrap(object["clean_frame"] as? [String: Any]).keys), ["wall_ms"])
+        // A state.json written before the ruling (with `mono {boot_id, ms}`) decodes, its readings dropped.
+        let old = try JSONDecoder().decode(ClockEpoch.self, from: Data(#"{"epoch_ms": -5, "at_ms": 7, "offset_ms": 1, "span_ms": 2, "mono": {"boot_id": "B", "ms": 9}}"#.utf8))
+        XCTAssertEqual(old, ClockEpoch(epochMs: -5, atMs: 7, offsetMs: 1, mono: nil, spanMs: 2))
+        let oldFrame = try JSONDecoder().decode(PhoneReading.self, from: Data(#"{"wall_ms": 7, "mono": {"boot_id": "B", "ms": 9}}"#.utf8))
+        XCTAssertEqual(oldFrame, PhoneReading(wallMs: 7, mono: nil))
         XCTAssertEqual(Set(try XCTUnwrap(object["restart"] as? [String: Any]).keys), ["old_top_ms", "crossover_done", "counter_back", "ahead"])
         for key in ["clock_epoch", "clean_before_ms", "restart_seen_ms", "restart", "clean_frame", "frozen_since_ms",
                     "reset_read_id", "reset_read_done"] { XCTAssertNotNil(object.removeValue(forKey: key)) }
@@ -303,7 +318,7 @@ final class CodecStateTests: XCTestCase {
                     "reset_read_id", "reset_read_done"] { XCTAssertNotNil(ring.removeValue(forKey: key), key) }
         top["rings"] = ["SYNTHETIC0001": ring]
         var wizard = try XCTUnwrap(top["wizard"] as? [String: Any])
-        XCTAssertEqual(Set(try XCTUnwrap(wizard.removeValue(forKey: "reset_page") as? [String: Any]).keys), ["wall_ms", "mono"])
+        XCTAssertEqual(Set(try XCTUnwrap(wizard.removeValue(forKey: "reset_page") as? [String: Any]).keys), ["wall_ms"])
         top["wizard"] = wizard
         expected.wizard?.resetPage = nil
         var r = try XCTUnwrap(expected.rings["SYNTHETIC0001"])

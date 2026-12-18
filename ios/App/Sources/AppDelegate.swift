@@ -63,8 +63,8 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         scheduleRefresh()
         let upload = services?.wake()
         task.expirationHandler = {
+            upload?.cancel()   // before the line, whose write to the file is waited for
             log.note("background", "refresh task: expired")
-            upload?.cancel()
         }
         nonisolated(unsafe) let finished = task
         Task {
@@ -81,6 +81,8 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         request.earliestBeginDate = Date(timeIntervalSince1970: TimeInterval(next) / 1000)
         do {
             try BGTaskScheduler.shared.submit(request)
+            let waitS = max(0, Int(TimeInterval(next) / 1000 - Date().timeIntervalSince1970))
+            log.note("background", "refresh task: asked for in \(waitS) s or later")
         } catch {
             log.note("background", "refresh task not scheduled")
         }

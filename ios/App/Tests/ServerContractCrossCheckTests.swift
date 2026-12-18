@@ -23,7 +23,7 @@ import XCTest
 
 final class ServerContractCrossCheckTests: XCTestCase {
     static let script = """
-    import json, os
+    import base64, json, os, sys
     from pathlib import Path
     data = os.environ["CRACKED_OURA_DATA_DIR"]
     from backend.src import database
@@ -41,6 +41,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         return {"status": r.status_code, "code": code, "body": r.body.decode(), "retry_after": r.headers.get("retry-after")}
 
     store.clock_ms = lambda: 1800000000000   # the server's time, in every ring object
+    sent = json.loads(sys.stdin.read())
     role.write_role("live")
     serial = "MADEUP0007"
     conn = db.connect()
@@ -48,16 +49,22 @@ final class ServerContractCrossCheckTests: XCTestCase {
     store.authorise_ring(conn, serial, store.clock_ms())
     conn.execute("COMMIT")
     conn.close()
-    keys.escrow(serial, bytes(range(16)), "0000abcd")
+    service.escrow_key("0000abcd", serial, sent["escrow"].encode())
     out = {"ring": body(service.get_ring(serial)), "status": body(service.status(False))}
     registration = json.dumps({"hardware_id": "HW5TEST", "firmware": "2.10.4", "bootloader": None, "api": None,
                                "tz": "Europe/Berlin", "utc_offset_s": 3600}).encode()
     out["register"] = body(service.register("0000abcd", serial, registration))
+    headers = {name.lower(): value for name, value in sent["batch_headers"].items()}
+    service.check_upload_headers(headers)
+    out["receipts"] = [body(service.upload("0000abcd", headers, base64.b64decode(sent["batch"]))) for _ in range(2)]
     (Path(data) / keys.FILE_NAME).write_text("{not json")
     out["ring_unknown_key"] = body(service.get_ring(serial))
     out["status_unknown_key"] = body(service.status(False))
     out["errors"] = [error(507, "disk_low"), error(503, "busy", 30), error(429, "rate", 7), error(404, "unknown_ring"),
                      error(403, "ring_not_registered"), error(404, "not_found"), error(401, "bad_token")]
+    from backend.src.api import app_routes
+    from backend.src.ring import errors
+    out["codes"] = sorted({*errors.ERRORS, *errors.UNLISTED_ERRORS, *app_routes.ERRORS})
     print(json.dumps(out))
     """
 
@@ -65,7 +72,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
         guard let python = CrossCheck.python() else {
             throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
         }
-        let answers = try Self.backend(python, Self.script)
+        // The app's own escrow body and upload, as ServerClient sends them.
+        let batchId = "00000000-0000-4000-8000-000000000007", transport = ScriptedTransport([plain(204)])
+        _ = await ServerClient(address: testAddress, token: testToken, transport: transport).upload(batch: sealedBatch(batchId, serial: "MADEUP0007"))
+        let upload = try XCTUnwrap(transport.requests.first)
+        let sent: [String: Any] = [
+            "escrow": await Self.sent { try await $0.escrowKey(serial: "MADEUP0007", keyHex: Self.key.map { String(format: "%02x", $0) }.joined()) },
+            "batch": Data(upload.body ?? []).base64EncodedString(), "batch_headers": upload.headers.filter { $0.key != "Authorization" },
+        ]
+        let answers = try Self.backend(python, Self.script, input: Array(try JSONSerialization.data(withJSONObject: sent)))
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
         let client = Self.client
 
@@ -88,6 +103,16 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertNotNil(registered.cutoverUtcMs)
         XCTAssertEqual(registered.keyEscrowed, true)
 
+        // The receipts of that upload, and of the same batch again.
+        let receipts = try XCTUnwrap(answers["receipts"] as? [String]).map { UploadReceipt.parse(Array($0.utf8)) }
+        XCTAssertEqual(receipts.map { $0?.status }, ["stored", "duplicate"])
+        for receipt in receipts {
+            XCTAssertEqual(receipt?.batchId, batchId)
+            XCTAssertEqual(receipt?.received, goldenRecords.count)
+            XCTAssertGreaterThan(receipt?.serverTimeMs ?? 0, 1_700_000_000_000)
+        }
+        XCTAssertEqual(receipts.first??.new, goldenRecords.count)
+
         // m-D6: ring_keys.json unreadable. The flags are unknown; status, ring and register still decode.
         let unknownRing = try await client(json(200, try text("ring_unknown_key"))).ring(serial: "MADEUP0007")
         let unknownStatus = try await client(json(200, try text("status_unknown_key"))).status()
@@ -99,6 +124,11 @@ final class ServerContractCrossCheckTests: XCTestCase {
             XCTAssertNil(info.keyFingerprint)
             XCTAssertEqual(info.confirmedCopies, 0)
         }
+
+        // Audit M1: the log and the screen name every code the server has.
+        let codes = try XCTUnwrap(answers["codes"] as? [String])
+        XCTAssertGreaterThan(codes.count, 30)
+        for code in codes { XCTAssertEqual(ServerError.label(code), code) }
 
         // The error answers: their code and Retry-After as the uploader reads them, then A3's action.
         let errors = try XCTUnwrap(answers["errors"] as? [[String: Any]])
@@ -357,7 +387,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let files = try DarwinFileStore(root: root + "/Ring")
         let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
         try store.update { $0.rings[Self.serial] = FakeOutbox.ring(pending: false) }
-        let mono = MonoReading(bootId: "b", ms: 50)
+        let mono = MonoReading(ms: 50)
         try store.noteCutovers(status.rings, phoneNowMs: phoneNowMs, mono: mono)
         let entry = try XCTUnwrap(try store.read().rings[Self.serial])
         XCTAssertEqual(entry.cleanBeforeMs, Self.cleanMs - 600_000)

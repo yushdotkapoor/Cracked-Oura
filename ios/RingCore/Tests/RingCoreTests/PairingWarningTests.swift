@@ -75,17 +75,19 @@ final class PairingWarningTests: XCTestCase {
         XCTAssertTrue(r17.hasSuffix("bundle id. Do not force-quit this app: iOS then stops waking it for the ring until you open it again."), r17)
     }
 
-    /// Security-1: the bundling probe's log line redacts an install or authentication frame as `hex` does (G2).
-    func testLabelledBytesRedactsTheKeyFrames() {
+    /// Security-1 and audit m3: of a frame that is no feature 05 status, the bundling probe's log line has the length only.
+    func testBundlingReplyTextShowsOnlyFieldsItKnows() {
         let secret = Array(UInt8(0xa0) ... 0xaf)
-        let install = Frame(tag: 0x24, payload: secret)
-        let block = Frame(tag: 0x2f, payload: [0x2d] + secret)
-        XCTAssertEqual(PairingFlow.labelledBytes(install), "24 … (18 bytes, not shown)")
-        XCTAssertEqual(PairingFlow.labelledBytes(block), "2f … (19 bytes, not shown)")
-        for line in [install, block].map(PairingFlow.labelledBytes) {
-            XCTAssertFalse(secret.contains { line.contains(PairingFlow.hexByte($0)) }, line)
+        for (tag, payload, expected) in [
+            (0x24, secret, "not recognised, 16 bytes"), (0x2f, [0x2d] + secret, "not recognised, 17 bytes"),
+            (0x2f, [], "not recognised, 0 bytes"), (0x2f, [0x2f], "not recognised, 1 bytes"),
+            (0x2f, [0x2f, 0x01, 0xaa], "not recognised, 3 bytes"), (0x2f, [0x2f, 0x01], "refused, code 01"),
+            (0x2f, [0x21, 0x05, 0x02, 0x00], "not recognised, 4 bytes"),
+            (0x2f, [0x21, 0x05, 0x02, 0x00, 0x03], "mode 02, status 00, state 03, 5 bytes"),
+            (0x2f, [0x21, 0x05, 0x02, 0x00, 0x03] + secret, "mode 02, status 00, state 03, 21 bytes"),
+            (0x21, [0x21, 0x05, 0x02, 0x00, 0x03], "not recognised, 5 bytes"),
+        ] as [(UInt8, [UInt8], String)] {
+            XCTAssertEqual(PairingFlow.bundlingReplyText(Frame(tag: tag, payload: payload)), expected)
         }
-        XCTAssertEqual(PairingFlow.labelledBytes(Frame(tag: 0x2f, payload: [0x21, 0x05])), "byte0=2f byte1=02 byte2=21 byte3=05",
-                       "any other frame byte by byte")
     }
 }

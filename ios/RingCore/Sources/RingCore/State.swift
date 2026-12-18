@@ -240,7 +240,8 @@ public struct ClockEpoch: Codable, Equatable, Sendable {
     public var atMs: UInt64
     /// The phone clock's steps measured since the chain began (S11): the phone time less the chain's clock.
     public var offsetMs: Int64
-    /// The monotonic reading taken with `atMs`; nil when the platform gave none.
+    /// The monotonic reading taken with `atMs`; nil when the platform gave none. Never stored (the ruling of 2026-12-17):
+    /// a decoded epoch has none, and StateStore puts it back from memory while the process that read it runs.
     public var mono: MonoReading?
     /// The time the comparison that admitted this epoch spanned (0 for the chain's first link); rule SPAN.
     public var spanMs: UInt64
@@ -254,7 +255,7 @@ public struct ClockEpoch: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case epochMs = "epoch_ms", atMs = "at_ms", offsetMs = "offset_ms", mono, spanMs = "span_ms"
+        case epochMs = "epoch_ms", atMs = "at_ms", offsetMs = "offset_ms", spanMs = "span_ms"
     }
 
     public init(from decoder: Decoder) throws {
@@ -262,7 +263,7 @@ public struct ClockEpoch: Codable, Equatable, Sendable {
         epochMs = try c.decode(Int64.self, forKey: .epochMs)
         atMs = try c.decode(UInt64.self, forKey: .atMs)
         offsetMs = try c.decodeIfPresent(Int64.self, forKey: .offsetMs) ?? 0
-        mono = try c.decodeIfPresent(MonoReading.self, forKey: .mono)
+        mono = nil   // a `mono` key a state.json before the ruling wrote is ignored
         spanMs = try c.decodeIfPresent(UInt64.self, forKey: .spanMs) ?? 0
     }
 
@@ -271,7 +272,6 @@ public struct ClockEpoch: Codable, Equatable, Sendable {
         try c.encode(epochMs, forKey: .epochMs)
         try c.encode(atMs, forKey: .atMs)
         try c.encode(offsetMs, forKey: .offsetMs)
-        try c.encode(mono, forKey: .mono)
         try c.encode(spanMs, forKey: .spanMs)
     }
 }

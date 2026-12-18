@@ -1369,7 +1369,7 @@ final class Pkg7CheckerAttackTests: XCTestCase {
             DrainEngine.resetRefusal(ring: w.ringState, end: end, sessionStartMs: s1, sessionStartMono: m1, read: read,
                                      serial: w.serial, token: token ?? t, nowMono: now)
         }
-        func at(_ ms: UInt64) -> MonoReading { MonoReading(bootId: t.mono.bootId, ms: ms) }
+        func at(_ ms: UInt64) -> MonoReading { MonoReading(ms: ms, process: t.mono.process) }
         XCTAssertEqual(f, 120_000)
         XCTAssertEqual(term(at(t.mono.ms - 1)), .judgedLate, "-1 ms")
         XCTAssertEqual(term(at(0)), .judgedLate, "the clock back to 0")
@@ -1380,7 +1380,7 @@ final class Pkg7CheckerAttackTests: XCTestCase {
         XCTAssertEqual(term(at(t.mono.ms + f + 1)), .judgedLate, "2 min + 1 ms")
         XCTAssertEqual(term(at(.max)), .judgedLate, "max")
         XCTAssertEqual(term(nil), .judgedLate, "no reading")
-        XCTAssertEqual(term(MonoReading(bootId: "other", ms: t.mono.ms)), .judgedLate, "another boot, the same reading")
+        XCTAssertEqual(term(MonoReading(ms: t.mono.ms, process: UUID())), .judgedLate, "another boot, the same reading")
         XCTAssertEqual(DrainEngine.resetRefusal(ring: w.ringState, end: end, sessionStartMs: s1, sessionStartMono: m1, read: read,
                                                 serial: w.serial, token: nil, nowMono: at(t.mono.ms)), .judgedLate, "persisted state alone")
         XCTAssertNil(w.engine.resetRefusal(serial: w.serial, end: end, sessionStartMs: s1, sessionStartMono: m1, read: read))

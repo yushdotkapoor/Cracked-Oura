@@ -117,12 +117,15 @@ final class FaultyFiles: FileStore, @unchecked Sendable {
 
 /// PKG-7 (z6; after the checker's harness): the phone's clock as the engine sees it. Its wall clock is the sim's plus
 /// `offsetMs` (a wrong or stepped phone clock); its monotonic clock counts the sim's time within one phone boot
-/// (`rebootPhone()` starts another) and is absent when `hasMonotonic` is false. The ring's counter keeps the sim clock.
+/// (`rebootPhone()` starts another) and one app process (`relaunchApp()` starts another: a reading holds for one process,
+/// the ruling of 2026-12-17), and is absent when `hasMonotonic` is false. The ring's counter keeps the sim clock.
 final class PhoneClock: RingClock, @unchecked Sendable {
     private let lock = NSLock()
     private var _base: RingClock
     private var _offset: Int64 = 0
-    private var _boot = 0
+    /// Every world's first process is the same one, so that two worlds' states compare equal.
+    private static let firstProcess = UUID()
+    private var _process = PhoneClock.firstProcess
     private var _hasMonotonic = true
     /// A relaunched app's sim has its own clock object.
     var base: RingClock { get { lock.withLock { _base } } set { lock.withLock { _base = newValue } } }
@@ -133,10 +136,12 @@ final class PhoneClock: RingClock, @unchecked Sendable {
     func sleep(ms: UInt64) async { await base.sleep(ms: ms) }
     func monotonic() -> MonoReading? {
         let ms = base.nowMs()
-        return lock.withLock { _hasMonotonic ? MonoReading(bootId: "phone-\(_boot)", ms: ms) : nil }
+        return lock.withLock { _hasMonotonic ? MonoReading(ms: ms, process: _process) : nil }
     }
     /// The phone restarts: its monotonic clock links nothing before.
-    func rebootPhone() { lock.withLock { _boot += 1 } }
+    func rebootPhone() { lock.withLock { _process = UUID() } }
+    /// The app is launched again: no reading of the process before links (iOS gives an app no boot id).
+    func relaunchApp() { lock.withLock { _process = UUID() } }
 }
 
 final class DrainWorld {
@@ -153,9 +158,9 @@ final class DrainWorld {
     let ids = CountingIDs()
     let zone = SimZone()
     let gate = SessionGate()
-    let store: StateStore
+    private(set) var store: StateStore
     let ring: SimRing
-    let engine: DrainEngine
+    private(set) var engine: DrainEngine
     let ringKey: [UInt8] = Array(1 ... 16)
 
     // The server.
@@ -174,12 +179,26 @@ final class DrainWorld {
         ring = SimRing(clock: sim.clock, key: ringKey)
         try! keys.store(key: ringKey, serial: serial)
         phone = PhoneClock(sim.clock)
-        engine = DrainEngine(DrainDependencies(
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
+        let evidence = lastEvidenceMs ?? now
+        try! store.update { $0.rings[self.serial] = newRingState(lastEvidenceMs: evidence) }
+    }
+
+    private static func engine(_ ring: SimRing, _ phone: PhoneClock, _ store: StateStore, _ zone: SimZone, _ ids: CountingIDs,
+                               _ keys: MemoryKeyStore, _ sink: RecordingSink, _ notifier: RecordingNotifier, _ log: RecordingLog,
+                               _ gate: SessionGate) -> DrainEngine {
+        DrainEngine(DrainDependencies(
             transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone, ids: ids,
             state: store, keys: keys, sink: sink, notifier: notifier, log: log,
             appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
-        let evidence = lastEvidenceMs ?? now
-        try! store.update { $0.rings[self.serial] = newRingState(lastEvidenceMs: evidence) }
+    }
+
+    /// PKG-7a (the ruling of 2026-12-17): iOS ends the app and launches it again; the phone does not restart. The files
+    /// stay; the store's and the engine's memory and the monotonic clock's process are new.
+    func relaunchApp() {
+        phone.relaunchApp()
+        store = StateStore(files: faulty, directory: "/app", notifier: notifier)
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
     }
 
     var now: UInt64 { sim.clock.nowMs() }

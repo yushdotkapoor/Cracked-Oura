@@ -220,9 +220,9 @@ final class Pkg7PairingTests: XCTestCase {
     func testRA6KeepsAKeptEntrysFields() throws {
         var kept = newRingState(peripheralId: "I1", lastEvidenceMs: 1)
         kept.cursorMs = 5_000_000
-        kept.clockEpoch = ClockEpoch(epochMs: 1, atMs: 2, offsetMs: 3, mono: MonoReading(bootId: "b", ms: 4), spanMs: 5)
+        kept.clockEpoch = ClockEpoch(epochMs: 1, atMs: 2, offsetMs: 3, mono: MonoReading(run: "b", ms: 4), spanMs: 5)
         kept.cleanBeforeMs = 6
-        kept.cleanFrame = PhoneReading(wallMs: 7, mono: MonoReading(bootId: "b", ms: 8))
+        kept.cleanFrame = PhoneReading(wallMs: 7, mono: MonoReading(run: "b", ms: 8))
         kept.restartSeenMs = 9
         kept.restart = RestartNote(oldTopMs: 10, crossoverDone: false, counterBack: true, ahead: true)
         kept.frozenSinceMs = 11
@@ -288,7 +288,7 @@ final class Pkg7PairingTests: XCTestCase {
         var ring = FakeServer.ring(w.serial, state: "authorised")
         ring.cleanBeforeMs = Self.served
         ring.serverNowMs = w.now
-        let mono = MonoReading(bootId: "b", ms: 50)
+        let mono = MonoReading(run: "b", ms: 50)
         try w.store.noteCutovers([ring], phoneNowMs: w.now, mono: mono)
         XCTAssertEqual(w.state.rings[w.serial], entry, "not registered")
         ring.state = "registered"
@@ -315,7 +315,7 @@ final class Pkg7PairingTests: XCTestCase {
         ring.cleanBeforeMs = Self.served
         ring.serverNowMs = w.now
         for phone in [w.now + 300_001, w.now - 300_001] {
-            try w.store.noteCutovers([ring], phoneNowMs: phone, mono: MonoReading(bootId: "b", ms: 50))
+            try w.store.noteCutovers([ring], phoneNowMs: phone, mono: MonoReading(run: "b", ms: 50))
             XCTAssertNil(w.state.rings[w.serial]?.cleanBeforeMs)
             XCTAssertNil(w.state.rings[w.serial]?.cleanFrame)
         }

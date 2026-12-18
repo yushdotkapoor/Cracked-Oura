@@ -1222,9 +1222,12 @@ public struct BundleImporter: Sendable {
     private let uploads: UploadPauseClearing
     private let cleaner: BundleFileCleaner
     private let log: Log
+    private let confirmed: @Sendable () -> Void
 
+    /// `confirmed` runs once a bundle's credentials are in force, still within its import.
     public init(pkcs12: PKCS12Importing, confirmer: HostConfirming, connections: ConnectionFactory,
-                credentials: CredentialStore, uploads: UploadPauseClearing, cleaner: BundleFileCleaner, log: Log) {
+                credentials: CredentialStore, uploads: UploadPauseClearing, cleaner: BundleFileCleaner, log: Log,
+                confirmed: @escaping @Sendable () -> Void = {}) {
         self.pkcs12 = pkcs12
         self.confirmer = confirmer
         self.connections = connections
@@ -1232,6 +1235,7 @@ public struct BundleImporter: Sendable {
         self.uploads = uploads
         self.cleaner = cleaner
         self.log = log
+        self.confirmed = confirmed
     }
 
     /// Imports the bundle at `url`. One import at a time: while one runs, another returns
@@ -1320,6 +1324,7 @@ public struct BundleImporter: Sendable {
         }
 
         // In force from here on.
+        confirmed()
         do {
             try uploads.clearUploadPause()
         } catch {
@@ -1357,7 +1362,7 @@ public struct BundleImporter: Sendable {
         case .ok:
             return nil
         case .refused(let error):
-            log.note("upload", "bundle test call \(when): \(error.status.map(String.init) ?? "-") \(error.code ?? "-")")
+            log.note("upload", "bundle test call \(when): \(error.status.map(String.init) ?? "-") \(error.code.map(ServerError.label) ?? "-")")
             return .serverRefused(error)
         case .noAnswer(let failure):
             log.note("upload", "bundle test call \(when): no answer (\(failure))")

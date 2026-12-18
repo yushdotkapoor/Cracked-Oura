@@ -119,7 +119,8 @@ public struct CurrentCredentialsServer: UploadServerSource {
 /// An answer of the server, as far as the screen shows it.
 public struct ServerAnswer: Equatable, Sendable {
     public let status: Int
-    /// The machine code of the error body (`disk_low`, `busy`, ...), when there is one.
+    /// The machine code of the error body (`disk_low`, `busy`, ...), when there is one, as the server sent it: shown
+    /// only through `ServerError.label`.
     public let code: String?
 
     public init(status: Int, code: String?) {
@@ -169,7 +170,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     /// A3: "after 5 in a row show 'certificate problem'".
     public static let certificateProblemAfter = 5
 
-    private let outbox: UploadOutbox
+    let outbox: UploadOutbox
     private let servers: UploadServerSource
     private let clock: RingClock
     private let log: Log
@@ -388,7 +389,7 @@ public final class Uploader: BatchSink, @unchecked Sendable {
             if action == .done, let receipt {
                 log.note("upload", "\(status) \(receipt.status) new \(receipt.new) in \(elapsedMs) ms")
             } else {
-                log.note("upload", "\(status) \(code ?? "-") in \(elapsedMs) ms: \(Self.name(action))")
+                log.note("upload", "\(status) \(code.map(ServerError.label) ?? "-") in \(elapsedMs) ms: \(Self.name(action))")
             }
         case .noAnswer(let failure):
             log.note("upload", "no answer (\(failure)) in \(elapsedMs) ms: \(Self.name(action)); "

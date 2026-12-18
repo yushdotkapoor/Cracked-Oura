@@ -79,7 +79,8 @@ final class SimulatorSecurityTests: XCTestCase {
     }
 
     /// The dashboard token's kind of item: found without asking, and not readable where nobody may be asked. A simulator
-    /// may have no passcode, without which there is no such item; the phone's checks are docs/dev/dashboard-lock-checks.md.
+    /// may have no passcode, without which there is no such item, or hand it over without asking; the phone's checks
+    /// are docs/dev/dashboard-lock-checks.md.
     func testAnItemOfTheOwnerIsNotReadWithoutAsking() throws {
         let keychain = SecProtectedKeychain()
         defer { try? keychain.deleteAll(service: Self.service) }
@@ -93,8 +94,13 @@ final class SimulatorSecurityTests: XCTestCase {
         XCTAssertFalse(try keychain.contains(service: Self.service, account: "b"))
         let silent = LAContext()
         silent.interactionNotAllowed = true
-        XCTAssertThrowsError(try keychain.read(service: Self.service, account: "a", context: silent)) {
-            XCTAssertEqual($0 as? KeychainError, .status(errSecInteractionNotAllowed))
+        var handedOver = false
+        do {
+            let data = try keychain.read(service: Self.service, account: "a", context: silent)
+            handedOver = Self.onSimulator && data == [1, 2, 3]
+            XCTAssertTrue(handedOver, "the read was not refused: \(String(describing: data))")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecInteractionNotAllowed))
         }
         XCTAssertThrowsError(try keychain.add(service: Self.service, account: "a", data: [4])) {
             XCTAssertEqual($0 as? KeychainError, .duplicate)
@@ -103,6 +109,18 @@ final class SimulatorSecurityTests: XCTestCase {
         try keychain.deleteAll(service: Self.service)
         for account in ["a", "b"] { XCTAssertFalse(try keychain.contains(service: Self.service, account: account)) }
         try keychain.deleteAll(service: Self.service) // none left: not an error
+        // Last, and only with no failure above: a skip must not hide one.
+        if handedOver, (testRun?.failureCount ?? 0) == 0 {
+            throw XCTSkip("the simulator handed over a protected item without asking; check 2 on the iPhone decides")
+        }
+    }
+
+    private static var onSimulator: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
     }
 
     func testThePKCS12ImportAndTheIdentityKeychain() throws {
@@ -165,6 +183,7 @@ final class SimulatorSecurityTests: XCTestCase {
         XCTAssertEqual(try answer(ca: Fixture.ca, address: other), .cancel)
         // The delegate's methods are reachable, so URLSession never falls back to the system's roots.
         let pinned = TLSPolicy(address: testAddress, caDER: try Fixture.bytes(Fixture.ca))
+        XCTAssertTrue(PinnedTLSDelegate(policy: pinned, identity: nil).isWired, "a selector is not there: no connection at all, uploads included")
         XCTAssertNotNil(PinnedURLSessionTransport(policy: pinned, identity: nil))
     }
 }

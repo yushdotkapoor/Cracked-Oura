@@ -32,8 +32,8 @@ Expected: no failed step. Two tests matter most:
 - `testDeletingAServiceLeavesTheOthers`: deleting the dashboard token leaves the ring key and the server's credentials
   alone. If it fails, send the summary and install nothing.
 - `testAnItemOfTheOwnerIsNotReadWithoutAsking`: if it is listed as skipped, the simulator keeps no item that needs a
-  passcode, and only section 2 can show this. If it fails because the item could be read without asking, send the summary:
-  the simulator is then no proof either way, and check 2 decides.
+  passcode, or handed one over without asking. Either way it is no proof, and check 2 on the iPhone decides. If it fails,
+  send the summary and install nothing.
 
 ## 2. On the iPhone
 
@@ -48,9 +48,10 @@ Get a code on the server with `cli ring grant-dashboard` (setup.md 7.6) for chec
 | 3 | Close the app in the app switcher and open it. Cancel the Face ID question, go to **Status**, wait, then go back to Today | The app opens on Today, and Face ID asks once. Nothing asks on Status. Back on Today, Face ID asks once more. Never "Dashboard access is not set up" | iOS asks on Status, asks twice in a row on Today, or the token is not found |
 | 4 | At the Face ID question, cancel | Today stays locked, shows no value and does not ask again until you leave the tab or the app; Status and Ring still work | any health value shows, or iOS asks again at once |
 | 5 | Cover the camera until iOS offers the passcode, and type it | Today loads | the passcode is not offered |
-| 6 | With a new code: **Continue**, and lock the phone with the side button at once. Wait a minute, unlock, open the app | One of three. (a) The locked Today, and Face ID opens it. (b) "Access could not be saved on this iPhone. Run the command again for a new code.", and a new code then works. (c) "No usable answer from your server. The code may be used up: if it is refused now, run the command again.", and the same code or a new one then works | any other text, or a locked Today that does not open |
+| 6 | On the server, run `cli ring revoke-device <phone>-dash` (keep the `-dash`: without it the phone's uploads stop), then print a new code. On Today, unlock and pull down, tap **Get access** and type the code. Then **Continue**, and lock the phone with the side button at once. Wait a minute, unlock, open the app | One of three. (a) The locked Today, and Face ID opens it. (b) "Access could not be saved on this iPhone. Run the command again for a new code.", and a new code then works. (c) "No usable answer from your server. The code may be used up: if it is refused now, run the command again.", and the same code or a new one then works | any other text, or a locked Today that does not open |
 | 7 | With Today unlocked, open the app switcher, then pull down the notification centre over the app | The app's card shows the tabs and the sync line, and no health value | any value, chart or the typed code shows |
 | 8 | With Xcode not attached (under its debugger iOS does not suspend the app), open the app from its Home Screen icon and unlock Today. Go to the Home Screen and leave the app in the background for over 5 minutes. Open it from its icon again and watch the screen as it comes up | Today comes up without its page, then locked, and Face ID asks once. After Face ID, Today loads | any health value or the typed code shows before the lock, even for a frame |
+| 9 | As check 8, but come back after about one minute | Today comes up with its page and loads again. Face ID does not ask | Face ID asks. Then open **Status** and send the sync log (setup.md 7.7): its newest `clocks:` line says `no monotonic clock` if the app could not read that clock. `no boot id` is normal |
 
 Check 6 is a matter of timing. iOS still lets the app save for about 10 seconds after the phone is locked, and it may stop
 the app before the answer comes, so (b) may never appear. Not seeing (b) proves nothing: note which one you saw, and do

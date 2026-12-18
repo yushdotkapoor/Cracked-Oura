@@ -82,10 +82,13 @@ public enum Schedule {
     /// does not change it (a1 G5-1). The app also requires the session gate to be open (amendment 15 G-5);
     /// that is held in memory by `SessionGate`, not in the state.
     public static func due(_ state: AppState, serial: String, nowMs: UInt64) -> Bool {
-        guard paired(state, serial: serial), state.syncLatch == nil, state.drainPause == nil,
-              let ring = state.rings[serial]
-        else { return false }
+        guard mayArm(state, serial: serial), let ring = state.rings[serial] else { return false }
         return waitMs(ring, nowMs: nowMs) == 0
+    }
+
+    /// `due` without the time: what must also hold for a connect that iOS starts only at `next_attempt_ms`.
+    public static func mayArm(_ state: AppState, serial: String) -> Bool {
+        paired(state, serial: serial) && state.syncLatch == nil && state.drainPause == nil
     }
 
     /// The time left until the ring's next attempt: 0 once `next_attempt_ms` has come, and also when it lies

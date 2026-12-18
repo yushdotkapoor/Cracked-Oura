@@ -173,8 +173,8 @@ public final class DrainEngine: @unchecked Sendable {
     static func resetRefusal(ring: RingState, end: SessionEnd, sessionStartMs: UInt64, sessionStartMono: MonoReading? = nil,
                              read: ResetRead, serial: String, token: ResetReadToken?, nowMono: MonoReading?) -> ResetTerm? {
         guard !ring.replaying, ring.resetReadDone == read.id else { return .reReadIncomplete }
-        guard let t = token, t.id == ring.resetReadDone, t.serial == serial, let n = nowMono, n.bootId == t.mono.bootId,
-              n.ms >= t.mono.ms, n.ms - t.mono.ms <= Self.resetFreshMs else { return .judgedLate }
+        guard let t = token, t.id == ring.resetReadDone, t.serial == serial, let n = nowMono,
+              let fresh = n.elapsedMs(since: t.mono), fresh <= Self.resetFreshMs else { return .judgedLate }
         // The FINAL that clears `replaying` is never a pass limit's or a yield's, so this is `stoppedShort`.
         guard end == .caughtUp else { return .stoppedShort }
         guard ring.restartSeenMs == nil else { return .restart }
@@ -186,7 +186,7 @@ public final class DrainEngine: @unchecked Sendable {
         guard epoch.spanMs <= Self.maxSpanMs else { return .syncAgain }
         if let note = ring.restart, !note.crossoverDone, note.counterBack { return note.ahead ? .aheadNote : .restart }
         if let m = sessionStartMono {
-            guard let em = epoch.mono, em.bootId == m.bootId, em.ms > m.ms else { return ring.frozenSinceMs != nil ? .frozen : .syncAgain }
+            guard let em = epoch.mono, let after = em.elapsedMs(since: m), after > 0 else { return ring.frozenSinceMs != nil ? .frozen : .syncAgain }
         } else if epoch.mono != nil {
             return .syncAgain
         }
@@ -299,8 +299,8 @@ public final class DrainEngine: @unchecked Sendable {
     /// that the phone clock did not step since the snapshot (by more than the 2 s of whole seconds and reading).
     public static func reportableCleanBefore(snapshotMs: UInt64, snapshotMono: MonoReading?, nowMs: UInt64,
                                              nowMono: MonoReading?) -> UInt64? {
-        guard let a = snapshotMono, let b = nowMono, a.bootId == b.bootId, b.ms >= a.ms, nowMs >= snapshotMs else { return nil }
-        let step = Int64(nowMs - snapshotMs) - Int64(b.ms - a.ms)
+        guard let a = snapshotMono, let elapsed = nowMono?.elapsedMs(since: a), nowMs >= snapshotMs else { return nil }
+        let step = Int64(nowMs - snapshotMs) - Int64(elapsed)
         return abs(step) <= 2_000 ? snapshotMs : nil
     }
 
@@ -347,9 +347,9 @@ public final class DrainEngine: @unchecked Sendable {
     /// before CR5 and reset nothing. Nil, nothing to count from: stop at once, with no judgement and no further ring step.
     /// It does not take the token and admits nothing: `resetRefusal` still checks `resetFreshMs` before CR6's commit.
     public func resetUploadTimeLeftMs(serial: String) -> UInt64? {
-        guard let t = lock.withLock({ resetTokens[serial] }), let n = deps.clock.monotonic(), n.bootId == t.mono.bootId,
-              n.ms >= t.mono.ms else { return nil }
-        return Self.resetUploadShareMs - min(n.ms - t.mono.ms, Self.resetUploadShareMs)
+        guard let t = lock.withLock({ resetTokens[serial] }), let elapsed = deps.clock.monotonic()?.elapsedMs(since: t.mono)
+        else { return nil }
+        return Self.resetUploadShareMs - min(elapsed, Self.resetUploadShareMs)
     }
 
     /// Runs one session for the ring `serial`. `fromPairing` is true only for the wizard's R16 drain, which
@@ -1385,8 +1385,8 @@ public final class DrainEngine: @unchecked Sendable {
             ring.clockEpoch = ClockEpoch(epochMs: Int64(at) - Int64(ownMs), atMs: at, offsetMs: 0, mono: s.sentMono, spanMs: 0)
             // Rule CLEAN: the clean time into this link's clock frame, through the monotonic clock; dropped when unlinked.
             if let clean = ring.cleanBeforeMs {
-                if let f = ring.cleanFrame, let m = s.sentMono, m.bootId == f.mono.bootId, m.ms >= f.mono.ms {
-                    var step = (Int64(at) - Int64(f.wallMs)) - Int64(m.ms - f.mono.ms)
+                if let f = ring.cleanFrame, let fm = f.mono, let elapsed = s.sentMono?.elapsedMs(since: fm) {
+                    var step = (Int64(at) - Int64(f.wallMs)) - Int64(elapsed)
                     if abs(step) <= 2_000 { step = 0 }
                     ring.cleanBeforeMs = UInt64(max(0, Int64(clean) + step))
                 } else {
@@ -1400,9 +1400,9 @@ public final class DrainEngine: @unchecked Sendable {
         var step: Int64 = 0
         var linked = false
         var span = at > e.atMs ? at - e.atMs : 0
-        if let m = s.sentMono, let em = e.mono, m.bootId == em.bootId, m.ms >= em.ms {
+        if let em = e.mono, let elapsed = s.sentMono?.elapsedMs(since: em) {
             linked = true
-            span = m.ms - em.ms
+            span = elapsed
             step = (Int64(at) - Int64(e.atMs)) - Int64(span)
             if abs(step) <= 2_000 { step = 0 }   // whole seconds and the two readings
             if step != 0 { lines.append("clock: the phone's clock moved \(step / 1000) s against its monotonic clock") }
@@ -1463,7 +1463,7 @@ public final class DrainEngine: @unchecked Sendable {
     private func aboveTheCounter(_ s: Session, _ ring: inout RingState, ownMs: UInt64, at: UInt64, now: UInt64,
                                  monoNow: MonoReading?) -> [String] {
         var since = now > at ? now - at : 0
-        if let a = s.sentMono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = max(since, b.ms - a.ms) }
+        if let a = s.sentMono, let elapsed = monoNow?.elapsedMs(since: a) { since = max(since, elapsed) }
         let bound = ownMs + since + Self.epochToleranceMs + since / Self.epochDriftDivisor
         let cursor = (s.unconfirmed ?? s.confirming)?.cursorMs ?? ring.cursorMs
         guard cursor > bound else { return [] }
@@ -1492,11 +1492,13 @@ public final class DrainEngine: @unchecked Sendable {
         if s.ownClockKept, let own = s.ownClockKeptMs {   // this session's, as G2's note (the reference may not have followed)
             let at = s.sentClockS * 1000
             since = now > at ? now - at : 0
-            if let a = s.sentMono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = max(since, b.ms - a.ms) }
+            if let a = s.sentMono, let elapsed = monoNow?.elapsedMs(since: a) { since = max(since, elapsed) }
             counter = Int64(own) + Int64(since)
         } else {
             since = now > e.atMs ? now - e.atMs : 0
-            if let a = e.mono, let b = monoNow, a.bootId == b.bootId, b.ms >= a.ms { since = b.ms - a.ms }
+            // After a relaunch `e.mono` is gone (the ruling of 2026-12-17): the phone's clock alone, which a later session
+            // with its own 0x42 checks again before CR4 can hold (CR4 needs this session's epoch).
+            if let a = e.mono, let elapsed = monoNow?.elapsedMs(since: a) { since = elapsed }
             counter = Int64(e.atMs) - e.offsetMs - e.epochMs + Int64(since)
         }
         let bound = counter + Int64(Self.epochToleranceMs + since / Self.epochDriftDivisor)

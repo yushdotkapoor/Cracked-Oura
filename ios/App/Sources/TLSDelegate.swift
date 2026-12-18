@@ -282,11 +282,17 @@ final class SecTrustObject: ServerTrustObject {
 /// only, so that every challenge (server trust included) arrives with its task, and it does not implement
 /// the session-level one. The selectors are written out, so that a signature that differs between SDKs
 /// cannot silently leave a method unconnected; `isWired` checks them at run time.
-public final class PinnedTLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+///
+/// The data methods only hand on the answers with a size limit: for a task with a completion handler URLSession does
+/// not call them.
+public final class PinnedTLSDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let challengeSelector = "URLSession:task:didReceiveChallenge:completionHandler:"
     static let redirectSelector = "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"
+    static let dataSelectors = ["URLSession:dataTask:didReceiveResponse:completionHandler:", "URLSession:dataTask:didReceiveData:",
+                                "URLSession:task:didCompleteWithError:"]
     static let sessionChallengeSelector = "URLSession:didReceiveChallenge:completionHandler:"
 
+    let limited = LimitedAnswers()
     private let policy: TLSPolicy
     private let identity: SecClientIdentity?
     private let lock = NSLock()
@@ -300,6 +306,7 @@ public final class PinnedTLSDelegate: NSObject, URLSessionTaskDelegate, @uncheck
     var isWired: Bool {
         responds(to: NSSelectorFromString(Self.challengeSelector))
             && responds(to: NSSelectorFromString(Self.redirectSelector))
+            && Self.dataSelectors.allSatisfy { responds(to: NSSelectorFromString($0)) }
             && !responds(to: NSSelectorFromString(Self.sessionChallengeSelector))
     }
 
@@ -339,6 +346,22 @@ public final class PinnedTLSDelegate: NSObject, URLSessionTaskDelegate, @uncheck
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    @objc(URLSession:dataTask:didReceiveResponse:completionHandler:)
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                           completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        completionHandler(limited.takes(response, of: dataTask.taskIdentifier) ? .allow : .cancel)
+    }
+
+    @objc(URLSession:dataTask:didReceiveData:)
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !limited.takes(data, of: dataTask.taskIdentifier) { dataTask.cancel() }
+    }
+
+    @objc(URLSession:task:didCompleteWithError:)
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        limited.ended(task.taskIdentifier, error: error)
     }
 }
 #endif

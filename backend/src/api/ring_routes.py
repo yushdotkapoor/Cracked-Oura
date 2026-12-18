@@ -355,6 +355,8 @@ async def dashboard_token(request: Request) -> Response:
 @_guarded
 async def store_sync_log(request: Request) -> Response:
     device_id = _device_only(request)
+    if not synclog.may_store(device_id):  # the token check lets a device without a certificate pass
+        raise RingError(401, "bad_token")
     length = _declared_length(request, synclog.MAX_BYTES)
     retry_after = limits.sync_log_refusal(device_id)
     if retry_after is not None:

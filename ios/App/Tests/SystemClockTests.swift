@@ -15,32 +15,59 @@ final class SystemClockTests: XCTestCase {
         XCTAssertTrue(before <= now && now <= after, "\(before) <= \(now) <= \(after)")
     }
 
-    /// PKG-7 (S11): the same boot, and time that passes. Off Apple's systems there is none.
-    func testMonotonicCountsWithinOneBoot() async throws {
+    /// PKG-7 (S11): time that passes, whatever the phone's time is; none when the clock cannot be read.
+    func testMonotonicCounts() async throws {
         let clock = SystemClock(now: { Date(timeIntervalSince1970: 0) })   // the wall clock has no part in it
-        #if canImport(Darwin)
         let a = try XCTUnwrap(clock.monotonic())
         await clock.sleep(ms: 60)
-        let b = try XCTUnwrap(clock.monotonic())
-        XCTAssertNotNil(UUID(uuidString: a.bootId), a.bootId)
-        XCTAssertEqual(a.bootId, b.bootId)
-        XCTAssertTrue(b.ms >= a.ms + 55 && b.ms < a.ms + 2000, "\(a.ms), \(b.ms)")
-        #else
-        XCTAssertNil(clock.monotonic())
-        #endif
+        let passed = try XCTUnwrap(clock.monotonic()?.elapsedMs(since: a))
+        XCTAssertTrue(passed >= 55 && passed < 2000, "\(passed) ms")
+        XCTAssertNil(SystemClock(now: { Date() }, sinceBootNs: { 0 }).monotonic())
     }
 
-    /// Linux cannot run the Darwin path, so its source is checked: `CLOCK_MONOTONIC` counts through sleep, the clocks that
-    /// stop then are not read, and the boot is the kernel's.
+    /// The phone's real clock measures a stay, so a short one does not lock: on the iPhone it did, every time, for want of
+    /// a boot id.
+    func testAShortStayMeasuredByTheRealClockDoesNotLock() {
+        var policy = LockPolicy(clock: SystemClock())
+        policy.unlock()
+        policy.enterBackground()
+        XCTAssertFalse(policy.enterForeground())
+    }
+
+    /// The same clock over a minute and over the limit, with the phone's time set forwards or back meanwhile; and one
+    /// that fails at either end of the stay.
+    func testTheRealClocksReadingsLockAfterFiveMinutes() {
+        final class Source: @unchecked Sendable { var wall = 1_800_000_000.0, ns: UInt64 = 7_000_000_000 }
+        let second: UInt64 = 1_000_000_000
+        let cases: [(from: UInt64, to: UInt64, locks: Bool)] = [
+            (7 * second, 67 * second, false), (7 * second, 307 * second - 1_000_000, false), (7 * second, 307 * second, true),
+            (7 * second, 86_407 * second, true), (7 * second, 6 * second, true), (7 * second, 0, true), (0, 67 * second, true),
+        ]
+        for (from, to, locks) in cases {
+            for wallStep in [0, 60, 3_600, -3_600, 86_400] as [Double] {
+                let source = Source()
+                var policy = LockPolicy(clock: SystemClock(now: { Date(timeIntervalSince1970: source.wall) }, sinceBootNs: { source.ns }))
+                policy.unlock()
+                source.ns = from
+                policy.enterBackground()
+                (source.wall, source.ns) = (source.wall + wallStep, to)
+                XCTAssertEqual(policy.enterForeground(), locks, "\(from) to \(to), the phone's time set by \(wallStep) s")
+            }
+        }
+    }
+
+    /// Linux cannot run the Darwin path, so its source is checked: `CLOCK_MONOTONIC_RAW` counts through sleep and has no wall
+    /// clock in it. Not read: plain `CLOCK_MONOTONIC`, which has, the clocks that stop in sleep, and a kernel value that iOS
+    /// does not offer to apps.
     func testTheMonotonicClockIsTheOneThatCountsThroughSleep() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/SystemClock.swift")
         let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
             .filter { !$0.drop(while: { $0 == " " }).hasPrefix("//") }.joined(separator: "\n")
-        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC)"))
-        XCTAssertTrue(code.contains("\"kern.bootsessionuuid\""))
-        for stops in ["CLOCK_UPTIME_RAW", "CLOCK_MONOTONIC_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock"] {
-            XCTAssertFalse(code.contains(stops), stops)
+        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"))
+        XCTAssertFalse(code.replacingOccurrences(of: "CLOCK_MONOTONIC_RAW", with: "").contains("CLOCK_MONOTONIC"))
+        for never in ["CLOCK_UPTIME_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock", "sysctl"] {
+            XCTAssertFalse(code.contains(never), never)
         }
     }
 

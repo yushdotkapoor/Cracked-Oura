@@ -72,6 +72,9 @@ public final class SyncLogSender: @unchecked Sendable {
             let status = error.status ?? 0
             log.note("upload", "sync log: refused, status \(status)")
             return Self.text(status: status, code: error.code)
+        case .noAnswer(.tooLarge):
+            log.note("upload", "sync log: the answer is too large")
+            return "Your server gave no usable answer. `cli ring diag` on it shows whether the log came."
         case .noAnswer(let failure):
             log.note("upload", "sync log: no answer (\(failure))")
             return "No answer from your server (\(failure))."
@@ -82,10 +85,10 @@ public final class SyncLogSender: @unchecked Sendable {
         switch (status, code) {
         case (401, _), (403, _): return "Your server does not accept this phone's connection."
         case (404, _): return "Your server needs an update before it can take the sync log."
-        case (429, "rate"): return "Your server takes 6 logs an hour. Try again later."
+        case (429, "rate"): return "Your server takes no more logs just now. Try again later."
         case (429, "byte_budget"): return "Your server has taken all the data it accepts today. Try again tomorrow."
         case (500, _), (503, _): return "Your server could not store the log. Try again later."
-        default: return "Your server did not take the log (\(status)\(code.map { " " + $0 } ?? ""))."
+        default: return "Your server did not take the log (\(status)\(code.map { " " + ServerError.label($0) } ?? ""))."
         }
     }
 }

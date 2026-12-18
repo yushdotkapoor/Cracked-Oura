@@ -99,8 +99,9 @@ public protocol BLEDriver: AnyObject, Sendable {
     func setHandler(_ handler: @escaping @Sendable (_ attempt: UInt64, _ event: BLEEvent) -> Void)
     /// Starts attempt `attempt`: with an identifier, connect to that known peripheral; without, scan for
     /// the ring's service and connect to the first peripheral found. Then discover and subscribe. Ends in
-    /// `.ready` or `.failed`; until then it stays pending, as a CoreBluetooth connect does.
-    func start(attempt: UInt64, peripheralId: String?)
+    /// `.ready` or `.failed`; until then it stays pending, as a CoreBluetooth connect does. `afterMs`: iOS starts
+    /// a connect to a known peripheral only after this long, also when the app is suspended by then.
+    func start(attempt: UInt64, peripheralId: String?, afterMs: UInt64)
     /// Writes with response to the write characteristic. Ends in `.wrote`.
     func write(attempt: UInt64, bytes: [UInt8])
     /// Stops scanning and drops the connection or the pending connect. Safe at any time.
@@ -214,10 +215,10 @@ public final class BLECentral: @unchecked Sendable {
     }
 
     /// Starts the driver for `attempt` unless that attempt is already over.
-    func start(attempt: UInt64, peripheralId: String?) {
+    func start(attempt: UInt64, peripheralId: String?, afterMs: UInt64) {
         lock.withLock {
             guard link?.attempt == attempt else { return }
-            driver.start(attempt: attempt, peripheralId: peripheralId)
+            driver.start(attempt: attempt, peripheralId: peripheralId, afterMs: afterMs)
         }
     }
 
@@ -331,7 +332,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
 
     /// `connect()`, returning the number of the attempt it made, so that its maker can end that attempt
     /// only (`disconnect(attempt:)`) and tell whether it still holds the link (`currentAttempt`; WP6d).
-    func connectAttempt() async throws -> UInt64 {
+    func connectAttempt(afterMs: UInt64 = 0) async throws -> UInt64 {
         let started: (attempt: UInt64, peripheralId: String?) = try lock.withLock {
             guard case .idle = phase else { throw BLEError.busy }
             attempt = try central.claim(self)
@@ -364,7 +365,7 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
                 if let early {
                     waiter.resume(with: early)
                 } else {
-                    central.start(attempt: started.attempt, peripheralId: started.peripheralId)
+                    central.start(attempt: started.attempt, peripheralId: started.peripheralId, afterMs: afterMs)
                 }
             }
         } onCancel: {
@@ -585,6 +586,7 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     private var attempt: UInt64 = 0
     private var active = false
     private var wantedId: String?
+    private var afterMs: UInt64 = 0
     private var peripheral: CBPeripheral?
     private var restored: [CBPeripheral] = []
     private var writeCharacteristic: CBCharacteristic?
@@ -611,11 +613,12 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         queue.async { self.handler = handler }
     }
 
-    public func start(attempt: UInt64, peripheralId: String?) {
+    public func start(attempt: UInt64, peripheralId: String?, afterMs: UInt64) {
         queue.async {
             self.reset()
             self.attempt = attempt
             self.wantedId = peripheralId
+            self.afterMs = afterMs
             self.active = true
             self.makeCentral()
             self.proceed()
@@ -732,7 +735,10 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
             found.discoverServices([serviceUUID])
         } else {
             // Stays pending until the ring is in range; CoreBluetooth has no timeout of its own.
-            central?.connect(found, options: nil)
+            // Whole seconds. iOS has the request, so a suspended app still gets the connection. Measured so far only by
+            // others, with 30 s; 3 hours is to be checked on the phone (docs/dev/ring-device-tests.md, J5).
+            let seconds = Int((afterMs + 999) / 1000)
+            central?.connect(found, options: seconds > 0 ? [CBConnectPeripheralOptionStartDelayKey: NSNumber(value: seconds)] : nil)
         }
     }
 

@@ -23,8 +23,10 @@ One row per day: the latest, and the nearest days with data 1, 30 and 180 days b
 | WARM1_MS to WARM3_MS | the same call again |
 | NEW_WRITE_MS | the first call after an upload (simulated in memory; nothing is written) |
 
-The target is at most 40960 bytes, and a few seconds (a few thousand ms) in COLD_MS and NEW_WRITE_MS. The phone
-gives up after 20000 ms.
+The server never sends more than 40960 bytes: it cuts long tag and workout names, and if that is not enough it
+sends a section as one line of text ("Tags: too much text to show for this day."). A normal day is about a third of
+that. The target for COLD_MS and NEW_WRITE_MS is a few seconds (a few thousand ms). The phone gives up after
+20000 ms.
 
 - "the database changed during the measurement": an upload or an import came in. Run the command again.
 - "... or a write was in progress; run it again": do that. If it fails again, the data or the code is the cause:

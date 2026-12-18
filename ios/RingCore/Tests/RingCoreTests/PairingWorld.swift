@@ -795,6 +795,7 @@ final class PairingWorld: @unchecked Sendable {   // every task runs on the test
         ring.dropLink()
         sim = Sim(nowMs: sim.clock.nowMs())
         phone.base = sim.clock
+        phone.relaunchApp()
         ring.clock = sim.clock
         server.clock = sim.clock
         owner.clock = sim.clock

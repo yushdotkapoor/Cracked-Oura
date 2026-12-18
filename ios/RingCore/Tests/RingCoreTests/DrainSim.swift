@@ -83,7 +83,7 @@ final class SimClock: RingClock, @unchecked Sendable {
 
     func nowMs() -> UInt64 { lock.withLock { now } }
     /// PKG-7 (S11): the sim's time is the phone's true time; one phone boot.
-    func monotonic() -> MonoReading? { MonoReading(bootId: "sim", ms: nowMs()) }
+    func monotonic() -> MonoReading? { MonoReading(run: "sim", ms: nowMs()) }
 
     func sleep(ms: UInt64) async {
         let id: Int = lock.withLock {

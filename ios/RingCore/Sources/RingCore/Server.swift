@@ -18,6 +18,22 @@ public struct ServerError: Error, Equatable {
     }
 }
 
+extension ServerError {
+    /// The codes of the server's tables (backend/src/ring/errors.py, backend/src/api/app_routes.py), and the app's own.
+    static let knownCodes: Set<String> = [
+        "bad_container", "bad_header", "bad_record", "bad_body", "no_credentials", "bad_token", "scope",
+        "ring_not_authorised", "ring_not_registered", "synthetic_serial", "role_mismatch", "unknown_ring", "not_found",
+        "batch_conflict", "key_exists", "key_mismatch", "another_ring_active", "not_repair_device", "reset_not_allowed",
+        "dashboard_not_granted", "length_required", "too_large", "bad_media_type", "rate", "byte_budget", "busy",
+        "role_not_set", "disk_low", "internal", "bad_day", "no_data",
+        noServer, "bad_argument", "bad_response",
+    ]
+
+    /// What a log line or the screen says for a code: the code when the app knows it, a fixed word for any other, which
+    /// is whatever the server sent. Decisions use the code itself.
+    public static func label(_ code: String) -> String { knownCodes.contains(code) ? code : "unknown code" }
+}
+
 /// The fields of the ring object (A4) that the app uses; other keys are ignored.
 public struct RingInfo: Equatable, Sendable {
     public var serial: String
