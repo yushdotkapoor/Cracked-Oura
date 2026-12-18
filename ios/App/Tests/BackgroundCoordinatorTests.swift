@@ -618,6 +618,25 @@ final class BackgroundCoordinatorTests: XCTestCase {
         XCTAssertEqual(completions.all, ["false"], "exactly once")
     }
 
+    /// Without expiry the task is completed only once the pass has ended (review 046e430d F1): completed at its
+    /// start, iOS would suspend the app before the upload.
+    func testRefreshTaskRunWaitsForThePass() async {
+        let pass = AsyncGate()
+        await pass.acquire()
+        let upload = Task { await pass.acquire(); pass.release() }
+        let completions = CallList()
+        let end = RefreshTaskEnd(waitingFor: upload) { completions.add("\($0)") }
+        let refresh = Task { await end.run() }
+        for _ in 0 ..< 100 { await Task.yield() }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(completions.all, [], "not before the pass ends")
+
+        pass.release()
+        let completedByRun = await refresh.value
+        XCTAssertTrue(completedByRun)
+        XCTAssertEqual(completions.all, ["true"])
+    }
+
     /// The pass's end completes the task as successful; a later expiry does nothing.
     func testRefreshTaskCompletesOnceWhenThePassEnds() async {
         for upload in [Task<Void, Never> {}, nil] {
