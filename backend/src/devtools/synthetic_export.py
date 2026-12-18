@@ -16,6 +16,8 @@ The data has planted, known effects so the insights engine has something real to
 - weekends                 -> bedtime ~50 min later, fewer steps on Sundays
 - slow trend               -> HRV improves ~8 ms over the whole period
 - steps <-> activity score, total sleep <-> sleep score (strong positive)
+The 30-s movement classes and the per-minute MET come from a second random stream (default_rng([seed, 1])), so
+every other column is byte-identical to the export before they were added.
 Use KNOWN_EFFECTS to assert against in tests.
 """
 from __future__ import annotations
@@ -137,6 +139,36 @@ def _hypnogram(rng: np.random.Generator, n_slots: int, latency_slots: int, deep_
     return "".join(out)
 
 
+# Per 5-min hypnogram character: the chance a 30-s slot moves, and the moving classes' weights (2, 3, 4).
+_MOVE_CHANCE = {"1": 0.03, "2": 0.10, "3": 0.12, "4": 0.60}
+_MOVE_CLASSES = (["2", "3", "4"], [0.6, 0.3, 0.1])
+
+
+def _movement(rng: np.random.Generator, phases: str) -> str:
+    """movement_30_sec: 10 classes per hypnogram character, '1' still, '2'-'4' moving."""
+    out = []
+    for phase in phases:
+        moving = rng.random(10) < _MOVE_CHANCE[phase]
+        classes = rng.choice(_MOVE_CLASSES[0], size=10, p=_MOVE_CLASSES[1])
+        out.extend(c if m else "1" for m, c in zip(moving, classes))
+    return "".join(out)
+
+
+def _met(rng: np.random.Generator, workout: Optional[str]) -> List[float]:
+    """1440 per-minute MET values from local midnight: rest at night, light by day, the workout at 17:30."""
+    items = []
+    for minute in range(1440):
+        hour = minute / 60
+        if hour < 7 or hour >= 23:
+            met = 0.9 + 0.1 * rng.random()
+        elif workout and 17.5 <= hour < 18.5:
+            met = {"easy": 4.0, "moderate": 6.0, "hard": 8.5}[workout] + rng.normal(0, 0.5)
+        else:
+            met = 1.2 + rng.gamma(1.5, 0.4)
+        items.append(round(float(met), 1))
+    return items
+
+
 def _night(rng: np.random.Generator, st: DayState, idx: int, n_days: int) -> Night:
     wake_day = st.day
     weekend_night = (wake_day - timedelta(days=1)).weekday() in (4, 5)  # Fri/Sat nights
@@ -214,6 +246,7 @@ def _night(rng: np.random.Generator, st: DayState, idx: int, n_days: int) -> Nig
 def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict[str, str]:
     """Returns {filename: csv_text} for a synthetic export covering `days` days ending at `end`."""
     rng = np.random.default_rng(seed)
+    rng_added = np.random.default_rng([seed, 1])  # movement_30_sec and met only; leaves rng's draws unchanged
     end = end or date.today()
     start = end - timedelta(days=days - 1)
     all_days = [start + timedelta(days=i) for i in range(days)]
@@ -294,6 +327,7 @@ def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict
             _json_cell({"interval": 300.0, "items": n.hr, "timestamp": _iso(n.bedtime_start)}),
             _json_cell({"interval": 300.0, "items": n.hrv, "timestamp": _iso(n.bedtime_start)}),
             _json_cell(readiness_json), int(rng.integers(-3, 4)), round(float(rng.normal(0, 1.5)), 1),
+            _movement(rng_added, n.phases),
         ])
         dailysleep.append([f"syn-ds-{n.day}", n.day.isoformat(), sleep_score, f"{n.day}T00:00:00.000-05:00",
                            _json_cell({"deep_sleep": int(c_deep), "efficiency": int(c_eff), "latency": int(c_lat),
@@ -352,6 +386,8 @@ def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict
             sed_t, int(rng.integers(20000, 30000)), int(rng.integers(0, 3600)), int(rng.integers(0, 3)),
             550, 10000, int(max(0, 10000 - steps * 0.75)), _json_cell(ac), "".join(classes),
             f"{d}T04:00:00.000-05:00",
+            _json_cell({"interval": 60.0, "items": _met(rng_added, st.workout),
+                        "timestamp": f"{d}T00:00:00.000-05:00"}),
         ])
 
         stress_high = int(max(0, rng.normal(5400, 2400) + (3600 if st.ill else 0) + (1800 if "alcohol" in st.tags else 0)))
@@ -388,7 +424,7 @@ def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict
          "deep_sleep_duration", "rem_sleep_duration", "light_sleep_duration", "awake_time", "time_in_bed",
          "average_heart_rate", "average_hrv", "lowest_heart_rate", "average_breath", "restless_periods", "period",
          "sleep_algorithm_version", "low_battery_alert", "sleep_phase_5_min", "heart_rate", "hrv", "readiness",
-         "sleep_score_delta", "readiness_score_delta"], sleepmodel)
+         "sleep_score_delta", "readiness_score_delta", "movement_30_sec"], sleepmodel)
     files["dailysleep.csv"] = _csv(["id", "day", "score", "timestamp", "contributors"], dailysleep)
     files["sleeptime.csv"] = _csv(["id", "day", "optimal_bedtime", "recommendation", "status"], sleeptime)
     files["dailyspo2.csv"] = _csv(["id", "day", "spo2_percentage", "breathing_disturbance_index"], spo2)
@@ -402,7 +438,7 @@ def generate(days: int = 240, end: Optional[date] = None, seed: int = 7) -> Dict
          "equivalent_walking_distance", "high_activity_time", "high_activity_met_minutes", "medium_activity_time",
          "medium_activity_met_minutes", "low_activity_time", "low_activity_met_minutes", "sedentary_time",
          "resting_time", "non_wear_time", "inactivity_alerts", "target_calories", "target_meters", "meters_to_target",
-         "contributors", "class_5_min", "timestamp"], activity_rows)
+         "contributors", "class_5_min", "timestamp", "met"], activity_rows)
     files["workout.csv"] = _csv(["id", "activity", "calories", "day", "distance", "end_datetime", "intensity", "label",
                                  "source", "start_datetime"], workout_rows)
     files["session.csv"] = _csv(["id", "day", "start_datetime", "end_datetime", "type", "mood"], session_rows)

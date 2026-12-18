@@ -29,8 +29,11 @@ class ActivityProcessor(IngestionBase):
             try:
                 contributors = self._parse_json_col(row.get('contributors')) or {}
                 
-                # Start time for daily sequences is midnight
+                # Daily sequences start where the export's met series says, else at midnight (own-scores D6)
                 day_start = datetime.combine(day_val, datetime.min.time())
+                met = self._parse_sequence_to_timestamped_list(row.get('met'), day_start, 60)
+                if met:
+                    day_start = datetime.fromisoformat(met[0]['timestamp'])
 
                 rec = Activity(
                     id=str(row.get('id')) if row.get('id') else str(uuid.uuid4()),
@@ -45,7 +48,7 @@ class ActivityProcessor(IngestionBase):
                     
                     # Converted sequences
                     class_5_min=self._parse_sequence_to_timestamped_list(row.get('class_5_min'), day_start, 300),
-                    met=self._parse_sequence_to_timestamped_list(row.get('met'), day_start, 60),
+                    met=met,
                     
                     # Detailed Stats
                     high_activity_met_minutes=self._parse_int(row.get('high_activity_met_minutes')),

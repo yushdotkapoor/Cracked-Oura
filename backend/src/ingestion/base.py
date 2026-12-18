@@ -311,6 +311,8 @@ class IngestionBase:
             val = str(int(val))
 
         items = None
+        # The export's own series start ("when the sample recording started"), if it gives one
+        anchor = val.get('timestamp') if isinstance(val, dict) else None
         if isinstance(val, (dict, list)):
              if isinstance(val, dict) and 'items' in val:
                  items = val['items']
@@ -331,6 +333,7 @@ class IngestionBase:
                 parsed = json.loads(val_str)
                 if isinstance(parsed, dict) and 'items' in parsed:
                     items = parsed['items']
+                    anchor = parsed.get('timestamp')
                 elif isinstance(parsed, list):
                     items = parsed
             except json.JSONDecodeError:
@@ -365,6 +368,8 @@ class IngestionBase:
         if not items:
             return None
 
+        # Own-scores D6: stamp from the series' own timestamp, not the caller's guess (bedtime_start, midnight).
+        start_time = (self._parse_datetime(anchor) if anchor else None) or start_time
         result = []
         for i, item in enumerate(items):
             ts = start_time + pd.Timedelta(seconds=i * interval_seconds)
