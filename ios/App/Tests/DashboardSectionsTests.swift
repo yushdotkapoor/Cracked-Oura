@@ -67,7 +67,9 @@ final class DashboardSectionsTests: XCTestCase {
             switch try XCTUnwrap(section.content, "\(at) did not decode", file: file, line: line) {
             case .verdict(let verdict):
                 XCTAssertEqual(verdict.sentence, json["sentence"] as? String, at, file: file, line: line)
+                same(verdict.scores.map(\.label), "scores", "label")
                 same(verdict.scores.map(\.display), "scores", "display")
+                same(verdict.scores.compactMap(\.note), "scores", "note")
                 same(verdict.scores.map(\.vsUsual.rawValue), "scores", "vs_usual")
                 sameValues(verdict.scores.map(\.value), "scores")
                 XCTAssertEqual(verdict.resilience?.label, (json["resilience"] as? [String: Any])?["label"] as? String, at, file: file, line: line)
@@ -118,7 +120,8 @@ final class DashboardSectionsTests: XCTestCase {
         let folder = try Self.fixtures()
         let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".captured.json") }
             .map { String($0.dropLast(".captured.json".count)) }.sorted()
-        XCTAssertEqual(names, ["all_kinds", "empty", "export_only", "mixed", "null_alert", "ring_no_night", "ring_only"])
+        XCTAssertEqual(names, ["all_kinds", "empty", "export_only", "mixed", "null_alert", "own_calibrating", "own_mixed", "own_ring_only",
+                               "ring_no_night", "ring_only"])
         for name in names where name != "empty" { try Self.check(try Self.fixture(name), name) }
         XCTAssertEqual(DashboardClient.answer(status: 404, body: try Self.fixture("empty")), .noData)
         let all = try XCTUnwrap(TodayPage.parse(try Self.fixture("all_kinds")))
@@ -252,7 +255,7 @@ final class DashboardSectionsTests: XCTestCase {
     func testADecodedNumberThatIsNotFiniteCannotBeDrawn() {
         for odd in [Double.nan, .infinity, -.infinity] {
             func score(_ v: Double?, _ b: Double?, _ l: Double?, _ h: Double?) -> TodaySection.Content {
-                .verdict(Verdict(sentence: "", scores: [.init(kind: "", label: "", display: "", value: v, baseline: b, low: l, high: h, vsUsual: .within, good: nil)],
+                .verdict(Verdict(sentence: "", scores: [.init(kind: "", label: "", display: "", value: v, baseline: b, low: l, high: h, vsUsual: .within, good: nil, note: nil)],
                                  resilience: nil))
             }
             func night(_ value: Double?, _ kind: ValueKind, _ s: [Double?]) -> TodaySection.Content {

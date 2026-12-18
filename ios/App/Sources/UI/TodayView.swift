@@ -291,7 +291,7 @@ private struct VerdictCard: View {
             if !verdict.shownScores.isEmpty {
                 Columns(minimum: 90) {
                     ForEach(Array(verdict.shownScores.enumerated()), id: \.offset) { _, score in
-                        Figure(label: score.label, display: score.display, note: score.vsUsual.phrase)
+                        Figure(label: score.label, display: score.display, note: score.caption)
                     }
                 }
             }

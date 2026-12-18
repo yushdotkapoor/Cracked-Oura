@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import random
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -19,8 +20,9 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from backend.src import app_view, insights
+from backend.src import app_view, insights, own_scores
 from backend.src.api import app_routes, auth
+from backend.src.config import config_manager
 from backend.src.metric_catalog import CATALOG
 from backend.src.ring import devices
 
@@ -53,6 +55,7 @@ SECTION_KEYS = {
 ORDER = list(SECTION_KEYS)
 ITEM_KEYS = {"id", "label", "display", "value", "unit", "value_kind"}
 SCORE_KEYS = {"kind", "id", "label", "value", "display", "baseline", "low", "high", "vs_usual", "good", "value_kind"}
+OWN_SCORE_KEYS = SCORE_KEYS | {"source", "note"}  # an own score in Oura's place (app_view._verdict)
 TILE_KEYS = ITEM_KEYS | {"source", "vs_usual", "sentence", "diff", "baseline", "low", "high", "usual", "good", "note",
                          "spark"}
 ALERT_KEYS = ITEM_KEYS | {"baseline", "usual", "z", "direction", "good", "reasons"}
@@ -124,6 +127,26 @@ def _plant_daytime_heart_rate(day: date) -> None:
                          {"t": sql_datetime(at), "r": ring_id})
 
 
+def _ring_motion(on: bool) -> None:
+    """
+    Gives the planted ring nights the series our own scores read (WP-OS7): 30-s movement, all still, and 5-min
+    heart rate at the night's lowest. Off, the rows are again exactly as _plant_ring left them, so the bodies
+    captured with the switch off are on the very databases main's fixtures were captured on.
+    """
+    from backend.src.database import engine
+
+    with engine.begin() as conn:
+        rows = conn.execute(text("SELECT id, bedtime_start, time_in_bed, lowest_heart_rate FROM sleep_session "
+                                 "WHERE id LIKE 'ring-%'")).all()
+        for sid, start, in_bed, lowest in rows:
+            at = datetime.fromisoformat(str(start)).isoformat()
+            movement = json.dumps({"interval": 30, "timestamp": at, "items": [1] * (in_bed // 30)}) if on else None
+            hr = json.dumps({"interval": 300, "timestamp": at, "items": [lowest] * (in_bed // 300)}) if on else None
+            conn.execute(text("UPDATE sleep_session SET movement_30_sec = :m, hr_data = :h, "
+                              "sleep_algorithm_version = :v WHERE id = :id"),
+                         {"m": movement, "h": hr, "v": "ring-motion-1" if on else None, "id": sid})
+
+
 NULL_ROWS = (
     "INSERT INTO workout (id, day, start_time, end_time, activity, intensity, calories, distance) VALUES "
     "('w-nulls', '2026-12-10', '2026-12-10 12:00:00.000000', '2026-12-10 12:30:00.000000', 'walking', NULL, "
@@ -143,6 +166,23 @@ def _null_alert(real):
             "explained": False})
         return found
     return anomalies
+
+
+@contextmanager
+def _shown(*kinds):
+    """The owner's show switch (`cli own-scores show`) on for `kinds`; afterwards the key is gone again (off)."""
+    config_manager.set_fields(own_scores_shown=list(kinds))
+    try:
+        yield
+    finally:
+        with config_manager._lock:
+            conf = config_manager._load_file(config_manager.config_path)
+            conf.pop(own_scores.CONFIG_KEY, None)
+            config_manager._save_file(config_manager.config_path, conf)
+
+
+CALIBRATING_DAY = RING_FIRST + timedelta(days=4)  # 4 earlier ring nights: readiness "Calibrating: 4 of 7 nights"
+SETTLING_DAY = RING_FIRST + timedelta(days=13)  # 13: readiness scores (HRV balance has 7 long nights), calibrating
 
 
 def _get(client, query=""):
@@ -174,11 +214,22 @@ def bodies(app, tmp_path_factory):
             capture("ring_only", "", f"?day={RING_FIRST}", f"?day={RING_FIRST + timedelta(days=9)}")
             _plant_daytime_heart_rate(NO_NIGHT_DAY)
             capture("ring_only", f"?day={NO_NIGHT_DAY}")
+            _ring_motion(True)
+            with _shown("sleep", "readiness"):
+                capture("ring_only_own", f"?day={RING_LAST}", f"?day={RING_FIRST}", f"?day={CALIBRATING_DAY}",
+                        f"?day={SETTLING_DAY}", f"?day={NO_NIGHT_DAY}")
+            capture("ring_only_scored_off", f"?day={RING_LAST}", f"?day={RING_FIRST}")
+            _ring_motion(False)
             _seed_test_database(tmp_path_factory.mktemp("export"))
             with engine.begin() as conn:
                 for statement in NULL_ROWS:
                     conn.execute(text(statement))
             capture("mixed", "", "?day=2026-12-10", f"?day={RING_FIRST}", "?day=2026-11-30")
+            _ring_motion(True)
+            with _shown("sleep", "readiness"):
+                capture("mixed_own", "?day=2026-12-10", f"?day={RING_FIRST}", "?day=2026-11-30")
+            capture("mixed_scored_off", "?day=2026-12-10")
+            _ring_motion(False)
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(insights, "anomalies", _null_alert(insights.anomalies))
                 capture("mixed_null_alert", "?day=2026-12-10")
@@ -187,6 +238,8 @@ def bodies(app, tmp_path_factory):
                 conn.execute(text("DELETE FROM tag WHERE id = 'tag-daytime'"))
         # Leaving the ring context removed the ring rows: the export alone is left.
         capture("export_only", "", "?day=2026-11-30", f"?day={ALL_KINDS_DAY}", "?day=2026-04-05")
+        with _shown("sleep", "readiness"):
+            capture("export_only_own", "", f"?day={ALL_KINDS_DAY}")
     finally:
         _empty_data_tables()
         insights.invalidate_cache()
@@ -196,7 +249,11 @@ def bodies(app, tmp_path_factory):
 CAPTURED = {"empty": ("empty", ""), "export_only": ("export_only", ""), "ring_only": ("ring_only", ""),
             "mixed": ("mixed", "?day=2026-12-10"), "all_kinds": ("export_only", f"?day={ALL_KINDS_DAY}"),
             "ring_no_night": ("ring_only", f"?day={NO_NIGHT_DAY}"),
-            "null_alert": ("mixed_null_alert", "?day=2026-12-10")}
+            "null_alert": ("mixed_null_alert", "?day=2026-12-10"),
+            # The show switch on (WP-OS7): the old app decodes these too, the new one also shows the notes.
+            "own_ring_only": ("ring_only_own", f"?day={RING_LAST}"),
+            "own_calibrating": ("ring_only_own", f"?day={CALIBRATING_DAY}"),
+            "own_mixed": ("mixed_own", "?day=2026-12-10")}
 
 
 # --- the validator ------------------------------------------------------------------------------------
@@ -230,8 +287,12 @@ def validate(body):
         if s["kind"] == "verdict":
             assert [x["kind"] for x in s["scores"]] == ["sleep", "readiness", "activity"]
             for x in s["scores"]:
-                _check_item(x, SCORE_KEYS)
+                own = x.get("source") == "own"
+                _check_item(x, OWN_SCORE_KEYS if own else SCORE_KEYS)
                 assert x["vs_usual"] in WHERE
+                if own:
+                    assert x["id"] == f"own.{x['kind']}_score" and x["label"].endswith(" (own)"), x
+                    assert x["note"] is None or (isinstance(x["note"], str) and x["note"])
             assert s["resilience"] is None or set(s["resilience"]) == {"level", "label"}
         elif s["kind"] == "night":
             for x in s["items"]:
@@ -284,7 +345,8 @@ def test_every_200_body_passes_the_validator_and_the_size_target(bodies):
             validate(body)
             seen.add(name)
         assert size <= MAX_BYTES, (name, query, size)
-    assert seen == {"export_only", "ring_only", "mixed", "mixed_null_alert"}
+    assert seen == {"export_only", "ring_only", "mixed", "mixed_null_alert", "ring_only_own", "mixed_own",
+                    "export_only_own", "ring_only_scored_off", "mixed_scored_off"}
 
 
 def test_every_section_kind_is_validated(bodies):
@@ -384,6 +446,98 @@ def test_the_captured_fixtures_are_the_bodies(bodies):
             validate(body)
         else:
             assert set(body) == ERROR_KEYS
+
+
+# --- our own scores (WP-OS7) -------------------------------------------------------------------------
+
+OWN_FIXTURES = {"own_ring_only", "own_calibrating", "own_mixed"}
+
+
+def _bytes(body):
+    """The answer as the route sends it (JSONResponse), in the body's own key order."""
+    return JSONResponse(body).body
+
+
+def _scores(body):
+    return {s["kind"]: s for s in _section(body, "verdict")["scores"]}
+
+
+def test_with_the_switch_off_every_body_is_main_s_byte_for_byte(bodies):
+    """
+    The switch-off fixtures were captured by main before own scores existed and are not rewritten by this change
+    (git shows them unchanged): every database's body, switch off, is still those bytes.
+    """
+    for name, key in CAPTURED.items():
+        if name not in OWN_FIXTURES:
+            fixture = json.loads((FIXTURES / f"{name}.captured.json").read_text(encoding="utf-8"))
+            assert _bytes(bodies[key][1]) == _bytes(fixture), name
+
+
+def test_the_switch_changes_only_the_verdict_and_only_on_ring_days(bodies):
+    for on, off in ((("export_only_own", ""), ("export_only", "")),
+                    (("export_only_own", f"?day={ALL_KINDS_DAY}"), ("export_only", f"?day={ALL_KINDS_DAY}")),
+                    (("mixed_own", "?day=2026-11-30"), ("mixed", "?day=2026-11-30")),  # Oura's era
+                    (("mixed_own", f"?day={RING_FIRST}"), ("mixed", f"?day={RING_FIRST}")),  # the cutover day
+                    (("ring_only_own", f"?day={RING_FIRST}"), ("ring_only_scored_off", f"?day={RING_FIRST}"))):
+        assert _bytes(bodies[on][1]) == _bytes(bodies[off][1]), on
+    for on, off in ((("ring_only_own", f"?day={RING_LAST}"), ("ring_only_scored_off", f"?day={RING_LAST}")),
+                    (("mixed_own", "?day=2026-12-10"), ("mixed_scored_off", "?day=2026-12-10"))):
+        a, b = bodies[on][1], bodies[off][1]
+        assert a["sections"][1:] == b["sections"][1:] and {**a, "sections": []} == {**b, "sections": []}
+        assert _scores(a)["activity"] == _scores(b)["activity"]
+        assert {s["source"] for s in _scores(b).values() if "source" in s} == set()  # off: Oura's shape only
+
+
+def test_own_scores_fill_oura_s_gap_marked_with_their_own_usual_range(bodies):
+    scores = _scores(bodies[("ring_only_own", f"?day={RING_LAST}")][1])
+    sleep, readiness = scores["sleep"], scores["readiness"]
+    assert (sleep["id"], sleep["label"], sleep["source"], sleep["note"]) == (
+        "own.sleep_score", "Sleep (own)", "own", None)
+    assert (readiness["id"], readiness["label"], readiness["source"]) == (
+        "own.readiness_score", "Readiness (own)", "own")
+    # Every ring night is all still at 100 % efficiency: sleep 100 against an own usual of 100.
+    assert (sleep["value"], sleep["display"], sleep["baseline"], sleep["low"], sleep["high"], sleep["vs_usual"]) == (
+        100, "100", 100, 100, 100, "within")
+    assert (readiness["value"], readiness["baseline"], readiness["low"], readiness["high"], readiness["vs_usual"]) == (
+        97, 93, 85.8, 96, "above")
+    assert "source" not in scores["activity"] and scores["activity"]["label"] == "Activity"
+    assert _section(bodies[("ring_only_own", f"?day={RING_LAST}")][1], "verdict")["sentence"] == (
+        "Readiness (own) is above your usual; sleep (own) is in its usual range.")
+
+
+def test_the_own_chip_is_the_own_usual_range_not_oura_s(bodies):
+    """On 12-10 of the mixed database Oura's sleep usual is 83 (79.5-86.5); our own is 100."""
+    oura = _scores(bodies[("mixed_scored_off", "?day=2026-12-10")][1])["sleep"]
+    own = _scores(bodies[("mixed_own", "?day=2026-12-10")][1])["sleep"]
+    assert (oura["baseline"], oura["low"], oura["high"]) == (83, 79.5, 86.5)
+    assert (own["value"], own["baseline"], own["low"], own["high"], own["vs_usual"]) == (100, 100, 100, 100, "within")
+
+
+def test_calibrating_and_missing_own_scores_carry_their_reason(bodies):
+    early = _scores(bodies[("ring_only_own", f"?day={CALIBRATING_DAY}")][1])
+    assert (early["readiness"]["value"], early["readiness"]["display"], early["readiness"]["note"]) == (
+        None, "–", "Calibrating: 4 of 7 nights")
+    assert (early["sleep"]["value"], early["sleep"]["note"]) == (100, None)  # sleep shows from the first night
+    settling = _scores(bodies[("ring_only_own", f"?day={SETTLING_DAY}")][1])["readiness"]
+    assert settling["value"] is not None and settling["note"] == "Calibrating", settling["note"]
+    bare = _scores(bodies[("ring_only_own", f"?day={NO_NIGHT_DAY}")][1])
+    assert [(bare[k]["value"], bare[k]["note"]) for k in ("sleep", "readiness")] == [(None, "No night recorded")] * 2
+
+
+def _own_block(sleep=None, readiness=None):
+    def entry(kind, score):
+        return {"id": f"own.{kind}_score", "score": score, "calibrating": False, "reason": None, "contributors": []}
+    return {"version": "own-1", "sleep": entry("sleep", sleep), "readiness": entry("readiness", readiness),
+            "activity": None}
+
+
+def test_oura_s_score_always_wins_over_ours():
+    detail = {**_detail(sleep=80), "own_scores": _own_block(sleep=50, readiness=60)}
+    scores = {s["kind"]: s for s in app_view._verdict(detail, BASE)["scores"]}
+    assert (scores["sleep"]["id"], scores["sleep"]["label"], scores["sleep"]["value"]) == ("sleep.score", "Sleep", 80)
+    assert "source" not in scores["sleep"] and scores["sleep"]["baseline"] == 80
+    assert (scores["readiness"]["label"], scores["readiness"]["value"], scores["readiness"]["source"]) == (
+        "Readiness (own)", 60, "own")
 
 
 # --- the route ---------------------------------------------------------------------------------------
