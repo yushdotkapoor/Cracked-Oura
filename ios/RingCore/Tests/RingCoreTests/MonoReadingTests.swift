@@ -21,6 +21,29 @@ final class MonoReadingTests: XCTestCase {
         XCTAssertFalse(reading is any Encodable)
         XCTAssertFalse(MonoReading.self is any Decodable.Type)
     }
+
+    /// PKG-7a landing condition 5: no code saves `reading.ms` and makes a reading of it after a relaunch. `init(ms:)` is
+    /// public (App's SystemClock reads the clock), so the sources are checked: a reading is built only where the clock is
+    /// read now (SystemClock; the DEBUG scripted ring's own clock), and nothing in RingCore builds one at all.
+    func testReadingsAreBuiltOnlyFromTheClockNow() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        var builders: [String] = []
+        for dir in ["App/Sources", "RingCore/Sources"] {
+            let root = ios.appendingPathComponent(dir)
+            let files = try XCTUnwrap(FileManager.default.enumerator(atPath: root.path)).compactMap { $0 as? String }
+            for file in files where file.hasSuffix(".swift") {
+                let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+                for line in text.split(separator: "\n") where line.contains("MonoReading(") && !line.contains("///") {
+                    builders.append("\(dir)/\(file): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+        XCTAssertEqual(builders.sorted(), [
+            "App/Sources/SystemClock.swift: return nanoseconds > 0 ? MonoReading(ms: nanoseconds / 1_000_000) : nil",
+            "App/Sources/UI/Debug/ScriptedRing.swift: func monotonic() -> MonoReading? { MonoReading(ms: nowMs()) }",
+        ])
+    }
 }
 
 extension MonoReading {

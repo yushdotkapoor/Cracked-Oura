@@ -140,6 +140,25 @@ final class Pkg7PairingTests: XCTestCase {
         }
     }
 
+    /// PKG-7a landing condition 1, link 3 (R15, `reportableCleanBefore`) and link 2 through the wizard (R12 copies R2's
+    /// page into the clean frame): the app is ended and launched again between R2 and R15, the phone not restarted. R2's
+    /// page reading is gone (the ruling of 2026-12-17), so R15 reports nothing, the first link drops the clean time, and
+    /// the entry ends with none (CR4: `noCleanTime`). Without the relaunch the same run reports it and keeps it.
+    func testARelaunchAfterR2ReportsNothingAndKeepsNoCleanTime() {
+        for relaunch in [false, true] {
+            let w = PairingWorld()
+            w.server.knowsCleanTimes = true
+            if relaunch {
+                w.crash(at: .r13)
+                XCTAssertNotNil(w.wizard?.resetPage)
+                XCTAssertNil(w.wizard?.resetPage?.mono)
+            }
+            XCTAssertEqual(w.run(), .finished, "relaunch \(relaunch)")
+            XCTAssertEqual(w.server.cleanTimes.map { $0.cleanBeforeMs != nil }, [!relaunch], "relaunch \(relaunch)")
+            XCTAssertEqual(w.state.rings[w.serial]?.cleanBeforeMs == nil, relaunch, "relaunch \(relaunch)")
+        }
+    }
+
     /// A registration that failed and succeeds only after the wizard closed has no snapshot left to report; the entry
     /// keeps its own clean time.
     func testR15sRetryAfterTheWizardReportsNothing() throws {

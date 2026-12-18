@@ -100,6 +100,54 @@ final class UIAdoptStatusTests: XCTestCase {
         XCTAssertEqual(log.lines, ["[background] clocks: wall 1800000000000 ms, monotonic 259200000 ms, no boot id",
                                    "[background] clocks: wall 1800000000000 ms, no monotonic clock"])
     }
+
+    /// PKG-7a landing condition 2: a phone clock set forward after a relaunch reads as a ring restart. The Status line
+    /// names the way out ("Re-check the ring's clock"); the tap asks the server afresh and re-anchors on its clean time.
+    /// Refused, with the mark kept, while the phone's clock is over 5 min off the server's, and when the server has no
+    /// clean time.
+    func testRecheckTheRingsClockClearsAnUnprovedRestart() async throws {
+        for (label, serverNow, clean, cleared) in [("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true),
+                                                   ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, false),
+                                                   ("no clean time", Self.now, nil, false)] {
+            let root = NSTemporaryDirectory() + "ouraring-recheck-" + UUID().uuidString.lowercased()
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let files = try DarwinFileStore(root: root + "/Ring")
+            let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+            try store.update {
+                var r = entry("p")
+                r.restartSeenMs = Self.now - 3_600_000
+                r.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
+                r.cleanBeforeMs = Self.now - 86_400_000 - 600_000
+                r.clockEpoch = ClockEpoch(epochMs: 1, atMs: Self.now - 3_600_000, offsetMs: 0, mono: nil, spanMs: 10_800_000)
+                $0.rings[serial] = r
+            }
+            let ring = RingInfo(serial: serial, state: "registered", cutoverUtcMs: nil, resumeCursorMs: 0, recordsTotal: 0,
+                                keyEscrowed: true, keyFingerprint: nil, keyVerified: true, confirmedCopies: 2,
+                                cleanBeforeMs: clean, serverNowMs: serverNow)
+            let log = RecordingLog()
+            final class Count: @unchecked Sendable { var value = 0 }
+            let woken = Count()
+            let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
+                                server: { .status(ServerStatus(role: "live", serverTimeMs: serverNow, rings: [ring], backupLastOkMs: nil)) },
+                                wake: { woken.value += 1 })
+            let line = try XCTUnwrap(m.lines.first { $0.action == .recheckClock(serial) }, label)
+            XCTAssertTrue(line.text.contains("then tap Re-check the ring's clock."), label)
+            XCTAssertEqual(line.action?.title, "Re-check the ring's clock")
+            await m.recheckClock(serial: serial)
+            let after = try XCTUnwrap(try store.read().rings[serial])
+            XCTAssertEqual(after.restartSeenMs == nil, cleared, label)
+            XCTAssertEqual(after.clockEpoch == nil, cleared, label)
+            XCTAssertEqual(m.lines.contains { $0.action == .recheckClock(serial) }, !cleared, label)
+            XCTAssertEqual(woken.value, cleared ? 1 : 0, label)
+            XCTAssertEqual(log.lines.last, cleared ? "[pairing] status: the ring's clock re-checked; the next sync measures it afresh"
+                : "[pairing] status: the ring's clock was not re-checked (the phone's clock over 5 min off the server's, no reset time on the server, or a restart the ring's counter proved)", label)
+            if cleared {
+                XCTAssertEqual(after.cleanBeforeMs, Self.now - 86_400_000 - 600_000)
+                XCTAssertEqual(after.cleanFrame?.wallMs, Self.now)
+                XCTAssertNotNil(after.cleanFrame?.mono, "in memory, within this process")
+            }
+        }
+    }
 }
 
 #if DEBUG   // WizardWorld runs on the DEBUG-only scripted fakes

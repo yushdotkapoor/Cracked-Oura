@@ -74,7 +74,7 @@ final class UIStatusTests: XCTestCase {
     func testTheRestartAndNoCleanTimeLines() {
         var s = state()
         s.rings[serial]?.restartSeenMs = Self.now - 5
-        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet; a controlled reset is unavailable unless a re-check of the ring's clock clears it."))
+        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet, and a controlled reset is unavailable. If this phone's clock was changed, set it right (Settings, General, Date & Time, Set Automatically), then tap Re-check the ring's clock.", .recheckClock(serial)))
         let none = StatusLine(.info, "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server.")
         XCTAssertFalse(lines(s).contains(none))
         s.rings[serial]?.restartSeenMs = nil

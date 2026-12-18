@@ -494,20 +494,32 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 
 ## Device check A3: the phone's two clocks
 
-> **Part 1 (about 20 minutes, and check 4's four hours) decides whether the rest of PKG-7a may land.** Part 2
-> (three days) decides only whether the app may later offer its own reset of the ring (CR4). It does not hold up PKG-7a.
+> **Part 1 (about 20 minutes, and check 4's four hours) must pass before the rest of PKG-7a lands, but it is not
+> enough on its own.** It proves the clock. It cannot prove that the app knows a boot is the same one: no app can, because
+> iOS gives an app no boot id. So PKG-7a also needs its landing round (each link across launches that is lost refuses
+> or falls back safely, and the Status way out below), an independent review of that round, and the combined heavy
+> audit. Part 2 (three days) decides only whether the app may later offer its own reset of the ring (CR4). It does
+> not hold up PKG-7a.
 
 PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
 sources, so this check measures it.
 
-Ring Sync stores nothing from this clock, so a failed check leaves no wrong data on the phone. But it already
-decides two things by it:
+Ring Sync never stores a reading of this clock: a reading holds only until the app is closed. Nothing on the
+phone is wrong after a failed check. But the app decides several things by this clock:
 
 - **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
   `no monotonic clock`, Today asks after every stay in the background, however short. If the clock stops while
   the phone sleeps, Today can stay open for longer than 5 minutes.
 - **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
+- **With PKG-7a, the ring's clock.** Within one launch the app measures how far the phone's clock was moved, and
+  takes it out of the comparison with the ring's clock. Drift of up to 50 ppm between this clock and network time
+  (2 s plus 50 ppm of the time between two syncs) is not logged as `the phone's clock moved`. After the app was
+  closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a ring
+  restart. Status then says "The ring restarted, or its clock jumped, on …" and ends with "then tap Re-check the
+  ring's clock". Set the phone's clock right (Settings, General, Date & Time, Set Automatically), then tap
+  **Re-check the ring's clock** on that line. The line goes away if your server's clock and the phone's are within
+  5 minutes of each other. If it stays, the log says why (`status: the ring's clock was not re-checked …`).
 
 Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
 

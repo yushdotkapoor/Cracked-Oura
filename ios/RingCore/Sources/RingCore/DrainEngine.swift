@@ -77,6 +77,8 @@ public final class DrainEngine: @unchecked Sendable {
     /// whole seconds they carry and the link, plus 200 ppm of the time between them (the drift bound assumed, A1).
     static let epochToleranceMs: UInt64 = 5_000
     static let epochDriftDivisor: UInt64 = 5_000
+    /// A3's limit for the monotonic clock's rate against network time, 50 ppm (#7951a897): drift within it is not a step.
+    static let monoDriftDivisor: UInt64 = 20_000
     /// PKG-7 (D4, F4a): a forward move of the zero this large (or any counter that went back) is a restart or a stall,
     /// and sticky. Smaller moves are the clock's: the reference follows them.
     static let restartJumpMs: Int64 = 600_000
@@ -1405,7 +1407,11 @@ public final class DrainEngine: @unchecked Sendable {
             span = elapsed
             step = (Int64(at) - Int64(e.atMs)) - Int64(span)
             if abs(step) <= 2_000 { step = 0 }   // whole seconds and the two readings
-            if step != 0 { lines.append("clock: the phone's clock moved \(step / 1000) s against its monotonic clock") }
+            // A3 (CLOCK_MONOTONIC_RAW runs at the phone's crystal, up to 50 ppm off network time): a step within that drift
+            // is not logged as a move of the phone's clock. The line only; `step` and every decision are as before.
+            if abs(step) > 2_000 + Int64(span / Self.monoDriftDivisor) {
+                lines.append("clock: the phone's clock moved \(step / 1000) s against its monotonic clock")
+            }
         }
         let offset = e.offsetMs + step
         let epoch = Int64(at) - offset - Int64(ownMs)
