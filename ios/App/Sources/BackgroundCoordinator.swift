@@ -941,7 +941,7 @@ public final class AppServices: @unchecked Sendable {
     }
 
     /// Foreground and the background refresh task: re-arm where due, and upload what waits.
-    public func wake() -> Task<Void, Never>? {
+    public func wake() -> Task<Void, Never> {
         coordinator.recheckArming()
         return uploader.kick()
     }

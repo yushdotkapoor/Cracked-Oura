@@ -474,6 +474,13 @@ ios/App/Sources/UI/OuraRingApp.swift:12:5: error: cannot find 'RingCore' in scop
             self.assertIn(word, got)
         for word in ["com", "CrackedOura"]:  # a domain ending; the project's name
             self.assertNotIn(word, got)
+        # privacy-frontend-2: a CamelCase label also as a display name with spaces.
+        self.assertIn("Example Co", got)
+        redact = mac_summary.Redactor(REPO, HOME, sorted(got, key=len, reverse=True))
+        self.assertEqual(redact("Team: Example Co LLC"), "Team: <redacted> LLC")
+        self.assertIn(
+            "ABC Widgets", words("CRACKED_OURA_BUNDLE_ID = com.ABCWidgets.ring\n")
+        )
         # A first label that is no domain ending; labels joined without their dots;
         # a final ";" and quotes are not part of the value.
         got = words('CRACKED_OURA_BUNDLE_ID = "Example.Co.Ring";\n')
@@ -817,7 +824,8 @@ case "$*" in
     printf '%s\n' "Build settings for action build and target OuraRing:" \
         "    CONFIGURATION = $config" "    DEVELOPMENT_TEAM = ${STUB_TEAM:-}" \
         "    PRODUCT_BUNDLE_IDENTIFIER = ${STUB_BUNDLE:-org.crackedoura.ring}" ;;
-*"scripted fakes"*) mkdir -p "$STUB_APP" &&
+*"scripted fakes"*) [ -z "${STUB_NO_APP:-}" ] || exit 0
+    mkdir -p "$STUB_APP" &&
     echo '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.crackedoura.ring</string></dict></plist>' \
         >"$STUB_APP/Info.plist" ;;
 *"J test"*"generic/platform=iOS -allowProvisioningUpdates"*)
@@ -993,6 +1001,16 @@ class MacCheckRunTests(unittest.TestCase):
             f"-configuration Debug -destination platform=iOS Simulator,id={SIM} test\n",
             calls,
         )
+
+    def test_a_passed_scripted_build_without_its_app_fails_sim_run(self):
+        # apple-4: counted as unable, not skipped, so the run fails.
+        run, steps, _, _ = self.run_check("--sim-run", STUB_SIM="1", STUB_NO_APP="1")
+        self.assertEqual(steps["xcode-sim-fakes"][0], "0")
+        self.assertEqual(steps["sim-run"][0], "unable")
+        self.assertIn(
+            "its app is not at ios/mac-results/DerivedData/", steps["sim-run"][2]
+        )
+        self.assertEqual(run.returncode, 1)
 
     def test_the_screenshots_and_the_simulator_left_as_it_was(self):
         for broken in ("", "sim-large.png"):

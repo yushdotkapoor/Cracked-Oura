@@ -176,7 +176,8 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     private let log: Log
     private let gate = AsyncGate()
     private let lock = NSLock()
-    private var kickQueued = false
+    /// The pass waiting at the gate, if any: a kick joins it.
+    private var queued: Task<Void, Never>?
     private var certificateFailures = 0
     /// Retry-After holds, by server id: the time each ends.
     private var holds: [String: UInt64] = [:]
@@ -226,22 +227,26 @@ public final class Uploader: BatchSink, @unchecked Sendable {
     public func sealed(batchId: String) { kick() }
 
     /// Starts a pass after the running one, unless one is already waiting to start (then that one will
-    /// also see this batch). Returns the started task, or nil when it joined the waiting one.
+    /// also see this batch). Returns the pass that will see the outbox as it is now: the started one, or
+    /// the waiting one it joined (app-sync-4: the refresh task waits for it).
     @discardableResult
-    public func kick() -> Task<Void, Never>? {
-        let start: Bool = lock.withLock {
-            if kickQueued { return false }
-            kickQueued = true
-            return true
-        }
-        guard start else { return nil }
-        return Task {
-            await self.gate.acquire()
-            self.lock.withLock { self.kickQueued = false }
-            _ = await self.pass()
-            self.gate.release()
+    public func kick() -> Task<Void, Never> {
+        lock.withLock {
+            if let queued { return queued }
+            // Its first lock waits for this one, so `queued` is set before the pass can clear it.
+            let task = Task {
+                await self.gate.acquire()
+                self.lock.withLock { self.queued = nil }
+                _ = await self.pass()
+                self.gate.release()
+            }
+            queued = task
+            return task
         }
     }
+
+    /// The owner's "Sync now" (app-sync-1): every Retry-After hold ends; the next pass sends at once.
+    public func clearHolds() { lock.withLock { holds.removeAll() } }
 
     /// One pass, after any running one.
     public func uploadPass() async -> UploadPassReport {

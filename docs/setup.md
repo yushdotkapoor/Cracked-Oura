@@ -1005,8 +1005,9 @@ archive's file name from that line for 6.10: the name ending in `.tar.gpg` (for 
 `cracked-oura-20270115T070000Z.tar.gpg`).
 
 Right after the reset, `ring status` also says `… records are dated outside this ring's interval and
-are not decoded. …` and names `cli ring set-cutover`. That is expected: they are the ring's records
-from the minutes before it was registered. Do NOT run `set-cutover`.
+are not decoded. …`. That is expected: they are the ring's records from the minutes before it was
+registered. Do NOT run `set-cutover`: the warning names it only for a start later than the one you note
+here.
 
 Write down the `start` line, for example `start           2027-01-15T07:00:00`, with the UTC offset the
 phone's time zone had that day added: `2027-01-15T07:00:00-05:00`. If the Mac is in the same time zone,

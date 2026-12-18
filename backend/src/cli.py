@@ -1194,9 +1194,13 @@ def _ring_warnings(ring: Dict[str, Any]) -> List[str]:
                         "`cli ring set-cutover` to move the start if they should stay Oura's.")
     outside = decode.get("outside_interval_records") or 0
     if outside > 0:
-        warnings.append(f"{outside} records are dated outside this ring's interval and are not decoded. If these "
-                        f"are from after the key was installed, move the start with `cli ring set-cutover {serial} "
-                        "<time> --force`.")
+        # Records from before the registration (the pairing minutes) are always counted here: set-cutover is
+        # only for a start later than the one noted at set-up (docs/setup.md, docs/disaster-restore.md).
+        warnings.append(f"{outside} records are dated outside this ring's interval and are not decoded. Records "
+                        "from before the ring was registered, such as those of the pairing minutes, are expected: "
+                        "leave them. Only if the start is later than the one you noted at set-up (as after a "
+                        f"restore from an older archive), move it back with `cli ring set-cutover {serial} <time> "
+                        "--force` (docs/disaster-restore.md).")
     if (decode.get("ambiguous_records") or 0) > 0:
         warnings.append(f"{decode['ambiguous_records']} records could be dated by more than one clock segment.")
     if (decode.get("collided_rows") or 0) > 0:

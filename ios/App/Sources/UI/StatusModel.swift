@@ -10,7 +10,8 @@
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
 // - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
 //   syncs until then);
-// - the sync latch with its reason ("Clear the stop"), the upload pause ("Try again"), the drain pause
+// - the sync latch with its reason ("Clear the stop"), the upload pause ("Try again"; for refused credentials,
+//   A3's "reconnect to server" with how), the drain pause
 //   ("Resume" for `damaged` only: `outbox_full` clears itself), rejected batches ("Retry rejected");
 // - from the server's `GET status`: unreachable (a failed secure connection, the way nginx refuses a
 //   certificate, said so), an answer that is not the ring service's (3xx, 404, a page from nginx), not the
@@ -19,9 +20,10 @@
 // - from the uploader and the credentials, in memory (M4): "certificate problem" after 5 TLS failures or
 //   closed connections in a row (v3:147), the answer that stopped the last upload (507 `disk_low` as "server
 //   disk is low", v3:145; an answer the ring service never gives as a server set-up problem), and the client
-//   certificate's expiry from 30 days before it (v3:354).
+//   certificate's expiry from 30 days before it (v3:354), and the server certificate's likewise (app-sync-3).
 // Also each ring's battery from its last `0c 00` reply, "Sync now" (v3:1338; refused while the latch or a
-// drain pause is set, G3) and the background's debug counters (WP6d acceptance, M19).
+// drain pause is set, G3; it also ends the batches' upload back-off and the Retry-After holds, app-sync-1)
+// and the background's debug counters (WP6d acceptance, M19).
 
 import Foundation
 import RingCore
@@ -93,14 +95,17 @@ public struct StatusExtras: Equatable, Sendable {
     public var lastStop: ServerAnswer?
     /// `ServerCredentials.certificateNotAfterMs` of the credentials in force.
     public var certificateNotAfterMs: UInt64?
+    /// The `notAfter` of the server's certificate at the last secure connection it passed (`ServerCertificateExpiry`).
+    public var serverCertificateNotAfterMs: UInt64?
     /// `BackgroundCoordinator.debugCounters`.
     public var counters: BackgroundCoordinator.DebugCounters?
 
     public init(certificateProblem: Bool = false, lastStop: ServerAnswer? = nil, certificateNotAfterMs: UInt64? = nil,
-                counters: BackgroundCoordinator.DebugCounters? = nil) {
+                serverCertificateNotAfterMs: UInt64? = nil, counters: BackgroundCoordinator.DebugCounters? = nil) {
         self.certificateProblem = certificateProblem
         self.lastStop = lastStop
         self.certificateNotAfterMs = certificateNotAfterMs
+        self.serverCertificateNotAfterMs = serverCertificateNotAfterMs
         self.counters = counters
     }
 }
@@ -118,7 +123,9 @@ public enum StatusLines {
     /// Amendment 28 minor 9, word for word.
     static let verificationPendingText = "Verification pending: the server has not yet confirmed that its key copy is this ring's key. If this stays while the server is reachable, the server may hold another key (409 `key_mismatch`): restore this ring's key from your written copy with `cli ring set-key --replace`."
 
-    static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
+    static let certificateProblemText = "Certificate problem: the last uploads ended in a failed secure connection, or one your server closed without an answer. Your server's own certificate may have expired (renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`), or your server may refuse this phone's certificate (revoked, expired, or not installed with `sudo oura-access.sh install`). Ring data is kept on this phone."
+    /// The upload pause reasons of `UploadAction.stopAuth`: 401 (its known codes, or none) and 403 `scope`.
+    static let credentialCodes: Set<String> = ["no_credentials", "bad_token", "scope", "401"]
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
     static let noKeyRecoveryText = " To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."
     static let notTheRingService = "is not one the ring service gives: check the server's address, and that its nginx site passes the ring's requests to the app."
@@ -156,11 +163,20 @@ public enum StatusLines {
                 : StatusLine(.warning, "Ring sync is paused: this phone holds 256 MiB of ring data that has not reached your server."))
         }
         if let pause = state.uploadPause {
-            lines.append(StatusLine(.warning, "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads))
+            // A3's 401 row and 403 `scope` (stopAuth): a retry fails the same way, only a new bundle helps.
+            lines.append(StatusLine(.warning, credentialCodes.contains(pause.reason)
+                ? "Your server refused this phone's credentials (\(pause.reason)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone."
+                : "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads))
         }
         if rejected > 0 { lines.append(StatusLine(.warning, "Rejected batches: \(rejected).", .retryRejected)) }
         if extras.certificateProblem { lines.append(StatusLine(.warning, certificateProblemText)) }
         if let stop = extras.lastStop, let text = stopText(stop) { lines.append(StatusLine(.warning, text)) }
+        if let expiry = extras.serverCertificateNotAfterMs, CertificateValidity.expiresSoon(notAfterMs: expiry, nowMs: nowMs) {
+            let renew = "Renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`; the phone needs no new bundle."
+            lines.append(StatusLine(.warning, expiry <= nowMs
+                ? "Your server's certificate expired on \(time(expiry)): uploads fail until it is renewed. " + renew
+                : "Your server's certificate expires on \(time(expiry)). " + renew))
+        }
         if let expiry = extras.certificateNotAfterMs, CertificateValidity.expiresSoon(notAfterMs: expiry, nowMs: nowMs) {
             lines.append(StatusLine(.warning, expiry <= nowMs
                 ? "This phone's certificate for your server expired on \(time(expiry)). Import a new pairing bundle."
@@ -252,17 +268,19 @@ public final class StatusModel: @unchecked Sendable {
     private let server: @Sendable () async -> ServerReport
     private let extras: @Sendable () -> StatusExtras
     private let wake: @Sendable () -> Void
+    private let clearHolds: @Sendable () -> Void
     private let time: @Sendable (UInt64) -> String
     private let lock = NSLock()
     private var report: ServerReport?
 
     /// `server` asks `GET status` with the credentials in force; `extras` reads the facts held in memory each
     /// time the lines are drawn; `wake` (AppServices.wake) re-arms the background and kicks the uploader
-    /// after a clear or "Sync now".
+    /// after a clear or "Sync now"; `clearHolds` (`Uploader.clearHolds`) ends the Retry-After holds at "Sync now".
     public init(state: StateStore, files: FileStore, clock: RingClock, log: Log,
                 server: @escaping @Sendable () async -> ServerReport,
                 extras: @escaping @Sendable () -> StatusExtras = { StatusExtras() },
                 wake: @escaping @Sendable () -> Void,
+                clearHolds: @escaping @Sendable () -> Void = {},
                 time: @escaping @Sendable (UInt64) -> String = StatusModel.phoneTime) {
         self.state = state
         self.files = files
@@ -271,6 +289,7 @@ public final class StatusModel: @unchecked Sendable {
         self.server = server
         self.extras = extras
         self.wake = wake
+        self.clearHolds = clearHolds
         self.time = time
     }
 
@@ -311,7 +330,10 @@ public final class StatusModel: @unchecked Sendable {
                     // G3: no sync, manual or not, while the latch is set; nor while the drain is paused.
                     guard s.syncLatch == nil, s.drainPause == nil else { throw GuardError.notAllowed }
                     for serial in s.rings.keys where s.rings[serial]!.nextAttemptMs > now { s.rings[serial]!.nextAttemptMs = now }
+                    // app-sync-1: the batches' back-off (up to 6 h) ends too; the upload pause is "Try again"'s.
+                    for i in s.outbox.indices where s.outbox[i].nextTryMs > now { s.outbox[i].nextTryMs = now }
                 }
+                clearHolds()
             }
         } catch GuardError.notAllowed {
             // A latch set since the line was drawn is not the one it showed: it stays (review item 15). Sync now

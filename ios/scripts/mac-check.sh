@@ -430,9 +430,12 @@ no_simulator="no available iPhone simulator with iOS 17 or later"
 
 if [ "$simrun" = 0 ]; then
     skip sim-run "not asked (--sim-run)"
-elif [ "$fakes_ok" = 0 ] || [ ! -d "$app" ]; then
+elif [ "$fakes_ok" = 0 ]; then
     # DerivedData outlives a run: an app left by an earlier run is not this run's build.
     skip sim-run "no scripted-fakes build from this run (xcode-sim-fakes failed or did not run)"
+elif [ ! -d "$app" ]; then
+    # The build passed but its app is not where this script looks (a renamed product or scheme): counted.
+    unable sim-run "the scripted-fakes build passed, but its app is not at ${app#"$repo/"}"
 elif [ -z "$udid" ]; then
     unable sim-run "$no_simulator"
 else

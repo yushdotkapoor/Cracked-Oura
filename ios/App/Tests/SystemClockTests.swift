@@ -64,7 +64,8 @@ final class SystemClockTests: XCTestCase {
             .appendingPathComponent("Sources/SystemClock.swift")
         let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
             .filter { !$0.drop(while: { $0 == " " }).hasPrefix("//") }.joined(separator: "\n")
-        XCTAssertTrue(code.contains("clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"))
+        // The whole line: a comment after other code (`f() // clock_gettime_nsec_np(...)`) does not count.
+        XCTAssertTrue(code.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)" })
         XCTAssertFalse(code.replacingOccurrences(of: "CLOCK_MONOTONIC_RAW", with: "").contains("CLOCK_MONOTONIC"))
         for never in ["CLOCK_UPTIME_RAW", "mach_absolute_time", "systemUptime", "SuspendingClock", "sysctl"] {
             XCTAssertFalse(code.contains(never), never)

@@ -832,9 +832,13 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
     add_reading("temperature", datetime(2027, 1, 9, 1, 0))
     out = status_run(capsys, monkeypatch)
     assert "4 records are dated outside this ring's interval" in out
-    # a1 I1-1 WP2b: the set-cutover hint appears when outside_interval_records is above zero.
-    assert (f"If these are from after the key was installed, move the start with `cli ring set-cutover {SERIAL} "
-            "<time> --force`.") in out
+    # a1 I1-1 WP2b: the set-cutover hint appears when outside_interval_records is above zero, only for a start
+    # later than the noted one: the pairing minutes' records are always counted, and are left alone.
+    assert ("Records from before the ring was registered, such as those of the pairing minutes, are expected: "
+            "leave them. Only if the start is later than the one you noted at set-up (as after a restore from "
+            f"an older archive), move it back with `cli ring set-cutover {SERIAL} <time> --force` "
+            "(docs/disaster-restore.md).") in out
+    assert "If these are from after the key was installed" not in out
     assert "5 records could be dated by more than one clock segment" in out
     assert "6 decoded rows were not written" in out
     assert "7 bedtime records could not be dated, so their sleep sessions are missing." in out
@@ -851,7 +855,7 @@ def test_status_gives_the_set_cutover_hint_for_one_record_outside_the_interval(e
     with tx() as conn:
         conn.execute("UPDATE ring_decode_state SET outside_interval_records = 1 WHERE ring_id = ?", (ring_id,))
     out = status_run(capsys, monkeypatch)
-    assert f"move the start with `cli ring set-cutover {SERIAL} <time> --force`." in out
+    assert f"move it back with `cli ring set-cutover {SERIAL} <time> --force` (docs/disaster-restore.md)." in out
 
 
 def test_status_shows_the_volume_warning(env, capsys, monkeypatch):

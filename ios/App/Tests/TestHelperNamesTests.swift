@@ -106,14 +106,21 @@ final class TestHelperNamesTests: XCTestCase {
 
     /// In files (name: text) of one target, the uses on iOS of a name that iOS lacks: Foundation's, or one declared under
     /// `#if os(Linux) || os(macOS)` as deep as that `#if` stands (not the members of a type declared there).
+    /// Only that form (its terms in any order or repeated, after `#if` and a space) marks a region iOS leaves out;
+    /// any other condition counts as built on iOS. An `#if` with no space after it (`#if(`) is not read, so its
+    /// line is returned as a place too.
     static func missingOnIOS(_ files: [String: String]) -> [String] {
         var missing: Set = ["Process", "homeDirectoryForCurrentUser"]
         var onIOS: [(place: String, code: String)] = []
+        var unread: [String] = []
         for (file, text) in files {
             var open: [(off: Bool, indent: Substring)] = []   // each open #if: whether iOS leaves its region out
             for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
                 let indent = line.prefix { $0 == " " }, code = line.dropFirst(indent.count)
-                if code.hasPrefix("#if ") {
+                if code.hasPrefix("#if"), !code.hasPrefix("#if ") {
+                    unread.append("\(file):\(index + 1)")
+                    open.append((false, indent))
+                } else if code.hasPrefix("#if ") {
                     let terms = code.dropFirst(4).components(separatedBy: "//")[0].components(separatedBy: "||")
                     open.append((terms.allSatisfy { ["os(Linux)", "os(macOS)"].contains($0.trimmingCharacters(in: .whitespaces)) }, indent))
                 } else if code.hasPrefix("#else") {   // and #elseif
@@ -132,7 +139,7 @@ final class TestHelperNamesTests: XCTestCase {
         }
         // Not in a comment, nor as a string of its own (the two names above).
         let use = #"^((?!(?<!:)//).)*(?<!")\b("# + missing.sorted().joined(separator: "|") + #")\b(?!")"#
-        return onIOS.filter { $0.code.range(of: use, options: .regularExpression) != nil }.map(\.place).sorted()
+        return (unread + onIOS.filter { $0.code.range(of: use, options: .regularExpression) != nil }.map(\.place)).sorted()
     }
 
     func testTheRegionReader() {
@@ -140,8 +147,11 @@ final class TestHelperNamesTests: XCTestCase {
         let uses = ["let a = Runner.root", "// Runner", "let root = other   // Runner", "let b = \"https://a\" + Runner.name",
                     "final class C {", "    #if os(macOS)", "    private static let script = 1", "    #if DEBUG", "    let c = Runner.root",
                     "    #endif", "    #endif", "    let d = Self.script", "    let e = " + "Process" + "()", "}"]
-        XCTAssertEqual(Self.missingOnIOS(["A": helpers.joined(separator: "\n"), "B": uses.joined(separator: "\n")]),
-                       ["B:1", "B:12", "B:13", "B:4"])
+        // N2: `#if(` is not read: its line is reported, and its `#endif` still closes it.
+        let unspaced = ["#if(os(Linux) || os(macOS))", "enum Hidden {}", "#endif", "let h = 1"]
+        XCTAssertEqual(Self.missingOnIOS(["A": helpers.joined(separator: "\n"), "B": uses.joined(separator: "\n"),
+                                          "C": unspaced.joined(separator: "\n")]),
+                       ["B:1", "B:12", "B:13", "B:4", "C:1"])
     }
 
     func testNoTestUsesANameThatIOSLacks() throws {
