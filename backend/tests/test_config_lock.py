@@ -89,11 +89,16 @@ def test_a_reader_never_sees_a_half_written_file(tmp_path, monkeypatch):
     writers = [subprocess.Popen([sys.executable, "-c", PADDER], cwd=REPO, env=env) for _ in range(2)]
     try:
         seen, deadline = set(), time.monotonic() + 30
-        while len(seen) <= 20:  # until the reads have overlapped a stream of writes, however slow the disk
+        began = None
+        # 3 s of reads for a fast machine, more than 20 writes seen for a slow disk
+        while began is None or time.monotonic() - began < 3.0 or len(seen) <= 20:
             conf = manager.get_config()  # a torn file fails to parse and reads as the defaults, without n or pad
             assert len(conf.get("pad", "?")) == conf.get("n", 0) % 7 * 20000
             seen.add(conf["n"])
-            assert time.monotonic() < deadline, f"saw only {len(seen)} distinct writes in 30 s, need more than 20"
+            if began is None and conf["n"]:
+                began = time.monotonic()  # the writers are up
+            assert time.monotonic() < deadline, (
+                f"saw only {len(seen)} distinct writes in 30 s, need more than 20 and 3 s of reads")
             assert all(w.poll() is None for w in writers)
     finally:
         for w in writers:
