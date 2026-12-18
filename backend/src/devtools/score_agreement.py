@@ -373,11 +373,18 @@ def main_nights(conn) -> dict:
     return eras
 
 
+def _number(value) -> Optional[float]:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
 def oura_scores(conn, table: str) -> dict:
-    """{day: (score, contributors)} from Oura's daily table (sleep or readiness)."""
+    """{day: (score or None, {contributor: number or None})} from Oura's daily table (sleep or readiness). A stored
+    contributors of NULL, JSON 'null' (a sleeptime day without dailysleep) or anything but an object reads as {}."""
     out = {}
     for day, score, contributors in conn.execute(f"SELECT day, score, contributors FROM {table}"):
-        out[date.fromisoformat(day)] = (score, json.loads(contributors) if contributors else {})
+        parsed = json.loads(contributors) if contributors else None
+        parsed = parsed if isinstance(parsed, dict) else {}
+        out[date.fromisoformat(day)] = (_number(score), {k: _number(v) for k, v in parsed.items()})
     return out
 
 

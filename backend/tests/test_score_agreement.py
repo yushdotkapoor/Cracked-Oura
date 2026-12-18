@@ -464,6 +464,40 @@ def test_a_change_to_the_wal_alone_is_a_database_change(tmp_path, capsys, monkey
     assert (code, [x["value"] for x in lines]) == (1, ["DatabaseChanged"])
 
 
+def _store_through_the_orm(db: Path, day: str, **values) -> None:
+    """Sets columns of one sleep row through the ORM, so None is stored as the importer stores it ('null')."""
+    from sqlalchemy.orm import Session
+
+    from backend.src.models import Sleep
+
+    engine = create_engine(f"sqlite:///{db}")
+    with Session(engine) as orm:
+        row = orm.query(Sleep).filter(Sleep.day == date.fromisoformat(day)).one()
+        for key, value in values.items():
+            setattr(row, key, value)
+        orm.commit()
+    engine.dispose()
+
+
+def test_contributors_stored_as_null_read_as_empty(tmp_path, capsys):
+    """Review 7de2b656: contributors=None is stored as the text 'null'; oura_scores used to return None for it and
+    V1's c.get(key) raised AttributeError, so the whole run printed only that."""
+    db = make_db(tmp_path / "db.sqlite")
+    first, second, third = ((FIRST + timedelta(days=i)).isoformat() for i in (10, 11, 12))
+    _store_through_the_orm(db, first, contributors=None)
+    _store_through_the_orm(db, second, score=None)
+    _store_through_the_orm(db, third, contributors=[1, 2])
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT contributors FROM sleep WHERE day = ?", (first,)).fetchone() == ("null",)
+    conn = sa.connect(db)
+    scores_ = sa.oura_scores(conn, "sleep")
+    conn.close()
+    assert scores_[date.fromisoformat(first)][1] == {} and scores_[date.fromisoformat(second)][0] is None
+    assert scores_[date.fromisoformat(third)][1] == {}
+    code, lines = run(capsys, "--db", db, "oura", "--part", "development")
+    assert code == 0 and not [x for x in lines if x["statistic"] == "error"]
+
+
 def test_an_opening_recorded_by_another_run_meanwhile_is_refused(tmp_path):
     ledger = tmp_path / "ledger.json"
     parts = {"development": [date(2026, 1, 1)], "h1": [date(2026, 2, 1)], "h2": [date(2026, 3, 1)]}
