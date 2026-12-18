@@ -63,6 +63,8 @@ DOMAIN_ENDINGS = {
     "com", "org", "net", "io", "dev", "app", "co", "me", "uk", "de", "fr", "eu", "us",
     "ca", "au", "nl", "ch", "se", "jp", "info", "biz", "edu",
 }  # fmt: skip
+# The words of a CamelCase label: "AcmeWidgets" -> Acme, Widgets; "ABCWidgets" -> ABC, Widgets.
+CAMEL_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 # A name that is only a product word names no one, and is in every simulator's name.
 PRODUCT_WORDS = {"iphone", "ipad", "mac"}
 # An absolute path (or one under ~) outside the repository; not in a URL.
@@ -181,6 +183,11 @@ def local_words(repo, step_names=()):
         words |= set(private)
         if len(private) > 1:
             words |= {sep.join(private) for sep in ("", " ", "_", "-")}
+        # A label in CamelCase is also a display name with spaces ("AcmeWidgets": "Acme Widgets").
+        for label in private:
+            parts = CAMEL_PART.findall(label)
+            if len(parts) > 1:
+                words |= {sep.join(parts) for sep in (" ", "_", "-")}
     return {w for w in words if len(w) >= 3}
 
 

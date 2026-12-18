@@ -186,6 +186,9 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(try lines(of: "Signing.xcconfig", comment: "//"),
                        ["CRACKED_OURA_BUNDLE_ID = org.crackedoura.ring", "#include? \"Local.xcconfig\""])
         XCTAssertTrue(try lines(of: ".gitignore").contains("Local.xcconfig"))
+        // privacy-frontend-1: editor and backup copies, and the secret-bearing files, under any suffix.
+        XCTAssertTrue(Set(try lines(of: ".gitignore")).isSuperset(of: ["Local.xcconfig*", ".Local.xcconfig*", "Local.env*",
+                                                                       "*.ouraring*", "*.p12*", "*.tar.gpg*"]))
     }
 
     /// The iPhone guard, as it is, on the app and (a copy) on the J build.

@@ -12,6 +12,15 @@ mac-results/
 # Local.env that held the team: never committed.
 Local.xcconfig
 Local.env
+# Their editor, swap and backup copies (Local.xcconfig~, .Local.xcconfig.swp, "Local.xcconfig copy"), and the
+# secret-bearing files the set-up hands around (pairing bundles, client keys, backup archives), as any copy.
+Local.xcconfig*
+.Local.xcconfig*
+Local.env*
+.Local.env*
+*.ouraring*
+*.p12*
+*.tar.gpg*
 # scripts/update-phone.sh: SHA-256 hashes of the team and bundle id of its last install (never the ids).
 Local.phone-stamp
 Local.phone-stamp.tmp
