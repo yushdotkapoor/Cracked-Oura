@@ -65,7 +65,6 @@ def rescore(labels: list) -> list:
             run = pending = 0
         elif label:
             run += 1
-            pending = 0
         else:
             if run:
                 pending = next((n for least, n in c.RESCORE_RULES if run >= least), 0)
@@ -93,7 +92,7 @@ def hr_rule(labels: list, slots: list, hr: list, start, time_in_bed_s: float) ->
             continue
         first = math.ceil((window[0] - start) / timedelta(seconds=c.SLOT_S))
         last = math.ceil((window[0] + c.HR_WINDOW - start) / timedelta(seconds=c.SLOT_S))
-        if any(slots[max(0, first):max(0, last)]):
+        if any(slots[max(0, first):last]):
             out[j] = True
     return out
 

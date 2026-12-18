@@ -189,8 +189,8 @@ def test_sleep_balance_needs_10_nights():
     # 14 nights, 10 at 6.5 h and 4 at 8 h (no credit): 5 h -> 100 - 1.5 / 3.5 x 40 = 82.86
     nights = balance({**{b: 6.5 * H for b in range(10)}, **{b: 8 * H for b in range(10, 14)}})
     assert readiness.sleep_balance(D, nights_with(nights)) == pytest.approx(82.857, abs=1e-3)
-    # D-14 is outside: 8 nights inside
-    assert readiness.sleep_balance(D, nights_with(balance({b: 6.5 * H for b in range(6, 15)}), {0: {}})) is None
+    # D-14 is outside: 9 nights inside (D-5 ... D-13)
+    assert readiness.sleep_balance(D, nights_with(balance({b: 6.5 * H for b in range(5, 15)}), {0: {}})) is None
 
 
 def test_sleep_balance_knots():

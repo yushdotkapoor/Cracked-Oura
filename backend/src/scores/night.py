@@ -175,7 +175,7 @@ def features(conn, session: dict, era: str) -> dict:
         "slots": slots(session.get("movement_30_sec"), start, count) if start else [],
         "hr": covered(session.get("hr_data"), era),
         "lowest_hr": _number(session.get("lowest_heart_rate")),
-        "ln_rmssd": math.log(average_hrv) if average_hrv and average_hrv > 0 else None,
+        "ln_rmssd": math.log(average_hrv) if (average_hrv or 0) > 0 else None,
         "early_ln_rmssd": early_ln_rmssd(hrv, start) if start else None,
         "skin_plateau": (skin_plateau(temperature_readings(conn, start, end, era))
                          if conn is not None and start and end else None),
