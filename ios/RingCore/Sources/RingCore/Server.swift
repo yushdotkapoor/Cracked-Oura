@@ -63,6 +63,10 @@ public struct RingInfo: Equatable, Sendable {
     /// `key.pending`: a re-pair's new key, escrowed and not yet proven on the ring.
     public var keyPending: PendingKey?
     public var lastUpload: LastUpload?
+    /// PKG-7 (rule CLEAN): a time no later than the moment the ring's buffer was last emptied, in the clock of the phone
+    /// that reported it; and the server's clock as it answered. Nil from a server from before them.
+    public var cleanBeforeMs: UInt64?
+    public var serverNowMs: UInt64?
 
     public struct PendingKey: Equatable, Sendable {
         public var fingerprint: String
@@ -93,7 +97,8 @@ public struct RingInfo: Equatable, Sendable {
                 keyEscrowed: Bool?, keyFingerprint: String?, keyVerified: Bool?, confirmedCopies: Int,
                 hardwareId: String? = nil, resetAtMs: UInt64? = nil, resetDevice: String? = nil,
                 repairDevice: String? = nil, resetAllowedUntilMs: UInt64? = nil, resetAllowedDevice: String? = nil,
-                resetAllowedToDevice: String? = nil, keyPending: PendingKey? = nil, lastUpload: LastUpload? = nil) {
+                resetAllowedToDevice: String? = nil, keyPending: PendingKey? = nil, lastUpload: LastUpload? = nil,
+                cleanBeforeMs: UInt64? = nil, serverNowMs: UInt64? = nil) {
         self.serial = serial
         self.state = state
         self.cutoverUtcMs = cutoverUtcMs
@@ -112,6 +117,8 @@ public struct RingInfo: Equatable, Sendable {
         self.resetAllowedToDevice = resetAllowedToDevice
         self.keyPending = keyPending
         self.lastUpload = lastUpload
+        self.cleanBeforeMs = cleanBeforeMs
+        self.serverNowMs = serverNowMs
     }
 }
 
@@ -141,7 +148,8 @@ public protocol ServerAPI: Sendable {
     /// changes nothing.
     func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws
     /// `tz` is sent as given; the caller passes `ZoneName.sanitised(...)` (amendment 14 G-4). `startHintMs`, when
-    /// not nil, is sent as `start_hint_ms` (amendment 29 §6.1).
+    /// not nil, is sent as `start_hint_ms` (amendment 29 §6.1). `cleanBeforeMs` (PKG-7, rule CLEAN), when not nil, is
+    /// sent as `clean_before_ms` with `phoneNowMs`, this phone's clock now, as `phone_now_ms`.
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?) async throws -> RingInfo
+                  tz: String, utcOffsetSeconds: Int, startHintMs: UInt64?, cleanBeforeMs: UInt64?, phoneNowMs: UInt64) async throws -> RingInfo
 }

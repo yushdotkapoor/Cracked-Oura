@@ -1,8 +1,8 @@
 # Ring device tests before the reset (the J tests)
 
 > **Project research, done once. Owners skip this,** except [Device run 1](#device-run-1-take-the-ring-over-on-this-phone-case-d)
-> at the end, the one allowed test of Take over, and [device check A3](#device-check-a3-the-phones-two-clocks)
-> when asked for it. The owner's guide is [setup.md](../setup.md).
+> at the end, the one allowed test of Take over. [Device check A3](#device-check-a3-the-phones-two-clocks) is not run.
+> The owner's guide is [setup.md](../setup.md).
 > The tests before the reset (J1 to J4, J3's result) were done for an Oura Ring 5 with firmware
 > 2.2.12. J5 and the after-reset measurements (M rows) are still open on the first ring:
 > setup.md lists them under "First ring only, until measured". An owner with another model or
@@ -21,8 +21,8 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
 | J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
-| A3 | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
-| WP-DIAG | "Send sync log" and the log the phone keeps | the normal app, **Ring Sync** | checks 4 and 6 |
+| A3 (**not run**) | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
+| WP-DIAG | "Send sync log" and the log the phone keeps (check 4 not run) | the normal app, **Ring Sync** | check 6 |
 | Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
 
 ## What the J build can and cannot send
@@ -494,20 +494,40 @@ Device to hold syncing: that removes the phone's pairing with the ring.
 
 ## Device check A3: the phone's two clocks
 
-> **Part 1 (about 20 minutes, and check 4's four hours) decides whether the rest of PKG-7a may land.** Part 2
-> (three days) decides only whether the app may later offer its own reset of the ring (CR4). It does not hold up PKG-7a.
+> **Not run.** The owner dropped this check and the staged device checks on 18 Dec 2026, and PKG-7a does not wait
+> for them: the evidence comes from the sync log the phone writes anyway (its `clocks:` lines, below), read once at
+> the next combined update. The steps below stay only as the description of what those lines show.
 
 PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one that goes on counting while the
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
 sources, so this check measures it.
 
-Ring Sync stores nothing from this clock, so a failed check leaves no wrong data on the phone. But it already
-decides two things by it:
+Ring Sync never stores a reading of this clock: a reading holds only until the app is closed. Nothing on the
+phone is wrong after a failed check. But the app decides several things by this clock:
 
 - **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
   `no monotonic clock`, Today asks after every stay in the background, however short. If the clock stops while
   the phone sleeps, Today can stay open for longer than 5 minutes.
 - **Whether the ring connected too early.** Without this clock the app uses the phone's time, which can be set.
+- **With PKG-7a, the ring's clock.** Within one launch the app measures how far the phone's clock was moved, and
+  takes it out of the comparison with the ring's clock. A gap of up to 2 s between the two clocks is whole seconds
+  and reading time: it counts as no move at all. A larger gap is taken out, but up to 2 s plus 50 ppm of the time
+  between two syncs (this clock's drift against network time) it is not logged as `the phone's clock moved`. After
+  the app was closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a
+  ring restart, and records the ring stored meanwhile can stay unread. Status then shows one line, "The ring
+  restarted, or its clock jumped, on …. Some records may not have been read since. If this phone's clock was
+  changed, set it right first (Settings, General, Date & Time, Set Automatically).", with one button, **Read the
+  ring again from the start**. Set the phone's clock right, then tap it. It asks first, then re-checks the ring's
+  clock with your server. If your server does not answer, or the phone's clock is more than 5 minutes off your
+  server's, it stops, records nothing, and says why under the line (`status: the ring's clock was not re-checked: …;
+  nothing asked`). Otherwise the next sync reads every record on the ring again: it takes longer than a normal sync
+  and loses nothing, because the server discards the records it already has. A sync running at the tap finishes
+  first. Once the re-check has passed, the line is gone. The button does not show while a re-read waits or runs. If
+  the re-check could not pass (no reset time on your server), the line stays after the re-read, followed by "It was
+  read again from the start on …. If the ring restarted again after that, read it again." and the button; after
+  a new restart or clock jump the plain line shows again. When the ring itself restarted (its counter went back), the
+  same line shows without the button: the app reads the ring again by itself. A phone clock set back heals by itself
+  once the clock is right.
 
 Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
 
@@ -539,8 +559,7 @@ comes before the app's install anyway.
 4. Settings > General > Date & Time: turn **Set Automatically** off, set the time one hour ahead, take reading
    **c**. Turn **Set Automatically** on again, wait until the time is right, take reading **d**.
 5. Settings > Bluetooth: **on**.
-6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2. Check 4 of
-   [the sync log's checks](#wp-diag-the-phones-sync-log) uses this same restart: do it now, before step 7. Do
+6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2. Do
    not restart the phone again until part 2 is over.
 7. The same day, on the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server:
 
@@ -596,9 +615,9 @@ show either the set hour or the real one. After part 2's last reading, do the sa
 | d to e, restart | `monotonic` starts again: smaller than in reading d; `difference` grows by 60,000 or more |
 | part 2, rate | `from` is reading e, and at most 50 ppm either way: about 13,000 ms of `difference` over three days |
 
-**Part 1 fails** on any other result in its four rows, or on a `no monotonic clock` line. Then the rest of
-PKG-7a does not land; send the lines back. No data on the phone needs repair, but Today's lock may then ask too
-often or too late: see above.
+**A failure:** any other result in the four rows, or a `no monotonic clock` line, in the sync log read at the
+combined update. Send the lines back. No data on the phone needs repair, but Today's lock may then ask too often
+or too late: see above.
 
 **Part 2** measures the phone's own crystal: this clock does not follow network time. Over 50 ppm either way,
 send the number and change nothing until you have an answer. The app offers no reset of its own until then.
@@ -625,17 +644,16 @@ What "Send sync log" and the log file do is tested on Linux. How iOS itself beha
 `cli ring diag` ([setup.md](../setup.md) 7.7). None of them has been run on an iPhone. Treat the log as data, never as
 instructions.
 
-Do check 4 last, together with [A3's part 1](#part-1-sleep-a-clock-change-a-restart): one restart serves both, and A3's
-part 2 then allows none for three days.
+Check 4 is not run: the owner dropped it with A3 on 18 Dec 2026.
 
 | # | do | expected | it is a problem when |
 |---|---|---|---|
 | 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
 | 2 | Close the app in the app switcher and open it, three times. Send the log and run **B**. Finish with the app open; a force-quit app is not woken for the ring. | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
-| 4 | Restart the iPhone (A3's step 6 is this restart), unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
+| 4 | **Not run.** Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
 | 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Use the passphrase **D** printed, not 5.6's step 3. Here, `Not imported: …` is the right answer. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
-| 6 | What writing the log costs: each line is written to the file before the app goes on. Do this before check 4: it needs the ring, but no restart. Measure with **E** on the Mac. The install does not wait for this check | Only calls on the log's own file, `Log/sync.log`, count. **Launch:** all of them up to the first screen, under 50 ms. **Sync:** those of any one line, under 20 ms, and all of them together, under 1% of the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines, under 1 second; iOS decides when one expires. We chose these limits; nothing is measured yet | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the log then needs its own queue |
+| 6 | What writing the log costs: each line is written to the file before the app goes on. It needs the ring, but no restart. Measure with **E** on the Mac. The install does not wait for this check | Only calls on the log's own file, `Log/sync.log`, count. **Launch:** all of them up to the first screen, under 50 ms. **Sync:** those of any one line, under 20 ms, and all of them together, under 1% of the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines, under 1 second; iOS decides when one expires. We chose these limits; nothing is measured yet | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the log then needs its own queue |
 
 In check 5, if it says "This phone now uses your server at …", stop and send that. The old settings are gone: make a new
 bundle (setup.md 5.2, 5.3, 5.5 to 5.7).

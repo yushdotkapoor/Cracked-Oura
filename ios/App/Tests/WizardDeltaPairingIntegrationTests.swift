@@ -13,7 +13,7 @@ private struct DeltaUnusedServer: ServerAPI {
     func escrowKey(serial: String, keyHex: String) async throws { throw unused() }
     func markKeyVerified(serial: String, keySha256: String, offlineCopyConfirmed: Bool, checkOnly: Bool) async throws { throw unused() }
     func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?, tz: String, utcOffsetSeconds: Int,
-                  startHintMs: UInt64?) async throws -> RingInfo { throw unused() }
+                  startHintMs: UInt64?, cleanBeforeMs: UInt64?, phoneNowMs: UInt64) async throws -> RingInfo { throw unused() }
 }
 private struct DeltaSilentOwner: OwnerPrompt {
     func ask(_ question: OwnerQuestion) async -> OwnerAnswer { .cancelled }

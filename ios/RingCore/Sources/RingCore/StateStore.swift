@@ -41,6 +41,10 @@ public final class StateStore: @unchecked Sendable {
     public let rejectedDirectory: String
     private let statePath: String
     private let stateTempPath: String
+    /// PKG-7a (the Project Agent's ruling of 2026-12-17): the monotonic readings of the last commit, in memory only.
+    /// state.json holds none, so a new process (a relaunch) starts without them and every rule that compares one refuses
+    /// or falls back. Each goes back only onto the value it was committed with.
+    private var monos = Monos()
 
     public init(files: FileStore, directory: String, notifier: Notifier) {
         self.files = files
@@ -329,12 +333,18 @@ public final class StateStore: @unchecked Sendable {
 
     /// Amendment 29 §6.2: each ring entry takes the cutover of the server's ring object for its serial while
     /// that ring is "registered" and the value is not null; a null never overwrites it (the restore case).
-    /// Writes only when an entry changes.
-    public func noteCutovers(_ rings: [RingInfo]) throws {
+    /// PKG-7 (rule CLEAN): an entry with no clean time also adopts the object's; `phoneNowMs` and `mono` are the phone's
+    /// clocks read as the answer arrived. Writes only when an entry changes.
+    public func noteCutovers(_ rings: [RingInfo], phoneNowMs: UInt64, mono: MonoReading?) throws {
         try change { state in
             for ring in rings where ring.state == "registered" {
-                guard let cutover = ring.cutoverUtcMs, state.rings[ring.serial] != nil else { continue }
-                state.rings[ring.serial]!.cutoverUtcMs = cutover
+                guard var entry = state.rings[ring.serial] else { continue }
+                if let cutover = ring.cutoverUtcMs { entry.cutoverUtcMs = cutover }
+                #if !RING_J_TEST   // the J build has no DrainEngine, and asks no server
+                DrainEngine.adoptCleanBefore(&entry, serverValueMs: ring.cleanBeforeMs, serverNowMs: ring.serverNowMs,
+                                             phoneNowMs: phoneNowMs, mono: mono)
+                #endif
+                state.rings[ring.serial] = entry
             }
         }
     }
@@ -371,9 +381,10 @@ public final class StateStore: @unchecked Sendable {
             return AppState(v: 1, rings: [:], outbox: [], tzLog: [], lastTz: nil, rejectionsInARow: 0, syncLatch: nil,
                             uploadPause: nil, drainPause: nil, wizard: nil)
         }
-        guard let state = try? JSONDecoder().decode(AppState.self, from: Data(bytes)), state.v == 1 else {
+        guard var state = try? JSONDecoder().decode(AppState.self, from: Data(bytes)), state.v == 1 else {
             throw StateStoreError.unreadable
         }
+        monos.restore(&state)
         return state
     }
 
@@ -386,6 +397,7 @@ public final class StateStore: @unchecked Sendable {
         try files.writeDurably(stateTempPath, bytes)
         try files.rename(stateTempPath, statePath)
         try files.syncDirectory(directory)
+        monos = Monos(state)
         if let pause = state.uploadPause, pause.reason != before.uploadPause?.reason {
             notifier.notify(kind: "upload_pause",
                             text: "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.")
@@ -434,4 +446,39 @@ public final class StateStore: @unchecked Sendable {
     }
 
     private static func bumped(_ attempts: Int) -> Int { attempts < Int.max ? max(attempts, 0) + 1 : Int.max }
+}
+
+/// The readings `StateStore` keeps in memory: each ring's epoch and clean frame, and the wizard's reset page, as committed.
+private struct Monos {
+    var epochs: [String: ClockEpoch] = [:]
+    var frames: [String: PhoneReading] = [:]
+    var page: (serial: String, reading: PhoneReading)?
+
+    init() {}
+
+    init(_ state: AppState) {
+        for (serial, ring) in state.rings {
+            epochs[serial] = ring.clockEpoch
+            frames[serial] = ring.cleanFrame
+        }
+        if let w = state.wizard, let p = w.resetPage { page = (w.serial, p) }
+    }
+
+    /// A decoded value has no reading; it gets the one it was committed with when all else is equal.
+    func restore(_ state: inout AppState) {
+        for serial in state.rings.keys {
+            state.rings[serial]!.clockEpoch = Self.same(state.rings[serial]!.clockEpoch, epochs[serial]) { $0.mono = nil }
+            state.rings[serial]!.cleanFrame = Self.same(state.rings[serial]!.cleanFrame, frames[serial]) { $0.mono = nil }
+        }
+        if let p = page, state.wizard?.serial == p.serial {
+            state.wizard!.resetPage = Self.same(state.wizard!.resetPage, p.reading) { $0.mono = nil }
+        }
+    }
+
+    private static func same<T: Equatable>(_ decoded: T?, _ kept: T?, stripped: (inout T) -> Void) -> T? {
+        guard var k = kept, let d = decoded else { return decoded }
+        let full = k
+        stripped(&k)
+        return k == d ? full : decoded
+    }
 }

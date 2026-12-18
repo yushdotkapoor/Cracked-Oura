@@ -180,7 +180,7 @@ final class SessionCallTests: XCTestCase {
         _ = try? await ring.ring(serial: "SYNTHETIC0001")
         _ = try? await ring.escrowKey(serial: "SYNTHETIC0001", keyHex: String(repeating: "a", count: 32))
         _ = try? await ring.markKeyVerified(serial: "SYNTHETIC0001", keySha256: String(repeating: "a", count: 64), offlineCopyConfirmed: false)
-        _ = try? await ring.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "UTC", utcOffsetSeconds: 0)
+        _ = try? await ring.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "UTC", utcOffsetSeconds: 0, phoneNowMs: 0)
         XCTAssertEqual(transport.requests.map(\.maxAnswerBytes), [524_288, 16_384, 16_384, nil, nil, nil, nil, nil, nil])
     }
 

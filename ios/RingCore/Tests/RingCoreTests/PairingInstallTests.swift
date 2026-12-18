@@ -403,7 +403,9 @@ final class PairingInstallTests: XCTestCase {
         XCTAssertNotNil(json.removeValue(forKey: "auth_no_result"))
         let decoded = try JSONDecoder().decode(WizardState.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertEqual(decoded.authNoResult, 0)
-        XCTAssertEqual(decoded, w.wizard)
+        var stored = w.wizard
+        stored?.resetPage?.mono = nil   // never stored (the ruling of 2026-12-17)
+        XCTAssertEqual(decoded, stored)
     }
 
     /// Another result than 00 at R10 latches and refuses the install, so nothing authenticates again.

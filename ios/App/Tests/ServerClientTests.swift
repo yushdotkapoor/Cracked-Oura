@@ -296,7 +296,7 @@ final class ServerClientTests: XCTestCase {
         transport.then(json(200, Self.ringObject))
         let ring = try await client.register(serial: "SYNTHETIC0001", hardwareId: "HW\"5\\\u{1}", firmware: "2.10.4",
                                              bootloader: nil, api: "1.2.3", tz: "America/St_Johns",
-                                             utcOffsetSeconds: -12600)
+                                             utcOffsetSeconds: -12600, phoneNowMs: 5)
         XCTAssertEqual(ring, Self.ringInfo)
         let request = try XCTUnwrap(transport.requests.first)
         XCTAssertEqual(request.method, "PUT")
@@ -317,14 +317,55 @@ final class ServerClientTests: XCTestCase {
         transport.then(json(200, Self.ringObject))
         transport.then(json(200, Self.ringObject))
         _ = try await client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
-                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: 1_700_000_000_000)
+                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: 1_700_000_000_000, phoneNowMs: 5)
         _ = try await client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
-                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: nil)
+                                      tz: "UTC", utcOffsetSeconds: 0, startHintMs: nil, phoneNowMs: 5)
         XCTAssertEqual(transport.requests.map { String(decoding: $0.body ?? [], as: UTF8.self) }, [
             "{\"api\":null,\"bootloader\":null,\"firmware\":null,\"hardware_id\":null,"
                 + "\"start_hint_ms\":1700000000000,\"tz\":\"UTC\",\"utc_offset_s\":0}",
             "{\"api\":null,\"bootloader\":null,\"firmware\":null,\"hardware_id\":null,\"tz\":\"UTC\",\"utc_offset_s\":0}",
         ])
+    }
+
+    /// PKG-7: `clean_before_ms` and `phone_now_ms` go together, only when a clean time is reported; a value the wire
+    /// cannot hold is refused before anything is sent.
+    func testRegisterSendsTheCleanTimeWithThePhonesClock() async throws {
+        transport.then(json(200, Self.ringObject))
+        func register(_ clean: UInt64?, _ now: UInt64) async throws {
+            _ = try await client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
+                                          tz: "UTC", utcOffsetSeconds: 0, cleanBeforeMs: clean, phoneNowMs: now)
+        }
+        try await register(1_799_999_000_000, 1_800_000_000_000)
+        XCTAssertEqual(transport.requests.map { String(decoding: $0.body ?? [], as: UTF8.self) }, [
+            "{\"api\":null,\"bootloader\":null,\"clean_before_ms\":1799999000000,\"firmware\":null,\"hardware_id\":null,"
+                + "\"phone_now_ms\":1800000000000,\"tz\":\"UTC\",\"utc_offset_s\":0}",
+        ])
+        await assertThrows(ServerClient.refusedLocally) { try await register(UInt64.max, 5) }
+        await assertThrows(ServerClient.refusedLocally) { try await register(nil, UInt64.max) }
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
+    /// PKG-7: the two keys decode; a server from before them sends neither (testRing); a clean time after the server's own
+    /// clock, or without one, is none.
+    func testTheCleanTimeDecodes() async throws {
+        func ring(_ keys: String) async throws -> RingInfo? {
+            transport.then(json(200, Self.ringObject.replacingOccurrences(of: "\"some_future_key\"", with: keys + "\"some_future_key\"")))
+            return try await client.ring(serial: "SYNTHETIC0001")
+        }
+        var expected = Self.ringInfo
+        expected.cleanBeforeMs = 1_799_999_000_000
+        expected.serverNowMs = 1_800_000_000_000
+        let both = try await ring("\"clean_before_ms\": 1799999000000, \"server_now_ms\": 1800000000000, ")
+        XCTAssertEqual(both, expected)
+        expected.cleanBeforeMs = nil
+        let none = try await ring("\"clean_before_ms\": null, \"server_now_ms\": 1800000000000, ")
+        XCTAssertEqual(none, expected)
+        let late = try await ring("\"clean_before_ms\": 1800000000001, \"server_now_ms\": 1800000000000, ")
+        XCTAssertEqual(late, expected)
+        let huge = try await ring("\"clean_before_ms\": 18446744073709551615, \"server_now_ms\": 1800000000000, ")
+        XCTAssertEqual(huge, expected)
+        let alone = try await ring("\"clean_before_ms\": 1799999000000, ")
+        XCTAssertEqual(alone, Self.ringInfo)
     }
 
     /// Amendment 29 §7.1: every new field of the ring object decodes; absent ones are nil (testRing).
@@ -355,7 +396,7 @@ final class ServerClientTests: XCTestCase {
         transport.then(errorBody(409, "another_ring_active"))
         await assertThrows(ServerError(status: 409, code: "another_ring_active", retryAfter: nil)) {
             _ = try await self.client.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil,
-                                               api: nil, tz: "UTC", utcOffsetSeconds: 0)
+                                               api: nil, tz: "UTC", utcOffsetSeconds: 0, phoneNowMs: 5)
         }
     }
 

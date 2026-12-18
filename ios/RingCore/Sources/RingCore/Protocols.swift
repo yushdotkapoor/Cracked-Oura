@@ -54,13 +54,35 @@ extension RingClock {
     public func monotonic() -> MonoReading? { nil }
 }
 
+/// PKG-7: the phone's wall clock and monotonic clock read at one moment. Only `wallMs` is stored (the ruling of
+/// 2026-12-17): `mono` holds for this process only, so state.json never carries it and a decoded reading has none;
+/// StateStore puts it back from memory while the process that read it runs.
+public struct PhoneReading: Codable, Equatable, Sendable {
+    public var wallMs: UInt64
+    public var mono: MonoReading?
+    public init(wallMs: UInt64, mono: MonoReading?) {
+        self.wallMs = wallMs
+        self.mono = mono
+    }
+    enum CodingKeys: String, CodingKey { case wallMs = "wall_ms" }
+    public init(from decoder: Decoder) throws {
+        wallMs = try decoder.container(keyedBy: CodingKeys.self).decode(UInt64.self, forKey: .wallMs)
+        mono = nil
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(wallMs, forKey: .wallMs)
+    }
+}
+
 /// PKG-7 (S11): the phone's monotonic clock (counting through sleep, restarting with the phone), for this process only.
 /// iOS tells an app no id of the phone's boot, so readings of two launches cannot be compared: never `Codable`, never stored.
 public struct MonoReading: Equatable, Sendable {
     private static let thisProcess = UUID()
 
     public let ms: UInt64
-    private let process: UUID
+    /// Internal: tests compare it; the App never sees it.
+    let process: UUID
 
     /// Only for a value read from the clock now, never a saved one.
     public init(ms: UInt64) { self.init(ms: ms, process: Self.thisProcess) }

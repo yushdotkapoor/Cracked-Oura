@@ -1425,6 +1425,7 @@ final class OSLogTests: XCTestCase {
         let sources = try logSources()
         let counts = ["0", "1", "2", "3", "7", "10", "12", "99", "100", "412", "1000", "4096", "146435"]
         let durations = ["0", "15", "250", "1840", "30000", "146435", "3600000"]
+        let seconds = ["-604800", "-12", "0", "3", "605", "86400", "1800000000"]
         let statuses = ["200", "400", "401", "403", "409", "413", "429", "500", "503"]
         let codes = ["bad_record", "batch_conflict", "scope", "ring_not_authorised", "rate", "busy", "disk_low",
                      "not_found", "unknown code", "-"]
@@ -1490,7 +1491,12 @@ final class OSLogTests: XCTestCase {
             "DrainEngine.swift: left": ["none", "0", "16777216"], "DrainEngine.swift: new.count": counts, "s.flushes": counts,
             "DrainEngine.swift: below": ["0", "4096"], "DrainEngine.swift: descents": ["0", "4095"],
             "DrainEngine.swift: chunkBytes": ["0", "16777216"], "DrainEngine.swift: ms": ["0", "120000"],
-            "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared"],
+            "DrainEngine.swift: replay": ["yes", "no"], "DrainEngine.swift: replaying": ["off", "kept", "cleared", "set (a re-read from 0 after a restart)"],
+            // PKG-7's epoch lines: seconds, signed.
+            "step / 1000": seconds, "jump / 1000": seconds, "-jump / 1000": seconds, "(cursor - ownMs) / 1000": seconds,
+            "(cursor - counter) / 1000": seconds,
+            #"linked ? "the monotonic clock saw no phone step" : "no monotonic link""#:
+                ["the monotonic clock saw no phone step", "no monotonic link"],
             "DrainEngine.swift: s.confirmation": ["none", "delivered", "rolled back"],
             "DrainEngine.swift: anchorNote": ["sent"] + ["nothing accepted", "a replay", "the pass limit", "the wizard waits",
                                                          "the background time ran out", "the last fetch gives none"].map { "none (\($0))" },
@@ -1548,6 +1554,33 @@ final class OSLogTests: XCTestCase {
             + ["caught up", "stopped below the top", "the pass limit", "the wizard waits", "the background time ran out"]
             .map { "ok (\($0))" }
         values["Pairing.swift: DrainEngine.describe(outcome)"] = drainOutcomes
+        // PKG-7: the lines the epoch steps return, which FINAL logs after its commit (`"\(line)"`).
+        // Every literal of the three steps is read, and their code may give a line in the forms below only, so that a line
+        // that is not a literal of theirs fails here instead of reaching the log unread (N6).
+        var epochLines: [String] = []
+        for step in ["epochStep", "aboveTheCounter", "aheadOfTheCounter"] {
+            let name = try XCTUnwrap(drain.indices.first { drain[$0...].starts(with: "func \(step)(") }, step)
+            let parameters = try XCTUnwrap(drain[name...].firstIndex(of: "("))
+            let open = try XCTUnwrap(drain[groupEnd(drain, parameters)...].firstIndex(of: "{"))
+            let (code, literals) = codeAndLiterals(drain, from: open)
+            for literal in literals {
+                let place = "DrainEngine.swift:\(drain[..<literal.lowerBound].filter { $0 == "\n" }.count + 1)"
+                epochLines += try XCTUnwrap(templates(drain, literal), place).flatMap { fill($0, at: place) }
+            }
+            XCTAssertEqual(uses(of: ["lines", "return"], in: code, allowed: [
+                "varlines:[String]=[]", "lines.append(\"\")", "lines.append(counterBack?\"\":\"\")", "returnlines}",
+                "returnlines+[\"\"]}", "return[\"\"]}", "return[]}",
+                "returnaboveTheCounter(s,&ring,ownMs:ownMs,at:at,now:now,monoNow:monoNow)}",
+            ]), [], "\(step) gives a line in a form this test does not read")
+        }
+        values["DrainEngine.swift: line"] = epochLines
+        // FINAL logs the lines of these steps and no others.
+        let engine = codeAndLiterals(drain, from: nil).code
+        XCTAssertEqual(uses(of: ["epochLines"], in: engine, allowed: [
+            "varepochLines=epochStep(s,&after,now:now,monoNow:monoNow)if!firstLink{",
+            "epochLines+=aheadOfTheCounter(s,&after,now:now,monoNow:monoNow)}",
+            "epochLines{deps.log.note(\"\",\"\")}",
+        ]), [], "FINAL's epoch lines come from elsewhere too")
         // Each method of `Log`, so that a method added to it is read as well.
         let protocols = String(try XCTUnwrap(sources.first(where: { $0.name == "Protocols.swift" })?.text))
         let body = try XCTUnwrap(protocols.range(of: "public protocol Log:")).upperBound
@@ -1605,6 +1638,9 @@ final class OSLogTests: XCTestCase {
                            "fetch: back 100, result ff, n 0, left 0, envelopes 0, records 0, new 0, far ahead 0, below start 0, descents 0, 0 bytes, 0 ms",
                            "fetch: back none, result 00, n 65535, left 16777216, envelopes 4096, records 4096, new 4096, far ahead 12, below start 4096, descents 4095, 16777216 bytes, 120000 ms",
                            "final: replay yes, replaying kept, confirmation rolled back, anchor none (a replay)",
+                           "clock: the phone's clock moved -12 s against its monotonic clock",
+                           "restart: the ring's counter restarted (its zero moved -12 s, the counter went back)",
+                           "ahead: the cursor lies 3 s above the counter (a record dated ahead of the ring's clock); the reset waits, and the ring is read from 0 once its counter passes it",
                            "session ended: ok (caught up)", "session ended: ok (the pass limit)",
                            "tail: 3 new left for the next session", "flush: 3 sent, 7 released, 0 also fetched",
                            "yield: the background time ran out", "expiry: the session will finish at the next safe point",
@@ -1698,7 +1734,11 @@ final class OSLogTests: XCTestCase {
 
     /// The calls that log one variable and nothing else, each with every function that builds the line (amendment 31
     /// §10, App 13). Whoever reviews an entry checks that no function is missing from it.
-    private static let passedWhole: [PassedWhole] = []
+    private static let passedWhole = [
+        // Read by hand in PKG-7a's independent review (34435d6): these three put only seconds and fixed words into their
+        // lines, and no other function builds them.
+        PassedWhole(file: "DrainEngine.swift", expression: "line", builtBy: ["epochStep", "aboveTheCounter", "aheadOfTheCounter"]),
+    ]
 
     /// The scrubber does not stop a host name, a serial, a passphrase or a health value: only the callers' rule keeps
     /// them out (amendment 31 §3). No value with such a name is logged, as a message or as a drain outcome's reason.
@@ -2260,6 +2300,44 @@ private func literalEnd(_ s: [Character], _ start: Int) -> Int {
         if s[i] == "\\", s[i + 1] == "(" { i = groupEnd(s, i + 1) } else { i += s[i] == "\\" ? 2 : 1 }
     }
     return i + 1
+}
+
+/// The code from the `{` at `open` to the `}` that closes it, or the whole text: without comments and white space, each
+/// string literal as `""`; and where those literals are, the ones inside an interpolation left to the literal around them.
+private func codeAndLiterals(_ s: [Character], from open: Int?) -> (code: String, literals: [Range<Int>]) {
+    var code = "", literals: [Range<Int>] = [], depth = 0, i = open ?? 0
+    while i < s.count {
+        if s[i] == "/", i + 1 < s.count, s[i + 1] == "/" {
+            while i < s.count, s[i] != "\n" { i += 1 }
+            continue
+        }
+        if s[i] == "\"" {
+            let end = literalEnd(s, i)
+            literals.append(i ..< end)
+            code += "\"\""
+            i = end
+            continue
+        }
+        if !s[i].isWhitespace { code.append(s[i]) }
+        if s[i] == "{" { depth += 1 } else if s[i] == "}" { depth -= 1 }
+        i += 1
+        if open != nil, depth == 0 { break }
+    }
+    return (code, literals)
+}
+
+/// The places in `code` (as `codeAndLiterals` gives it) that use one of `names` in none of the `allowed` forms.
+private func uses(of names: [String], in code: String, allowed: [String]) -> [String] {
+    var rest = Substring(code), found: [String] = []
+    while !rest.isEmpty {
+        if let form = allowed.first(where: { rest.hasPrefix($0) }) {
+            rest = rest.dropFirst(form.count)
+        } else {
+            if names.contains(where: { rest.hasPrefix($0) }) { found.append(String(rest.prefix(60))) }
+            rest = rest.dropFirst()
+        }
+    }
+    return found
 }
 
 /// The index just past the `)` that closes the `(` at `start`, literals skipped.

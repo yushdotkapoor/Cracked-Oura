@@ -40,6 +40,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         r = ring_error(status, code, retry_after)
         return {"status": r.status_code, "code": code, "body": r.body.decode(), "retry_after": r.headers.get("retry-after")}
 
+    store.clock_ms = lambda: 1800000000000   # the server's time, in every ring object
     sent = json.loads(sys.stdin.read())
     role.write_role("live")
     serial = "MADEUP0007"
@@ -87,7 +88,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         let fingerprint = KeyHash.fingerprint(key: Array(0 ..< 16), digest: CryptoKitDigest())
         let authorised = RingInfo(serial: "MADEUP0007", state: "authorised", cutoverUtcMs: nil, resumeCursorMs: 0,
                                   recordsTotal: 0, keyEscrowed: true, keyFingerprint: fingerprint, keyVerified: false,
-                                  confirmedCopies: 1)
+                                  confirmedCopies: 1, serverNowMs: 1_800_000_000_000)
         let ring = try await client(json(200, try text("ring"))).ring(serial: "MADEUP0007")
         XCTAssertEqual(ring, authorised)
         let status = try await client(json(200, try text("status"))).status()
@@ -97,7 +98,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
 
         let registered = try await client(json(200, try text("register"))).register(
             serial: "MADEUP0007", hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
-            tz: "Europe/Berlin", utcOffsetSeconds: 3600)
+            tz: "Europe/Berlin", utcOffsetSeconds: 3600, phoneNowMs: 5)
         XCTAssertEqual(registered.state, "registered")
         XCTAssertNotNil(registered.cutoverUtcMs)
         XCTAssertEqual(registered.keyEscrowed, true)
@@ -282,11 +283,15 @@ final class ServerContractCrossCheckTests: XCTestCase {
             "verify": await sent { try await $0.markKeyVerified(serial: serial, keySha256: right, offlineCopyConfirmed: false, checkOnly: false) },
             "register": await sent(json(200, "{}")) {
                 _ = try await $0.register(serial: serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil,
-                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: hintMs)
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, startHintMs: hintMs,
+                                          cleanBeforeMs: hintMs, phoneNowMs: hintMs)
             },
         ]
         XCTAssertTrue(bodies["check_ok"]!.contains("\"check_only\":true"), bodies["check_ok"]!)
         XCTAssertTrue(bodies["register"]!.contains("\"start_hint_ms\":1700000000000"), bodies["register"]!)
+        // PKG-7: a backend from before these two accepts the body all the same (testTheTakeOverRegistrationAndRingFieldsDecode).
+        XCTAssertTrue(bodies["register"]!.contains("\"clean_before_ms\":1700000000000"), bodies["register"]!)
+        XCTAssertTrue(bodies["register"]!.contains("\"phone_now_ms\":1700000000000"), bodies["register"]!)
         return Array(try JSONSerialization.data(withJSONObject: bodies))
     }
 
@@ -300,7 +305,7 @@ final class ServerContractCrossCheckTests: XCTestCase {
         func text(_ name: String) throws -> String { try XCTUnwrap(answers[name] as? String, name) }
         let registered = try await Self.client(json(200, try text("register"))).register(
             serial: Self.serial, hardwareId: "HW5TEST", firmware: "2.10.4", bootloader: nil, api: nil, tz: "Europe/Berlin",
-            utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000)
+            utcOffsetSeconds: 3600, startHintMs: 1_700_000_000_000, phoneNowMs: 1_700_000_000_000)
         XCTAssertEqual(registered.state, "registered")
         XCTAssertEqual(registered.hardwareId, "HW5TEST")
         XCTAssertEqual(registered.cutoverUtcMs, Self.hintMs, "a hint above created_at_ms is the start")
@@ -309,6 +314,84 @@ final class ServerContractCrossCheckTests: XCTestCase {
         XCTAssertEqual(uploaded?.lastUpload, RingInfo.LastUpload(atMs: 1_800_000_000_000, device: "0000abcd", records: 42))
         XCTAssertEqual(uploaded?.hardwareId, "HW5TEST")
         XCTAssertNil(uploaded?.keyPending)
+    }
+
+    /// PKG-7 (rule CLEAN): the server's time, and the clean time the app's first registration reports, an hour before it.
+    static let cleanNowMs: UInt64 = 1_800_000_000_000
+    static let cleanMs: UInt64 = cleanNowMs - 3_600_000
+
+    /// Two of the app's registrations, their clean times stored or not by the backend's own rule, and the ring after each.
+    static let cleanTimeScript = """
+    import json, os, sys
+    data = os.environ["CRACKED_OURA_DATA_DIR"]
+    from backend.src import database
+    assert os.path.realpath(str(database.BASE_DIR)) == os.path.realpath(data), "not the scratch directory"
+    database.init_db()
+    from backend.src.ring import db, keys, role, service, store
+    from starlette.responses import JSONResponse
+
+    def body(payload):
+        return JSONResponse(payload).body.decode()
+
+    bodies = json.loads(sys.stdin.read())
+    store.clock_ms = lambda: \(cleanNowMs)
+    role.write_role("live")
+    serial = "\(serial)"
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    store.authorise_ring(conn, serial, \(createdAtMs))
+    conn.execute("COMMIT")
+    conn.close()
+    keys.escrow(serial, bytes(range(16)), "0000abcd")
+    out = {}
+    for name in ("first", "second"):
+        out[name + "_register"] = body(service.register("0000abcd", serial, bodies[name].encode()))
+        out[name] = body(service.get_ring(serial))
+    out["status"] = body(service.status(False))
+    print(json.dumps(out))
+    """
+
+    /// PKG-7 (rule CLEAN), end to end: the clean time of the app's registration is stored by the backend, comes back in
+    /// the ring object and is adopted 10 min earlier by an entry without one; a later registration does not move it.
+    func testTheCleanTimeIsStoredOnceAndAdopted() async throws {
+        guard let python = CrossCheck.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let phoneNowMs = Self.cleanNowMs + 60_000   // the phone's clock a minute ahead of the server's
+        func registration(_ cleanBeforeMs: UInt64) async -> String {
+            await Self.sent(json(200, "{}")) {
+                _ = try await $0.register(serial: Self.serial, hardwareId: nil, firmware: nil, bootloader: nil, api: nil,
+                                          tz: "Europe/Berlin", utcOffsetSeconds: 3600, cleanBeforeMs: cleanBeforeMs,
+                                          phoneNowMs: phoneNowMs)
+            }
+        }
+        let bodies = ["first": await registration(Self.cleanMs), "second": await registration(Self.cleanMs + 1_800_000)]
+        let answers = try Self.backend(python, Self.cleanTimeScript, input: Array(try JSONSerialization.data(withJSONObject: bodies)))
+        var rings: [RingInfo] = []
+        for name in ["first", "second"] {
+            let answer = try XCTUnwrap(answers[name] as? String, name)
+            let ring = try await Self.client(json(200, answer)).ring(serial: Self.serial)
+            rings.append(try XCTUnwrap(ring))
+            XCTAssertEqual(rings.last?.cleanBeforeMs, Self.cleanMs, name)
+            XCTAssertEqual(rings.last?.serverNowMs, Self.cleanNowMs, name)
+            let registered = try await Self.client(json(200, try XCTUnwrap(answers[name + "_register"] as? String))).register(
+                serial: Self.serial, hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "Europe/Berlin",
+                utcOffsetSeconds: 3600, phoneNowMs: phoneNowMs)
+            XCTAssertEqual(registered, rings.last, "the registration's answer is the ring's")
+        }
+        let status = try await Self.client(json(200, try XCTUnwrap(answers["status"] as? String))).status()
+        XCTAssertEqual(status.rings, [rings[1]], "the status's ring object is the ring's")
+
+        let root = NSTemporaryDirectory() + "ouraring-clean-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        try store.update { $0.rings[Self.serial] = FakeOutbox.ring(pending: false) }
+        let mono = MonoReading(ms: 50)
+        try store.noteCutovers(status.rings, phoneNowMs: phoneNowMs, mono: mono)
+        let entry = try XCTUnwrap(try store.read().rings[Self.serial])
+        XCTAssertEqual(entry.cleanBeforeMs, Self.cleanMs - 600_000)
+        XCTAssertEqual(entry.cleanFrame, PhoneReading(wallMs: phoneNowMs, mono: mono))
     }
 
     /// WP-RS's answers (amendment 29 §5.6, §7.1): `check_only` answers 204 for the full hash, also once the key

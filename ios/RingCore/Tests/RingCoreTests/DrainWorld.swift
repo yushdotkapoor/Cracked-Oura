@@ -38,8 +38,12 @@ final class RecordingSink: BatchSink, @unchecked Sendable {
 final class CountingIDs: IDSource, @unchecked Sendable {
     private let lock = NSLock()
     private var n: UInt64 = 0
+    /// PKG-7 z7g: called before each id is made, with its number. FINAL's is the last of a session, right before its commit.
+    var onUUID: ((UInt64) -> Void)?
+    var count: UInt64 { lock.withLock { n } }
     func uuid() -> String {
-        lock.withLock {
+        onUUID?(count + 1)
+        return lock.withLock {
             n += 1
             let hex = String(n, radix: 16)
             return "00000000-0000-4000-8000-" + String(repeating: "0", count: 12 - hex.count) + hex
@@ -111,9 +115,39 @@ final class FaultyFiles: FileStore, @unchecked Sendable {
     func size(_ path: String) throws -> Int { try base.size(path) }
 }
 
+/// PKG-7 (z6; after the checker's harness): the phone's clock as the engine sees it. Its wall clock is the sim's plus
+/// `offsetMs` (a wrong or stepped phone clock); its monotonic clock counts the sim's time within one phone boot
+/// (`rebootPhone()` starts another) and one app process (`relaunchApp()` starts another: a reading holds for one process,
+/// the ruling of 2026-12-17), and is absent when `hasMonotonic` is false. The ring's counter keeps the sim clock.
+final class PhoneClock: RingClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _base: RingClock
+    private var _offset: Int64 = 0
+    /// Every world's first process is the same one, so that two worlds' states compare equal.
+    private static let firstProcess = UUID()
+    private var _process = PhoneClock.firstProcess
+    private var _hasMonotonic = true
+    /// A relaunched app's sim has its own clock object.
+    var base: RingClock { get { lock.withLock { _base } } set { lock.withLock { _base = newValue } } }
+    var offsetMs: Int64 { get { lock.withLock { _offset } } set { lock.withLock { _offset = newValue } } }
+    var hasMonotonic: Bool { get { lock.withLock { _hasMonotonic } } set { lock.withLock { _hasMonotonic = newValue } } }
+    init(_ base: RingClock) { _base = base }
+    func nowMs() -> UInt64 { UInt64(Int64(base.nowMs()) + offsetMs) }
+    func sleep(ms: UInt64) async { await base.sleep(ms: ms) }
+    func monotonic() -> MonoReading? {
+        let ms = base.nowMs()
+        return lock.withLock { _hasMonotonic ? MonoReading(ms: ms, process: _process) : nil }
+    }
+    /// The phone restarts: its monotonic clock links nothing before.
+    func rebootPhone() { lock.withLock { _process = UUID() } }
+    /// The app is launched again: no reading of the process before links (iOS gives an app no boot id).
+    func relaunchApp() { lock.withLock { _process = UUID() } }
+}
+
 final class DrainWorld {
     static let start: UInt64 = 1_800_000_000_000
     let serial = "RING0001"
+    let phone: PhoneClock
     let sim: Sim
     let files = MemoryFileStore()
     let faulty: FaultyFiles
@@ -124,14 +158,15 @@ final class DrainWorld {
     let ids = CountingIDs()
     let zone = SimZone()
     let gate = SessionGate()
-    let store: StateStore
+    private(set) var store: StateStore
     let ring: SimRing
-    let engine: DrainEngine
+    private(set) var engine: DrainEngine
     let ringKey: [UInt8] = Array(1 ... 16)
 
     // The server.
     private(set) var serverUids: [UInt32: Int] = [:]      // record id -> times received in a 200
     private(set) var serverBatches: [String: Int] = [:]   // batch id -> times answered 200
+    private(set) var arrivalOrder: [String] = []          // z7e: batch ids in the order the server first stored them
     private(set) var serverAnchors: [[String: Any]] = []
     /// Every batch ever sealed, by id, decoded at the moment it was first seen in the outbox.
     private(set) var sealed: [String: DecodedBatch] = [:]
@@ -143,12 +178,27 @@ final class DrainWorld {
         store = StateStore(files: faulty, directory: "/app", notifier: notifier)
         ring = SimRing(clock: sim.clock, key: ringKey)
         try! keys.store(key: ringKey, serial: serial)
-        engine = DrainEngine(DrainDependencies(
-            transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: sim.clock, zone: zone, ids: ids,
-            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
-            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+        phone = PhoneClock(sim.clock)
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
         let evidence = lastEvidenceMs ?? now
         try! store.update { $0.rings[self.serial] = newRingState(lastEvidenceMs: evidence) }
+    }
+
+    private static func engine(_ ring: SimRing, _ phone: PhoneClock, _ store: StateStore, _ zone: SimZone, _ ids: CountingIDs,
+                               _ keys: MemoryKeyStore, _ sink: RecordingSink, _ notifier: RecordingNotifier, _ log: RecordingLog,
+                               _ gate: SessionGate) -> DrainEngine {
+        DrainEngine(DrainDependencies(
+            transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone, ids: ids,
+            state: store, keys: keys, sink: sink, notifier: notifier, log: log,
+            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+    }
+
+    /// PKG-7a (the ruling of 2026-12-17): iOS ends the app and launches it again; the phone does not restart. The files
+    /// stay; the store's and the engine's memory and the monotonic clock's process are new.
+    func relaunchApp() {
+        phone.relaunchApp()
+        store = StateStore(files: faulty, directory: "/app", notifier: notifier)
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
     }
 
     var now: UInt64 { sim.clock.nowMs() }
@@ -181,6 +231,8 @@ final class DrainWorld {
     /// is not its own (the wizard's) and stays up.
     @discardableResult
     func session(fromPairing: Bool = false, linkStaysUp: Bool = false,
+                 finishSoon: @escaping @Sendable () -> Bool = { false },   // PKG-7 z7: a background expiry mid-session
+                 resetRead: DrainEngine.ResetRead? = nil,   // PKG-7 z7f: CR4's page runs this session for its read
                  file: StaticString = #filePath, line: UInt = #line) -> SessionOutcome {
         let engine = self.engine
         let serial = self.serial
@@ -192,7 +244,8 @@ final class DrainWorld {
         }
         markerless("before")
         defer { markerless("after") }
-        guard let (outcome, end) = sim.run({ await engine.runSessionEnded(serial: serial, fromPairing: fromPairing) }) else {
+        guard let (outcome, end) = sim.run({ await engine.runSessionEnded(serial: serial, fromPairing: fromPairing, resetRead: resetRead,
+                                                                    finishSoon: finishSoon) }) else {
             XCTFail("the session never ended", file: file, line: line)
             return .error(reason: "deadlock")
         }
@@ -229,6 +282,11 @@ final class DrainWorld {
         sealOrder.dropFirst(count).map { sealed[$0]! }
     }
 
+    /// z7e: the batches the server stored, in the order it first stored them (its `ring_upload_batch.id` order).
+    func arrivedBatches() -> [DecodedBatch] {
+        arrivalOrder.map { sealed[$0]! }
+    }
+
     /// Records in the sealed batches since `count`, in order.
     func sealedRecords(since count: Int = 0) -> [RingRecord] {
         batches(since: count).flatMap(\.records)
@@ -247,6 +305,7 @@ final class DrainWorld {
                 XCTAssertNotNil(files.contents(store.path(of: entry)), "an entry without its file")
                 newCount = batch.uids.filter { serverUids[$0] == nil }.count
                 for uid in batch.uids { serverUids[uid, default: 0] += 1 }
+                if serverBatches[entry.batchId] == nil { arrivalOrder.append(entry.batchId) }
                 serverBatches[entry.batchId, default: 0] += 1
                 if let anchor = batch.anchor { serverAnchors.append(anchor) }
             }

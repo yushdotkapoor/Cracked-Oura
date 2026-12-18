@@ -511,7 +511,7 @@ private struct KeyWire: Decodable {
     let pending: Pending?
 }
 
-/// The fields of amendment 29 §7.1 are optional: a server from before them sends none.
+/// The fields of amendment 29 §7.1 and PKG-7's two are optional: a server from before them sends none.
 private struct RingWire: Decodable {
     struct LastUpload: Decodable {
         let at_ms: UInt64
@@ -532,6 +532,8 @@ private struct RingWire: Decodable {
     let reset_allowed_device: String?
     let reset_allowed_to_device: String?
     let last_upload: LastUpload?
+    let clean_before_ms: UInt64?
+    let server_now_ms: UInt64?
 
     var info: RingInfo {
         RingInfo(serial: serial, state: state, cutoverUtcMs: cutover_utc_ms, resumeCursorMs: resume_cursor_ms,
@@ -541,7 +543,9 @@ private struct RingWire: Decodable {
                  resetAllowedUntilMs: reset_allowed_until_ms, resetAllowedDevice: reset_allowed_device,
                  resetAllowedToDevice: reset_allowed_to_device,
                  keyPending: key.pending.map { RingInfo.PendingKey(fingerprint: $0.fingerprint, device: $0.device, setAtMs: $0.set_at_ms) },
-                 lastUpload: last_upload.map { RingInfo.LastUpload(atMs: $0.at_ms, device: $0.device, records: $0.records) })
+                 lastUpload: last_upload.map { RingInfo.LastUpload(atMs: $0.at_ms, device: $0.device, records: $0.records) },
+                 // A clean time after the server's own clock is none: the server never stores one.
+                 cleanBeforeMs: clean_before_ms.flatMap { $0 <= server_now_ms ?? 0 ? $0 : nil }, serverNowMs: server_now_ms)
     }
 }
 
@@ -706,16 +710,23 @@ public struct ServerClient: ServerAPI {
     }
 
     /// `tz` is sent as given (amendment 14 G-4: the caller sanitises it). `start_hint_ms` only when set
-    /// (amendment 29 §6.1: the phone never sends null).
+    /// (amendment 29 §6.1: the phone never sends null). PKG-7: `clean_before_ms` only when set, and `phone_now_ms` with
+    /// it, since the server reads the two together; a server from before them ignores both.
     public func register(serial: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
-                         tz: String, utcOffsetSeconds: Int, startHintMs: UInt64? = nil) async throws -> RingInfo {
-        guard Self.isSerial(serial), startHintMs.map({ $0 <= UInt64(Int.max) }) ?? true else { throw Self.refusedLocally }
+                         tz: String, utcOffsetSeconds: Int, startHintMs: UInt64? = nil,
+                         cleanBeforeMs: UInt64? = nil, phoneNowMs: UInt64) async throws -> RingInfo {
+        guard Self.isSerial(serial), [startHintMs, cleanBeforeMs, phoneNowMs].allSatisfy({ $0 ?? 0 <= UInt64(Int.max) }) else {
+            throw Self.refusedLocally
+        }
         func text(_ value: String?) -> JSONBody.Value { value.map { .string($0) } ?? .null }
         var members: [(String, JSONBody.Value)] = [
             ("hardware_id", text(hardwareId)), ("firmware", text(firmware)), ("bootloader", text(bootloader)),
             ("api", text(api)), ("tz", .string(tz)), ("utc_offset_s", .int(utcOffsetSeconds)),
         ]
         if let startHintMs { members.append(("start_hint_ms", .int(Int(startHintMs)))) }
+        if let cleanBeforeMs {
+            members += [("clean_before_ms", .int(Int(cleanBeforeMs))), ("phone_now_ms", .int(Int(phoneNowMs)))]
+        }
         let body = JSONBody.object(members)
         return try await call("PUT", "/rings/" + serial, body: body, expect: 200) { Self.ringInfo($0) }.get()
     }

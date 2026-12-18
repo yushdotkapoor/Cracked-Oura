@@ -803,6 +803,11 @@ public final class PairingFlow: @unchecked Sendable {
         let key = try ringKey(serial, at: .r1)
         try await serverChecks(serial, at: .r1, backup: true, fingerprint: KeyHash.fingerprint(key: key, digest: digest))
 
+        // PKG-7 (rule CLEAN): this page asks for the reset, so the ring's buffer is emptied after this moment. Written once.
+        if let mono = clock.monotonic() {
+            let page = PhoneReading(wallMs: clock.nowMs(), mono: mono)
+            try updateWizard(serial, at: .r2) { if $0.resetPage == nil { $0.resetPage = page } }
+        }
         try await show(.r2, "Sync the ring one last time in the Oura app, then reset the ring in the Oura app. From then on the ring accepts any phone in range: finish now, or set the ring up again with the Oura app.")
         guard case .yes = await owner.ask(.confirmReset) else { throw stop(.r2, "The ring was not reset. Nothing has been changed.") }
         try updateWizard(serial, at: .r2) { w in
@@ -1242,7 +1247,8 @@ public final class PairingFlow: @unchecked Sendable {
                 api: w.api, cursorMs: 0, marker: nil, fetchBackMs: 0, ffAtTop: false, clockRecordKnown: false,
                 ownClockMissed: false, replaying: false, unreachableSuspected: false, lastEvidenceMs: now,
                 lastNewDataMs: 0, lastDrainMs: 0, nextAttemptMs: 0, retryStep: 0, damagedStreak: 0,
-                authFailStreak: 0, registrationPending: true, verificationPending: !w.verifiedReported)
+                authFailStreak: 0, registrationPending: true, verificationPending: !w.verifiedReported,
+                cleanBeforeMs: w.resetPage?.wallMs, cleanFrame: w.resetPage)
             w.reconnectOk = true
             s.wizard = w
         }
@@ -1338,24 +1344,36 @@ public final class PairingFlow: @unchecked Sendable {
     /// R15, RA7 (and their retry): `PUT rings/{serial}` with the ring's attributes and the sanitised zone, and
     /// the entry's cutover as the start hint when it holds one (amendment 29 §6.2). A 200 clears
     /// `registration_pending`, and an upload pause set by `ring_not_registered` (no other), and stores the
-    /// response's cutover; any failure leaves them set (a1 G1-2). False when not registered.
+    /// response's cutover; any failure leaves them set (a1 G1-2). False when not registered. PKG-7 (rule CLEAN): after a
+    /// pairing (R15) it reports R2's snapshot while the phone's clock has not stepped since; a take-over's wizard has none.
+    /// An entry with no clean time adopts the response's.
     private func register(_ serial: String, at step: PairingStep) async throws -> Bool {
-        guard let ring = try current(at: step).rings[serial] else { return false }
+        let s = try current(at: step)
+        guard let ring = s.rings[serial] else { return false }
         let zone = zone.current()
+        let now = clock.nowMs(), mono = clock.monotonic()
+        let page = s.wizard?.serial == serial ? s.wizard?.resetPage : nil
         let info: RingInfo
         do {
             info = try await server.register(serial: serial, hardwareId: ring.hardwareId, firmware: ring.firmware,
                                              bootloader: ring.bootloader, api: ring.api,
                                              tz: ZoneName.sanitised(zone.name), utcOffsetSeconds: zone.utcOffsetSeconds,
-                                             startHintMs: ring.cutoverUtcMs)
+                                             startHintMs: ring.cutoverUtcMs,
+                                             cleanBeforeMs: page.flatMap {
+                                                 DrainEngine.reportableCleanBefore(snapshotMs: $0.wallMs, snapshotMono: $0.mono,
+                                                                                   nowMs: now, nowMono: mono)
+                                             }, phoneNowMs: now)
         } catch {
             log.note("pairing", "registration failed (\(Self.describeServer(error)))")
             return false
         }
+        let arrivedMs = clock.nowMs(), arrivedMono = clock.monotonic()
         try commit(at: step) { s in
             guard var r = s.rings[serial] else { return }
             r.registrationPending = false
             if info.state == "registered", let cutover = info.cutoverUtcMs { r.cutoverUtcMs = cutover }
+            DrainEngine.adoptCleanBefore(&r, serverValueMs: info.cleanBeforeMs, serverNowMs: info.serverNowMs,
+                                         phoneNowMs: arrivedMs, mono: arrivedMono)
             s.rings[serial] = r
             if s.uploadPause?.reason == "ring_not_registered" { s.uploadPause = nil }
         }
@@ -1487,7 +1505,7 @@ public final class PairingFlow: @unchecked Sendable {
         guard let escrowed = ring.keyEscrowed else { throw stop(.ra1, Self.keyFileUnreadableText) }
         guard escrowed else { throw stop(.ra1, Self.takeOverNoEscrowText) }
         do {
-            try state.noteCutovers([ring])
+            try state.noteCutovers([ring], phoneNowMs: clock.nowMs(), mono: clock.monotonic())
         } catch {
             throw stop(.ra1, Self.saveFailedText)
         }
@@ -1755,7 +1773,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// failed write only logs, as the status screen's does: nothing here depends on it.
     private func noteCutovers(_ rings: [RingInfo]) {
         do {
-            try state.noteCutovers(rings)
+            try state.noteCutovers(rings, phoneNowMs: clock.nowMs(), mono: clock.monotonic())
         } catch {
             log.note("pairing", "the rings' cutovers could not be saved")
         }

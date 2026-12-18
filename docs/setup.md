@@ -1281,6 +1281,10 @@ At `Type yes to go on:`, type `yes` only if both values matched; otherwise type 
 
 **Success:** exit code 0, the app is installed.
 
+**Before any reset of the ring,** let the iPhone finish two complete syncs. The first measures the ring's
+clock and the second checks it; a reset's own sync counts as the second. (Ring Sync has no reset of its own
+yet, and no other reset is safe: 8.5.)
+
 **If it fails** (`echo $?` prints the code):
 
 - **3:** refused: the team or the bundle id differs from the last install by this script
@@ -1511,3 +1515,44 @@ authentication had no result, Abandon is no longer offered: the take-over ends w
 a second authentication has no result, which stops ring sync (then stop and ask). If Ring Sync was
 closed in between, the **Ring** tab shows **Continue** in place of **Take over**: it goes on with the
 same take-over (from RA1, or from RA7 once RA6 has passed).
+
+After a take-over, a reset of the ring needs the second complete sync on this phone: let it finish one
+sync first. (Ring Sync has no reset of its own yet, and no other reset is safe: 8.5.)
+
+The **Status** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
+has the time from your server, and it can return for a sync or two after that: the time is dropped when it
+arrives while a sync runs. Nothing is lost: pull down on the **Status** tab when no sync runs, and the next
+sync uses it.
+
+### 8.5 A lost phone: take the ring over, then change its key
+
+For a phone that synced the ring and is lost or stolen. It still holds the ring's key and Bluetooth
+pairing, so close to the ring it could still read it, until the ring gets a new key.
+
+> **Only steps 1 and 2 work today, and step 2 only when these docs allow Take over (8.4).** Steps 3 to 5
+> wait for an app update that adds **Reset the ring**. Until then do not reset the ring in any way, the Oura
+> app included: this version cannot set a reset ring up again. Do step 1 at once, then stop and ask.
+
+1. **Server:** retire the lost phone, first of all. Run 8.2 once for each name it has: its app name (5.2) and,
+   unless you retired it already, its browser name (`iphone` in 2.2). It can then no longer reach your server.
+2. **New phone:** install the app (step 4), give it its own name and bundle (5.2 to 5.7), and take the ring
+   over (8.4).
+3. Let it finish one sync: that one measures the ring's clock. The reset needs a second complete sync, and
+   its own sync is that one. If the **Status** tab has no line saying that the ring restarted, allow the
+   reset on the **Server**, then use **Reset the ring** on the new phone within 30 minutes:
+
+   ```sh
+   cd ~/Oura
+   backend/venv/bin/python -m backend.src.cli ring allow-reset <SERIAL> --device <new phone>
+   ```
+
+   The app checks the ring first, and resets it only if every check passes. The ring then gets a new key,
+   and nothing it recorded before that sync is lost.
+4. If the app refuses because the ring restarted, but the ring's counter did not go back, tap **Re-check the
+   ring's clock** and let the sync it starts finish. Then try again: the reset's own sync is the second. After
+   a real restart the app goes on refusing.
+5. If it still refuses, and always when the phone has no reset time from your server, the key can only be
+   changed with a reset in the Oura app. First sync as much as the new phone can. Then reset the ring in the
+   Oura app and pair it again with Ring Sync. The records the ring still held unread are lost.
+
+Either reset ends the lost phone's access: its key and its pairing go with it.
