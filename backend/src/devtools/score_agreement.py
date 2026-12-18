@@ -273,9 +273,10 @@ class Scores(Protocol):
 
 
 def load_scores() -> Scores:
-    # shortcut: the score functions (WP-OS1-OS3) are not merged yet; wire them in here when their signatures land.
-    import backend.src.scores  # noqa: F401  (ModuleNotFoundError until the package exists)
-    raise NotImplementedError
+    """The scores package itself: its module-level functions are the four methods."""
+    from backend.src import scores
+
+    return scores
 
 
 SCORES_FACTORY: Callable[[], Scores] = load_scores

@@ -166,10 +166,10 @@ def test_a_bad_argument_prints_only_the_class_name():
                                        "value": "ArgumentError", "n_bin": None}
 
 
-def test_without_the_scores_package_it_stops_with_a_class_name(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(sa, "SCORES_FACTORY", sa.load_scores)
-    code, lines = run(capsys, "--db", make_db(tmp_path / "db.sqlite"), "oura", "--part", "development")
-    assert (code, lines[0]["value"]) == (1, "ModuleNotFoundError")
+def test_load_scores_returns_the_real_package():
+    from backend.src import scores
+
+    assert sa.load_scores() is scores and scores.version() == "own-1"
 
 
 # --- N and the 28-night steps ---
