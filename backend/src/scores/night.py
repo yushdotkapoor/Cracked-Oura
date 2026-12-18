@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from . import constants as c
+from . import sleepwake
 
 _SLOT = timedelta(seconds=c.SLOT_S)
 
@@ -190,10 +191,11 @@ def features(conn, session: dict, era: str) -> dict:
                      if start else {"waso_s": None, "awakenings": None, "final_wake": None})
         night["temperature_deviation"] = _number((_json(session.get("readiness")) or {}).get("temperature_deviation"))
     else:
-        # shortcut: ring-era sleep outputs come from the stored columns until WP-OS2's candidates run here.
-        night.update({"tst_s": _number(session.get("total_sleep_duration")),
-                      "efficiency": _number(session.get("efficiency")),
-                      "latency_s": _number(session.get("latency")), "waso_s": None, "awakenings": None,
-                      "onset": None, "final_wake": None})
+        # Ring era (3.4): the stored session's candidate, run on its slots. Before WP-OS5a stores a winner the rows
+        # say ring-motion-1, and the default candidate stands in; after it, this equals the stored values.
+        name = session.get("sleep_algorithm_version")
+        run = sleepwake.candidate(name if name in c.CANDIDATES else c.DEFAULT_CANDIDATE, night)
+        night.update({key: run[key] for key in ("tst_s", "efficiency", "latency_s", "waso_s", "awakenings",
+                                                "onset", "final_wake")})
     night["midpoint"] = midpoint(night["onset"], night["final_wake"])
     return night

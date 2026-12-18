@@ -5,8 +5,9 @@ script loads (devtools/score_agreement.py, class Scores): version, features, sco
 
 from .constants import SCORE_VERSION
 from .night import features
+from .sleepwake import candidate
 
-__all__ = ["version", "features"]
+__all__ = ["version", "features", "candidate"]
 
 
 def version() -> str:
