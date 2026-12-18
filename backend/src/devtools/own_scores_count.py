@@ -4,7 +4,8 @@ WP-OS0: runs own_scores_count.sql on the owner's database, read-only, and prints
     backend/venv/bin/python -m backend.src.devtools.own_scores_count
 
 The database is opened with mode=ro&immutable=1 (as measure_today does): nothing is created or locked, and
-rows still in a -wal file are not seen. Every printed cell is checked against its column's allow-list first.
+rows still in a -wal file are not seen. If the file or its -wal changes during the run, it prints only
+DatabaseChanged: run it again. Every printed cell is checked against its column's allow-list first.
 On any error only the exception's class name is printed, and the exit code is 1.
 """
 
@@ -16,6 +17,7 @@ import sys
 from pathlib import Path
 
 from backend.src import paths
+from backend.src.devtools.score_agreement import guarded
 
 SQL_PATH = Path(__file__).with_name("own_scores_count.sql")
 _COUNT = re.compile(r"[0-9]+")
@@ -34,8 +36,12 @@ def statements(sql: str) -> list[str]:
     return [s.strip() for s in body.split(";") if s.strip()]
 
 
+def connect(db_path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
 def run(db_path: Path) -> list[str]:
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    conn = connect(db_path)
     try:
         lines = []
         for sql in statements(SQL_PATH.read_text()):
@@ -59,7 +65,7 @@ def main() -> int:
         db_path = paths.get_user_data_dir() / "oura_database.db"
         if not db_path.is_file():
             raise FileNotFoundError
-        print("\n".join(run(db_path)))
+        print("\n".join(guarded(db_path, lambda: run(db_path))))
         return 0
     except BaseException as exc:
         print(type(exc).__name__)

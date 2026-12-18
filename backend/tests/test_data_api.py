@@ -269,7 +269,12 @@ def test_night(seeded_db, client):
         assert all(LOCAL_TS.match(p["t"]) for p in points)
         times = [p["t"] for p in points]
         assert times == sorted(times)
-    assert session["movement"] == []
+    movement = session["movement"]
+    assert len(movement) == 10 * len(hypnogram)
+    assert {p["v"] for p in movement} <= {1, 2, 3, 4}
+    assert all(LOCAL_TS.match(p["t"]) for p in movement)
+    times = [p["t"] for p in movement]
+    assert times == sorted(times)
 
 
 def test_heart_rate_gaps_are_null(seeded_db):

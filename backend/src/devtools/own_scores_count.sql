@@ -1,7 +1,8 @@
 -- WP-OS0: record counts and cadence for the own-scores design. SELECT only; reads tag, ring_ms, ring_id,
 -- batch_pk, seq, the batch's receive time and three sleep_session columns, never a record body.
 -- It prints counts, tags, upload days and 10-s interval bins: no value, no record time, no interval over 600 s.
--- Run it with own_scores_count.py, or `sqlite3 -readonly <database> < this file` (SQLite >= 3.25).
+-- Run it with own_scores_count.py, or
+-- `sqlite3 -readonly -header -separator "$(printf '\t')" <database> < this file` (SQLite >= 3.25).
 
 -- Statement 1: tag presence per upload day (the server's receive day, models.py RingUploadBatch.received_at_ms).
 SELECT printf('0x%02x', r.tag) AS tag,
