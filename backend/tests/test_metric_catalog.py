@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pandas as pd
 
-from backend.src.metric_catalog import CATALOG, data_range, load_daily, load_tag_events
+from backend.src.metric_catalog import CATALOG, SHARED, data_range, load_daily, load_tag_events
 
 
 def test_every_metric_loads_with_values(seeded_db):
@@ -13,7 +13,7 @@ def test_every_metric_loads_with_values(seeded_db):
     assert len(df) == (end - start).days + 1
     assert list(df.columns) == list(CATALOG)
     empty = [c for c in df.columns if df[c].isna().all()]
-    assert empty == []
+    assert empty == [mid for mid in CATALOG if mid not in SHARED]  # own scores: ring nights only, none here
 
 
 def test_units_and_transforms(seeded_db):

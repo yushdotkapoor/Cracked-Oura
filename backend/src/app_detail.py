@@ -39,7 +39,7 @@ from backend.src.app_view import (CONTRACT, EVENT_NOTES, EVENT_TITLES, MAX_ITEMS
                                   MAX_SENTENCE, _clip, _finite, _info, _item, clock_from_local,
                                   describe_vs_usual, diff_from_usual, format_metric_text, format_range,
                                   value_kind, vs_usual)
-from backend.src.metric_catalog import CATALOG
+from backend.src.metric_catalog import CATALOG, SHARED
 
 METRIC_DAYS = (30, 90, 365)
 SCHEDULE_DAYS = 30
@@ -353,7 +353,7 @@ def metrics() -> dict:
     end = date.fromisoformat(last)
     start = end - timedelta(days=METRICS_WINDOW_DAYS - 1)
     latest: Dict[str, str] = {}
-    for mid in CATALOG:
+    for mid in SHARED:
         points = insights.baseline_series(mid, start.isoformat(), last)["points"]
         day = next((p["t"] for p in reversed(points) if p["v"] is not None), None)
         if day is not None:
@@ -364,7 +364,7 @@ def metrics() -> dict:
     groups = []
     for category in overview["categories"]:
         items = []
-        for mid, m in CATALOG.items():
+        for mid, m in SHARED.items():
             if m.category != category or mid not in latest:
                 continue
             b = by_day[latest[mid]][mid]

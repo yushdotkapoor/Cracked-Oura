@@ -233,16 +233,22 @@ def as_date(value: DateLike, name: str) -> Optional[date]:
     raise InsightsError(f"Invalid {name} '{value}': expected a date as YYYY-MM-DD")
 
 
-def metric_id(value, name: str = "id") -> str:
+def _known(mid: str, allow_own: bool) -> bool:
+    """An id the caller may name: an own score only where it passes allow_own (the own baselines and history)."""
+    return mid in mc.SHARED or (allow_own and mid in mc.CATALOG)
+
+
+def metric_id(value, name: str = "id", allow_own: bool = False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise InsightsError(f"Missing {name}: give a metric id such as 'sleep.score'")
     value = value.strip()
-    if value not in mc.CATALOG:
+    if not _known(value, allow_own):
         raise InsightsError(f"Unknown metric '{value}' for {name}")
     return value
 
 
-def metric_ids(value, name: str = "ids", default: Sequence[str] = C.KEY_METRICS) -> List[str]:
+def metric_ids(value, name: str = "ids", default: Sequence[str] = C.KEY_METRICS,
+               allow_own: bool = False) -> List[str]:
     if value is None or (isinstance(value, str) and not value.strip()):
         return list(default)
     if isinstance(value, str):
@@ -253,7 +259,7 @@ def metric_ids(value, name: str = "ids", default: Sequence[str] = C.KEY_METRICS)
         raise InsightsError(f"Invalid {name}: expected a comma-separated list of metric ids")
     if not items:
         return list(default)
-    unknown = [i for i in items if i not in mc.CATALOG]
+    unknown = [i for i in items if not _known(i, allow_own)]
     if unknown:
         raise InsightsError(f"Unknown metric '{unknown[0]}' in {name}")
     return list(dict.fromkeys(items))

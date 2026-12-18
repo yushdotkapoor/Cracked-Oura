@@ -273,7 +273,8 @@ def _snapshot() -> Snapshot:
 def test_constants_of_c3_n():
     assert C.METHOD_CHANGE_METRICS == frozenset({
         "body.skin_temp_deviation", "body.skin_temp", "night.lowest_hr_raw", "night.lowest_heart_rate",
-        "night.total_sleep", "night.efficiency", "night.latency", "night.awake_time", "night.time_in_bed"})
+        "night.total_sleep", "night.efficiency", "night.latency", "night.awake_time", "night.time_in_bed",
+        "own.sleep_score", "own.readiness_score", "own.activity_score"})
     assert "night.average_hrv" not in C.METHOD_CHANGE_METRICS
     assert all(mid in metric_catalog.CATALOG for mid in C.METHOD_CHANGE_METRICS)
     assert "body.skin_temp_deviation" in C.NO_PERCENT_METRICS
@@ -292,7 +293,9 @@ def test_f_era_follows_the_boundary_dates(planted):
     assert [snap.era(date(2026, 11, d)) for d in (9, 10, 11, 20, 21, 25, 26)] == [0, 0, 1, 1, 2, 2, 3]
 
 
-@pytest.mark.parametrize("metric", sorted(C.METHOD_CHANGE_METRICS - {"body.skin_temp_deviation"}))
+# The own scores (ring nights only, none in this export) are covered by test_own_scores.py.
+@pytest.mark.parametrize("metric", sorted(m for m in C.METHOD_CHANGE_METRICS - {"body.skin_temp_deviation"}
+                                          if not metric_catalog.CATALOG[m].own))
 def test_f_snapshot_baseline_starts_again_after_the_cutover(planted, metric):
     plain = _snapshot()
     start, end = date(2026, 11, 1), date(2026, 11, 22)

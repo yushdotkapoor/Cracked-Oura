@@ -26,12 +26,12 @@ def _run(fn: Callable, *args, **kwargs) -> dict:
 
 @router.get("/baselines")
 def get_baselines(day: Optional[str] = None, ids: Optional[str] = None):
-    return _run(insights.baselines, day, ids)
+    return _run(insights.baselines, day, ids, allow_own=True)  # the own scores' baselines (design 6.1)
 
 
 @router.get("/baseline-series")
 def get_baseline_series(id: Optional[str] = None, start: Optional[str] = None, end: Optional[str] = None):
-    return _run(insights.baseline_series, id, start, end)
+    return _run(insights.baseline_series, id, start, end, allow_own=True)  # and their history
 
 
 @router.get("/anomalies")

@@ -58,6 +58,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "otp_unanswered": 0,
     "login_retry_after": None,
     "login_retry_action": None,
+    # Own scores shown in get_day's own_scores ("sleep", "readiness"); none until the owner turns them on with
+    # `cli own-scores show`. Read on every request, so a change applies without a restart.
+    "own_scores_shown": [],
 }
 
 

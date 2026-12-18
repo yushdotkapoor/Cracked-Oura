@@ -42,6 +42,9 @@ METHOD_CHANGE_METRICS = frozenset({
     "night.latency",
     "night.awake_time",
     "night.time_in_bed",
+    "own.sleep_score",  # the own scores exist in the ring era only; their usual is never Oura-era
+    "own.readiness_score",
+    "own.activity_score",
 })
 
 # --- Date windows --------------------------------------------------------------------------------
@@ -66,6 +69,9 @@ MIN_SCALE = {
     "sleep.score": 2.0,
     "readiness.score": 2.0,
     "activity.score": 2.0,
+    "own.sleep_score": 2.0,
+    "own.readiness_score": 2.0,
+    "own.activity_score": 2.0,
     "night.average_hrv": 2.0,  # ms
     "night.lowest_heart_rate": 1.0,  # bpm
     "night.average_heart_rate": 1.0,  # bpm

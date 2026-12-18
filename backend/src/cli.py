@@ -40,6 +40,11 @@ Failed imports kept for retry (through the running service):
 The phone app's Today screen (docs/dev/app-today-timing.md):
     python -m backend.src.cli app measure-today                Its size and speed on this data; read-only, no values
 
+Our own sleep and readiness scores in the day view (hidden until shown; applies at once, no restart):
+    python -m backend.src.cli own-scores status                Which components are shown
+    python -m backend.src.cli own-scores show sleep readiness  Show them
+    python -m backend.src.cli own-scores hide sleep            Hide them again
+
 Set CRACKED_OURA_DATA_DIR to manage a data directory other than the default one.
 """
 import argparse
@@ -1688,6 +1693,35 @@ def _cmd_app_measure_today(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_own_scores(args: argparse.Namespace) -> int:
+    from backend.src import own_scores
+    from backend.src.config import config_manager
+
+    if args.action != "status":
+        if not args.components:
+            return _error(f"Name the components to {args.action}: {', '.join(own_scores.COMPONENTS)}.")
+        current = own_scores.shown()
+        wanted = current | set(args.components) if args.action == "show" else current - set(args.components)
+        config_manager.set_fields(**{own_scores.CONFIG_KEY: [k for k in own_scores.COMPONENTS if k in wanted]})
+    elif args.components:
+        return _error("status takes no components.")
+    shown = own_scores.shown()
+    for kind in own_scores.COMPONENTS:
+        print(f"{kind.capitalize() + ':':<11} {'shown' if kind in shown else 'hidden'}")
+    return 0
+
+
+def _add_own_scores_command(commands) -> None:
+    from backend.src.own_scores import COMPONENTS
+
+    own = commands.add_parser(
+        "own-scores", help="show or hide our own sleep and readiness scores in the day view (applies at once)")
+    own.add_argument("action", choices=("status", "show", "hide"))
+    own.add_argument("components", nargs="*", choices=COMPONENTS, metavar="component",
+                     help=f"one or more of: {', '.join(COMPONENTS)}")
+    own.set_defaults(func=_cmd_own_scores)
+
+
 def _add_app_commands(commands) -> None:
     app = commands.add_parser("app", help="the phone app's screens")
     app_commands = app.add_subparsers(dest="app_command", required=True, metavar="app-command")
@@ -1855,6 +1889,7 @@ def main(argv=None) -> int:
     _add_ring_commands(commands)
     _add_import_retry_command(commands)
     _add_app_commands(commands)
+    _add_own_scores_command(commands)
 
     args = parser.parse_args(argv)
     try:

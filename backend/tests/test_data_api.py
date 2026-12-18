@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from backend.src import data_api
-from backend.src.metric_catalog import CATALOG, load_daily
+from backend.src.metric_catalog import CATALOG, SHARED, load_daily
 
 LOCAL_TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -51,7 +51,7 @@ def empty_db(tmp_path, monkeypatch):
 def test_empty_database_gives_empty_results_not_errors(empty_db, client):
     overview = _ok(client, "/api/metrics")
     assert overview["data_range"] is None
-    assert len(overview["metrics"]) == len(CATALOG)
+    assert len(overview["metrics"]) == len(SHARED)
 
     series = _ok(client, "/api/metrics/series?ids=sleep.score,activity.steps")
     today = date.today()
@@ -122,7 +122,7 @@ def test_metrics_overview(seeded_db, client):
     assert overview["categories"] == ["sleep", "readiness", "activity", "night", "body", "stress"]
     assert overview["data_range"] == {"first": seeded_db["start"].isoformat(), "last": seeded_db["end"].isoformat()}
     keys = {"id", "label", "unit", "category", "higher_is_better", "decimals", "description", "kind"}
-    assert [m["id"] for m in overview["metrics"]] == list(CATALOG)
+    assert [m["id"] for m in overview["metrics"]] == list(SHARED)
     for m in overview["metrics"]:
         assert set(m) == keys
         assert m["category"] in overview["categories"]
@@ -174,8 +174,9 @@ def test_series_weekly_and_monthly_means(seeded_db):
 def test_latest_day(seeded_db, client):
     end = seeded_db["end"]
     day = _ok(client, "/api/day/latest")
-    assert set(day) == {"day", "prev_day", "next_day", "scores", "metrics", "night", "tags", "night_tags",
-                        "workouts", "resilience"}
+    assert set(day) == {"day", "prev_day", "next_day", "scores", "own_scores", "metrics", "night", "tags",
+                        "night_tags", "workouts", "resilience"}
+    assert day["own_scores"] is None  # no ring interval: the export era has no own scores
     assert day["day"] == end.isoformat()
     assert day["prev_day"] == (end - timedelta(days=1)).isoformat()
     assert day["next_day"] is None
@@ -191,7 +192,7 @@ def test_latest_day(seeded_db, client):
     assert len(scores["sleep"]["contributors"]) == 7
 
     assert DAY_METRICS <= set(day["metrics"])
-    assert set(day["metrics"]) == set(CATALOG)
+    assert set(day["metrics"]) == set(SHARED)  # never an own id
     assert all(day["metrics"][m] is not None for m in DAY_METRICS)
     assert day["metrics"]["sleep.score"] == scores["sleep"]["score"]
 

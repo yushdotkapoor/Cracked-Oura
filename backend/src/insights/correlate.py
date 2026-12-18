@@ -6,7 +6,7 @@ from typing import Optional
 
 import numpy as np
 
-from backend.src.metric_catalog import CATALOG
+from backend.src.metric_catalog import CATALOG, SHARED
 
 from . import constants as C
 from . import stats
@@ -73,14 +73,14 @@ def correlations(target: str, start: DateLike = None, end: DateLike = None, lag=
     result = {"target": target, "lag": lag, "n_days": 0, "results": []}
     if snap.empty:
         return result
-    snap.ensure(CATALOG)
+    snap.ensure(SHARED)
     y_all = snap.series(target, s, e)
     if lag:
         y_all = np.r_[y_all[lag:], np.full(lag, np.nan)]
     result["n_days"] = int((~np.isnan(y_all)).sum())
 
     rows = []
-    for mid in CATALOG:
+    for mid in SHARED:
         if mid == target:
             continue
         idx, x, y = _pairs(snap, mid, target, s, e, lag)
