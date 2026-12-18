@@ -231,8 +231,44 @@ def test_resting_hr_and_hrv_need_6_hr_values(session, era):
     assert (five["lowest_hr"], five["ln_rmssd"], five["early_ln_rmssd"]) == (None, None, None)
     assert six["lowest_hr"] == (48 if era == "oura" else 51) and six["ln_rmssd"] is not None
     assert six["early_ln_rmssd"] == pytest.approx(math.log(40))
-    no_series = night.features(None, session(hr_data=None), era)        # no HR series: the stored values stand
-    assert no_series["lowest_hr"] is not None and no_series["ln_rmssd"] is not None
+
+
+def _stored(tmp_path, era: str, hr_data) -> dict:
+    """The night as the database returns it: inserted through the ORM, read back as score_agreement reads it."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from backend.src.devtools.score_agreement import main_nights
+    from backend.src.models import Base, SleepSession
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
+    Base.metadata.create_all(engine)
+    with Session(engine) as orm:
+        orm.add(SleepSession(id="ring-X-1" if era == "ring" else "syn-1", day=D, type="long_sleep",
+                             bedtime_start=T0, bedtime_end=T0 + timedelta(hours=1), time_in_bed=3600,
+                             lowest_heart_rate=48, average_hrv=40, hr_data=hr_data))
+        orm.commit()
+    engine.dispose()
+    conn = sqlite3.connect(tmp_path / "db.sqlite")
+    conn.row_factory = sqlite3.Row
+    row = main_nights(conn)[era][D]
+    conn.close()
+    return night.features(None, row, era)
+
+
+@pytest.mark.parametrize("era, hr_data, kept", [
+    ("oura", None, True),                                            # (a) no series: stored as 'null'
+    ("oura", [{"timestamp": iso(5 * k), "value": 50} for k in range(5)], False),   # (b) 5 values
+    ("oura", [], False),                                             # (c) an empty series
+    ("ring", None, False),                                           # (d) the ring era: no series is 0 values
+])
+def test_stored_hr_series_and_the_6_value_rule(tmp_path, era, hr_data, kept):
+    """Review a9b89389 (B1 follow-up): through the database's stored form, not Python None."""
+    f = _stored(tmp_path, era, hr_data)
+    if kept:
+        assert f["lowest_hr"] == 48 and f["ln_rmssd"] == pytest.approx(math.log(40))
+    else:
+        assert (f["lowest_hr"], f["ln_rmssd"]) == (None, None)
 
 
 def test_a_night_below_6_hr_values_has_its_readiness_contributors_missing():
