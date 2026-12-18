@@ -77,6 +77,8 @@ TEMP_DEVIATION_DAYS = 28                     # as raw_metrics.TEMP_BASELINE_DAYS
 TEMP_DEVIATION_MIN = 7                       # as raw_metrics.TEMP_BASELINE_MIN
 MIN_SKIN_TEMP = 30.0                         # as raw_metrics.MIN_SKIN_TEMP
 MIN_TEMP_READINGS = 30                       # as raw_metrics.MIN_TEMP_READINGS
+# 0.95 is inherited from raw_metrics, where it was checked against Oura's own temperature deviation on real data
+# (the warm plateau tracks it far better than the median or mean); the design adopts it as is (3.7), not refitted.
 SKIN_TEMP_QUANTILE = 0.95                    # as raw_metrics.SKIN_TEMP_QUANTILE
 EARLY_HRV_START = timedelta(minutes=30)      # [L-PIETILA], confirmed (full text)
 EARLY_HRV_END = timedelta(minutes=210)       # 30 min + 3 h [L-PIETILA]
