@@ -11,7 +11,7 @@
 //                               the `ServerTrustObject` protocol, so that it is tested with a fake trust
 //                               evaluation (one that would also accept the system's roots if asked to).
 //   DER, CertificateValidity    the leaf certificate's `notAfter`, for the 30-day warning (iOS has no public
-//                               API that reads it).
+//                               API that reads it); ServerCertificateExpiry keeps the server's.
 //   SecTrustObject,             the thin real parts, only where Security exists. The delegate answers
 //   SecClientIdentity,          challenges at task level only, refuses every redirect, records which tasks
 //   PinnedTLSDelegate           it refused a challenge for, and states its Objective-C selectors explicitly.
@@ -236,6 +236,23 @@ public enum CertificateValidity {
     }
 }
 
+/// The `notAfter` of the server's certificate at the last connection whose server trust passed (app-sync-3):
+/// once it has expired the trust fails, so it is read while it still passes, for the 30-day warning. In memory:
+/// after a launch it is known again at the first call that reaches the server.
+public final class ServerCertificateExpiry: @unchecked Sendable {
+    public static let shared = ServerCertificateExpiry()
+    private let lock = NSLock()
+    private var ms: UInt64?
+
+    public var notAfterMs: UInt64? { lock.withLock { ms } }
+
+    /// The leaf certificate of a trust that passed; bytes that are not a certificate change nothing.
+    public func record(leafDER: [UInt8]) {
+        guard let notAfter = CertificateValidity.notAfterMs(certificateDER: leafDER) else { return }
+        lock.withLock { ms = notAfter }
+    }
+}
+
 // MARK: - The real parts (Apple platforms only)
 
 #if canImport(Security)
@@ -325,6 +342,9 @@ public final class PinnedTLSDelegate: NSObject, URLSessionDataDelegate, @uncheck
         switch policy.answer(kind, trust: serverTrust.map { SecTrustObject($0) }, hasIdentity: identity != nil) {
         case .trustServer:
             if let serverTrust {
+                if let leaf = (SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate])?.first {
+                    ServerCertificateExpiry.shared.record(leafDER: [UInt8](SecCertificateCopyData(leaf) as Data))
+                }
                 completionHandler(.useCredential, URLCredential(trust: serverTrust))
                 return
             }

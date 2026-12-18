@@ -76,6 +76,34 @@ final class UIStatusTests: XCTestCase {
     func testTheCertificateProblemShows() {
         XCTAssertEqual(added(state(), extras: StatusExtras(certificateProblem: true))?.text, StatusLines.certificateProblemText)
         XCTAssertTrue(StatusLines.certificateProblemText.hasPrefix("Certificate problem:"))
+        // app-sync-3: the server's own certificate is named too, with its renewal.
+        XCTAssertTrue(StatusLines.certificateProblemText.contains("Your server's own certificate may have expired (renew it on the server with `oura-access.sh init`"))
+    }
+
+    /// app-sync-3: the server certificate's expiry warns from 30 days before it, and once it has, with the
+    /// renewal on the server (no new bundle).
+    func testTheServerCertificateExpiryWarnsFrom30DaysBefore() {
+        let day = 24 * Self.hour
+        func expiry(_ notAfter: UInt64?) -> [String] {
+            warnings(state(), extras: StatusExtras(serverCertificateNotAfterMs: notAfter)).map(\.text)
+        }
+        let renew = "Renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`; the phone needs no new bundle."
+        XCTAssertEqual(expiry(Self.now + 30 * day + 1), [])
+        XCTAssertEqual(expiry(Self.now + 30 * day), ["Your server's certificate expires on t\(Self.now + 30 * day). " + renew])
+        XCTAssertEqual(expiry(Self.now), ["Your server's certificate expired on t\(Self.now): uploads fail until it is renewed. " + renew])
+        XCTAssertEqual(expiry(nil), [], "not known yet")
+    }
+
+    /// The server certificate's expiry is read from the leaf of a trust that passed; other bytes change nothing.
+    func testTheServerCertificateExpiryIsRecordedFromTheLeaf() throws {
+        let der = BundleParts().caDER
+        let notAfter = try XCTUnwrap(CertificateValidity.notAfterMs(certificateDER: der))
+        let expiry = ServerCertificateExpiry()
+        XCTAssertNil(expiry.notAfterMs)
+        expiry.record(leafDER: der)
+        XCTAssertEqual(expiry.notAfterMs, notAfter)
+        expiry.record(leafDER: [0x30, 0x00])
+        XCTAssertEqual(expiry.notAfterMs, notAfter, "not a certificate: kept")
     }
 
     /// v3:145: the 507 `disk_low` that stopped the last upload pass shows as "server disk is low"; another
@@ -175,6 +203,24 @@ final class UIStatusTests: XCTestCase {
         let s = state { $0.uploadPause = Pause(reason: "rejected", atMs: Self.now) }
         XCTAssertEqual(added(s), StatusLine(.warning, "Uploads to your server are paused (rejected). Ring data is kept on this phone.", .tryAgainUploads))
         XCTAssertEqual(StatusAction.tryAgainUploads.title, "Try again")
+    }
+
+    /// app-sync-2: A3's 401 row and 403 `scope` pause the uploads with their code; the line says to reconnect
+    /// with a new pairing bundle, not only "paused". Another pause keeps the plain line.
+    func testRefusedCredentialsShowTheNewBundleText() {
+        func pauseLine(_ status: Int, _ code: String?) -> StatusLine? {
+            let reason: String
+            switch uploadAction(status: status, code: code, retryAfter: nil) {
+            case .stopAuth(let c), .pauseUploads(let c): reason = c
+            default: XCTFail("\(status) \(code ?? "")"); return nil
+            }
+            return added(state { $0.uploadPause = Pause(reason: reason, atMs: Self.now) })
+        }
+        for (status, code, shown) in [(401, "bad_token", "bad_token"), (401, "no_credentials", "no_credentials"),
+                                      (401, nil, "401"), (403, "scope", "scope")] {
+            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .tryAgainUploads), "\(status) \(code ?? "")")
+        }
+        XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.text, "Uploads to your server are paused (ring_not_authorised). Ring data is kept on this phone.")
     }
 
     func testRejectedBatchesOfferRetryRejected() {
@@ -400,6 +446,41 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(try store.read().rings[serial]!.nextAttemptMs, Self.now)
         XCTAssertTrue(Schedule.due(try store.read(), serial: serial, nowMs: Self.now))
         XCTAssertEqual(syncs.value, 1, "woken: the background re-arms and the uploader runs")
+    }
+
+    /// app-sync-1: a batch in the 6-hour upload back-off, behind a Retry-After hold on the server, is sent at
+    /// "Sync now", through the real store and uploader; until then nothing is sent.
+    func testSyncNowSendsABatchInBackoffAndUnderARetryAfterHold() async throws {
+        let root = NSTemporaryDirectory() + "uistatus-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let files = try DarwinFileStore(root: root + "/Ring")
+        let store = StateStore(files: files, directory: files.root, notifier: SilentNotifier())
+        let clock = ManualClock(Self.now), transport = ScriptedTransport()
+        let uploader = Uploader(outbox: StateOutbox(state: store, files: files),
+                                server: ServerClient(address: testAddress, token: testToken, transport: transport),
+                                clock: clock, log: RecordingLog())
+        let m = StatusModel(state: store, files: files, clock: clock, log: RecordingLog(), server: { .unreachable },
+                            wake: { _ = uploader.kick() }, clearHolds: { uploader.clearHolds() }, time: { "t\($0)" })
+        let id = testBatchId(1)
+        try store.update(sealing: [(id, sealedBatch(id))]) { s in
+            s.rings[self.serial] = self.ring()
+            s.outbox = [OutboxEntry(batchId: id, serial: self.serial, file: id + ".orb", attempts: 4, nextTryMs: 0,
+                                    fetchedAtMs: Self.now - Self.hour, ownClockRecords: 0, tzAtMs: [])]
+        }
+        transport.then(errorBody(503, "busy", retryAfter: "3600"))
+        _ = await uploader.uploadPass()
+        XCTAssertNotNil(uploader.heldUntilMs, "the server is held for an hour")
+        try store.update { $0.outbox[0].nextTryMs = Self.now + 6 * Self.hour }   // the fifth failure's back-off
+        clock.advance(ms: 60_000)
+        _ = await uploader.uploadPass()
+        XCTAssertEqual(transport.requests.count, 1, "nothing is sent before Sync now")
+
+        transport.then(stored(id))
+        m.perform(.syncNow)
+        await uploader.kick().value   // the pass Sync now started, or one after it
+        XCTAssertEqual(transport.requests.count, 2, "Sync now sends it")
+        XCTAssertEqual(try store.read().outbox, [])
+        XCTAssertNil(uploader.heldUntilMs)
     }
 
     /// Drawn while clear, latched before any read the tap makes: refused, by the line check or in the tap's

@@ -74,9 +74,10 @@ public final class AppScreens: @unchecked Sendable {
                              extras: {
                                  StatusExtras(certificateProblem: uploader.certificateProblem, lastStop: uploader.lastStop,
                                               certificateNotAfterMs: expiry.notAfterMs,
+                                              serverCertificateNotAfterMs: ServerCertificateExpiry.shared.notAfterMs,
                                               counters: services.coordinator.debugCounters)
                              },
-                             wake: { _ = services.wake() })
+                             wake: { _ = services.wake() }, clearHolds: { uploader.clearHolds() })
         let deleteOldToken: @Sendable () -> Void = {
             do { try dashboard.bundleChanged() } catch {
                 parts.log.note("dashboard", "access: an old token could not be looked for or deleted")

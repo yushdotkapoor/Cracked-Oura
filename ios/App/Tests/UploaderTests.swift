@@ -712,20 +712,19 @@ final class UploaderTests: XCTestCase {
         transport.hold()
         transport.then(stored(testBatchId(1)))
         let first = uploader.kick()
-        XCTAssertNotNil(first)
         let transport = self.transport
         await waitUntil("the first request") { transport.waiting == 1 }
         // Two batches sealed while the request waits: one more pass, not two.
         outbox.add(testBatchId(2), body: sealedBatch(testBatchId(2)))
         let second = uploader.kick()
-        XCTAssertNotNil(second)
-        XCTAssertNil(uploader.kick(), "joins the pass that is waiting")
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(uploader.kick(), second, "joins the pass that is waiting, and returns it (app-sync-4)")
         outbox.add(testBatchId(3), body: sealedBatch(testBatchId(3)))
         transport.then(stored(testBatchId(2)))
         transport.then(stored(testBatchId(3)))
         transport.release()
-        await first?.value
-        await second?.value
+        await first.value
+        await second.value
         XCTAssertEqual(transport.maxInFlight, 1)
         XCTAssertEqual(transport.requests.count, 3)
         XCTAssertTrue(outbox.fileIds.isEmpty)
