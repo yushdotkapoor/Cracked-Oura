@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .paths import get_user_data_dir
+from .ring.devices import file_lock
 
 CONFIG_FILE = "oura_config.json"
 DASHBOARD_FILE = "oura_dashboard.json"
@@ -138,7 +139,7 @@ class ConfigManager:
 
     def _ensure_config(self):
         """Creates default files, migrates legacy keys and tightens file permissions."""
-        with self._lock:
+        with self._lock, file_lock(Path(self.config_path)):
             if os.path.exists(self.config_path):
                 main_conf = self._load_file(self.config_path)
                 migrated = self._migrate(main_conf)
@@ -147,7 +148,7 @@ class ConfigManager:
                     logger.info("Migrated legacy configuration keys.")
             else:
                 self._save_file(self.config_path, copy.deepcopy(DEFAULT_CONFIG))
-
+        with self._lock, file_lock(Path(self.dashboard_path)):
             if not os.path.exists(self.dashboard_path):
                 self._save_file(self.dashboard_path, {"dashboard": load_default_dashboard()})
 
@@ -253,7 +254,9 @@ class ConfigManager:
         self._write_main({"state": state, "message": message, **fields})
 
     def _write_main(self, updates: Dict[str, Any]):
-        with self._lock:
+        # Other processes write this file too (the service's sync state, `cli own-scores`): the flock on
+        # <file>.lock makes each read-modify-write whole, as ring/devices.py does. Only this file's I/O is inside.
+        with self._lock, file_lock(Path(self.config_path)):
             conf = self._load_file(self.config_path)
             conf.update(updates)
             self._save_file(self.config_path, conf)
@@ -270,7 +273,7 @@ class ConfigManager:
         return load_default_dashboard()
 
     def save_dashboard(self, dashboard: Dict[str, Any]):
-        with self._lock:
+        with self._lock, file_lock(Path(self.dashboard_path)):
             dash_conf = self._load_file(self.dashboard_path)
             dash_conf["dashboard"] = dashboard
             self._save_file(self.dashboard_path, dash_conf)

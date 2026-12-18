@@ -73,6 +73,13 @@ def ring_days(app):
         nap = {**_night(date(2026, 12, 24), datetime(2026, 12, 24, 14, 0), 1, 50, "ring"), "type": "sleep"}
         _insert(conn, nap)
         _insert(conn, _night(date(2026, 12, 25), datetime(2026, 12, 24, 23, 0), 8, 50, "ring", hr_values=5))
+        # 12-26: motion known for 3 h of 8 (coverage < 80 %).
+        patchy = _night(date(2026, 12, 26), datetime(2026, 12, 25, 23, 0), 8, 50, "ring")
+        patchy["movement_30_sec"] = json.dumps({"interval": 30, "timestamp": "2026-12-25T23:00:00",
+                                                "items": [1] * 360 + [None] * 600})
+        _insert(conn, patchy)
+        # An export night older than the lookback before the cutover: never featurized.
+        _insert(conn, _usual(date(2026, 8, 1), "oura"))
         # 12-23: ring heart rate but no night (a day with data, so get_day answers).
         conn.execute(text("INSERT INTO heart_rate (timestamp, bpm, source, ring_id) "
                           "VALUES ('2026-12-23 12:00:00.000000', 60, 'awake', 1)"))
@@ -315,4 +322,56 @@ def test_the_two_web_routes_take_own_ids_and_the_advisor_does_not(ring_days, cli
     series = client.get("/api/insights/baseline-series?id=own.sleep_score&start=2026-12-20&end=2026-12-23").json()
     assert [p["v"] for p in series["points"]] == [100, 100, 89, None]
     assert execute("get_baselines", {"day": "2026-12-22", "metric_ids": ["own.sleep_score"]}).invalid is True
-    assert tools.t_get_baselines.__code__.co_varnames.count("allow_own") == 0  # it never passes allow_own
+
+
+def test_no_advisor_tool_passes_allow_own(ring_days, monkeypatch):
+    calls = []
+
+    def recording(name, fn):
+        def wrapper(*args, **kwargs):
+            calls.append((name, kwargs))
+            return fn(*args, **kwargs)
+        return wrapper
+
+    for name in ("baselines", "correlations", "tag_impact", "compare", "anomalies", "weekly_summary"):
+        monkeypatch.setattr(insights, name, recording(name, getattr(insights, name)))
+    for name, args in [
+        ("get_baselines", {"day": "2026-12-22", "metric_ids": ["night.lowest_heart_rate"]}),
+        ("get_baselines", {"day": "2026-12-22"}),
+        ("find_correlations", {"target": "night.lowest_heart_rate"}),
+        ("tag_impact", {}),
+        ("compare_periods", {"a_start": "2026-12-01", "a_end": "2026-12-07", "b_start": "2026-12-08",
+                             "b_end": "2026-12-14"}),
+        ("find_anomalies", {}),
+        ("weekly_summary", {}),
+    ]:
+        assert execute(name, args).ok, name
+    assert {name for name, _ in calls} == {"baselines", "correlations", "tag_impact", "compare", "anomalies",
+                                           "weekly_summary"}
+    assert [name for name, kwargs in calls if "allow_own" in kwargs] == []
+
+
+def test_the_app_metric_list_names_no_own_id(ring_days, switch, client):
+    switch(["sleep", "readiness"])
+    response = client.get("/api/app/v1/metrics")
+    assert response.status_code == 200
+    ids = [m["id"] for g in response.json()["groups"] for m in g["metrics"]]
+    assert "night.lowest_heart_rate" in ids and not set(ids) & set(OWN_IDS)
+
+
+def test_low_slot_coverage_nulls_sleep_and_the_previous_night(ring_days, switch):
+    switch(["sleep", "readiness"])
+    own = _block(date(2026, 12, 26))
+    assert own["sleep"]["score"] is None and own["sleep"]["reason"] == "Not enough data: total sleep"
+    assert {c["key"]: c["score"] for c in own["sleep"]["contributors"]}["total_sleep"] is None
+    previous = {c["key"]: c["score"] for c in own["readiness"]["contributors"]}["previous_night"]
+    assert previous is None and own["readiness"]["contributors"]  # readiness itself still has its inputs
+
+
+def test_nights_reach_back_no_further_than_the_lookback_before_the_cutover(ring_days):
+    from backend.src.database import engine
+
+    with engine.connect() as conn:
+        found = own_scores.nights(conn, date(2026, 1, 1), LAST)
+        assert date(2026, 8, 1) not in found and date(2026, 11, 2) in found  # 8-01 is 122 days before
+        assert own_scores.nights(conn, date(2026, 11, 1), date(2026, 12, 1)) == {}  # nothing after the cutover
