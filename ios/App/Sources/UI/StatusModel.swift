@@ -147,8 +147,9 @@ public enum StatusLines {
     }
     /// PKG-7a (#07f51326): after the restart line, once an owner's re-read began after the mark and the mark still stands
     /// (its re-anchor refused). True whether or not the ring restarted again since, so it never says nothing is left.
-    static func readAgainOnText(_ date: String) -> String {
-        "It was read again from the start on \(date). If the ring restarted again after that, read it again."
+    /// Review 4942d64f, N1: the advice only where the button is (E2 may have healed the note since: no button, no advice).
+    static func readAgainOnText(_ date: String, offered: Bool) -> String {
+        "It was read again from the start on \(date)." + (offered ? " If the ring restarted again after that, read it again." : "")
     }
     static let readingAgainText = "The ring is being read again from the start; this can take a few syncs."
     /// PKG-7a: why the owner's last "Read the ring again from the start" recorded nothing (the re-check refused).
@@ -254,7 +255,7 @@ public enum StatusLines {
                 let readSince = ring.readAgainStartedMs.flatMap { $0 >= seen ? $0 : nil }
                 if let started = readSince, ring.readAgainAskedMs == nil, !ring.replaying {
                     lines.append(StatusLine(.warning, restartText(time(seen))))
-                    lines.append(StatusLine(.info, readAgainOnText(time(started)), button))
+                    lines.append(StatusLine(.info, readAgainOnText(time(started), offered: button != nil), button))
                 } else {
                     lines.append(StatusLine(.warning, restartText(time(seen)), button))
                 }
