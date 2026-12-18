@@ -114,6 +114,8 @@ final class DashboardDetailScreensTests: XCTestCase {
         })
         XCTAssertNil(nap.schedule)
         XCTAssertTrue(nap.totals.allSatisfy { $0.phrase == nil && $0.usual == nil })
+        XCTAssertTrue(nap.totals.allSatisfy { $0.link == nil }, "a nap's row would open the main night's value")
+        XCTAssertTrue(SleepFace(try Self.night()).totals.allSatisfy { $0.link != nil })
     }
 
     func testTotalsAreUsualRowsThatOpenTheirMetric() throws {

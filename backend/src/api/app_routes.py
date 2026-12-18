@@ -18,7 +18,9 @@ Rules for every route here:
 - The error codes are the contract the app acts on:
     400 `bad_day`, `bad_query`  the request was wrong (the app's bug, never the data's);
     404 `no_data`    no data yet (an empty database), or none for that day or session: the app shows its
-                     empty state;
+                     empty state. /today and /night answer it for a day without data; /metric and /week answer
+                     200 for any day once the database has data, with empty content outside it (null values,
+                     stats count 0, "No data for this week."), and 404 `no_data` only on an empty database;
     404 `not_found` (also a metric id the catalogue lacks), or 403 `scope` from the middleware: the server or
                      the app needs an update;
     500 `internal`   a server fault; try again later.

@@ -30,11 +30,12 @@ struct SleepView: View {
         let paths = [choice.path]
         let face = dashboard.face(choice.path)
         let sleep = face.night.map { SleepFace($0) }
+        // Typed one at a time: one long expression in a view body is slow for the type checker.
+        let previous: (() -> Void)? = sleep?.previous.map { day in { choice = day } }
+        let next: (() -> Void)? = sleep?.next.map { day in { choice = day } }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                ChevronHeader(title: sleep?.title ?? SleepFace.title(of: choice), unit: "night",
-                              previous: sleep?.previous.map { day -> () -> Void in { choice = day } },
-                              next: sleep?.next.map { day -> () -> Void in { choice = day } })
+                ChevronHeader(title: sleep?.title ?? SleepFace.title(of: choice), unit: "night", previous: previous, next: next)
                 DetailSection(face: face, dashboard: dashboard, perform: { dashboard.perform($0, paths: paths, connect: connect) }) {
                     if let sleep { NightContent(sleep: sleep, choose: { choice = $0 }, go: go) }
                 }
@@ -170,7 +171,8 @@ private struct NightLineChart: View {
     }
 }
 
-/// Bedtime above wake on one axis that runs across midnight, each over its usual band.
+/// Bedtime and wake on one axis that runs across midnight, each over its usual band: wake, the next morning, is drawn
+/// above bedtime.
 private struct ScheduleChartView: View {
     let chart: ScheduleChart
     @State private var selected: Int?

@@ -31,11 +31,12 @@ struct TrendsView: View {
         let weekFace = dashboard.face(weekPath), listFace = dashboard.face(.metrics)
         let week = weekFace.week.map { WeekFace($0) }
         let perform: (TodayFace.Tap) -> Void = { dashboard.perform($0, paths: paths, connect: connect) }
+        // Typed one at a time: one long expression in a view body is slow for the type checker.
+        let previous: (() -> Void)? = week?.previous.map { day in { weekEnd = day } }
+        let next: (() -> Void)? = week?.next.map { day in { weekEnd = day } }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                ChevronHeader(title: week?.title ?? WeekFace.title(of: weekEnd), unit: "week",
-                              previous: week?.previous.map { day -> () -> Void in { weekEnd = day } },
-                              next: week?.next.map { day -> () -> Void in { weekEnd = day } })
+                ChevronHeader(title: week?.title ?? WeekFace.title(of: weekEnd), unit: "week", previous: previous, next: next)
                 DetailSection(face: weekFace, dashboard: dashboard, perform: perform) {
                     if let week { WeekContent(week: week, go: go) }
                 }

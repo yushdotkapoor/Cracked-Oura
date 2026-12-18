@@ -292,6 +292,7 @@ public final class DashboardModel: @unchecked Sendable {
             shown = .noData
         case .refused:
             kept = [:]
+            dropDetails()   // every call out holds the refused token, and its answer must not land
             details = [:]
             shown = .refused(device: open?.connection.device ?? "")
         case .needsUpdate: shown = .needsUpdate

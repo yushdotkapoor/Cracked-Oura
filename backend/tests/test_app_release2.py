@@ -563,3 +563,112 @@ def test_best_and_worst_follow_the_metrics_direction_and_ties_take_the_latest_da
     assert app_detail._stats("night.bedtime", start, [5.0])["best"] is None
     assert app_detail._stats("night.average_hrv", start, [None]) == {
         "best": None, "worst": None, "average": None, "count": 0}
+
+
+# --- follow-up of the server review: DST, clock averages, rounding, naps, buckets, session bounds --------
+
+def _stamped(times, values):
+    return [{"t": t, "v": v} for t, v in zip(times, values)]
+
+
+def test_a_dst_fall_back_night_keeps_its_stored_order():
+    """Ring points are stored in UTC order (ring/derive.py) with local stamps: the repeated hour must not interleave."""
+    clock = ["01:35", "01:40", "01:45", "01:50", "01:55", "01:00", "01:05", "01:10", "01:15", "01:20", "01:25"]
+    times = [f"2026-10-25T{c}:00" for c in clock]
+    values = [float(50 + i) for i in range(len(times))]
+    series = app_detail.night_series(_stamped(times, values))
+    assert series["v"] == values, "in the order stored, not by wall time"
+    assert series["t"] == [300 * i for i in range(len(times))], "the repeated hour runs on after the first"
+    stages = app_detail.night_stages([{"t": t, "stage": s} for t, s in zip(times, ["light", "deep"] * 6)])
+    assert stages["stage"] == (["light", "deep"] * 6)[:len(times)]
+    assert stages["t"] == sorted(stages["t"]) and len(set(stages["t"])) == len(times)
+    # A spring-forward night only jumps ahead: a gap, never a step back.
+    spring = app_detail.night_series(_stamped(["2026-03-29T01:45:00", "2026-03-29T03:00:00"], [50.0, 51.0]))
+    assert spring["t"] == [0, 2250, 4500] and spring["v"] == [50.0, None, 51.0]
+
+
+def test_a_wake_time_average_goes_round_midnight_and_bedtime_stays_plain():
+    start = date(2026, 12, 1)
+    wake = app_detail._stats("night.wake_time", start, [23.9, 0.1])["average"]
+    assert min(wake["value"], 24 - wake["value"]) < 0.01 and wake["display"] == "00:00"
+    assert app_detail._stats("night.wake_time", start, [6.0, 8.0])["average"]["value"] == pytest.approx(7.0)
+    # Bedtime is hours after 18:00 (continuous across midnight): 23:00 and 01:00 average to 00:00 ...
+    assert app_detail._stats("night.bedtime", start, [5.0, 7.0])["average"]["value"] == pytest.approx(0.0)
+    # ... and 19:00 with 17:00 the next day to 06:00 by the plain average, which the clock face would put at 18:00.
+    bed = app_detail._stats("night.bedtime", start, [1.0, 23.0])["average"]
+    assert bed["value"] == pytest.approx(6.0) and bed["display"] == "06:00"
+
+
+def test_a_value_rounded_up_to_the_day_stays_inside_its_range():
+    for wrap in (True, False):
+        assert app_detail._clock("night.wake_time", 24.0, wrap) == 0.0
+        assert app_detail._clock("night.bedtime", 24.0, wrap) == 18.0
+        assert app_detail._clock("night.wake_time", 23.999, wrap) == pytest.approx(23.999)
+    assert app_detail._clock("night.bedtime", 23.999, False) == pytest.approx(41.999)
+    assert app_detail._clock("night.bedtime", 6.5, False) == 24.5
+    points = [{"t": "2026-12-01", "v": 24.0, "low": 23.999, "high": 24.0}]
+    for mid, top in (("night.bedtime", 42), ("night.wake_time", 24)):
+        series = app_detail.daily_series(mid, date(2026, 12, 1), date(2026, 12, 1), points)
+        assert all(top - 24 <= x < top for x in series["v"] + series["low"] + series["high"]), (mid, series)
+
+
+def _nap_night(monkeypatch):
+    """A night whose first session is a nap and second the main sleep, with baselines for everything."""
+    def session(i, main):
+        return {**_session(i), "is_main": main, "summary": {key: 3600.0 for _, key, _ in app_detail.SLEEP_TOTALS},
+                "hypnogram": [], "heart_rate": _points(3), "hrv": _points(3)}
+
+    monkeypatch.setattr(data_api, "get_night", lambda day: {
+        "day": MIXED_RING_DAY, "prev_day": None, "next_day": None, "sessions": [session(0, False), session(1, True)]})
+    base = {"value": 1.0, "baseline": 1.0, "low": 0.5, "high": 1.5, "status": "within", "good": None}
+    monkeypatch.setattr(app_detail, "_baselines", lambda day, ids: {mid: {**base, "id": mid} for mid in ids})
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [
+        {"t": s, "v": 1.0, "baseline": 1.0, "low": 0.5, "high": 1.5}] * 30})
+
+
+def test_a_nap_is_not_compared_and_has_no_schedule(monkeypatch):
+    _nap_night(monkeypatch)
+    main = app_detail.night(MIXED_RING_DAY, None)
+    validate_night(main)
+    assert main["session"]["index"] == 1 and main["session"]["is_main"], "the main sleep by default, not the first"
+    assert len(main["schedule"]) == 2 and main["session"]["score"] is not None
+    assert all(t["baseline"] is not None and t["vs_usual"] != "unknown" for t in main["session"]["totals"])
+    nap = app_detail.night(MIXED_RING_DAY, 0)
+    validate_night(nap)
+    assert nap["schedule"] == [] and nap["session"]["score"] is None
+    assert all(t["vs_usual"] == "unknown" and t["baseline"] is None and t["usual"] is None
+               for t in nap["session"]["totals"])
+
+
+def test_a_session_one_past_the_last_is_no_data(owner, monkeypatch):
+    _nap_night(monkeypatch)
+    assert owner.get(V1 + "/night/latest?session=1").status_code == 200
+    _assert_error(owner.get(V1 + "/night/latest?session=2"), "no_data")
+    with pytest.raises(data_api.NotFound):
+        app_detail.night(MIXED_RING_DAY, 2)
+
+
+def test_a_bucket_without_a_value_is_null():
+    """Over 200 points, a bucket whose values are all null is null itself, not a number, and not a time gap."""
+    points = _points(400)
+    for p in points[100:120]:
+        p["v"] = None
+    series = app_detail.night_series(points)
+    nulls = [i for i, v in enumerate(series["v"]) if v is None]
+    assert len(series["t"]) <= 200 and len(nulls) == 10
+    assert all(series["t"][i + 1] - series["t"][i] == 120 for i in range(len(series["t"]) - 1)), "no gap put in"
+    assert all(50 <= v <= 56 for v in series["v"] if v is not None)
+
+
+def test_the_sleep_totals_divisors_match_the_web_apps():
+    source = (REPO / "frontend/src/components/sleep/ids.ts").read_text(encoding="utf-8")
+    tiles = source[source.index("SLEEP_TILES"):source.index("SLEEP_BASELINE_IDS")]
+    found = []
+    for line in tiles.splitlines():
+        match = re.search(r"id: '([a-z_.]+)', value: s => (.*)\},", line)
+        if match:
+            divided = re.search(r"s\.([a-z_]+) / (\d+)", match.group(2))
+            plain = re.fullmatch(r"s\.([a-z_]+) ", match.group(2))
+            found.append((match.group(1), divided.group(1), int(divided.group(2))) if divided
+                         else (match.group(1), plain.group(1), 1))
+    assert found == list(app_detail.SLEEP_TOTALS)

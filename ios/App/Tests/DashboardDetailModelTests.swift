@@ -181,14 +181,106 @@ final class DashboardDetailModelTests: XCTestCase {
         let model = w.model, transport = w.transport
         transport.hold()
         transport.then(json(200, String(decoding: try DashboardDetailPagesTests.fixture("metrics_mixed"), as: UTF8.self)))
+        let changes = Counter()
+        model.onChange { changes.add() }
         let first = Task { await model.load(.metrics) }
         await waitUntil("the call") { transport.waiting == 1 }
         let second = Task { await model.load(.metrics) }
+        await waitUntil("the second load joined") { changes.value == 1 }   // a joined load says so, then waits
         transport.release()
         await first.value
         await second.value
         XCTAssertEqual(transport.requests.count, 3, "one call for both")
         guard case .loaded = model.detail(.metrics) else { return XCTFail("\(model.detail(.metrics))") }
+    }
+
+    /// A transport whose answers for each path wait until the test opens them, in the order it chooses.
+    private final class GatedTransport: HTTPTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var gates: [String: CheckedContinuation<ScriptedTransport.Answer, Never>] = [:]
+        private var sent = 0
+        /// Set: every request answers this at once (a request that should not have been sent must not hang the test).
+        private var passing: ScriptedTransport.Answer?
+        var count: Int { lock.withLock { sent } }
+        func answerAll(_ answer: ScriptedTransport.Answer) { lock.withLock { passing = answer } }
+        func isHeld(_ path: String) -> Bool { lock.withLock { gates[path] != nil } }
+        func open(_ path: String, _ answer: ScriptedTransport.Answer) { lock.withLock { gates.removeValue(forKey: path) }?.resume(returning: answer) }
+
+        func send(_ request: HTTPRequest) async -> Result<HTTPResponse, TransportFailure> {
+            if let passing = lock.withLock({ () -> ScriptedTransport.Answer? in
+                sent += 1
+                return passing
+            }) { return passing }
+            if request.url.path == DashboardClient.todayPath { return json(200, dashboardPage("2026-12-10")) }
+            return await withCheckedContinuation { gate in lock.withLock { gates[request.url.path] = gate } }
+        }
+    }
+
+    private struct Gated {
+        let clock = SteppedClock(DashboardDetailModelTests.start)
+        let transport = GatedTransport()
+        let credentials = dashboardCredentials()
+        let model: DashboardModel
+
+        init() async throws {
+            _ = try credentials.useServer()
+            model = DashboardModel(server: CurrentDashboardServer(credentials: credentials, connections: FakeConnections(transport), log: RecordingLog()),
+                                   tokens: OwnedTokens(testDashboardToken), clock: clock)
+            await model.unlock()
+        }
+
+        /// Starts a load of `path` and waits until its request is held.
+        func start(_ path: DashboardPath) async -> Task<Void, Never> {
+            let model = model, transport = transport
+            let run = Task { await model.load(path) }
+            await waitUntil("the call") { transport.isHeld("/api/app/v1/" + path.name) }
+            return run
+        }
+    }
+
+    /// Review F1: a 401 drops every call still out; their answers, with the same refused token, never land.
+    func testARefusalDropsTheOtherCallsOut() async throws {
+        let w = try await Gated()
+        let week = await w.start(Self.week), metrics = await w.start(.metrics)
+        w.transport.open("/api/app/v1/metrics", errorBody(401, "bad_token"))
+        await metrics.value
+        w.transport.open("/api/app/v1/week", json(200, try Self.weekBody()))
+        await week.value
+        XCTAssertEqual(w.model.detail(Self.week), .access(.refused(device: testDevice)))
+        XCTAssertFalse(held(w.model).contains(Self.headline), "the late 200 was written")
+        // M11: refused, nothing is asked any more.
+        let sent = w.transport.count
+        w.transport.answerAll(json(200, try Self.weekBody()))
+        await w.model.load(Self.week)
+        await w.model.load(.metrics)
+        XCTAssertEqual(w.transport.count, sent)
+    }
+
+    /// M10: a lock during a call drops it, whatever locks: five minutes away, or another bundle seen by Today's call.
+    func testALockDuringACallKeepsNothing() async throws {
+        let away = try await Gated()
+        let run = await away.start(Self.week)
+        away.model.enterBackground()
+        away.clock.set(Self.start + LockPolicy.backgroundLimitMs)
+        XCTAssertTrue(away.model.enterForeground())
+        away.transport.open("/api/app/v1/week", json(200, try Self.weekBody()))
+        await run.value
+        XCTAssertEqual(away.model.detail(Self.week), .access(.locked))
+        XCTAssertFalse(held(away.model).contains(Self.headline))
+        // In front all along: Today's call finds another bundle and locks; the first bundle is back before the week answers,
+        // so only the lock itself can stop that answer.
+        let other = try await Gated()
+        let call = await other.start(Self.week)
+        var bundle = BundleParts()
+        bundle.baseURL = "https://other.example.test:27443"
+        _ = try other.credentials.useServer(bundle)
+        await other.model.refresh()
+        XCTAssertEqual(other.model.state, .noAccess(device: testDevice))
+        _ = try other.credentials.useServer()
+        other.transport.open("/api/app/v1/week", json(200, try Self.weekBody()))
+        await call.value
+        XCTAssertFalse(held(other.model).contains(Self.headline), "the answer of a call from before the lock was kept")
+        XCTAssertEqual(other.model.detail(Self.week), .access(.noAccess(device: testDevice)), "the state the lock showed")
     }
 
     func testEveryViewHearsTheChanges() async throws {
@@ -244,7 +336,8 @@ final class DashboardDetailModelTests: XCTestCase {
         XCTAssertEqual(stale.card?.button?.tap, .reload)
         XCTAssertEqual(stale.loadedAt, "This was loaded at at 7.")
         XCTAssertEqual(stale.body, body)
-        XCTAssertEqual(face(.stale(since: nil, reached: true)).card?.text, "Your server could not show this day. Try again later.")
+        XCTAssertEqual(face(.stale(since: nil, reached: true)).card?.text, "Your server could not show this page. Try again later.")
+        XCTAssertEqual(DashboardState.stale(since: nil, reached: true).text, "Your server could not show this day. Try again later.", "Today keeps its own")
         XCTAssertNil(face(.stale(since: nil, reached: true)).body)
         XCTAssertEqual(face(.noData).card?.text, "No data yet.")
         XCTAssertEqual(face(.noData).card?.button?.tap, .reload)

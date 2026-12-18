@@ -77,7 +77,9 @@ def _clock(mid: str, v: Any, wrap: bool = True) -> Any:
     """A catalogue time_of_day number as hours after midnight (bedtime is 18-based), in [0, 24) if `wrap`."""
     if not _finite(v) or value_kind(mid) != "time_of_day":
         return v
-    hours = 18 + v if mid == "night.bedtime" else v
+    hours = v % 24  # rounded to 3 decimals, a value can reach 24.0: the next midnight (bedtime's next 18:00)
+    if mid == "night.bedtime":
+        hours += 18
     return hours % 24 if wrap else hours
 
 
@@ -114,10 +116,22 @@ def _baselines(day: str, ids) -> Dict[str, dict]:
 # --- /night ------------------------------------------------------------------------------------------
 
 def _offsets(points: List[tuple]) -> tuple:
-    """(start, [(seconds after start, value)]) of (local time, value) pairs, in time order."""
-    stamped = sorted((datetime.fromisoformat(t), v) for t, v in points)
+    """
+    (start, [(seconds after start, value)]) of (local time, value) pairs in their stored order, which is UTC order
+    (ring/derive.py): sorting by wall time would interleave the hour a DST fall-back repeats. A step back in wall
+    time counts as the whole hours it went back, so the seconds keep rising.
+    """
+    stamped = [(datetime.fromisoformat(t), v) for t, v in points]
     t0 = stamped[0][0]
-    return t0.strftime("%Y-%m-%dT%H:%M:%S"), [(int((t - t0).total_seconds()), v) for t, v in stamped]
+    out: List[tuple] = []
+    shift = 0
+    for t, v in stamped:
+        off = int((t - t0).total_seconds()) + shift
+        if out and off < out[-1][0]:
+            back = math.ceil((out[-1][0] - off) / 3600) * 3600
+            shift, off = shift + back, off + back
+        out.append((off, v))
+    return t0.strftime("%Y-%m-%dT%H:%M:%S"), out
 
 
 def night_series(points: List[dict]) -> Optional[dict]:
@@ -228,10 +242,23 @@ def _stats(mid: str, start: date, values: List[Any]) -> dict:
         bottom = max(found, key=lambda x: (-x[1], x[0]))
         best, worst = (top, bottom) if better else (bottom, top)
         best, worst = _day_value(mid, *best), _day_value(mid, *worst)
-    mean = sum(v for _, v in found) / len(found)
+    mean = _mean(mid, [v for _, v in found])
     return {"best": best, "worst": worst,
             "average": {"value": _clock(mid, mean), "display": format_metric_text(_info(mid), mean)},
             "count": len(found)}
+
+
+def _mean(mid: str, values: List[float]) -> float:
+    """
+    The average; a clock time's on the clock face, so that 23:54 and 00:06 average to 00:00, not 12:00. Bedtime is
+    stored as hours after 18:00, which is already continuous across midnight, so its average stays the plain one.
+    """
+    if mid != "night.bedtime" and value_kind(mid) == "time_of_day":
+        angles = [v / 24 * 2 * math.pi for v in values]
+        sin, cos = sum(map(math.sin, angles)), sum(map(math.cos, angles))
+        if abs(sin) > 1e-9 or abs(cos) > 1e-9:  # times spread evenly round the clock have no direction
+            return math.atan2(sin, cos) / (2 * math.pi) * 24 % 24
+    return sum(values) / len(values)
 
 
 def _contributors(mid: str, day: str) -> List[dict]:

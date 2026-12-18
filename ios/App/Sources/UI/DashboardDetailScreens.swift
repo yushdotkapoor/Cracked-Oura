@@ -26,7 +26,9 @@ public struct DetailFace: Equatable, Sendable {
         case .loading: (card, loadedAt, body) = (TodayFace(.loading, time: time), nil, nil)
         case .loaded(let kept): (card, loadedAt, body) = (nil, nil, kept.body)
         case .stale(let since, let reached):
-            card = TodayFace(.stale(since: nil, reached: reached), time: time)
+            // Today says "this day"; a detail screen is a page of its own.
+            let face = TodayFace(.stale(since: nil, reached: reached), time: time)
+            card = reached ? face.saying("Your server could not show this page. Try again later.") : face
             loadedAt = since.map { "This was loaded at \(time($0.atMs))." }
             body = since?.body
         case .noData: (card, loadedAt, body) = (TodayFace(.noData, time: time), nil, nil)
@@ -74,7 +76,8 @@ public struct UsualRow: Equatable, Sendable {
         usual = compared ? item.usual.map { "Usual " + $0 } : nil
         note = item.note
         good = item.good
-        link = MetricRoute(item.id, end: day).map { .metric($0) }
+        // A nap's row would open the metric screen, which shows the main night's value.
+        link = compared ? MetricRoute(item.id, end: day).map { .metric($0) } : nil
     }
 }
 
