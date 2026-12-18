@@ -188,7 +188,9 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertTrue(try lines(of: ".gitignore").contains("Local.xcconfig"))
         // privacy-frontend-1: editor and backup copies, and the secret-bearing files, under any suffix.
         XCTAssertTrue(Set(try lines(of: ".gitignore")).isSuperset(of: ["Local.xcconfig*", ".Local.xcconfig*", "Local.env*",
-                                                                       "*.ouraring*", "*.p12*", "*.tar.gpg*"]))
+                                                                       "*.ouraring*", "*.p12*", "*.tar.gpg*",
+                                                                       // Emacs's autosave copy (review A-5).
+                                                                       "\\#Local.xcconfig*", "\\#Local.env*"]))
     }
 
     /// The iPhone guard, as it is, on the app and (a copy) on the J build.

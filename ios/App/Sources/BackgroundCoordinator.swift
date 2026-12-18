@@ -452,6 +452,45 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 }
 
+/// The end of one background refresh task (AppDelegate; app-sync-4, review A-1): `complete` (iOS's
+/// `setTaskCompleted`) runs exactly once, from whichever comes first: the upload pass's end, or the task's
+/// expiry, which completes it at once.
+///
+/// Expiry stops the wait and cancels nothing. The pass waited for is `kick()`'s queued one, which the
+/// `sealed()` kicks may have joined too: a cancel would leave their batches until the next kick. A cancel
+/// would not shorten the wait either, since the queued pass waits for the running one (AsyncGate.acquire
+/// does not see cancellation).
+public final class RefreshTaskEnd: @unchecked Sendable {
+    private let upload: Task<Void, Never>?
+    private let lock = NSLock()
+    /// Nil once called.
+    private var complete: (@Sendable (_ success: Bool) -> Void)?
+
+    public init(waitingFor upload: Task<Void, Never>?, complete: @escaping @Sendable (_ success: Bool) -> Void) {
+        self.upload = upload
+        self.complete = complete
+    }
+
+    /// The task's time ran out: completes it as failed now, unless it is complete. True if this call completed it.
+    @discardableResult public func expire() -> Bool { finish(success: false) }
+
+    /// Waits for the upload pass, then completes the task as successful unless it expired first. True if this
+    /// call completed it.
+    @discardableResult public func run() async -> Bool {
+        await upload?.value
+        return finish(success: true)
+    }
+
+    private func finish(success: Bool) -> Bool {
+        let complete: (@Sendable (Bool) -> Void)? = lock.withLock {
+            defer { self.complete = nil }
+            return self.complete
+        }
+        complete?(success)
+        return complete != nil
+    }
+}
+
 // MARK: - The links over Bluetooth
 
 /// One ring's transport as the app hands it to the ring's `DrainEngine` (and `PairingFlow`): the ring's

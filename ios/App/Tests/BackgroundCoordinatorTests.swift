@@ -567,8 +567,14 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.coordinator.start()
         w.links.seen("RINGA")   // a completed sync: next in 3 hours
         w.links.refuse("RINGB")
+        // A's session ends before time moves on, so B's next connect is armed delayed, as after any session (a test
+        // race before: it ended at a time load decided, and the second failure found a pending connect or none).
+        await w.coordinator.idle()
+        XCTAssertEqual(w.links.delayed, ["RINGB"])
         w.timers.advance(to: W.start + W.minute)
-        w.links.refuse("RINGB")   // two failures in a row: the next attempt 5 minutes later
+        w.links.faults.refuses = true
+        XCTAssertTrue(w.links.step(), "iOS starts B's delayed connect at its time")   // and it fails
+        XCTAssertEqual(try w.ring("RINGB").retryStep, 2, "two failures in a row: the next attempt 5 minutes later")
         await w.coordinator.idle()
 
         // Killed; opened again 2 minutes later: nothing is due, so only the earliest next attempt is armed, for its time.
@@ -587,6 +593,56 @@ final class BackgroundCoordinatorTests: XCTestCase {
         w.clock.set(W.start + 3 * W.hour)
         w.coordinator.start()
         XCTAssertEqual(w.links.events, ["arm RINGA", "arm RINGB"])
+    }
+
+    // MARK: The background refresh task's end (app-sync-4, review A-1)
+
+    /// Expiry completes the task at once, as failed, while the pass it waited for still waits for the running
+    /// one; it does not cancel that pass, which other kicks may have joined. The pass's end completes nothing more.
+    func testRefreshTaskExpiryCompletesAtOnceAndCancelsNothing() async {
+        let running = AsyncGate()
+        await running.acquire()   // the pass already running
+        let queued = Task { await running.acquire(); running.release() }
+        let completions = CallList()
+        let end = RefreshTaskEnd(waitingFor: queued) { completions.add("\($0)") }
+        let refresh = Task { await end.run() }
+
+        XCTAssertTrue(end.expire())
+        XCTAssertEqual(completions.all, ["false"], "at once, the running pass not ended")
+        XCTAssertFalse(queued.isCancelled, "the shared pass is not cancelled")
+        XCTAssertFalse(end.expire())
+
+        running.release()
+        let completedByRun = await refresh.value
+        XCTAssertFalse(completedByRun)
+        XCTAssertEqual(completions.all, ["false"], "exactly once")
+    }
+
+    /// The pass's end completes the task as successful; a later expiry does nothing.
+    func testRefreshTaskCompletesOnceWhenThePassEnds() async {
+        for upload in [Task<Void, Never> {}, nil] {
+            let completions = CallList()
+            let end = RefreshTaskEnd(waitingFor: upload) { completions.add("\($0)") }
+            let completedByRun = await end.run()
+            XCTAssertTrue(completedByRun)
+            XCTAssertFalse(end.expire())
+            XCTAssertEqual(completions.all, ["true"])
+        }
+    }
+
+    /// Expiry and the pass's end racing on different threads complete the task exactly once.
+    func testRefreshTaskRaceCompletesExactlyOnce() async {
+        for _ in 0 ..< 500 {
+            let completions = CallList()
+            let end = RefreshTaskEnd(waitingFor: nil) { completions.add("\($0)") }
+            let won = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { end.expire() }
+                group.addTask { await end.run() }
+                return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+            }
+            XCTAssertEqual(won, 1)
+            XCTAssertEqual(completions.all.count, 1)
+        }
     }
 
     // MARK: didConnect: the session first, then retryPending (C3-G5), then an upload pass, inside a background task

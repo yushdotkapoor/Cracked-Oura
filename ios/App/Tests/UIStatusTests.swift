@@ -77,7 +77,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(added(state(), extras: StatusExtras(certificateProblem: true))?.text, StatusLines.certificateProblemText)
         XCTAssertTrue(StatusLines.certificateProblemText.hasPrefix("Certificate problem:"))
         // app-sync-3: the server's own certificate is named too, with its renewal.
-        XCTAssertTrue(StatusLines.certificateProblemText.contains("Your server's own certificate may have expired (renew it on the server with `oura-access.sh init`"))
+        XCTAssertTrue(StatusLines.certificateProblemText.contains("Your server's own certificate may have expired (renew it on the server with `oura-access.sh init` with your server's DNS name and port, as at set-up, and `sudo oura-access.sh install`)"))
     }
 
     /// app-sync-3: the server certificate's expiry warns from 30 days before it, and once it has, with the
@@ -87,7 +87,7 @@ final class UIStatusTests: XCTestCase {
         func expiry(_ notAfter: UInt64?) -> [String] {
             warnings(state(), extras: StatusExtras(serverCertificateNotAfterMs: notAfter)).map(\.text)
         }
-        let renew = "Renew it on the server with `oura-access.sh init` and `sudo oura-access.sh install`; the phone needs no new bundle."
+        let renew = "Renew it on the server with `oura-access.sh init` with your server's DNS name and port, as at set-up, and `sudo oura-access.sh install`; the phone needs no new bundle."
         XCTAssertEqual(expiry(Self.now + 30 * day + 1), [])
         XCTAssertEqual(expiry(Self.now + 30 * day), ["Your server's certificate expires on t\(Self.now + 30 * day). " + renew])
         XCTAssertEqual(expiry(Self.now), ["Your server's certificate expired on t\(Self.now): uploads fail until it is renewed. " + renew])
@@ -217,7 +217,8 @@ final class UIStatusTests: XCTestCase {
             return added(state { $0.uploadPause = Pause(reason: reason, atMs: Self.now) })
         }
         for (status, code, shown) in [(401, "bad_token", "bad_token"), (401, "no_credentials", "no_credentials"),
-                                      (401, nil, "401"), (403, "scope", "scope")] {
+                                      (401, nil, "401"), (401, "not_a_code", "unknown code"),
+                                      (403, "scope", "scope")] {
             XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .tryAgainUploads), "\(status) \(code ?? "")")
         }
         XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.text, "Uploads to your server are paused (ring_not_authorised). Ring data is kept on this phone.")
