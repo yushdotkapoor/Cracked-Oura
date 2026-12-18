@@ -191,30 +191,65 @@ def test_it_runs_while_a_writer_holds_the_exclusive_lock(data_dir):
         writer.close()
 
 
-def test_a_concurrent_writer_never_waits_and_the_change_is_reported(data_dir):
-    stop, commits, errors = threading.Event(), [], []
+# The command, with its first measurement started inside an open read of the command's own engine: while
+# that read is open the file argv[1] exists, and the read stays open until the file argv[2] exists.
+MID_READ = """
+import sys, time
+from pathlib import Path
+from backend.src import cli
+from backend.src.devtools import measure_today
+reading, wrote = Path(sys.argv[1]), Path(sys.argv[2])
+real_measure = measure_today._measure
+def measure(day):
+    if not reading.exists():
+        from backend.src import database
+        conn = database.engine.raw_connection()
+        rows = conn.cursor().execute("SELECT id FROM workout")
+        rows.fetchone()  # more rows follow, so the statement and any lock it took stay open
+        reading.touch()
+        deadline = time.monotonic() + 60
+        while not wrote.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        rows.close()
+        conn.close()
+    return real_measure(day)
+measure_today._measure = measure
+sys.exit(cli.main(["app", "measure-today"]))
+"""
+
+
+def test_a_concurrent_writer_never_waits_and_the_change_is_reported(data_dir, tmp_path):
+    """
+    A writer with no busy timeout commits while the command has a read open (by the handshake in MID_READ, not
+    by luck of timing), and keeps committing through the rest of the run: none of its commits fails.
+    """
+    reading, wrote = tmp_path / "reading", tmp_path / "wrote"
+    stop, mid_read, errors = threading.Event(), [], []
 
     def write():
         conn = sqlite3.connect(
             data_dir / "oura_database.db", timeout=0, isolation_level=None
         )
         while not stop.is_set():
+            probe = reading.exists() and not wrote.exists()
             try:
                 conn.execute("UPDATE workout SET calories = calories + 1")
-                commits.append(1)
+                mid_read.append(probe)
             except sqlite3.Error as e:
                 errors.append(str(e))
+            if probe:
+                wrote.touch()
             stop.wait(0.002)
         conn.close()
 
     thread = threading.Thread(target=write)
     thread.start()
     try:
-        done = _run(data_dir)
+        done = _run(data_dir, sys.executable, "-c", MID_READ, str(reading), str(wrote))
     finally:
         stop.set()
         thread.join()
-    assert errors == [] and len(commits) > 20
+    assert errors == [] and any(mid_read)
     assert done.returncode == 1 and "the database changed" in done.stderr
 
 
