@@ -1,14 +1,16 @@
+import contextlib
 import copy
 import json
 import logging
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict
 
 from .paths import get_user_data_dir
-from .ring.devices import file_lock
+from .ring.devices import _Busy, file_lock
 
 CONFIG_FILE = "oura_config.json"
 DASHBOARD_FILE = "oura_dashboard.json"
@@ -17,6 +19,33 @@ DEFAULT_DASHBOARD_TEMPLATE = Path(__file__).with_name("default_dashboard.json")
 DEFAULT_MAX_UPLOAD_MB = 2048
 
 logger = logging.getLogger("ConfigManager")
+
+# A writer waits at most this long for another process's write of the same file (which holds the lock for one
+# small read and an fsync'd write: milliseconds), then fails that one write. Short, because the service writes
+# from its event loop: a stopped process holding the lock (Ctrl-Z, a debugger) stalls it 5 s, never for good.
+LOCK_WAIT_S = 5.0
+LOCK_POLL_S = 0.002  # short: a busy writer frees the lock only for microseconds between its writes
+
+
+class ConfigLockTimeout(RuntimeError):
+    """Another process held a configuration file's write lock past LOCK_WAIT_S; nothing was written."""
+
+
+@contextlib.contextmanager
+def _write_lock(path: str):
+    """ring.devices.file_lock on `<path>.lock`, polled until LOCK_WAIT_S has passed instead of waited on."""
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            with file_lock(Path(path), wait=False):
+                yield
+            return
+        except _Busy:
+            if time.monotonic() >= deadline:
+                logger.error("Gave up waiting for the write lock %s.lock; that write was not made.", path)
+                raise ConfigLockTimeout(f"{os.path.basename(path)} is locked by another process.") from None
+            time.sleep(LOCK_POLL_S)
+
 
 # Sync state machine vocabulary (see the phase-1 contract).
 SYNC_STATES = (
@@ -139,7 +168,7 @@ class ConfigManager:
 
     def _ensure_config(self):
         """Creates default files, migrates legacy keys and tightens file permissions."""
-        with self._lock, file_lock(Path(self.config_path)):
+        with self._lock, _write_lock(self.config_path):
             if os.path.exists(self.config_path):
                 main_conf = self._load_file(self.config_path)
                 migrated = self._migrate(main_conf)
@@ -148,7 +177,7 @@ class ConfigManager:
                     logger.info("Migrated legacy configuration keys.")
             else:
                 self._save_file(self.config_path, copy.deepcopy(DEFAULT_CONFIG))
-        with self._lock, file_lock(Path(self.dashboard_path)):
+        with self._lock, _write_lock(self.dashboard_path):
             if not os.path.exists(self.dashboard_path):
                 self._save_file(self.dashboard_path, {"dashboard": load_default_dashboard()})
 
@@ -224,8 +253,8 @@ class ConfigManager:
 
     def get_config(self) -> Dict[str, Any]:
         """Returns the main configuration (settings + sync state). Never includes the dashboard."""
-        with self._lock:
-            conf = self._load_file(self.config_path)
+        # No lock: a write replaces the file in one step (_save_file), so a read sees the old or the new file.
+        conf = self._load_file(self.config_path)
         merged = copy.deepcopy(DEFAULT_CONFIG)
         merged.update(conf)
         return merged
@@ -256,7 +285,7 @@ class ConfigManager:
     def _write_main(self, updates: Dict[str, Any]):
         # Other processes write this file too (the service's sync state, `cli own-scores`): the flock on
         # <file>.lock makes each read-modify-write whole, as ring/devices.py does. Only this file's I/O is inside.
-        with self._lock, file_lock(Path(self.config_path)):
+        with self._lock, _write_lock(self.config_path):
             conf = self._load_file(self.config_path)
             conf.update(updates)
             self._save_file(self.config_path, conf)
@@ -265,15 +294,14 @@ class ConfigManager:
 
     def get_dashboard(self) -> Dict[str, Any]:
         """The saved dashboard config, or the default template when there are no dashboards."""
-        with self._lock:
-            dash_conf = self._load_file(self.dashboard_path)
+        dash_conf = self._load_file(self.dashboard_path)  # no lock, as get_config
         dashboard = dash_conf.get("dashboard")
         if isinstance(dashboard, dict) and (dashboard.get("dashboards") or dashboard.get("widgets")):
             return dashboard
         return load_default_dashboard()
 
     def save_dashboard(self, dashboard: Dict[str, Any]):
-        with self._lock, file_lock(Path(self.dashboard_path)):
+        with self._lock, _write_lock(self.dashboard_path):
             dash_conf = self._load_file(self.dashboard_path)
             dash_conf["dashboard"] = dashboard
             self._save_file(self.dashboard_path, dash_conf)

@@ -80,6 +80,9 @@ def ring_days(app):
         _insert(conn, patchy)
         # An export night older than the lookback before the cutover: never featurized.
         _insert(conn, _usual(date(2026, 8, 1), "oura"))
+        # 88 and 89 days before 12-22: the edge of the lookback for a range starting after the cutover.
+        _insert(conn, _usual(date(2026, 9, 25), "oura"))
+        _insert(conn, _usual(date(2026, 9, 24), "oura"))
         # 12-23: ring heart rate but no night (a day with data, so get_day answers).
         conn.execute(text("INSERT INTO heart_rate (timestamp, bpm, source, ring_id) "
                           "VALUES ('2026-12-23 12:00:00.000000', 60, 'awake', 1)"))
@@ -375,3 +378,5 @@ def test_nights_reach_back_no_further_than_the_lookback_before_the_cutover(ring_
         found = own_scores.nights(conn, date(2026, 1, 1), LAST)
         assert date(2026, 8, 1) not in found and date(2026, 11, 2) in found  # 8-01 is 122 days before
         assert own_scores.nights(conn, date(2026, 11, 1), date(2026, 12, 1)) == {}  # nothing after the cutover
+        found = own_scores.nights(conn, LAST, LAST)  # start after the cutover: start - 88 days = 09-25
+        assert date(2026, 9, 25) in found and date(2026, 9, 24) not in found
