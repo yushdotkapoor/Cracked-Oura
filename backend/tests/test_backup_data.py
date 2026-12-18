@@ -462,6 +462,19 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
     con.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120000) "
                 "INSERT INTO filler (pad) SELECT zeroblob(400) FROM n")
     con.close()
+    # (b) by ordering: tar runs after the snapshot (backup-data.sh), and this shim lets it start only once a
+    # commit that began after tar was called has ended. A snapshot that kept the writer out makes it give up.
+    shims, tar_called, tar_may_go = scratch.root / "bin", scratch.root / "tar-called", scratch.root / "tar-may-go"
+    shims.mkdir()
+    _write(shims / "tar", (
+        "#!/bin/bash\n"
+        f": > {shlex.quote(str(tar_called))}\n"
+        "for _ in $(seq 3000); do\n"
+        f"    [ -e {shlex.quote(str(tar_may_go))} ] && exec {shlex.quote(shutil.which('tar'))} \"$@\"\n"
+        "    sleep 0.01\n"
+        "done\n"
+        "echo 'tar shim: no writer commit began and ended after tar was called, within 30 s' >&2\n"
+        "exit 1\n").encode(), 0o700)
     stop, committed = threading.Event(), threading.Event()
     commits: List[Tuple[float, float]] = []  # (began, committed)
     errors: List[BaseException] = []
@@ -471,11 +484,13 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
             writer = sqlite3.connect(db, isolation_level=None, timeout=30)
             try:
                 while not stop.is_set():
-                    began = time.monotonic()
+                    began, after_tar = time.monotonic(), tar_called.exists()
                     writer.execute(
                         "INSERT INTO heart_rate (timestamp, bpm, note) VALUES ('2026-12-04T00:00:00', 64, 'w')")
                     commits.append((began, time.monotonic()))
                     committed.set()
+                    if after_tar:
+                        tar_may_go.touch()
                     time.sleep(0.1)
             finally:
                 writer.close()
@@ -490,7 +505,7 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
     committed.wait(60)
     try:
         started = time.monotonic()
-        result = scratch.run(timeout=120)
+        result = scratch.run(env=scratch.env(PATH=f"{shims}:{os.environ.get('PATH', '/usr/bin:/bin')}"), timeout=120)
         finished = time.monotonic()
         deadline = finished + 60
         while thread.is_alive() and not (commits and commits[-1][1] > finished) and time.monotonic() < deadline:
@@ -502,6 +517,7 @@ def test_snapshot_finishes_while_a_writer_commits_every_100_ms(scratch, keys):
         thread.join(30)
     assert not thread.is_alive() and errors == [], errors
     assert result.returncode == 0, result.stderr
+    assert tar_may_go.exists()  # the shim ran, so the commit after the snapshot happened inside the run
     # The writer committed before the run and after it, and was committing while it ran.
     assert commits[0][1] < started and commits[-1][1] > finished
     assert any(began <= finished and done >= started for began, done in commits)
