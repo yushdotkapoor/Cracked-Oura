@@ -336,6 +336,39 @@ final class Pkg7RelaunchTests: XCTestCase {
         }
     }
 
+    /// Review 4942d64f, N2: G2 (`aboveTheCounter`, at a first link) under a kept mark. After the owner's re-read (its
+    /// re-anchor refused) the entry lost its clean time; a status answer adopts it again (`adoptCleanBefore`), which clears
+    /// the chain but not `restart_seen_ms`. A record stored ahead then puts the cursor above the counter at that first
+    /// link: a new restart event under the mark, which clears `read_again_started_ms` (Status: the plain line again).
+    /// Sorted order only: in filter order the cursor does not rest on the ahead record, so G2 has nothing to see.
+    func testG2AtAFirstLinkUnderAKeptMarkClearsTheReadAgainTime() {
+        for order in [SimRing.Order.sorted] {
+            let (w, _) = link4("g2", order, relaunch: true, step: 3 * 3_600_000)
+            w.phone.offsetMs = 0
+            w.setRing { DrainEngine.askReadAgain(&$0, nowMs: w.now) }
+            for _ in 1 ... 2 { live(w, hours: 3, each: 20); report("g2", w) }
+            let mark = w.ringState.restartSeenMs
+            XCTAssertNotNil(mark, "\(order)")
+            XCTAssertNotNil(w.ringState.readAgainStartedMs, "\(order): the re-read done")
+            let value = w.ringState.cleanBeforeMs ?? Pkg7Model.serverValue(w)
+            var adopted = false
+            w.setRing {
+                $0.cleanBeforeMs = nil   // dropped by an epoch step that could not carry it (DrainEngine ~:1443)
+                adopted = DrainEngine.adoptCleanBefore(&$0, serverValueMs: value, serverNowMs: w.now,
+                                                       phoneNowMs: w.phone.nowMs(), mono: w.phone.monotonic())
+            }
+            XCTAssertTrue(adopted, "\(order)")
+            XCTAssertNil(w.ringState.clockEpoch, "\(order): the chain cleared, the mark kept")
+            XCTAssertEqual(w.ringState.restartSeenMs, mark)
+            w.ring.addStored(ringMs: w.ring.counterNow() + 2 * hour)
+            live(w, hours: 1, each: 5)
+            let seen = report("g2", w)
+            XCTAssertTrue(seen.lines.contains { $0.hasPrefix("drain: restart: the cursor lies") }, "\(order): G2 at the first link: \(seen.lines)")
+            XCTAssertEqual(w.ringState.restartSeenMs, mark, "\(order): the same mark")
+            XCTAssertNil(w.ringState.readAgainStartedMs, "\(order): the new event cleared the read-again time")
+        }
+    }
+
     /// A tap while a session runs: noted only. That session goes on as it would have (cursor, marker, `replaying` as
     /// without the tap); the next session's start takes the ask.
     func testReadAgainTappedDuringASessionWaitsForTheNext() {
@@ -425,6 +458,8 @@ final class Pkg7RelaunchTests: XCTestCase {
         r.replaying = false
         XCTAssertTrue(DrainEngine.reanchor(&r, serverValueMs: 1_800_000_000_000, serverNowMs: 1_800_000_000_000,
                                            phoneNowMs: 1_800_000_000_000, mono: MonoReading(ms: 1)), "the same, not replaying")
+        XCTAssertNil(r.restartSeenMs)
+        XCTAssertNil(r.readAgainStartedMs, "review 4942d64f, N3: the read-again time goes with the mark")
     }
 
     /// N4 (#0a8eaab2, the reviewer's M7): a re-anchor (the owner's tap) that lands between FINAL's snapshot and its commit

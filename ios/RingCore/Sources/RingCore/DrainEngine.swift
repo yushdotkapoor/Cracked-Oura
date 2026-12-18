@@ -294,6 +294,7 @@ public final class DrainEngine: @unchecked Sendable {
         ring.cleanFrame = PhoneReading(wallMs: phoneNowMs, mono: mono)
         ring.clockEpoch = nil
         ring.restartSeenMs = nil
+        ring.readAgainStartedMs = nil   // review 4942d64f, N3: display only, it goes with the mark
         ring.frozenSinceMs = nil
         return true
     }
