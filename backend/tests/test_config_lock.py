@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from backend.src import config, own_scores
 
 REPO = Path(__file__).resolve().parents[2]
@@ -66,6 +68,51 @@ def test_concurrent_writers_and_the_cli_lose_nothing(tmp_path):
     assert conf["own_scores_shown"] == ["readiness"]  # the last command: hide sleep
     lock = data / "oura_config.json.lock"
     assert stat.S_IMODE(lock.stat().st_mode) == 0o600 and not lock.is_symlink()
+
+
+PADDER = """
+import sys
+from backend.src.config import config_manager
+n = 0
+while True:  # until killed; the length changes with every write
+    n += 1
+    config_manager.set_fields(n=n, pad="x" * (n % 7 * 20000))
+"""
+
+
+def test_a_reader_never_sees_a_half_written_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: tmp_path)
+    manager = config.ConfigManager()
+    manager.set_fields(n=0, pad="")
+    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(tmp_path)}
+    writers = [subprocess.Popen([sys.executable, "-c", PADDER], cwd=REPO, env=env) for _ in range(2)]
+    try:
+        seen, deadline = set(), time.monotonic() + 30
+        began = None
+        while began is None or time.monotonic() - began < 3.0:
+            conf = manager.get_config()  # a torn file fails to parse and reads as the defaults, without n or pad
+            assert len(conf.get("pad", "?")) == conf.get("n", 0) % 7 * 20000
+            seen.add(conf["n"])
+            if began is None and conf["n"]:
+                began = time.monotonic()  # the writers are up
+            assert time.monotonic() < deadline and all(w.poll() is None for w in writers)
+        assert len(seen) > 20  # the reads did overlap a stream of writes
+    finally:
+        for w in writers:
+            w.kill()
+            w.wait()
+
+
+@pytest.mark.parametrize("content", [b'{"own_scores_shown": ["sleep", "readiness"', b"not json", b"\xff\xfe",
+                                     b'["sleep", "readiness"]', b""])
+def test_a_corrupt_config_shows_no_own_score(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: tmp_path)
+    manager = config.ConfigManager()
+    manager.set_fields(own_scores_shown=["sleep", "readiness"])
+    monkeypatch.setattr(config, "config_manager", manager)  # own_scores.shown reads it
+    assert own_scores.shown() == {"sleep", "readiness"}
+    Path(manager.config_path).write_bytes(content)
+    assert own_scores.shown() == set()
 
 
 HOLDER = """

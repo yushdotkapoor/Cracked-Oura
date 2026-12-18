@@ -11,16 +11,18 @@ eras would move. Expected scores are worked out by hand in each test.
 import json
 from datetime import date, datetime, timedelta
 
+import numpy as np
 import pytest
 from sqlalchemy import text
 
 from conftest import _empty_data_tables
 
-from backend.src import cli, data_api, insights, own_scores
+from backend.src import app_view, cli, data_api, insights, own_scores
 from backend.src.advisor import tools
 from backend.src.advisor.tools import ToolArgError, execute, resolve_metric
 from backend.src.config import config_manager
-from backend.src.insights import InsightsError
+from backend.src.insights import InsightsError, constants, stats
+from backend.src.insights.baseline import status_of
 from backend.src.insights import data as insights_data
 from backend.src.metric_catalog import CATALOG, SHARED, load_daily
 
@@ -110,6 +112,16 @@ def switch():
 
 def _block(day: date) -> dict:
     return data_api.get_day(day.isoformat())["own_scores"]
+
+
+@pytest.mark.parametrize("score, label", [(100, "within"), (99, "below"), (97, "below"), (95, "below"),
+                                          (93, "below"), (92, "well-below"), (90, "well-below")])
+def test_a_small_dip_from_a_flat_100_own_sleep_range_is_not_well_below(score, label):
+    st = stats.window_stats(np.full((1, 28), 100.0), constants.MIN_SCALE["own.sleep_score"])
+    z = float(stats.robust_z(np.array([float(score)]), st)[0])
+    assert app_view.vs_usual({"value": score, "low": float(st["q25"][0]), "high": float(st["q75"][0]),
+                              "status": status_of(z, 28)}) == label
+    assert [constants.MIN_SCALE[i] for i in OWN_IDS[1:] + ("sleep.score",)] == [2.0, 2.0, 2.0]
 
 
 # --- The loader and the block (6.2, 6.6) -----------------------------------------------------------------------

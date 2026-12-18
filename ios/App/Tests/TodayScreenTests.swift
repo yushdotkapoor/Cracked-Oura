@@ -500,6 +500,13 @@ final class TodayViewSourceTests: XCTestCase {
         }
     }
 
+    /// The one line that draws an own score's "(own)" label and its note.
+    func testAScoreTileDrawsItsLabelAndNote() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertTrue(view.contains("label: score.label"))
+        XCTAssertTrue(view.contains("note: score.caption"))
+    }
+
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("PageView(page: page, go: go) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
