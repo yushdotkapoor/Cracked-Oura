@@ -310,6 +310,9 @@ final class Pkg7RelaunchTests: XCTestCase {
             XCTAssertNotNil(mark, "\(order): the mark stays")
             XCTAssertFalse(w.ringState.replaying)
             XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order): the button after the first re-read")
+            // What Status reads (UIStatusTests pins the lines for each shape): no new event since, so the start time stays
+            // at or after the mark: "It was read again from the start on <date>. ..." with the button.
+            XCTAssertGreaterThanOrEqual(w.ringState.readAgainStartedMs ?? 0, mark ?? .max, "\(order): the read-again sentence")
             // The second forward event: link 4's shape again.
             w.ring.addStored(ringMs: w.ring.counterNow() + 2 * hour)
             w.ring.logsClock = { _ in false }
@@ -321,6 +324,9 @@ final class Pkg7RelaunchTests: XCTestCase {
             print("RELAUNCH second step \(order): unsealed \(stranded)")
             XCTAssertGreaterThan(stranded.last!, 0, "\(order): records stranded by the second step: \(stranded)")
             XCTAssertEqual(w.ringState.restartSeenMs, mark, "\(order): under the same mark")
+            // #1ce7ae71: the new event cleared the start time, so Status shows the plain restart line ("Some records may
+            // not have been read since") with the button, not the read-again sentence.
+            XCTAssertNil(w.ringState.readAgainStartedMs, "\(order): the plain restart line after the second event")
             XCTAssertTrue(DrainEngine.readAgainOffered(w.ringState), "\(order): the way out is still offered")
             w.phone.offsetMs = 0
             ask()

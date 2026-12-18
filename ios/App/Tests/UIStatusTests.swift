@@ -121,6 +121,10 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(lines(done)[restartAt + 1], StatusLine(.info, "It was read again from the start on t\(seen + 2). If the ring restarted again after that, read it again.", .readAgain(serial)), "then when, then the button")
         XCTAssertEqual(lines(done).filter { $0.action == .readAgain(serial) }.count, 1, "one button")
         XCTAssertFalse(lines(done).contains { $0.text.contains("nothing more is needed") || $0.text.hasPrefix("The ring is being read") })
+        var cleared = done   // #1ce7ae71: a new restart event under the same mark cleared the start time: the plain line
+        cleared.rings[serial]?.readAgainStartedMs = nil
+        XCTAssertEqual(warnings(cleared), [StatusLine(.warning, notRead, .readAgain(serial))])
+        XCTAssertFalse(lines(cleared).contains { $0.text.hasPrefix("It was read again") })
         done.rings[serial]?.restartSeenMs = seen + 3
         XCTAssertEqual(warnings(done), [StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(seen + 3). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically).", .readAgain(serial))], "a mark after the re-read: the plain line")
         XCTAssertFalse(lines(done).contains { $0.text.hasPrefix("It was read again") })

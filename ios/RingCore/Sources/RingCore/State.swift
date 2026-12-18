@@ -135,7 +135,8 @@ public struct RingState: Codable, Equatable, Sendable {
     /// Never in the middle of a session. Absent from a state.json written before it.
     public var readAgainAskedMs: UInt64?
     /// PKG-7a (#07f51326): the phone time a session last started an owner's re-read; Status tells the owner when the ring
-    /// was read again. Display only: it gates nothing. Absent from a state.json written before it (and `read_again_mark_ms`,
+    /// was read again. Cleared by a new restart event while the mark stands (#1ce7ae71), so Status shows the plain line
+    /// again. Display only: it gates nothing. Absent from a state.json written before it (and `read_again_mark_ms`,
     /// its predecessor on this branch, is ignored).
     public var readAgainStartedMs: UInt64?
 

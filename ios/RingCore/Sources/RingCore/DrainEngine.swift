@@ -1482,7 +1482,7 @@ public final class DrainEngine: @unchecked Sendable {
         ring.clockEpoch = ClockEpoch(epochMs: epoch, atMs: at, offsetMs: offset, mono: s.sentMono, spanMs: span)
         ring.frozenSinceMs = nil
         if restart {
-            if ring.restartSeenMs == nil { ring.restartSeenMs = now }
+            if ring.restartSeenMs == nil { ring.restartSeenMs = now } else { ring.readAgainStartedMs = nil }   // #1ce7ae71: a new event under the mark
             // The old boot's top: no record of it lies above its counter at its end, and the jump (the new zero minus the
             // old one) is that counter, at least the reference's. A jump below the reference's counter was disturbed (a
             // phone step the monotonic clock missed): the reference's counter plus the time since bounds it instead. An
@@ -1525,7 +1525,7 @@ public final class DrainEngine: @unchecked Sendable {
         if let p = pending, p.ahead, cursor + Self.epochToleranceMs <= p.oldTopMs {
             return ["ahead: the cursor lies \((cursor - ownMs) / 1000) s above the counter at a first link, within the pending ahead note (a record dated ahead of the ring's clock); no restart marked"]
         }
-        if ring.restartSeenMs == nil { ring.restartSeenMs = now }
+        if ring.restartSeenMs == nil { ring.restartSeenMs = now } else { ring.readAgainStartedMs = nil }   // #1ce7ae71
         ring.restart = RestartNote(oldTopMs: max(cursor + Self.epochToleranceMs, pending?.oldTopMs ?? 0), crossoverDone: false,
                                    counterBack: true)
         return ["restart: the cursor lies \((cursor - ownMs) / 1000) s above the counter at a first link (an older boot's records); the counter went back"]

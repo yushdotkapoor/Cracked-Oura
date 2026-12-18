@@ -524,7 +524,8 @@ phone is wrong after a failed check. But the app decides several things by this 
   and loses nothing, because the server discards the records it already has. A sync running at the tap finishes
   first. Once the re-check has passed, the line is gone. The button does not show while a re-read waits or runs. If
   the re-check could not pass (no reset time on your server), the line stays after the re-read, followed by "It was
-  read again from the start on …. If the ring restarted again after that, read it again." and the button. When the ring itself restarted (its counter went back), the
+  read again from the start on …. If the ring restarted again after that, read it again." and the button; after
+  a new restart or clock jump the plain line shows again. When the ring itself restarted (its counter went back), the
   same line shows without the button: the app reads the ring again by itself. A phone clock set back heals by itself
   once the clock is right.
 
