@@ -11,7 +11,9 @@ name is printed, and the exit code is 1.
 Locked hours: no line marks the app's coming to the foreground, so a night is 00:00-07:00 server local time, and it
 counts as locked when no `launch: app` and no `clocks:` line falls inside (`clocks:` is written each time Today or
 Status opens or is pulled down, so it marks the app open). The clock drift of a night compares wall - monotonic at the
-last `clocks:` line before the night and the first one after it.
+last `clocks:` line before the night and the first one after it. It reverts when the drift is more than
+5 s + span/5000 (the 200 ppm PKG-7a tolerates), span being the wall time between the two readings: a stopped clock
+shows minutes or hours.
 """
 
 from __future__ import annotations
@@ -24,7 +26,8 @@ from typing import Dict, List, Optional, Tuple
 
 LOCK_START = time(0, 0)
 LOCK_END = time(7, 0)
-DRIFT_LIMIT_S = 10.0
+DRIFT_BASE_S = 5.0  # PKG-7a tolerates 5 s + span/5000 (200 ppm); more means the monotonic clock stopped
+DRIFT_RATE = 5000
 LOOP_LINES = 10  # more than this many within LOOP_WINDOW_S is the loop sign
 LOOP_WINDOW_S = 300
 AFTER_OK_S = 3 * 3600  # Schedule.swift afterOkMs
@@ -127,7 +130,7 @@ def summarize(events: List[Event], bad: int, size: int, count: int) -> List[str]
     clocks = [(t, int(g[0]) - int(g[1]), int(g[1])) for t, kind, g in events if kind == "clocks"]
     nights = 0
     synced = 0
-    revert: Optional[Tuple[date, float]] = None
+    revert: Optional[Tuple[date, float, float, float]] = None
     clock_nights = 0
     if first is not None and last is not None:
         day = first.date()
@@ -171,12 +174,15 @@ def summarize(events: List[Event], bad: int, size: int, count: int) -> List[str]
                 continue
             drift = (b[1] - a[1]) / 1000
             clock_nights += 1
-            flag = abs(drift) > DRIFT_LIMIT_S
+            span_s = (b[0] - a[0]).total_seconds()
+            allowed = DRIFT_BASE_S + span_s / DRIFT_RATE
+            flag = abs(drift) > allowed
             out.append(f"  clocks: difference {a[1]} ms at {_hm(a[0])}, {b[1]} ms at {_hm(b[0])}, "
-                       f"min {min(a[1], b[1])}, max {max(a[1], b[1])}, drift {drift:.1f} s"
+                       f"min {min(a[1], b[1])}, max {max(a[1], b[1])}, "
+                       f"drift {drift:.1f} s over {span_s / 3600:.1f} h (allowed {allowed:.1f} s)"
                        + ("  FLAG" if flag else ""))
             if flag and revert is None:
-                revert = (start.date(), drift)
+                revert = (start.date(), drift, span_s / 3600, allowed)
     no_mono = sum(1 for _, k, _ in events if k == "no_mono")
     if no_mono:
         out.append(f"No monotonic clock: {no_mono} clocks: lines.")
@@ -191,7 +197,8 @@ def summarize(events: List[Event], bad: int, size: int, count: int) -> List[str]
     if trouble:
         out.append("Uploads without an answer: " + ", ".join(f"{n} {w}" for w, n in sorted(trouble.items())) + ".")
     if revert:
-        out.append(f"Clock check: REVERT (night {revert[0]:%Y-%m-%d}: drift {revert[1]:.1f} s)")
+        out.append(f"Clock check: REVERT (night {revert[0]:%Y-%m-%d}: drift {revert[1]:.1f} s over {revert[2]:.1f} h, "
+                   f"allowed {revert[3]:.1f} s)")
     elif clock_nights:
         out.append(f"Clock check: PASS ({clock_nights} night{'' if clock_nights == 1 else 's'} measured)")
     else:

@@ -149,16 +149,47 @@ def test_a_normal_night_and_a_night_without_background_sync():
 
 
 @pytest.mark.parametrize("drift_ms, verdict", [
-    (15_000, "Clock check: REVERT (night 2026-12-20: drift 15.0 s)"),
-    (-15_000, "Clock check: REVERT (night 2026-12-20: drift -15.0 s)"),
-    (10_500, "Clock check: REVERT (night 2026-12-20: drift 10.5 s)"),
-    (10_000, "Clock check: PASS (2 nights measured)"),  # the limit itself passes: more than 10 s reverts
+    (15_000, "Clock check: REVERT (night 2026-12-20: drift 15.0 s over 10.0 h, allowed 12.2 s)"),
+    (-15_000, "Clock check: REVERT (night 2026-12-20: drift -15.0 s over 10.0 h, allowed 12.2 s)"),
     (2_000, "Clock check: PASS (2 nights measured)"),
 ])
 def test_the_clock_drift_verdict(drift_ms, verdict):
     out = run(two_nights(drift_ms))
     assert verdict in out
     assert any(x.endswith("  FLAG") for x in out) == verdict.startswith("Clock check: REVERT")
+    assert "  clocks: difference" in next(x for x in out if "drift" in x and "over 10.0 h (allowed 12.2 s)" in x)
+
+
+def readings(span_h: float, drift_ms: int) -> list:
+    """Two clocks: readings span_h apart around the night of the 20th, and a session in it."""
+    d = 1_765_000_000_000
+    after = datetime.fromtimestamp(at(19, 18).timestamp() + span_h * 3600).astimezone()
+    return [clocks(at(19, 18), d), line(at(20, 2), "connected: session started"), clocks(after, d + drift_ms)]
+
+
+# The limit is 5 s + span/5000: 13 h allows 5 + 46800/5000 = 14.36 s, 72 h allows 56.84 s.
+@pytest.mark.parametrize("span_h, drift_ms, reverts", [
+    (13, 15_000, True),
+    (13, 14_460, True),    # the limit + 0.1 s
+    (13, -14_460, True),
+    (13, 14_360, False),   # the limit itself passes
+    (13, 14_260, False),   # the limit - 0.1 s
+    (13, -14_260, False),
+    (72, 40_000, False),   # three days between app opens: quartz drift, not a stopped clock
+    (72, 56_940, True),
+    (13, 3_600_000, True),  # the monotonic clock stopped for an hour
+])
+def test_the_drift_limit_grows_with_the_span(span_h, drift_ms, reverts):
+    out = run(readings(span_h, drift_ms))
+    allowed = 5 + span_h * 3600 / 5000
+    if reverts:
+        assert out[-2] == (f"Clock check: REVERT (night 2026-12-20: drift {drift_ms / 1000:.1f} s over {span_h:.1f} h, "
+                           f"allowed {allowed:.1f} s)")
+    else:
+        assert out[-2].startswith("Clock check: PASS")
+    row = next(x for x in out if x.startswith("  clocks:"))
+    assert row.endswith(f"drift {drift_ms / 1000:.1f} s over {span_h:.1f} h (allowed {allowed:.1f} s)"
+                        + ("  FLAG" if reverts else ""))
 
 
 def test_a_restart_or_missing_readings_give_no_pass():
@@ -263,7 +294,7 @@ def test_main_prints_the_summary(tmp_path, monkeypatch, capsys):
     _store(tmp_path, monkeypatch, two_nights(15_000))
     assert summary.main() == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[-2:] == ["Clock check: REVERT (night 2026-12-20: drift 15.0 s)",
+    assert out[-2:] == ["Clock check: REVERT (night 2026-12-20: drift 15.0 s over 10.0 h, allowed 12.2 s)",
                         "Background syncs while locked: seen on 1 of 2 nights"]
 
 
