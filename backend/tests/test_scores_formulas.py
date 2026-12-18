@@ -316,3 +316,21 @@ def test_v0_alcohol_lowers_own_readiness_and_sleep(synthetic):
     slept = {d: scores.score("sleep", d, nights)[0] for d in days}
     assert mean(slept[d] for d in days if d in alcohol and slept[d] is not None) < mean(
         slept[d] for d in days if d not in alcohol and slept[d] is not None)
+
+
+def test_plateau_and_deviation_equal_raw_metrics_on_single_era_data(synthetic):
+    """Choice 8 (review c823757e item 4): re-implemented, not called; on one era both give the same numbers."""
+    from backend.src import raw_metrics
+    from backend.src.database import engine
+
+    nights, days, _, _ = synthetic
+    with engine.connect() as conn:
+        raw = raw_metrics.load(conn, ["skin_temp", "skin_temp_deviation"], days[0], days[-1])
+    theirs = {k: {pd_day: v for pd_day, v in raw[k].dropna().items()} for k in ("skin_temp", "skin_temp_deviation")}
+    own = {d: {**n, "temperature_deviation": None} for d, n in nights.items()}   # the plateau rule only, no fallback
+    plateau = {d: n["skin_plateau"] for d, n in own.items() if n["skin_plateau"] is not None}
+    deviation = {d: v for d in days if (v := readiness.deviation(d, own)) is not None}
+    assert len(plateau) >= 70 and len(deviation) >= 60        # 74 and 67 nights on the seeded export
+    assert plateau.keys() == theirs["skin_temp"].keys() and deviation.keys() == theirs["skin_temp_deviation"].keys()
+    assert all(plateau[d] == pytest.approx(theirs["skin_temp"][d], abs=1e-9) for d in plateau)
+    assert all(deviation[d] == pytest.approx(theirs["skin_temp_deviation"][d], abs=1e-9) for d in deviation)
