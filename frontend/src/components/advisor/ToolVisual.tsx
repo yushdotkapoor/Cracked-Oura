@@ -7,6 +7,8 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { ArrowRight, ChevronDown } from 'lucide-react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ScoreRing, formatDayLabel } from '@/components/glow';
+import { OWN_SCORE_IDS, SCORE_IDS } from '@/components/drilldown/metrics';
+import { ownCaption } from '@/components/today/text';
 import { Sparkline, STAGE_COLOR, STAGE_LABEL, TimeSeriesChart, type Series, type Stage } from '@/components/charts';
 import type {
     DayToolData,
@@ -343,7 +345,6 @@ function TableVisual({ data, step }: { data: TableToolData; step: ToolStep }) {
 
 // --- Day / night / summary --------------------------------------------------------------------
 
-const SCORE_IDS = { sleep: 'sleep.score', readiness: 'readiness.score', activity: 'activity.score' } as const;
 
 function DayVisual({ data }: { data: DayToolData }) {
     const { openMetric } = useAdvisorUi();
@@ -355,16 +356,31 @@ function DayVisual({ data }: { data: DayToolData }) {
                 {data.day && <LinkOut onClick={() => navigate(`/today/${data.day}`)}>Open day</LinkOut>}
             </div>
             <div className="mt-2 flex flex-wrap justify-around gap-2">
-                {kinds.map(kind => (
-                    <ScoreRing
-                        key={kind}
-                        kind={kind}
-                        size="sm"
-                        value={data.scores[kind] ?? null}
-                        label={kind === 'sleep' ? 'Sleep' : kind === 'readiness' ? 'Readiness' : 'Activity'}
-                        onClick={() => openMetric(SCORE_IDS[kind], data.day)}
-                    />
-                ))}
+                {kinds.map(kind => {
+                    // Oura's score wins; our own stands in, marked "own", only where Oura's is missing.
+                    const oura = data.scores[kind] ?? null;
+                    const own = kind !== 'activity' && oura == null ? data.own_scores?.[kind] ?? null : null;
+                    return own != null && kind !== 'activity' ? (
+                        <ScoreRing
+                            key={kind}
+                            kind={kind}
+                            size="sm"
+                            value={own}
+                            own
+                            label={ownCaption(kind)}
+                            onClick={() => openMetric(OWN_SCORE_IDS[kind], data.day)}
+                        />
+                    ) : (
+                        <ScoreRing
+                            key={kind}
+                            kind={kind}
+                            size="sm"
+                            value={oura}
+                            label={kind === 'sleep' ? 'Sleep' : kind === 'readiness' ? 'Readiness' : 'Activity'}
+                            onClick={() => openMetric(SCORE_IDS[kind], data.day)}
+                        />
+                    );
+                })}
             </div>
         </div>
     );

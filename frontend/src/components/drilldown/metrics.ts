@@ -2,7 +2,7 @@
  * Presentation metadata for catalog metrics: short labels, accent colours, plain-English
  * explanations and the noun phrases used in "Higher on days with more steps".
  */
-import type { MetricInfo } from '@/lib/data-api';
+import type { DayDetail, MetricInfo, OwnScore } from '@/lib/data-api';
 import type { ScoreKind } from '@/components/glow';
 
 export const SCORE_IDS: Record<ScoreKind, string> = {
@@ -11,12 +11,39 @@ export const SCORE_IDS: Record<ScoreKind, string> = {
     activity: 'activity.score',
 };
 
-/** 'sleep.score' -> 'sleep'; null for anything that isn't one of the three scores. */
+/** Our own scores' ids (get_day's own_scores); activity has none yet. */
+export const OWN_SCORE_IDS = { sleep: 'own.sleep_score', readiness: 'own.readiness_score' } as const;
+
+/** Static: the own ids are kept out of /api/metrics, so the catalog never knows them. */
+export const OWN_SCORE_INFO: Record<string, MetricInfo> = {
+    [OWN_SCORE_IDS.sleep]: {
+        id: OWN_SCORE_IDS.sleep, label: 'Sleep score (own)', unit: '', category: 'sleep', higher_is_better: true,
+        decimals: 0, description: '', kind: 'score',
+    },
+    [OWN_SCORE_IDS.readiness]: {
+        id: OWN_SCORE_IDS.readiness, label: 'Readiness score (own)', unit: '', category: 'readiness', higher_is_better: true,
+        decimals: 0, description: '', kind: 'score',
+    },
+};
+
+export const isOwnScore = (id: string) => id in OWN_SCORE_INFO;
+
+/** 'sleep.score' (or 'own.sleep_score') -> 'sleep'; null for anything that isn't a score ring. */
 export function scoreKindOf(id: string): ScoreKind | null {
-    if (id === SCORE_IDS.sleep) return 'sleep';
-    if (id === SCORE_IDS.readiness) return 'readiness';
+    if (id === SCORE_IDS.sleep || id === OWN_SCORE_IDS.sleep) return 'sleep';
+    if (id === SCORE_IDS.readiness || id === OWN_SCORE_IDS.readiness) return 'readiness';
     if (id === SCORE_IDS.activity) return 'activity';
     return null;
+}
+
+/** Nights of own history before an own score gets a change-vs-usual chip. */
+export const OWN_CHIP_MIN_NIGHTS = 7;
+
+/** Oura's score wins; our own stands in only where Oura's is missing and the server sent one (`own` set then). */
+export function shownScore(detail: DayDetail | undefined, kind: ScoreKind): { score: number | null; own: OwnScore | null } {
+    const oura = detail?.scores[kind].score ?? null;
+    const own = detail?.own_scores?.[kind] ?? null;
+    return oura == null && own ? { score: own.score, own } : { score: oura, own: null };
 }
 
 /** The score family a contributor belongs to ('sleep.deep_sleep' -> 'sleep'). */
@@ -95,6 +122,10 @@ const EXPLAIN: Record<string, string> = {
     'readiness.score':
         'How ready your body looks for the day, from overnight recovery signals (HRV, resting heart rate, temperature) and your recent sleep and activity.',
     'activity.score': 'How well you balanced movement, training and rest today and over the past week.',
+    'own.sleep_score':
+        "Our own rating of your night, computed by this app from your ring's data: how long, efficient and restful your sleep was, and when you slept. Not Oura's score, and not on Oura's scale.",
+    'own.readiness_score':
+        "Our own readiness rating, computed by this app from your ring's data: resting heart rate, HRV, temperature and your recent sleep. Not Oura's score, and not on Oura's scale.",
     'night.average_hrv':
         'Heart rate variability while you slept. It varies a lot between people, so compare it with your own usual: higher than usual often goes with being well recovered.',
     'night.lowest_heart_rate':

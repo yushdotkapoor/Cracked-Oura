@@ -17,6 +17,8 @@ export interface ScoreRingProps {
     onClick?: () => void;
     /** Sweep the arc and count the number up on mount/change (default true; off for reduced motion). */
     animate?: boolean;
+    /** Our own score, not Oura's: a dashed stroke, and screen readers are told so. */
+    own?: boolean;
     className?: string;
 }
 
@@ -86,6 +88,7 @@ export function ScoreRing({
     delta,
     onClick,
     animate = true,
+    own = false,
     className,
 }: ScoreRingProps) {
     const reduceMotion = useReducedMotion();
@@ -113,7 +116,8 @@ export function ScoreRing({
         delta == null || !Number.isFinite(delta) || Math.round(delta) === 0
             ? ''
             : `, ${delta > 0 ? 'up' : 'down'} ${Math.abs(Math.round(delta))}`;
-    const spoken = `${name} score: ${scoreText}${deltaText}`;
+    const spokenName = own ? `Own ${SCORE_LABEL[kind].toLowerCase()} score, computed by this app, not Oura's` : `${name} score`;
+    const spoken = `${spokenName}: ${scoreText}${deltaText}`;
 
     const ring = (
         <div className="relative shrink-0" style={{ width: dims.px, height: dims.px }} aria-hidden="true">
@@ -126,6 +130,7 @@ export function ScoreRing({
             />
             {/* Track */}
             <div className="absolute inset-0 rounded-full bg-white/[0.07]" style={ringMask(dims.stroke)} />
+            {own && <div className="absolute -inset-1 rounded-full border border-dashed border-white/40" />}
             {score != null && (
                 <>
                     {/* Glow: a blurred copy of the arc behind the crisp one */}
@@ -193,7 +198,7 @@ export function ScoreRing({
     return (
         <div
             role="meter"
-            aria-label={`${name} score`}
+            aria-label={spokenName}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(score)}

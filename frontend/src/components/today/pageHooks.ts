@@ -1,7 +1,10 @@
 /** Hooks shared by the Today and Sleep pages: stepping through days, refreshing after a sync. */
 import { useCallback, useEffect, useState } from 'react';
 import { clampDay, shiftDay, useSyncStatus } from '@/components/glow';
-import { invalidateQueries } from '@/components/drilldown/query';
+import { OWN_SCORE_IDS, shownScore } from '@/components/drilldown/metrics';
+import { invalidateQueries, useQuery } from '@/components/drilldown/query';
+import type { DayDetail } from '@/lib/data-api';
+import { insightsApi } from '@/lib/insights-api';
 import { useHorizontalSwipe } from '@/hooks/useHorizontalSwipe';
 import { navigate } from '@/lib/router';
 
@@ -84,4 +87,15 @@ export function useRefreshOnSync() {
         if (seenLastRun !== undefined && lastRun !== seenLastRun) invalidateQueries();
         seenLastRun = lastRun;
     }, [lastRun]);
+}
+
+/** The own scores' baselines, fetched only when `detail` (the day's get_day) shows an own ring (Oura's missing). */
+export function useOwnBaselines(day: string | null, detail: DayDetail | undefined) {
+    return useQuery(wantsOwnBaselines(day, detail) ? `baselines:own:${day}` : null, signal =>
+        insightsApi.baselines({ day: day!, ids: Object.values(OWN_SCORE_IDS) }, signal),
+    );
+}
+
+export function wantsOwnBaselines(day: string | null, detail: DayDetail | undefined): boolean {
+    return !!day && detail?.day === day && (['sleep', 'readiness'] as const).some(k => shownScore(detail, k).own);
 }

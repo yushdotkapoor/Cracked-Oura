@@ -52,6 +52,8 @@ export interface DayToolData {
     kind: 'day';
     day: string | null;
     scores: Partial<Record<'sleep' | 'readiness' | 'activity', number | null>>;
+    /** Our own scores, only when the server sent any (the owner turned them on and the day is in a ring interval). */
+    own_scores?: Partial<Record<'sleep' | 'readiness', number | null>>;
 }
 
 /** stages: [start "HH:MM", stage, minutes] */
@@ -201,11 +203,14 @@ export function toToolData(v: unknown): ToolData | undefined {
         }
         case 'day': {
             const scores = obj(d.scores);
-            const pick = (k: string) => (typeof scores[k] === 'number' ? (scores[k] as number) : null);
+            const own = obj(d.own_scores);
+            const pick = (from: Record<string, unknown>, k: string) => (typeof from[k] === 'number' ? (from[k] as number) : null);
+            const ownKinds = ['sleep', 'readiness'].filter(k => k in own);
             return {
                 kind: 'day',
                 day: typeof d.day === 'string' ? d.day : null,
-                scores: Object.fromEntries(['sleep', 'readiness', 'activity'].filter(k => k in scores).map(k => [k, pick(k)])),
+                scores: Object.fromEntries(['sleep', 'readiness', 'activity'].filter(k => k in scores).map(k => [k, pick(scores, k)])),
+                ...(ownKinds.length ? { own_scores: Object.fromEntries(ownKinds.map(k => [k, pick(own, k)])) } : {}),
             };
         }
         case 'night':

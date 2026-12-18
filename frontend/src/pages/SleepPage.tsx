@@ -5,13 +5,14 @@ import { ArrowLeft, Moon } from 'lucide-react';
 import { DateNav, PageHeader, Reveal, RevealGroup, SyncStatusPill, parseDay, shiftDay } from '@/components/glow';
 import { MetricDrilldownSheet } from '@/components/drilldown';
 import { useCatalog } from '@/components/drilldown/catalog';
+import { shownScore } from '@/components/drilldown/metrics';
 import { isNotFound, prefetchQuery, seedQuery, useQuery } from '@/components/drilldown/query';
 import { NightTagsCard, ScoreStagesCard, TimelineCard } from '@/components/sleep/NightPanels';
 import { SleepSchedule } from '@/components/sleep/SleepSchedule';
 import { SleepTiles } from '@/components/sleep/SleepTiles';
 import { SLEEP_BASELINE_IDS } from '@/components/sleep/ids';
 import { NoDataForDay, Onboarding, PageError } from '@/components/today/PageStates';
-import { useDayPager, useRefreshOnSync, useSlideDirection } from '@/components/today/pageHooks';
+import { useDayPager, useOwnBaselines, useRefreshOnSync, useSlideDirection } from '@/components/today/pageHooks';
 import { Button } from '@/components/ui/button';
 import { dataApi } from '@/lib/data-api';
 import { insightsApi } from '@/lib/insights-api';
@@ -46,6 +47,8 @@ export function SleepPage({ day: urlDay }: { day?: string }) {
     const baseQ = useQuery(day ? `baselines:sleep:${day}` : null, signal =>
         insightsApi.baselines({ day: day!, ids: SLEEP_BASELINE_IDS }, signal),
     );
+    const ownBaseQ = useOwnBaselines(day, dayQ.data);
+    const sleepScore = shownScore(dayQ.data, 'sleep');
     // Shared with the schedule chart: used to find the previous night when this one is missing.
     const scheduleStart = day ? shiftDay(day, -29) : '';
     const bedQ = useQuery(day ? `bseries:night.bedtime:${scheduleStart}:${day}` : null, signal =>
@@ -126,9 +129,11 @@ export function SleepPage({ day: urlDay }: { day?: string }) {
                     </Reveal>
                     <Reveal className="lg:col-span-4">
                         <ScoreStagesCard
-                            score={dayQ.data ? dayQ.data.scores.sleep.score : dayQ.error ? null : undefined}
+                            score={dayQ.data ? sleepScore.score : dayQ.error ? null : undefined}
                             info={catalog?.byId.get('sleep.score')}
                             baselines={baseQ.data?.metrics}
+                            own={sleepScore.own}
+                            ownBaselines={ownBaseQ.data?.metrics}
                             session={session}
                             isMain={isMain || !session}
                             onOpen={openMetric}

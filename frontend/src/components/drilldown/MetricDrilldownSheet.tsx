@@ -28,7 +28,8 @@ import { describeVsUsual } from './describe';
 import { diffParts, formatMetric } from './format';
 import { LinkedMetrics } from './LinkedMetrics';
 import { MetricHistory } from './MetricHistory';
-import { accentFor, cleanLabel, contributorFamily, explain, pageFor, scoreKindOf } from './metrics';
+import { OWN_SCORE_INFO, accentFor, cleanLabel, contributorFamily, explain, isOwnScore, pageFor, scoreKindOf } from './metrics';
+import { ownCaption, ownNote } from '@/components/today/text';
 import { useQuery } from './query';
 import { ContributorRow, InlineError, SectionHeading } from './ui';
 
@@ -63,7 +64,7 @@ export function MetricDrilldownSheet({ metricId, day, open, onOpenChange }: Metr
     const resolvedDay = day ?? catalog?.range?.last ?? null;
     const topRef = useRef<HTMLDivElement>(null);
 
-    const infoFor = (id: string): MetricInfo => catalog?.byId.get(id) ?? fallbackInfo(id);
+    const infoFor = (id: string): MetricInfo => OWN_SCORE_INFO[id] ?? catalog?.byId.get(id) ?? fallbackInfo(id);
     const info = current ? infoFor(current) : null;
     const parent = stack.length > 1 ? infoFor(stack[stack.length - 2]) : null;
 
@@ -162,7 +163,8 @@ function advisorQuestion(info: MetricInfo, day: string): string {
     return `What affected my ${name} on ${day}, and how does it compare with my usual?`;
 }
 
-function DrilldownBody({ info, day, byId, onDrill, onOpenDay }: {
+/** Exported for tests. */
+export function DrilldownBody({ info, day, byId, onDrill, onOpenDay }: {
     info: MetricInfo;
     day: string;
     byId: Map<string, MetricInfo> | undefined;
@@ -174,7 +176,8 @@ function DrilldownBody({ info, day, byId, onDrill, onOpenDay }: {
         <div className="space-y-7 pb-2 pt-4">
             {kind ? <ScoreSummary info={info} kind={kind} day={day} onDrill={onDrill} /> : <ValueSummary info={info} day={day} />}
             <MetricHistory info={info} day={day} onOpenDay={onOpenDay} />
-            <LinkedMetrics info={info} byId={byId} onDrill={onDrill} />
+            {/* Correlations reject the own ids. */}
+            {!isOwnScore(info.id) && <LinkedMetrics info={info} byId={byId} onDrill={onDrill} />}
         </div>
     );
 }
@@ -192,7 +195,10 @@ function ScoreSummary({ info, kind, day, onDrill }: {
 }) {
     const dayQ = useQuery(`day:${day}`, signal => dataApi.day(day, signal));
     const baseQ = useBaseline(info.id, day);
-    const block = dayQ.data?.scores[kind];
+    const own = isOwnScore(info.id) ? dayQ.data?.own_scores?.[kind] ?? null : null;
+    const block = own
+        ? { score: own.score, contributors: own.contributors.map(c => ({ key: c.key, label: c.label, value: c.score, id: null })) }
+        : isOwnScore(info.id) ? undefined : dayQ.data?.scores[kind];
     const b = baseQ.data?.metrics.find(m => m.id === info.id) ?? null;
     const score = block?.score ?? (b?.value ?? null);
     const contributors = [...(block?.contributors ?? [])].sort((x, y) => (x.value ?? 101) - (y.value ?? 101));
@@ -203,7 +209,15 @@ function ScoreSummary({ info, kind, day, onDrill }: {
                 {dayQ.pending ? (
                     <Skeleton className="h-[124px] w-[124px] shrink-0 rounded-full" />
                 ) : (
-                    <ScoreRingDelta kind={kind} value={score} baseline={b} size="md" />
+                    <ScoreRingDelta
+                        kind={kind}
+                        value={score}
+                        baseline={b}
+                        size="md"
+                        own={isOwnScore(info.id) || undefined}
+                        label={isOwnScore(info.id) ? ownCaption(kind) : undefined}
+                        note={own && ownNote(own)}
+                    />
                 )}
                 <div className="min-w-0 flex-1 space-y-2">
                     {baseQ.pending ? (

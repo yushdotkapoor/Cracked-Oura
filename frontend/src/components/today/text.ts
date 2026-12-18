@@ -2,6 +2,15 @@
 import { SCORE_LABEL, type ScoreKind } from '@/components/glow';
 import type { VsUsual } from '@/components/drilldown/describe';
 
+/** The caption under a ring showing our own score: "Sleep · own". */
+export const ownCaption = (kind: ScoreKind) => `${SCORE_LABEL[kind]} · own`;
+
+/** Under the Today rings when any of them is our own. */
+export const OWN_FOOTNOTE = "Rings marked “own” are computed by this app from your ring's data where Oura has no score. They are not Oura's scores and not on Oura's scale.";
+
+/** Under an own ring: why it has no score ("No night recorded", "Calibrating: 4 of 7 nights"), or that it is still settling. */
+export const ownNote = (own: { reason: string | null; calibrating: boolean }) => own.reason ?? (own.calibrating ? 'Calibrating' : null);
+
 function joinNames(names: string[]): string {
     if (names.length <= 1) return names[0] ?? '';
     return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
