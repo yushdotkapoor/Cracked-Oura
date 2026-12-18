@@ -101,18 +101,27 @@ final class UIAdoptStatusTests: XCTestCase {
                                    "[background] clocks: wall 1800000000000 ms, no monotonic clock"])
     }
 
-    /// PKG-7a (the ruling of 2026-12-18, option A, one button): a phone clock set forward after a relaunch reads as a ring
-    /// restart with no counter going back. The line's one button is "Read the ring again from the start": it notes the
-    /// ask (the next session's start re-reads from 0), asks the server afresh and re-anchors on its clean time, then
-    /// wakes. Re-anchor is refused, with the mark kept, while the phone's clock is over 5 min off the server's, when the
-    /// server has no clean time, and with no answer; the ask stands in every case. A second tap does nothing.
-    func testReadAgainReanchorsWhenTheServerAllowsAndAlwaysAsks() async throws {
-        let refused = "[pairing] status: the ring's clock was not re-checked (the phone's clock over 5 min off the server's, no reset time on the server, or a restart the ring's counter proved)"
-        for (label, serverNow, clean, answers, cleared, last) in [
-            ("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true, true, "[pairing] status: the ring's clock re-checked; the next sync measures it afresh"),
-            ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, true, false, refused),
-            ("no clean time", Self.now, nil, true, false, refused),
-            ("no answer", Self.now, Self.now - 86_400_000, false, false, "[pairing] status: the ring's clock was not re-checked: no answer from your server")] {
+    /// PKG-7a (#00ad2ed0, one line, one button): a phone clock set forward after a relaunch reads as a ring restart with no
+    /// counter going back. The line's one button, "Read the ring again from the start", re-checks the ring's clock first
+    /// (a fresh server answer, then re-anchor). With no answer, or with the phone's clock over 5 min off the server's, it
+    /// stops: no ask, no wake, nothing written, and the line under the restart says why (the button stays). Otherwise the
+    /// ask is recorded in the same commit, also when re-anchor cleared the mark (then no warning line is left) and when it
+    /// was refused for want of a clean time (the mark stays, without its button while the ask waits); then one wake. The
+    /// rebase waits for the next session's start. A second tap does nothing.
+    func testReadAgainReChecksTheClockFirstAndAsksOnlyWhenAllowed() async throws {
+        let restart = "The ring restarted, or its clock jumped, on \(StatusModel.phoneTime(Self.now - 3_600_000)). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
+        let asked = "[pairing] status: the owner asked to read the ring again from the start; the next sync does it"
+        for (label, serverNow, clean, answers, cleared, logs, refusal) in [
+            ("in step", Self.now + 60_000, Optional(Self.now - 86_400_000), true, true,
+             ["[pairing] status: the ring's clock re-checked; the next sync measures it afresh", asked], String?.none),
+            ("no clean time", Self.now, nil, true, false,
+             ["[pairing] status: the ring's clock was not re-checked (no reset time on the server, no monotonic clock, or a re-read under way)", asked], nil),
+            ("phone 6 min off", Self.now + 360_000, Self.now - 86_400_000, true, false,
+             ["[pairing] status: the ring's clock was not re-checked: the phone's clock is over 5 min off your server's; nothing asked"],
+             "Not read again: this phone's clock is more than 5 minutes off your server's. Set it right first (Settings, General, Date & Time, Set Automatically), then try again."),
+            ("no answer", Self.now, Self.now - 86_400_000, false, false,
+             ["[pairing] status: the ring's clock was not re-checked: no answer from your server; nothing asked"],
+             "Not read again: your server did not answer, so the ring's clock could not be re-checked. Try again when your server can be reached.")] {
             let root = NSTemporaryDirectory() + "ouraring-readagain-" + UUID().uuidString.lowercased()
             defer { try? FileManager.default.removeItem(atPath: root) }
             let files = try DarwinFileStore(root: root + "/Ring")
@@ -136,21 +145,27 @@ final class UIAdoptStatusTests: XCTestCase {
             let m = StatusModel(state: store, files: files, clock: SteppedClock(Self.now), log: log,
                                 server: { answers ? .status(ServerStatus(role: "live", serverTimeMs: serverNow, rings: [ring], backupLastOkMs: nil)) : .unreachable },
                                 wake: { woken.value += 1 })
-            let buttons = m.lines.compactMap(\.action).filter { $0 != .syncNow }
-            XCTAssertEqual(buttons, [.readAgain(serial)], "\(label): one button")
+            XCTAssertEqual(m.lines.filter { $0.text.contains("restarted") || $0.action == .readAgain(serial) }, [StatusLine(.warning, restart, .readAgain(serial))], "\(label): one line, one button")
             let before = try XCTUnwrap(try store.read().rings[serial])
             await m.readAgain(serial: serial)
             let after = try XCTUnwrap(try store.read().rings[serial])
+            XCTAssertEqual(log.lines.filter { $0.hasPrefix("[pairing]") }, logs, label)
+            if let refusal {
+                XCTAssertEqual(after, before, "\(label): nothing recorded")
+                XCTAssertEqual(woken.value, 0, label)
+                let shown = m.lines.filter { $0.text == restart || $0.text == refusal }
+                XCTAssertEqual(shown, [StatusLine(.warning, restart, .readAgain(serial)), StatusLine(.info, refusal)], label)
+                continue
+            }
             XCTAssertEqual(after.readAgainAskedMs, Self.now, "\(label): the ask stands")
             XCTAssertEqual(after.cursorMs, before.cursorMs, "\(label): the rebase waits for the next session")
             XCTAssertEqual(after.marker, before.marker, label)
             XCTAssertFalse(after.replaying, label)
             XCTAssertEqual(after.restartSeenMs == nil, cleared, label)
             XCTAssertEqual(after.clockEpoch == nil, cleared, label)
-            XCTAssertFalse(m.lines.contains { $0.action == .readAgain(serial) }, label)
             XCTAssertEqual(woken.value, 1, label)
-            XCTAssertEqual(log.lines.filter { $0.hasPrefix("[pairing]") },
-                           ["[pairing] status: the owner asked to read the ring again from the start; the next sync does it", last], label)
+            XCTAssertEqual(m.lines.filter { $0.text.contains("restarted") || $0.action == .readAgain(serial) }, cleared ? [] : [StatusLine(.warning, restart)], "\(label): no button while the ask waits")
+            XCTAssertTrue(m.lines.contains(StatusLine(.info, "The ring will be read again from the start at the next sync.")), label)
             if cleared {
                 XCTAssertEqual(after.cleanBeforeMs, Self.now - 86_400_000 - 600_000)
                 XCTAssertEqual(after.cleanFrame?.wallMs, Self.now)

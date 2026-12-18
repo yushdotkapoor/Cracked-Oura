@@ -6,10 +6,10 @@
 // - "No new ring data since …" when `last_new_data_ms` is over 36 hours old, "No ring data yet." while 0;
 // - "The ring may hold data this app cannot read." when `unreachable_suspected` is set and no batch of that
 //   ring waits in the outbox, or `last_evidence_ms` is 24 hours old or more (X G-1);
-// - PKG-7: a ring restart seen (`restart_seen_ms`), and an entry with no clean time; PKG-7a: with no counter going
-//   back (`counter_back` false) the line says "Some records may not have been read since …" and carries its one
-//   button, "Read the ring again from the start" (asked to confirm; re-anchors when the server allows, and the
-//   next session's start re-reads from 0);
+// - PKG-7: a ring restart seen (`restart_seen_ms`): one line, and with no counter going back (`counter_back` false)
+//   its one button, "Read the ring again from the start" (asked to confirm; re-checks the ring's clock with the
+//   server, then the next session's start re-reads from 0), with the tap's refusal while it stands; and an entry
+//   with no clean time;
 // - registration pending (a1 G1-2's text) and verification pending (A28 minor 9's text);
 // - "Pairing unfinished: reconnect test." while an open wizard has its key acknowledged and has not passed R12;
 // - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
@@ -136,15 +136,13 @@ public enum StatusLines {
     /// PKG-7: an entry with no clean time.
     static let noCleanTimeText = "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server."
 
-    /// PKG-7: `restart_seen_ms` set; `date` is that time for the owner. A counter that went back re-reads by itself (E2).
+    /// PKG-7: `restart_seen_ms` set; `date` is that time for the owner. No count: the phone cannot know one.
     static func restartText(_ date: String) -> String {
-        "The ring restarted, or its clock jumped, on \(date). Records it made since may not all be readable yet, and a controlled reset is unavailable."
+        "The ring restarted, or its clock jumped, on \(date). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
     }
-
-    /// PKG-7a: no counter going back, so nothing re-reads by itself; no count, the phone cannot know one.
-    static func notReadText(_ date: String) -> String {
-        "The ring restarted, or its clock jumped, on \(date), and a controlled reset is unavailable. Some records may not have been read since \(date)."
-    }
+    /// PKG-7a: why the owner's last "Read the ring again from the start" recorded nothing (the re-check refused).
+    static let readAgainNoAnswerText = "Not read again: your server did not answer, so the ring's clock could not be re-checked. Try again when your server can be reached."
+    static let readAgainClockOffText = "Not read again: this phone's clock is more than 5 minutes off your server's. Set it right first (Settings, General, Date & Time, Set Automatically), then try again."
     static let readAgainAskedText = "The ring will be read again from the start at the next sync."
     static let readAgainConfirmText = "This reads every record on the ring again, from the start. It takes longer than a normal sync. Nothing is lost: your server discards the records it already has. A sync running now finishes first; the next one reads from the start."
 
@@ -173,7 +171,7 @@ public enum StatusLines {
     /// The screen's lines for `state`, `rejected` files in `Outbox/rejected/`, the server's last report and
     /// the facts in memory, at phone time `nowMs`. `time` writes a phone time for the owner.
     public static func lines(state: AppState, rejected: Int, server: ServerReport?, extras: StatusExtras = StatusExtras(),
-                             nowMs: UInt64, time: (UInt64) -> String) -> [StatusLine] {
+                             nowMs: UInt64, time: (UInt64) -> String, refusals: [String: String] = [:]) -> [StatusLine] {
         var lines: [StatusLine] = []
         if let latch = state.syncLatch {
             let recovery = latch.reason == DrainEngine.noKeyReason ? noKeyRecoveryText : ""
@@ -222,9 +220,9 @@ public enum StatusLines {
                 lines.append(StatusLine(.warning, "The ring may hold data this app cannot read."))
             }
             if let seen = ring.restartSeenMs {
-                lines.append(ring.restart?.counterBack == false
-                    ? StatusLine(.warning, notReadText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil)
-                    : StatusLine(.warning, restartText(time(seen))))
+                // One line, one button (#00ad2ed0); with the counter gone back E2 re-reads by itself: no button.
+                lines.append(StatusLine(.warning, restartText(time(seen)), DrainEngine.readAgainOffered(ring) ? .readAgain(serial) : nil))
+                if let refused = refusals[serial] { lines.append(StatusLine(.info, refused)) }
             }
             if ring.readAgainAskedMs != nil { lines.append(StatusLine(.info, readAgainAskedText)) }
             if ring.cleanBeforeMs == nil { lines.append(StatusLine(.info, noCleanTimeText)) }
@@ -294,6 +292,8 @@ public final class StatusModel: @unchecked Sendable {
     private var report: ServerReport?
     /// The phone's clocks as the last status answer arrived: re-anchor's frame (in memory only, as every reading).
     private var answeredAt: (wallMs: UInt64, mono: MonoReading?)?
+    /// PKG-7a: per ring, why the owner's last read-again tap recorded nothing; in memory until a tap records the ask.
+    private var refusals: [String: String] = [:]
 
     /// `server` asks `GET status` with the credentials in force; `extras` reads the facts held in memory each
     /// time the lines are drawn; `wake` (AppServices.wake) re-arms the background and kicks the uploader
@@ -317,7 +317,7 @@ public final class StatusModel: @unchecked Sendable {
         guard let now = try? state.read() else { return [StatusLine(.warning, "The app's state cannot be read now. Unlock the phone and try again.")] }
         let rejected = ((try? files.list(state.rejectedDirectory)) ?? []).filter { $0.hasSuffix(".orb") }.count
         return StatusLines.lines(state: now, rejected: rejected, server: lock.withLock { report }, extras: extras(),
-                                 nowMs: clock.nowMs(), time: time)
+                                 nowMs: clock.nowMs(), time: time, refusals: lock.withLock { refusals })
     }
 
     /// Asks the server again. A status answer gives each ring entry its cutover (amendment 29 §6.2) and, when
@@ -338,46 +338,47 @@ public final class StatusModel: @unchecked Sendable {
     }
 
     /// PKG-7a, the owner's one way out of a restart mark no counter going back proved (a phone clock set forward after a
-    /// relaunch looks like a ring restart, and records below the cursor stay unread). Notes the ask first
-    /// (`DrainEngine.askReadAgain`: the next session's start re-reads from 0, never a running session); then asks the
-    /// server afresh and re-anchors on its clean time when that answer allows it (`DrainEngine.reanchor`: refused while
-    /// the phone's clock is over 5 min off the server's, with no clean time, or when the ring's counter proved the
-    /// restart), which clears the mark; then wakes the background. Logs each outcome. Nothing when it is not offered.
+    /// relaunch looks like a ring restart, and records below the cursor stay unread), after the owner confirmed. First the
+    /// re-check of the ring's clock: a fresh server answer, then `DrainEngine.reanchor` (which clears the mark when it
+    /// runs). With no answer, or with the phone's clock over 5 min off the server's, it stops: nothing is recorded, and
+    /// the line says why. Otherwise (re-anchored, or refused for another reason: no clean time on the server, no
+    /// monotonic clock) the ask is recorded in the same commit (`DrainEngine.askReadAgain` on the entry before the
+    /// re-anchor, so the ask does not depend on the mark): the next session's start re-reads from 0, never a running
+    /// session. Then the background is woken. Batches take their dating from the session's own clock record, never from
+    /// the chain re-anchor drops, so re-anchoring before the re-read dates nothing differently. Logs each outcome.
     public func readAgain(serial: String) async {
+        guard let ring = try? state.read().rings[serial], DrainEngine.readAgainOffered(ring) else { return }
+        await refresh()
+        let (answer, at) = lock.withLock { (report, answeredAt) }
+        guard case .status(let status)? = answer, let at, let info = status.rings.first(where: { $0.serial == serial }) else {
+            log.note("pairing", "status: the ring's clock was not re-checked: no answer from your server; nothing asked")
+            lock.withLock { refusals[serial] = StatusLines.readAgainNoAnswerText }
+            return
+        }
+        if let serverNow = info.serverNowMs, (at.wallMs > serverNow ? at.wallMs - serverNow : serverNow - at.wallMs) > DrainEngine.maxSkewMs {
+            log.note("pairing", "status: the ring's clock was not re-checked: the phone's clock is over 5 min off your server's; nothing asked")
+            lock.withLock { refusals[serial] = StatusLines.readAgainClockOffText }
+            return
+        }
+        var asked = false, done = false
         do {
-            var asked = false
             try state.update { s in
-                guard var ring = s.rings[serial], DrainEngine.askReadAgain(&ring, nowMs: clock.nowMs()) else { return }
+                guard var ring = s.rings[serial], DrainEngine.askReadAgain(&ring, nowMs: at.wallMs) else { return }
+                done = DrainEngine.reanchor(&ring, serverValueMs: info.cleanBeforeMs, serverNowMs: info.serverNowMs,
+                                            phoneNowMs: at.wallMs, mono: at.mono)
                 s.rings[serial] = ring
                 asked = true
             }
-            guard asked else { return }
         } catch {
             log.note("pairing", "status: the owner's readAgain could not be saved")
             return
         }
-        log.note("pairing", "status: the owner asked to read the ring again from the start; the next sync does it")
-        defer { wake() }
-        await refresh()
-        let (answer, at) = lock.withLock { (report, answeredAt) }
-        guard case .status(let status)? = answer, let at, let info = status.rings.first(where: { $0.serial == serial }) else {
-            log.note("pairing", "status: the ring's clock was not re-checked: no answer from your server")
-            return
-        }
-        var done = false
-        do {
-            try state.update { s in
-                guard var ring = s.rings[serial] else { return }
-                done = DrainEngine.reanchor(&ring, serverValueMs: info.cleanBeforeMs, serverNowMs: info.serverNowMs,
-                                            phoneNowMs: at.wallMs, mono: at.mono)
-                s.rings[serial] = ring
-            }
-        } catch {
-            log.note("pairing", "status: the ring's clock re-check could not be saved")
-            return
-        }
+        guard asked else { return }
+        lock.withLock { refusals[serial] = nil }
         log.note("pairing", done ? "status: the ring's clock re-checked; the next sync measures it afresh"
-            : "status: the ring's clock was not re-checked (the phone's clock over 5 min off the server's, no reset time on the server, or a restart the ring's counter proved)")
+            : "status: the ring's clock was not re-checked (no reset time on the server, no monotonic clock, or a re-read under way)")
+        log.note("pairing", "status: the owner asked to read the ring again from the start; the next sync does it")
+        wake()
     }
 
     /// The owner's tap; a button no longer on the screen (a stale tap) does nothing.

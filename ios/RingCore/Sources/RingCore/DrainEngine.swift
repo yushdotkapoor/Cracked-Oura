@@ -146,8 +146,8 @@ public final class DrainEngine: @unchecked Sendable {
 
     /// z7e (H6): the first of CR4's terms that fails, in the order the App's stop texts are chosen (PKG-7a section 8).
     public enum ResetTerm: String, Equatable, Sendable {
-        /// The re-read from 0 did not complete: `replaying` kept (a cut session, the app left, the cap), or the re-read
-        /// that completed is not this attempt's.
+        /// The re-read from 0 did not complete: `replaying` kept (a cut session, the app left, the cap), an owner's ask to
+        /// read again not started yet (`read_again_asked_ms`), or the re-read that completed is not this attempt's.
         case reReadIncomplete
         /// z7f (J1): no token for this read, or the judgement came more than `resetFreshMs` after the FINAL that
         /// completed it: a session other than the page's completed the read, another session started since, the read was
@@ -174,7 +174,8 @@ public final class DrainEngine: @unchecked Sendable {
 
     static func resetRefusal(ring: RingState, end: SessionEnd, sessionStartMs: UInt64, sessionStartMono: MonoReading? = nil,
                              read: ResetRead, serial: String, token: ResetReadToken?, nowMono: MonoReading?) -> ResetTerm? {
-        guard !ring.replaying, ring.resetReadDone == read.id else { return .reReadIncomplete }
+        // PKG-7a (#00ad2ed0): an owner's ask to read again, pending until its session starts, refuses as `replaying` does.
+        guard !ring.replaying, ring.readAgainAskedMs == nil, ring.resetReadDone == read.id else { return .reReadIncomplete }
         guard let t = token, t.id == ring.resetReadDone, t.serial == serial, let n = nowMono,
               let fresh = n.elapsedMs(since: t.mono), fresh <= Self.resetFreshMs else { return .judgedLate }
         // The FINAL that clears `replaying` is never a pass limit's or a yield's, so this is `stoppedShort`.
@@ -317,7 +318,7 @@ public final class DrainEngine: @unchecked Sendable {
 
     /// The owner's tap: notes the ask, and nothing else; the next session's start runs E2's re-read
     /// (`takeReadAgain`), so a session running now is never changed in its middle. False, with nothing changed, when
-    /// it is not offered.
+    /// it is not offered. Once noted the ask stands on its own: a re-anchor in the same tap clears the mark, not it.
     @discardableResult
     public static func askReadAgain(_ ring: inout RingState, nowMs: UInt64) -> Bool {
         guard readAgainOffered(ring) else { return false }

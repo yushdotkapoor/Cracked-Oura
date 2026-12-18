@@ -74,7 +74,7 @@ final class UIStatusTests: XCTestCase {
     func testTheRestartAndNoCleanTimeLines() {
         var s = state()
         s.rings[serial]?.restartSeenMs = Self.now - 5
-        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Records it made since may not all be readable yet, and a controlled reset is unavailable."))
+        XCTAssertEqual(added(s, server: live()), StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(Self.now - 5). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."))
         let none = StatusLine(.info, "This phone has no reset time for the ring; a controlled reset is unavailable until it gets one from your server.")
         XCTAssertFalse(lines(s).contains(none))
         s.rings[serial]?.restartSeenMs = nil
@@ -83,13 +83,13 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(warnings(s, server: live()), [])
     }
 
-    /// PKG-7a (the ruling of 2026-12-18, option A): with a restart marked and no counter going back, "Some records may not
-    /// have been read since …" (no count: the phone cannot know one) with "Read the ring again from the start", which asks
-    /// first. Not with the counter gone back, nor with no restart (a frozen reference included); without its button
-    /// while an ask waits, with a line that says so.
+    /// PKG-7a (#00ad2ed0): a restart marked shows one line; with no counter going back it carries the one button, "Read
+    /// the ring again from the start", which asks first. The same line without a button with the counter gone back
+    /// (E2 re-reads by itself) and while an ask waits (with a line that says so); no line with no restart (a frozen
+    /// reference included).
     func testTheReadAgainLineAndItsOffer() {
         let seen = Self.now - 5
-        let notRead = "The ring restarted, or its clock jumped, on t\(seen), and a controlled reset is unavailable. Some records may not have been read since t\(seen)."
+        let notRead = "The ring restarted, or its clock jumped, on t\(seen). Some records may not have been read since. If this phone's clock was changed, set it right first (Settings, General, Date & Time, Set Automatically)."
         var s = state()
         s.rings[serial]?.restartSeenMs = seen
         s.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
@@ -104,7 +104,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertFalse(lines(s).contains { $0.text.hasPrefix("The ring will be read again") })
         var back = s
         back.rings[serial]?.restart?.counterBack = true
-        XCTAssertEqual(warnings(back), [StatusLine(.warning, "The ring restarted, or its clock jumped, on t\(seen). Records it made since may not all be readable yet, and a controlled reset is unavailable.")], "counter back: no button")
+        XCTAssertEqual(warnings(back), [StatusLine(.warning, notRead)], "counter back: the same one line, no button")
         var frozen = state()
         frozen.rings[serial]?.frozenSinceMs = seen
         frozen.rings[serial]?.restart = RestartNote(oldTopMs: 9, crossoverDone: true, counterBack: false)
