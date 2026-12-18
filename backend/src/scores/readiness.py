@@ -34,7 +34,8 @@ def hrv_balance(day: date, nights: dict) -> Optional[float]:
 
 def deviation(day: date, nights: dict) -> Optional[float]:
     """Skin temperature vs usual: the plateau minus the median of the previous 28 days' plateaus of the era (>= 7),
-    as raw_metrics' body.skin_temp_deviation; without a plateau, Oura's own deviation (Oura era, 5.2)."""
+    as raw_metrics' body.skin_temp_deviation; without one (no plateau tonight, or fewer than 7 earlier), Oura's own
+    deviation (Oura era, 5.2; the ring era stores none)."""
     n = nights.get(day)
     if n is None:
         return None
@@ -42,7 +43,6 @@ def deviation(day: date, nights: dict) -> Optional[float]:
         before = lookback(nights, day, c.TEMP_DEVIATION_DAYS, 1, "skin_plateau", n["era"])
         if len(before) >= c.TEMP_DEVIATION_MIN:
             return n["skin_plateau"] - median(before)
-        return None
     return n.get("temperature_deviation")
 
 

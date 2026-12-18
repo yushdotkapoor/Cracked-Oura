@@ -240,6 +240,18 @@ def test_body_temperature_falls_back_to_ouras_deviation():
     assert readiness.body_temperature(D, n) is None
 
 
+def test_a_plateau_without_7_earlier_falls_back_to_ouras_deviation():
+    """Review c823757e B2 (5.2): tonight's plateau, 3 earlier plateaus, Oura's deviation 0.3 -> 0.3, not None."""
+    n = nights_with(plateaus(3, 34.5), era="oura")
+    n[day(0)]["temperature_deviation"] = 0.3
+    assert readiness.deviation(D, n) == 0.3
+    ring = nights_with(plateaus(3, 34.5))                    # the ring era stores no deviation of Oura's
+    assert readiness.deviation(D, ring) is None
+    n7 = nights_with(plateaus(7, 34.5), era="oura")
+    n7[day(0)]["temperature_deviation"] = 0.3
+    assert readiness.deviation(D, n7) == pytest.approx(0.5)  # 7 earlier: the plateau's own deviation wins
+
+
 def test_readiness_needs_resting_hr_and_hrv_balance():
     tonight_tst = balance({b: 6.5 * H for b in range(10)})
     n = nights_with(rhr_history(), {0: {"lowest_hr": 50}}, hrv_nights_layers(), tonight_tst)
