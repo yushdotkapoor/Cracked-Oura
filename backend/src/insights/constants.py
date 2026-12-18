@@ -69,7 +69,7 @@ MIN_SCALE = {
     "sleep.score": 2.0,
     "readiness.score": 2.0,
     "activity.score": 2.0,
-    "own.sleep_score": 2.0,
+    "own.sleep_score": 5.0,  # often 100-100: one part slightly off is not "well below"
     "own.readiness_score": 2.0,
     "own.activity_score": 2.0,
     "night.average_hrv": 2.0,  # ms
