@@ -71,10 +71,11 @@ def test_concurrent_writers_and_the_cli_lose_nothing(tmp_path):
 
 
 PADDER = """
-import sys
+import sys, time
 from backend.src.config import config_manager
 n = 0
-while True:  # until killed; the length changes with every write
+stop = time.monotonic() + 60  # killed by the test long before; bounded in case pytest itself is killed
+while time.monotonic() < stop:  # the length changes with every write
     n += 1
     config_manager.set_fields(n=n, pad="x" * (n % 7 * 20000))
 """

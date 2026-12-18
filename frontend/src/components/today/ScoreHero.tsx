@@ -44,10 +44,11 @@ export function ScoreHero({ detail, baselines, ownBaselines, baselinesPending, o
     const anyOwn = items.some(i => i.own);
     const resilience = detail?.resilience ?? null;
     const noScores = items.every(i => i.score == null);
+    const named = items.map(i => ({ ...i, own: !!i.own }));
     const sentence = !noScores
-        ? heroSentence(items)
+        ? heroSentence(named)
         : (measuredSentence(MEASURED.map(m => ({ name: m.name, where: vsUsual(baselines?.find(b => b.id === m.id)) })))
-            ?? heroSentence(items));
+            ?? heroSentence(named));
 
     return (
         <GlassCard glow="readiness" className="flex h-full flex-col p-4 sm:p-6">

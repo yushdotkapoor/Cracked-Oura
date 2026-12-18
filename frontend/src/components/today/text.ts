@@ -16,11 +16,14 @@ function joinNames(names: string[]): string {
     return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 
-/** "Sleep and readiness are above your usual; activity is in its usual range." */
-export function heroSentence(items: { kind: ScoreKind; score: number | null; where: VsUsual }[]): string {
+/**
+ * "Sleep and readiness are above your usual; activity is in its usual range." An item with `own` set is our own
+ * score and is named so: "Own sleep is above your usual; …".
+ */
+export function heroSentence(items: { kind: ScoreKind; score: number | null; where: VsUsual; own?: boolean }[]): string {
     const scored = items.filter(i => i.score != null);
     if (!scored.length) return 'No scores for this day yet. They appear after your ring syncs.';
-    return usualSentence(scored.map(i => ({ name: SCORE_LABEL[i.kind].toLowerCase(), where: i.where })));
+    return usualSentence(scored.map(i => ({ name: `${i.own ? 'own ' : ''}${SCORE_LABEL[i.kind].toLowerCase()}`, where: i.where })));
 }
 
 /**
