@@ -23,6 +23,9 @@ Contract 1, for the app's decoder:
 - Every item with value_kind "time_of_day" carries hours after local midnight, in [0, 24), and its display
   is format_clock(value). The catalogue's night.bedtime is hours after 18:00: it is converted here (_item),
   and any later endpoint must convert it too.
+- A verdict score that is our own (own_scores.py, only once the owner shows it, only where Oura's is missing) has
+  id "own.<kind>_score", the label "Sleep (own)" or "Readiness (own)", its own usual range, and two more keys:
+  "source": "own" and "note", why it is missing or that it is calibrating (else null). Oura's scores have neither key.
 - An answer is at most MAX_ANSWER_BYTES. Imported text (tag and workout names, and the sentences insights builds
   from them) is cut to MAX_LABEL or MAX_SENTENCE, ending in "…". If the answer is still over, a section of
   TEXT_SECTIONS is sent as {"kind", "fallback"} only, which the app shows as that one line of text.
@@ -391,10 +394,21 @@ def _hours_after_midnight(local: Optional[str]) -> Optional[float]:
     return round(t.hour + t.minute / 60, 4)
 
 
+def _own(detail: dict) -> Dict[str, dict]:
+    """The own scores (own_scores.block) that stand in where Oura's score is missing: only shown components of a
+    ring-era day, so with the show switch off there are none and the verdict is unchanged."""
+    block = detail.get("own_scores") or {}
+    return {kind: block[kind] for kind, _, _ in SCORES
+            if detail["scores"][kind]["score"] is None and block.get(kind)}
+
+
 def _verdict(detail: dict, base: Dict[str, dict]) -> dict:
-    scores = []
+    scores, own = [], _own(detail)
     for kind, mid, label in SCORES:
         score = detail["scores"][kind]["score"]
+        o = own.get(kind)
+        if o:  # Oura's score always wins; ours fills only its gap, marked by its label, `source` and `note`
+            mid, label, score = o["id"], f"{label} (own)", o["score"]
         b = base.get(mid)
         scores.append({
             "kind": kind, "id": mid, "label": label, "value": score,
@@ -402,9 +416,13 @@ def _verdict(detail: dict, base: Dict[str, dict]) -> dict:
             "baseline": b and b["baseline"], "low": b and b["low"], "high": b and b["high"],
             "vs_usual": vs_usual({**b, "value": score} if b else None), "good": b and b["good"],
             "value_kind": "number",
+            **({"source": "own", "note": o["reason"] or ("Calibrating" if o["calibrating"] else None)} if o else {}),
         })
     items = [{"kind": s["kind"], "score": s["value"], "where": s["vs_usual"]} for s in scores]
-    if any(s["value"] is not None for s in scores):
+    if own and any(s["value"] is not None for s in scores):  # heroSentence, with "sleep (own)" for ours
+        sentence = _usual_sentence([{"name": s["label"].lower(), "where": s["vs_usual"]}
+                                    for s in scores if s["value"] is not None])
+    elif any(s["value"] is not None for s in scores):
         sentence = hero_sentence(items)
     else:
         sentence = measured_sentence([{"name": name, "where": vs_usual(base.get(mid))} for mid, name in MEASURED]) \
@@ -598,6 +616,9 @@ def today(day: str, ring: Optional[dict]) -> dict:
     ids = sorted({mid for _, mid, _ in SCORES} | {mid for mid, _ in MEASURED} | set(TODAY_TILES)
                  | set(TILE_FALLBACK.values()))
     base = {b["id"]: b for b in insights.baselines(d.isoformat(), ids)["metrics"]}
+    own_ids = sorted(o["id"] for o in _own(detail).values())
+    if own_ids:  # the own scores' usual range is their own history, never Oura's (design 6.1: the third caller)
+        base.update({b["id"]: b for b in insights.baselines(d.isoformat(), own_ids, allow_own=True)["metrics"]})
     rng = data_api.metrics_overview()["data_range"]  # None when the only rows are workouts, resilience or sessions
     last_day = rng["last"] if rng else detail["day"]
     sections = [_verdict(detail, base), _night(detail), _tiles(detail, base, d), _alerts(d), _week(d),

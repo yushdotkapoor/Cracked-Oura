@@ -91,8 +91,13 @@ extension Tiles.Tile {
 }
 
 extension Verdict {
-    /// A day without Oura's scores has only the sentence.
-    var shownScores: [Score] { scores.filter { $0.value != nil } }
+    /// A day without Oura's scores has only the sentence, and our own scores where shown: a missing one with its note.
+    var shownScores: [Score] { scores.filter { $0.value != nil || $0.note != nil } }
+}
+
+extension Verdict.Score {
+    /// The line under a score: where it lies against its usual range, then an own score's note.
+    var caption: String { [value == nil ? nil : vsUsual.phrase, note].compactMap { $0 }.joined(separator: " · ") }
 }
 
 extension TodaySection {

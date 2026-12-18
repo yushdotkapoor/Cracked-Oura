@@ -176,6 +176,8 @@ public struct Verdict: Decodable, Equatable, Sendable {
         public let high: Double?
         public let vsUsual: VsUsual
         public let good: Bool?
+        /// Only on our own score in Oura's place (its label says "(own)"): why it is missing, or that it is calibrating.
+        public let note: String?
     }
 
     public struct Resilience: Decodable, Equatable, Sendable {

@@ -71,10 +71,32 @@ final class TodayDrawingTests: XCTestCase {
         XCTAssertEqual(bar.parts.map(\.duration), ["1h", "2h", "1h"])
     }
 
+    private func verdict(_ name: String) throws -> Verdict {
+        let page = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture(name)), name)
+        guard case .verdict(let verdict)? = page.sections.first?.content else { throw XCTSkip("\(name) has no verdict") }
+        return verdict
+    }
+
+    /// Our own scores where Oura has none (the show switch on): marked "(own)" by the server's label, under it the
+    /// vs-usual of their own usual range, and a missing or calibrating one's note. Oura's scores have no note.
+    func testOwnScoresShowTheirMarkAndNote() throws {
+        let full = try verdict("own_ring_only")
+        XCTAssertEqual(full.shownScores.map(\.label), ["Sleep (own)", "Readiness (own)"])
+        XCTAssertEqual(full.shownScores.map(\.caption), ["In your usual range", "A little above usual"])
+        let early = try verdict("own_calibrating")
+        XCTAssertEqual(early.shownScores.map(\.display), ["100", "–"])
+        XCTAssertEqual(early.shownScores.map(\.caption), ["No usual range yet", "Calibrating: 4 of 7 nights"])
+        XCTAssertEqual(try verdict("own_mixed").shownScores.map(\.caption), ["In your usual range", "No usual range yet · Calibrating"])
+        let oura = try verdict("export_only")
+        XCTAssertEqual(oura.shownScores.map(\.label), ["Sleep", "Readiness", "Activity"])
+        XCTAssertEqual(oura.shownScores.map(\.caption), oura.shownScores.map(\.vsUsual.phrase))
+        XCTAssertTrue(try verdict("ring_only").shownScores.isEmpty, "switch off: a ring day has only the sentence")
+    }
+
     /// Every captured page of the server: each section is drawn, or its fallback text is there.
     func testEverySectionOfTheServersPagesShowsSomething() throws {
         var drawn: Set<String> = []
-        for name in ["all_kinds", "export_only", "mixed", "null_alert", "ring_no_night", "ring_only"] {
+        for name in ["all_kinds", "export_only", "mixed", "null_alert", "own_calibrating", "own_mixed", "own_ring_only", "ring_no_night", "ring_only"] {
             let page = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture(name)), name)
             for section in page.sections {
                 XCTAssertTrue(section.drawn != nil || !section.fallback.isEmpty, "\(name): \(section.kind)")
@@ -86,7 +108,7 @@ final class TodayDrawingTests: XCTestCase {
                         XCTAssertEqual(tile.phrase == "No value for this day", tile.value == nil)
                     }
                 }
-                if case .verdict(let verdict)? = section.drawn { XCTAssertTrue(verdict.shownScores.allSatisfy { $0.value != nil }) }
+                if case .verdict(let verdict)? = section.drawn { XCTAssertTrue(verdict.shownScores.allSatisfy { $0.value != nil || $0.note != nil }) }
             }
         }
         XCTAssertEqual(drawn, Set(DashboardSectionsTests.known))
