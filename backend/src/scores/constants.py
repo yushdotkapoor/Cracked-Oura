@@ -6,7 +6,7 @@ second-hand. Oura's data never sets a constant here; it only checks them.
 
 from datetime import timedelta
 
-SCORE_VERSION = "own-1"
+SCORE_VERSION = "own-2"
 ERAS = ("oura", "ring")
 
 # --- Baselines ---
@@ -87,6 +87,7 @@ SLEEP_BALANCE_DAYS = 14                      # design choice
 SLEEP_BALANCE_MIN_NIGHTS = 10                # design choice
 SLEEP_NEED_S = 7 * 3600                      # 7 h, the lower end of 7-9 h [L-NSF15]
 SLEEP_BALANCE_KNOTS = ((3.5, 100), (7, 60), (14, 0))  # debt hours; design choices [L-VANDONGEN]
-READINESS_WEIGHTS = {"resting_heart_rate": 1, "hrv_balance": 1, "body_temperature": 1, "early_hrv": 1,
+# own-2: early_hrv 0, one night's HRV is noisy next to the smallest important change [L-PLEWS12], [L-BUCHHEIT14]
+READINESS_WEIGHTS = {"resting_heart_rate": 1, "hrv_balance": 1, "body_temperature": 1, "early_hrv": 0,
                      "sleep_balance": 1, "previous_night": 1}
 READINESS_REQUIRED = ("resting_heart_rate", "hrv_balance")

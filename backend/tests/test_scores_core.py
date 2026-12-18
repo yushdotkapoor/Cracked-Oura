@@ -326,5 +326,5 @@ def test_early_ln_rmssd_window():
 
 
 def test_the_package_interface():
-    assert scores.version() == "own-1"
+    assert scores.version() == "own-2"
     assert scores.features is night.features
