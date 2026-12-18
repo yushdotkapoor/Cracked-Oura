@@ -1408,7 +1408,8 @@ as synced when a sync that started in it ended well. Its last two lines are the 
 `REVERT` means the phone's monotonic clock stops while the phone sleeps: on most nights, the phone's two clocks
 drifted apart by more than 5 s plus 1 s for every 5,000 s between the two app opens around the night. A long gap
 between app opens is allowed for. `UNSURE` means only one night, or a few, drifted that far: most likely the phone
-restarted. It changes nothing, and it does not need the service.
+restarted. With one such night it says "likely a phone restart" when the app was launched in between, and "cause
+unknown" when not. It changes nothing, and it does not need the service.
 
 To delete one phone's log:
 

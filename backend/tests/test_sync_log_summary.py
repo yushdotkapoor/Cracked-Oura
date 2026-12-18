@@ -26,6 +26,7 @@ D = 1_765_000_000_000  # wall - monotonic at the first reading, in ms
 LAUNCH = "launch: app 1.0 (27), iOS 18.7.2, iPhone15,2"
 STARTED = "connected: session started"
 OK = "session ended: ok (caught up)"
+ENDPOINTS = '"DashboardClient.swift: endpoint": ["today", "night", "metric", "week", "metrics"]'
 
 # (category, sample text, kind, Swift file that writes it, its log.note literal, app test pinning it or None)
 PINS = [
@@ -95,14 +96,17 @@ PINS = [
      'log.note("background", "clocks: wall \\(clock.nowMs()) ms, no monotonic clock")',
      ("ios/App/Tests/UIAdoptTests.swift", '"[background] clocks: wall 1800000000000 ms, no monotonic clock"')),
     ("dashboard", "today: status 200, 24047 bytes", "dashboard", "ios/App/Sources/UI/DashboardClient.swift",
-     'log.note("dashboard", "today: status \\(response.status), \\(response.body.count) bytes")',
+     'log.note("dashboard", "\\(endpoint): status \\(response.status), \\(response.body.count) bytes")',
      ("ios/App/Tests/DashboardClientTests.swift", '"[dashboard] today: status 404, 19 bytes"')),
     ("dashboard", "today: no answer (timeout)", "dashboard", "ios/App/Sources/UI/DashboardClient.swift",
-     'log.note("dashboard", "today: no answer (\\(failure))")',
+     'log.note("dashboard", "\\(endpoint): no answer (\\(failure))")',
      ("ios/App/Tests/DashboardClientTests.swift", '"[dashboard] today: no answer (timeout)"')),
     ("dashboard", "today: the answer is larger than 524288 bytes", "dashboard",
      "ios/App/Sources/UI/DashboardClient.swift",
-     'log.note("dashboard", "today: the answer is larger than \\(Self.maxBytes) bytes")', None),
+     'log.note("dashboard", "\\(endpoint): the answer is larger than \\(Self.maxBytes) bytes")', None),
+    *[("dashboard", f"{endpoint}: status 200, 512 bytes", "dashboard", "ios/App/Sources/UI/DashboardClient.swift",
+       f'case .{endpoint}: return "{endpoint}"', ("ios/App/Tests/OSLogTests.swift", ENDPOINTS))
+      for endpoint in ("night", "metric", "week", "metrics")],
     ("dashboard", "access: a token came", "dashboard", "ios/App/Sources/UI/DashboardClient.swift",
      'log.note("dashboard", "access: a token came")',
      ("ios/App/Tests/DashboardAccessTests.swift", '"[dashboard] access: a token came"')),
@@ -213,7 +217,7 @@ def test_a_normal_night_and_a_night_without_background_sync():
     ((-15_000, -30_000), "Clock check: REVERT (night 2026-12-20: drift -15.0 s over 10.0 h, allowed 12.2 s; "
                          "2 of 2 pairs over)"),
     ((15_000, 0), "Clock check: UNSURE (one pair over the limit: 12-19 22:00 to 12-20 08:00, drift 15.0 s over "
-                  "10.0 h, allowed 12.2 s, likely a phone restart)"),
+                  "10.0 h, allowed 12.2 s, cause unknown)"),  # no launch between the two readings
     ((2_000, 2_000), "Clock check: PASS (2 pairs measured)"),
 ])
 def test_the_clock_verdict(drifts, verdict):
@@ -295,6 +299,8 @@ def test_a_clock_stopped_every_night_reverts_and_few_flags_among_many_are_unsure
     (clocks(at(20, 0, 0), D), False),
     (line(at(20, 3), "clocks: wall 1800000000000 ms, no monotonic clock"), False),
     (line(at(20, 3), "today: status 200, 24047 bytes"), False),
+    (line(at(20, 3), "night: status 200, 512 bytes"), False),  # the Sleep tab
+    (line(at(20, 3), "metric: no answer (timeout)"), False),   # a metric screen
     (line(at(20, 3), "access: a token came"), False),
     (line(at(20, 3), LAUNCH), True),  # iOS relaunches the app in the background
     (line(at(20, 3), "access: an old token could not be looked for or deleted"), True),
@@ -365,11 +371,15 @@ def test_syncs_too_often():
         return summary.too_soon(summary.parse(sorted(two_nights() + extra), NOW)[0])
 
     assert not hits([line(at(20, 4, 11), STARTED)]) and hits([line(at(20, 4, 10, 59), STARTED)])
-    # The app opened between clears it, a launch does not; an error after the ok clears it too.
+    # The app opened or launched between clears it (a relaunch arms at once); an error after the ok clears it too.
     no_mono = "clocks: wall 1800000000000 ms, no monotonic clock"
     assert not hits([line(at(20, 1, 30), no_mono), line(at(20, 2), STARTED)])
     assert not hits([line(at(20, 1, 30), "today: status 200, 24047 bytes"), line(at(20, 2), STARTED)])
-    assert hits([line(at(20, 1, 30), LAUNCH), line(at(20, 2), STARTED)])
+    assert not hits([line(at(20, 1, 30), LAUNCH), line(at(20, 2), STARTED)])
+    # The reviewer's relaunch probe: an ok at 00:40, a launch at 03:10, a session at 03:11.
+    base = [x for x in two_nights() if "session" not in x]
+    out = run(sorted(base + session(at(20, 0, 38)) + [line(at(20, 3, 10), LAUNCH)] + session(at(20, 3, 11))))
+    assert "too soon" not in row(out, "12-20") and "Syncs too often" not in "\n".join(out)
     assert not hits([line(at(20, 1, 30), "session ended: error (connect failed)"), line(at(20, 2), STARTED)])
 
 
@@ -561,3 +571,13 @@ def test_the_command_changes_no_mode_and_writes_nothing_to_stderr(tmp_path):
     default = _command(data, tz=ZN)
     assert default.stdout.splitlines()[3:] == done.stdout.splitlines()[3:]
     assert default.stdout.splitlines()[2].startswith("Locked hours: 00:00-07:00 server zone P")
+
+
+def test_the_boundaries_are_inclusive():
+    # An end line exactly SESSION_MAX_S after the start still closes the session.
+    base = [x for x in two_nights() if "session" not in x]
+    assert "sessions 1: 1 ok" in row(run(sorted(base + session(at(20, 1), after_s=3600))), "12-20")
+    # A line exactly 60 days back, or exactly 1 day ahead, is read.
+    edges = ["2026-10-29T00:00:00.000Z background refresh task: started",
+             "2026-12-29T00:00:00.000Z background refresh task: started"]
+    assert summary.parse(edges, NOW)[1:] == (0, 0) and len(summary.parse(edges, NOW)[0]) == 2

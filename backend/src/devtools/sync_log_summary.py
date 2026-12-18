@@ -67,9 +67,10 @@ _KINDS = [
     ("drain", r"latched: .*", "latched"),
     ("drain", r"session ended: (ok|error|latched|skipped)(?: \(.*\))?", "ended"),
     ("drain", r"session cancelled: .*, not saved", "session_cancelled"),
-    # Only a foreground load writes these (TodayScreen, DashboardModel, DashboardClient); not the launch's
+    # Only a foreground load writes these (DashboardClient.fetch for each endpoint, DashboardModel); not the launch's
     # "access: an old token ..." line, which a background launch writes too (AppScreens.launch).
-    ("dashboard", r"today: .*|access: (?:a token came|refused, status .*|no answer \(.*\))", "dashboard"),
+    ("dashboard", r"(?:today|night|metric|week|metrics): .*"
+                  r"|access: (?:a token came|refused, status .*|no answer \(.*\))", "dashboard"),
     ("upload", r".*no answer \((tls|closedWithoutResponse|timeout|network|cancelled|tooLarge)\b.*", "no_answer"),
 ]
 _COMPILED = [(c, re.compile(p), k) for c, p, k in _KINDS]
@@ -83,7 +84,8 @@ TROUBLE = [("failed", "connect failed"), ("failed_early", "failed early"), ("can
 
 Event = Tuple[datetime, str, Tuple[str, ...]]  # UTC time, kind, the matched groups
 Night = Tuple[date, datetime, datetime, bool]  # date, start, end, locked
-Pair = Tuple[date, str, float, float, float, bool]  # first locked night, times, drift s, span h, allowed s, flagged
+Pair = Tuple[date, str, float, float, float, bool, bool]  # first locked night, times, drift s, span h, allowed s,
+# flagged, a launch between
 
 
 def parse(lines: List[str], now: datetime) -> Tuple[List[Event], int, int]:
@@ -142,11 +144,12 @@ def loop_sign(events: List[Event]) -> Optional[datetime]:
 
 
 def too_soon(events: List[Event]) -> List[datetime]:
-    """Session starts less than 3 hours (less a minute) after a `session ended: ok`, the app not opened between."""
+    """Session starts less than 3 hours (less a minute) after a `session ended: ok`, the app neither opened nor
+    launched between (a relaunch arms a connect at once)."""
     hits = []
     ok_at: Optional[datetime] = None
     for t, kind, groups in events:
-        if kind in OPEN_KINDS:
+        if kind in OPEN_KINDS or kind == "launch":
             ok_at = None
         elif kind == "ended":
             ok_at = t if groups[0] == "ok" else None
@@ -224,10 +227,10 @@ def clock_pairs(events: List[Event], nights: List[Night], hm: Callable[[datetime
         span_s = (b[0] - a[0]).total_seconds()
         allowed = DRIFT_BASE_S + span_s / DRIFT_RATE
         flag = abs(drift) > allowed
-        restart = flag and any(a[0] < t < b[0] for t in launches)
+        restart = any(a[0] < t < b[0] for t in launches)
         out.append(f"  clocks {when}: drift {drift:.1f} s over {span_s / 3600:.1f} h (allowed {allowed:.1f} s)"
-                   + ("  FLAG" if flag else "") + (" restart?" if restart else ""))
-        pairs.append((spanned[0][0], when, drift, span_s / 3600, allowed, flag))
+                   + ("  FLAG" if flag else "") + (" restart?" if flag and restart else ""))
+        pairs.append((spanned[0][0], when, drift, span_s / 3600, allowed, flag, restart))
     return pairs
 
 
@@ -237,10 +240,11 @@ def clock_verdict(pairs: List[Pair]) -> str:
         return "Clock check: NO DATA (no locked night has a clocks: reading before and after it)"
     if not flagged:
         return f"Clock check: PASS ({len(pairs)} pair{'' if len(pairs) == 1 else 's'} measured)"
-    night, when, drift, span_h, allowed, _ = flagged[0]
+    night, when, drift, span_h, allowed, _, restart = flagged[0]
     numbers = f"drift {drift:.1f} s over {span_h:.1f} h, allowed {allowed:.1f} s"
     if len(flagged) == 1:
-        return f"Clock check: UNSURE (one pair over the limit: {when}, {numbers}, likely a phone restart)"
+        return (f"Clock check: UNSURE (one pair over the limit: {when}, {numbers}, "
+                + ("likely a phone restart)" if restart else "cause unknown)"))
     if 2 * len(flagged) >= len(pairs):
         return f"Clock check: REVERT (night {night:%Y-%m-%d}: {numbers}; {len(flagged)} of {len(pairs)} pairs over)"
     # A stopped clock shows on most nights; a few flagged pairs among many are restarts, but no PASS either.
