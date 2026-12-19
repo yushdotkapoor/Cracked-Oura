@@ -26,7 +26,7 @@
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
 
-import RingCore
+@testable import RingCore
 import XCTest
 
 final class CodecAllowlistTests: XCTestCase {
@@ -121,7 +121,8 @@ final class CodecAllowlistTests: XCTestCase {
         let bytes = (0 ... 255).map { UInt8($0) }
         func values(like command: Command) -> [Command] {
             switch command {
-            case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn:
+            case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
+                 .liveMotionStart, .liveOff, .liveHeartRateStart:
                 return [command]
             case .featureStatus: return bytes.map { .featureStatus(feature: $0) }
             case .capabilities: return bytes.map { .capabilities(page: $0) }
@@ -133,12 +134,12 @@ final class CodecAllowlistTests: XCTestCase {
             }
         }
         let one: [Command] = [.firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
-                              .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
+                              .liveMotionStart, .liveOff, .liveHeartRateStart, .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
                               .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0)]
         let every = one.flatMap(values(like:))
         let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
                       "2f022002", "2f020100", "2f020101", "120980ec366b0000000000", "1209ffffffffffffffffff",
-                      "2f0c410000000000000000000010", "2f0c4100ffffffffffffffff0010"]
+                      "2f0c410000000000000000000010", "2f0c4100ffffffffffffffff0010"] + Self.liveFrames
         let authenticate = "2f112d" + hexString(block)
         let install = "2410" + hexString(Self.key)
         let expected: [(SendContext, Set<String>)] = [
@@ -148,6 +149,32 @@ final class CodecAllowlistTests: XCTestCase {
         ]
         for (context, frames) in expected {
             XCTAssertEqual(Set(every.map { $0.encoded() }.filter { allowed($0, context) }.map(hexString)), frames)
+        }
+    }
+
+    /// LIVE-1: the only frames the live session added, in every context and with no condition.
+    static let liveFrames = ["060720000000010000", "060400000000", "2f03220203"]
+
+    /// LIVE-1: the table is the one before LIVE-1 plus exactly the three live frames. Every frame of every row of the
+    /// unconditional table is listed: the pre-LIVE-1 eleven and the three, nothing else.
+    func testLiveAddedExactlyThreeFrames() {
+        let before = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
+                      "2f022002", "2f020100", "2f020101"]
+        XCTAssertEqual(Allowlist.unconditional.map(hexString), before + Self.liveFrames)
+        for frame in Self.liveFrames {
+            XCTAssertTrue(allowed(hex(frame), Self.sync), frame)
+            XCTAssertTrue(allowed(hex(frame), Self.pairing()), frame)
+        }
+        XCTAssertEqual(Command.liveMotionStart.encoded(), hex("060720000000010000"))
+        XCTAssertEqual(Command.liveOff.encoded(), hex("060400000000"))
+        XCTAssertEqual(Command.liveHeartRateStart.encoded(), hex("2f03220203"))
+        // Near misses: another mask (ON_DEMAND 0x200, TWO_HERTZ 0x400, ACM with them), another duration, another
+        // delay, another mode, a shorter OFF; and nothing with tag 0x03 (RData).
+        for near in ["060700020000010000", "060700040000010000", "060720020000010000", "060720000000020000",
+                     "060720000000000000", "060720000000010001", "06072000000001000000", "0604000000", "0604010000",
+                     "2f03220202", "2f03220200", "2f03220303", "0301", "030100"] {
+            assertRefused(hex(near))
+            assertRefused(hex(near), Self.pairing())
         }
     }
 

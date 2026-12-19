@@ -1,0 +1,179 @@
+#if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
+// LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). Each runs a live
+// session only after a tap on Start, and stops it when the screen is left; OuraRingApp stops it when the app goes to the
+// background. Compiled only with Apple's SDK.
+
+import RingCore
+import SwiftUI
+
+struct LiveHeartRateView: View {
+    let model: LiveModel
+    @StateObject private var redraw: Redraw
+
+    init(model: LiveModel) {
+        self.model = model
+        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+    }
+
+    var body: some View {
+        let page = model.heartRate
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.l) {
+                GlowCard(tone: Theme.Palette.hr, hero: true) {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                        Image(systemName: "heart.fill")
+                            .font(.title)
+                            .foregroundStyle(Theme.Palette.hr)
+                            .scaleEffect(page.pulses % 2 == 0 ? 1 : 1.2)
+                            .animation(.easeOut(duration: 0.15), value: page.pulses)
+                            .accessibilityHidden(true)
+                        Text(verbatim: page.bpm.map { "\($0)" } ?? "–")
+                            .font(Theme.Typeface.valueLarge)
+                            .foregroundStyle(Theme.Palette.text)
+                        Text(verbatim: "bpm").font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
+                    }
+                    .accessibilityElement(children: .combine)
+                    if let message = page.message {
+                        Text(verbatim: message).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if page.running {
+                    Button("Stop") { model.stop() }.buttonStyle(.bordered)
+                } else {
+                    Button("Start") { Task { await model.start(.heartRate) } }.buttonStyle(.borderedProminent)
+                }
+                Text(verbatim: "Up to 5 minutes, while this screen is open. The ring sends one beat at a time; nothing is stored.")
+                    .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(Theme.Space.page)
+        }
+        .background(Theme.Palette.background)
+        .onDisappear { model.stop() }
+    }
+}
+
+struct MotionView: View {
+    let model: LiveModel
+    @StateObject private var redraw: Redraw
+    @State private var naming = false
+    @State private var name = ""
+    @State private var lit: String?
+
+    init(model: LiveModel) {
+        self.model = model
+        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+    }
+
+    var body: some View {
+        let page = model.motionPage
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.l) {
+                GlowCard(tone: Theme.Palette.accent) {
+                    SectionHeader("Live x, y, z")
+                    MotionTrace(trace: page.trace).frame(height: 140)
+                    HStack(spacing: Theme.Space.m) {
+                        ForEach(Array(MotionTrace.axes.enumerated()), id: \.offset) { _, axis in
+                            Label {
+                                Text(verbatim: axis.name)
+                            } icon: {
+                                Circle().fill(axis.color).frame(width: 8, height: 8)
+                            }
+                            .font(Theme.Typeface.caption)
+                            .foregroundStyle(Theme.Palette.textMuted)
+                        }
+                    }
+                }
+                if let message = page.message {
+                    Text(verbatim: message).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if page.running {
+                    Button("Stop") { model.stop() }.buttonStyle(.bordered)
+                } else {
+                    Button("Start") { Task { await model.start(.motion) } }.buttonStyle(.borderedProminent)
+                }
+                SectionHeader("Gestures")
+                GlowCard {
+                    ForEach(page.gestures, id: \.name) { row in
+                        HStack {
+                            Text(verbatim: row.name).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                            Spacer()
+                            if let confidence = row.lastConfidence {
+                                Text(verbatim: "\(Int((confidence * 100).rounded()))% match")
+                            } else if row.builtIn {
+                                Text(verbatim: "built-in")
+                            }
+                            if row.seen > 0 { Text(verbatim: "×\(row.seen)") }
+                        }
+                        .font(Theme.Typeface.caption)
+                        .foregroundStyle(Theme.Palette.textMuted)
+                        .padding(Theme.Space.xs)
+                        .background(lit == row.name ? Theme.Palette.accent.opacity(0.3) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                        .animation(.easeOut(duration: 0.3), value: lit)
+                        .contextMenu {
+                            if !row.builtIn { Button("Forget this gesture", role: .destructive) { model.forget(row.name) } }
+                        }
+                    }
+                }
+                if let teaching = page.teaching {
+                    TintedBanner(tint: Theme.Palette.accent, icon: "hand.raised") {
+                        Text(verbatim: teaching).foregroundStyle(Theme.Palette.text)
+                        Button("Cancel") { model.cancelTeaching() }
+                    }
+                } else {
+                    Button("Teach a gesture") {
+                        name = ""
+                        naming = true
+                    }
+                    .disabled(!page.running)
+                }
+                Text(verbatim: "Up to 2 minutes, while this screen is open. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
+                    .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(Theme.Space.page)
+        }
+        .background(Theme.Palette.background)
+        .onChange(of: page.flashes) { _, _ in
+            lit = model.motionPage.flash?.name
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                lit = nil
+            }
+        }
+        .alert("Name the gesture", isPresented: $naming) {
+            TextField("Name", text: $name)
+            Button("Teach") { model.teach(name) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(verbatim: "Then do it three times, holding still in between.")
+        }
+        .onDisappear { model.stop() }
+    }
+}
+
+/// The last two seconds of x, y and z, ±2 g.
+struct MotionTrace: View {
+    let trace: [Vec3]
+    static let axes: [(name: String, color: Color)] = [("x", Theme.Palette.accent), ("y", Theme.Palette.good), ("z", Theme.Palette.warn)]
+
+    var body: some View {
+        Canvas { context, size in
+            guard trace.count > 1 else { return }
+            for (index, axis) in Self.axes.enumerated() {
+                var path = Path()
+                for (i, value) in trace.enumerated() {
+                    let x = size.width * CGFloat(i) / CGFloat(LiveModel.traceLength - 1)
+                    let y = size.height / 2 * (1 - CGFloat(max(-2, min(2, value[index]))) / 2)
+                    if i == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                context.stroke(path, with: .color(axis.color), lineWidth: 1.5)
+            }
+        }
+        .accessibilityLabel(Text(verbatim: "Live motion trace"))
+    }
+}
+#endif

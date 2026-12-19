@@ -336,11 +336,11 @@ final class DrainAcceptTests: XCTestCase {
 
     func testLinkLossInEveryState() {
         let times = referenceTimes()
-        XCTAssertEqual(times.count, 8)
+        XCTAssertEqual(times.count, 9)   // LIVE-1: the restore after the authentication is the third
         var cuts: [(String, (DrainWorld) -> Void)] = []
-        for k in 1 ... 8 { cuts.append(("after write \(k)", { $0.ring.dropAfterWrite = k })) }
-        for k in 0 ..< 8 {
-            let at = k < 7 ? (times[k] + times[k + 1]) / 2 : times[k] + 10
+        for k in 1 ... 9 { cuts.append(("after write \(k)", { $0.ring.dropAfterWrite = k })) }
+        for k in 0 ..< 9 {
+            let at = k < 8 ? (times[k] + times[k + 1]) / 2 : times[k] + 10
             cuts.append(("at \(at) ms", { w in w.sim.clock.schedule(afterMs: at) { w.ring.dropLink() } }))
         }
         for (label, cut) in cuts {
@@ -370,17 +370,17 @@ final class DrainAcceptTests: XCTestCase {
 
         let w = DrainWorld()
         w.ring.add(5)
-        w.ring.stray = [0x0e, 0x02, 0xaa, 0xbb]   // after each of the 8 writes, before its answer
+        w.ring.stray = [0x0e, 0x02, 0xaa, 0xbb]   // after each of the 9 writes, before its answer
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(w.ring.writes, clean.ring.writes, "the same session")
-        XCTAssertEqual(w.ring.writes.count, 8)
+        XCTAssertEqual(w.ring.writes.count, 9)
         XCTAssertEqual(w.sealedRecords(), clean.sealedRecords())
         XCTAssertEqual(w.ringState, clean.ringState)
-        XCTAssertEqual(w.log.count(containing: "drain: 8 frames ignored"), 1)
+        XCTAssertEqual(w.log.count(containing: "drain: 9 frames ignored"), 1)
     }
 
     func testAWriteThatThrowsInEveryState() {
-        for k in 1 ... 8 {
+        for k in 1 ... 9 {
             let w = DrainWorld()
             w.ring.add(5)
             w.ring.failWrite = k

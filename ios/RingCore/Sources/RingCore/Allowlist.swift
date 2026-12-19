@@ -46,6 +46,10 @@ public enum Allowlist {
         [0x28, 0x01, 0x00],                      // flush
         [0x2f, 0x02, 0x20, 0x05], [0x2f, 0x02, 0x20, 0x02],   // read feature status: bundling, daytime HR
         [0x2f, 0x02, 0x01, 0x00], [0x2f, 0x02, 0x01, 0x01],   // read capabilities
+        // Live (LiveSession.swift), these three only: no other mask, duration or mode.
+        [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],   // accelerometer stream, 1 minute
+        [0x06, 0x04, 0x00, 0x00, 0x00, 0x00],                     // every real-time stream off
+        [0x2f, 0x03, 0x22, 0x02, 0x03],                           // daytime heart rate mode CONNECTED_LIVE
     ]
 
     private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
