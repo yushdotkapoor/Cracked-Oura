@@ -7,8 +7,8 @@
 
 This fork of [EIrno/Cracked-Oura](https://github.com/EIrno/Cracked-Oura) is three parts:
 
-- **A server you run yourself** (an always-on Linux machine): FastAPI and SQLite, as a systemd user service on
-  `127.0.0.1`, reached from outside only through nginx with client certificates you issue.
+- **A server you run yourself** (an always-on Linux machine): FastAPI and SQLite, as a sandboxed systemd service
+  on `127.0.0.1`, reached from outside only through nginx with client certificates you issue.
 - **Ring Sync, an iPhone app** that reads your Oura Ring 5 over Bluetooth with your own key, uploads its records
   to your server, and shows Today, Sleep, Trends and every metric, built on the server.
 - **Oura export import:** your history from Oura comes in as the data export you request at
