@@ -93,6 +93,7 @@ final class DetailViewSourceTests: XCTestCase {
             "toolbarBackground(Theme.Palette.bg0, for: .tabBar).toolbarBackground(.visible, for: .tabBar)",
             "Menu { Button(\"Server\") { open(.server) } Button(\"Ring setup\") { open(.setup) } Button(\"Send sync log\")",
             ".navigationTitle(\"Ring\")", "case .server: ServerView(model: screens.server)",
+            "if action == .openServer { return open(.server) }",
         ] { XCTAssertTrue(app.contains(expected), expected) }
         XCTAssertEqual(app.components(separatedBy: ".tabItem {").count - 1, 4)
         XCTAssertEqual(app.components(separatedBy: ".tabBarTheme() .tabItem {").count - 1, 4, "each tab sets the bar")

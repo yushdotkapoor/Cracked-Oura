@@ -334,9 +334,23 @@ final class UIStatusTests: XCTestCase {
         for (status, code, shown) in [(401, "bad_token", "bad_token"), (401, "no_credentials", "no_credentials"),
                                       (401, nil, "401"), (401, "not_a_code", "unknown code"),
                                       (403, "scope", "scope")] {
-            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .tryAgainUploads, topic: .upload), "\(status) \(code ?? "")")
+            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload), "\(status) \(code ?? "")")
         }
         XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.text, "Uploads to your server are paused (ring_not_authorised). Ring data is kept on this phone.")
+        XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.action, .tryAgainUploads, "a pause a retry may clear")
+        XCTAssertEqual(StatusAction.openServer.title, "Open Server")
+    }
+
+    /// "Open Server" is the view's: the model's tap changes nothing, wakes nothing, and the pause stays until a new
+    /// bundle's import clears it.
+    func testOpenServerChangesNothing() throws {
+        let (m, store, _, syncs, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try store.update { $0.rings[serial] = ring(); $0.uploadPause = Pause(reason: "bad_token", atMs: Self.now) }
+        XCTAssertTrue(m.lines.contains { $0.action == .openServer })
+        m.perform(.openServer)
+        XCTAssertEqual(try store.read().uploadPause, Pause(reason: "bad_token", atMs: Self.now))
+        XCTAssertEqual(syncs.value, 0)
     }
 
     func testRejectedBatchesOfferRetryRejected() {

@@ -373,6 +373,7 @@ struct StatusView: View {
                     }
                     if let action = line.action {
                         Button(action.title) {
+                            if action == .openServer { return open(.server) }
                             if action.confirmation != nil { asking = action; return }
                             model.perform(action)
                             tick += 1

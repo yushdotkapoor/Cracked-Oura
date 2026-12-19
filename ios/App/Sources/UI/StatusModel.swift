@@ -15,7 +15,7 @@
 // - amendment 29 §5.2's take-over line while a take-over is open and has not passed RA6 (it stops the ring's
 //   syncs until then);
 // - the sync latch with its reason ("Clear the stop"), the upload pause ("Try again"; for refused credentials,
-//   A3's "reconnect to server" with how), the drain pause
+//   A3's "reconnect to server" with how, and "Open Server" instead), the drain pause
 //   ("Resume" for `damaged` only: `outbox_full` clears itself), rejected batches ("Retry rejected");
 // - from the server's `GET status`: unreachable (a failed secure connection, the way nginx refuses a
 //   certificate, said so), an answer that is not the ring service's (3xx, 404, a page from nginx), not the
@@ -77,6 +77,9 @@ public enum StatusAction: Equatable, Sendable {
     /// PKG-7a (the ruling of 2026-12-18, option A), for one ring's restart mark that no counter going back proved: E2's
     /// re-read from 0 at the next session's start, and re-anchor (section 4.7) when a fresh server answer allows it.
     case readAgain(String)
+    /// Refused credentials (401, 403 `scope`): only a new pairing bundle helps, so the line opens the Server screen.
+    /// StatusView opens it; `perform` changes nothing.
+    case openServer
 
     public var title: String {
         switch self {
@@ -86,6 +89,7 @@ public enum StatusAction: Equatable, Sendable {
         case .retryRejected: return "Retry rejected"
         case .syncNow: return "Sync now"
         case .readAgain: return "Read the ring again from the start"
+        case .openServer: return "Open Server"
         }
     }
 
@@ -104,6 +108,7 @@ public enum StatusAction: Equatable, Sendable {
         case .retryRejected: return "retryRejected"
         case .syncNow: return "syncNow"
         case .readAgain: return "readAgain"
+        case .openServer: return "openServer"
         }
     }
 }
@@ -223,10 +228,11 @@ public enum StatusLines {
                 : StatusLine(.warning, "Ring sync is paused: this phone holds 256 MiB of ring data that has not reached your server."))
         }
         if let pause = state.uploadPause {
-            // A3's 401 row and 403 `scope` (stopAuth): a retry fails the same way, only a new bundle helps.
-            lines.append(StatusLine(.warning, credentialCodes.contains(pause.reason)
-                ? "Your server refused this phone's credentials (\(pause.reason)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone."
-                : "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads, topic: .upload))
+            // A3's 401 row and 403 `scope` (stopAuth): a retry fails the same way, only a new bundle helps (its import
+            // clears the pause, BundleImport's `clearUploadPause`), so the button opens Server.
+            lines.append(credentialCodes.contains(pause.reason)
+                ? StatusLine(.warning, "Your server refused this phone's credentials (\(pause.reason)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload)
+                : StatusLine(.warning, "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads, topic: .upload))
         }
         if rejected > 0 { lines.append(StatusLine(.warning, "Rejected batches: \(rejected).", .retryRejected, topic: .upload)) }
         if extras.certificateProblem { lines.append(StatusLine(.warning, certificateProblemText, topic: .server)) }
@@ -458,6 +464,7 @@ public final class StatusModel: @unchecked Sendable {
             case .tryAgainUploads: try state.clearUploadPause()
             case .resumeSync: try state.clearDrainPause()
             case .retryRejected: try state.retryRejected()
+            case .openServer: return   // StatusView's to open
             case .readAgain(let serial):
                 Task { await self.readAgain(serial: serial) }
                 return
