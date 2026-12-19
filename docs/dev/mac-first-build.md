@@ -252,7 +252,7 @@ bundle id" in [setup.md](../setup.md#keep-the-app-its-team-and-its-bundle-id) fi
      so no Bluetooth prompt should appear earlier. If one appears anyway, report it and tap
      **Allow**. At P5, tap **Allow** for both ([setup.md](../setup.md) step 6.3). If you ever tap
      **Don't Allow**, turn it on before reset day in Settings > Privacy & Security > Bluetooth >
-     **Ring Sync**: the wizard finds a refusal only at R5, after the ring has been reset.
+     **Cracked Oura**: the wizard finds a refusal only at R5, after the ring has been reset.
    - The text of that prompt is "Reads your ring's recorded data.". The J test build asks
      with its own text, and the device tests answer **Allow** there too.
 

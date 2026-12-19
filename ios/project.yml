@@ -69,6 +69,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CRACKED_OURA_BUNDLE_ID)
         PRODUCT_NAME: OuraRing
+        # App/Sources/Assets.xcassets; ios/design/make_app_icon.py draws its one 1024 image.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # iPhone only, set on each target: XcodeGen's iOS preset gives every target "1,2", over the project's
         # settings. An iPad-capable app gets Xcode's "All interface orientations must be supported unless the app
         # requires full screen" (iPad multitasking); UIRequiresFullScreen is deprecated from iPadOS 26 (TN3192),
@@ -83,7 +85,7 @@ targets:
       # Written by XcodeGen at generate time.
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Ring Sync
+        CFBundleDisplayName: Cracked Oura
         UILaunchScreen: {}
         # v1 is dark only (Theme has no light colours): the launch screen and the system's sheets too.
         UIUserInterfaceStyle: Dark
@@ -108,14 +110,14 @@ targets:
           - org.crackedoura.ring.refresh
         LSSupportsOpeningDocumentsInPlace: false
         CFBundleDocumentTypes:
-          - CFBundleTypeName: Ring Sync pairing bundle
+          - CFBundleTypeName: Cracked Oura pairing bundle
             CFBundleTypeRole: Viewer
             LSHandlerRank: Owner
             LSItemContentTypes:
               - org.crackedoura.ring-bundle
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: org.crackedoura.ring-bundle
-            UTTypeDescription: Ring Sync pairing bundle
+            UTTypeDescription: Cracked Oura pairing bundle
             UTTypeConformsTo:
               - public.data
             UTTypeTagSpecification:

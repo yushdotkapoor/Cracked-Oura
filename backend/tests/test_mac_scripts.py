@@ -953,7 +953,7 @@ def test_update_phone_first_install_asks_then_records_the_stamp(phone):
     _no_ids(no)
     yes = phone.run(stdin="yes\n")
     assert yes.returncode == 0, yes.stdout + yes.stderr
-    assert ("Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Ring Sync,\n"
+    assert ("Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Cracked Oura,\n"
             "and you have not changed the team or bundle id since. If unsure, type no and use Xcode Run once.\n"
             ) in yes.stdout
     _no_ids(yes)

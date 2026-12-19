@@ -1,7 +1,7 @@
 # Setup: the one guide
 
-This is the only page you follow to set up and run Cracked Oura with the **Ring Sync** iPhone app
-and an Oura Ring 5 read over Bluetooth with your own key. Do the steps in order. Each step starts
+This is the only page you follow to set up and run Cracked Oura (your server and its iPhone app,
+**Cracked Oura** on the home screen) with an Oura Ring 5 read over Bluetooth with your own key. Do the steps in order. Each step starts
 with where it runs:
 
 - **Server:** the always-on Linux machine, in a terminal, as the user the `cracked-oura` service runs
@@ -536,7 +536,7 @@ Capabilities shows your team and bundle id; do not change them there.
 If iOS says "Untrusted Developer", go to Settings > General > VPN & Device Management on the iPhone,
 open your developer app entry and tap **Trust**. Then press Run again.
 
-**Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
+**Success:** **Cracked Oura** opens on **Today**, which says "Connect this phone to your server first (Server
 screen)." Its Ring tab says "No server is set up on this phone. Import a pairing bundle on the Server
 screen." That comes in step 5; **Server** is in the Ring tab's ⋯ menu at the top right.
 
@@ -654,7 +654,7 @@ AirDrop needs Wi-Fi and Bluetooth on, on both devices. In the Finder window, Con
 
 ### 5.6 iPhone: import the bundle, over mobile data
 
-1. On the iPhone, open the file with **Ring Sync** (from the AirDrop prompt or the Share sheet). Files'
+1. On the iPhone, open the file with **Cracked Oura** (from the AirDrop prompt or the Share sheet). Files'
    preview has no import. The app opens on its **Server** screen (Ring > ⋯ > Server), where the passphrase
    field and the **Import** button are.
 2. Turn **Wi-Fi off** (Settings > Wi-Fi), so that the import goes over mobile data. That proves the
@@ -769,10 +769,10 @@ show them.
 | P3 | "Saving the key on your server." | nothing |
 | P4 | "Write the key down, or keep it in your password manager. …", "This is the ring's key." and eight groups of four characters | Write them down, or keep them in your password manager, then tap **I wrote it down** |
 | P4 | "Type the key you wrote down." | Type the 32 characters from your copy (spaces are fine), then tap **Check** |
-| P5 | "Ready for reset day. …" | iOS asks whether "Ring Sync" may use Bluetooth ("Reads your ring's recorded data."): tap **Allow**. iOS then asks about notifications: tap **Allow** (the app warns with them when syncs stop). Do not tap **Continue** yet |
+| P5 | "Ready for reset day. …" | iOS asks whether "Cracked Oura" may use Bluetooth ("Reads your ring's recorded data."): tap **Allow**. iOS then asks about notifications: tap **Allow** (the app warns with them when syncs stop). Do not tap **Continue** yet |
 
 If you tapped **Don't Allow** for Bluetooth, turn it on before going on: Settings > Privacy & Security >
-Bluetooth > **Ring Sync**. Otherwise the wizard finds out only at R5, after the ring has been reset.
+Bluetooth > **Cracked Oura**. Otherwise the wizard finds out only at R5, after the ring has been reset.
 
 You can leave the app on P5's page, or close it: **Continue** on Ring setup's start page brings P5
 back. Tap P5's **Continue** only on reset day, once every item of the STOP box holds.
@@ -829,7 +829,7 @@ means the archives do not hold the ring's key. Stop and ask.
 
 ### 6.6 iPhone: reset day, R1 to R17
 
-This is the switch-over itself: the ring is reset in the Oura app, and Ring Sync installs your key on
+This is the switch-over itself: the ring is reset in the Oura app, and the Cracked Oura app installs your key on
 it. Read the STOP box again first: every item must hold.
 
 **Before you start.**
@@ -966,10 +966,10 @@ The full rule behind this check is in
 The first ring set up this way also finishes the research that needs a ring with our key. Each item
 links to its section, which says what to run and what to send back.
 
-- **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Ring Sync until
+- **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Cracked Oura until
   the morning, and do not force-quit it. In the morning, collect the night's log on the Mac:
   [J5](dev/ring-device-tests.md#j5-background-connections-overnight-after-the-switch-over-with-the-normal-app).
-- **The sync log, within a day of R16.** Send it with the phone's own button (7.7): Ring Sync keeps its
+- **The sync log, within a day of R16.** Send it with the phone's own button (7.7): the Cracked Oura app keeps its
   latest lines, 1 MiB at most. The copy in the iPhone's log, which you collect with the Mac, lasts only
   about a day: [Collect the sync log within a day](dev/ring-device-tests.md#collect-the-sync-log-within-a-day).
   If you use the Mac, keep the `.logarchive` on the Mac and never paste or upload it: it holds the whole phone's log.
@@ -1316,7 +1316,7 @@ At `Type yes to go on:`, type `yes` only if both values matched; otherwise type 
 **Success:** exit code 0, the app is installed.
 
 **Before any reset of the ring,** let the iPhone finish two complete syncs. The first measures the ring's
-clock and the second checks it; a reset's own sync counts as the second. (Ring Sync has no reset of its own
+clock and the second checks it; a reset's own sync counts as the second. (The Cracked Oura app has no reset of its own
 yet, and no other reset is safe: 8.5.)
 
 **If it fails** (`echo $?` prints the code):
@@ -1344,12 +1344,12 @@ fix a profile.
 - **Keep the ring charged.** Do not let its battery run flat until the app update that handles a ring
   reboot has landed: a ring that runs flat restarts, and until that update the app can miss or re-read
   data after a restart that keeps the ring's memory.
-- Don't force-quit Ring Sync. The Oura app's Bluetooth access stays off.
+- Don't force-quit Cracked Oura. The Oura app's Bluetooth access stays off.
 - Every rule of 6.11 holds.
 
 ### 7.6 Server, then iPhone: your dashboard on the phone (available with Release 1)
 
-**Not yet:** skip this until your Ring Sync app has a **Today** tab. It comes with Release 1 of the app.
+**Not yet:** skip this until your Cracked Oura app has a **Today** tab. It comes with Release 1 of the app.
 
 The phone gets read-only access to the dashboard with a one-time code. First update the server (7.1). Then
 see the phone's name (the one you gave `add-app` in 5.2) and print a code for it:
@@ -1388,7 +1388,7 @@ read the dashboard pages until the device is revoked.
 and must be revoked again ([disaster-restore.md](disaster-restore.md)).
 
 **An old Safari profile is no longer used.** If you installed browser keys before the web dashboard was
-removed (the old 2.2 and 2.4), Ring Sync does not use them: it has its own certificate. Retire the phone's
+removed (the old 2.2 and 2.4), the Cracked Oura app does not use them: it has its own certificate. Retire the phone's
 browser device as in 8.2, by its **browser** name (`iphone` in the old 2.2), never by the app name you gave
 `add-app` in 5.2, which would stop the uploads. Check the name first:
 
@@ -1404,17 +1404,17 @@ or prints an error, stop: the check proves nothing then.
 
 Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only the old browser
 entries under **Configuration Profile**: "Cracked Oura access (…)" with the browser name and, if it is there,
-"Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is Ring Sync, and
+"Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is the Cracked Oura iPhone app, and
 deleting it loses the ring's key. Remove a home-screen icon of the old dashboard only if iOS says **Delete
 Bookmark**; if it says **Remove App** or **Delete App**, cancel. A Mac with an old browser key: retire it the
 same way, by its name in the first list (`mac` in the old 2.2).
 
 ### 7.7 iPhone, then Server: send and read the sync log
 
-Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
+The Cracked Oura app can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
 last log of each phone, at most 1 MiB.
 
-On the iPhone, in Ring Sync: **Ring**, then **Send sync log** (⋯ menu, top right). When the log has arrived, the phone says
+On the iPhone, in Cracked Oura: **Ring**, then **Send sync log** (⋯ menu, top right). When the log has arrived, the phone says
 "Sent." and names the command below. Then, on the server:
 
 ```sh
@@ -1519,7 +1519,7 @@ a stop because ring sync was already stopped when you tapped Take over; the quot
 |---|---|---|
 | RA1 | "Checking your server.", then the server's last upload from this ring | nothing: RA3's page repeats it |
 | RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
-| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Ring Sync icon is on this phone, delete that one, never the app you are using), then tap **Done** |
+| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Cracked Oura icon is on this phone, delete that one, never the app you are using), then tap **Done** |
 | RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
 | RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
 | RA8 | "Reading the ring. …" | Keep the app open |
@@ -1538,12 +1538,12 @@ While a take-over is open, until RA6 has passed, the ring does not sync: the **R
 over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over
 closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an
 authentication had no result, Abandon is no longer offered: the take-over ends when it finishes, or when
-a second authentication has no result, which stops ring sync (then stop and ask). If Ring Sync was
+a second authentication has no result, which stops ring sync (then stop and ask). If the Cracked Oura app was
 closed in between, the **Ring** tab shows **Continue** in place of **Take over**: it goes on with the
 same take-over (from RA1, or from RA7 once RA6 has passed).
 
 After a take-over, a reset of the ring needs the second complete sync on this phone: let it finish one
-sync first. (Ring Sync has no reset of its own yet, and no other reset is safe: 8.5.)
+sync first. (The Cracked Oura app has no reset of its own yet, and no other reset is safe: 8.5.)
 
 The **Ring** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
 has the time from your server, and it can return for a sync or two after that: the time is dropped when it
@@ -1579,6 +1579,6 @@ pairing, so close to the ring it could still read it, until the ring gets a new 
    a real restart the app goes on refusing.
 5. If it still refuses, and always when the phone has no reset time from your server, the key can only be
    changed with a reset in the Oura app. First sync as much as the new phone can. Then reset the ring in the
-   Oura app and pair it again with Ring Sync. The records the ring still held unread are lost.
+   Oura app and pair it again with Cracked Oura. The records the ring still held unread are lost.
 
 Either reset ends the lost phone's access: its key and its pairing go with it.

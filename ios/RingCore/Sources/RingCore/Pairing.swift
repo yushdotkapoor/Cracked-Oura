@@ -230,9 +230,9 @@ public final class PairingFlow: @unchecked Sendable {
     /// Not done once Abandon is refused (an RA6 with no result, `abandonAllowed`): the page offers no Abandon (review 7a11f2d5 finding 2).
     static let takeOverCutOffNoAbandonText = "Nothing more was sent to the ring. If another phone of yours still syncs this ring, stop here and ask: this take-over can no longer be abandoned. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
-    /// The only Ring Sync to delete is a second icon, never the app in use (audit 1 C-7, item 13).
-    static let secondIconText = "If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
-    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Ring Sync. " + secondIconText + " Then tap Retry."
+    /// The only Cracked Oura to delete is a second icon, never the app in use (audit 1 C-7, item 13).
+    static let secondIconText = "If a second Cracked Oura icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
+    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Cracked Oura. " + secondIconText + " Then tap Retry."
     static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
     static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
     static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."

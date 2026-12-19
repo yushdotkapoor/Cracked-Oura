@@ -10,7 +10,7 @@
 # its data directory read-write, and nothing else of any home directory.
 
 [Unit]
-Description=Cracked Oura (server for the Ring Sync iPhone app), sandboxed
+Description=Cracked Oura server (for its iPhone app), sandboxed
 After=network-online.target
 Wants=network-online.target
 
