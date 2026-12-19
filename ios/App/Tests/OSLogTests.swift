@@ -1749,7 +1749,9 @@ final class OSLogTests: XCTestCase {
                 var unanswered = full
                 (full.offAcked, full.restoreStatus) = (true, "00")
                 (unanswered.offAcked, unanswered.restoreStatus, unanswered.startStatus) = (false, "no reply", "ff")
-                return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line()]
+                var cleanup = full, cleanupUnanswered = unanswered
+                (cleanup.cleanup, cleanupUnanswered.cleanup) = (true, true)
+                return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line()]
             }
         }
     }

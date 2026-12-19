@@ -139,31 +139,39 @@ final class CodecAllowlistTests: XCTestCase {
         let every = one.flatMap(values(like:))
         let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
                       "2f022002", "2f020100", "2f020101", "120980ec366b0000000000", "1209ffffffffffffffffff",
-                      "2f0c410000000000000000000010", "2f0c4100ffffffffffffffff0010"] + Self.liveFrames
+                      "2f0c410000000000000000000010", "2f0c4100ffffffffffffffff0010"]
         let authenticate = "2f112d" + hexString(block)
         let install = "2410" + hexString(Self.key)
         let expected: [(SendContext, Set<String>)] = [
             (Self.sync, Set(always + [authenticate])),
             (Self.pairing(), Set(always + [install, "2f020301"])),
             (Self.pairing(acked), Set(always + [authenticate, install, "2f020301"])),
+            (Self.live, Set(always + [authenticate] + Self.liveFrames)),
         ]
         for (context, frames) in expected {
             XCTAssertEqual(Set(every.map { $0.encoded() }.filter { allowed($0, context) }.map(hexString)), frames)
         }
     }
 
-    /// LIVE-1: the only frames the live session added, in every context and with no condition.
+    /// LIVE-1: the only frames the live session added, in its own context only.
     static let liveFrames = ["060720000000010000", "060400000000", "2f03220203"]
+    static let live = SendContext(inPairing: false, wizard: nil, live: true)
 
-    /// LIVE-1: the table is the one before LIVE-1 plus exactly the three live frames. Every frame of every row of the
-    /// unconditional table is listed: the pre-LIVE-1 eleven and the three, nothing else.
+    /// LIVE-1: the unconditional table is the one before LIVE-1, unchanged; the live table holds exactly the three
+    /// frames, allowed in a live session's context and refused in a sync and in the wizard (audit A, nit 9).
     func testLiveAddedExactlyThreeFrames() {
         let before = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
                       "2f022002", "2f020100", "2f020101"]
-        XCTAssertEqual(Allowlist.unconditional.map(hexString), before + Self.liveFrames)
+        XCTAssertEqual(Allowlist.unconditional.map(hexString), before)
+        XCTAssertEqual(Allowlist.liveOnly.map(hexString), Self.liveFrames)
+        var acked = Self.readyWizard()
+        acked.installState = .acked
         for frame in Self.liveFrames {
-            XCTAssertTrue(allowed(hex(frame), Self.sync), frame)
-            XCTAssertTrue(allowed(hex(frame), Self.pairing()), frame)
+            XCTAssertTrue(allowed(hex(frame), Self.live), frame)
+            assertRefused(hex(frame))
+            assertRefused(hex(frame), Self.pairing())
+            assertRefused(hex(frame), Self.pairing(acked))
+            assertRefused(hex(frame), SendContext(inPairing: true, wizard: acked, live: true))   // the wizard wins
         }
         XCTAssertEqual(Command.liveMotionStart.encoded(), hex("060720000000010000"))
         XCTAssertEqual(Command.liveOff.encoded(), hex("060400000000"))
@@ -175,6 +183,7 @@ final class CodecAllowlistTests: XCTestCase {
                      "2f03220202", "2f03220200", "2f03220303", "0301", "030100"] {
             assertRefused(hex(near))
             assertRefused(hex(near), Self.pairing())
+            assertRefused(hex(near), Self.live)
         }
     }
 

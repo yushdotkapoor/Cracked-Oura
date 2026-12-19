@@ -487,7 +487,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
         writes.append(bytes)
         writeTimes.append(clock.nowMs())
         events.append("write " + hexString(Array(bytes.prefix(3))))
-        if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil {
+        // A sync's table, or a live session's (LIVE-1); the drain's own sends never reach the live frames past its guard.
+        if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil,
+           (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil, live: true), digest: digest)) == nil {
             refusedWrites.append(bytes)
         }
         if failWrite == writeCalls {

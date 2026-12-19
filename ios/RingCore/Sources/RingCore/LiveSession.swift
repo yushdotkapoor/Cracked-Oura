@@ -92,6 +92,8 @@ public enum LiveEnd: String, CaseIterable, Equatable, Sendable {
     case connectFailed = "connect failed"
     case authFailed = "authentication failed"
     case guardRefused = "guard refused a frame"
+    /// The cleanup flag could not be written before the start, so nothing was started.
+    case stateFailed = "state not saved"
 }
 
 /// What a session saw, as counts: the evidence line of the sync log (`line`). No beat or sample is kept.
@@ -111,6 +113,8 @@ public struct LiveSummary: Equatable, Sendable {
     public var startStatus: String?
     public var offAcked: Bool?
     public var restoreStatus: String?
+    /// A cleanup-only session (audit A): authentication, OFF and the restore, no start.
+    public var cleanup = false
     private var lastSeq: UInt8?
 
     public init(kind: LiveKind, end: LiveEnd) {
@@ -133,6 +137,8 @@ public struct LiveSummary: Equatable, Sendable {
     /// The session's line for the sync log: counts, status bytes and fixed words only. No battery level: the log's rule
     /// keeps it out (OSLogTests `privateWords`); the drain's batches carry it.
     public func line() -> String {
+        let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")" } ?? ""
+        if cleanup { return "live \(kind.rawValue) cleanup: ended: \(end.rawValue)\(stopped)" }
         let what: String
         switch kind {
         case .motion:
@@ -144,12 +150,19 @@ public struct LiveSummary: Equatable, Sendable {
             let share = beats == 0 ? "none" : "\(tenths / 10).\(tenths % 10)"
             what = "start status \(startStatus ?? "none"), valid share \(share)"
         }
-        let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")" } ?? ""
         return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(end.rawValue); \(what)\(stopped)"
     }
 }
 
-/// One live session of one ring. Single use: `run` once, `stop` from anywhere.
+/// One live session of one ring. Single use: `run` (or `cleanUp`) once, `stop` from anywhere.
+///
+/// Latching (audit A, as the drain's AUTH): an authentication result other than 00, a frame the guard refuses and a
+/// `2f 02 2f xx` refusal (xx not 00) while authenticating set the sync latch; no result counts 3 towards
+/// `auth_fail_streak` and a link lost while waiting for it 2, latching at 6; a result of 00 resets it. A ring refusing the
+/// live start (its `2f .. 23` reply, or `2f 02 2f xx` once streaming) ends the session without a latch.
+///
+/// Cleanup (audit A): `live_cleanup` is written before the start and cleared only once OFF and the restore were both
+/// acked. A session that ends with it still set makes the ring due now; the next drain runs `cleanUp` first.
 public final class LiveSession: @unchecked Sendable {
     public static let motionLimitMs: UInt64 = 120_000
     public static let heartRateLimitMs: UInt64 = 300_000
@@ -168,7 +181,7 @@ public final class LiveSession: @unchecked Sendable {
     private let serial: String
     private let deps: DrainDependencies
     private let sender: CommandSender
-    private let context = SendContext(inPairing: false, wizard: nil)
+    private let context = SendContext(inPairing: false, wizard: nil, live: true)
     private let lock = NSLock()
     private var stopAsked: LiveEnd?
     private var link: RingLink?
@@ -181,8 +194,8 @@ public final class LiveSession: @unchecked Sendable {
     }
 
     /// Ends the session: at once when it has not started streaming, else with OFF and the restore.
-    /// shortcut: a stop while the connect is pending takes effect when it returns (30 s at most), and one during the
-    /// authentication after it (10 s at most); cancel the connect if a drain is seen waiting that long.
+    /// shortcut: a stop while the connect is pending takes effect when it returns (30 s at most); cancel the connect if
+    /// a drain is seen waiting that long.
     public func stop() { stop(.stopped) }
 
     func stop(_ end: LiveEnd) {
@@ -201,7 +214,30 @@ public final class LiveSession: @unchecked Sendable {
     /// summary's line to the log and returns it.
     public func run(_ kind: LiveKind, limitMs: UInt64? = nil, prepare: @Sendable () -> Void = {},
                     onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
-        var summary = LiveSummary(kind: kind, end: .busy)
+        let limit = limitMs ?? (kind == .motion ? Self.motionLimitMs : Self.heartRateLimitMs)
+        return await session(LiveSummary(kind: kind, end: .busy), prepare: prepare) { link, s in
+            await self.stream(kind, limitMs: limit, link: link, &s, onEvent: onEvent)
+        }
+    }
+
+    /// The cleanup of a live session that ended without OFF and the restore both acked (`live_cleanup` set):
+    /// authentication, OFF, the restore, and the link dropped; nothing is started. Nil, with no transport call, when no
+    /// cleanup is pending. `DrainEngine.run` calls it before its own session.
+    public func cleanUp() async -> LiveSummary? {
+        guard let pending = try? deps.state.read().rings[serial]?.liveCleanup else { return nil }
+        var start = LiveSummary(kind: LiveKind(rawValue: pending) ?? .motion, end: .busy)
+        start.cleanup = true
+        return await session(start, prepare: {}) { _, s in
+            s.end = .stopped
+            await self.stopStreams(&s)
+            self.settle(s)
+        }
+    }
+
+    /// The gate's slot, the ring's key, the connect and the authentication; then `body` on the authenticated link.
+    private func session(_ start: LiveSummary, prepare: @Sendable () -> Void,
+                         body: (RingLink, inout LiveSummary) async -> Void) async -> LiveSummary {
+        var summary = start
         defer {
             let line = summary.line()
             deps.log.note("ble", "\(line)")
@@ -225,43 +261,67 @@ public final class LiveSession: @unchecked Sendable {
             summary.end = .noRing
             return summary
         }
+        if let asked, !summary.cleanup {   // audit A, nit 6: a stop before the connect connects nothing
+            summary.end = asked
+            return summary
+        }
         prepare()
-        let limit = limitMs ?? (kind == .motion ? Self.motionLimitMs : Self.heartRateLimitMs)
-        let start = summary
+        let authed = summary
         let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                    connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
-            await self.stream(kind, key: key, limitMs: limit, link: link, start, onEvent: onEvent)
+            var s = authed
+            self.lock.withLock { self.link = link }
+            defer { self.lock.withLock { self.link = nil } }
+            if let end = await self.authenticate(key, link, stoppable: !s.cleanup) {
+                s.end = end
+                return s
+            }
+            await body(link, &s)
+            return s
         }
         switch opened {
         case .ran(let ran): summary = ran
-        case .connectFailed, .connectTimedOut: summary.end = .connectFailed
+        case .connectFailed, .connectTimedOut: summary.end = (summary.cleanup ? nil : asked) ?? .connectFailed
         }
         return summary
     }
 
-    private func stream(_ kind: LiveKind, key: [UInt8], limitMs: UInt64, link: RingLink, _ start: LiveSummary,
-                        onEvent: @Sendable (LiveEvent) -> Void) async -> LiveSummary {
-        var s = start
-        lock.withLock { self.link = link }
-        defer { lock.withLock { self.link = nil } }
-        if let end = await authenticate(key) ?? asked {
-            s.end = end
-            return s
+    /// After OFF and the restore (or a session that set `live_cleanup` and could not send them): both acked clears the
+    /// flag; else a live session makes the ring due now, so that its next drain cleans up. A cleanup's own failure
+    /// leaves the drain's schedule as it is: the drain that ran it is the next attempt, so no retry loop.
+    private func settle(_ s: LiveSummary) {
+        if s.offAcked == true, s.restoreStatus == "00" {
+            setRing { $0.liveCleanup = nil }
+        } else if !s.cleanup {
+            let now = deps.clock.nowMs()
+            setRing { if $0.nextAttemptMs > now { $0.nextAttemptMs = now } }
         }
+    }
+
+    private func stream(_ kind: LiveKind, limitMs: UInt64, link: RingLink, _ s: inout LiveSummary,
+                        onEvent: @Sendable (LiveEvent) -> Void) async {
+        if let asked {
+            s.end = asked
+            return
+        }
+        guard setRing({ $0.liveCleanup = kind.rawValue }) else {
+            s.end = .stateFailed
+            return
+        }
+        defer { settle(s) }
         let startedMs = deps.clock.nowMs()
         do {
             try await sender.send(kind == .motion ? .liveMotionStart : .liveHeartRateStart, context: context)
         } catch is GuardError {
             s.end = .guardRefused
-            return s
+            return
         } catch {
             s.end = .linkLost
-            return s
+            return
         }
         s.end = await streaming(kind, limitMs: limitMs, link: link, &s, onEvent: onEvent)
         s.durationMs = deps.clock.nowMs() - startedMs
         if s.end != .linkLost { await stopStreams(&s) }
-        return s
     }
 
     /// Reads the stream until it ends; returns why.
@@ -279,8 +339,8 @@ public final class LiveSession: @unchecked Sendable {
                 if let reply = Self.modeReply(bytes) {   // the reply to the live heart rate start
                     s.startStatus = reply
                     if reply != "00" { return .refused }
-                } else if bytes.count == 4, bytes[0] == 0x2f, bytes[1] == 0x02, bytes[2] == 0x2f, bytes[3] != 0x00 {
-                    return .refused
+                } else if Self.refusalCode(DrainEngine.replyFrames(bytes)) != nil {
+                    return .refused   // the ring refusing the live start: no latch (audit A)
                 } else if kind == .motion, let frame = LiveParse.acm(bytes) {
                     s.count(frame)
                     onEvent(.motion(frame.samples))
@@ -346,26 +406,116 @@ public final class LiveSession: @unchecked Sendable {
         return reply.payload.count > 2 ? DrainEngine.hexByte(reply.payload[2]) : "none"
     }
 
-    /// The application authentication of this connection; nil when it passed.
-    private func authenticate(_ key: [UInt8]) async -> LiveEnd? {
+    /// The code of a `2f 02 2f xx` refusal (xx not 00) among `frames`, as hex.
+    static func refusalCode(_ frames: [Frame]) -> String? {
+        frames.first { $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2f && $0.payload[1] != 0x00 }
+            .map { DrainEngine.hexByte($0.payload[1]) }
+    }
+
+    /// The application authentication of this connection, with the drain's latch rules; nil when it passed. A stop
+    /// (`stoppable`) ends the waits with the stop's reason, counting nothing (audit A, nit 5).
+    private func authenticate(_ key: [UInt8], _ link: RingLink, stoppable: Bool) async -> LiveEnd? {
+        if stoppable, let asked { return asked }
+        if let end = await send(.nonce) { return end }
+        var nonce: [UInt8]?
+        let nonceTimer = link.arm(afterMs: Self.authMs)
+        defer { link.disarm(nonceTimer) }
+        while nonce == nil {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = DrainEngine.replyFrames(bytes)
+                if let code = Self.refusalCode(frames) { return latch("the ring refused a command, code \(code)", .refused) }
+                guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.first == 0x2c }) else { continue }
+                guard frame.payload.count == 16 else { return .authFailed }   // as the drain: an error, no streak
+                nonce = Array(frame.payload.dropFirst())
+            case .timeout(let id) where id == nonceTimer: return .authFailed   // no nonce: no streak, as the drain
+            case .timeout(let id) where id == Self.stopTimer && stoppable: if let asked { return asked }
+            case .lost: return .linkLost
+            default: continue
+            }
+        }
+        guard let block = try? Auth.block(nonce: nonce!, key: key, cipher: deps.cipher) else { return .authFailed }
         do {
-            let nonce = try await sender.request(.nonce, context: context, timeoutMs: Self.authMs) {
-                $0.tag == 0x2f && $0.payload.first == 0x2c
-            }
-            guard nonce.payload.count == 16 else { return .authFailed }
-            let block = try Auth.block(nonce: Array(nonce.payload.dropFirst()), key: key, cipher: deps.cipher)
-            let result = try await sender.request(.authenticate(block: block), context: context, timeoutMs: Self.authMs) {
-                $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2e
-            }
-            return result.payload[1] == 0x00 ? nil : .authFailed
+            try await sender.send(.authenticate(block: block), context: context)
         } catch is GuardError {
-            return .guardRefused
-        } catch LinkError.linkLost {
-            return .linkLost
+            return latch("guard refused a frame", .guardRefused)
         } catch {
-            return .authFailed
+            return authFailed(weight: DrainEngine.authLostWeight, .linkLost)
+        }
+        let resultTimer = link.arm(afterMs: Self.authMs)
+        defer { link.disarm(resultTimer) }
+        while true {
+            switch await link.next() {
+            case .notification(let bytes):
+                let frames = DrainEngine.replyFrames(bytes)
+                if let code = Self.refusalCode(frames) { return latch("the ring refused a command, code \(code)", .refused) }
+                guard let frame = frames.first(where: { $0.tag == 0x2f && $0.payload.count == 2 && $0.payload[0] == 0x2e })
+                else { continue }
+                guard frame.payload[1] == 0x00 else {
+                    return latch("authentication refused (result \(DrainEngine.hexByte(frame.payload[1])))", .authFailed)
+                }
+                setRing { $0.authFailStreak = 0 }
+                return nil
+            case .timeout(let id) where id == resultTimer: return authFailed(weight: DrainEngine.authSilenceWeight, .authFailed)
+            case .timeout(let id) where id == Self.stopTimer && stoppable: if let asked { return asked }
+            case .lost: return authFailed(weight: DrainEngine.authLostWeight, .linkLost)
+            default: continue
+            }
         }
     }
 
+    /// Sends one command of the authentication: a guard refusal latches; a write that throws is a lost link.
+    private func send(_ command: Command) async -> LiveEnd? {
+        do {
+            try await sender.send(command, context: context)
+            return nil
+        } catch is GuardError {
+            return latch("guard refused a frame", .guardRefused)
+        } catch {
+            return .linkLost
+        }
+    }
+
+    /// The sync latch, as the drain's `latch`: persisted, then notified. Returns `end`.
+    private func latch(_ reason: String, _ end: LiveEnd) -> LiveEnd {
+        let now = deps.clock.nowMs()
+        guard (try? deps.state.update({ $0.syncLatch = Pause(reason: reason, atMs: now) })) != nil else { return end }
+        deps.notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(reason). Open the app to see why.")
+        return end
+    }
+
+    /// No authentication result: the drain's `authFailed`. The weight is added to `auth_fail_streak`; at 6 or more the
+    /// latch is set in the same commit.
+    private func authFailed(weight: Int, _ end: LiveEnd) -> LiveEnd {
+        let now = deps.clock.nowMs()
+        let reason = "authentication failed repeatedly"
+        var latched = false
+        _ = try? deps.state.update { state in
+            guard var ring = state.rings[serial] else { return }
+            ring.authFailStreak = ring.authFailStreak > Int.max - weight ? Int.max : max(ring.authFailStreak, 0) + weight
+            latched = ring.authFailStreak >= DrainEngine.authLatchWeight
+            state.rings[serial] = ring
+            if latched { state.syncLatch = Pause(reason: reason, atMs: now) }
+        }
+        if latched {
+            deps.notifier.notify(kind: "sync_latch", text: "Ring sync stopped: \(reason). Open the app to see why.")
+        }
+        return end
+    }
+
+    /// One change of the ring's state entry; false when it was not written.
+    @discardableResult
+    private func setRing(_ change: (inout RingState) -> Void) -> Bool {
+        do {
+            let state = try deps.state.update { state in
+                guard var ring = state.rings[serial] else { return }
+                change(&ring)
+                state.rings[serial] = ring
+            }
+            return state.rings[serial] != nil
+        } catch {
+            return false
+        }
+    }
 }
 #endif

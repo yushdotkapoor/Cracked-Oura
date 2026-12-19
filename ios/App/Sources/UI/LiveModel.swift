@@ -276,12 +276,16 @@ public final class LiveModel: @unchecked Sendable {
         case .connectFailed: return "The ring could not be reached. Keep it near the phone and try again."
         case .authFailed: return "The ring did not accept this phone's key."
         case .guardRefused: return "The app refused to send a command to the ring."
+        case .stateFailed: return "The app could not save its state, so nothing was started."
         }
     }
 }
 
 /// The paired ring's live session in the app: the ring's pending connect is cancelled once the session holds the
-/// ring's slot (a pending connect would keep the link busy), and the arming is re-checked after it.
+/// ring's slot (a pending connect would keep the link busy), and the arming is re-checked after it. The session runs
+/// inside a background task (audit A, item 4), so that a stop on the way to the background still sends OFF and the
+/// restore before iOS suspends the app; begun before the session, as a begin at the stop could come after the suspend.
+/// Its expiry stops the session.
 struct RingLive: LiveStreaming {
     let session: LiveSession
     let serial: String
@@ -290,7 +294,10 @@ struct RingLive: LiveStreaming {
     func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
         let links = services.links
         let serial = serial
+        let session = session
+        let endRunTime = await services.parts.runTime { session.stop() }
         let summary = await session.run(kind, prepare: { links.cancel(serial: serial) }, onEvent: onEvent)
+        await endRunTime()
         services.coordinator.recheckArming()
         return summary
     }

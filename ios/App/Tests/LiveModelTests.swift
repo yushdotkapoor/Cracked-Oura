@@ -176,6 +176,22 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
 }
 
 final class LiveModelTests: XCTestCase {
+    /// Audit A, item 4: the app's live session runs inside a background task, begun before the connect and ended after
+    /// the session (its OFF and restore included).
+    func testTheLiveSessionRunsInsideABackgroundTask() async throws {
+        let order = CallList()
+        let w = try UIAppScreensTests.World(runTime: { _ in order.add("begin"); return { order.add("end") } })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        let live = try XCTUnwrap(w.services.liveStream())
+        let run = Task { await live.run(.motion) { _ in } }
+        await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+        XCTAssertEqual(order.all, ["begin"])
+        w.driver.emit(.failed(.bluetoothUnavailable))
+        let summary = await run.value
+        XCTAssertEqual(summary.end, .connectFailed)
+        XCTAssertEqual(order.all, ["begin", "end"])
+    }
+
     private func beat(_ ms: Int, _ valid: Bool = true) -> LiveEvent { .beat(LiveBeat(ibiMs: ms, valid: valid)) }
 
     func testHeartRateIsSmoothedAndSaysWhenBeatsAreInvalid() async {

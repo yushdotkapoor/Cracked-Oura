@@ -62,9 +62,12 @@ func littleEndian(_ value: UInt64) -> [UInt8] {
 public struct SendContext: Sendable {
     public var inPairing: Bool
     public var wizard: WizardState?
+    /// LIVE-1: a live session's sends (LiveSession.swift). Only this context allows the three live frames.
+    public var live: Bool
 
-    public init(inPairing: Bool, wizard: WizardState?) {
+    public init(inPairing: Bool, wizard: WizardState?, live: Bool = false) {
         self.inPairing = inPairing
         self.wizard = wizard
+        self.live = live
     }
 }
