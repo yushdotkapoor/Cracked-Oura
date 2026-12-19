@@ -50,8 +50,7 @@ struct TrendsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .redacted(reason: scenePhase == .active ? [] : .privacy)
         }
-        .background(Theme.Palette.background.ignoresSafeArea())
-        .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
+        .detailPage()
         .refreshable { await dashboard.show(paths) }
         .task(id: DetailVisit(paths: paths, visit: dashboard.visits)) { await dashboard.show(paths) }
         .navigationTitle("Trends")

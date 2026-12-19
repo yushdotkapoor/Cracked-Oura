@@ -209,7 +209,7 @@ final class SyncLogSenderTests: XCTestCase {
             try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         }
         let app = try source("UI/OuraRingApp.swift"), delegate = try source("AppDelegate.swift"), scripted = try source("UI/Debug/ScriptedParts.swift")
-        for expected in [".modifier(SendSyncLog(sender: screens.syncLog))",
+        for expected in [".modifier(RingMenu(sender: screens.syncLog, open: { navigation.ringPath = [$0] }))",
                          "Button(\"Send sync log\") { Task { await sender.send() } }.disabled(sender.isSending)",
                          "presenting: sender.said) { _ in Button(\"OK\") {} } message: { Text(verbatim: $0) }"] {
             XCTAssertTrue(app.contains(expected), expected)

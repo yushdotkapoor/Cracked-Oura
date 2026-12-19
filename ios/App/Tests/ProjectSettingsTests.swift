@@ -164,6 +164,18 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertFalse(raw.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
     }
 
+    /// v1 is dark only: the app's Info.plist says so, so the launch screen and the system's sheets are dark too. The
+    /// J test build keeps the system's choice.
+    func testTheAppIsDarkOnly() throws {
+        let raw = try lines(of: "project.yml", trimmed: false)
+        let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
+        let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
+        let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
+        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        XCTAssertTrue(raw[properties ..< end].contains("        UIUserInterfaceStyle: Dark"))
+        XCTAssertEqual(raw.filter { $0.contains("UIUserInterfaceStyle") }.count, 1, "the app only")
+    }
+
     /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in
     /// project.yml may set it (project settings beat a project's .xcconfig) or make one up (bundleIdPrefix).
     func testTheBundleIdAndTeamComeFromLocalXcconfig() throws {
