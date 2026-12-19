@@ -822,11 +822,13 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
     ring_id = registered()
     out = status_run(capsys, monkeypatch)
     for absent in ("dated outside", "more than one clock segment", "were not written", "ten times",
-                   "could not be dated", "far from the night", "lie after this ring's start", "moved later"):
+                   "could not be dated", "far from the night", "lie after this ring's start", "moved later",
+                   "disagree with the ring's counter"):
         assert absent not in out, absent
     with tx() as conn:
         conn.execute("UPDATE ring_decode_state SET outside_interval_records = 4, ambiguous_records = 5, "
-                     "collided_rows = 6, undated_windows = 7, far_windows = 8 WHERE ring_id = ?", (ring_id,))
+                     "collided_rows = 6, undated_windows = 7, far_windows = 8, dropped_anchors = 9 "
+                     "WHERE ring_id = ?", (ring_id,))
         conn.execute("UPDATE ring_device SET cutover_clamped_from_ms = ?", (CUTOVER - HOUR,))
     add_reading("heart_rate", datetime(2027, 1, 8, 1, 0))     # an Oura reading after the start (a15 A-4)
     add_reading("temperature", datetime(2027, 1, 9, 1, 0))
@@ -841,6 +843,8 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
     assert "If these are from after the key was installed" not in out
     assert "5 records could be dated by more than one clock segment" in out
     assert "6 decoded rows were not written" in out
+    assert "9 phone clock readings disagree with the ring's counter and are not used for dating." in out
+    assert "dropped anchors 9" in out
     assert "7 bedtime records could not be dated, so their sleep sessions are missing." in out
     assert ("8 bedtime records arrived far from the night they describe. Rest and awake labels near a week "
             "boundary may be wrong.") in out
