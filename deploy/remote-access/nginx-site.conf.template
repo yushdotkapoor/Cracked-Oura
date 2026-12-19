@@ -20,8 +20,8 @@ server {
     server_tokens off;
 
     # A connection that did ask for our hostname but whose request names another host, or none
-    # (HTTP/1.0), lands here after the handshake: closed without a response, as are the errors
-    # nginx finds in a request before it picks a site.
+    # (HTTP/1.0), lands here after the handshake: closed without a response. So are the errors
+    # nginx finds in such a request after its Host sent it here (HTTP/1.1 without Host, TRACE).
     error_page 400 405 414 494 501 505 /.no-response;
     location = /.no-response {
         internal;

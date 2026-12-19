@@ -663,7 +663,7 @@ def test_render_fills_in_the_template_as_the_old_script_did(both):
 # sha256 of `render 127.0.0.1:27419 /etc/nginx/cracked-oura` for HOST: the site the owner installs from this tree.
 # Before PKG-10 it was the render of 588b552; PKG-10 closes the connection for every answer nginx itself would
 # have made to a client without a certificate (test_remote_access_nginx_live.py), so the owner re-installs once.
-RENDERED_SHA256 = "e8a6749c16cafcb1fa698d25041a5fee0ed54ea57db57b697d9ddcf1d12fe681"
+RENDERED_SHA256 = "505a5d74923144f112999f037ee7d7b082fa8ec74d78f4f147ec369b4304e774"
 
 
 def test_render_is_byte_for_byte_the_pinned_site(box):

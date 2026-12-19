@@ -44,14 +44,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+server = HTTPServer(("127.0.0.1", 0), Handler)   # port 0: the kernel picks a free one, no race
+print(server.server_address[1], flush=True)
+server.serve_forever()
 '''
 
 
-def _free_port(taken=()) -> int:
+def _free_port() -> int:
     for port in random.sample(range(28100, 29000), 900):
-        if port in taken:
-            continue
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -61,20 +61,24 @@ def _free_port(taken=()) -> int:
     raise RuntimeError("no free port in 28100-28999")
 
 
-def _wait_listening(port: int, proc: subprocess.Popen) -> None:
-    for _ in range(100):
-        assert proc.poll() is None, f"process for port {port} exited with {proc.returncode}"
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"nothing listens on {port}")
+def _nginx_started(proc: subprocess.Popen, pid_file: Path) -> bool:
+    """
+    True once this nginx has bound its port: it writes its pid file only after that. False when it exited, as it
+    does when another process took the port after _free_port let it go. Not a connect: that may reach the other
+    process.
+    """
+    for _ in range(150):
+        if proc.poll() is not None:
+            return False
+        if pid_file.exists() and pid_file.read_text().strip() == str(proc.pid):
+            return True
+        time.sleep(0.1)
+    raise RuntimeError("nginx neither started nor exited")
 
 
 class Site:
-    def __init__(self, port: int, devices: Path, fingerprints: dict):
-        self.port, self.devices, self.fingerprints = port, devices, fingerprints
+    def __init__(self, port: int, devices: Path, fingerprints: dict, backend_port: int):
+        self.port, self.devices, self.fingerprints, self.backend_port = port, devices, fingerprints, backend_port
 
     def ask(self, request: bytes, sni=LIVE_HOST, device=None) -> tuple:
         """("alert", reason) when the TLS handshake fails, else ("closed", every byte nginx sent until it closed)."""
@@ -101,45 +105,48 @@ class Site:
 def site(tmp_path_factory):
     box = Sandbox(tmp_path_factory.mktemp("ra-live"))
     box.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
-    backend_port = _free_port()
-    port = _free_port({backend_port})
-    done = box.run("new", "init", LIVE_HOST, str(port), BACKEND_PORT=str(backend_port))
-    assert done.returncode == 0, done.stderr
-    for name in ("mac", "gone"):
-        assert box.run("new", "add-device", name).returncode == 0
-    pki = box.pki("new")
-    conf_dir = box.root / "ngx" / "cracked-oura"
-    conf_dir.mkdir(parents=True)
-    for name in ("ca.crt", "server.crt", "server.key"):
-        shutil.copy(pki / name, conf_dir / name)
-    lines = (pki / "devices.map").read_text().splitlines()
-    fingerprints = {line.rsplit("# ", 1)[1]: line.split()[0] for line in lines}
-    # "gone" is signed by our CA but off the device list, as after revoke-device.
-    (conf_dir / "devices.map").write_text("".join(f"{line}\n" for line in lines if not line.endswith("# gone")))
-
     prefix = box.root / "ngx"
-    rendered = box.run("new", "render", f"127.0.0.1:{port}", str(conf_dir))
-    assert rendered.returncode == 0, rendered.stderr
-    (prefix / "site.conf").write_text(rendered.stdout)
     temp_paths = "".join(
         f"    {kind}_temp_path {prefix}/tmp-{kind};\n" for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
     )
-    (prefix / "nginx.conf").write_text(
-        f"daemon off;\npid {prefix}/nginx.pid;\nerror_log {prefix}/error.log;\nevents {{}}\n"
-        f"http {{\n    access_log off;\n{temp_paths}    include {prefix}/site.conf;\n}}\n"
-    )
-    assert str(prefix).startswith("/tmp/"), "nginx runs only with a throwaway prefix under /tmp"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(box.home)}
     procs = []
     try:
-        procs.append(subprocess.Popen([sys.executable, "-c", STUB, str(backend_port)], env=env,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        _wait_listening(backend_port, procs[-1])
-        procs.append(subprocess.Popen(
-            [NGINX, "-p", str(prefix), "-c", str(prefix / "nginx.conf"), "-e", str(prefix / "error.log")],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
-        _wait_listening(port, procs[-1])
-        yield Site(port, pki / "devices", fingerprints)
+        procs.append(subprocess.Popen([sys.executable, "-c", STUB], env=env, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+        backend_port = int(procs[-1].stdout.readline())
+        # access.env's PORT is not used: render takes the address to listen on.
+        done = box.run("new", "init", LIVE_HOST, "28100", BACKEND_PORT=str(backend_port))
+        assert done.returncode == 0, done.stderr
+        for name in ("mac", "gone"):
+            assert box.run("new", "add-device", name).returncode == 0
+        pki = box.pki("new")
+        conf_dir = box.root / "ngx" / "cracked-oura"
+        conf_dir.mkdir(parents=True)
+        for name in ("ca.crt", "server.crt", "server.key"):
+            shutil.copy(pki / name, conf_dir / name)
+        lines = (pki / "devices.map").read_text().splitlines()
+        fingerprints = {line.rsplit("# ", 1)[1]: line.split()[0] for line in lines}
+        # "gone" is signed by our CA but off the device list, as after revoke-device.
+        (conf_dir / "devices.map").write_text("".join(f"{line}\n" for line in lines if not line.endswith("# gone")))
+        (prefix / "nginx.conf").write_text(
+            f"daemon off;\npid {prefix}/nginx.pid;\nerror_log {prefix}/error.log;\nevents {{}}\n"
+            f"http {{\n    access_log off;\n{temp_paths}    include {prefix}/site.conf;\n}}\n"
+        )
+        assert str(prefix).startswith("/tmp/"), "nginx runs only with a throwaway prefix under /tmp"
+        for _ in range(5):   # another process may take the free port before nginx binds it: try another
+            port = _free_port()
+            rendered = box.run("new", "render", f"127.0.0.1:{port}", str(conf_dir))
+            assert rendered.returncode == 0, rendered.stderr
+            (prefix / "site.conf").write_text(rendered.stdout)
+            procs.append(subprocess.Popen(
+                [NGINX, "-p", str(prefix), "-c", str(prefix / "nginx.conf"), "-e", str(prefix / "error.log")],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            if _nginx_started(procs[-1], prefix / "nginx.pid"):
+                break
+        else:
+            raise RuntimeError(f"nginx did not start; see {prefix}/error.log")
+        yield Site(port, pki / "devices", fingerprints, backend_port)
     finally:
         for proc in procs:
             proc.terminate()   # SIGTERM to the nginx master stops its workers too
@@ -198,14 +205,28 @@ def test_a_client_without_a_listed_certificate_gets_no_http_bytes(site, case, de
     assert site.ask(request, device=device) == ("closed", b"")
 
 
+def _answer(data: bytes) -> tuple:
+    """(status code and reason, the header lines a proxy passes on, body) of one HTTP response."""
+    head, _, body = data.partition(b"\r\n\r\n")
+    status, *headers = head.split(b"\r\n")
+    # nginx sets its own Server, Date and Connection: hop-by-hop or nginx's, not the backend's answer.
+    own = (b"server:", b"date:", b"connection:")
+    # Sorted: nginx writes Content-Type and Content-Length itself, ahead of the others; their order means nothing.
+    return status.split(b" ", 1)[1], sorted(h for h in headers if not h.lower().startswith(own)), body
+
+
 @pytest.mark.parametrize("code", [200, 400, 401, 404, 405, 409, 413, 429, 501, 507])
 def test_a_certified_client_gets_the_backend_answer_unchanged(site, code):
     fp = site.fingerprints["mac"]
     kind, data = site.ask(_get(f"/status/{code}", extra="X-Client-Fingerprint: forged\r\n"), device="mac")
-    assert kind == "closed"
-    head, _, body = data.partition(b"\r\n\r\n")
-    status = head.split(b"\r\n")[0]
-    assert status.startswith(f"HTTP/1.1 {code} ".encode()), head
-    assert b"\r\nX-Stub: yes" in head
-    # The stub's body, byte for byte, and the fingerprint nginx set replaced the forged one.
-    assert body == f"stub {code} fp={fp}\n".encode()
+    assert kind == "closed" and data.startswith(f"HTTP/1.1 {code} ".encode()), data
+    # What the stub answers when asked directly with the fingerprint nginx should have set.
+    with socket.create_connection(("127.0.0.1", site.backend_port), timeout=10) as raw:
+        raw.sendall(_get(f"/status/{code}", extra=f"X-Client-Fingerprint: {fp}\r\n"))
+        direct = b""
+        while chunk := raw.recv(65536):
+            direct += chunk
+    assert direct.endswith(f"stub {code} fp={fp}\n".encode()), direct
+    # Status, every header but nginx's own, and the body, byte for byte: so the forged
+    # fingerprint was replaced too.
+    assert _answer(data) == _answer(direct)
