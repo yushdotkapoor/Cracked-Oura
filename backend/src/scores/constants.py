@@ -1,5 +1,5 @@
 """
-Every constant of the own scores (SCORE_VERSION). Each comment gives its status: a literature key whose number is in
+Every own-score constant (SCORE_VERSION). Each comment gives its status: a literature key whose number was seen in
 the source ("confirmed"), "design choice", or "design choice, unconfirmed" for one that echoes a number seen only
 second-hand. Oura's data never sets a constant here; it only checks them.
 """

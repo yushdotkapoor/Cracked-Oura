@@ -234,6 +234,17 @@ def test_backup_setup_warns_and_goes_on_when_only_the_s3_copy_fails(server, keys
     assert "--user enable --now cracked-oura-backup.timer" in server.calls()
 
 
+def test_backup_setup_dies_when_the_first_backup_fails_otherwise(server, keys):
+    # A checkout copy whose backup-data.sh passes --check and then exits 1.
+    repo = server.root / "repo"
+    setup = _write(repo / "deploy" / "backup-setup.sh", SETUP.read_text())
+    _write(repo / "deploy" / "backup-data.sh", '#!/bin/sh\n[ "$1" = --check ] || exit 1\n')
+    result = _run([setup], server.env, stdin=_armor(keys, "--export", keys.fpr))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the first backup failed" in result.stderr
+    assert server.calls() == ""
+
+
 def _relabelled(secret: str) -> str:
     return secret.replace("PRIVATE KEY BLOCK", "PUBLIC KEY BLOCK")
 

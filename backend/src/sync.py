@@ -876,8 +876,7 @@ class SyncService:
             self._spawn(self._run_flow(resume_action, followup=followup))
             return True
 
-        self._set_state("completed", "Logged in to Oura.", last_error=None, pending_action=None)
-        await self._close_browser()
+        await self._set_state_and_close("completed", "Logged in to Oura.", last_error=None, pending_action=None)
         return False
 
     async def clear_session(self) -> Dict[str, Any]:
