@@ -1,4 +1,4 @@
-# Node.js
+# Left by the removed web dashboard on checkouts that built it; deploy/update.sh refuses a dirty checkout.
 node_modules/
 dist/
 build/
