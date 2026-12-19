@@ -2,17 +2,11 @@
 The Today screen of the phone app, built on the server (GET /api/app/v1/today, api/app_routes.py).
 
 The server owns the display choices so the phone only decodes and draws: which tiles (TODAY_TILES and
-TILE_FALLBACK), the vs-usual category and sentences, and every value string. They are ported from the web
-app, which stays their source of truth:
-
-    frontend/src/components/today/data.ts        TODAY_TILES, TILE_FALLBACK
-    frontend/src/components/drilldown/format.ts  formatMetric, formatMetricText, formatRange, diffParts
-    frontend/src/components/drilldown/describe.ts vsUsual, describeVsUsual, diffFromUsual
-    frontend/src/components/today/text.ts        heroSentence, measuredSentence
-
-backend/tests/fixtures/app_v1/wording_cases.json is run against both (pytest and `npm test`), so the two
-cannot drift. Numbers are rounded as JavaScript does (Intl.NumberFormat and Math.round), not as Python's
-round() does, so 52.5 ms reads "53 ms" on both.
+TILE_FALLBACK), the vs-usual category and sentences, and every value string. They were ported from the
+removed web app (its today/data.ts, drilldown/format.ts, drilldown/describe.ts and today/text.ts); this module
+is now their only source. backend/tests/fixtures/app_v1/wording_cases.json holds the expected strings. Numbers
+are rounded as JavaScript does (Intl.NumberFormat and Math.round), not as Python's round() does, so 52.5 ms
+reads "53 ms", as it did on the web.
 
 Data is read through data_api, the insights engine and ring.service.freshness() (no key or device file).
 

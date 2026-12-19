@@ -172,21 +172,7 @@ not check those.
 
 ### In the browser
 
-The checks above read the data the pages read. To see the pages themselves:
-
-1. Build the web UI once: `cd frontend && npm run build:web`. The server serves `frontend/dist` at `/`. (Not
-   `npm run build`: that is the desktop app's build, which deletes `frontend/dist` first and then needs
-   PyInstaller.)
-2. Set a password for the scratch instance (it prompts):
-   `CRACKED_OURA_DATA_DIR=/tmp/ring-scratch $PY -m backend.src.cli set-password`.
-3. Open `http://127.0.0.1:27537/` on the same machine and log in.
-4. **Today**: it opens on the newest ring day, the date `run` printed. Under "Key metrics" the tiles **HRV**,
-   **Resting HR**, **Total sleep**, **Efficiency** and **Fell asleep in** have values. **Deep sleep**, **REM
-   sleep**, **Temperature**, **Breathing rate** and **Steps** show `–` (Temperature is filled from the 8th ring
-   night), and so do the three scores, **Sleep**, **Readiness** and **Activity**.
-5. **Sleep**: the night chart shows the HR and HRV lines. Its four stage rows (Awake, REM, Light, Deep) are
-   there but empty, with no bars. The "Stages" card reads "Stages are not available for this night." with
-   the totals it has.
+No longer possible: the web dashboard was removed. The checks above read the data the pages read.
 
 ## The re-import check
 

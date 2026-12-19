@@ -79,9 +79,37 @@ def test_api_docs_are_not_public(anon_client, path):
     assert anon_client.get(path).status_code == 401
 
 
-def test_static_paths_are_public(anon_client):
-    assert anon_client.get("/").status_code != 401
-    assert anon_client.get("/assets/does-not-exist.js").status_code != 401
+def test_no_web_ui_is_served_even_with_a_stale_build(tmp_path):
+    # A copy of backend/ beside a stale web UI build, as a checkout that once built it has, and the old
+    # CRACKED_OURA_STATIC_DIR pointing at it: neither may be served any more.
+    import shutil
+    import subprocess
+
+    backend = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    shutil.copytree(backend, repo / "backend", ignore=shutil.ignore_patterns("__pycache__", "venv", "tests", "dist"))
+    dist = repo / "frontend" / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>stale web UI</html>")
+    (dist / "assets" / "app.js").write_text("// stale")
+    (tmp_path / "data").mkdir(mode=0o700)
+    probe = (
+        "from fastapi.testclient import TestClient\n"
+        "from backend.src.api.main import app\n"
+        f"assert __import__('backend').__file__.startswith({str(repo)!r})\n"
+        "from starlette.routing import Mount\n"
+        "assert not [r for r in app.routes if isinstance(r, Mount)]\n"
+        "c = TestClient(app)\n"
+        "for path in ('/', '/index.html', '/assets/app.js'):\n"
+        "    r = c.get(path)\n"
+        "    assert r.status_code == 404 and 'stale' not in r.text, (path, r.status_code)\n"
+        "print('ok')\n"
+    )
+    env = {**os.environ, "CRACKED_OURA_DATA_DIR": str(tmp_path / "data"), "CRACKED_OURA_STATIC_DIR": str(dist)}
+    env.pop("PYTHONPATH", None)
+    res = subprocess.run([sys.executable, "-c", probe], cwd=repo, env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert res.returncode == 0 and res.stdout.strip() == "ok", res.stderr[-2000:]
 
 
 def test_cors_preflight_is_not_blocked(anon_client):

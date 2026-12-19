@@ -1,5 +1,5 @@
 {
- "_about": "Shared by backend/tests/test_app_wording.py (backend/src/app_view.py) and frontend/src/components/today/wording.test.ts (describe.ts, text.ts, data.ts). The expected strings come from the TypeScript, the source of truth; regenerate them with the command in wording.test.ts.",
+ "_about": "Run by backend/tests/test_app_wording.py against backend/src/app_view.py. The expected strings were generated from the removed web app the wording was ported from; app_view.py is now their only source.",
  "metrics": {
   "night.average_hrv": {
    "id": "night.average_hrv",

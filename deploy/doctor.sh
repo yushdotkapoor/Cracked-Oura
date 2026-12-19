@@ -8,7 +8,7 @@
 #   [not done] <item>: <reason> → next: <the command or step that comes next>
 # Exit code 0 when every item is done, 1 otherwise (2: refused to run).
 #
-# The items: the service is active; the dashboard password is set; access.env is there; the installed nginx
+# The items: the service is active; the owner password is set; access.env is there; the installed nginx
 # site is what `oura-access.sh render` makes and is enabled; the device list has a device; the instance role is
 # live; backup.conf is there; the backup timer is enabled; lingering is on; the last backup is under 48 hours
 # old; DEST is on another filesystem than the data (docs/backup.md, "Same disk"), or ~/.ssh/authorized_keys has
@@ -88,14 +88,14 @@ else
     todo service "$UNIT is $(systemctl --user is-active "$UNIT" 2>/dev/null || true)" "systemctl --user start $UNIT"
 fi
 
-# --- The dashboard password ---------------------------------------------------------------------------------
+# --- The owner password -------------------------------------------------------------------------------------
 
 # Why the backend CLI cannot run without changing something ("" when it can), and what to do about it.
 cli_blocked="" cli_next=""
 if [ ! -d "$DATA_DIR" ]; then
     cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="systemctl --user start $UNIT"
 elif [ ! -x "$PY" ]; then
-    cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see README.md, \"Headless server\""
+    cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see docs/setup.md, step 1.2"
 elif [ "$(stat -L -c %a -- "$DATA_DIR")" != 700 ]; then
     cli_blocked="can't check: the data directory is not private, and the CLI would change that" cli_next="chmod 700 $(q "$DATA_DIR")"
 fi
@@ -104,9 +104,9 @@ if [ -n "$cli_blocked" ]; then
 else
     status=$(cli status) || status=""
     case $status in
-        *$'\n'"Password:         set ("*) done_ password "the dashboard password is set" ;;
+        *$'\n'"Password:         set ("*) done_ password "the owner password is set" ;;
         *"Password:         UNREADABLE"*) todo password "auth.json cannot be read, so nobody can sign in" "$(in_repo "$CLI set-password")" ;;
-        *"Password:         not set"*) todo password "no password, so browsers and phones cannot sign in" "$(in_repo "$CLI set-password")" ;;
+        *"Password:         not set"*) todo password "no password, so the CLI cannot sign in" "$(in_repo "$CLI set-password")" ;;
         *) todo password "\`cli status\` failed" "$(in_repo "$CLI status")" ;;
     esac
 fi

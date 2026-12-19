@@ -3,7 +3,6 @@ Cracked Oura API server.
 
 Environment:
 - CRACKED_OURA_HOST / CRACKED_OURA_PORT   bind address for `python -m backend.src.api.main` (127.0.0.1:8000)
-- CRACKED_OURA_STATIC_DIR                 built web UI served at / (default: <repo>/frontend/dist)
 - CRACKED_OURA_ALLOWED_ORIGINS            comma-separated CORS origins; unset = no CORS at all
 - CRACKED_OURA_DEBUG=1                    enables /docs, /redoc and /openapi.json
 - CRACKED_OURA_RELOAD=1 (or --reload)     auto-reload on code changes, for development only
@@ -15,12 +14,10 @@ import logging.handlers
 import os
 import sys
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import List, Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from backend.src.paths import get_user_data_dir
 
@@ -61,12 +58,6 @@ from backend.src.ring import role as ring_role  # noqa: E402
 from backend.src.sync import sync_service  # noqa: E402
 
 
-def _default_static_dir() -> Optional[Path]:
-    """<repo>/frontend/dist when running from source (this file is backend/src/api/main.py)."""
-    parents = Path(__file__).resolve().parents
-    return parents[3] / "frontend" / "dist" if len(parents) > 3 else None
-
-
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -77,16 +68,6 @@ def _allowed_origins() -> List[str]:
         logger.warning("Ignoring '*' in CRACKED_OURA_ALLOWED_ORIGINS: list explicit origins instead.")
         origins = [o for o in origins if o != "*"]
     return origins
-
-
-def _static_dir() -> Optional[Path]:
-    configured = os.getenv("CRACKED_OURA_STATIC_DIR", "").strip()
-    path = Path(configured).expanduser() if configured else _default_static_dir()
-    if path is not None and (path / "index.html").is_file():
-        return path
-    if configured:
-        logger.warning("CRACKED_OURA_STATIC_DIR=%s has no index.html; the web UI is not served.", path)
-    return None
 
 
 DEBUG = _env_flag("CRACKED_OURA_DEBUG")
@@ -150,7 +131,7 @@ app.include_router(router)
 app.include_router(ring_router)
 app.include_router(app_router)
 
-# Auth must wrap every API route (and /docs) but not the static UI mounted below.
+# Auth must wrap every API route (and /docs). Nothing else is served: there is no web UI.
 install_auth(app)
 
 # Added after auth so CORS is the outermost middleware: preflights are answered before auth
@@ -164,11 +145,6 @@ if _origins:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
-
-# Static UI last, so it never shadows an API route.
-_dist = _static_dir()
-if _dist is not None:
-    app.mount("/", StaticFiles(directory=str(_dist), html=True), name="static")
 
 
 def _is_loopback(host: str) -> bool:

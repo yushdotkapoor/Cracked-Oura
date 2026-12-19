@@ -64,22 +64,15 @@ new terminal without that variable.
 Every Server command below runs from `~/Oura`. In a new terminal, run `cd ~/Oura` and
 `echo "${CRACKED_OURA_DATA_DIR-unset}"` first; the second must print `unset`.
 
-### 1.2 Server: install the backend and the web UI
+### 1.2 Server: install the backend
 
 ```sh
 python3 --version
 python3 -m venv backend/venv
 backend/venv/bin/python -m pip install -r backend/requirements.txt
-backend/venv/bin/python -m playwright install chromium
-cd frontend
-npm ci --legacy-peer-deps
-npm run build:web
-cd ..
-ls frontend/dist/index.html
 ```
 
-**Success:** the first line prints 3.11 or later, and the last line lists the file. Chromium is the
-hidden browser for the Oura sign-in.
+**Success:** the first line prints 3.11 or later, and pip ends without an error.
 
 **If it fails:**
 
@@ -93,16 +86,14 @@ hidden browser for the Oura sign-in.
   uv pip install --python backend/venv/bin/python -r backend/requirements.txt
   ```
 
-- Use `npm run build:web`, never `npm run build`. That one is the desktop app's build: it deletes
-  `frontend/dist` and then fails on PyInstaller.
-
-### 1.3 Server: set the dashboard password
+### 1.3 Server: set the owner password
 
 ```sh
 backend/venv/bin/python -m backend.src.cli set-password
 ```
 
-Pick a strong password and keep it in your password manager.
+Pick a strong password and keep it in your password manager. The CLI signs in with it, for example
+to import an Oura export (6.10).
 
 **Success:** `Password set. All existing browser/phone sessions have been signed out.`
 
@@ -138,8 +129,7 @@ your router. Step 2 is the only way in from outside.
 ## 2. Remote access
 
 nginx answers only devices that hold a key you issued. Everyone else gets a closed connection, with
-no login page. The iPhone app needs this setup: Tailscale or an SSH tunnel (README) are not enough
-for it.
+no login page. The iPhone app needs this setup: Tailscale or an SSH tunnel are not enough for it.
 
 ### 2.1 Server: make the private CA for your DNS name
 
@@ -148,7 +138,7 @@ deploy/remote-access/oura-access.sh list
 ```
 
 - It prints `Address: https://<host>:<port> …`: remote access is set up already. Don't run `init`
-  again. Go to 2.2.
+  again. Go to 2.3.
 - It prints `error: run 'oura-access.sh init <hostname>' first`: run the two lines below. Type your DNS
   name at the prompt.
 
@@ -172,16 +162,10 @@ deploy/remote-access/oura-access.sh list
 
 **Success:** `deploy/remote-access/oura-access.sh list` prints `Address: https://…:27443 …`.
 
-### 2.2 Server: a key for each browser device
+### 2.2 Server: a key for each browser device (no longer used)
 
-Not with `sudo`:
-
-```sh
-deploy/remote-access/oura-access.sh add-device mac
-deploy/remote-access/oura-access.sh add-device iphone
-```
-
-**Success:** each prints the files it made, under `~/.local/share/CrackedOura/pki/devices/`.
+No longer used: it made keys for the web dashboard in a browser, which is gone. The app gets its own key
+in 5.2.
 
 ### 2.3 Server: install the nginx site, then forward the port
 
@@ -208,55 +192,14 @@ Know its limit: this step runs the checkout's own `oura-access.sh` and template 
 service runs as your user from that same checkout. So whoever takes over the service can change what
 this step runs; its checks on `pki/` do not prevent that.
 
-### 2.4 Mac: install the device keys on the Mac and the iPhone
+### 2.4 Mac: install the device keys on the Mac and the iPhone (no longer used)
 
-Type the name you use to reach the server with ssh (as in `ssh <name>`) when `read` waits, then
-Return. The folder is not in Desktop or Documents, which may sync to iCloud.
+No longer used: it installed the browser keys of 2.2. The app installs its own in 5.6.
 
-```sh
-read -r SERVER
-mkdir -m 700 ~/oura-bundle
-scp "$SERVER:.local/share/CrackedOura/pki/devices/mac.mobileconfig" ~/oura-bundle/
-scp "$SERVER:.local/share/CrackedOura/pki/devices/iphone.mobileconfig" ~/oura-bundle/
-open ~/oura-bundle
-```
+### 2.5 Mac: sign in to Oura (the export automation) (no longer used)
 
-- **Mac:** double-click `mac.mobileconfig`, then install it in System Settings (search for
-  "Profiles").
-- **iPhone:** in the Finder window, Control-click `iphone.mobileconfig`, choose **Share** >
-  **AirDrop** and pick the iPhone. On the iPhone, install it in Settings (**Profile Downloaded**).
-  Then turn on the CA: Settings > General > About > Certificate Trust Settings.
-
-Each asks for its password. Read it on the server and type it; never copy a password file to the Mac:
-
-```sh
-cat ~/.local/share/CrackedOura/pki/devices/mac.password
-cat ~/.local/share/CrackedOura/pki/devices/iphone.password
-```
-
-Then delete the copies on the Mac:
-
-```sh
-rm -r ~/oura-bundle
-```
-
-**Success:** on each device, Safari opens the address `list` printed and shows the login page. Log in
-with the password of 1.3. On the iPhone, **Add to Home Screen** shows a letter as the icon; for the
-real icon, run `deploy/remote-access/oura-access.sh icon-profile` on the server and install the
-profile it names the same way.
-
-**If it fails:** a closed connection means the device has no key, or the port is not forwarded. If it
-works over mobile data but not on your home Wi-Fi, the router has no NAT loopback: add the local DNS
-record of 2.3.
-
-### 2.5 Mac: sign in to Oura (the export automation)
-
-In the dashboard, open **Settings > Sync**, enter your Oura email and choose **Sign in to Oura**. Oura
-emails you a code; enter it in the same screen. The daily export then runs on its own until Oura asks
-for a new code.
-
-Keep the Oura membership and this export automation on until the final export after reset day
-(6.10).
+No longer used: the export automation is gone. You request Oura exports yourself and import them with
+the CLI (6.10).
 
 ## 3. Backups
 
@@ -763,11 +706,10 @@ successful backup less than 48 hours old; the daily timer keeps it fresh.
 > 5. A restore test has really succeeded: PASS in 3.5. A run that printed only `ok` does not count.
 >    Its key lines come in 6.5, and again in 6.10 once the ring holds the key.
 > 6. Part 1 of the wizard is finished: it has reached its page P5, "Ready for reset day. …" (6.3).
-> 7. The Oura membership and the dashboard's Oura export automation (2.5) are still on, and you know
->    when to take the final Oura export: on reset day, after R2's "Sync the ring one last time in the
->    Oura app". The readings that sync uploads reach Cracked Oura only through an export requested
->    after it. Keep the membership and the automation until that export has arrived and been imported
->    (6.10).
+> 7. The Oura membership is still on, and you know when to take the final Oura export: on reset day,
+>    after R2's "Sync the ring one last time in the Oura app". The readings that sync uploads reach
+>    Cracked Oura only through an export requested after it. Keep the membership until that export has
+>    arrived and been imported (6.10).
 > 8. On reset day, before P5's **Continue**: the Oura app (battery icon > **My Devices**) shows Ring 5
 >    and firmware 2.2.12. The firmware can change between part 1 and reset day.
 
@@ -1028,7 +970,7 @@ Start 6.10 once that pull has finished (6.10's `tail` line shows it).
 
 From here on the archives hold the ring's key and its registration.
 
-### 6.10 Mac, then the dashboard: the restore test with the key, and the final Oura export
+### 6.10 Mac, then Server: the restore test with the key, and the final Oura export
 
 1. On the Mac, check that 6.9's pull has finished: run this until its last line is
    `<date> <time> ok`, with a time after 6.9's `kickstart`.
@@ -1050,11 +992,28 @@ From here on the archives hold the ring's key and its registration.
    `none: the archive has no ring_keys.json`, the serial is not listed, or the fingerprint differs,
    the archives do not hold the ring's key: stop and ask. Send only the lines of the restore
    block, never `show-key`'s output: it is the key in clear.
-2. Request the final Oura export now: let the dashboard's Oura export automation request it, or request
-   it yourself at https://membership.ouraring.com/data-export. Any export requested from now on was
-   requested after R2's last Oura sync, so it holds that sync's readings. When it has arrived, import
-   it (the automation does, or import the zip on the dashboard). Only then cancel the membership or
-   turn the automation off.
+2. Request the final Oura export now, at https://membership.ouraring.com/data-export. Any export
+   requested from now on was requested after R2's last Oura sync, so it holds that sync's readings.
+   When it has arrived, download the zip into Downloads on the Mac. Then, on the Mac, type the
+   server's ssh name when `read` waits:
+
+   ```sh
+   read -r SERVER
+   ZIP=$(ls -t ~/Downloads/*.zip | head -1)
+   echo "$ZIP"
+   scp "$ZIP" "$SERVER:oura-export.zip"
+   ```
+
+   The `echo` line must name the export you just downloaded; if it names another file, stop and ask.
+   Then, on the server:
+
+   ```sh
+   cd ~/Oura
+   backend/venv/bin/python -m backend.src.cli import ~/oura-export.zip
+   ```
+
+   It asks for the owner password (1.3). Only after the import has succeeded cancel the membership,
+   then delete the copies: `rm ~/oura-export.zip` on the server, and the zip in Downloads on the Mac.
 
 ### 6.11 From now on, never
 
@@ -1095,7 +1054,7 @@ service last started on, when git still knows it. In this order, it:
 1. refuses if, for example, another run holds its lock, a stop marker is there (below), the service
    runs from another checkout, the checkout has changes, or `deploy/backup-data.sh --check` fails;
 2. pulls (`git pull --ff-only`). After a rollback, it first returns the checkout to `main` by itself;
-3. updates the Python packages (with uv or pip, whichever made the venv) and the web UI;
+3. updates the Python packages (with uv or pip, whichever made the venv);
 4. takes a backup;
 5. restarts the service and checks it: the health answer, the unit, the journal (no `ERROR`,
    `Traceback`, `Could not` or `Cannot add`) and the `ring_decode_state` schema;
@@ -1208,21 +1167,17 @@ git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
 git checkout --detach "$OLD"
 backend/venv/bin/python -m pip install -r backend/requirements.txt
-cd frontend
-npm ci --legacy-peer-deps
-npm run build:web
-cd ..
 test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura/deployed)" = "$OLD" && echo "on the deployed commit"
 ```
 
 - The last line must print exactly `on the deployed commit`. If it prints nothing, or a line before it
-  printed an error (`fatal:`, `error:`, `ERROR`, `npm ERR!`), stop and ask, and restore nothing: the
+  printed an error (`fatal:`, `error:`, `ERROR`), stop and ask, and restore nothing: the
   checkout may still hold the new code.
 - The `update-ref` and `symbolic-ref` lines let the next `deploy/update.sh` return to `main` by itself,
   as after a rollback. With no schema version recorded for that commit, a later failed update stops
   instead of rolling back.
 - With a venv that has no pip, use `uv pip install --python backend/venv/bin/python -r
-  backend/requirements.txt` (1.2). Never `npm run build` (1.2).
+  backend/requirements.txt` (1.2).
 - If you are asked to restore a backup: restore the one you are asked to, now, with the service still
   stopped. An archive `deploy/update.sh` just took is on the server only, until the Mac's next pull.
   So first, on the Mac, pull at once as in 3.4:
@@ -1356,8 +1311,8 @@ is the dashboard access.
 **If it fails:** the code is wrong, used or older than 10 minutes. Check it, or run the command again: a new
 code replaces the earlier one. Access that exists already keeps working until the new code is used.
 
-No dashboard page can give this access, and no browser session can. It comes only from the one request that
-your command on the server has allowed.
+Nothing but this command gives this access: it comes only from the one request that your command on the
+server has allowed.
 
 To end the dashboard access alone (also a code you printed and did not use):
 
@@ -1374,10 +1329,9 @@ read the dashboard pages until the device is revoked.
 **After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
 and must be revoked again ([disaster-restore.md](disaster-restore.md)).
 
-**The phone's Safari profile is optional from here on.** Ring Sync does not use the profile you installed in 2.4:
-it has its own certificate. Keep the profile if you still open the dashboard in Safari or from the home-screen
-icon on this phone: of the dashboard, Ring Sync shows only **Today**. If you don't need that, retire the
-phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), never by the app name you gave
+**An old Safari profile is no longer used.** If you installed browser keys before the web dashboard was
+removed (the old 2.2 and 2.4), Ring Sync does not use them: it has its own certificate. Retire the phone's
+browser device as in 8.2, by its **browser** name (`iphone` in the old 2.2), never by the app name you gave
 `add-app` in 5.2, which would stop the uploads. Check the name first:
 
 ```sh
@@ -1390,11 +1344,12 @@ The browser name is in the first list and **not** in the second. A name that is 
 `revoke-device` does not ask, and ends its uploads at once. If the second list does not show the app's name,
 or prints an error, stop: the check proves nothing then.
 
-Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only your dashboard's
+Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only the old browser
 entries under **Configuration Profile**: "Cracked Oura access (…)" with the browser name and, if it is there,
 "Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is Ring Sync, and
-deleting it loses the ring's key. Remove the home-screen icon only if iOS says **Delete Bookmark**; if it says
-**Remove App** or **Delete App**, cancel. To have it back, do 8.1 for this phone.
+deleting it loses the ring's key. Remove a home-screen icon of the old dashboard only if iOS says **Delete
+Bookmark**; if it says **Remove App** or **Delete App**, cancel. A Mac with an old browser key: retire it the
+same way, by its name in the first list (`mac` in the old 2.2).
 
 ### 7.7 iPhone, then Server: send and read the sync log
 
@@ -1454,17 +1409,9 @@ The phone keeps its own copy, and its next send brings these lines back. Backups
 
 ## 8. Recurring chores
 
-### 8.1 Server: add a browser device (a new Mac, an iPad, another phone's browser)
+### 8.1 Server: add a browser device (no longer used)
 
-Pick a new name (lowercase letters, digits and `-`), then:
-
-```sh
-read -r -p 'Device name: ' DEVICE
-deploy/remote-access/oura-access.sh add-device "$DEVICE"
-sudo deploy/remote-access/oura-access.sh install
-```
-
-Install its `.mobileconfig` on the device as in 2.4, with its password from `$DEVICE.password`.
+No longer used: there is no web dashboard to open in a browser. A new phone gets the app as in 4 and 5.
 
 The ring itself stays with the one iPhone that holds its key. Never take it over (8.4) on a second
 phone while this one still syncs it.
@@ -1555,7 +1502,7 @@ pairing, so close to the ring it could still read it, until the ring gets a new 
 > app included: this version cannot set a reset ring up again. Do step 1 at once, then stop and ask.
 
 1. **Server:** retire the lost phone, first of all. Run 8.2 once for each name it has: its app name (5.2) and,
-   unless you retired it already, its browser name (`iphone` in 2.2). It can then no longer reach your server.
+   if it still has one, its old browser name (`iphone` in the old 2.2). It can then no longer reach your server.
 2. **New phone:** install the app (step 4), give it its own name and bundle (5.2 to 5.7), and take the ring
    over (8.4).
 3. Let it finish one sync: that one measures the ring's clock. The reset needs a second complete sync, and

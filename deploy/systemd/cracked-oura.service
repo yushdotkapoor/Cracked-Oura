@@ -10,11 +10,11 @@
 # Logs: journalctl --user -u cracked-oura -f
 #
 # It listens on 127.0.0.1:27419 only (an uncommon port, so it won't clash with
-# dev servers or the desktop app on 8000). Reach it with `tailscale serve` or an SSH tunnel
-# (see README, "Headless server"); never open the port to the internet.
+# dev servers on 8000). Reach it from outside only through nginx with client certificates
+# (docs/setup.md, step 2); never open the port to the internet.
 
 [Unit]
-Description=Cracked Oura (dashboard + daily Oura sync)
+Description=Cracked Oura (server for the Ring Sync iPhone app)
 After=network-online.target
 Wants=network-online.target
 
