@@ -336,7 +336,7 @@ def data_range(engine: Optional[Engine] = None) -> Optional[tuple]:
     """
     (first_day, last_day) with any daily data, or None for an empty database.
     Once a ring is registered, days with a sleep session and the last day with ring heart rate count
-    too, so the last day is always one /api/day can show. With no ring the answer is unchanged.
+    too, so the last day always has something to show. With no ring the answer is unchanged.
     """
     from .ring.db import sql_datetime
     from .ring.intervals import first_cutover_local

@@ -37,6 +37,8 @@ at commit e57c43c, crates/oura-link/src/client.rs:943, used under its licence:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 """
+import builtins
+import errno
 import hashlib
 import http.server
 import io
@@ -1585,13 +1587,49 @@ def received(served, monkeypatch):
     return seen
 
 
+class _WatchedExport:
+    """The export file cli import opens, recording each read's size; it can fail the reads after the first few."""
+
+    def __init__(self, path, mode, fail_after=None):
+        self._file, self.sizes, self._fail_after = builtins.open(path, mode), [], fail_after
+
+    def read(self, size=-1):
+        self.sizes.append(size)
+        if self._fail_after is not None and len(self.sizes) > self._fail_after:
+            raise OSError(errno.EIO, "Input/output error")
+        return self._file.read(size)
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._file.close()
+
+
+def watch_export(monkeypatch, fail_after=None):
+    opened = []
+
+    def watched_open(path, mode="r", *args, **kwargs):
+        opened.append(_WatchedExport(path, mode, fail_after))
+        return opened[-1]
+
+    monkeypatch.setattr(cli, "open", watched_open, raising=False)  # shadows the builtin in cli only
+    return opened
+
+
 def test_import_uploads_the_export_and_the_service_imports_it(served, received, tmp_path, capsys, monkeypatch):
     served.kept.keep(EXPORT_A)                                          # a kept copy, removed by a completed import
     received.clear()
     export = tmp_path / "my export.zip"
     export.write_bytes(os.urandom(3 * 1024 * 1024 + 7))                # several upload chunks
+    opened = watch_export(monkeypatch)
     code, out, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
     assert code == 0, err
+    sizes = opened[0].sizes                                             # streamed: read in bounded chunks
+    assert len(sizes) == 5 and all(0 < size <= cli._UPLOAD_CHUNK_BYTES for size in sizes)
     assert f"{export} was imported." in out
     assert received == [(export.read_bytes(), "uploads")]               # by the service, from its upload folder
     assert served.kept.files() == {}
@@ -1650,7 +1688,53 @@ def test_import_reports_what_the_service_refused(served, received, tmp_path, cap
     export.write_bytes(b"0" * 5_000_000)  # refused at its Content-Length while the CLI is still sending
     code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
     assert code == 1 and "upload limit" in err and "Nothing was imported" in err
+    assert "(CRACKED_OURA_MAX_UPLOAD_MB on the service sets the limit)" in err  # the 413 answer, not a lost one
     assert len(received) == 2
+
+
+def test_import_signs_out_after_a_refused_upload(served, received, tmp_path, capsys, monkeypatch):
+    from backend.src.ingestion.manager import InvalidExportError
+    from backend.src.sync import sync_service
+
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_C)
+
+    def refused(*expected):
+        code, _, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                  stdin=PASSWORD + "\n")
+        assert code == 1 and all(text in err for text in expected), err
+        assert auth.auth_summary()["active_sessions"] == 0               # signed out again
+        assert "Warning" not in err
+
+    sync_service._acquire()
+    try:
+        refused("busy")                                                 # 409
+    finally:
+        sync_service._release()
+    served.kept.state.error = InvalidExportError("This ZIP is not an Oura export.")
+    refused("was not imported")                                         # 400
+    served.kept.state.error = None
+    monkeypatch.setenv("CRACKED_OURA_MAX_UPLOAD_MB", "0.01")
+    export.write_bytes(b"0" * 5_000_000)
+    refused("CRACKED_OURA_MAX_UPLOAD_MB on the service sets the limit")  # 413
+
+
+def test_import_stops_at_once_when_the_export_cannot_be_read(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(os.urandom(3 * 1024 * 1024))
+    watch_export(monkeypatch, fail_after=1)                             # the second chunk's read fails
+    started = time.monotonic()
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                              stdin=PASSWORD + "\n")
+    assert code == 1
+    assert "could not be read on this machine (Input/output error)" in err and "Nothing was imported" in err
+    assert time.monotonic() - started < 30                              # not left waiting for an answer
+    assert auth.auth_summary()["active_sessions"] == 0                   # signed out again
+    assert received == []
 
 
 def test_import_of_a_path_that_is_not_a_file_contacts_no_service(kept, closed_port, tmp_path, capsys, monkeypatch):

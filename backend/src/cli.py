@@ -111,7 +111,7 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     info = auth.auth_summary()
     print(f"Data directory:   {info['data_dir']}")
     if not info["password_set"]:
-        print("Password:         not set (browser/phone access is disabled)")
+        print("Password:         not set (password sign-in, used by `cli import` and `cli import-retry`, is off)")
         print("Run `python -m backend.src.cli set-password` to enable it.")
     elif not info["password_readable"]:
         print(f"Password:         UNREADABLE ({info['auth_file']} is damaged); run set-password to reset it")
@@ -1437,6 +1437,15 @@ class _Unreachable(Exception):
     """No HTTP answer came: refused, reset, timed out, or the TLS handshake failed."""
 
 
+def _read_chunk(export: BinaryIO) -> bytes:
+    """The next upload chunk. A local read error stops the upload at once: the service gets a cut-off body."""
+    try:
+        return export.read(_UPLOAD_CHUNK_BYTES)
+    except OSError as e:
+        raise _Refused(f"The export could not be read on this machine ({e.strerror or e.__class__.__name__}); the "
+                       "upload was stopped. Nothing was imported.") from None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is never followed: it could carry the token or the session to another address."""
 
@@ -1564,10 +1573,10 @@ class _Service:
             conn.endheaders()
             try:
                 conn.send(head)
-                while chunk := export.read(_UPLOAD_CHUNK_BYTES):
+                while chunk := _read_chunk(export):
                     conn.send(chunk)
                 conn.send(tail)
-            except OSError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass  # the service answered early and closed the connection: its answer is read below
             with conn.getresponse() as response:
                 status, raw, headers = response.status, response.read(_MAX_RESPONSE_BYTES), response.headers
@@ -1597,11 +1606,11 @@ class _Service:
         if password_stdin:
             password = sys.stdin.readline().rstrip("\r\n")
         else:
-            password = getpass.getpass("Dashboard password: ")
+            password = getpass.getpass("Owner password: ")
         status, body, headers = self.call("POST", _LOGIN_ROUTE, {"password": password}, timeout=_LOGIN_TIMEOUT_S)
         if status != 200:
             reasons = {401: "The password was not accepted.",
-                       409: "The service has no dashboard password yet (`cli set-password` sets one).",
+                       409: "The service has no owner password yet (`cli set-password` sets one).",
                        429: "Too many failed sign-ins; wait 15 minutes."}
             raise _Refused(f"{reasons.get(status, f'Signing in failed (HTTP {status}).')} Nothing was imported.")
         cookie = SimpleCookie()
@@ -1962,7 +1971,7 @@ def _add_import_command(commands) -> None:
                              "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
                              "http://127.0.0.1:8000)")
     upload.add_argument("--password-stdin", action="store_true",
-                        help="read the dashboard password from the first line of stdin instead of prompting")
+                        help="read the owner password from the first line of stdin instead of prompting")
     upload.set_defaults(func=_cmd_import)
 
 
@@ -1977,7 +1986,7 @@ def _add_import_retry_command(commands) -> None:
                             "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
                             "http://127.0.0.1:8000)")
     retry.add_argument("--password-stdin", action="store_true",
-                       help="read the dashboard password from the first line of stdin instead of prompting")
+                       help="read the owner password from the first line of stdin instead of prompting")
     retry.set_defaults(func=_cmd_import_retry)
 
 
