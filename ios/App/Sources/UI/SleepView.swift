@@ -77,6 +77,8 @@ private struct NightContent: View {
             .accessibilityHint("Shows another sleep of this night")
         }
         if let hero = sleep.hero { NightHero(sleep: sleep, hero: hero, go: go) }
+        // Said once for the whole night, with or without a hero.
+        if sleep.isRingNight { StatusPill(text: "Estimated by the ring", tone: .neutral) }
         if sleep.stages != nil || sleep.heartRate != nil || sleep.hrv != nil { NightChartsCard(sleep: sleep) }
         if !sleep.stageRows.isEmpty { StageRowsCard(rows: sleep.stageRows, go: go) }
         if !sleep.numbers.isEmpty { NumbersGrid(rows: sleep.numbers, go: go) }
@@ -86,8 +88,7 @@ private struct NightContent: View {
 
 // MARK: - The hero
 
-/// The score as a ring with the server's sentence; a night without one (a ring night) leads with its total sleep. A ring
-/// night says once, here, that its amounts are estimated.
+/// The score as a ring with the server's sentence; a night without one (a ring night) leads with its total sleep.
 private struct NightHero: View {
     let sleep: SleepFace
     let hero: UsualRow
@@ -108,7 +109,6 @@ private struct NightHero: View {
                         .accessibilityLabel(Text(verbatim: hero.spoken))
                     }
                     if let text = hero.sentence ?? hero.phrase { InsightLine(text: text) }
-                    if sleep.isRingNight { StatusPill(text: "Estimated by the ring", tone: .neutral) }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
@@ -129,11 +129,11 @@ private struct NightChartsCard: View {
 
     var body: some View {
         GlowCard {
-            if let text = selected.flatMap({ sleep.reading(at: $0) }) ?? sleep.span {
-                Text(verbatim: text)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(selected == nil ? Theme.Palette.textMuted : Theme.Palette.text)
-            }
+            // Always one line, so the charts never move while a finger reads them.
+            Text(verbatim: selected.flatMap({ sleep.reading(at: $0) }) ?? sleep.span ?? " ")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(selected == nil ? Theme.Palette.textMuted : Theme.Palette.text)
+                .lineLimit(1)
             if let lane = sleep.stages {
                 StageLaneChart(lane: lane, sleep: sleep, selected: $selected, axis: sleep.heartRate == nil && sleep.hrv == nil, labelWidth: labelWidth)
             }

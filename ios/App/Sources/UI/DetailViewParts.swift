@@ -117,11 +117,10 @@ struct LinkedCard<Content: View>: View {
 }
 
 extension View {
-    /// A detail screen's page: the theme's dark background under dark system controls and a dark navigation bar.
+    /// A detail screen's page: the theme's dark background under a dark navigation bar (the app's root sets dark).
     @MainActor
     func detailPage() -> some View {
         background(Theme.Palette.background.ignoresSafeArea())
-            .environment(\.colorScheme, .dark)
             .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarColorScheme(.dark, for: .navigationBar)

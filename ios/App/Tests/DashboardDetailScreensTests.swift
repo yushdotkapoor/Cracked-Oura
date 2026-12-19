@@ -63,7 +63,8 @@ final class DashboardDetailScreensTests: XCTestCase {
         XCTAssertEqual(line.points.map(\.run), [0, 0, 1, 2, 2])
         XCTAssertEqual(line.points.map(\.isAlone), [false, false, true, false, false])
         XCTAssertTrue(line.range.contains(50) && line.range.contains(54))
-        XCTAssertEqual(line.text(at: 770, origin: face.origin), "22:36 · 52 bpm", "the nearest point")
+        XCTAssertEqual(line.value(at: 770), "52 bpm", "the nearest point")
+        XCTAssertTrue(face.reading(at: 770)?.hasPrefix("22:36 · 52 bpm") == true, "the finger's time, then each line")
         XCTAssertEqual(line.summary, "Heart rate from 50 bpm to 54 bpm")
         XCTAssertEqual(face.clock(600), "22:34")
         XCTAssertNil(NightLine(NightSeries(start: "2026-12-09T22:34:00", t: [0, 60], v: [nil, nil]), origin: 0, label: "", unit: ""))
@@ -260,6 +261,29 @@ final class DashboardDetailScreensTests: XCTestCase {
         let reading = try XCTUnwrap(ring.reading(at: 600))
         XCTAssertTrue(reading.hasPrefix("22:34 · ") && reading.contains(" bpm") && reading.contains(" ms"), reading)
         XCTAssertEqual(try XCTUnwrap(SleepFace.minutes(try XCTUnwrap(try Self.night("night_export_only").session.totals.first))), 395, accuracy: 1e-9, "6h 35m")
+    }
+
+    private static func totals(_ change: @escaping (inout [[String: Any]]) -> Void) -> (inout [String: Any]) -> Void {
+        editSession { s in
+            var rows = s["totals"] as? [[String: Any]] ?? []
+            change(&rows)
+            s["totals"] = rows
+        }
+    }
+
+    func testAStageShareIsRoundedNotCut() throws {
+        // 10.6 of 405.6 minutes is 2.61%.
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in
+            if let awake = rows.firstIndex(where: { $0["id"] as? String == "night.awake_time" }) { rows[awake]["value"] = 10.6 }
+        }))
+        XCTAssertEqual(face.stageRows.first?.stage, .awake)
+        XCTAssertEqual(face.stageRows.first?.percent, "3%")
+    }
+
+    func testNoStageRowsWithoutDeepSleep() throws {
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in rows.removeAll { $0["id"] as? String == "night.deep_sleep" } }))
+        XCTAssertEqual(face.stageRows, [], "light and REM alone are not the night's stages")
+        XCTAssertTrue(face.numbers.contains { $0.id == "night.light_sleep" }, "their times stay as numbers")
     }
 
     // MARK: Trends

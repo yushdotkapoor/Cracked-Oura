@@ -138,13 +138,7 @@ struct NightLine: Equatable {
 
     var lastX: Double { points.last?.x ?? 0 }
 
-    /// What a finger on the chart reads: the nearest point's time and value, "02:14 · 54 bpm".
-    func text(at x: Double, origin: Int) -> String? {
-        guard let point = nearest(x) else { return nil }
-        return LocalTime.clock(origin + Int(point.x.clamped)) + " · " + TodayText.value(point.value, kind: .number, unit: unit)
-    }
-
-    /// The nearest point's value alone, "54 bpm".
+    /// What a finger on the chart reads: the nearest point's value, "54 bpm".
     func value(at x: Double) -> String? { nearest(x).map { TodayText.value($0.value, kind: .number, unit: unit) } }
 
     private func nearest(_ x: Double) -> Point? { points.min(by: { abs($0.x - x) < abs($1.x - x) }) }
