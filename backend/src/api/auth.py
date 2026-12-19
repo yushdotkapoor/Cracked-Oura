@@ -2,8 +2,8 @@
 Authentication for the Cracked Oura API.
 
 Three ways to authenticate, tried in this order:
-- Desktop: Electron generates a random launch token on every start and passes it to the
-  backend as CRACKED_OURA_API_TOKEN. Its requests carry `Authorization: Bearer <token>`.
+- Launch token: the server is started with it in CRACKED_OURA_API_TOKEN, and requests carry
+  `Authorization: Bearer <token>`.
 - Ring upload app: a device token `Authorization: Bearer cor1_...` (backend/src/ring/devices.py,
   design B1). It is valid only under /api/ring/v1/. A `cor1_` bearer that does not verify is
   refused with 401 `bad_token` and never falls through to the session cookie.
@@ -12,8 +12,7 @@ Three ways to authenticate, tried in this order:
 
 Public interface:
 - install_auth(app) registers the auth middleware, the /api/auth/* router and the
-  security-header middleware. main.py calls it once, after including the other routers and
-  before mounting static files.
+  security-header middleware. main.py calls it once, after including the other routers.
 - is_password_set() reports whether a password has been configured.
 
 State lives in <data_dir>/auth.json (mode 0600, written atomically). Login rate-limit counters

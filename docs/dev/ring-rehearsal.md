@@ -160,19 +160,13 @@ it refused.
 | status shows pending | an upload marks the ring for decoding (`decode.pending` in `GET /api/ring/v1/status`) |
 | status then shows last_ok, decode.pending false | the server's decode loop picked the ring up and finished a run that covered every upload (`decode.last_ok_at_ms` after the last upload's `server_time_ms`, `last_error` null). It ticks every 30 s; `run` waits up to 180 s |
 | the uploads are in D | after the uploads, the server's ring view (record count, last upload time) still equals `--data-dir`'s database, read-only: the batches went into that directory and the checks are about it. Against a server on a copy of D this fails, because the batches went to the copy |
-| Today opens on the newest ring day | `GET /api/day/latest`, the request the Today page makes with no day in its URL (`frontend/src/pages/TodayPage.tsx`, `dayQ`), answers the local date of the last synthetic night's end |
-| Today shows the ring tiles of F3 | the same response's `metrics`: HRV, lowest heart rate, total sleep, efficiency and latency are filled. Deep sleep, REM, breathing rate, steps and Oura's temperature deviation are empty, and so are the three Oura scores. The temperature tile's stand-in, `body.skin_temp_deviation`, is empty for the first 7 ring nights and filled from the 8th (`frontend/src/components/today/data.ts`, `backend/src/raw_metrics.py`) |
-| the ring's temperature readings give a skin temperature for every ring night | the decoder read the ring's temperature records (0x46, 0x75): `GET /api/metrics/series?ids=body.skin_temp` for the rehearsed nights, the daily series the Compare page reads (`frontend/src/components/compare/TagCompare.tsx`), has a value on every night. The Today temperature tile cannot show this before the 8th night, so without this check a run of fewer nights would pass with no temperature decoded at all |
-| Sleep shows the ring night with its two charts | `GET /api/nights/latest`, the Sleep page's request (`frontend/src/pages/SleepPage.tsx`, `nightQ`): the main session is the ring's (`ring-SYNTHETIC0001-…`), on the newest ring day, and its `heart_rate` and `hrv` series, the two lines of the night chart (`NightPanels.tsx`), are not empty |
-| Sleep shows "Stages are not available for this night." | the main session's deep, REM and light durations are all null. That is the condition under which `StageBreakdown.tsx` shows that text instead of percentages |
+| Today opens on the newest ring day | `GET /api/day/latest` answers the local date of the last synthetic night's end |
+| Today shows the ring tiles of F3 | the same response's `metrics`: HRV, lowest heart rate, total sleep, efficiency and latency are filled. Deep sleep, REM, breathing rate, steps and Oura's temperature deviation are empty, and so are the three Oura scores. The temperature tile's stand-in, `body.skin_temp_deviation`, is empty for the first 7 ring nights and filled from the 8th (`backend/src/raw_metrics.py`) |
+| the ring's temperature readings give a skin temperature for every ring night | the decoder read the ring's temperature records (0x46, 0x75): `GET /api/metrics/series?ids=body.skin_temp` for the rehearsed nights, the daily series, has a value on every night. The Today temperature tile cannot show this before the 8th night, so without this check a run of fewer nights would pass with no temperature decoded at all |
+| Sleep shows the ring night with its two charts | `GET /api/nights/latest`: the main session is the ring's (`ring-SYNTHETIC0001-…`), on the newest ring day, and its `heart_rate` and `hrv` series are not empty |
+| Sleep shows "Stages are not available for this night." | the main session's deep, REM and light durations are all null. That is the condition for showing that text instead of percentages |
 
-The Today page also calls `GET /api/nights/{day}`, `/api/insights/baselines`, `/api/insights/anomalies` and
-`/api/insights/summary`, and the Sleep page `GET /api/day/{day}` and `/api/insights/baseline-series`. `run` does
-not check those.
-
-### In the browser
-
-No longer possible: the web dashboard was removed. The checks above read the data the pages read.
+`run` does not check `/api/insights/*`, `GET /api/day/{day}` or `GET /api/nights/{day}`.
 
 ## The re-import check
 

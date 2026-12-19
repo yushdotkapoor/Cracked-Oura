@@ -302,7 +302,7 @@ class IngestionBase:
     def _parse_sequence_to_timestamped_list(self, val, start_time: datetime, interval_seconds: int):
         """
         Robustly parses various sequence formats (JSON, AST, comma-separated) 
-        into a uniform list of timestamped objects for the frontend.
+        into a uniform list of timestamped objects for the app.
         """
         if pd.isna(val) or val == "":
             return None

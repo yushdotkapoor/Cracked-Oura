@@ -29,8 +29,8 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 ## Removed (2026-12-18)
 
-- ✅ The web dashboard (React, Electron, the "Night glow" web UI): the server no longer builds or serves it. The
-  `frontend/` tree goes in a following change.
+- ✅ The web dashboard (React, Electron, the "Night glow" web UI): the server no longer builds or serves it, and its
+  source is deleted (it is in the git history).
 - ✅ The AI advisor (Ollama chat).
 - ✅ The Oura export automation (Playwright sign-in to the Oura site): request the export yourself and import it.
 

@@ -34,8 +34,7 @@ Mac or iPhone steps.
 
 ## What you need
 
-- A Linux server that is always on, with git, Python 3.11 or later, Node.js 22.12 or later, sqlite3,
-  gpg and nginx, and `sudo` for you.
+- A Linux server that is always on, with git, Python 3.11 or later, sqlite3, gpg and nginx, and `sudo` for you.
 - A DNS name that points at your home, such as your router's dynamic DNS name, and access to your
   router to forward one port.
 - A Mac with Homebrew, and room for Xcode. ssh from the Mac to the server must work: `ssh <name>`
@@ -1044,10 +1043,15 @@ From here on the archives hold the ring's key and its registration.
    read -r SERVER
    ZIP=$(ls -t ~/Downloads/*.zip | head -1)
    echo "$ZIP"
+   ```
+
+   The `echo` line must name the export you just downloaded; if it prints nothing or names another file,
+   stop and ask. Then copy it to the server, in the same Terminal window:
+
+   ```sh
    scp "$ZIP" "$SERVER:oura-export.zip"
    ```
 
-   The `echo` line must name the export you just downloaded; if it names another file, stop and ask.
    Then, on the server:
 
    ```sh
