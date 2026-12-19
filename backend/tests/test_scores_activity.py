@@ -19,7 +19,7 @@ def at(h, m=0, day=D) -> datetime:
 
 
 def span(first: datetime, count: int, active=False) -> dict:
-    return {first + i * MIN: (True, active) for i in range(count)}
+    return {first + i * MIN: (True, active, True) for i in range(count)}
 
 
 # --- The adapters ---
@@ -31,20 +31,39 @@ def test_oura_adapter_worn_is_class_not_0_and_active_is_met_above_1_5():
            "class_5_min": {"interval": 300, "timestamp": start, "items": [0, 2]}}
     # Minutes 0-4 sit in class bin 0 (non-wear), 5-6 in bin 1 (class 2, worn).
     assert a.oura_minutes([row]) == {
-        at(0, 0): (False, True), at(0, 1): (False, False), at(0, 2): (False, True), at(0, 3): (False, True),
-        at(0, 4): (False, True), at(0, 5): (True, True), at(0, 6): (True, False)}
+        at(0, 0): (False, True, True), at(0, 1): (False, False, True), at(0, 2): (False, True, True),
+        at(0, 3): (False, True, True), at(0, 4): (False, True, True), at(0, 5): (True, True, True),
+        at(0, 6): (True, False, True)}
 
 
 def test_oura_adapter_reads_the_importers_stored_lists():
     row = {"met": [{"timestamp": "2026-06-02T00:00:00", "value": 2.0}],
            "class_5_min": [{"timestamp": "2026-06-02T00:00:00", "value": 3}]}
-    assert a.oura_minutes([row]) == {at(0): (True, True)}
+    assert a.oura_minutes([row]) == {at(0): (True, True, True)}
 
 
-def test_ring_adapter_bit_i_is_minute_i():
-    rows = [{"timestamp": "2026-06-02 10:05:00.000000", "worn_mask": 0b10011, "active_mask": 0b00010}]
-    assert a.ring_minutes(rows) == {at(10, 5): (True, False), at(10, 6): (True, True), at(10, 7): (False, False),
-                                    at(10, 8): (False, False), at(10, 9): (True, False)}
+def test_ring_adapter_worn_bit_i_is_minute_i_and_slot_bits_2i_2i1_are_its_slots():
+    # Minute 0: slots 0, 1 known, 15/14 s; minute 1: slots 2, 3 known, both >= 15; minute 2: no slot known;
+    # minute 3: only slot 6 known, >= 15; minute 4: only slot 9 known, < 15.
+    rows = [{"timestamp": "2026-06-02 10:05:00.000000", "worn_mask": 0b10011,
+             "known_mask": 0b10_0100_1111, "motion15_mask": 0b00_0100_1101}]
+    assert a.ring_minutes(rows) == {at(10, 5): (True, False, True), at(10, 6): (True, True, True),
+                                    at(10, 7): (False, False, False), at(10, 8): (False, True, True),
+                                    at(10, 9): (True, False, True)}
+
+
+@pytest.mark.parametrize("known, motion15, active, motion_known", [
+    (0b11, 0b11, True, True),     # both slots known, 15 / 15 s
+    (0b01, 0b01, True, True),     # one known, 15 s
+    (0b10, 0b10, True, True),     # the other one known, 15 s
+    (0b01, 0b00, False, True),    # one known, 14 s
+    (0b00, 0b00, False, False),   # none known: motion unknown, not active
+    (0b11, 0b01, False, True),    # both known, 15 / 14 s
+    (0b11, 0b10, False, True),    # both known, 14 / 15 s
+])
+def test_the_v1_active_rule_on_read(known, motion15, active, motion_known):
+    """D-2 (b): active when at least one slot is known and every known slot has >= 15 s."""
+    assert a.ring_active(known, motion15) == (active, motion_known)
 
 
 # --- The measures ---
@@ -60,11 +79,14 @@ def test_worked_example_of_the_day_measures():
     minutes = span(at(7), 12 * 60)
     for t in (at(9, 10), at(9, 11), at(10, 10), at(10, 12), at(10, 59), at(11, 0), at(7, 10),
               *(at(12, i) for i in range(5))):
-        minutes[t] = (True, True)
-    minutes[at(20, 30)] = (False, True)
+        minutes[t] = (True, True, True)
+    minutes[at(20, 30)] = (False, True, True)
+    for t in (at(13, i) for i in range(10)):
+        minutes[t] = (True, False, False)                  # worn, motion unknown: worn but not motion-known
     sleeps = [(at(23, 0, D - timedelta(days=1)), at(7, 30))]
-    assert a.measures(D, minutes, sleeps) == {"worn_min": 690, "active_min": 11, "eligible_hours": 11,
-                                              "moved_hours": 2, "sedentary_hours": 9, "valid": True}
+    assert a.measures(D, minutes, sleeps) == {"worn_min": 690, "active_min": 11, "motion_known_min": 680,
+                                              "eligible_hours": 11, "moved_hours": 2, "sedentary_hours": 9,
+                                              "valid": True}
 
 
 @pytest.mark.parametrize("worn, valid", [(599, False), (600, True)])
@@ -78,14 +100,15 @@ def test_an_eligible_hour_needs_45_worn_minutes(worn, eligible):
 
 
 def test_a_moved_hour_needs_two_consecutive_active_minutes():
-    alternate = {at(9, i): (True, i % 2 == 0) for i in range(60)}
+    alternate = {at(9, i): (True, i % 2 == 0, True) for i in range(60)}
     assert a.measures(D, alternate, [])["moved_hours"] == 0
-    alternate[at(9, 1)] = (True, True)                     # 09:00, 09:01, 09:02 now a run
+    alternate[at(9, 1)] = (True, True, True)                     # 09:00, 09:01, 09:02 now a run
     assert a.measures(D, alternate, [])["moved_hours"] == 1
 
 
 def test_the_day_is_local_midnight_to_midnight_and_a_minute_at_a_session_end_is_waking():
-    minutes = {at(23, 59, D - timedelta(days=1)): (True, True), at(0): (True, True), at(7): (True, True)}
+    minutes = {at(23, 59, D - timedelta(days=1)): (True, True, True), at(0): (True, True, True),
+               at(7): (True, True, True)}
     m = a.measures(D, minutes, [(at(0), at(7))])
     assert (m["worn_min"], m["active_min"]) == (1, 1)      # only 07:00: 23:59 is the day before, 00:00 asleep
 
@@ -139,6 +162,29 @@ def test_six_valid_days_are_not_a_baseline_and_other_eras_and_invalid_days_do_no
     assert scores.score("activity", D, days)[0] is None
     days[D - timedelta(days=7)]["era"] = "ring"
     assert scores.score("activity", D, days)[0] == 48
+
+
+def test_stay_active_spread_floor_is_1_hour():
+    """Seven identical days (sedentary 9, MAD 0): spread = the 1 h floor. D sedentary 10: d = -1 -> 80 - 15 = 65
+    (a 0.5 h floor would give d = -2 -> 35)."""
+    days = history(active_min=100, eligible_hours=14, moved_hours=4, sedentary_hours=10)
+    for back in range(1, 8):
+        days[D - timedelta(days=back)].update(sedentary_hours=9, moved_hours=5)
+    assert a.stay_active(D, days) == pytest.approx(65)
+
+
+def test_the_baselines_reach_back_60_days_and_no_further():
+    """The seven valid days at D-54 ... D-60 are the baseline (a 30-day window would have none); a day at D-61
+    with active 1000 and sedentary 0 is outside it."""
+    days = {D - timedelta(days=54 + k): m for k, m in enumerate(history().values()) if k < 7}
+    for m in days.values():
+        m["era"] = "ring"
+    days[D - timedelta(days=61)] = {"worn_min": 800, "active_min": 1000, "eligible_hours": 14, "moved_hours": 14,
+                                    "sedentary_hours": 0, "valid": True, "era": "ring"}
+    days[D] = {"worn_min": 800, "valid": True, "era": "ring", "active_min": 80, "eligible_hours": 22,
+               "moved_hours": 12, "sedentary_hours": 10}
+    assert scores.score("activity", D, days) == (48, {"stay_active": 75, "move_every_hour": 9,
+                                                      "meet_daily_targets": 60})
 
 
 def test_no_eligible_hour_leaves_move_every_hour_out_of_the_mean():

@@ -143,7 +143,7 @@ def component(kind: str, day: date, found: dict) -> dict:
     return entry
 
 
-ACTIVITY_MEASURES = ("worn_min", "active_min", "eligible_hours", "moved_hours", "sedentary_hours")
+ACTIVITY_MEASURES = ("worn_min", "active_min", "motion_known_min", "eligible_hours", "moved_hours", "sedentary_hours")
 
 
 def activity(conn: Connection, day: date) -> dict:

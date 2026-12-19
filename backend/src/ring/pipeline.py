@@ -175,8 +175,8 @@ _INSERT_READING = {
                    "ON CONFLICT(timestamp) DO NOTHING",
     "ring_battery": "INSERT INTO ring_battery (timestamp, level, charging, in_charger, ring_id) VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(timestamp) DO NOTHING",
-    "ring_activity_5min": "INSERT INTO ring_activity_5min (timestamp, worn_min, active_min, moving_slots, known_slots, "
-                          "worn_mask, active_mask, ring_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+    "ring_activity_5min": "INSERT INTO ring_activity_5min (timestamp, worn_min, moving_slots, known_slots, worn_mask, "
+                          "known_mask, motion15_mask, ring_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                           "ON CONFLICT(timestamp) DO NOTHING",
 }
 READING_TABLES = tuple(_INSERT_READING)

@@ -170,9 +170,11 @@ ACTIVITY_BIN_MS = HR_BIN_MS               # the heart_rate grid, so a bin joins 
 ACTIVITY_MINUTE_MS = 60_000
 ACTIVITY_BIN_MINUTES = ACTIVITY_BIN_MS // ACTIVITY_MINUTE_MS
 ACTIVITY_SLOT_MS = MOVEMENT_SLOT_MS       # one 0x47 per 30-s slot (the owner's measured mode: 30 s)
-ACTIVE_SLOT_MIN_S = 15                    # design choice: a minute is active when both its slots have >= 15 s
+ACTIVITY_BIN_SLOTS = ACTIVITY_BIN_MS // ACTIVITY_SLOT_MS
+MOTION15_SLOT_MIN_S = 15                  # motion15_mask: slots with >= 15 s (the active rule is applied on read)
 MOVING_SLOT_MIN_S = 1                     # moving_slots: slots with motion >= 1 s
 WEAR_46_INTERVAL_MS = 60_000              # the measured 0x46 interval mode (60 s, owner's count of 2026-12-18)
+WEAR_JOIN_GAP_MS = WEAR_46_INTERVAL_MS // 2  # worn spans this close join: interpolated record times jitter
 WEAR_MIN_SKIN_C = 30.0                    # as raw_metrics.MIN_SKIN_TEMP: a 0x46 record at or above marks wear
 
 # --- ring_battery: the pipeline writes these with each level (the columns are NOT NULL; the ring does not say) ---
@@ -220,8 +222,9 @@ class ChunkRows:
 
     heart_rate: (local timestamp, bpm, source); temperature: (local timestamp, skin_temp in degrees C);
     ring_battery: (local timestamp, level); sessions: one dict per sleep_session row, in order of start.
-    activity: (local timestamp, worn_min, active_min, moving_slots, known_slots, worn_mask, active_mask), one per
-    5-minute bin holding a 0x46 or 0x47 record; mask bit i is minute i of the bin.
+    activity: (local timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask), one per
+    5-minute bin holding a 0x46 or 0x47 record; worn_mask bit i is minute i of the bin, known_mask and
+    motion15_mask bit k are 30-s slot k.
     """
 
     heart_rate: list[tuple[datetime, int, str]] = field(default_factory=list)
@@ -528,10 +531,17 @@ def _battery_rows(samples: Sequence[Sample], tz: TimezoneMap,
 def _activity_rows(samples: Sequence[Sample], tz: TimezoneMap,
                    interval: Optional[IntervalBounds]) -> list[tuple[datetime, int, int, int, int, int, int]]:
     """
-    ring_activity_5min (design 3.8). Every record outside the interval counts in no bin. A 0x47 record stamped t
-    fills slot t // 30 s (two in one slot: the larger). A 0x46 record stamped t whose largest value is >= 30.0 C
-    marks [t - WEAR_46_INTERVAL, t) worn; a minute is worn when the worn spans cover it whole. Sleep is not removed
-    here: sessions can be re-merged, so waking is decided on read (scores/activity.py).
+    ring_activity_5min (design 3.8; the Project Agent's rulings D-1 and D-2 of 2026-12-18). Every record outside the
+    interval counts in no bin.
+
+    - Motion: a 0x47 record stamped t fills slot t // 30 s (two in one slot: the larger). Per bin, known_mask has a
+      bit per slot with a record and motion15_mask one per slot with >= 15 s. Which minutes are active is decided on
+      read (scores/activity.py), because the 0x47 coverage is not settled (design 3.8's flag did not close).
+    - Wear: a 0x46 record stamped t whose largest value is >= 30.0 C marks [t - 60 s, t) worn. Spans whose gap is at
+      most 30 s join (D-1): record times are interpolated between anchors (clock.convert), so the 60-s cadence
+      arrives as 60 s +- jitter, and an exact-touch rule would drop minutes. A longer gap (a missing record) stays
+      unworn. A minute is worn when the joined spans cover it whole.
+    - Sleep is not removed here: sessions can be re-merged, so waking is decided on read.
     """
     slot_motion: dict[int, int] = {}
     spans: list[tuple[int, int]] = []
@@ -546,35 +556,36 @@ def _activity_rows(samples: Sequence[Sample], tz: TimezoneMap,
             slot_motion[slot] = max(slot_motion.get(slot, 0), decoded.motion_seconds)
         elif decoded.celsius and max(decoded.celsius) >= WEAR_MIN_SKIN_C:
             spans.append((at - WEAR_46_INTERVAL_MS, at))
-    worn = _merge_spans(spans)
+    worn = _merge_spans(spans, WEAR_JOIN_GAP_MS)
     worn_starts = [start for start, _ in worn]
-    slots_per_minute = ACTIVITY_MINUTE_MS // ACTIVITY_SLOT_MS
     rows = []
     for bin_index in sorted(bins):
         bin_ms = bin_index * ACTIVITY_BIN_MS
         if not _admits(interval, bin_ms):
             continue
-        worn_mask = active_mask = 0
+        worn_mask = known_mask = motion15_mask = moving = 0
         for minute in range(ACTIVITY_BIN_MINUTES):
             start = bin_ms + minute * ACTIVITY_MINUTE_MS
             i = bisect.bisect_right(worn_starts, start) - 1
             if i >= 0 and worn[i][1] >= start + ACTIVITY_MINUTE_MS:
                 worn_mask |= 1 << minute
-            first = start // ACTIVITY_SLOT_MS
-            if all(slot_motion.get(s, 0) >= ACTIVE_SLOT_MIN_S for s in range(first, first + slots_per_minute)):
-                active_mask |= 1 << minute
         first = bin_ms // ACTIVITY_SLOT_MS
-        known = [slot_motion[s] for s in range(first, first + ACTIVITY_BIN_MS // ACTIVITY_SLOT_MS) if s in slot_motion]
-        rows.append((_local(tz, bin_ms), bin(worn_mask).count("1"), bin(active_mask).count("1"),
-                     sum(m >= MOVING_SLOT_MIN_S for m in known), len(known), worn_mask, active_mask))
+        for k in range(ACTIVITY_BIN_SLOTS):
+            motion = slot_motion.get(first + k)
+            if motion is not None:
+                known_mask |= 1 << k
+                motion15_mask |= (motion >= MOTION15_SLOT_MIN_S) << k
+                moving += motion >= MOVING_SLOT_MIN_S
+        rows.append((_local(tz, bin_ms), worn_mask.bit_count(), moving, known_mask.bit_count(), worn_mask,
+                     known_mask, motion15_mask))
     return _keep_first_local(rows)
 
 
-def _merge_spans(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Sorted, disjoint spans covering the union of `spans`; touching spans join."""
+def _merge_spans(spans: Iterable[tuple[int, int]], join_gap_ms: int) -> list[tuple[int, int]]:
+    """Sorted, disjoint spans covering the union of `spans`, the gaps of at most `join_gap_ms` filled."""
     merged: list[list[int]] = []
     for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
+        if merged and start - merged[-1][1] <= join_gap_ms:
             merged[-1][1] = max(merged[-1][1], end)
         else:
             merged.append([start, end])

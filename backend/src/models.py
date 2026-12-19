@@ -186,12 +186,12 @@ class RingActivity5Min(Base):
 
     timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)  # local start of the bin
     worn_min: Mapped[int] = mapped_column(Integer)       # 0-5 worn minutes
-    active_min: Mapped[int] = mapped_column(Integer)     # 0-5 active minutes
     moving_slots: Mapped[int] = mapped_column(Integer)   # 0-10 0x47 slots with motion >= 1 s
     known_slots: Mapped[int] = mapped_column(Integer)    # 0-10 0x47 slots with a record
-    # Bit i = minute i of the bin: waking minutes and runs of active minutes need the minute, not the count.
-    worn_mask: Mapped[int] = mapped_column(Integer)
-    active_mask: Mapped[int] = mapped_column(Integer)
+    worn_mask: Mapped[int] = mapped_column(Integer)      # bit i: minute i of the bin is worn
+    # Bit k: 30-s slot k of the bin has a 0x47 record / one with >= 15 s. Active minutes are decided on read.
+    known_mask: Mapped[int] = mapped_column(Integer)
+    motion15_mask: Mapped[int] = mapped_column(Integer)
     ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
 
 

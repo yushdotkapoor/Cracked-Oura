@@ -322,7 +322,7 @@ def stored_rows(ring: Ring) -> derive.ChunkRows:
         names = [d[0] for d in cur.description]
         sessions = [_stored_session(dict(zip(names, r))) for r in cur.fetchall()]
         activity = [(datetime.fromisoformat(r[0]), *r[1:]) for r in conn.execute(
-            "SELECT timestamp, worn_min, active_min, moving_slots, known_slots, worn_mask, active_mask "
+            "SELECT timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask "
             "FROM ring_activity_5min WHERE ring_id = ? ORDER BY timestamp", (ring.id,))]
     finally:
         conn.close()

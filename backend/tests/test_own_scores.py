@@ -173,24 +173,27 @@ def test_the_switch_is_off_by_default_and_each_component_shows_alone(ring_days, 
 
 
 def test_the_activity_block_is_measurements_not_a_score(ring_days, switch):
-    """LAST's night is 00:00-06:00. Bins: 05:55 worn and active but asleep (not counted); 09:00-09:55 worn, with
-    09:01-09:02 active (a run of 2: hour 9 eligible and moved); 10:00 worn, 10:00-10:01 active (hour 10 has 5 worn
-    minutes: not eligible). Worn 60 + 5 = 65, active 2 + 2 = 4, 1 eligible hour, moved, 0 sedentary; not valid."""
+    """LAST's night is 00:00-06:00. Bins (worn_mask, known_mask, motion15_mask): 05:55 worn and active but asleep (not
+    counted); 09:00-09:55 worn, all slots known except 09:05's, with slots 2-5 (minutes 09:01-09:02) at >= 15 s: a
+    run of 2, so hour 9 is eligible and moved; 10:00 worn, only slots 0 and 2 known, both >= 15 s: minutes 10:00 and
+    10:01 active by the one-known-slot rule, 10:02-10:04 motion unknown (hour 10 has 5 worn minutes: not eligible).
+    Worn 60 + 5 = 65, active 2 + 2 = 4, motion known 55 + 2 = 57, 1 eligible hour, moved, 0 sedentary; not valid."""
     from backend.src.database import engine
 
-    bins = [("05:55", 31, 31), *((f"09:{m:02d}", 31, 0b110 if m == 0 else 0) for m in range(0, 60, 5)),
-            ("10:00", 31, 0b11)]
+    nine = [(f"09:{m:02d}", 31, 0 if m == 5 else 1023, 0b111100 if m == 0 else 0) for m in range(0, 60, 5)]
+    bins = [("05:55", 31, 1023, 1023), *nine, ("10:00", 31, 0b101, 0b101)]
     with engine.begin() as conn:
-        for hhmm, worn, active in bins:
-            conn.execute(text("INSERT INTO ring_activity_5min VALUES (:t, 5, 0, 10, 10, :w, :a, 1)"),
-                         {"t": f"2026-12-22 {hhmm}:00.000000", "w": worn, "a": active})
+        for hhmm, worn, known, m15 in bins:
+            conn.execute(text("INSERT INTO ring_activity_5min VALUES (:t, 5, 10, 10, :w, :k, :m, 1)"),
+                         {"t": f"2026-12-22 {hhmm}:00.000000", "w": worn, "k": known, "m": m15})
     assert "activity_measures" not in _block(LAST)       # hidden: the block's shape is as before
     switch(["activity"])
     own = _block(LAST)
     assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-2")
     assert own["activity_measures"] == {
         "id": "own.activity", "version": "own-activity-1", "valid": False, "measurements": {
-            "worn_min": 65, "active_min": 4, "eligible_hours": 1, "moved_hours": 1, "sedentary_hours": 0}}
+            "worn_min": 65, "active_min": 4, "motion_known_min": 57, "eligible_hours": 1, "moved_hours": 1,
+            "sedentary_hours": 0}}
     assert _block(date(2026, 12, 23))["activity_measures"] == {
         "id": "own.activity", "version": "own-activity-1", "valid": False,
         "measurements": dict.fromkeys(own_scores.ACTIVITY_MEASURES)}
