@@ -130,11 +130,16 @@ Each has the tabs **Today**, **Sleep**, **Trends**, **Status** and **Ring** at t
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
 | `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
 | `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
-| `sim-sleep.png` | the Sleep tab: "Sun, Aug 9, 2026" with both arrows active; the night's sleep score 74, "a little below your usual range (77–87)"; Total sleep 6h 35m and the night's other figures, its stages and its heart rate (the captured night, not Today's Dec 10) |
-| `sim-trends.png` | the Trends tab: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" with both arrows active; "A tough week for recovery." and its sentences; below, the metric list in six groups (Sleep, Readiness, Activity, Night, Body, Stress), Sleep score 91 first |
-| `sim-metric.png` | the metric screen pushed over Today, with a way back: "Sleep score" at the top, **30 days** chosen; 91, "a little above your usual range (79–88)"; a line of 30 days (Nov 1–30) over a grey band; best 97, worst 63, average 83; the seven contributors |
+| `sim-sleep.png` | the Sleep tab: "Sun, Aug 9, 2026" (the captured night, not Today's Dec 10) between two active arrows; one card with "Stages" (bars in four colours), "Heart rate" and "HRV" (a red line each) |
+| `sim-trends.png` | the Trends tab: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" between two active arrows; a card with "A tough week for recovery." and its first sentences, from "You slept 7 h 08 min a night on average, …" to at least "You averaged 10,697 steps a day, …"; the later sentences may need scrolling |
+| `sim-metric.png` | the metric screen over Today, with a way back and "Sleep score" at the top: **30 days** chosen of 30 days, 90 days and 1 year; a card with a large 91, "91 is a little above your usual range (79–88)." and "Usual 79–88"; "Touch the chart to read a day." over a blue line on a grey band; Best 97 and Worst 63 (the Average 83 row may need scrolling) |
 | `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see |
-| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size: no text is cut off or runs over another, and the tiles are in one column |
+| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size, so less of each fits: no text is cut off or runs over another, and the tiles are in one column |
+
+Sleep, Trends and the metric screen are longer than one screen, and `--sim-run` never scrolls: their rows name only
+what the first screen shows. The rest of each (on Sleep the "This night" card and the bedtime chart; on Trends the
+week's later sentences, its event card and the metric list; on the metric screen the contributors) is below the fold
+and not photographed.
 
 ## 3. Walkthrough with the scripted fakes
 
@@ -155,8 +160,8 @@ Do not start it by tapping its icon. The icon launches the app without `-scripte
 that is the live app.
 
 This build asks for no permission: no notification or Bluetooth prompt appears, not even on
-page 9 (the live app asks for both there, on the wizard's page P5). The app has three tabs:
-**Today** (it opens there, unlocked, as `sim-launch.png` above), **Status** and **Ring**.
+page 9 (the live app asks for both there, on the wizard's page P5). The app has five tabs:
+**Today** (it opens there, unlocked, as `sim-launch.png` above), **Sleep**, **Trends**, **Status** and **Ring**.
 
 1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
    old.". Pull down to refresh. **Send sync log** (top left) says "There is no sync log yet.": this build keeps none.
