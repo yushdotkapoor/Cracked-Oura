@@ -1,6 +1,7 @@
 """
 WP-OS0 (backend/src/devtools/own_scores_count.py and .sql): on a planted database it prints counts, tags,
-upload days, interval and jitter bins only, with hand-counted values, and leaves the database file unchanged.
+upload days, interval and jitter bins and in/out-of-night counts only,
+with hand-counted values, and leaves the database file unchanged.
 """
 
 import hashlib
@@ -13,6 +14,8 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
+from test_ring_pipeline import Ring, anchors_every, bedtime, ms, wrec
+from test_ring_pipeline import env as pipeline_env  # noqa: F401 (a fixture)
 
 from backend.src.devtools import own_scores_count
 from backend.src.models import Base
@@ -83,7 +86,7 @@ def _run(data_dir: Path) -> subprocess.CompletedProcess:
 
 
 def _tables(stdout: str) -> list:
-    """The four printed tables, each a list of tuples, header first."""
+    """The five printed tables, each a list of tuples, header first."""
     blocks = [b for b in stdout.strip("\n").split("\n\n")]
     return [[tuple(line.split("\t")) for line in block.splitlines()] for block in blocks]
 
@@ -95,7 +98,9 @@ def test_hand_counted_output_and_unchanged_file(planted):
     assert (done.returncode, done.stderr) == (0, "")
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
     assert sorted(os.listdir(planted)) == ["oura_database.db"]
-    presence, cadence, nights, jitter = _tables(done.stdout)
+    presence, cadence, nights, jitter, places = _tables(done.stdout)
+    assert places == [("tag", "place", "records", "nights_with", "ring_nights")] + [
+        (tag, place, "0", "0", "0") for tag in ("0x60", "0x72") for place in ("in a night", "outside")]
     assert presence == [
         ("tag", "status", "upload_day", "records"),
         ("0x41", "stored only", "2025-12-06", "1"), ("0x41", "stored only", "2025-12-07", "1"),
@@ -126,7 +131,7 @@ def test_output_holds_only_counts_bins_tags_and_days(planted):
     assert "SNH" not in out and "PLANTED" not in out
     cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
                       r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights"
-                      r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000")
+                      r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000|place|in a night|outside|nights_with")
     for line in out.splitlines():
         for value in filter(None, line.split("\t")):
             assert cell.fullmatch(value), value
@@ -165,6 +170,8 @@ def test_a_missing_database_prints_only_the_class_name(tmp_path):
     ("interval_s", ["<=0", ">600", "other", "0", "10", "90", "100", "590", "600"],
      ["5", "05", "605", "610", "700", "1000", "-10", "<0", ">60"]),
     ("tag", ["0x00", "0xff"], ["0xFF", "0x1", "43"]),
+    ("place", ["in a night", "outside"], ["", "inside", "in a night ", "Outside", "2025-12-06 23:00:00"]),
+    ("nights_with", ["0", "12"], ["", "-1", "1.5"]),
     ("jitter_ms", ["0", "1-10", "11-100", "101-300", "301-1000", "1001-5000"],
      ["", "1", "10", "0-10", "1001-5001", ">5000", "-5"]),
 ])
@@ -278,7 +285,8 @@ def _times(intervals: list, start: int = 1_000_000) -> list:
 def _bins(db: Path) -> list:
     """Statement 4's counts, in printed order."""
     lines = own_scores_count.run(db)
-    rows = [line.split("\t") for line in lines[lines.index("tag\tjitter_ms\tpairs") + 1:-1]]
+    start = lines.index("tag\tjitter_ms\tpairs") + 1
+    rows = [line.split("\t") for line in lines[start:lines.index("", start)]]
     assert [r[:2] for r in rows] == [["0x47", b] for b in
                                      ("0", "1-10", "11-100", "101-300", "301-1000", "1001-5000")]
     return [int(r[2]) for r in rows]
@@ -321,3 +329,44 @@ def test_a_jitter_label_outside_the_allow_list_prints_only_the_class_name(tmp_pa
     monkeypatch.setattr(paths, "get_user_data_dir", lambda: db.parent)
     assert own_scores_count.main() == 1
     assert capsys.readouterr() == ("ValueError\n", "")
+
+
+# --- Statement 5: 0x60 and 0x72 inside and outside ring nights ---
+
+def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # noqa: F811
+    """
+    Three nights of 23:00-07:00 New York time (04:00-12:00 UTC), dated and written by the real pipeline, plus a
+    1-hour nap. The third night has neither tag; the second has 0x60 only.
+    """
+    origin = ms(2025, 12, 1)
+    ring = Ring(ms(2025, 12, 1), tz="America/New_York")
+    hour = 3_600_000
+    starts = [ms(2025, 12, d, 4) for d in (3, 4, 5)]
+    records = anchors_every(origin, ms(2025, 12, 3), ms(2025, 12, 5, 14), step_ms=hour)
+    records += [bedtime(origin, start + 8 * hour + 60_000, start, start + 8 * hour) for start in starts]
+    nap = ms(2025, 12, 3, 18)
+    records.append(bedtime(origin, nap + hour + 60_000, nap, nap + hour))
+
+    def put(tag, *times):
+        records.extend(wrec(t - origin, tag, SECRET + bytes([i])) for i, t in enumerate(times))
+
+    first, second = starts[0], starts[1]
+    put(0x60, first, first + hour, first + 8 * hour - 1000, second + hour,  # in: both bounds' inner edges
+        first - 1000, first + 8 * hour, nap + 60_000, ms(2025, 12, 4, 2))   # out, out, the nap (in), out
+    put(0x72, first + 2 * hour, ms(2025, 12, 3, 15), ms(2025, 12, 4, 16))
+    ring.upload(records, received_ms=ms(2025, 12, 5, 15))
+    ring.run()
+    assert len(ring.sessions()) == 4
+
+    lines = own_scores_count.run(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
+    at = lines.index("tag\tplace\trecords\tnights_with\tring_nights")
+    assert lines[at:] == [
+        "tag\tplace\trecords\tnights_with\tring_nights",
+        "0x60\tin a night\t5\t2\t3",
+        "0x60\toutside\t3\t2\t3",
+        "0x72\tin a night\t1\t1\t3",
+        "0x72\toutside\t2\t1\t3",
+        "",
+    ]
+    out = "\n".join(lines[at:])
+    assert "SNH" not in out and "PLANTED" not in out and "2025" not in out
