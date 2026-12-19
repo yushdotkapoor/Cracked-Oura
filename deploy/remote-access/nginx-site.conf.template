@@ -18,6 +18,16 @@ server {
     ssl_protocols TLSv1.3;
     ssl_reject_handshake on;
     server_tokens off;
+
+    # A connection that did ask for our hostname but whose request names another host, or none
+    # (HTTP/1.0), lands here after the handshake: closed without a response, as are the errors
+    # nginx finds in a request before it picks a site.
+    error_page 400 405 414 494 501 505 /.no-response;
+    location = /.no-response {
+        internal;
+        return 444;
+    }
+    return 444;
 }
 
 server {
@@ -36,8 +46,12 @@ server {
     ssl_verify_depth 1;
 
     # Missing, invalid or untrusted client certificate, or plain HTTP: close without a response.
-    error_page 495 496 497 = @reject;
-    location @reject {
+    # So are the errors nginx finds in a request before it checks the certificate (a malformed
+    # request, TRACE). They go to a URI, not a named location: nginx cannot send a request whose
+    # first line it could not read to a named location. Answers from the backend are not affected.
+    error_page 400 405 414 494 501 505 495 496 497 /.no-response;
+    location = /.no-response {
+        internal;
         return 444;
     }
 
@@ -61,7 +75,7 @@ server {
         # Export uploads are streamed to the backend, which enforces its own size limit.
         client_max_body_size 2100m;
         proxy_request_buffering off;
-        # The AI advisor can take a while to answer.
+        # An export is imported before the backend answers its upload, which can take minutes.
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
     }
