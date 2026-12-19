@@ -59,7 +59,7 @@ __all__ = [
 ]
 
 # Any change to this file that can change decoded output bumps this (design F1, "Versioning").
-DECODER_VERSION = 1
+DECODER_VERSION = 2  # 2: ring_activity_5min is derived, so every chunk since the cutover re-derives
 
 TAG_TIME_SYNC = 0x42
 TAG_RTC_BEACON = 0x85

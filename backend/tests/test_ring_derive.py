@@ -110,8 +110,9 @@ def test_no_samples_gives_no_rows():
 
 
 def test_samples_derive_does_not_use_give_no_rows():
+    # A 0x47 outside a session feeds only its ring_activity_5min bin (own-scores 3.8): one moving, known slot.
     rows = run([Sample(W0, 1, TimeAnchor(1_780_000_000, 0)), Sample(W0 + SEC, 2, Motion(4))])
-    assert rows == ChunkRows([], [], [], [])
+    assert rows == ChunkRows([], [], [], [], [(L(2026, 6, 1, 22, 0), 0, 0, 1, 1, 0, 0)])
 
 
 def test_a_fixed_offset_zone_map_works():

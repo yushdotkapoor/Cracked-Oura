@@ -176,6 +176,7 @@ RING_TABLES = (
 _DATA_TABLES = (
     "sleep", "readiness", "activity", "resilience", "sleep_session", "workout", "meditation",
     "heart_rate", "temperature", "ring_battery", "ring_configuration", "tag", "cardiovascular_age",
+    "ring_activity_5min",
 ) + RING_TABLES
 
 

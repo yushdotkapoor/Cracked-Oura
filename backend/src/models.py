@@ -180,6 +180,21 @@ class Temperature(Base):
     ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
 
 
+class RingActivity5Min(Base):
+    """One UTC-aligned 5-min bin of ring wear and motion (own-scores design 3.8); written by the ring decoder only."""
+    __tablename__ = "ring_activity_5min"
+
+    timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)  # local start of the bin
+    worn_min: Mapped[int] = mapped_column(Integer)       # 0-5 worn minutes
+    active_min: Mapped[int] = mapped_column(Integer)     # 0-5 active minutes
+    moving_slots: Mapped[int] = mapped_column(Integer)   # 0-10 0x47 slots with motion >= 1 s
+    known_slots: Mapped[int] = mapped_column(Integer)    # 0-10 0x47 slots with a record
+    # Bit i = minute i of the bin: waking minutes and runs of active minutes need the minute, not the count.
+    worn_mask: Mapped[int] = mapped_column(Integer)
+    active_mask: Mapped[int] = mapped_column(Integer)
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class RingBattery(Base):
     __tablename__ = "ring_battery"
 

@@ -173,6 +173,7 @@ RING_TABLES = {
     "heart_rate": "ring_id IS NOT NULL",
     "temperature": "ring_id IS NOT NULL",
     "ring_battery": "ring_id IS NOT NULL",
+    "ring_activity_5min": None,
     "sleep_session": "id LIKE 'ring-%'",
 }
 # The only tables all_rows leaves out, each for its reason. Every other table counts, the export's included.

@@ -6,7 +6,7 @@ second-hand. Oura's data never sets a constant here; it only checks them.
 
 from datetime import timedelta
 
-SCORE_VERSION = "own-2"
+SCORE_VERSION = "own-3"  # own-3 adds activity (3.8); sleep and readiness are as own-2
 ERAS = ("oura", "ring")
 
 # --- Baselines ---
@@ -91,3 +91,14 @@ SLEEP_BALANCE_KNOTS = ((3.5, 100), (7, 60), (14, 0))  # debt hours; design choic
 READINESS_WEIGHTS = {"resting_heart_rate": 1, "hrv_balance": 1, "body_temperature": 1, "early_hrv": 0,
                      "sleep_balance": 1, "previous_night": 1}
 READINESS_REQUIRED = ("resting_heart_rate", "hrv_balance")
+
+# --- Activity (3.8; amendment 2026-12-18 b): contributors 1-3 only, equal weights ---
+ACTIVITY_VALID_WORN_MIN = 600                # [L-WEARTIME]: a valid day has >= 600 worn waking minutes
+ACTIVITY_ELIGIBLE_WORN_MIN = 45              # design choice: an eligible hour has >= 45 worn waking minutes
+ACTIVITY_MOVED_RUN_MIN = 2                   # [L-DUNSTAN12]: a run of >= 2 consecutive active minutes
+ACTIVITY_MET_ACTIVE = 1.5                    # Oura era: active = MET > 1.5, not sedentary [L-SBRN17], confirmed
+ACTIVITY_SEDENTARY_FLOOR_H = 1.0             # design choice: stay_active's spread floor, 1 h
+MEET_TARGETS_KNOTS = ((0.5, 0), (1.0, 100))  # q = active min / median60; design choices
+MOVE_EVERY_HOUR_KNOTS = ((0.5, 0), (1.0, 100))  # moved / eligible hours; design choices
+ACTIVITY_WEIGHTS = {"stay_active": 1, "move_every_hour": 1, "meet_daily_targets": 1}
+ACTIVITY_REQUIRED = ("stay_active", "meet_daily_targets")  # design choice: both need >= 7 valid earlier days

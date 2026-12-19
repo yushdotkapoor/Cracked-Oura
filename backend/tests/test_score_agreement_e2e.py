@@ -5,6 +5,7 @@ and every line they print must pass the allow-list (emit() raises on any other, 
 Synthetic data only; set SCORE_AGREEMENT_E2E_PRINT=1 with -s to see the lines.
 """
 
+import hashlib
 import json
 import os
 from datetime import date, datetime, timezone
@@ -64,7 +65,7 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
     assert ("sleep", "score") in v1 and ("readiness", "score") in v1
     v2 = {(line["component"], line["metric"]) for line in lines if line["section"] == "V2"}
     assert {("items-motion-1", "tst"), ("own-sw-1", "tst")} <= v2
-    assert {"value": "own-2", "statistic": "version"}.items() <= next(
+    assert {"value": "own-3", "statistic": "version"}.items() <= next(
         line for line in lines if line["statistic"] == "version").items()
 
     for candidate in sa.CANDIDATES:
@@ -73,6 +74,63 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
         assert {("sleep", "tst", "d"), ("sleep", "moving_share", "d"), ("readiness", "lowest_hr", "d"),
                 ("readiness", "ln_rmssd", "d")} <= v3
         assert not [line for line in lines if line["statistic"] == "error"]
+
+
+# --- Activity (own-3): its own subcommand; sleep and readiness byte-identical to own-2 ---
+
+# The digest below of every sleep and readiness score and contributor, both eras, and of the `oura --part
+# development` output without its meta lines, on this fixture's data. It was computed at the commit before activity
+# (own-2) and is unchanged by the activity build: it pins the sleep and readiness values.
+SLEEP_READINESS_SHA256 = "302416ca6f9dfb542a9fd5e9798090c1bfbdc1d86b0a6cd755d86a40633a90f6"
+
+
+def sleep_readiness_digest(capsys) -> str:
+    from pathlib import Path
+
+    from backend.src import scores
+    from backend.src.database import DB_PATH
+
+    conn = sa.connect(Path(DB_PATH))
+    try:
+        out = []
+        for era, nights in sa.main_nights(conn).items():
+            features = {d: scores.features(conn, row, era) for d, row in nights.items()}
+            for kind in ("sleep", "readiness"):
+                out += [[era, kind, d.isoformat(), *scores.score(kind, d, features)] for d in sorted(features)]
+    finally:
+        conn.close()
+    assert len(out) > 400 and any(x[3] is not None for x in out if x[0] == "ring")
+    lines = [x for x in run(capsys, "oura", "--part", "development") if x["section"] != "meta"]
+    assert len(lines) > 50
+    body = json.dumps([out, lines], sort_keys=True).encode()
+    return hashlib.sha256(body).hexdigest()
+
+
+def test_sleep_and_readiness_are_byte_identical_to_own_2(both_eras, capsys):
+    assert sleep_readiness_digest(capsys) == SLEEP_READINESS_SHA256
+
+
+def test_activity_runs_on_both_eras_and_prints_only_activity_lines(both_eras, capsys):
+    from pathlib import Path
+
+    from backend.src import scores
+    from backend.src.database import DB_PATH
+
+    conn = sa.connect(Path(DB_PATH))
+    try:
+        for era in ("oura", "ring"):
+            days = scores.activity_days(conn, era)
+            valid = [d for d, m in days.items() if m["valid"]]
+            scored = [d for d in days if scores.score("activity", d, days)[0] is not None]
+            assert len(valid) >= 20 and scored, era
+    finally:
+        conn.close()
+    lines = run(capsys, "activity", "--part", "development")
+    assert {line["section"] for line in lines} == {"meta", "V1"}
+    assert {line["component"] for line in lines if line["section"] == "V1"} == {"activity"}
+    assert ("activity", "score") in {(x["component"], x["metric"]) for x in lines}
+    assert {"value": "own-3", "statistic": "version"}.items() <= next(
+        x for x in lines if x["statistic"] == "version").items()
 
 
 # --- Review 7de2b656: a sleeptime day without dailysleep, and a null sleep score, through the real importer ---

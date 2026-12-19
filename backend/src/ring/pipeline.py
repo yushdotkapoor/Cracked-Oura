@@ -175,6 +175,9 @@ _INSERT_READING = {
                    "ON CONFLICT(timestamp) DO NOTHING",
     "ring_battery": "INSERT INTO ring_battery (timestamp, level, charging, in_charger, ring_id) VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(timestamp) DO NOTHING",
+    "ring_activity_5min": "INSERT INTO ring_activity_5min (timestamp, worn_min, active_min, moving_slots, known_slots, "
+                          "worn_mask, active_mask, ring_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                          "ON CONFLICT(timestamp) DO NOTHING",
 }
 READING_TABLES = tuple(_INSERT_READING)
 
@@ -732,6 +735,7 @@ class _Run:
             temperature=[r for r in rows.temperature if lo <= r[0] < hi],
             ring_battery=[r for r in rows.ring_battery if lo <= r[0] < hi],
             sessions=[s for s in rows.sessions if d0 <= s["day"] < d1],
+            activity=[r for r in rows.activity if lo <= r[0] < hi],
         )
         return kept, errors, decoded_ok
 
@@ -753,6 +757,7 @@ class _Run:
             "temperature": [(db.sql_datetime(t), value, self.ring_id) for t, value in rows.temperature],
             "ring_battery": [(db.sql_datetime(t), level, int(derive.BATTERY_CHARGING), int(derive.BATTERY_IN_CHARGER),
                               self.ring_id) for t, level in rows.ring_battery],
+            "ring_activity_5min": [(db.sql_datetime(t), *values, self.ring_id) for t, *values in rows.activity],
         }
         collided = _insert_readings(c, offered)
         for session in rows.sessions:

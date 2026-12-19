@@ -5,6 +5,7 @@ allow-listed aggregates, as JSON lines that emit() checks: never a day, a night'
     backend/venv/bin/python -m backend.src.devtools.score_agreement oura --part development
     backend/venv/bin/python -m backend.src.devtools.score_agreement oura --part h1 [--ledger PATH]
     backend/venv/bin/python -m backend.src.devtools.score_agreement ring --candidate items-motion-1 [--diary PATH]
+    backend/venv/bin/python -m backend.src.devtools.score_agreement activity --part development [--ledger PATH]
 
 `oura` runs V1 (our formulas on Oura's per-night features vs Oura's scores) and V2 (both sleep/wake candidates on
 Oura-era slots vs Oura's values; stages are stubbed) on one part of the Oura-era nights: the oldest 60 % are
@@ -15,6 +16,9 @@ ledger as it was, so it can be run again. h2 opens only after h1.
 `ring` runs V3 (the same quantities in both eras: the last 60 Oura nights vs the first 28·k ring nights) and,
 with --diary, V4 (the candidate's TST and latency vs a morning diary). Both report only at 28·k nights. `ring`
 neither reads nor writes a ledger and prints no Oura score, contributor or agreement statistic.
+`activity` runs V1 for the activity score (3.8) on the same parts of the same days (the Oura-era main nights) as
+`oura`, with its own ledger (default ~/own-scores-activity-ledger.json) and ledger_id; `oura` prints no activity
+line and an `activity` run never touches the sleep/readiness ledger (amendment 2026-12-18 b).
 
 The database is opened read-only (mode=ro&immutable=1); best on a restored copy (--db). If the file or its -wal
 changes during the run, only a DatabaseChanged error is printed: run it again. On any error only
@@ -50,12 +54,13 @@ COMPONENTS = {None, "sleep", "readiness", "activity", "stages", "oura_era", "rin
 SLEEP_CONTRIBUTORS = ("total_sleep", "efficiency", "latency", "restfulness", "timing")
 READINESS_CONTRIBUTORS = ("resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
                           "previous_night")
+ACTIVITY_CONTRIBUTORS = ("meet_daily_targets", "move_every_hour", "stay_active")
 V2_METRICS = ("tst", "efficiency", "latency", "waso")
 V3_SLEEP = ("moving_share", "tst", "efficiency")
 V3_READINESS = ("lowest_hr", "ln_rmssd", "early_ln_rmssd", "skin_plateau")
 ANCHOR_METRICS = ("sleep_heart_rate", "sleep_hrv", "activity_met")
-METRICS = {None, "score", *SLEEP_CONTRIBUTORS, *READINESS_CONTRIBUTORS, *V2_METRICS, *V3_SLEEP, *V3_READINESS,
-           *ANCHOR_METRICS}
+METRICS = {None, "score", *SLEEP_CONTRIBUTORS, *READINESS_CONTRIBUTORS, *ACTIVITY_CONTRIBUTORS, *V2_METRICS,
+           *V3_SLEEP, *V3_READINESS, *ANCHOR_METRICS}
 NUMBER_STATISTICS = {"r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10",
                      "accuracy", "sensitivity", "mean", "sd", "q1", "median", "q3", "d", "opening"}
 STATISTICS = NUMBER_STATISTICS | {"gate", "match", "package_sha256", "version", "part", "ledger_id",
@@ -268,7 +273,7 @@ def _distribution(section, component, metric, values: list) -> Optional[tuple]:
 class Scores(Protocol):
     """
     Everything the script needs from backend/src/scores (WP-OS1-OS3), in this one place: wiring the real package
-    is load_scores() returning an object with these four methods. Tests pass a fake. A night is a plain dict.
+    is load_scores() returning an object with these methods. Tests pass a fake. A night is a plain dict.
     """
 
     def version(self) -> str:
@@ -296,9 +301,12 @@ class Scores(Protocol):
         efficiency (%), latency_s, waso_s and moving_share (moving / known slots, 0-1), None when coverage < 80 %.
         """
 
+    def activity_days(self, conn: sqlite3.Connection, era: str) -> dict:
+        """{day: activity measures} of one era (3.8), what score("activity", day, ...) reads. conn is read-only."""
+
 
 def load_scores() -> Scores:
-    """The scores package itself: its module-level functions are the four methods."""
+    """The scores package itself: its module-level functions are the methods."""
     from backend.src import scores
 
     return scores
@@ -435,6 +443,10 @@ def default_ledger() -> Path:
     return Path.home() / "own-scores-ledger.json"
 
 
+def default_activity_ledger() -> Path:
+    return Path.home() / "own-scores-activity-ledger.json"
+
+
 def check_ledger_path(ledger: Path) -> None:
     root = repo_root().resolve()
     for path in (ledger, ledger.with_name(ledger.name + ".tmp")):
@@ -530,6 +542,38 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[
     return None if part == "development" else record
 
 
+def _activity(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[Callable[[], None]]:
+    """V1 of the activity score on one part of the Oura-era main nights' days, with the activity ledger; returns
+    its record() as _v1_v2 does. Every day's measures are computed so the baselines can look back."""
+    version = scores.version()
+    package = package_sha256(repo_root())
+    parts = split(list(main_nights(conn)["oura"]))
+    if part != "development":
+        ledger = ledger or default_activity_ledger()
+        check_ledger_path(ledger)
+        ledger_id, opening, ledger_sha, record = open_part(ledger, part, parts, version, package)
+    _line("meta", None, None, "package_sha256", package)
+    _line("meta", None, None, "version", version)
+    _line("meta", None, None, "part", part)
+    if part != "development":
+        _line("meta", None, None, "ledger_id", ledger_id)
+        _line("meta", None, None, "opening", opening)
+        _line("meta", None, None, "ledger_sha256", ledger_sha)
+    days = scores.activity_days(conn, "oura")
+    ours = {d: scores.score("activity", d, days) for d in days}
+    theirs = oura_scores(conn, "activity")
+    gates = {"r": lambda v: v >= 0.6, "rho": lambda v: v >= 0.6, "kappa": lambda v: v >= 0.4}
+    _agreement("V1", "activity", "score", {d: s for d, (s, _) in ours.items()},
+               {d: s for d, (s, _) in theirs.items()},
+               ("r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10"),
+               gates, parts[part])
+    for key in ACTIVITY_CONTRIBUTORS:
+        _agreement("V1", "activity", key, {d: c.get(key) for d, (_, c) in ours.items()},
+                   {d: c.get(key) for d, (_, c) in theirs.items()}, ("r", "rho", "bias", "mae_debiased"),
+                   days=parts[part])
+    return None if part == "development" else record
+
+
 def v3_gate(d: float) -> str:
     """|d| <= 0.5 on the unrounded d (5.4)."""
     return "pass" if abs(d) <= 0.5 else "fail"
@@ -602,6 +646,9 @@ def _work(argv: list) -> None:
     oura = sub.add_parser("oura", add_help=False)
     oura.add_argument("--part", choices=PARTS, required=True)
     oura.add_argument("--ledger", type=Path)
+    activity = sub.add_parser("activity", add_help=False)
+    activity.add_argument("--part", choices=PARTS, required=True)
+    activity.add_argument("--ledger", type=Path)
     ring = sub.add_parser("ring", add_help=False)
     ring.add_argument("--candidate", required=True)
     ring.add_argument("--diary", type=Path)
@@ -613,8 +660,9 @@ def _work(argv: list) -> None:
     db = args.db or default_db()
     conn = connect(db)
     try:
-        if args.command == "oura":
-            record = guarded(db, lambda: _v1_v2(conn, scores, args.part, args.ledger))
+        if args.command in ("oura", "activity"):
+            section = _v1_v2 if args.command == "oura" else _activity
+            record = guarded(db, lambda: section(conn, scores, args.part, args.ledger))
             if record:
                 record()  # only now: a failed or torn run leaves the ledger as it was
         else:

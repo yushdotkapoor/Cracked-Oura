@@ -40,7 +40,7 @@ Failed imports kept for retry (through the running service):
 The phone app's Today screen (docs/dev/app-today-timing.md):
     python -m backend.src.cli app measure-today                Its size and speed on this data; read-only, no values
 
-Our own sleep and readiness scores in the day view (hidden until shown; applies at once, no restart):
+Our own sleep and readiness scores and activity measurements in the day view (hidden until shown; applies at once):
     python -m backend.src.cli own-scores status                Which components are shown
     python -m backend.src.cli own-scores show sleep readiness  Show them
     python -m backend.src.cli own-scores hide sleep            Hide them again
@@ -1715,7 +1715,7 @@ def _add_own_scores_command(commands) -> None:
     from backend.src.own_scores import COMPONENTS
 
     own = commands.add_parser(
-        "own-scores", help="show or hide our own sleep and readiness scores in the day view (applies at once)")
+        "own-scores", help="show or hide our own scores (sleep, readiness) and activity measurements in the day view")
     own.add_argument("action", choices=("status", "show", "hide"))
     own.add_argument("components", nargs="*", choices=COMPONENTS, metavar="component",
                      help=f"one or more of: {', '.join(COMPONENTS)}")

@@ -132,7 +132,7 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     assert day["scores"]["sleep"]["score"] == 70  # Oura's, untouched
     own = day["own_scores"]
     assert set(own) == {"version", "sleep", "readiness", "activity"}
-    assert own["version"] == "own-2" and own["activity"] is None
+    assert own["version"] == "own-3" and own["activity"] is None
     # Sleep: total sleep 6 h -> 66 2/3; efficiency 100 %, latency 0, WASO 0 with no awakening, midpoint 03:00 at
     # the usual 03:00: each 100. (2 x 66.67 + 4 x 100) / 6 = 88.9 -> 89.
     sleep = own["sleep"]
@@ -161,30 +161,54 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
 
 def test_the_switch_is_off_by_default_and_each_component_shows_alone(ring_days, switch):
     assert own_scores.shown() == set()
-    assert _block(LAST) == {"version": "own-2", "sleep": None, "readiness": None, "activity": None}
+    assert _block(LAST) == {"version": "own-3", "sleep": None, "readiness": None, "activity": None}
     switch(["sleep"])
     own = _block(LAST)
     assert own["sleep"]["score"] == 89 and own["readiness"] is None
-    switch(["readiness", "activity", 7])  # unknown entries are ignored
+    switch(["readiness", "steps", 7])  # unknown entries are ignored
     own = _block(LAST)
     assert own["sleep"] is None and own["readiness"]["score"] == 79
     switch("sleep")  # not a list: nothing shown
     assert _block(LAST)["sleep"] is None
 
 
+def test_the_activity_block_is_measurements_not_a_score(ring_days, switch):
+    """LAST's night is 00:00-06:00. Bins: 05:55 worn and active but asleep (not counted); 09:00-09:55 worn, with
+    09:01-09:02 active (a run of 2: hour 9 eligible and moved); 10:00 worn, 10:00-10:01 active (hour 10 has 5 worn
+    minutes: not eligible). Worn 60 + 5 = 65, active 2 + 2 = 4, 1 eligible hour, moved, 0 sedentary; not valid."""
+    from backend.src.database import engine
+
+    bins = [("05:55", 31, 31), *((f"09:{m:02d}", 31, 0b110 if m == 0 else 0) for m in range(0, 60, 5)),
+            ("10:00", 31, 0b11)]
+    with engine.begin() as conn:
+        for hhmm, worn, active in bins:
+            conn.execute(text("INSERT INTO ring_activity_5min VALUES (:t, 5, 0, 10, 10, :w, :a, 1)"),
+                         {"t": f"2026-12-22 {hhmm}:00.000000", "w": worn, "a": active})
+    assert "activity_measures" not in _block(LAST)       # hidden: the block's shape is as before
+    switch(["activity"])
+    own = _block(LAST)
+    assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-3")
+    assert own["activity_measures"] == {"id": "own.activity", "valid": False, "measurements": {
+        "worn_min": 65, "active_min": 4, "eligible_hours": 1, "moved_hours": 1, "sedentary_hours": 0}}
+    assert _block(date(2026, 12, 23))["activity_measures"] == {
+        "id": "own.activity", "valid": False, "measurements": dict.fromkeys(own_scores.ACTIVITY_MEASURES)}
+    switch(["sleep"])
+    assert "activity_measures" not in _block(LAST)
+
+
 def test_the_cli_sets_the_switch_and_the_next_request_sees_it(ring_days, switch, capsys):
     assert cli.main(["own-scores", "status"]) == 0
-    assert capsys.readouterr().out == "Sleep:      hidden\nReadiness:  hidden\n"
+    assert capsys.readouterr().out == "Sleep:      hidden\nReadiness:  hidden\nActivity:   hidden\n"
     assert cli.main(["own-scores", "show", "sleep", "readiness"]) == 0
     assert _block(LAST)["readiness"]["score"] == 79  # no restart: the setting is read per request
     assert cli.main(["own-scores", "hide", "sleep"]) == 0
-    assert capsys.readouterr().out.endswith("Sleep:      hidden\nReadiness:  shown\n")
+    assert capsys.readouterr().out.endswith("Sleep:      hidden\nReadiness:  shown\nActivity:   hidden\n")
     assert config_manager.get_config()["own_scores_shown"] == ["readiness"]
     assert _block(LAST)["sleep"] is None
     assert cli.main(["own-scores", "show"]) == 1
     assert cli.main(["own-scores", "status", "sleep"]) == 1
     with pytest.raises(SystemExit):
-        cli.main(["own-scores", "show", "activity"])
+        cli.main(["own-scores", "show", "steps"])
 
 
 def test_export_era_days_have_no_block_and_no_score(ring_days, switch):

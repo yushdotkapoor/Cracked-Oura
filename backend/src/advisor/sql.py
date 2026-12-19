@@ -8,7 +8,7 @@ statement is accepted, results are capped at MAX_ROWS rows and queries are inter
 QUERY_TIMEOUT_S seconds.
 
 The raw ring store (the seven ring_* tables of the upload path) is never readable here, not even its
-row counts; the decoded readings (heart_rate, temperature, ring_battery, sleep_session) are.
+row counts; the decoded readings (heart_rate, temperature, ring_battery, sleep_session, ring_activity_5min) are.
 """
 from __future__ import annotations
 
