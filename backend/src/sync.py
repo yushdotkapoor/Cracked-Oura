@@ -571,6 +571,12 @@ class SyncService:
         except Exception as e:
             logger.warning("Closing the automation browser failed: %s", describe_error(e))
 
+    async def _set_state_and_close(self, state: str, message: str, **fields: Any) -> None:
+        try:
+            self._set_state(state, message, **fields)
+        finally:  # the state write can raise ConfigLockTimeout; the browser must not outlive that
+            await self._close_browser()
+
     def _enter_otp_required(self, action: str) -> None:
         email = mask_email(self.config.get_config().get("email"))
         self._set_state(
@@ -705,8 +711,9 @@ class SyncService:
         except Exception as e:
             reason = describe_error(e)
             logger.error("Oura login failed: %s", reason)
-            self._set_state("error", f"Login failed: {reason}", last_error=reason, pending_action=None)
-            await self._close_browser()
+            await self._set_state_and_close(
+                "error", f"Login failed: {reason}", last_error=reason, pending_action=None
+            )
 
     async def _run_flow(self, action: str, followup: bool = False) -> None:
         # A browser left open in otp_required is reused: the automator keeps waiting for the
@@ -777,22 +784,22 @@ class SyncService:
             )
             await self._close_browser()
         except asyncio.CancelledError:
-            self._set_state("idle", "The sync was stopped.", pending_action=None)
-            await self._close_browser()
+            await self._set_state_and_close("idle", "The sync was stopped.", pending_action=None)
             raise
         except Exception as e:
             reason = describe_error(e)
             logger.error("Sync flow '%s' failed: %s", action, reason)
             if followup:
                 # Keep waiting for the pending export; the next check may well succeed.
-                self._set_state(
+                await self._set_state_and_close(
                     "idle",
                     f"Couldn't check for your Oura export ({reason}). Trying again in {_FOLLOWUP_MINUTES} minutes.",
                     pending_action=None,
                 )
             else:
-                self._set_state("error", f"Sync failed: {reason}", last_error=reason, pending_action=None)
-            await self._close_browser()
+                await self._set_state_and_close(
+                    "error", f"Sync failed: {reason}", last_error=reason, pending_action=None
+                )
 
     async def login(self, email: Optional[str] = None) -> Dict[str, Any]:
         """Runs the login in the request; ends in completed, otp_required (pending 'login') or error."""
@@ -810,8 +817,9 @@ class SyncService:
         except Exception as e:
             reason = describe_error(e)
             logger.error("Oura login failed: %s", reason)
-            self._set_state("error", f"Login failed: {reason}", last_error=reason, pending_action=None)
-            await self._close_browser()
+            await self._set_state_and_close(
+                "error", f"Login failed: {reason}", last_error=reason, pending_action=None
+            )
         finally:
             self._release()
         return self.status()

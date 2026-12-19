@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from backend.src.config import ConfigManager, config_manager
+from backend.src.config import ConfigLockTimeout, ConfigManager, config_manager
 from backend.src.ingestion.manager import InvalidExportError
 from backend.src.sync import DOWNLOADS_SUBDIR, SyncConflictError, SyncService, sync_service
 
@@ -250,6 +250,25 @@ def test_failure_sets_error_and_last_error(automator, ingest, reason):
     assert status["last_run"] is None
     assert status["busy"] is False
     assert automator.calls[-1] == "cleanup"
+
+
+@pytest.mark.parametrize("flow", ["sync", "login", "background_login"])
+def test_config_lock_timeout_still_closes_the_browser(monkeypatch, flow):
+    automator = FakeAutomator()
+    service = make_service(automator)
+
+    async def fail_login(action):
+        def locked(*args, **kwargs):
+            raise ConfigLockTimeout("locked")
+        monkeypatch.setattr(service, "_set_state", locked)  # every later state write times out
+        raise ConfigLockTimeout("locked")
+
+    monkeypatch.setattr(service, "_ensure_logged_in", fail_login)
+    call = {"sync": lambda: service._run_flow("sync"), "login": service.login,
+            "background_login": service._run_login}[flow]
+    with pytest.raises(ConfigLockTimeout):
+        run(call())
+    assert automator.calls == ["cleanup"]
 
 
 def test_missing_email_is_an_error_without_starting_the_browser():

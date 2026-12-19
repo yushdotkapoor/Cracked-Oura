@@ -1,5 +1,5 @@
 """
-Every constant of the own scores (own-1). Each comment gives its status: a literature key whose number was seen in
+Every constant of the own scores (SCORE_VERSION). Each comment gives its status: a literature key whose number is in
 the source ("confirmed"), "design choice", or "design choice, unconfirmed" for one that echoes a number seen only
 second-hand. Oura's data never sets a constant here; it only checks them.
 """
@@ -48,7 +48,7 @@ HYPNOGRAM_AWAKE = 4              # Oura's sleep_phase code for awake (data_api.S
 AWAKENING_30S_SLOTS = 11         # design choice: > 5 min of awake 30-s phases
 AWAKENING_5MIN_EPOCHS = 2        # design choice: >= 2 awake 5-min phases
 
-# --- Sleep own-1 (3.5): (x, score) knots, weights ---
+# --- Sleep (3.5): (x, score) knots, weights ---
 TOTAL_SLEEP_KNOTS = ((4, 0), (5, 100 / 3), (6, 200 / 3), (7, 100), (9, 100), (10, 85), (11, 60), (12, 40))
 # hours: 5/6/7 PSQI band values [L-PSQI]; 7-9 h [L-NSF15], confirmed; 4 h and above 9 h: design choices
 EFFICIENCY_KNOTS = ((55, 0), (65, 100 / 3), (75, 200 / 3), (85, 100))
@@ -66,7 +66,7 @@ REGULARITY_KNOTS = ((30, 100), (120, 0))     # design choices (30 echoes [L-SH-C
 SLEEP_WEIGHTS = {"total_sleep": 2, "efficiency": 1, "latency": 1, "restfulness": 1, "timing": 1}
 SLEEP_MIN_OTHERS = 2                         # design choice: total_sleep and at least two others
 
-# --- Readiness own-1 (3.7) ---
+# --- Readiness (3.7) ---
 RHR_FLOOR_BPM = 1.0                          # design choice
 HRV_SHORT_DAYS = 7                           # 7-day rolling ln rMSSD [L-PLEWS12], confirmed
 HRV_SHORT_MIN = 5                            # design choice: 5 of 7

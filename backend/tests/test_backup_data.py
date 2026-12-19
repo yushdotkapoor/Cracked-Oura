@@ -1882,7 +1882,7 @@ def test_a_snap_aws_on_path_is_refused_and_keeps_the_archive(scratch, keys):
     (bin_dir / "aws").rename(bin_dir / "snap")
     (bin_dir / "aws").symlink_to("snap")
     result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{_path_without_aws()}", CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
-    assert f"the aws on PATH is a snap ({bin_dir}/aws), which cannot run under the backup timer" in result.stderr
+    assert f"the aws found ({bin_dir}/aws) is a snap, which cannot run under the backup timer" in result.stderr
     assert not log.exists()
     _assert_s3_failure(scratch, keys, result, 126)
 
@@ -1904,7 +1904,7 @@ def test_an_aws_under_the_snap_root_is_refused_and_a_fallback_is_used(scratch, k
     result = scratch.run(env=scratch.env(
         PATH=f"{snap_bin}:{_path_without_aws()}", CRACKED_OURA_BACKUP_SNAP_ROOT=str(scratch.root / "fake-snap"),
         CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
-    assert result.returncode == 3 and f"is a snap ({snap_bin}/aws)" in result.stderr, result.stderr
+    assert result.returncode == 3 and f"the aws found ({snap_bin}/aws) is a snap" in result.stderr, result.stderr
     assert len(_aws_calls(log)) == 1 and len(scratch.archives()) == 2
 
 

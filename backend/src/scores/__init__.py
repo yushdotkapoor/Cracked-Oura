@@ -1,5 +1,5 @@
 """
-The own scores (design own-1): pure functions on plain-dict nights. This module is the interface the agreement
+The own scores (current SCORE_VERSION): pure functions on plain-dict nights. This module is the interface the agreement
 script loads (devtools/score_agreement.py, class Scores): version, features, score and candidate.
 """
 
