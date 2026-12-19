@@ -32,8 +32,16 @@ final class LiveMemoryFiles: FileStore, @unchecked Sendable {
         }
     }
     func remove(_ path: String) throws { lock.withLock { files[path] = nil } }
-    func list(_ directory: String) throws -> [String] { [] }
-    func syncDirectory(_ directory: String) throws {}
+    func list(_ directory: String) throws -> [String] {
+        lock.withLock { files.keys.filter { $0.hasPrefix(directory + "/") }.map { String($0.dropFirst(directory.count + 1)) } }
+    }
+    var failSyncs = false
+    private(set) var syncs: [String] = []
+    func syncDirectory(_ directory: String) throws {
+        struct Refused: Error {}
+        if failSyncs { throw Refused() }
+        lock.withLock { syncs.append(directory) }
+    }
     func size(_ path: String) throws -> Int { lock.withLock { files[path]?.count ?? 0 } }
 }
 
@@ -176,6 +184,51 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
 }
 
 final class LiveModelTests: XCTestCase {
+    /// Audit 5ac69fe3, N5: the background task's expiry during a live session stops it, and OFF and the restore follow
+    /// before the task ends.
+    func testTheBackgroundTasksExpiryStopsTheLiveSession() async throws {
+        final class Expiry: @unchecked Sendable {
+            private let lock = NSLock()
+            private var body: (@Sendable () -> Void)?
+            func set(_ body: @escaping @Sendable () -> Void) { lock.withLock { self.body = body } }
+            func fire() { lock.withLock { body }?() }
+        }
+        let expiry = Expiry(), order = CallList()
+        let w = try UIAppScreensTests.World(runTime: { onExpiry in
+            expiry.set(onExpiry)
+            order.add("begin")
+            return { order.add("end") }
+        })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        let live = try XCTUnwrap(w.services.liveStream())
+        let run = Task { await live.run(.motion) { _ in } }
+        await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+        w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+        func answer(_ n: Int, _ values: [[UInt8]]) async -> [UInt8] {
+            await waitUntil("write \(n)") { w.driver.writes.count >= n }
+            w.driver.emit(.wrote(nil))
+            for value in values { w.driver.emit(.value(value)) }
+            let writes = w.driver.writes
+            return writes.count >= n ? writes[n - 1].bytes : []   // no crash when the wait timed out
+        }
+        let nonce = await answer(1, [[0x2f, 0x10, 0x2c] + [UInt8](repeating: 7, count: 15)])
+        XCTAssertEqual(nonce, [0x2f, 0x01, 0x2b])
+        _ = await answer(2, [[0x2f, 0x02, 0x2e, 0x00]])
+        let start = await answer(3, [[0x07, 0x01, 0x00]])
+        XCTAssertEqual(start, [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])
+        XCTAssertEqual(order.all, ["begin"])
+        expiry.fire()
+        let off = await answer(4, [[0x07, 0x01, 0x00]])
+        XCTAssertEqual(off, [0x06, 0x04, 0x00, 0x00, 0x00, 0x00], "the expiry's stop sends OFF")
+        let restore = await answer(5, [[0x2f, 0x03, 0x23, 0x02, 0x00]])
+        XCTAssertEqual(restore, [0x2f, 0x03, 0x22, 0x02, 0x01], "then the restore")
+        let summary = await run.value
+        XCTAssertEqual(summary.end, .stopped)
+        XCTAssertEqual([summary.offAcked, summary.restoreWritten], [true, true])
+        XCTAssertEqual(order.all, ["begin", "end"], "the task ended after OFF and the restore")
+        XCTAssertNil(try w.services.state.read().rings["RINGB"]?.liveCleanup)
+    }
+
     /// Audit A, item 4: the app's live session runs inside a background task, begun before the connect and ended after
     /// the session (its OFF and restore included).
     func testTheLiveSessionRunsInsideABackgroundTask() async throws {
@@ -323,14 +376,31 @@ final class LiveModelTests: XCTestCase {
         try! files.writeDurably("Gestures/templates.json", garbage)
         let model = LiveModel(make: { nil }, store: GestureStore(files: files))
         XCTAssertEqual(model.motionPage.message, "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.")
-        XCTAssertEqual(try files.read("Gestures/templates.unreadable.json"), garbage)
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-1.json"), garbage)
         XCTAssertNil(try files.read("Gestures/templates.json"))
-        for failure in ["read", "rename"] {
+        XCTAssertEqual(files.syncs, ["Gestures"], "the move is synced")
+        // Audit 5ac69fe3, N6: a second unreadable file goes to the next free name; the first is kept.
+        let other = Array("also not json".utf8)
+        try! files.writeDurably("Gestures/templates.json", other)
+        _ = GestureStore(files: files).load()
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-1.json"), garbage)
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-2.json"), other)
+        for failure in ["read", "rename", "sync"] {
             let blocked = LiveMemoryFiles()
             try! blocked.writeDurably("Gestures/templates.json", garbage)
-            if failure == "read" { blocked.failReads = true } else { blocked.failRenames = true }
+            switch failure {
+            case "read": blocked.failReads = true
+            case "rename": blocked.failRenames = true
+            default: blocked.failSyncs = true
+            }
             let store = GestureStore(files: blocked)
-            XCTAssertFalse(store.load().canSave, failure)
+            let loaded = store.load()
+            XCTAssertFalse(loaded.canSave, failure)
+            if failure == "sync" {   // moved, not known to be durable: nothing is saved in this run
+                XCTAssertNotNil(loaded.problem)
+                XCTAssertEqual(try blocked.read("Gestures/templates.unreadable-1.json"), garbage)
+                continue
+            }
             let model = LiveModel(make: { nil }, store: store)
             XCTAssertNotNil(model.motionPage.message, failure)
             blocked.failReads = false

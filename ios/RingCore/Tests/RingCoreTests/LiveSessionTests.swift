@@ -424,8 +424,8 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(w.log.count(containing: "ble: live motion: 0 s, ended: stopped"), 1)
     }
 
-    /// Audit A, items 2 and 3: the flag is written before the start and cleared once OFF was written and the restore
-    /// answered 00, OFF acked or not (ruling on bac766b); a restore other than 00 keeps it and makes the ring due now.
+    /// Audit A, items 2 and 3: the flag is written before the start and cleared once OFF and the restore were written,
+    /// whatever their replies (rulings on bac766b and in audit 5ac69fe3, N2); the replies are logged.
     func testTheCleanupFlagFollowsTheStop() {
         let w = DrainWorld()
         w.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
@@ -454,8 +454,9 @@ final class LiveSessionTests: XCTestCase {
         u.ring.restoreStatus = 0x01
         let refused = u.runLive(u.live(), .heartRate, limitMs: 5_000)
         XCTAssertEqual([refused.offAcked, refused.restoreStatus == "01"], [true, true])
-        XCTAssertEqual(u.ringState.liveCleanup, "heart rate", "restore not 00: kept")
-        XCTAssertLessThanOrEqual(u.ringState.nextAttemptMs, u.phone.nowMs(), "due now")
+        XCTAssertNil(u.ringState.liveCleanup, "restore written, status 01: cleared")
+        XCTAssertEqual(u.ringState.nextAttemptMs, DrainWorld.start + 3_600_000)
+        XCTAssertEqual(u.log.count(containing: "off acked, restore status 01"), 1, "the status is logged")
     }
 
     /// A killed app runs nothing at its end: the flag stays as the start wrote it; the next launch makes the ring due
@@ -475,9 +476,8 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertGreaterThan(w.ringState.nextAttemptMs, w.phone.nowMs(), "the drain's own schedule after")
     }
 
-    /// A cleanup whose OFF is written but not acked, with the restore at 00, clears the flag (ruling on bac766b). One that
-    /// fails (restore not 00, no nonce) keeps it; the drain goes on and keeps its own schedule, so the cleanup is tried
-    /// again with the next drain, not in a loop.
+    /// A cleanup whose OFF and restore are written clears the flag, whatever their replies (rulings on bac766b and in
+    /// audit 5ac69fe3, N2). One that fails before them (no nonce) keeps it and ends the wake as the drain would have.
     func testAFailedCleanupKeepsTheFlag() {
         let t = DrainWorld()
         t.ring.add(3)
@@ -487,26 +487,75 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertNil(t.ringState.liveCleanup, "OFF written, not acked, restore 00: cleared")
         XCTAssertEqual(t.log.count(containing: "ble: live motion cleanup: ended: stopped; off not acked, restore status 00"), 1)
 
-        let w = DrainWorld()
-        w.ring.add(3)
-        w.ring.restoreStatus = 0x01
-        w.setRing { $0.liveCleanup = "motion" }
-        XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.ringState.liveCleanup, "motion")
-        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off acked, restore status 01"), 1)
-        XCTAssertGreaterThan(w.ringState.nextAttemptMs, w.phone.nowMs(), "the drain's schedule: not due again at once")
-        w.ring.restoreStatus = 0x00
-        w.ring.add(1)
-        XCTAssertEqual(w.session(), .ok)
-        XCTAssertNil(w.ringState.liveCleanup, "the next drain's cleanup cleared it")
-
         let v = DrainWorld()
         v.ring.nonceMode = .silence
         v.setRing { $0.liveCleanup = "heart rate" }
         XCTAssertEqual(v.session(), .error(reason: "no nonce"))
         XCTAssertEqual(v.ringState.liveCleanup, "heart rate")
         XCTAssertEqual(v.log.count(containing: "ble: live heart rate cleanup: ended: authentication failed"), 1)
+        XCTAssertEqual(v.ring.connectCalls, 1, "the drain's own session did not run in this wake")
         XCTAssertNil(v.state.syncLatch)
+    }
+
+    /// Audit 5ac69fe3, N2: a ring that answers the restore with 01 has the flag cleared by the first cleanup; two drains
+    /// in a row run one cleanup.
+    func testARestoreOf01ClearsTheFlagOnce() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.restoreStatus = 0x01
+        w.setRing { $0.liveCleanup = "motion" }
+        for _ in 0 ..< 2 {
+            XCTAssertEqual(w.session(), .ok)
+            w.ring.add(1)
+        }
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off acked, restore status 01"), 1)
+    }
+
+    /// Audit 5ac69fe3, N1: with the flag set, a wake whose cleanup gets no authentication result ends there, as the drain's
+    /// own session would have: one connection, the streak +3 (not +6), no latch, the drain's back-off and END line. The
+    /// next wake runs as usual. Also for a connect that fails.
+    func testAFailedCleanupEndsTheWake() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.authMode = .silence
+        w.setRing { $0.liveCleanup = "motion"; $0.authFailStreak = 0; $0.retryStep = 0 }
+        XCTAssertEqual(w.session(), .error(reason: "no authentication result"))
+        XCTAssertEqual(w.ringState.authFailStreak, 3)
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertEqual(w.ring.connectCalls, 1)
+        XCTAssertFalse(w.ring.writes.contains(off), "no OFF: the cleanup failed at its authentication")
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
+        XCTAssertEqual(w.ringState.retryStep, 1, "the drain's back-off")
+        XCTAssertEqual(w.ringState.nextAttemptMs, w.phone.nowMs() + 60_000)
+        XCTAssertEqual(w.log.count(containing: "drain: session ended: error (no authentication result)"), 1,
+                       w.log.lines.joined(separator: "\n"))
+        w.ring.authMode = .ok
+        w.sim.runUntil(ms: w.phone.nowMs() + 60_000)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.ringState.authFailStreak, 0)
+        XCTAssertEqual(w.ring.connectCalls, 3, "the next wake: the cleanup's connection and the drain's")
+
+        let v = DrainWorld()
+        v.ring.connectMode = .fail
+        v.setRing { $0.liveCleanup = "heart rate" }
+        XCTAssertEqual(v.session(), .error(reason: "connect failed"))
+        XCTAssertEqual(v.ring.connectCalls, 1, "one connect wait per wake")
+        XCTAssertEqual(v.ringState.retryStep, 1)
+    }
+
+    /// Audit 5ac69fe3, N4: a cleanup the gate refuses (the wizard holds it) logs nothing; the drain's skip line says why.
+    func testACleanupTheGateRefusesLogsNothing() {
+        let w = DrainWorld()
+        w.setRing { $0.liveCleanup = "motion" }
+        w.enterPairing()
+        XCTAssertEqual(w.session(), .skipped(.gateHeld))
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 0, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual(w.log.count(containing: "drain: skipped: the wizard holds the gate"), 1)
+        XCTAssertEqual(w.ring.totalCalls, 0)
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
     }
 
     /// A ring that never acks OFF (ruling on bac766b): the first drain's cleanup clears the flag, so two drains in a row

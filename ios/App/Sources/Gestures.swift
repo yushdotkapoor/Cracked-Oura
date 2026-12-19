@@ -189,9 +189,11 @@ public struct MotionRecognizer: Sendable {
 
 /// The taught gestures on the phone (the app's own storage, never uploaded).
 public struct GestureStore: Sendable {
+    static let directory = "Gestures"
     static let path = "Gestures/templates.json"
-    /// Where a file that cannot be decoded is moved before anything is saved over it.
-    static let unreadablePath = "Gestures/templates.unreadable.json"
+    /// Where a file that cannot be decoded is moved before anything is saved over it: the first free
+    /// `templates.unreadable-N.json`, so an earlier one is never overwritten (audit 5ac69fe3, N6).
+    static func unreadableName(_ n: Int) -> String { "templates.unreadable-\(n).json" }
     let files: FileStore
 
     public init(files: FileStore) { self.files = files }
@@ -218,7 +220,10 @@ public struct GestureStore: Sendable {
             return Loaded(templates: templates, problem: nil, canSave: true)
         }
         do {
-            try files.rename(Self.path, Self.unreadablePath)
+            let taken = Set(try files.list(Self.directory))
+            let name = (1...).lazy.map(Self.unreadableName).first { !taken.contains($0) }!
+            try files.rename(Self.path, Self.directory + "/" + name)
+            try files.syncDirectory(Self.directory)   // the move is durable before a save can replace the file
             return Loaded(templates: [], problem: "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.", canSave: true)
         } catch {
             return Loaded(templates: [], problem: "Your taught gestures could not be read. New ones are not saved, so the old file is not overwritten.", canSave: false)

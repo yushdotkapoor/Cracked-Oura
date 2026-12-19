@@ -426,9 +426,13 @@ public final class DrainEngine: @unchecked Sendable {
     /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
     private func run(serial: String, fromPairing: Bool, resetRead: ResetRead?, finishSoon: @escaping @Sendable () -> Bool,
                      okEnd: inout SessionEnd) async -> SessionOutcome {
-        // LIVE-1 (audit A): a live session that did not write OFF and see the restore at 00 is cleaned up first, in its own
-        // connection (authentication, OFF, restore). Nothing when no cleanup is pending; the gate decides as for any session.
-        if !fromPairing { _ = await LiveSession(serial: serial, deps: deps).cleanUp() }
+        // LIVE-1 (audit A): a live session that did not write OFF and the restore is cleaned up first, in its own connection
+        // (authentication, OFF, restore). Nothing when no cleanup is pending; the gate decides as for any session. A cleanup
+        // that failed at its connect or authentication ends this wake as this session would have failed there (audit
+        // 5ac69fe3, N1): one wake adds to auth_fail_streak once, and waits for one connect.
+        if !fromPairing, let failure = await LiveSession(serial: serial, deps: deps).cleanUp()?.failure {
+            return end(serial: serial, failure, battery: nil, okEnd: .error)
+        }
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
         var decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
@@ -526,7 +530,11 @@ public final class DrainEngine: @unchecked Sendable {
             deps.log.note("drain", "session cancelled: \(Self.describe(outcome)), not saved")
             return outcome
         }
-        // END: the disconnect happened in withConnection; now Schedule.afterSession, once.
+        return end(serial: serial, outcome, battery: battery, okEnd: okEnd)
+    }
+
+    /// END: the disconnect happened in withConnection; now Schedule.afterSession, once, and the END line.
+    private func end(serial: String, _ outcome: SessionOutcome, battery: BatchHeader.Battery?, okEnd: SessionEnd) -> SessionOutcome {
         let now = deps.clock.nowMs()
         do {
             try deps.state.update { state in
