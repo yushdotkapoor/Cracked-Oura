@@ -1123,3 +1123,33 @@ def test_diff_an_old_anchor_dropped_later_is_full_and_a_new_dropped_anchor_chang
     newer = clock.build_segments(phone_night(25) + [late, P(6 * HOUR + 2 * HOUR, U0 + 6 * HOUR, 31)])
     assert dropped(newer) == [("P", 30), ("P", 31)]
     assert clock.diff(new, newer) == Change("same", (), ())
+
+
+@pytest.mark.parametrize("late", [20 * MIN, 32 * MIN, 45 * MIN, 90 * MIN, 119 * MIN])
+def test_an_absorbed_late_phone_anchor_stays_absorbed_when_later_ring_anchors_arrive(late):
+    """Review b88bb150 defect 1: a phone anchor up to 2 h late is absorbed by the R segment and dates nothing. The
+    check runs after absorption, so later ring anchors neither drop it nor make the diff full."""
+    ring = [R(k * 10 * MIN, U0 + k * 10 * MIN, k + 1) for k in range(37)]           # 0 to 6 h
+    phone = P(6 * HOUR, U0 + 6 * HOUR + late, 100)
+    old = clock.build_segments(ring + [phone])
+    new = clock.build_segments(ring + [phone] + [R(k * 10 * MIN, U0 + k * 10 * MIN, k + 1) for k in range(37, 49)])
+    assert old.placed[("P", 100)] == new.placed[("P", 100)] == ("absorbed", -1)
+    assert dropped(new) == []
+    assert clock.diff(old, new).kind == "local"
+
+
+@pytest.mark.parametrize("shift", [2 * HOUR, -2 * HOUR])
+def test_a_run_of_nine_same_shifted_phone_anchors_outvotes_its_neighbours(shift):
+    """The documented limit of the local vote (_inconsistent's shortcut, review b88bb150 finding 2), pinned: on a
+    phone-only ring, 9 consecutive anchors wrong by the same shift (one more than CHECK_NEIGHBOURS). Counter ahead:
+    8 of the 9 go and no right anchor. Stale: all 9 stay, and the 8 right anchors after the run go instead."""
+    assert clock.CHECK_NEIGHBOURS == 8
+    bad = set(range(16, 25))
+    anchors = phone_night(40)
+    for id in bad:
+        anchors = moved(anchors, id, shift)
+    gone = {id for _, id in dropped(clock.build_segments(anchors))}
+    if shift > 0:
+        assert len(gone & bad) == 8 and not gone - bad
+    else:
+        assert gone == set(range(25, 33))

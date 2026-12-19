@@ -1162,6 +1162,25 @@ backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --rese
 
 The command cannot change a stored time. Do not add `--at-ms` unless asked.
 
+**Once, after the update that brings the anchor check:** from that update on, the server stops using phone
+clock readings that disagree with the ring's counter. Readings decoded before it keep any wrong times they
+got from such a reading. After `deploy/update.sh` has ended with exit 0, let the phone finish one sync, then
+look at the decode lines of the ring status:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring status
+```
+
+Only if they show `dropped anchors` above 0, decode the ring's readings again, once:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring redecode
+```
+
+With `dropped anchors 0`, do nothing. Readings that arrive later are checked as they arrive, so it is never
+needed again.
+
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
 then start the service. Never start it before the restore: that would run the deployed commit on the
@@ -1221,11 +1240,6 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
 
 Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
 asked.
-
-Once, after the first update whose `cli ring status` shows `dropped anchors`, run
-`backend/venv/bin/python -m backend.src.cli ring redecode` on the **Server**. That update stops using phone
-clock readings that disagree with the ring. Readings decoded earlier keep any wrong times until they are
-decoded again. After that, new readings are checked as they arrive, and you never need to run it again.
 
 ### 7.2 Server: the doctor (new)
 

@@ -996,6 +996,24 @@ def test_redecode_applies_the_check_to_rows_decoded_before_it(env, monkeypatch):
     assert misdated(before, want) > 0 and misdated(after, want) == 0 and after == want
 
 
+@pytest.mark.parametrize("late", [32 * MIN, 45 * MIN, 90 * MIN, 119 * MIN])
+def test_an_absorbed_late_phone_anchor_is_not_dropped_by_later_ring_anchors(env, late):
+    """Review b88bb150 defect 1, with the check on: a phone anchor 31 minutes to 2 hours late is absorbed by the
+    ring segment; ring anchors after it keep the run local, and nothing is counted as dropped."""
+    cut = ms(2026, 2, 2)
+    ring = Ring(cut)
+    ring.upload(anchors_every(cut, cut + 10 * MIN, cut + 6 * HOUR), received_ms=cut + 6 * HOUR + late + 60_000,
+                phone_anchor=(6 * HOUR, cut + 6 * HOUR + late))
+    ring.run()
+    ring.check()
+    ring.upload(anchors_every(cut, cut + 6 * HOUR + 10 * MIN, cut + 8 * HOUR) + [sleep_temp(cut, cut + 7 * HOUR)],
+                received_ms=cut + 8 * HOUR + 60_000)
+    report = ring.run()
+    assert not report.full and report.dirty_from_ms is not None
+    assert state(ring.id)["dropped_anchors"] == 0
+    ring.check()
+
+
 def test_upload_delay_across_a_reboot_dates_records_in_their_own_boot(env):
     """a1 F3-4 as reworded by amendment 15 G-2: rows equal the truth with clock records; the ambiguous counter is
     zero with them, zero with phone anchors only and above zero with sync-only clock records."""
