@@ -59,26 +59,41 @@ extension DashboardModel {
 
 /// A value against the usual range, as a row that opens its metric.
 public struct UsualRow: Equatable, Sendable {
+    public let id: String
     public let label: String
     public let display: String
     /// "A little above usual"; nil when nothing is compared (a nap).
     public let phrase: String?
+    /// "7h 47m–8h 12m", as the server writes it; a card says "Usual" itself.
+    public let range: String?
     /// "Usual 7h 47m–8h 12m".
-    public let usual: String?
+    public var usual: String? { range.map { "Usual " + $0 } }
     public let note: String?
     public let good: Bool?
     public let link: DashboardLink?
+    /// For drawing only: a score's ring, a chip's arrow.
+    public let value: Double?
+    public let vs: VsUsual
+    /// The server's sentence, "74 is a little below your usual range (77–87)."
+    public let sentence: String?
 
     init(_ item: UsualItem, day: DashboardDay, compared: Bool = true) {
+        id = item.id
         label = item.label
         display = item.display
         phrase = compared ? (item.value == nil ? "No value for this day" : item.vsUsual.phrase) : nil
-        usual = compared ? item.usual.map { "Usual " + $0 } : nil
+        range = compared ? item.usual : nil
         note = item.note
         good = item.good
         // A nap's row would open the metric screen, which shows the main night's value.
         link = compared ? MetricRoute(item.id, end: day).map { .metric($0) } : nil
+        value = item.value
+        vs = compared ? item.vsUsual : .unknown
+        sentence = compared ? item.sentence : nil
     }
+
+    /// For VoiceOver, as one element: "Total sleep, 8h 13m, est., A little above usual, Usual 7h 47m–8h 12m".
+    var spoken: String { ([label, display, note, phrase, usual] as [String?]).compactMap { $0 }.joined(separator: ", ") }
 }
 
 // MARK: - The night
@@ -125,9 +140,14 @@ struct NightLine: Equatable {
 
     /// What a finger on the chart reads: the nearest point's time and value, "02:14 · 54 bpm".
     func text(at x: Double, origin: Int) -> String? {
-        guard let point = points.min(by: { abs($0.x - x) < abs($1.x - x) }) else { return nil }
+        guard let point = nearest(x) else { return nil }
         return LocalTime.clock(origin + Int(point.x.clamped)) + " · " + TodayText.value(point.value, kind: .number, unit: unit)
     }
+
+    /// The nearest point's value alone, "54 bpm".
+    func value(at x: Double) -> String? { nearest(x).map { TodayText.value($0.value, kind: .number, unit: unit) } }
+
+    private func nearest(_ x: Double) -> Point? { points.min(by: { abs($0.x - x) < abs($1.x - x) }) }
 
     /// For VoiceOver: "Heart rate from 48 to 62 bpm".
     var summary: String {
@@ -169,6 +189,17 @@ struct StageLane: Equatable {
         }
         guard !spans.isEmpty else { return nil }
         self.spans = spans
+    }
+
+    /// The stage at `x`, nil between spans.
+    func stage(at x: Double) -> StageBar.Stage? { spans.first { $0.start <= x && x < $0.end }?.stage }
+
+    /// For VoiceOver: "Light 3h 10m, Deep 1h 30m, …", the time in each stage, in the lane's order.
+    var summary: String {
+        Self.order.compactMap { stage in
+            let seconds = spans.filter { $0.stage == stage }.reduce(0) { $0 + $1.end - $1.start }
+            return seconds > 0 ? stage.rawValue + " " + TodayText.duration(seconds: seconds) : nil
+        }.joined(separator: ", ")
     }
 
     static func stage(_ name: String) -> StageBar.Stage? {
@@ -213,6 +244,9 @@ struct ScheduleChart: Equatable {
     /// An axis value as a clock time.
     func label(_ hours: Double) -> String { TodayText.value(hours, kind: .timeOfDay, unit: nil) }
 
+    /// An x axis night, short: "Nov 11".
+    func axisDay(_ index: Int) -> String { (bedtimeSeries ?? wakeSeries).map { TodayText.shortDay($0.start.text, plus: index) } ?? "" }
+
     /// What a finger on day `index` reads: "Thu, Dec 10, 2026 · bedtime 22:24 · wake 07:16".
     func text(at index: Int) -> String? {
         func at(_ series: DailySeries?) -> Double? { series.flatMap { $0.v.indices.contains(index) ? $0.v[index] : nil } }
@@ -229,6 +263,20 @@ struct SleepFace: Equatable {
         let label: String
     }
 
+    /// A stage's time against its usual, with its share of the night.
+    struct StageRow: Equatable {
+        let stage: StageBar.Stage
+        let row: UsualRow
+        /// Of the stages together, which add up to 1.
+        let share: Double
+        /// "23%".
+        var percent: String { "\(Int((share * 100).rounded()))%" }
+    }
+
+    /// The totals that are stages, in the lane's order.
+    static let stageIDs: [(id: String, stage: StageBar.Stage)] = [("night.awake_time", .awake), ("night.rem_sleep", .rem),
+                                                                   ("night.light_sleep", .light), ("night.deep_sleep", .deep)]
+
     let title: String
     /// Offered only when the night has more than one session.
     let sessions: [SessionChoice]
@@ -237,6 +285,14 @@ struct SleepFace: Equatable {
     let next: NightChoice?
     let score: UsualRow?
     let totals: [UsualRow]
+    /// The top of the page: the score, or without one (a ring night) the total sleep.
+    let hero: UsualRow?
+    /// Under the lane: only when deep, light and REM all have a time (export nights).
+    let stageRows: [StageRow]
+    /// The totals as cards: neither the hero nor a stage row.
+    let numbers: [UsualRow]
+    /// "00:16 → 07:01 · 6h 35m asleep"; nil without the session's times.
+    let span: String?
     /// The time every chart's x counts from: the session's bedtime.
     let origin: Int
     /// The charts' x domain, in seconds after the origin.
@@ -258,6 +314,11 @@ struct SleepFace: Equatable {
         next = page.nextDay.map { NightChoice(day: $0) }
         score = s.score.map { UsualRow($0, day: page.day) }
         totals = s.totals.map { UsualRow($0, day: page.day, compared: s.isMain) }
+        let hero = score ?? totals.first { $0.id == "night.total_sleep" }
+        self.hero = hero
+        stageRows = Self.stageRows(s.totals, rows: totals)
+        let staged = Set(stageRows.map(\.row.id))
+        numbers = totals.filter { $0.id != hero?.id && !staged.contains($0.id) }
         let starts = [s.bedtimeStart, s.heartRate?.start, s.hrv?.start, s.stages?.start].compactMap { $0.flatMap(LocalTime.seconds) }
         let origin = s.bedtimeStart.flatMap(LocalTime.seconds) ?? starts.min() ?? 0
         let end = s.bedtimeEnd.flatMap(LocalTime.seconds).map { Double($0 - origin) }
@@ -269,6 +330,32 @@ struct SleepFace: Equatable {
         schedule = s.isMain ? ScheduleChart(page.schedule, day: page.day) : nil
         isRingNight = s.source == "ring"
         sessionDay = page.day
+        let asleep = totals.first { $0.id == "night.total_sleep" }.map { " · " + $0.display + " asleep" } ?? ""
+        span = s.bedtimeStart.flatMap(LocalTime.seconds).flatMap { from in
+            s.bedtimeEnd.flatMap(LocalTime.seconds).map { LocalTime.clock(from) + " → " + LocalTime.clock($0) + asleep }
+        }
+    }
+
+    /// Minutes of a stage's total; nil for a unit the app does not know.
+    static func minutes(_ item: UsualItem) -> Double? {
+        guard let value = item.value, value.isFinite, value >= 0 else { return nil }
+        switch item.unit {
+        case "h": return value * 60
+        case "min": return value
+        case "s": return value / 60
+        default: return nil
+        }
+    }
+
+    private static func stageRows(_ items: [UsualItem], rows: [UsualRow]) -> [StageRow] {
+        let found = stageIDs.compactMap { entry -> (StageBar.Stage, UsualRow, Double)? in
+            guard let index = items.firstIndex(where: { $0.id == entry.id }), let minutes = minutes(items[index]) else { return nil }
+            return (entry.stage, rows[index], minutes)
+        }
+        let stages = Set(found.map(\.0))
+        let all = found.reduce(0) { $0 + $1.2 }
+        guard stages.isSuperset(of: [.deep, .light, .rem]), all > 0 else { return [] }
+        return found.map { StageRow(stage: $0.0, row: $0.1, share: $0.2 / all) }
     }
 
     private let sessionDay: DashboardDay
@@ -282,6 +369,12 @@ struct SleepFace: Equatable {
     /// An x axis value as a clock time.
     func clock(_ x: Double) -> String { LocalTime.clock(origin + Int(x.clamped)) }
 
+    /// What a finger on the night's card reads, across the lane and both lines: "02:14 · Light · 54 bpm · 48 ms".
+    func reading(at x: Double) -> String? {
+        let parts = [stages?.stage(at: x)?.rawValue, heartRate?.value(at: x), hrv?.value(at: x)].compactMap { $0 }
+        return parts.isEmpty ? nil : ([clock(x)] + parts).joined(separator: " · ")
+    }
+
     /// Above the page while it is not loaded: the night asked for.
     static func title(of choice: NightChoice) -> String { choice.day == .latest ? "Last night" : TodayText.day(choice.day.text) }
 }
@@ -290,6 +383,12 @@ struct SleepFace: Equatable {
 
 /// The metric screen's page.
 struct MetricFace: Equatable {
+    /// The colour a metric is drawn in: a score's family, or one of the signals.
+    enum Signal: Equatable {
+        case family(ThemeValues.Score)
+        case hrv, heartRate, temperature, breath, steps
+    }
+
     struct StatRow: Equatable {
         let title: String
         let display: String
@@ -303,8 +402,17 @@ struct MetricFace: Equatable {
     let usual: String?
     let line: SparkLine?
     let stats: [StatRow]
+    /// Weakest first; one without a value last.
     let contributors: [MetricPage.Contributor]
     let days: MetricDays
+    /// A score's family: the hero is its ring, and only a score has contributors. Nil: the hero is the number.
+    let score: ThemeValues.Score?
+    let value: Double?
+    /// "A little above usual" for the chip; nil when nothing is known.
+    let phrase: String?
+    let vs: VsUsual
+    let good: Bool?
+    let signal: Signal
     private let series: DailySeries
     private let kind: ValueKind
     private let unit: String?
@@ -321,11 +429,22 @@ struct MetricFace: Equatable {
             stats = [StatRow(title: "No value", display: "–", detail: "None in these \(page.days.rawValue) days")]
         } else {
             stats = [s.best.map { StatRow(title: "Best", display: $0.display, detail: TodayText.day($0.day.text)) },
-                     s.worst.map { StatRow(title: "Worst", display: $0.display, detail: TodayText.day($0.day.text)) },
-                     s.average.map { StatRow(title: "Average", display: $0.display, detail: s.count == 1 ? "1 day with a value" : "\(s.count) days with a value") }]
+                     s.average.map { StatRow(title: "Average", display: $0.display, detail: s.count == 1 ? "1 day with a value" : "\(s.count) days with a value") },
+                     s.worst.map { StatRow(title: "Worst", display: $0.display, detail: TodayText.day($0.day.text)) }]
                 .compactMap { $0 }
         }
-        contributors = page.contributors
+        let score = Self.score(page.id.text)
+        self.score = score
+        // Stable: equal values keep the server's order.
+        func weight(_ c: MetricPage.Contributor) -> Double { c.value.flatMap { $0.isFinite ? $0 : nil } ?? .infinity }
+        contributors = score == nil ? [] : page.contributors.enumerated().sorted { a, b in
+            (weight(a.element), a.offset) < (weight(b.element), b.offset)
+        }.map(\.element)
+        value = current.value
+        phrase = current.value == nil || current.vsUsual == .unknown ? nil : current.vsUsual.phrase
+        vs = current.vsUsual
+        good = current.good
+        signal = score.map { .family($0) } ?? Self.signal(page.id.text)
         days = page.days
         (series, kind, unit) = (page.series, current.valueKind, current.unit)
     }
@@ -344,6 +463,39 @@ struct MetricFace: Equatable {
     }
 
     static func path(_ route: MetricRoute, days: MetricDays) -> DashboardPath { .metric(route.id, end: route.end, days: days) }
+
+    /// "sleep.score" is the sleep family's; any other id is not a score.
+    static func score(_ id: String) -> ThemeValues.Score? {
+        let parts = id.split(separator: ".")
+        guard parts.count == 2, parts[1] == "score" else { return nil }
+        return ThemeValues.Score(rawValue: String(parts[0]))
+    }
+
+    /// A signal by the words of its id; otherwise its category's family ("night." is sleep's).
+    static func signal(_ id: String) -> Signal {
+        let name = id.split(separator: ".").last.map(String.init) ?? ""
+        if name.contains("hrv") { return .hrv }
+        if name.contains("heart_rate") || name.contains("hr_") { return .heartRate }
+        if name.contains("temp") { return .temperature }
+        if name.contains("breath") { return .breath }
+        if name.contains("steps") { return .steps }
+        switch id.split(separator: ".").first {
+        case "readiness": return .family(.readiness)
+        case "activity": return .family(.activity)
+        default: return .family(.sleep)
+        }
+    }
+
+    /// An x axis day, short: "Nov 1".
+    func axisDay(_ index: Int) -> String { TodayText.shortDay(series.start.text, plus: index) }
+}
+
+extension TodayText {
+    /// "Nov 1": the day `offset` days after `start`, for an axis.
+    static func shortDay(_ start: String, plus offset: Int) -> String {
+        let parts = day(start, plus: offset).components(separatedBy: ", ")
+        return parts.count == 3 ? parts[1] : parts.joined(separator: ", ")
+    }
 }
 
 // MARK: - The week and the metric list

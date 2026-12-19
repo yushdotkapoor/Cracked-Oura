@@ -1,10 +1,12 @@
 // What the Sleep, Trends and metric views share: a path's state card above its body, which shows only while the app
-// is in front, the arrows over a night or a week, and a "vs usual" row. They hold no logic of their own
+// is in front, the arrows over a night or a week, a "vs usual" row, the dark page, a card that opens its metric, a day
+// axis and the signals' colours. They hold no logic of their own
 // (DashboardDetailScreens.swift computes what is drawn). Compiled only with Apple's SDK; not built on Linux.
 //
 // The server's strings are drawn as plain text (`Text(verbatim:)`, pinned by DetailViewSourceTests).
 
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
+import Charts
 import SwiftUI
 import UIKit
 
@@ -47,6 +49,7 @@ struct ChevronHeader: View {
             arrow("chevron.left", "Previous " + unit, previous)
             Text(verbatim: title)
                 .font(.headline)
+                .foregroundStyle(Theme.Palette.text)
                 .frame(maxWidth: .infinity)
                 .accessibilityAddTraits(.isHeader)
             arrow("chevron.right", "Next " + unit, next)
@@ -57,6 +60,7 @@ struct ChevronHeader: View {
         Button { action?() } label: {
             Image(systemName: symbol).frame(width: 44, height: 44).contentShape(Rectangle())
         }
+        .tint(Theme.Palette.accent)
         .disabled(action == nil)
         .accessibilityLabel(Text(verbatim: name))
     }
@@ -75,21 +79,80 @@ struct UsualRowView: View {
         }
     }
 
+    /// The note ("est.") is VoiceOver's only: a ring night says it once, under its hero.
     private var content: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: row.label).font(.subheadline)
-                if let phrase = row.phrase { Text(verbatim: phrase).font(.caption).foregroundStyle(row.good.signColor) }
-                if let usual = row.usual { Text(verbatim: usual).font(.caption).foregroundStyle(.secondary) }
+                Text(verbatim: row.label).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                Text(verbatim: [row.phrase, row.usual].compactMap { $0 }.joined(separator: " · "))
+                    .font(Theme.Typeface.caption)
+                    .foregroundStyle(Theme.Palette.textFaint)
             }
-            Spacer(minLength: 8)
-            Text(verbatim: row.display).font(.body.weight(.semibold))
-            if let note = row.note { Text(verbatim: note).font(.caption).foregroundStyle(.secondary) }
-            if row.link != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+            Spacer(minLength: Theme.Space.xs)
+            Text(verbatim: row.display).font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.Palette.text)
+            if row.link != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.Palette.textFaint) }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, Theme.Space.xxs)
         .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: row.spoken))
+    }
+}
+
+/// A card that opens its metric when it has one.
+struct LinkedCard<Content: View>: View {
+    let link: DashboardLink?
+    let go: (DashboardLink) -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if let link {
+            Button { go(link) } label: { content }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens its trend")
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// A detail screen's page: the theme's dark background under dark system controls and a dark navigation bar.
+    @MainActor
+    func detailPage() -> some View {
+        background(Theme.Palette.background.ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+    }
+}
+
+/// An x axis of day indexes, each written short by `label` ("Nov 1").
+@MainActor
+enum DetailAxes {
+    @AxisContentBuilder
+    static func days(count: Int = 4, _ label: @escaping (Int) -> String) -> some AxisContent {
+        AxisMarks(values: .automatic(desiredCount: count)) { value in
+            AxisGridLine().foregroundStyle(Theme.Palette.grid)
+            AxisValueLabel {
+                Text(verbatim: value.as(Int.self).map(label) ?? "").font(.caption2).foregroundStyle(Theme.Palette.textFaint)
+            }
+        }
+    }
+}
+
+extension MetricFace.Signal {
+    /// The theme's colour for the signal: a score family's first colour, or the signal's own.
+    var color: Color {
+        switch self {
+        case .family(let score): return Theme.Palette.score(score).from
+        case .hrv: return Theme.Palette.hrv
+        case .heartRate: return Theme.Palette.hr
+        case .temperature: return Theme.Palette.temp
+        case .breath: return Theme.Palette.breath
+        case .steps: return Theme.Palette.steps
+        }
     }
 }
 
