@@ -194,11 +194,12 @@ def _inconsistent(anchors: list[Anchor]) -> set[tuple[str, int]]:
 
     shortcut: the vote is local, so a run of more than CHECK_NEIGHBOURS phone anchors wrong by the same shift
     outvotes the right ones next to it. On a phone-only ring a run of 9 stale anchors keeps all 9 and drops the 8
-    right anchors after it; a run of 9 counter-ahead anchors keeps 1 of them (test_a_run_of_nine_...). Runs of 1 to
-    8 never drop a right anchor, and with R anchors every 10 minutes no record was misdated (review b88bb150). A bad
-    anchor with no right one among its neighbours is kept. Upgrade (a wider or global vote, needing a design
-    ruling: the literal "any earlier anchor" rule is worse for stale anchors) if `dropped anchors` is ever seen
-    with runs of wrong phone anchors in the sync log.
+    right anchors after it; a run of 9 counter-ahead anchors keeps 1 of them (test_a_run_of_nine_...). Runs of 1 or
+    2 never drop a right anchor, and in runs of 1 to 8 with R anchors every 10 minutes no record was misdated
+    except before a stale newest anchor (the end-of-history limit) (review b88bb150). A bad anchor with no right
+    one among its neighbours is kept. Upgrade (a wider or global vote, needing a design ruling: the literal "any
+    earlier anchor" rule is worse for stale anchors) if `dropped anchors` is ever seen with runs of wrong phone
+    anchors in the sync log.
     """
     order = sorted(anchors, key=lambda a: (a.unix_ms, a.ring_ms, a.kind, a.id))
     conflicts: dict[tuple[str, int], list[tuple[str, int]]] = {}

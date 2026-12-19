@@ -1875,6 +1875,33 @@ def test_aws_off_path_is_found_in_the_fallback_list(scratch, keys):
     assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
 
 
+def test_the_upload_runs_under_timeout_in_the_foreground_with_a_kill_after(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, _, _ = _fake_aws(scratch)
+    argv = scratch.root / "timeout-argv"
+    stub_path = _stub(scratch, "timeout", f"printf '%s\\n' \"$@\" >>'{argv}'\n")["PATH"]
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{stub_path}"))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    assert argv.read_text().splitlines() == [
+        "--foreground", "-k", "30", "900", f"{bin_dir}/aws",
+        "s3", "cp", "--only-show-errors", "--", str(archive), S3_URL + archive.name]
+
+
+def test_aws_off_path_is_found_in_home_local_bin(scratch, keys):
+    # The default fallback list. If the script lost its HOME entry it would go on to this one, so never with a real aws.
+    if os.path.exists("/usr/local/bin/aws"):
+        pytest.skip("a real aws is at /usr/local/bin/aws")
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, uploaded = _fake_aws(scratch)
+    (scratch.home / ".local" / "bin").mkdir(parents=True)
+    (bin_dir / "aws").rename(scratch.home / ".local" / "bin" / "aws")
+    result = scratch.run(env=scratch.env(PATH=_path_without_aws()))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
+
+
 def test_a_snap_aws_on_path_is_refused_and_keeps_the_archive(scratch, keys):
     # The real snap layout: /snap/bin/aws is a link to /usr/bin/snap. Here: <dir>/aws -> <dir>/snap.
     scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
