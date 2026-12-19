@@ -14,7 +14,7 @@ import UIKit
 
 struct TodayView: View {
     let screen: TodayScreen
-    /// To the Status or the Ring tab.
+    /// To the Ring tab.
     let follow: (SyncStrip.Kind) -> Void
     /// To the Server screen.
     let connect: () -> Void
@@ -385,7 +385,8 @@ private struct VerdictCard: View {
         GlowCard(tone: Theme.Palette.accent, hero: true) {
             // A day without Oura's scores (and none of ours) has only the sentence.
             if !verdict.shownScores.isEmpty {
-                // Side by side, three small rings fit a 320pt phone; at the accessibility sizes they stack.
+                // Side by side, each ring shrinks to its third of the card when the text size or a narrow screen asks it to;
+                // at the accessibility sizes they stack.
                 if typeSize.isAccessibilitySize {
                     VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity)
                 } else {
