@@ -74,6 +74,11 @@ final class DetailViewSourceTests: XCTestCase {
             XCTAssertFalse(text.contains("func color(_ stage"), name)
         }
         for name in ["Theme.swift", "Components.swift"] { XCTAssertFalse(try source(name).contains("UIColor"), name) }
+        // v1 is dark only: the whole window, once.
+        let app = try source("OuraRingApp.swift")
+        XCTAssertEqual(app.components(separatedBy: ".preferredColorScheme(").count - 1, 1)
+        XCTAssertTrue(app.contains("WindowGroup { Group { if let screens {"), "the window's content is one group")
+        XCTAssertTrue(app.contains("} } .preferredColorScheme(.dark)"), "set on that group")
     }
 
     func testTheTabsAreWired() throws {
