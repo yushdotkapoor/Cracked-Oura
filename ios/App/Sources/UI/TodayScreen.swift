@@ -17,6 +17,7 @@ public final class TodayScreen: @unchecked Sendable {
     private let status: StatusModel
     private let state: StateStore
     private let clock: RingClock
+    private let progress: SyncProgressBoard
     private let lock = NSLock()
     // Guarded by `lock`.
     private var isUp = false
@@ -24,7 +25,9 @@ public final class TodayScreen: @unchecked Sendable {
     /// It came up and has not loaded since; only ever true while `isUp`.
     private var isDue = false
 
-    init(dashboard: DashboardModel, status: StatusModel, state: StateStore, clock: RingClock) {
+    init(dashboard: DashboardModel, status: StatusModel, state: StateStore, clock: RingClock,
+         progress: SyncProgressBoard = SyncProgressBoard()) {
+        self.progress = progress
         self.dashboard = dashboard
         self.status = status
         self.state = state
@@ -81,7 +84,8 @@ public final class TodayScreen: @unchecked Sendable {
 
     /// Reads the state file, as the Ring tab's status lines do.
     public var strip: SyncStrip {
-        SyncStrip.make(state: try? state.read(), lines: status.lines, time: SyncStrip.phoneTime(nowMs: clock.nowMs()))
+        SyncStrip.make(state: try? state.read(), lines: status.lines, progress: progress.current,
+                       time: SyncStrip.phoneTime(nowMs: clock.nowMs()))
     }
 
     public func syncNow() { status.perform(.syncNow) }

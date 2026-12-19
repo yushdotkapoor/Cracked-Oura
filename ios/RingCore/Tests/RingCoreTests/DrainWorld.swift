@@ -158,6 +158,8 @@ final class DrainWorld {
     let ids = CountingIDs()
     let zone = SimZone()
     let gate = SessionGate()
+    /// SYNC-PROGRESS: the board the engine publishes to; nil, as in the app before it, publishes nothing.
+    let progress: SyncProgressBoard?
     private(set) var store: StateStore
     let ring: SimRing
     private(set) var engine: DrainEngine
@@ -172,25 +174,26 @@ final class DrainWorld {
     private(set) var sealed: [String: DecodedBatch] = [:]
     private(set) var sealOrder: [String] = []
 
-    init(now: UInt64 = DrainWorld.start, lastEvidenceMs: UInt64? = nil) {
+    init(now: UInt64 = DrainWorld.start, lastEvidenceMs: UInt64? = nil, progress: SyncProgressBoard? = nil) {
+        self.progress = progress
         sim = Sim(nowMs: now)
         faulty = FaultyFiles(files)
         store = StateStore(files: faulty, directory: "/app", notifier: notifier)
         ring = SimRing(clock: sim.clock, key: ringKey)
         try! keys.store(key: ringKey, serial: serial)
         phone = PhoneClock(sim.clock)
-        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate, progress)
         let evidence = lastEvidenceMs ?? now
         try! store.update { $0.rings[self.serial] = newRingState(lastEvidenceMs: evidence) }
     }
 
     private static func engine(_ ring: SimRing, _ phone: PhoneClock, _ store: StateStore, _ zone: SimZone, _ ids: CountingIDs,
                                _ keys: MemoryKeyStore, _ sink: RecordingSink, _ notifier: RecordingNotifier, _ log: RecordingLog,
-                               _ gate: SessionGate) -> DrainEngine {
+                               _ gate: SessionGate, _ progress: SyncProgressBoard?) -> DrainEngine {
         DrainEngine(DrainDependencies(
             transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone, ids: ids,
             state: store, keys: keys, sink: sink, notifier: notifier, log: log,
-            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate))
+            appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"), gate: gate, progress: progress))
     }
 
     /// PKG-7a (the ruling of 2026-12-17): iOS ends the app and launches it again; the phone does not restart. The files
@@ -198,7 +201,7 @@ final class DrainWorld {
     func relaunchApp() {
         phone.relaunchApp()
         store = StateStore(files: faulty, directory: "/app", notifier: notifier)
-        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate)
+        engine = Self.engine(ring, phone, store, zone, ids, keys, sink, notifier, log, gate, progress)
     }
 
     var now: UInt64 { sim.clock.nowMs() }

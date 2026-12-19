@@ -113,6 +113,63 @@ final class DashboardSyncStripTests: XCTestCase {
         XCTAssertTrue(strip(state, [StatusLine(.warning, "", .syncNow)]).showsSyncNow)
     }
 
+    // MARK: SYNC-PROGRESS
+
+    private func syncing(_ progress: SyncProgress?, _ state: AppState? = nil) -> SyncStrip {
+        let state = state ?? self.state()
+        return SyncStrip.make(state: state, lines: lines(state), progress: progress) { "t\($0)" }
+    }
+
+    /// Each phase of a running sync: its words, its pill, no Sync now; phase names, a percentage and a count only.
+    func testARunningSyncShowsItsPhase() {
+        let cases: [(SyncProgress, String, String)] = [
+            (SyncProgress(phase: .connecting), "Syncing: connecting to the ring", "Connecting"),
+            (SyncProgress(phase: .unlocking), "Syncing: unlocking the ring", "Unlocking"),
+            (SyncProgress(phase: .preparing), "Syncing: preparing the ring", "Preparing"),
+            (SyncProgress(phase: .reading), "Syncing: reading the ring", "Reading"),
+            (SyncProgress(phase: .reading, readFraction: 0.427), "Syncing: reading the ring, 42%", "Reading 42%"),
+            (SyncProgress(phase: .reading, readFraction: 1), "Syncing: reading the ring, 100%", "Reading 100%"),
+            (SyncProgress(phase: .uploading), "Syncing: uploading", "Uploading"),
+        ]
+        for (progress, text, pill) in cases {
+            let strip = syncing(progress)
+            XCTAssertEqual(strip.text, text)
+            XCTAssertEqual(strip.pill, pill)
+            XCTAssertEqual(strip.kind, .ok)
+            XCTAssertEqual(strip.tone, .neutral)
+            XCTAssertFalse(strip.showsSyncNow, "no second sync while one runs")
+            XCTAssertEqual(strip.syncing, progress)
+            XCTAssertNil(strip.text.range(of: "battery"), "no battery or other value of the ring while syncing")
+            // Only the phase's words, a percentage and a count: no digit but those.
+            let digits = strip.text.filter(\.isNumber)
+            XCTAssertEqual(digits, progress.percent.map(String.init) ?? "", strip.text)
+        }
+    }
+
+    /// The batch files waiting, while the upload runs.
+    func testUploadCount() {
+        var state = self.state()
+        for id in ["a", "b", "c"] {
+            state.outbox.append(OutboxEntry(batchId: id, serial: serial, file: id + ".orb", attempts: 0, nextTryMs: 0,
+                                            fetchedAtMs: 1, ownClockRecords: 0, tzAtMs: []))
+        }
+        let strip = syncing(SyncProgress(phase: .uploading), state)
+        XCTAssertEqual(strip.text, "Syncing: uploading, 3 to upload")
+        XCTAssertEqual(strip.pill, "Uploading 3")
+        XCTAssertEqual(strip.toUpload, 3)
+        XCTAssertEqual(syncing(SyncProgress(phase: .reading), state).text, "Syncing: reading the ring", "the count only while uploading")
+    }
+
+    /// An ended sync, or none, shows the strip as before; with no ring it still asks to pair one.
+    func testAnEndedSyncShowsTheStripAsBefore() {
+        let before = strip(self.state())
+        for progress in [nil, SyncProgress(phase: .done, readFraction: 1), SyncProgress(phase: .failed)] {
+            XCTAssertEqual(syncing(progress), before)
+        }
+        let empty = self.state { $0.rings = [:] }
+        XCTAssertEqual(syncing(SyncProgress(phase: .reading), empty).kind, .pair)
+    }
+
     func testATimeOfAnotherDayHasItsDate() throws {
         let zone = try XCTUnwrap(TimeZone(secondsFromGMT: 3600))
         // 2027-01-15 08:00 UTC is 09:00 in the zone; 23:00 UTC the day before is 00:00 of the same day there.

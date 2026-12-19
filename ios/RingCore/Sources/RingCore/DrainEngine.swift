@@ -28,10 +28,13 @@ public struct DrainDependencies: Sendable {
     public var appInfo: (app: String, os: String, model: String)
     /// Shared with the app's `PairingFlow` (amendment 14 G-5).
     public var gate: SessionGate
+    /// SYNC-PROGRESS: where the session's phase is published for the Today strip; nil publishes nothing.
+    public var progress: SyncProgressBoard?
 
     public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock,
                 zone: TimeZoneProvider, ids: IDSource, state: StateStore, keys: KeyStore, sink: BatchSink,
-                notifier: Notifier, log: Log, appInfo: (app: String, os: String, model: String), gate: SessionGate) {
+                notifier: Notifier, log: Log, appInfo: (app: String, os: String, model: String), gate: SessionGate,
+                progress: SyncProgressBoard? = nil) {
         self.transport = transport
         self.cipher = cipher
         self.digest = digest
@@ -45,6 +48,7 @@ public struct DrainDependencies: Sendable {
         self.log = log
         self.appInfo = appInfo
         self.gate = gate
+        self.progress = progress
     }
 }
 
@@ -507,6 +511,7 @@ public final class DrainEngine: @unchecked Sendable {
             let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing,
                                   finishSoon: finishSoon)
             session.resetReadAsked = resetRead?.id
+            deps.progress?.set(.connecting)
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -524,6 +529,7 @@ public final class DrainEngine: @unchecked Sendable {
             outcome = .error(reason: "state commit failed")
         }
 
+        if case .ok = outcome { deps.progress?.set(.done) } else { deps.progress?.set(.failed) }
         // A28 §7.10: R16's session ended by a cancel of the wizard's run is no outcome of the ring's: nothing
         // of it is saved (gap-g3-1).
         if fromPairing && Task.isCancelled {
@@ -637,6 +643,9 @@ public final class DrainEngine: @unchecked Sendable {
         var confirmation = "none"
         /// PKG-7: the ring_ms of the own 0x42 `ownClockKept` stands for (taken back with it).
         var ownClockKeptMs: UInt64?
+        /// SYNC-PROGRESS: the cursor at PREP and the ring's counter then, estimated from the clock epoch; display only.
+        var progressFrom: UInt64 = 0
+        var progressTop: UInt64?
 
         init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool,
              finishSoon: @escaping @Sendable () -> Bool) {
@@ -716,6 +725,7 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
+        deps.progress?.set(.unlocking)
         var next = await auth(s, link)
         while true {
             switch next {
@@ -863,6 +873,7 @@ public final class DrainEngine: @unchecked Sendable {
     private func prep(_ s: Session, _ link: RingLink) async -> Next {
         // PREP's row leads to FLUSH: asked before it, no clock and no battery command is sent.
         if let yield = yieldPoint(s) { return yield }
+        if deps.progress != nil { startProgress(s) }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
         s.sentMono = deps.clock.monotonic()
@@ -946,6 +957,7 @@ public final class DrainEngine: @unchecked Sendable {
             ?? (s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs)
         let back = s.confirming != nil ? "again" : s.ring.marker != nil ? String(s.fetchBackMs) : "none"
         if s.firstFetchStart == nil { s.firstFetchStart = start }
+        if let board = deps.progress, board.current?.phase != .reading { board.set(.reading) }
         // drain-6: the 180-day reference from the marker's record on, except in the confirmation's re-read, whose
         // records are searched for a marker only EVAL knows.
         var parser = EnvelopeParser(referenceFrom: s.confirming == nil ? s.ring.marker.map { ($0.tag, $0.ringMs) } : nil)
@@ -1432,6 +1444,9 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = !s.contradicts && !skipped && summary.bytesLeft == 0 && (new.count > 1 || new.last != fetched.first)
             ? (new.last!.ringMs, summaryAtMs) : nil
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
+        if let top = s.progressTop {
+            deps.progress?.read(SyncProgress.fraction(start: s.progressFrom, cursor: s.ring.cursorMs, top: top))
+        }
         s.passes += 1
         if s.passes >= Self.maxPasses { return .final(.passLimit) }
         return yieldPoint(s) ?? .flush   // the records are sealed first
@@ -1700,6 +1715,19 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     // MARK: Helpers
+
+    /// SYNC-PROGRESS, at PREP, only with a board: the ring's counter now, as `aheadOfTheCounter` counts it from the chain's
+    /// reference (the monotonic clock's time since it when it links, else the phone's). No epoch yet: no top, no fraction.
+    private func startProgress(_ s: Session) {
+        deps.progress?.set(.preparing)
+        s.progressFrom = s.ring.cursorMs
+        guard let e = s.ring.clockEpoch else { return }
+        let now = deps.clock.nowMs()
+        var since = now > e.atMs ? now - e.atMs : 0
+        if let a = e.mono, let elapsed = deps.clock.monotonic()?.elapsedMs(since: a) { since = elapsed }
+        let counter = Int64(e.atMs) - e.offsetMs - e.epochMs + Int64(since)
+        s.progressTop = counter > 0 ? UInt64(counter) : nil
+    }
 
     /// Sends one command. A guard refusal latches; a write that throws is a lost link.
     private func send(_ command: Command, _ s: Session) async -> Next? {

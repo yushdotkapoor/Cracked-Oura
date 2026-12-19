@@ -192,6 +192,16 @@ extension SyncStrip {
     /// The toolbar pill's words: the sync time alone ("06:12"), else the state in two words. `text` says it all to
     /// VoiceOver.
     var pill: String {
+        if let syncing {
+            switch syncing.phase {
+            case .connecting: return "Connecting"
+            case .unlocking: return "Unlocking"
+            case .preparing: return "Preparing"
+            case .reading: return syncing.percent.map { "Reading \($0)%" } ?? "Reading"
+            case .uploading: return toUpload > 0 ? "Uploading \(toUpload)" : "Uploading"
+            case .done, .failed: break
+            }
+        }
         switch kind {
         case .ok:
             let first = text.components(separatedBy: " · ")[0], prefix = "Ring synced "
@@ -202,6 +212,7 @@ extension SyncStrip {
     }
 
     var tone: ThemeValues.Tone {
+        if syncing != nil { return .neutral }
         switch kind {
         case .ok: return .good
         case .attention: return .warn

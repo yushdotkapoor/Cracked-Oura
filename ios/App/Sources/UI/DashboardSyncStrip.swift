@@ -1,6 +1,7 @@
 // The ring-sync strip on top of Today (native-app plan, "Today"): a pure function over state.json and the Ring
 // tab's status lines. Of a line it uses the kind and the action only, never the text. It shows no health value, so
-// it stays up while the dashboard is locked.
+// it stays up while the dashboard is locked. SYNC-PROGRESS: while a sync runs it shows its phase, the share of the
+// ring's time read and the batch files waiting to upload: phase names, a percentage of ring time and a count only.
 
 import Foundation
 import RingCore
@@ -18,13 +19,24 @@ public struct SyncStrip: Equatable, Sendable {
     public let text: String
     /// The button performs `.syncNow` on the StatusModel, which offers it on one of its lines now.
     public let showsSyncNow: Bool
+    /// The running sync, nil when none runs: the strip then says what it does instead of the last sync.
+    public var syncing: SyncProgress? = nil
+    /// Batch files in the outbox, shown while uploading.
+    public var toUpload = 0
 
     /// `state` is `services.state.read()`, nil when it cannot be read (its line on the Ring tab's status page is a
     /// warning); `lines` is `StatusModel.lines`; `time` writes a phone time for the owner. With no ring the strip says so
     /// whatever the lines warn of: a phone that is not set up yet has warnings too.
-    public static func make(state: AppState?, lines: [StatusLine], time: (UInt64) -> String) -> SyncStrip {
+    /// `progress` is the board's (`SyncProgressBoard.current`); one that is done or failed shows the strip as before.
+    public static func make(state: AppState?, lines: [StatusLine], progress: SyncProgress? = nil,
+                            time: (UInt64) -> String) -> SyncStrip {
         let syncNow = lines.contains { $0.action == .syncNow }
         if let state, state.rings.isEmpty { return SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: syncNow) }
+        if let progress, progress.active {
+            let toUpload = state?.outbox.count ?? 0
+            return SyncStrip(kind: .ok, text: "Syncing: " + Self.doing(progress, toUpload: toUpload), showsSyncNow: false,
+                             syncing: progress, toUpload: toUpload)
+        }
         // The ring that synced last; the first by serial when several did at once.
         guard !lines.contains(where: { $0.kind == .warning }),
               let ring = state?.rings.min(by: { ($1.value.lastDrainMs, $0.key) < ($0.value.lastDrainMs, $1.key) })?.value
@@ -32,6 +44,18 @@ public struct SyncStrip: Equatable, Sendable {
         var text = ring.lastDrainMs == 0 ? "Ring not synced yet" : "Ring synced \(time(ring.lastDrainMs))"
         if let percent = ring.batteryPercent, ring.batteryAtMs != nil { text += " · battery \(percent)%" }
         return SyncStrip(kind: .ok, text: text, showsSyncNow: syncNow)
+    }
+
+    /// What the running sync does, in words.
+    static func doing(_ progress: SyncProgress, toUpload: Int) -> String {
+        switch progress.phase {
+        case .connecting: return "connecting to the ring"
+        case .unlocking: return "unlocking the ring"
+        case .preparing: return "preparing the ring"
+        case .reading: return "reading the ring" + (progress.percent.map { ", \($0)%" } ?? "")
+        case .uploading: return toUpload > 0 ? "uploading, \(toUpload) to upload" : "uploading"
+        case .done, .failed: return "done"   // not shown: an ended sync shows the strip as before
+        }
     }
 
     /// "06:12" for a time of today, with its date otherwise, so that an old sync never reads as today's.
@@ -50,4 +74,9 @@ public struct SyncStrip: Equatable, Sendable {
             return formatter.string(from: at)
         }
     }
+}
+
+extension SyncProgress {
+    /// The read share in whole percent, rounded down: 100 only once the cursor reached the top.
+    var percent: Int? { readFraction.map { Int(($0 * 100).rounded(.down)) } }
 }
