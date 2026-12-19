@@ -178,8 +178,10 @@ public struct Verdict: Decodable, Equatable, Sendable {
         public let good: Bool?
         /// Only on our own score in Oura's place (its label says "(own)"): why it is missing, or that it is calibrating.
         public let note: String?
-        /// The metric the ring opens ("sleep.score", or our own one's); nil from an older server.
+        /// The score's metric ("sleep.score", or our own one's "own.sleep_score"); nil from an older server.
         public var id: String? = nil
+        /// "own" on our own score in Oura's place.
+        public var source: String? = nil
     }
 
     public struct Resilience: Decodable, Equatable, Sendable {

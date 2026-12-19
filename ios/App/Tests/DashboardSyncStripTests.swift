@@ -47,6 +47,26 @@ final class DashboardSyncStripTests: XCTestCase {
         XCTAssertEqual(strip(state).text, "Ring not synced yet · battery 64%")
     }
 
+    /// The toolbar's pill, of strips that `make` builds: the sync time alone, the state otherwise, in its tone.
+    func testThePillShowsTheSyncTime() {
+        let at = Self.now - Self.hour
+        var state = self.state()
+        state.rings[serial]!.batteryPercent = 64
+        state.rings[serial]!.batteryAtMs = at
+        let ok = strip(state)
+        XCTAssertEqual(ok.pill, "t\(at)", ok.text)
+        XCTAssertEqual(ok.tone, .good)
+        XCTAssertEqual(strip(self.state()).pill, "t\(at)")
+        state.rings[serial]!.lastDrainMs = 0
+        XCTAssertEqual(strip(state).pill, "Not synced")
+        let attention = strip(self.state { $0.syncLatch = Pause(reason: "any", atMs: 1) })
+        XCTAssertEqual(attention.pill, "Attention")
+        XCTAssertEqual(attention.tone, .warn)
+        let pair = strip(self.state { $0.rings = [:] })
+        XCTAssertEqual(pair.pill, "Pair ring")
+        XCTAssertEqual(pair.tone, .neutral)
+    }
+
     func testTheRingThatSyncedLastIsShown() {
         func ring(_ drained: UInt64, _ percent: Int) -> RingState {
             self.ring { ($0.lastDrainMs, $0.batteryPercent, $0.batteryAtMs) = (drained, percent, 1) }

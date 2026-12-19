@@ -101,7 +101,7 @@ struct TodayView: View {
 
 // MARK: - Above the page
 
-/// The ring's sync as a dot and its time; VoiceOver reads the whole line. A tap opens Status (or Ring, with no ring).
+/// The ring's sync as a dot and its time; VoiceOver reads the whole line. A tap follows the strip's kind (to the Ring tab).
 private struct SyncPill: View {
     let strip: SyncStrip
     let follow: (SyncStrip.Kind) -> Void
@@ -115,7 +115,7 @@ private struct SyncPill: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: strip.text))
-            .accessibilityHint(strip.kind == .pair ? "Opens Ring" : "Opens Status")
+            .accessibilityHint("Opens Ring")
         }
     }
 }
@@ -146,7 +146,7 @@ private struct DayHeader: View {
 
     private func arrow(_ symbol: String, _ name: String, enabled: Bool, move: @escaping @Sendable () async -> Void) -> some View {
         Button { Task { await move() } } label: {
-            Image(systemName: symbol).font(.subheadline.weight(.semibold)).frame(width: 36, height: 44).contentShape(Rectangle())
+            Image(systemName: symbol).font(.subheadline.weight(.semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .tint(Theme.Palette.accent)
         .disabled(!enabled)
@@ -161,20 +161,16 @@ private struct StaleBanner: View {
     let retry: () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        HStack(spacing: Theme.Space.s) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.Palette.warn).accessibilityHidden(true)
-            Text(verbatim: "Not updated — loaded at " + loadedAt)
-                .font(.subheadline)
-                .foregroundStyle(Theme.Palette.text)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel(Text(verbatim: spoken ?? "Not updated — loaded at " + loadedAt))
-            Button("Retry", action: retry).font(.subheadline.weight(.semibold)).tint(Theme.Palette.warn)
+        TintedBanner(tint: Theme.Palette.warn, icon: "exclamationmark.triangle.fill") {
+            HStack(spacing: Theme.Space.s) {
+                Text(verbatim: "Not updated — loaded at " + loadedAt)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(Text(verbatim: spoken ?? "Not updated — loaded at " + loadedAt))
+                Button("Retry", action: retry).font(.subheadline.weight(.semibold)).tint(Theme.Palette.warn)
+            }
         }
-        .padding(Theme.Space.card)
-        .background(Theme.Palette.warn.opacity(ThemeValues.Palette.chipOpacity), in: shape)   // the tint, over
-        .background(Theme.Palette.surface, in: shape)                                            // the opaque card
-        .overlay(shape.strokeBorder(Theme.Palette.warn.opacity(0.3), lineWidth: 1))
     }
 }
 
@@ -383,16 +379,18 @@ private struct VerdictCard: View {
     let verdict: Verdict
     let day: DashboardDay
     let go: (DashboardLink) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         GlowCard(tone: Theme.Palette.accent, hero: true) {
             // A day without Oura's scores (and none of ours) has only the sentence.
             if !verdict.shownScores.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: Theme.Space.xs) { rings }
-                    VStack(spacing: Theme.Space.m) { rings }
+                // Side by side, three small rings fit a 320pt phone; at the accessibility sizes they stack.
+                if typeSize.isAccessibilitySize {
+                    VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity)
+                } else {
+                    HStack(alignment: .top, spacing: 0) { rings }
                 }
-                .frame(maxWidth: .infinity)
                 Divider().overlay(Theme.Palette.hairline)
             }
             InsightLine(text: verdict.sentence)
@@ -428,7 +426,7 @@ private struct ScoreColumn: View {
 
     var body: some View {
         VStack(spacing: Theme.Space.xs) {
-            ScoreRing(value: score.value, display: score.display, score: score.family, label: score.label, size: .small)
+            ScoreRing(value: score.value, display: score.display, score: score.family, label: score.label, size: .small, own: score.source == "own")
             Text(verbatim: score.label)
                 .font(Theme.Typeface.label)
                 .foregroundStyle(Theme.Palette.textMuted)
@@ -439,7 +437,7 @@ private struct ScoreColumn: View {
                     .accessibilityLabel(Text(verbatim: score.vsUsual.phrase))
             }
             if let note = score.note {
-                Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint).lineLimit(2)
             }
         }
         .multilineTextAlignment(.center)
@@ -531,8 +529,8 @@ private struct TileView: View {
     var body: some View {
         let line = SparkLine(tile.spark)
         let color = MetricFace.signal(tile.id).color
-        // Without a value there is no change to show, only the words.
-        let chip = DeltaChip(text: tile.diff ?? tile.phrase, vs: tile.value == nil ? .unknown : tile.vsUsual, tone: ThemeValues.Tone(good: tile.good))
+        // Without a value there is no direction to show, only the words.
+        let chip = DeltaChip(text: tile.phrase, vs: tile.value == nil ? .unknown : tile.vsUsual, tone: ThemeValues.Tone(good: tile.good))
         let card = MetricCard(label: tile.label, display: tile.display, signal: color, chip: chip, usual: tile.usual, spoken: tile.spoken) {
             if let note = tile.note { Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
             if let line { SignalSpark(line: line, color: color) }
@@ -575,7 +573,7 @@ private struct AlertsView: View {
         if !alerts.items.isEmpty {
             SectionHeader("Stood out").padding(.top, Theme.Space.xs)
             GlowCard {
-                ForEach(Array(alerts.items.prefix(3).enumerated()), id: \.offset) { index, alert in
+                ForEach(Array(alerts.items.enumerated()), id: \.offset) { index, alert in
                     if index > 0 { Divider().overlay(Theme.Palette.hairline) }
                     if let link = alert.link(day) {
                         Button { go(link) } label: { AlertRow(alert: alert) }.buttonStyle(.plain)
@@ -593,24 +591,14 @@ private struct EventBanner: View {
     let event: Alerts.Event
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        let tint = event.isGood ? Theme.Palette.good : Theme.Palette.warn
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            Image(systemName: event.isGood ? "sparkles" : "exclamationmark.triangle.fill").foregroundStyle(tint).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
-                Text(verbatim: TodayText.days(event.start, event.end)).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
-                Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text).fixedSize(horizontal: false, vertical: true)
-                if let note = event.note {
-                    Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
-                }
+        TintedBanner(tint: event.isGood ? Theme.Palette.good : Theme.Palette.warn, icon: event.isGood ? "sparkles" : "exclamationmark.triangle.fill") {
+            Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
+            Text(verbatim: TodayText.days(event.start, event.end)).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text).fixedSize(horizontal: false, vertical: true)
+            if let note = event.note {
+                Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(Theme.Space.card)
-        .background(tint.opacity(ThemeValues.Palette.chipOpacity), in: shape)   // the tint, over
-        .background(Theme.Palette.surface, in: shape)                           // the opaque card
-        .overlay(shape.strokeBorder(tint.opacity(0.3), lineWidth: 1))
         .accessibilityElement(children: .combine)
     }
 }

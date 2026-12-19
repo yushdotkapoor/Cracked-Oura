@@ -592,7 +592,10 @@ extension Alerts.Alert {
 }
 
 extension Verdict.Score {
-    func link(_ day: DashboardDay) -> DashboardLink? { id.flatMap { MetricRoute($0, end: day) }.map { .metric($0) } }
+    /// Our own score has none: the server's metric screen shows only the shared catalogue, and refuses an own id.
+    func link(_ day: DashboardDay) -> DashboardLink? {
+        source == "own" ? nil : id.flatMap { MetricRoute($0, end: day) }.map { .metric($0) }
+    }
 }
 
 extension Week {

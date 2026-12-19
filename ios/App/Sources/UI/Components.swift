@@ -280,6 +280,26 @@ struct GlowCard<Content: View>: View {
     }
 }
 
+/// A notice on a surface tinted in its colour, its symbol on the left: an event, a page that is not up to date.
+struct TintedBanner<Content: View>: View {
+    let tint: Color
+    let icon: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            Image(systemName: icon).foregroundStyle(tint).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) { content }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(Theme.Space.card)
+        .background(tint.opacity(ThemeValues.Palette.chipOpacity), in: shape)   // the tint, over
+        .background(Theme.Palette.surface, in: shape)                           // the opaque card
+        .overlay(shape.strokeBorder(tint.opacity(0.3), lineWidth: 1))
+    }
+}
+
 /// A placeholder of the size of what is loading; it shimmers unless Reduce Motion is on.
 struct Skeleton: View {
     var height: CGFloat = 16

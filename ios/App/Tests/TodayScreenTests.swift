@@ -510,6 +510,17 @@ final class TodayViewSourceTests: XCTestCase {
         XCTAssertTrue(view.contains("if let note = score.note { Text(verbatim: note)"))
     }
 
+    /// Three rings side by side, each column a third of the card, so 96pt rings fit a 320pt phone; stacked only at the
+    /// accessibility sizes. An own score's ring has its dashed mark.
+    func testTheRingsSitSideBySide() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertTrue(view.contains("if typeSize.isAccessibilitySize { VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity) } "
+            + "else { HStack(alignment: .top, spacing: 0) { rings } }"))
+        XCTAssertFalse(view.contains("ViewThatFits"))
+        XCTAssertTrue(view.contains("size: .small, own: score.source == \"own\")"))
+        XCTAssertTrue(view.contains(".multilineTextAlignment(.center) .frame(maxWidth: .infinity)"), "each column a third")
+    }
+
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("PageView(page: page, go: go) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0)"))
