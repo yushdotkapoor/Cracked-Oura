@@ -20,6 +20,11 @@ tag's layout. It raises nothing else for any `bytes` body.
 - 0x76 -> BedtimeWindow: start_ds, end_ds = u32 LE at [0:4], [4:8]; len >= 8; end_ds > start_ds.
 - 0x61 -> Battery only when body[0] == 0x24, len >= 4 and some byte is neither 0x00 nor in 0x20-0x7e:
   percent = body[1], voltage_mv = u16 LE at [2:4]. Otherwise None, never an error.
+
+Two more layouts are read only by their own functions, not by decode_record (to which 0x72 and 0x60 are stored-raw
+tags, so the pipeline neither loads nor counts them): `decode_sleep_acm` and `decode_ibi_amplitude`, for the
+owner's counts-only check (devtools/own_scores_count.py). Both raise LayoutError for a body that does not fit.
+
 - 0x72 -> SleepAcm: six statistics, len >= 12 (bytes past 12 are ignored). v0-v2 = body[2k+1] + body[2k]/255;
   v3-v5 = (lo | (hi & 0x0f) << 8)/4095 + (hi >> 4) with (lo, hi) = body[6+2j], body[7+2j]. Units and axes unknown
   (open_oura: "accelerometer MAD statistics" during sleep).
@@ -58,6 +63,8 @@ __all__ = [
     "IbiAmplitude",
     "Decoded",
     "decode_record",
+    "decode_sleep_acm",
+    "decode_ibi_amplitude",
     "encode_time_anchor",
     "encode_temperatures",
     "encode_hrv",
@@ -70,9 +77,7 @@ __all__ = [
 ]
 
 # Any change to this file that can change decoded output bumps this (design F1, "Versioning").
-# 2: ring_activity_5min is derived, so every chunk since the cutover re-derives.
-# 3: 0x72 and 0x60 decode (derive does not read them yet).
-DECODER_VERSION = 3
+DECODER_VERSION = 2  # 2: ring_activity_5min is derived, so every chunk since the cutover re-derives
 
 TAG_TIME_SYNC = 0x42
 TAG_RTC_BEACON = 0x85
@@ -210,8 +215,7 @@ class IbiAmplitude:
     beats: tuple[tuple[int, int], ...]
 
 
-Decoded = Union[TimeAnchor, Temperatures, SleepTemperatures, HrvWindows, Beats, Motion, BedtimeWindow, Battery,
-                SleepAcm, IbiAmplitude]
+Decoded = Union[TimeAnchor, Temperatures, SleepTemperatures, HrvWindows, Beats, Motion, BedtimeWindow, Battery]
 
 
 def _u16(body: bytes, offset: int) -> int:
@@ -307,7 +311,9 @@ def _decode_debug_data(body: bytes) -> Optional[Battery]:
     return Battery(percent=body[1], voltage_mv=_u16(body, 2))
 
 
-def _decode_sleep_acm(body: bytes) -> SleepAcm:
+def decode_sleep_acm(body: bytes) -> SleepAcm:
+    """A 0x72 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    body = bytes(body)
     _need(TAG_SLEEP_ACM, body, SLEEP_ACM_MIN_LEN)
     fixed = [body[2 * k + 1] + body[2 * k] / _FP_SCALE for k in range(3)]
     q12 = [(lo | (hi & 0x0f) << 8) / _Q12_SCALE + (hi >> 4) for lo, hi in (body[6:8], body[8:10], body[10:12])]
@@ -318,7 +324,9 @@ def _shifted(byte: int, shift: int) -> int:
     return byte >> shift if shift >= 0 else byte << -shift
 
 
-def _decode_ibi_amplitude(body: bytes) -> IbiAmplitude:
+def decode_ibi_amplitude(body: bytes) -> IbiAmplitude:
+    """A 0x60 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    body = bytes(body)
     if len(body) != IBI_AMPLITUDE_LEN:
         raise LayoutError(f"tag 0x{TAG_IBI_AMPLITUDE:02x}: length {len(body)}, expected {IBI_AMPLITUDE_LEN}")
     nibble = body[13] & 0x0f
@@ -340,11 +348,9 @@ _DECODERS: dict[int, Callable[[bytes], Optional[Decoded]]] = {
     TAG_MOTION: _decode_motion,
     TAG_BEDTIME: _decode_bedtime,
     TAG_DEBUG_DATA: _decode_debug_data,
-    TAG_SLEEP_ACM: _decode_sleep_acm,
-    TAG_IBI_AMPLITUDE: _decode_ibi_amplitude,
 }
 
-# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x50, 0x69, 0x6a, 0x6b, 0x7e, 0x7f, 0x8b, ...)
+# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x50, 0x60, 0x69, 0x72, 0x7e, 0x7f, 0x8b, ...)
 # is stored raw and decodes to None.
 DECODED_TAGS: frozenset[int] = frozenset(_DECODERS)
 

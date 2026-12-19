@@ -462,7 +462,7 @@ def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
     assert lengths == [("tag", "length", "records"), ("0x72", "12", str(420 + 336 + 20))]
     # in a night: 546 STILL then 210 MOVING; p95 sits at index 718.
     assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 20)
-    assert shared == [("slots_0x47_and_0x72",), ("420",)]
+    assert shared == [("pairs_0x47_and_0x72",), ("420",)]
     # v0: thresholds p10-p70 are STILL, so (v0 > T) is exactly (motion > 0); p80/p90 are MOVING: nothing is above.
     assert kappa[0] == ("statistic", "quantile", "threshold", "kappa")
     assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "1.000" if p <= 70 else "0.000")
@@ -502,7 +502,7 @@ def test_statement_6_under_200_shared_slots_reads_the_oura_moving_share(pipeline
     assert lengths == [("tag", "length", "records"), ("0x72", "11", "1"), ("0x72", "12", str(420 + 336 + 20)),
                        ("0x72", "14", "1")]
     assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 21)
-    assert shared == [("slots_0x47_and_0x72",), ("100",)]
+    assert shared == [("pairs_0x47_and_0x72",), ("100",)]
     # The in-night p75 of each statistic: index 566.25 of 546 STILL then 210 MOVING is MOVING.
     assert option_b == [("statistic", "oura_moving_share", "threshold"), ("v0", "0.250", "2.0000"),
                         ("v1", "0.250", "0.2000"), ("v2", "0.250", "0.2000"), ("v3", "0.250", "0.0000"),
@@ -530,6 +530,47 @@ def test_statement_6_cells_outside_the_allow_list_raise(planted, monkeypatch):
     with pytest.raises(ValueError) as caught:
         own_scores_count.run(planted / "oura_database.db")
     assert str(caught.value) == ""
+
+
+@pytest.mark.parametrize("cell", ["deadbeef", "0a1b2c3d", "b1004601f0001e003e000200", "snh", "ring_abc",
+                                  "2025-12-06", "0x47", "v6", "p95x", "1.2.3", "-1"])
+def test_statement_6_allow_list_refuses_hex_serials_and_dates(cell):
+    assert not own_scores_count._cell6_ok(cell)
+
+
+def test_statement_6_allow_list_takes_its_labels_and_numbers():
+    for cell in ("v0", "p10", "p90", "in a night", "0x72", "PASS", "n/a", "-", "12", "0.6941", "8/9",
+                 *own_scores_count.CHECK_LABELS):
+        assert own_scores_count._cell6_ok(cell), cell
+
+
+def _m(ring, at, seconds=0):
+    return (ring, at, None, layouts.Motion(seconds))
+
+
+def _a(ring, at, v0=0.0):
+    return (ring, at, None, layouts.SleepAcm((v0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+
+
+def test_pairs_ignore_the_30_s_grid_phase():
+    # Jitter of +-100 ms around each slot edge, opposite for the two tags: a shared 30-s grid pairs none of them.
+    motions = [_m(1, 30_000 * i + (-100 if i % 2 else 100), i % 2 * 5) for i in range(1, 301)]
+    acms = [_a(1, 30_000 * i + (100 if i % 2 else -100), float(i % 2)) for i in range(1, 301)]
+    grid = {(r, t // 30_000) for r, t, _, _ in motions} & {(r, t // 30_000) for r, t, _, _ in acms}
+    assert len(grid) == 0
+    pairs = own_scores_count._pairs(motions, acms)
+    assert len(pairs) == 300 and all((values[0] > 0.5) == (motion > 0) for values, motion in pairs)
+
+
+def test_pairs_take_the_nearest_unused_0x47_within_15_s_of_the_same_ring():
+    pairs = own_scores_count._pairs([_m(1, 100_000, 1), _m(1, 110_000, 2), _m(2, 200_000, 3), _m(1, 300_000, 4)],
+                                    [_a(1, 104_000), _a(1, 103_000),     # both nearest 100 000: one takes 110 000
+                                     _a(1, 125_000),                    # 110 000 is used: no other within 15 s
+                                     _a(1, 200_000),                    # ring 2's 0x47 does not pair
+                                     _a(1, 315_000), _a(1, 285_001)])   # 285 001 (earlier) takes 300 000
+    assert [motion for _, motion in pairs] == [1, 2, 4]
+    assert len(own_scores_count._pairs([_m(1, 300_000, 4)], [_a(1, 315_000)])) == 1   # 15 s is in
+    assert own_scores_count._pairs([_m(1, 300_000, 4)], [_a(1, 315_001)]) == []
 
 
 def test_kappa_and_quantile():

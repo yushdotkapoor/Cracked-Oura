@@ -19,10 +19,11 @@ nights_with and ring_nights count long_sleep sessions only, as statement 3 does.
 its own, so it is dated as the decode pipeline dates it, from the ring's clock anchors. The pipeline reads record
 bodies into memory to find them; no body is decoded or printed, only clock anchors are decoded.
 
-Statement 6 (WP-B) decodes the stored 0x47, 0x5d, 0x60 and 0x72 bodies in Python and prints aggregates only:
-0x72 body lengths, the p5/p50/p95 of each statistic v0-v5 in a night and outside (table 5's places), the
-30-s slots (UTC grid, per ring) holding both a 0x47 and a 0x72, then either Cohen's kappa of (v > T) against
-(0x47 motion_seconds > 0) on those slots, T the statistic's in-night p10..p90 (when there are >= 200 such slots),
+Statement 6 (WP-B) decodes the stored 0x47, 0x5d, 0x60 and 0x72 bodies in Python (0x60 and 0x72 with their own
+layouts functions: the pipeline stores them raw) and dates them as table 5 does. It prints aggregates only: 0x72
+body lengths, the p5/p50/p95 of each statistic v0-v5 in a night and outside (table 5's places), the 0x47/0x72
+pairs (each 0x72 with the nearest 0x47 of its ring within 15 s, each 0x47 used once), then either Cohen's kappa of
+(v > T) against (0x47 motion_seconds > 0) on those pairs, T the statistic's in-night p10..p90 (>= 200 pairs),
 or the in-night value of each statistic whose upper share matches the Oura-era moving share (score_agreement V3's
 moving_share, median over the last 60 Oura nights). Then one row per long ring night, numbered 1..N by start and
 not dated, and a PASS/FAIL line per criterion. No body, time, serial or date is printed.
@@ -30,6 +31,7 @@ not dated, and a PASS/FAIL line per criterion. No body, time, serial or date is 
 
 from __future__ import annotations
 
+import bisect
 import re
 import sqlite3
 import statistics
@@ -54,13 +56,31 @@ _ALLOWED = {
     "records": _COUNT, "pairs": _COUNT, "ring_nights": _COUNT, "null_tst_nights": _COUNT,
 }
 # Statement 6: every cell is one of these labels, a count, a decimal, k/N, or "-" (not computable).
-_CELL6 = re.compile(r"[0-9]+|[0-9]+\.[0-9]+|[0-9]+/[0-9]+|-|v[0-5]|p[0-9]{1,2}|in a night|outside|0x72|PASS|FAIL|n/a"
-                    r"|[a-z0-9_]+|0x(60|72) [a-z0-9 ./<>=%-]+")
+CHECK_LABELS = (
+    "0x72 decode errors = 0", "0x72 accepted lengths = 1", "0x72 best statistic p50 in a night < outside",
+    "0x72 best kappa >= 0.4", "0x72 merged coverage >= 80% on >= 8/9 of nights", "0x60 decode errors",
+    "0x60 ibi in 300-2000 ms >= 85%", "0x60 night median hr in 35-80", "0x60 hr > 100 share <= 15%",
+    "0x60 ibi sum / window in 0.6-1.1", "0x60 vs 0x5d median hr within 5 bpm on >= 80% of nights",
+)
+# Statement 6: every cell is one of these labels, a count, a decimal, k/N, or "-" (not computable).
+_LABELS6 = frozenset({
+    "tag", "length", "records", "statistic", "place", "values", "p5", "p50", "p95", "pairs_0x47_and_0x72",
+    "quantile", "threshold", "kappa", "oura_moving_share", "night", "slots", "coverage_0x47", "coverage_merged",
+    "hr_0x60", "ibi_sum_ratio", "hr_diff_0x5d", "check", "value", "result", "in a night", "outside", "0x72",
+    "PASS", "FAIL", "n/a", "-", *(f"v{k}" for k in range(6)), *(f"p{p}" for p in range(10, 100, 10)), *CHECK_LABELS,
+})
+_NUMBER6 = re.compile(r"[0-9]+|[0-9]+\.[0-9]+|[0-9]+/[0-9]+")
+
+
+def _cell6_ok(cell: str) -> bool:
+    return cell in _LABELS6 or bool(_NUMBER6.fullmatch(cell))
+
 
 SLOT_MS = 30_000
 STATISTICS = tuple(f"v{k}" for k in range(6))
 KAPPA_GRID = tuple(range(10, 100, 10))
 OVERLAP_MIN = 200
+MATCH_MS = 15_000                    # a 0x72 pairs with the nearest unused 0x47 of its ring within +-15 s
 OURA_NIGHTS = 60                     # score_agreement V3 reads the last 60 Oura nights
 COVERAGE_MIN = 0.8
 COVERAGE_NIGHTS_SHARE = 8 / 9        # "at least 8 of 9 nights"
@@ -73,6 +93,8 @@ IBI_SUM_RANGE = (0.6, 1.1)
 HRV_PAIRS_MIN = 6
 HR_AGREE_BPM, HR_AGREE_SHARE = 5, 0.8
 _TAGS6 = (layouts.TAG_MOTION, layouts.TAG_HRV, layouts.TAG_IBI_AMPLITUDE, layouts.TAG_SLEEP_ACM)
+# 0x60 and 0x72 are not decode_record tags (the pipeline stores them raw): their own functions read them here.
+_DECODE6 = {layouts.TAG_SLEEP_ACM: layouts.decode_sleep_acm, layouts.TAG_IBI_AMPLITUDE: layouts.decode_ibi_amplitude}
 
 
 def statements(sql: str) -> list[str]:
@@ -160,6 +182,27 @@ def _oura_moving_share(conn: sqlite3.Connection):
     return statistics.median(shares) if shares else None
 
 
+def _pairs(motions: list, acms: list) -> list[tuple[tuple, int]]:
+    """(0x72 values, 0x47 motion_seconds): each 0x72, in time order, takes the nearest 0x47 of its ring within
+    +-15 s that no earlier 0x72 took (ties: the earlier 0x47). Phase-free, unlike a shared 30-s grid."""
+    times: dict = {}
+    for ring_id, unix_ms, _, value in motions:
+        times.setdefault(ring_id, []).append((unix_ms, value.motion_seconds))
+    for rows in times.values():
+        rows.sort()
+    used, out = set(), []
+    for ring_id, unix_ms, _, value in sorted(acms, key=lambda row: (row[0], row[1])):
+        rows = times.get(ring_id, [])
+        lo = bisect.bisect_left(rows, (unix_ms - MATCH_MS,))
+        hi = bisect.bisect_right(rows, (unix_ms + MATCH_MS, 99))
+        free = [i for i in range(lo, hi) if (ring_id, i) not in used]
+        if free:
+            best = min(free, key=lambda i: (abs(rows[i][0] - unix_ms), i))
+            used.add((ring_id, best))
+            out.append((value.values, rows[best][1]))
+    return out
+
+
 def _verdict(ok) -> str:
     return "n/a" if ok is None else ("PASS" if ok else "FAIL")
 
@@ -176,7 +219,7 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
         if tag == layouts.TAG_SLEEP_ACM:
             lengths[len(body)] = lengths.get(len(body), 0) + 1
         try:
-            value = layouts.decode_record(tag, body)
+            value = _DECODE6[tag](body) if tag in _DECODE6 else layouts.decode_record(tag, body)
         except layouts.LayoutError:
             errors[tag] += 1
             continue
@@ -203,16 +246,8 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
         (STATISTICS[k], p, str(len(column[p, k])), *(_fmt(_quantile(column[p, k], q)) for q in (0.05, 0.5, 0.95)))
         for k in range(6) for p in ("in a night", "outside")])
 
-    # 0x47 and 0x72 in the same 30-s slot of the ring's UTC grid.
-    motion_slots, acm_slots = {}, {}
-    for ring_id, unix_ms, _, value in decoded[layouts.TAG_MOTION]:
-        key = (ring_id, unix_ms // SLOT_MS)
-        motion_slots[key] = max(motion_slots.get(key, 0), value.motion_seconds)
-    for ring_id, unix_ms, _, value in acm:
-        key = (ring_id, unix_ms // SLOT_MS)
-        acm_slots[key] = tuple(map(max, acm_slots.get(key, value.values), value.values))
-    shared = sorted(motion_slots.keys() & acm_slots.keys())
-    tables.append([("slots_0x47_and_0x72",), (str(len(shared)),)])
+    shared = _pairs(decoded[layouts.TAG_MOTION], acm)
+    tables.append([("pairs_0x47_and_0x72",), (str(len(shared)),)])
 
     best_stat = best_kappa = None
     if len(shared) >= OVERLAP_MIN:
@@ -221,7 +256,7 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
             for pct in KAPPA_GRID:
                 threshold = _quantile(column["in a night", k], pct / 100)
                 kappa = None if threshold is None else _kappa(
-                    [(acm_slots[key][k] > threshold, motion_slots[key] > 0) for key in shared])
+                    [(values[k] > threshold, motion > 0) for values, motion in shared])
                 rows.append((STATISTICS[k], f"p{pct}", _fmt(threshold), _fmt(kappa, 3)))
                 if kappa is not None and (best_kappa is None or kappa > best_kappa):
                     best_stat, best_kappa = k, kappa
@@ -282,25 +317,22 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
         inside = _quantile(column["in a night", best_stat], 0.5)
         outside = _quantile(column["outside", best_stat], 0.5)
         medians_drop = inside is not None and outside is not None and inside < outside
-    checks = [
-        ("0x72 decode errors = 0", str(errors[layouts.TAG_SLEEP_ACM]), _verdict(errors[layouts.TAG_SLEEP_ACM] == 0)),
-        ("0x72 accepted lengths = 1", str(len(accepted_lengths)), _verdict(len(accepted_lengths) == 1)),
-        ("0x72 best statistic p50 in a night < outside", "-" if best_stat is None else STATISTICS[best_stat],
-         _verdict(bool(medians_drop))),
-        ("0x72 best kappa >= 0.4", _fmt(best_kappa, 3),
+    results = [
+        (str(errors[layouts.TAG_SLEEP_ACM]), _verdict(errors[layouts.TAG_SLEEP_ACM] == 0)),
+        (str(len(accepted_lengths)), _verdict(len(accepted_lengths) == 1)),
+        ("-" if best_stat is None else STATISTICS[best_stat], _verdict(bool(medians_drop))),
+        (_fmt(best_kappa, 3),
          _verdict(None if len(shared) < OVERLAP_MIN else (best_kappa is not None and best_kappa >= KAPPA_MIN))),
-        ("0x72 merged coverage >= 80% on >= 8/9 of nights", f"{covered}/{n}",
-         _verdict(n > 0 and covered >= COVERAGE_NIGHTS_SHARE * n)),
-        ("0x60 decode errors", str(errors[layouts.TAG_IBI_AMPLITUDE]), "-"),
-        ("0x60 ibi in 300-2000 ms >= 85%", _fmt(in_range, 3),
-         _verdict(in_range is not None and in_range >= IBI_IN_RANGE_MIN)),
-        ("0x60 night median hr in 35-80", f"{hr_ok}/{n}", _verdict(n > 0 and hr_ok == n)),
-        ("0x60 hr > 100 share <= 15%", _fmt(fast, 3), _verdict(fast is not None and fast <= HR_FAST_MAX)),
-        ("0x60 ibi sum / window in 0.6-1.1", f"{ibi_ok}/{n}", _verdict(n > 0 and ibi_ok == n)),
-        ("0x60 vs 0x5d median hr within 5 bpm on >= 80% of nights", f"{agree}/{comparable}",
+        (f"{covered}/{n}", _verdict(n > 0 and covered >= COVERAGE_NIGHTS_SHARE * n)),
+        (str(errors[layouts.TAG_IBI_AMPLITUDE]), "-"),
+        (_fmt(in_range, 3), _verdict(in_range is not None and in_range >= IBI_IN_RANGE_MIN)),
+        (f"{hr_ok}/{n}", _verdict(n > 0 and hr_ok == n)),
+        (_fmt(fast, 3), _verdict(fast is not None and fast <= HR_FAST_MAX)),
+        (f"{ibi_ok}/{n}", _verdict(n > 0 and ibi_ok == n)),
+        (f"{agree}/{comparable}",
          _verdict(None if not comparable else agree >= HR_AGREE_SHARE * comparable)),
     ]
-    tables.append([("check", "value", "result")] + checks)
+    tables.append([("check", "value", "result")] + [(label, *r) for label, r in zip(CHECK_LABELS, results)])
     return tables
 
 
@@ -321,7 +353,7 @@ def run(db_path: Path) -> list[str]:
             lines.append("")
         for table in decoded_tables(conn):
             for row in table:
-                if not all(_CELL6.fullmatch(cell) for cell in row):
+                if not all(_cell6_ok(cell) for cell in row):
                     raise ValueError  # no cell text in the message
                 lines.append("\t".join(row))
             lines.append("")
