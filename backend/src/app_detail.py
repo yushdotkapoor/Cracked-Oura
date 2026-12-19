@@ -3,7 +3,7 @@ Release 2 of the phone app, built on the server (api/app_routes.py): the Sleep t
 metric-detail screen. The wording, formats and value kinds are app_view's (Today), so every screen reads alike.
 
     night(day, session)   GET /night/{day|latest}?session=N
-    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365
+    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365 (an own score's id too, while shown)
     week(week_end)        GET /week?week_end=YYYY-MM-DD
     metrics()             GET /metrics
 
@@ -261,8 +261,22 @@ def _mean(mid: str, values: List[float]) -> float:
     return sum(values) / len(values)
 
 
+def _row(cid: str, label: str, value: Any) -> dict:
+    return {"id": cid, "label": _clip(label, MAX_LABEL), "value": value,
+            "display": app_view.format_number(value, 0) if value is not None else app_view.DASH}
+
+
 def _contributors(mid: str, day: str) -> List[dict]:
-    """A score's contributors on `day` (Oura export days only), as {id, label, value, display}."""
+    """
+    A score's contributors on `day` as {id, label, value, display}: Oura's (export days only), or an own score's
+    (own_scores.component: its label says "(not counted)" where its weight is 0; none while it is hidden).
+    """
+    if CATALOG[mid].own:
+        try:
+            entry = (data_api.get_day(day)["own_scores"] or {}).get(mid[len("own."):-len("_score")])
+        except data_api.NotFound:
+            return []
+        return [_row(c["key"], c["label"], c["score"]) for c in (entry or {}).get("contributors", [])[:MAX_ITEMS]]
     kind = mid.split(".")[0]
     if mid != f"{kind}.score" or kind not in ("sleep", "readiness", "activity"):
         return []
@@ -270,23 +284,22 @@ def _contributors(mid: str, day: str) -> List[dict]:
         found = data_api.get_day(day)["scores"][kind]["contributors"]
     except data_api.NotFound:
         return []
-    return [{"id": c["id"], "label": _clip(c["label"], MAX_LABEL), "value": c["value"],
-             "display": app_view.format_number(c["value"], 0) if c["value"] is not None else app_view.DASH}
-            for c in found[:MAX_ITEMS]]
+    return [_row(c["id"], c["label"], c["value"]) for c in found[:MAX_ITEMS]]
 
 
 def metric(mid: str, end: str, days: int) -> dict:
     """
     One metric over `days` days to `end` ('latest' or YYYY-MM-DD, checked) for a catalogue id (checked).
-    Raises data_api.NotFound on an empty database.
+    Raises data_api.NotFound on an empty database. An own score's usual range and history are its own (allow_own).
     """
-    found = insights.baselines(None if end == "latest" else end, [mid])
+    own = CATALOG[mid].own
+    found = insights.baselines(None if end == "latest" else end, [mid], allow_own=own)
     if found["day"] is None:
         raise data_api.NotFound("No data yet.")
     end_d, b = date.fromisoformat(found["day"]), found["metrics"][0]
     start = end_d - timedelta(days=days - 1)
     m = CATALOG[mid]
-    points = insights.baseline_series(mid, start.isoformat(), end_d.isoformat())["points"]
+    points = insights.baseline_series(mid, start.isoformat(), end_d.isoformat(), allow_own=own)["points"]
     return {
         "contract": CONTRACT,
         "id": mid, "label": m.label, "category": m.category, "description": m.description,

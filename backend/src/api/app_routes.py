@@ -38,7 +38,7 @@ from typing import Optional
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from backend.src import app_detail, app_view, data_api
+from backend.src import app_detail, app_view, data_api, own_scores
 from backend.src.metric_catalog import SHARED
 from backend.src.ring import service
 from backend.src.ring.errors import RingError
@@ -136,7 +136,8 @@ def get_night(request: Request) -> JSONResponse:
 @router.get("/metric/{metric_id}")
 def get_metric(request: Request) -> JSONResponse:
     metric_id = request.path_params["metric_id"]
-    if metric_id not in SHARED:  # an own score has no metric screen yet (own ids stay out of the app's list)
+    # An own score has a screen only while the owner shows it (own ids stay out of the app's list).
+    if metric_id not in SHARED and metric_id not in {f"own.{k}_score" for k in own_scores.shown()}:
         return app_error("not_found")
     end, days = _day(request, "end"), _one(request, "days", "30")
     if end is None:
