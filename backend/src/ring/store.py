@@ -704,8 +704,8 @@ def _last_record_local(conn: sqlite3.Connection, ring_id: int) -> Optional[str]:
 def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
     cur = conn.execute(
         "SELECT decoder_version, pending, last_ok_at_ms, last_error, undated_records, outside_interval_records, "
-        "approx_dated_records, ambiguous_records, collided_rows, failed_chunks, undated_windows, far_windows "
-        "FROM ring_decode_state WHERE ring_id = ?", (ring_id,))
+        "approx_dated_records, ambiguous_records, collided_rows, failed_chunks, undated_windows, far_windows, "
+        "dropped_anchors FROM ring_decode_state WHERE ring_id = ?", (ring_id,))
     row = cur.fetchone()
     state = dict(zip([c[0] for c in cur.description], row)) if row is not None else {}
     try:
@@ -729,6 +729,7 @@ def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
         "failed_chunks": [str(day) for day in failed_chunks],
         "undated_windows": state.get("undated_windows", 0),
         "far_windows": state.get("far_windows", 0),
+        "dropped_anchors": state.get("dropped_anchors", 0),
     }
 
 

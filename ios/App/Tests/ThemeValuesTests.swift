@@ -30,7 +30,8 @@ final class ThemeValuesTests: XCTestCase {
         var tokens: [String: Int] = [:]
         for match in text.matches(of: try Regex(#"(--g-[a-z0-9-]+)\s*:\s*#([0-9a-fA-F]{6})\s*;"#)) {
             guard let name = match.output[1].substring, let hex = match.output[2].substring.flatMap({ Int($0, radix: 16) }) else { continue }
-            tokens[String(name)] = hex
+            // A second block (a light theme, say) must not silently win.
+            if tokens.updateValue(hex, forKey: String(name)) != nil { XCTFail("\(name) is defined twice in tokens.css") }
         }
         return tokens
     }

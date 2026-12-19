@@ -61,15 +61,18 @@ struct OuraRingApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if let screens {
-                #if DEBUG
-                RootView(screens: screens, fakes: fakes)
-                #else
-                RootView(screens: screens)
-                #endif
-            } else {
-                Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
+            Group {
+                if let screens {
+                    #if DEBUG
+                    RootView(screens: screens, fakes: fakes)
+                    #else
+                    RootView(screens: screens)
+                    #endif
+                } else {
+                    Text("The app's storage could not be opened. Unlock the phone, then close the app in the app switcher and open it again.").padding()
+                }
             }
+            .preferredColorScheme(.dark)   // v1 is dark only: Theme has no light colours
         }
     }
 }

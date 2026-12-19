@@ -969,7 +969,8 @@ def test_the_next_start_adds_the_six_columns_to_a_database_of_main(tmp_path):
     assert done.returncode == 0, done.stderr
     result = json.loads(done.stdout.strip().splitlines()[-1])
     assert result["errors"] == [] and result["created_tables"] == [] and result["steps"] == []
-    assert result["added_columns"] == [f"ring_device.{c}" for c in (*store.RESET_COLUMNS, "clean_before_ms")]
+    assert sorted(result["added_columns"]) == sorted(
+        [f"ring_device.{c}" for c in (*store.RESET_COLUMNS, "clean_before_ms")] + ["ring_decode_state.dropped_anchors"])
     assert (result["previous_version"], result["version"]) == (1, 1)             # SCHEMA_VERSION does not move
 
     engine = create_engine(f"sqlite:///{tmp_path / 'oura_database.db'}")
