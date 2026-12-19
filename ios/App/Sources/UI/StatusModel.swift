@@ -55,10 +55,12 @@ public struct StatusLine: Equatable, Sendable {
 /// attention" (with its button), and the rest in a collapsed "Details".
 public struct StatusGroups: Equatable, Sendable {
     public let ring: [StatusLine], server: [StatusLine], attention: [StatusLine], details: [StatusLine]
-    /// No ring line to show: the ring card offers the pairing wizard.
-    public var showsSetup: Bool { ring.isEmpty }
+    /// The state was read and no ring line shows: the ring card offers the pairing wizard. With the state unreadable,
+    /// nothing says whether a ring is paired.
+    public let showsSetup: Bool
 
     public init(_ lines: [StatusLine]) {
+        showsSetup = !lines.contains { $0.kind == .info && $0.topic == .ring } && !lines.contains { $0.text == StatusLines.unreadableText }
         let info = lines.filter { $0.kind == .info }
         ring = info.filter { $0.topic == .ring }
         server = info.filter { $0.topic == .server }
@@ -214,6 +216,8 @@ public enum StatusLines {
 
     /// The screen's lines for `state`, `rejected` files in `Outbox/rejected/`, the server's last report and
     /// the facts in memory, at phone time `nowMs`. `time` writes a phone time for the owner.
+    static let unreadableText = "The app's state cannot be read now. Unlock the phone and try again."
+
     public static func lines(state: AppState, rejected: Int, server: ServerReport?, extras: StatusExtras = StatusExtras(),
                              nowMs: UInt64, time: (UInt64) -> String, refusals: [String: String] = [:]) -> [StatusLine] {
         var lines: [StatusLine] = []
@@ -382,7 +386,7 @@ public final class StatusModel: @unchecked Sendable {
     }
 
     public var lines: [StatusLine] {
-        guard let now = try? state.read() else { return [StatusLine(.warning, "The app's state cannot be read now. Unlock the phone and try again.")] }
+        guard let now = try? state.read() else { return [StatusLine(.warning, StatusLines.unreadableText)] }
         let rejected = ((try? files.list(state.rejectedDirectory)) ?? []).filter { $0.hasSuffix(".orb") }.count
         return StatusLines.lines(state: now, rejected: rejected, server: lock.withLock { report }, extras: extras(),
                                  nowMs: clock.nowMs(), time: time, refusals: lock.withLock {

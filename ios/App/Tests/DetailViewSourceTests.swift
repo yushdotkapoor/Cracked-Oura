@@ -94,6 +94,10 @@ final class DetailViewSourceTests: XCTestCase {
             "Menu { Button(\"Server\") { open(.server) } Button(\"Ring setup\") { open(.setup) } Button(\"Send sync log\")",
             ".navigationTitle(\"Ring\")", "case .server: ServerView(model: screens.server)",
             "if action == .openServer { return open(.server) }",
+            // P4's key hidden unless the app is in front (ios-app-security-5); leaving the wizard cancels a waiting run.
+            "Text(scenePhase == .active ? groups.joined(separator: \" \") : \"Hidden while the app is not in front.\") "
+                + ".font(.title3.monospaced()) .textSelection(.disabled) .privacySensitive()",
+            ".detailPage() .onDisappear { model.leave() }",
         ] { XCTAssertTrue(app.contains(expected), expected) }
         XCTAssertEqual(app.components(separatedBy: ".tabItem {").count - 1, 4)
         XCTAssertEqual(app.components(separatedBy: ".tabBarTheme() .tabItem {").count - 1, 4, "each tab sets the bar")

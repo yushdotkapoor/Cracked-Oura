@@ -82,6 +82,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(quiet.server.map(\.text), ["Server: reachable.", "Your server's last backup is under 48 hours old."])
         XCTAssertEqual(quiet.attention, [])
         XCTAssertEqual(quiet.details.map(\.topic), [.debug, .upload, .debug], "newest data, batches waiting, the counters")
+        XCTAssertTrue(quiet.details.allSatisfy { $0.kind == .info }, "warnings are under Needs attention only")
         XCTAssertTrue(quiet.details.last?.text.hasPrefix("Background since launch: 1 connects armed") == true)
         XCTAssertFalse(quiet.showsSetup)
 
@@ -96,6 +97,19 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(none.showsSetup)
         XCTAssertEqual(none.attention.map(\.topic), [.server])
         XCTAssertEqual(none.details, [])
+        // Its warnings stay out of Details too.
+        XCTAssertFalse(StatusGroups(lines(state { $0.rings = [:] }, rejected: 1)).details.contains { $0.kind == .warning })
+    }
+
+    /// An unreadable state says nothing of a ring: no "Set up ring", only the warning.
+    func testAnUnreadableStateOffersNoSetup() throws {
+        let (m, _, files, _, root) = try model()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try files.writeDurably(files.root + "/state.json", Array("not json".utf8))   // a damaged state file
+        let groups = StatusGroups(m.lines)
+        XCTAssertEqual(groups.attention.map(\.text), ["The app's state cannot be read now. Unlock the phone and try again."])
+        XCTAssertEqual(groups.ring, [])
+        XCTAssertFalse(groups.showsSetup)
     }
 
     /// PKG-7 (section 5's two lines): a restart seen, with its time, and an entry with no clean time.
