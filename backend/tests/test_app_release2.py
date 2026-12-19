@@ -539,8 +539,9 @@ def test_the_largest_metric_fits(monkeypatch):
     monkeypatch.setattr(data_api, "get_day", lambda day: {"scores": {"sleep": {"contributors": [big] * 50}}})
     base = {"id": "sleep.score", "value": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER,
             "status": "above", "good": True}
-    monkeypatch.setattr(insights, "baselines", lambda day, ids: {"day": MIXED_RING_DAY, "metrics": [base]})
-    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [
+    monkeypatch.setattr(insights, "baselines",
+                        lambda day, ids, allow_own=False: {"day": MIXED_RING_DAY, "metrics": [base]})
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e, allow_own=False: {"points": [
         {"t": s, "v": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER}] * 365})
     body = app_detail.metric("sleep.score", "latest", 365)
     validate_metric(body)

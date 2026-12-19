@@ -1,0 +1,183 @@
+{
+ "contract": 1,
+ "id": "own.readiness_score",
+ "label": "Readiness score (own)",
+ "category": "own",
+ "description": "Computed by Cracked Oura from the ring's own data; not Oura's score and not on its scale",
+ "higher_is_better": true,
+ "end": "2027-01-09",
+ "days": 30,
+ "current": {
+  "id": "own.readiness_score",
+  "label": "Readiness score (own)",
+  "display": "97",
+  "value": 97.0,
+  "unit": "",
+  "value_kind": "number",
+  "vs_usual": "above",
+  "sentence": "97 is a little above your usual range (86–96).",
+  "diff": "4 above your usual 93",
+  "baseline": 93.0,
+  "low": 85.8,
+  "high": 96.0,
+  "usual": "86–96",
+  "good": null,
+  "note": null
+ },
+ "series": {
+  "id": "own.readiness_score",
+  "start": "2026-12-11",
+  "end": "2027-01-09",
+  "v": [
+   null,
+   null,
+   null,
+   91.0,
+   100.0,
+   99.0,
+   85.0,
+   96.0,
+   97.0,
+   83.0,
+   96.0,
+   84.0,
+   97.0,
+   95.0,
+   96.0,
+   97.0,
+   91.0,
+   88.0,
+   84.0,
+   96.0,
+   94.0,
+   93.0,
+   85.0,
+   85.0,
+   89.0,
+   93.0,
+   83.0,
+   96.0,
+   91.0,
+   97.0
+  ],
+  "low": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   88.0,
+   89.5,
+   85.0,
+   86.5,
+   88.0,
+   89.5,
+   91.0,
+   91.0,
+   89.5,
+   87.2,
+   88.0,
+   88.8,
+   89.5,
+   87.2,
+   85.0,
+   85.8,
+   86.5,
+   85.0,
+   85.0,
+   85.8
+  ],
+  "high": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   98.0,
+   97.5,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   97.0,
+   96.8,
+   96.5,
+   96.2,
+   96.0,
+   96.0,
+   96.0,
+   96.0,
+   96.0,
+   96.0
+  ]
+ },
+ "stats": {
+  "best": {
+   "day": "2026-12-15",
+   "value": 100.0,
+   "display": "100"
+  },
+  "worst": {
+   "day": "2027-01-06",
+   "value": 83.0,
+   "display": "83"
+  },
+  "average": {
+   "value": 91.88888888888889,
+   "display": "92"
+  },
+  "count": 27
+ },
+ "contributors": [
+  {
+   "id": "resting_heart_rate",
+   "label": "Resting heart rate",
+   "value": 90,
+   "display": "90"
+  },
+  {
+   "id": "hrv_balance",
+   "label": "HRV balance",
+   "value": 100,
+   "display": "100"
+  },
+  {
+   "id": "body_temperature",
+   "label": "Body temperature",
+   "value": 97,
+   "display": "97"
+  },
+  {
+   "id": "early_hrv",
+   "label": "Early-night HRV (not counted)",
+   "value": null,
+   "display": "–"
+  },
+  {
+   "id": "sleep_balance",
+   "label": "Sleep balance",
+   "value": 100,
+   "display": "100"
+  },
+  {
+   "id": "previous_night",
+   "label": "Previous night",
+   "value": 100,
+   "display": "100"
+  }
+ ]
+}
