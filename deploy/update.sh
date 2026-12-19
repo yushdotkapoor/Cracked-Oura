@@ -26,7 +26,7 @@
 #      never on the first run);
 #   4. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
 #      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
-#   5. takes a backup with deploy/backup-data.sh;
+#   5. takes a backup with deploy/backup-data.sh (its exit 3, archive kept but the S3 copy failed, is a warning);
 #   6. checks that HEAD is still the commit it rebuilt, writes the stop marker (removed only after a clean
 #      update or rollback, so a run killed from here on leaves it), restarts the service, waits for
 #      /api/health, checks that the unit is active, scans the unit's journal from the moment the restart
@@ -291,7 +291,14 @@ rebuild() {
 
 # deploy/backup-data.sh of the new commit; BACKUP_FILE is the archive it wrote.
 backup() {
-    run "taking a backup (backup-data.sh)" "$REPO/deploy/backup-data.sh" || return 1
+    local rc=0
+    run "taking a backup (backup-data.sh)" "$REPO/deploy/backup-data.sh" || rc=$?
+    # 3: the archive was written and kept here; only its optional S3 copy failed. That never stops an update.
+    if [ "$rc" = 3 ]; then
+        say "warning: the S3 copy of the backup failed (see the log); the local backup is fine."
+    elif [ "$rc" != 0 ]; then
+        return 1
+    fi
     BACKUP_FILE=$(sed -n 's/^backup-data: wrote \(.*\) ([0-9]* bytes: .*)$/\1/p' "$LOG" | tail -n 1)
     [ -n "$BACKUP_FILE" ] || {
         say "backup-data.sh succeeded but did not say which archive it wrote."

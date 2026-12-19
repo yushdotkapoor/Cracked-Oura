@@ -237,6 +237,8 @@ n=$(find "$FAKE_SANDBOX/backups" -type f | wc -l)
 archive=$FAKE_SANDBOX/backups/cracked-oura-2026121${n}T000000Z.tar.gpg
 echo cipher > "$archive"
 echo "backup-data: wrote $archive (7 bytes: oura_database.db)"
+# The exit code of the real backup.sh after the archive is written (3: its S3 copy failed).
+[ ! -e "$FAKE_STATE/backup-exit" ] || exit "$(cat "$FAKE_STATE/backup-exit")"
 '''
 
 # A git whose {verb} runs, then fails with a changed tracked {file}: a pull or merge cut off half way.
@@ -878,6 +880,28 @@ def test_a_failing_backup_check_refuses_before_the_pull(server):
     assert server.head() == server.old
     assert not [c for c in server.calls() if c[0] in ("npm", "journalctl")]
     assert RESTART not in _names(server.calls())
+
+
+def test_a_backup_whose_s3_copy_failed_does_not_stop_the_update(server):
+    new = server.commit("ok", "second")
+    (server.state / "backup-exit").write_text("3")
+    result = server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "warning: the S3 copy of the backup failed (see the log); the local backup is fine." in result.stdout
+    archive = server.archives()
+    assert len(archive) == 1 and f"backup: {archive[0]}" in result.stdout
+    assert server.head() == new and server.deployed() == new
+    assert "ROLLED BACK" not in result.stderr and RESTART in _names(server.calls())
+
+
+def test_a_backup_that_fails_otherwise_rolls_back_as_before(server):
+    server.commit("ok", "second")
+    (server.state / "backup-exit").write_text("1")
+    result = server.run()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the backup failed" in result.stderr and "ROLLED BACK" in result.stderr
+    assert "S3 copy" not in result.stdout
+    assert server.head() == server.old and server.deployed() == server.old
 
 
 def test_arguments_are_refused(server):

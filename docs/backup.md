@@ -250,22 +250,35 @@ deploy/backup-data.sh --check          # prints "ok: copies each new archive to 
 - The value must be `s3://<bucket>/` or `s3://<bucket>/<prefix>/`: a lower-case bucket name, a prefix of
   letters, digits, `.`, `_`, `-` and `/`, ending in `/`, without spaces, quotes or `..`. Anything else
   is refused before the run writes anything.
-- The script runs the `aws` CLI found on `PATH`, else `/snap/bin/aws` or `/usr/local/bin/aws` (the
-  timer's `PATH` may lack `/snap/bin`). It uses your default AWS profile (`aws configure`, as the user
-  the timer runs as); the script never reads the credentials itself. The profile needs only
-  `s3:PutObject` on that prefix.
-- If the upload fails, times out (15 minutes) or `aws` is missing, the local archive stays, nothing is
-  deleted, the run prints `the archive is kept at <path>; the S3 copy failed with exit <n>.` and exits
-  with code 3. `backup_status.json` still records the local archive. The next run uploads only its own
-  archive, so copy a missed one by hand if you need it.
+- **Not the snap.** The backup timer's unit sets `NoNewPrivileges`, and a snap cannot start under it,
+  so the script refuses an `aws` that is a snap (`/snap/bin/aws`) and says so. Install AWS's own CLI v2
+  for your user instead, from AWS's "Installing or updating the latest version of the AWS CLI" page
+  (Linux, x86_64 or aarch64): after unzipping its installer, run
+  `./aws/install -i ~/.local/aws-cli -b ~/.local/bin`. The script uses the first `aws` that is not a
+  snap: the one on `PATH`, else `~/.local/bin/aws`, else `/usr/local/bin/aws`.
+- It uses your default AWS profile (`aws configure`, as the user the timer runs as); the script never
+  reads the credentials itself. For the upload the profile needs only `s3:PutObject` on that prefix.
+- **Check it the way the timer runs it**, not from your shell (whose `PATH` and privileges differ):
+
+  ```sh
+  systemctl --user start cracked-oura-backup.service
+  journalctl --user -u cracked-oura-backup -n 20     # ends with "copied cracked-oura-….tar.gpg to s3://…"
+  ```
+- If the upload fails, times out (15 minutes) or no usable `aws` is found, the local archive stays,
+  nothing is deleted, the run prints `the archive is kept at <path>; the S3 copy failed with exit <n>.`
+  and exits with code 3. `backup_status.json` still records the local archive, and `deploy/update.sh`
+  treats exit 3 as a warning, not as a failed backup. The next run uploads only its own archive, so copy
+  a missed one by hand if you need it.
 - The script never deletes anything in S3. Let the bucket expire old archives with a lifecycle rule on
   that prefix, for example "expire current versions after 14 days" (and, if versioning is on, also
-  noncurrent versions). Keep the objects in **S3 Standard**: for a retention this short it is the
+  noncurrent versions). Let the same rule also "delete incomplete multipart uploads" after a day or so:
+  an upload cut off by the timeout leaves parts that are billed but not listed. Keep the objects in **S3 Standard**: for a retention this short it is the
   cheapest class, as Standard-IA and Glacier Instant/Flexible Retrieval bill a minimum of 30 or 90 days
   per object.
 
 **Restore from S3** (on the Mac, where the private key is), with the archive's name in place of
-`cracked-oura-<time>.tar.gpg`:
+`cracked-oura-<time>.tar.gpg`. This needs the `aws` CLI there too, with credentials allowed
+`s3:ListBucket` on the bucket (for the listing) and `s3:GetObject` on the prefix:
 
 ```sh
 aws s3 ls s3://<bucket>/<prefix>/                      # pick the newest name
@@ -460,5 +473,6 @@ Run these on the server after setup, from the checkout the service runs from (`~
 | `… is not owned by or not readable for <you>, so pki/ cannot be backed up` | root-owned files left by an older `oura-access.sh` run with `sudo`: run the line the message prints, `cd -- <pki> && [ "$(pwd -P)" = <pki> ] && sudo find . -xdev -user 0 \( -type d -o -links 1 \) -execdir chown -h -- <you>: {} +`, with `<pki>` the real path of `pki/`. Not `chown -R`: as root, a hard link in `pki/` would hand you any root-owned file. The `pwd -P` check and `-execdir` keep `find` and `chown` from following a link out of `pki/`. If anything root owns with more than one link is left after that, stop and look at it; do not chown it |
 | `oura-access.sh has held …/pki/state.lock for 60 seconds` | an `oura-access.sh` command is still running or hangs; let it finish, then run the backup again |
 | `S3 in … must look like s3://<bucket>/` | fix the `S3=` line: lower-case bucket, ending in `/`; see "Off-machine copy to S3" |
-| `the archive is kept at …; the S3 copy failed with exit <n>` (exit code 3) | the local backup is fine. 127: `aws` not found; 124: the upload took over 15 minutes; other codes: run `aws s3 cp` by hand to see why (credentials, network, bucket policy) |
+| `the aws on PATH is a snap (…)` | install AWS's CLI v2 into `~/.local/bin`; see "Off-machine copy to S3" |
+| `the archive is kept at …; the S3 copy failed with exit <n>` (exit code 3) | the local backup is fine. 126: only a snap `aws` was found; 127: no `aws` found; 124 or 137: the upload took over 15 minutes; other codes: see the lines `aws` printed just before (credentials, network, bucket policy) |
 | warning: `on the same filesystem as the data directory` | set `DEST` to another disk, or copy the archives off this machine (step 6) |

@@ -1875,6 +1875,54 @@ def test_aws_off_path_is_found_in_the_fallback_list(scratch, keys):
     assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
 
 
+def test_a_snap_aws_on_path_is_refused_and_keeps_the_archive(scratch, keys):
+    # The real snap layout: /snap/bin/aws is a link to /usr/bin/snap. Here: <dir>/aws -> <dir>/snap.
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    (bin_dir / "aws").rename(bin_dir / "snap")
+    (bin_dir / "aws").symlink_to("snap")
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{_path_without_aws()}", CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
+    assert f"the aws on PATH is a snap ({bin_dir}/aws), which cannot run under the backup timer" in result.stderr
+    assert not log.exists()
+    _assert_s3_failure(scratch, keys, result, 126)
+
+
+def test_an_aws_under_the_snap_root_is_refused_and_a_fallback_is_used(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, uploaded = _fake_aws(scratch)
+    snap_bin = scratch.root / "fake-snap" / "bin"
+    snap_bin.mkdir(parents=True, mode=0o700)
+    (snap_bin / "aws").write_text("#!/bin/sh\nexit 99\n")
+    (snap_bin / "aws").chmod(0o700)
+    result = scratch.run(env=scratch.env(
+        PATH=f"{snap_bin}:{_path_without_aws()}", CRACKED_OURA_BACKUP_SNAP_ROOT=str(scratch.root / "fake-snap"),
+        CRACKED_OURA_BACKUP_AWS_FALLBACKS=f"{bin_dir}/aws"))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
+    # Without the fallback, the same snap is refused.
+    result = scratch.run(env=scratch.env(
+        PATH=f"{snap_bin}:{_path_without_aws()}", CRACKED_OURA_BACKUP_SNAP_ROOT=str(scratch.root / "fake-snap"),
+        CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
+    assert result.returncode == 3 and f"is a snap ({snap_bin}/aws)" in result.stderr, result.stderr
+    assert len(_aws_calls(log)) == 1 and len(scratch.archives()) == 2
+
+
+def test_the_upload_runs_without_the_data_directory_lock_but_with_the_dest_lock(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    # The fake aws tries both locks without waiting and records what it got.
+    probe = scratch.root / "locks"
+    (bin_dir / "aws").write_text(
+        "#!/bin/sh\n"
+        f"flock -n '{scratch.data}' true && echo data-free >>'{probe}' || echo data-held >>'{probe}'\n"
+        f"flock -n '{scratch.dest}' true && echo dest-free >>'{probe}' || echo dest-held >>'{probe}'\n"
+    )
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    assert probe.read_text().split() == ["data-free", "dest-held"]
+
+
 @pytest.mark.parametrize("value", [
     "s3://test-bucket/nightly",            # no trailing /
     "s3://test-bucket",                    # no / at all

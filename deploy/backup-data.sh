@@ -31,9 +31,10 @@
 #      the new one are neither deleted nor counted (amendment 19 B). A pruning error is reported and
 #      changes neither the exit code nor backup_status.json. A failed run prunes nothing;
 #   7. only when S3 is set: uploads that one new archive (ciphertext only) with
-#      `aws s3 cp` to <S3><archive name>, within 900 seconds. aws is found on PATH, else at
-#      /snap/bin/aws or /usr/local/bin/aws (that list can be replaced, for tests only, by
-#      $CRACKED_OURA_BACKUP_AWS_FALLBACKS). If the copy fails the local archive is kept and the run exits 3.
+#      `aws s3 cp` to <S3><archive name>, within 900 seconds. aws is the first of: the one on PATH,
+#      ~/.local/bin/aws, /usr/local/bin/aws (the last two can be replaced, for tests only, by
+#      $CRACKED_OURA_BACKUP_AWS_FALLBACKS) that is not a snap: a snap cannot start under the timer's
+#      NoNewPrivileges. If the copy fails the local archive is kept and the run exits 3.
 #      Expiry belongs to a lifecycle rule on the bucket, not to this script.
 # Exit codes: 0 backup written (and copied to S3 when set); 1 error, no archive written; 2 refused
 # before anything was written (or bad usage); 3 the archive was written and kept locally, but the S3
@@ -565,23 +566,46 @@ prune_archives || warn "pruning old archives failed; the backup itself succeeded
 
 # --- 7. Off-machine copy ---------------------------------------------------------------------------
 # Only the new archive, which is ciphertext. A failure keeps it here, deletes nothing and exits 3.
-# The systemd unit's PATH may lack /snap/bin, hence the fallbacks.
+# The systemd unit's PATH may lack ~/.local/bin, hence the fallbacks.
 if [ -n "$S3" ]; then
-    AWS=$(command -v aws) || AWS=""
-    if [ -z "$AWS" ]; then
-        read -r -a aws_fallbacks <<<"${CRACKED_OURA_BACKUP_AWS_FALLBACKS-/snap/bin/aws /usr/local/bin/aws}"
-        for candidate in "${aws_fallbacks[@]}"; do
-            if [ -x "$candidate" ]; then AWS=$candidate && break; fi
-        done
-    fi
+    # A snap (a link to /usr/bin/snap, or anything under /snap/) cannot start under no_new_privs, which the
+    # backup unit sets. CRACKED_OURA_BACKUP_SNAP_ROOT replaces /snap for tests only.
+    snap_root=${CRACKED_OURA_BACKUP_SNAP_ROOT:-/snap}
+    is_snap() {
+        local real
+        real=$(readlink -f -- "$1") || return 1
+        case $1/ in "$snap_root"/*) return 0 ;; esac
+        case $real in "$snap_root"/* | */snap) return 0 ;; esac
+        return 1
+    }
+    AWS=""
+    snap_aws=""
+    read -r -a aws_candidates <<<"${CRACKED_OURA_BACKUP_AWS_FALLBACKS-$HOME/.local/bin/aws /usr/local/bin/aws}"
+    if on_path=$(command -v aws); then aws_candidates=("$on_path" "${aws_candidates[@]}"); fi
+    for candidate in "${aws_candidates[@]}"; do
+        [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        if is_snap "$candidate"; then
+            snap_aws=${snap_aws:-$candidate}
+        else
+            AWS=$candidate
+            break
+        fi
+    done
     s3_rc=0
-    if [ -z "$AWS" ]; then
-        warn "the aws CLI is not installed (not on PATH, /snap/bin/aws or /usr/local/bin/aws)."
-        s3_rc=127
+    if [ -n "$AWS" ]; then
+        # Another backup of this data directory may start now; one sharing DEST still waits for the DEST
+        # lock, which stays held: a concurrent run's KEEP pruning (KEEP=1) would otherwise delete this
+        # archive while aws reads it. 900 + 30 seconds is less than DEST_LOCK_WAIT_S, so it waits, not fails.
+        exec 9<&-
+        # --foreground: Ctrl-C on a manual run reaches aws. 8<&-: aws and its children never hold the lock.
+        timeout --foreground -k 30 900 "$AWS" s3 cp --only-show-errors -- "$ARCHIVE" "$S3$ARCHIVE_NAME" \
+            </dev/null 8<&- || s3_rc=$?
+    elif [ -n "$snap_aws" ]; then
+        warn "the aws on PATH is a snap ($snap_aws), which cannot run under the backup timer; install the AWS CLI v2 into ~/.local/bin (docs/backup.md)."
+        s3_rc=126
     else
-        # 8<&- 9<&-: aws and anything it starts must not keep the locks.
-        timeout 900 "$AWS" s3 cp --only-show-errors -- "$ARCHIVE" "$S3$ARCHIVE_NAME" </dev/null 8<&- 9<&- ||
-            s3_rc=$?
+        warn "the aws CLI is not installed (not on PATH, ~/.local/bin/aws or /usr/local/bin/aws)."
+        s3_rc=127
     fi
     if ((s3_rc != 0)); then
         printf '%s: error: the archive is kept at %s; the S3 copy failed with exit %s.\n' "$PROG" "$ARCHIVE" "$s3_rc" >&2
