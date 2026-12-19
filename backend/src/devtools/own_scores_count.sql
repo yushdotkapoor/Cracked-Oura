@@ -1,5 +1,6 @@
 -- WP-OS0: record counts and cadence for the own-scores design. SELECT only; reads tag, ring_ms, ring_id,
--- batch_pk, seq, the batch's receive time, ring ids and serials and some sleep_session columns, never a record body.
+-- batch_pk, seq, the batch's receive time, ring ids and serials and some sleep_session columns.
+-- No body is decoded or printed; only clock anchors are decoded (ring_local's dating reads bodies into memory).
 -- Five statements. They print counts, tags, upload days, 10-s interval bins, 0x47 jitter bins and
 -- night places: no value, no record time, no interval over 600 s.
 -- Run it with own_scores_count.py: statement 5 calls ring_local(), which only that script defines (statements
@@ -81,8 +82,9 @@ ORDER BY bins.position;
 
 -- Statement 5: are 0x60 and 0x72 records written inside ring nights? ring_local(id) is the record's local time
 -- (own_scores_count.py; NULL if it cannot be dated). Places: 'in a night' is inside any ring session; 'outside' is
--- dated and inside none; 'undated' is ring_local(id) NULL. nights_with and ring_nights count long_sleep sessions
--- only. All six rows print, zero counts too.
+-- dated and inside none; 'undated' is ring_local(id) NULL. 'outside' also takes in records from before the cutover,
+-- after the ring's end and from nights not yet derived, so in/outside is not the share written during sleep:
+-- nights_with out of ring_nights (long_sleep sessions only) is the number to decide on. All six rows print.
 WITH nights AS (
   SELECT d.id AS ring_id, s.id AS night, s.type, s.bedtime_start, s.bedtime_end
   FROM sleep_session AS s

@@ -354,7 +354,8 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
     first, second = starts[0], starts[1]
     put(0x60, first, first + hour, first + 8 * hour - 1000, second + hour,  # in: both bounds' inner edges
         first - 1000, first + 8 * hour, nap + 60_000, ms(2025, 12, 4, 2))   # out, out, the nap (in), out
-    put(0x72, first + 2 * hour, ms(2025, 12, 3, 15), ms(2025, 12, 4, 16))
+    put(0x72, first + 2 * hour, first + 7 * hour,  # 06:00 local, in; read as UTC it would be outside
+        ms(2025, 12, 3, 15), ms(2025, 12, 4, 16))
     put(0x60, ms(2026, 1, 20))  # its clock puts it weeks after the batch arrived: the server cannot date it
     ring.upload(records, received_ms=ms(2025, 12, 5, 15))
     ring.run()
@@ -367,7 +368,7 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
         "0x60\tin a night\t5\t2\t3",
         "0x60\toutside\t3\t2\t3",
         "0x60\tundated\t1\t2\t3",
-        "0x72\tin a night\t1\t1\t3",
+        "0x72\tin a night\t2\t1\t3",
         "0x72\toutside\t2\t1\t3",
         "0x72\tundated\t0\t1\t3",
         "",

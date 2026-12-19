@@ -12,10 +12,12 @@ On any error only the exception's class name is printed, and the exit code is 1.
 
 Table 5 takes its windows from the stored ring sleep sessions (sleep_session, ring-motion-1: bedtime_start
 <= t < bedtime_end, local time). Its places: "in a night" is inside any such session, naps included; "outside"
-is dated and inside none; "undated" is a record the server cannot date, so nothing is known about its night.
+is dated and inside none, which also takes in records from before the cutover, after the ring's end and from
+nights not yet derived, so in/outside is not the share written during sleep: nights_with out of ring_nights is
+the number to decide on. "undated" is a record the server cannot date, so nothing is known about its night.
 nights_with and ring_nights count long_sleep sessions only, as statement 3 does. A record has no wall time of
-its own, so it is dated as the decode pipeline dates it (from the ring's clock anchors; no 0x60 or 0x72 body is
-read into the dating).
+its own, so it is dated as the decode pipeline dates it, from the ring's clock anchors. The pipeline reads record
+bodies into memory to find them; no body is decoded or printed, only clock anchors are decoded.
 """
 
 from __future__ import annotations
