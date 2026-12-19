@@ -36,7 +36,14 @@ struct ScoreRing: View {
     private var fraction: Double { ThemeValues.fraction(value) }
     /// No wider than a phone's column at the largest text sizes.
     private var side: CGFloat { min(diameter, size == .large ? 260 : 140) }
-    private var line: CGFloat { side * (size == .large ? 14 / 184 : 9 / 96) }
+    private var line: CGFloat {
+        let ratio: CGFloat = size == .large ? 14.0 / 184 : 9.0 / 96
+        return side * ratio
+    }
+    private var digits: CGFloat {
+        let ratio: CGFloat = size == .large ? 56.0 / 184 : 30.0 / 96
+        return side * ratio
+    }
 
     var body: some View {
         let colors = Theme.Palette.score(score)
@@ -54,13 +61,14 @@ struct ScoreRing: View {
                 Circle().stroke(Color.white.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [3, 4])).padding(-(line / 2 + 4))
             }
             Text(verbatim: value == nil ? "–" : display)
-                .font(Theme.Typeface.score(size: side * (size == .large ? 56 / 184 : 30 / 96)))
+                .font(Theme.Typeface.score(size: digits))
                 .foregroundStyle(value == nil ? Theme.Palette.textFaint : Theme.Palette.text)
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
                 .padding(line)
         }
-        .padding(own ? line / 2 + 4 : 0)
+        // The strokes are centred on their circles: inset by half a line (and the dash's gap) so all fits the frame.
+        .padding(own ? line / 2 + 4 : line / 2)
         .frame(width: side, height: side)
         .onAppear { show() }
         .onChange(of: fraction) { show() }
@@ -74,7 +82,6 @@ struct ScoreRing: View {
             drawn = fraction
             return
         }
-        drawn = 0
         withAnimation(.easeOut(duration: 0.42)) { drawn = fraction }
     }
 }
@@ -110,7 +117,7 @@ struct ContributorRow: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: label))
-        .accessibilityValue(Text(verbatim: value == nil ? display : ThemeValues.spoken(value)))
+        .accessibilityValue(Text(verbatim: ThemeValues.spoken(value)))
     }
 }
 
