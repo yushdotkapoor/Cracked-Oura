@@ -401,6 +401,9 @@ struct MetricFace: Equatable {
     let days: MetricDays
     /// A score's family: the hero is its ring, and only a score has contributors. Nil: the hero is the number.
     let score: ThemeValues.Score?
+    /// Our own score ("own.sleep_score"): its ring is marked as ours and `about` says it is not Oura's.
+    let own: Bool
+    let about: String?
     let value: Double?
     /// "A little above usual" for the chip; nil when nothing is known.
     let phrase: String?
@@ -429,6 +432,8 @@ struct MetricFace: Equatable {
         }
         let score = Self.score(page.id.text)
         self.score = score
+        own = page.id.text.hasPrefix("own.")
+        about = own ? page.description : nil
         // Stable: equal values keep the server's order.
         func weight(_ c: MetricPage.Contributor) -> Double { c.value.flatMap { $0.isFinite ? $0 : nil } ?? .infinity }
         contributors = score == nil ? [] : page.contributors.enumerated().sorted { a, b in
@@ -458,10 +463,12 @@ struct MetricFace: Equatable {
 
     static func path(_ route: MetricRoute, days: MetricDays) -> DashboardPath { .metric(route.id, end: route.end, days: days) }
 
-    /// "sleep.score" is the sleep family's; any other id is not a score.
+    /// "sleep.score" and our own "own.sleep_score" are the sleep family's; any other id is not a score.
     static func score(_ id: String) -> ThemeValues.Score? {
         let parts = id.split(separator: ".")
-        guard parts.count == 2, parts[1] == "score" else { return nil }
+        guard parts.count == 2 else { return nil }
+        if parts[0] == "own", parts[1].hasSuffix("_score") { return ThemeValues.Score(rawValue: String(parts[1].dropLast(6))) }
+        guard parts[1] == "score" else { return nil }
         return ThemeValues.Score(rawValue: String(parts[0]))
     }
 
@@ -592,10 +599,8 @@ extension Alerts.Alert {
 }
 
 extension Verdict.Score {
-    /// Our own score has none: the server's metric screen shows only the shared catalogue, and refuses an own id.
-    func link(_ day: DashboardDay) -> DashboardLink? {
-        source == "own" ? nil : id.flatMap { MetricRoute($0, end: day) }.map { .metric($0) }
-    }
+    /// Our own score's too: the server shows its metric screen while the owner shows the score (N9).
+    func link(_ day: DashboardDay) -> DashboardLink? { id.flatMap { MetricRoute($0, end: day) }.map { .metric($0) } }
 }
 
 extension Week {

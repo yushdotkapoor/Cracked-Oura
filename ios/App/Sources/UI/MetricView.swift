@@ -89,7 +89,7 @@ private struct MetricHero: View {
         GlowCard(tone: metric.signal.color, hero: true) {
             VStack(spacing: Theme.Space.s) {
                 if let score = metric.score {
-                    ScoreRing(value: metric.value, display: metric.display, score: score, label: metric.title)
+                    ScoreRing(value: metric.value, display: metric.display, score: score, label: metric.title, own: metric.own)
                 } else {
                     Text(verbatim: metric.display)
                         .font(Theme.Typeface.valueLarge)
@@ -100,6 +100,7 @@ private struct MetricHero: View {
                 if let phrase = metric.phrase { DeltaChip(text: phrase, vs: metric.vs, tone: ThemeValues.Tone(good: metric.good)) }
                 InsightLine(text: metric.sentence)
                 if let usual = metric.usual { Text(verbatim: usual).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
+                if let about = metric.about { Text(verbatim: about).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
             }
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)

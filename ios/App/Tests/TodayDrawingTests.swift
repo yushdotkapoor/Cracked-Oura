@@ -91,12 +91,13 @@ final class TodayDrawingTests: XCTestCase {
         XCTAssertEqual(oura.shownScores.map(\.label), ["Sleep", "Readiness", "Activity"])
         XCTAssertEqual(oura.shownScores.map(\.caption), oura.shownScores.map(\.vsUsual.phrase))
         XCTAssertTrue(try verdict("ring_only").shownScores.isEmpty, "switch off: a ring day has only the sentence")
-        // The server's metric screen refuses an own id (app_routes.py, SHARED): an own ring opens nothing, Oura's do.
+        // An own ring opens its own metric screen (N9: the server serves a shown own id), as Oura's do.
         let day = try XCTUnwrap(DashboardDay("2026-12-10"))
         for name in ["own_ring_only", "own_calibrating", "own_mixed"] {
             for score in try verdict(name).scores where score.id?.hasPrefix("own.") == true {
                 XCTAssertEqual(score.source, "own", "\(name): \(score.label)")
-                XCTAssertNil(score.link(day), "\(name): \(score.label)")
+                XCTAssertEqual(score.link(day), MetricRoute(try XCTUnwrap(score.id), end: day).map { .metric($0) }, "\(name): \(score.label)")
+                XCTAssertNotNil(score.link(day), "\(name): \(score.label)")
             }
         }
         XCTAssertTrue(try verdict("own_mixed").scores.contains { $0.source == "own" }, "the fixture has an own score")
