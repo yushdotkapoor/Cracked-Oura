@@ -14,7 +14,7 @@ private key.
 ## Restore onto the server (after losing its disk)
 
 ```sh
-systemctl --user stop cracked-oura
+systemctl stop cracked-oura        # the user unit (setup.md 1.4): systemctl --user stop cracked-oura
 DATA=${CRACKED_OURA_DATA_DIR:-$HOME/.local/share/CrackedOura}
 [ -e "$DATA" ] && mv "$DATA" "$DATA.old-$(date +%Y%m%d)"      # keep whatever is left
 mkdir -m 700 "$DATA"
@@ -100,7 +100,7 @@ set-password`, which signs out every session as well. Otherwise:
 
 ```sh
 backend/venv/bin/python -m backend.src.cli revoke-sessions
-systemctl --user start cracked-oura
+systemctl start cracked-oura       # the user unit: systemctl --user start cracked-oura
 ```
 
 Write `backup.conf` again ([backup.md](backup.md) step 4, or `deploy/backup-setup.sh` (new), setup.md

@@ -27,7 +27,8 @@
 # connection back to its own public address fails it even when phones get through.
 #
 # Overrides. The defaults are the real server's; the tests point them at scratch copies:
-#   CRACKED_OURA_UNIT       the systemd user unit (default cracked-oura; its timer is <unit>-backup.timer)
+#   CRACKED_OURA_UNIT       the systemd unit (default cracked-oura; the system unit when the system manager has it,
+#                           else the user unit; its timer is the user unit <unit>-backup.timer)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura)
 #   CRACKED_OURA_PKI_DIR    oura-access.sh's directory (default <data dir>/pki)
 #   CRACKED_OURA_NGINX_ETC  where nginx's sites-available/ and sites-enabled/ are (default /etc/nginx)
@@ -78,14 +79,27 @@ cli() { (cd -- "$REPO" && PYTHONDONTWRITEBYTECODE=1 TZ=UTC "$PY" -m backend.src.
 
 # --- The service --------------------------------------------------------------------------------------------
 
-unit_install="mkdir -p ~/.config/systemd/user && sed \"s|@REPO@|\$PWD|g\" deploy/systemd/cracked-oura.service > ~/.config/systemd/user/$UNIT.service && systemctl --user daemon-reload && systemctl --user enable --now $UNIT"
-load=$(systemctl --user show -p LoadState --value "$UNIT" 2>/dev/null) || load=""
-if [ "$load" != loaded ]; then
-    todo service "the user unit $UNIT is not installed" "$(in_repo "$unit_install")"
-elif systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
-    done_ service "$UNIT is active"
+# The system unit (deploy/systemd/system-unit.sh) when the system manager has it, else the user unit.
+# A probe that fails decides nothing (no guess at --user).
+SCOPE=--user
+if ! sysload=$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null) || [ -z "$sysload" ]; then
+    SCOPE=""
+elif [ "$sysload" = loaded ]; then
+    SCOPE=--system
+fi
+START="systemctl $SCOPE start $UNIT"
+[ -n "$SCOPE" ] || START="the service line above"
+load=""
+[ -z "$SCOPE" ] || load=$(systemctl "$SCOPE" show -p LoadState --value "$UNIT" 2>/dev/null) || load=""
+if [ -z "$SCOPE" ]; then
+    todo service "can't tell which unit runs it: systemctl --system show failed" \
+        "systemctl --system show -p LoadState --value $UNIT   # then send what it prints"
+elif [ "$load" != loaded ]; then
+    todo service "$UNIT is not installed" "$(in_repo "sudo deploy/systemd/system-unit.sh install")"
+elif systemctl "$SCOPE" is-active --quiet "$UNIT" 2>/dev/null; then
+    done_ service "$UNIT is active ($([ "$SCOPE" = --system ] && echo "sandboxed system unit" || echo "user unit"))"
 else
-    todo service "$UNIT is $(systemctl --user is-active "$UNIT" 2>/dev/null || true)" "systemctl --user start $UNIT"
+    todo service "$UNIT is $(systemctl "$SCOPE" is-active "$UNIT" 2>/dev/null || true)" "$START"
 fi
 
 # --- The owner password -------------------------------------------------------------------------------------
@@ -93,7 +107,7 @@ fi
 # Why the backend CLI cannot run without changing something ("" when it can), and what to do about it.
 cli_blocked="" cli_next=""
 if [ ! -d "$DATA_DIR" ]; then
-    cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="systemctl --user start $UNIT"
+    cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="$START"
 elif [ ! -x "$PY" ]; then
     cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see docs/setup.md, step 1.2"
 elif [ "$(stat -L -c %a -- "$DATA_DIR")" != 700 ]; then
@@ -314,8 +328,8 @@ elif [ "$role" != live ]; then
     todo ring "no ring status without the role live" "the role line above"
     todo "last upload" "no ring status without the role live" "the role line above"
 elif [ -n "$ring_missing" ]; then
-    todo ring "the data directory has no${ring_missing} yet (the service writes them)" "systemctl --user start $UNIT"
-    todo "last upload" "no ring status" "systemctl --user start $UNIT"
+    todo ring "the data directory has no${ring_missing} yet (the service writes them)" "$START"
+    todo "last upload" "no ring status" "$START"
 elif [ "$(stat -L -c %a -- "$DATA_DIR/oura_database.db")" != 600 ]; then
     todo ring "can't check: the database is not private, and the CLI would change that" "chmod 600 $(q "$DATA_DIR/oura_database.db")"
     todo "last upload" "no ring status" "chmod 600 $(q "$DATA_DIR/oura_database.db")"

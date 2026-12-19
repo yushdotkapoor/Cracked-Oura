@@ -53,7 +53,8 @@
 #      next run refuses until the marker is removed, which is done only when asked.
 #
 # Overrides. The defaults are the real server's; the tests point them at a scratch checkout:
-#   CRACKED_OURA_UNIT       the systemd user unit (default cracked-oura)
+#   CRACKED_OURA_UNIT       the systemd unit (default cracked-oura): the system unit when the system manager has it
+#                           loaded (deploy/systemd/system-unit.sh installs it), else the user unit
 #   CRACKED_OURA_PORT       the port /api/health is asked on (default 27419)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura); backup-data.sh reads it too
 #   UPDATE_HEALTH_WAIT_S    how many seconds to wait for /api/health after a restart (default 60)
@@ -107,7 +108,16 @@ main() {
         } >&2
         exit 2
     fi
-    workdir=$(systemctl --user show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
+    # The system unit (deploy/systemd/system-unit.sh) when it is installed, else the user unit: every systemctl and
+    # journalctl call below names this scope.
+    # A probe that fails decides nothing: guessing --user could restart a unit that is not the one serving.
+    local load
+    load=$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null) && [ -n "$load" ] ||
+        refuse "systemctl --system show -p LoadState $UNIT failed, so it is not known whether $UNIT is the system" \
+            "unit or the user unit; nothing was changed or restarted. Send this output and ask."
+    SCOPE=--user
+    [ "$load" != loaded ] || SCOPE=--system
+    workdir=$(systemctl "$SCOPE" show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
     [ -n "$workdir" ] && [ "$(realpath -m -- "$workdir")" = "$REPO" ] ||
         refuse "$UNIT does not run from this checkout ($REPO): its WorkingDirectory is '$workdir'. Run the" \
             "update.sh of the checkout the service runs from."
@@ -201,10 +211,10 @@ main() {
         fail "the checkout moved during the update; nothing was restarted; run deploy/update.sh again."
     if ! check_service; then
         # The failing service may still be migrating: stopped first, its schema version is final.
-        if run "stopping $UNIT before the schema version is read" systemctl --user stop "$UNIT"; then
-            SERVICE="is stopped (systemctl --user stop $UNIT)"
+        if run "stopping $UNIT before the schema version is read" systemctl "$SCOPE" stop "$UNIT"; then
+            SERVICE="is stopped (systemctl $SCOPE stop $UNIT)"
         else
-            SERVICE="could not be stopped (systemctl --user stop $UNIT failed)"
+            SERVICE="could not be stopped (systemctl $SCOPE stop $UNIT failed)"
         fi
         go_back "$WHY"
     fi
@@ -261,7 +271,7 @@ venv_by_uv() { grep -qE '^[[:space:]]*uv[[:space:]]*=' "$REPO/backend/venv/pyven
 started_on() {
     local started out
     # @<seconds since 1970>: no time zone for git to read (systemd >= 248).
-    started=$(systemctl --user show --timestamp=unix -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
+    started=$(systemctl "$SCOPE" show --timestamp=unix -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
     [[ $started =~ ^@[0-9]+$ ]] || return 1
     out=$(LC_ALL=C git -C "$REPO" rev-parse --verify "HEAD@{$started}" 2>&1) || return 1
     printf '\n=== HEAD@{%s}: %s\n' "$started" "$out" >>"$LOG"
@@ -344,7 +354,7 @@ disarm() {
 journal_errors() {
     local lines since=$1
     shift
-    lines=$("$@" journalctl --user -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || return 1
+    lines=$("$@" journalctl "$SCOPE" -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || return 1
     printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5 || true
 }
 
@@ -352,8 +362,8 @@ journal_errors() {
 check_service() {
     local since deadline found lines
     arm
-    run "restarting $UNIT" systemctl --user restart "$UNIT" || {
-        WHY="systemctl --user restart $UNIT failed"
+    run "restarting $UNIT" systemctl "$SCOPE" restart "$UNIT" || {
+        WHY="systemctl $SCOPE restart $UNIT failed"
         return 1
     }
     # Taken when the restart has returned, so the old process's last lines (its shutdown) are not scanned.
@@ -369,17 +379,17 @@ check_service() {
             [ -z "$found" ] || WHY+="; its journal since the restart has these lines:"$'\n'"$found"
             # Not printed itself: lines outside the filter can hold the setup code.
             WHY+=$'\n'"This shows the service's whole log since then (it can hold the setup code: do not post it):"
-            WHY+=$'\n'"    journalctl --user -u $UNIT --since \"@$since\" --no-pager"
+            WHY+=$'\n'"    journalctl $SCOPE -u $UNIT --since \"@$since\" --no-pager"
             return 1
         fi
         sleep 0.5
     done
-    systemctl --user is-active --quiet "$UNIT" || {
+    systemctl "$SCOPE" is-active --quiet "$UNIT" || {
         WHY="$UNIT is not active after the restart"
         return 1
     }
     found=$(journal_errors "$since") || {
-        WHY="its journal could not be read (journalctl --user -u $UNIT)"
+        WHY="its journal could not be read (journalctl $SCOPE -u $UNIT)"
         return 1
     }
     if [ -n "$found" ]; then
@@ -542,8 +552,8 @@ stop_after_migration() {
         "$PROG" "$(short "$OLD")" "$SERVICE" "$(short "$NEW")" >&2
     printf '%s: the backup this run took before its restart: %s\n' "$PROG" "${BACKUP_FILE:-none}" >&2
     printf '%s: Do nothing else: send this output and ask.\n' "$PROG" >&2
-    printf '%s: going back, only when asked, in this order: stop the service (systemctl --user stop %s); check out %s and rebuild it (docs/setup.md section 7.1, by hand); %s; start the service (systemctl --user start %s). Restoring first would start the NEW code on the restored database.\n' \
-        "$PROG" "$UNIT" "$(short "$OLD")" "$restore" "$UNIT" >&2
+    printf '%s: going back, only when asked, in this order: stop the service (systemctl %s stop %s); check out %s and rebuild it (docs/setup.md section 7.1, by hand); %s; start the service (systemctl %s start %s). Restoring first would start the NEW code on the restored database.\n' \
+        "$PROG" "$SCOPE" "$UNIT" "$(short "$OLD")" "$restore" "$SCOPE" "$UNIT" >&2
     write_marker "a migration may have run: schema version ${VERSION_BEFORE:-not read} before, now $now (the deployed commit ran on ${recorded:-an unrecorded version}); $why"
     printf '%s: update.sh refuses to run until %s is removed (only when asked).\n' "$PROG" "$MARKER" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2

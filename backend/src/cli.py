@@ -1462,8 +1462,16 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+SYSTEM_UNIT_FILE = Path("/etc/systemd/system/cracked-oura.service")
+
+
 def _unit_file() -> Path:
-    """The systemd user unit the README installs from deploy/systemd/cracked-oura.service."""
+    """
+    The unit the service runs from: the system unit deploy/systemd/system-unit.sh installs when it is there,
+    else the user unit docs/setup.md installs from deploy/systemd/cracked-oura.service.
+    """
+    if SYSTEM_UNIT_FILE.is_file():
+        return SYSTEM_UNIT_FILE
     return Path.home() / ".config" / "systemd" / "user" / "cracked-oura.service"
 
 
@@ -1476,8 +1484,8 @@ def _default_service_url() -> tuple:
     """
     unit, in_unit = _unit_file(), {}
     # shortcut: one unquoted assignment per line, no whitespace around the name, no empty `Environment=`
-    # reset and no drop-ins, as the README's unit has; read `systemctl --user show cracked-oura -p
-    # Environment` instead if the unit ever needs more.
+    # reset and no drop-ins, as both units have; read `systemctl show cracked-oura -p Environment` (with
+    # --user for the user unit) instead if a unit ever needs more.
     try:
         for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("Environment="):
@@ -1968,7 +1976,8 @@ def _add_import_command(commands) -> None:
     upload.add_argument("zip", metavar="path-to-zip", help="the Oura export ZIP")
     upload.add_argument("--url", metavar="URL",
                         help="the service's address (default: CRACKED_OURA_HOST and CRACKED_OURA_PORT from the "
-                             "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
+                             "environment, else from the service's unit file (/etc/systemd/system or "
+                             "~/.config/systemd/user), else "
                              "http://127.0.0.1:8000)")
     upload.add_argument("--password-stdin", action="store_true",
                         help="read the owner password from the first line of stdin instead of prompting")
@@ -1983,7 +1992,8 @@ def _add_import_retry_command(commands) -> None:
     which.add_argument("--newest", action="store_true", help="import the kept copy that may be retried")
     retry.add_argument("--url", metavar="URL",
                        help="the service's address (default: CRACKED_OURA_HOST and CRACKED_OURA_PORT from the "
-                            "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
+                            "environment, else from the service's unit file (/etc/systemd/system or "
+                            "~/.config/systemd/user), else "
                             "http://127.0.0.1:8000)")
     retry.add_argument("--password-stdin", action="store_true",
                        help="read the owner password from the first line of stdin instead of prompting")

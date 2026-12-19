@@ -812,7 +812,7 @@ deploy/update.sh; echo "exit $?"
 ```sh
 cd ~/Oura
 git merge-base --is-ancestor 10c93aa refs/cracked-oura/deployed && echo "the server runs the take-over"
-journalctl --user -u cracked-oura --since "-2 hours" | grep "Migrations"
+journalctl -u cracked-oura --since "-2 hours" | grep "Migrations"   # the user unit: journalctl --user -u ...
 backend/venv/bin/python -m backend.src.cli ring status
 deploy/doctor.sh
 ```
@@ -908,7 +908,7 @@ itself; send it if it is still there an hour later. Screenshot the tab, and cove
 ```sh
 cd ~/Oura
 backend/venv/bin/python -m backend.src.cli ring status
-journalctl --user -u cracked-oura --since "-3 hours" | grep -c "was checked by device"
+journalctl -u cracked-oura --since "-3 hours" | grep -c "was checked by device"   # the user unit: --user
 deploy/backup-data.sh; echo "exit $?"
 ```
 
