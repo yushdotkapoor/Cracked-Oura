@@ -118,24 +118,15 @@ private struct EventBanner: View {
     let event: WeekFace.Event
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            Image(systemName: "calendar").foregroundStyle(Theme.Palette.accent).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
-                Text(verbatim: event.days).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
-                Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let note = event.note {
-                    Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
-                }
+        TintedBanner(tint: Theme.Palette.accent, icon: "calendar") {
+            Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
+            Text(verbatim: event.days).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note = event.note {
+                Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(Theme.Space.card)
-        .background(Theme.Palette.accent.opacity(ThemeValues.Palette.chipOpacity), in: shape)   // the tint, over
-        .background(Theme.Palette.surface, in: shape)                                              // the opaque card
-        .overlay(shape.strokeBorder(Theme.Palette.accent.opacity(0.3), lineWidth: 1))
         .accessibilityElement(children: .combine)
     }
 }

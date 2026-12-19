@@ -310,6 +310,9 @@ final class TodayScreenTests: XCTestCase {
         let old = face(.stale(since: .init(page: page, atMs: 7), reached: false))
         XCTAssertEqual(old.page, page)
         XCTAssertEqual(old.text, "Can't reach your server. This was loaded at at 7.")
+        XCTAssertEqual(old.loadedAt, "at 7", "the stale banner's time")
+        XCTAssertNil(face(.stale(since: nil, reached: false)).loadedAt)
+        XCTAssertNil(face(.loaded(page)).loadedAt)
         // Every state says or offers something, but the page itself.
         for state in [DashboardState.noServer, .noPasscode, .noAccess(device: "x"), .enteringCode(malformed: false), .asking, .locked, .loading,
                       .refused(device: "x"), .needsUpdate, .noData] + DashboardAccessFailure.allCases.map(DashboardState.accessFailed) {
@@ -511,7 +514,18 @@ final class TodayViewSourceTests: XCTestCase {
     func testAScoreTileDrawsItsLabelAndNote() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("label: score.label"))
-        XCTAssertTrue(view.contains("note: score.caption"))
+        XCTAssertTrue(view.contains("if let note = score.note { Text(verbatim: note)"))
+    }
+
+    /// Three rings side by side, each column a third of the card, so 96pt rings fit a 320pt phone; stacked only at the
+    /// accessibility sizes. An own score's ring has its dashed mark.
+    func testTheRingsSitSideBySide() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertTrue(view.contains("if typeSize.isAccessibilitySize { VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity) } "
+            + "else { HStack(alignment: .top, spacing: 0) { rings } }"))
+        XCTAssertFalse(view.contains("ViewThatFits"))
+        XCTAssertTrue(view.contains("size: .small, own: score.source == \"own\")"))
+        XCTAssertTrue(view.contains(".multilineTextAlignment(.center) .frame(maxWidth: .infinity)"), "each column a third")
     }
 
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
@@ -543,6 +557,6 @@ final class TodayViewSourceTests: XCTestCase {
                          ".accessibilityChartDescriptor("] {
             XCTAssertTrue(view.contains(expected), expected)
         }
-        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 3, "the stage bar and the chart")
+        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 2, "the stage bar; the spark is SignalSpark's")
     }
 }

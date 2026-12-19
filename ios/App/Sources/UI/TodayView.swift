@@ -1,4 +1,4 @@
-// The Today tab's views: the sync strip, the lock and access states, and the server's sections as cards. They hold
+// The Today tab's views: the sync pill, the lock and access states, and the server's sections as cards. They hold
 // no logic of their own: TodayScreen says when to load and what each state shows, TodayDrawing.swift computes what
 // is drawn. Compiled only with Apple's SDK; not built on Linux.
 //
@@ -36,27 +36,30 @@ struct TodayView: View {
     var body: some View {
         let face = screen.face
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                TimelineView(.periodic(from: .now, by: 30)) { _ in
-                    SyncStripView(strip: screen.strip, follow: follow) {
-                        screen.syncNow()
-                        tick += 1
-                    }
+            VStack(alignment: .leading, spacing: Theme.Space.gap) {
+                if face.showsDays {
+                    DayHeader(title: screen.dayTitle, day: screen.dashboard.day, dashboard: screen.dashboard, offersLatest: screen.offersLatest)
                 }
-                .id(tick)   // a refresh or a tap reads the strip again
-                if face.showsDays { DayHeader(title: screen.dayTitle, day: screen.dashboard.day, dashboard: screen.dashboard) }
-                StateCard(face: face, dashboard: screen.dashboard, perform: perform)
+                if let loadedAt = face.loadedAt, face.page != nil {
+                    StaleBanner(loadedAt: loadedAt, spoken: face.text) { perform(.reload) }
+                } else if face.isBusy && face.showsDays {
+                    TodaySkeleton()
+                } else {
+                    StateCard(face: face, dashboard: screen.dashboard, perform: perform)
+                }
                 if let page = face.page {
                     PageView(page: page, go: go)
                         .privacySensitive()
                         .opacity(scenePhase == .active ? 1 : 0)   // a chart is not redacted
+                        .opacity(face.loadedAt == nil ? 1 : 0.6)   // an old page, under its banner
                 }
             }
-            .padding()
+            .padding(Theme.Space.page)
             .frame(maxWidth: .infinity, alignment: .leading)
             .redacted(reason: scenePhase == .active ? [] : .privacy)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Theme.Palette.background.ignoresSafeArea())
+        .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
         .refreshable {
             await screen.reload()
             tick += 1
@@ -68,12 +71,16 @@ struct TodayView: View {
         .onAppear { screen.appeared() }
         .onDisappear { screen.disappeared() }
         .navigationTitle("Today")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            if face.showsDays, screen.offersLatest {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Latest") { Task { await screen.dashboard.latestDay() } }
+            ToolbarItem(placement: .topBarTrailing) {
+                TimelineView(.periodic(from: .now, by: 30)) { _ in
+                    SyncPill(strip: screen.strip, follow: follow) {
+                        screen.syncNow()
+                        tick += 1
+                    }
                 }
+                .id(tick)   // a refresh or a tap reads the strip again
             }
         }
     }
@@ -94,56 +101,102 @@ struct TodayView: View {
 
 // MARK: - Above the page
 
-private struct SyncStripView: View {
+/// The ring's sync as a dot and its time; VoiceOver reads the whole line. A tap follows the strip's kind (to the Ring tab).
+private struct SyncPill: View {
     let strip: SyncStrip
     let follow: (SyncStrip.Kind) -> Void
     let syncNow: () -> Void
 
     var body: some View {
-        HStack {
+        HStack(spacing: Theme.Space.xs) {
+            if strip.showsSyncNow { Button("Sync now", action: syncNow).font(.caption.weight(.semibold)).tint(Theme.Palette.accent) }
             Button { follow(strip.kind) } label: {
-                Label {
-                    Text(verbatim: strip.text).foregroundStyle(.primary)
-                } icon: {
-                    switch strip.kind {
-                    case .ok: Image(systemName: "checkmark.circle").foregroundStyle(.green)
-                    case .attention: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    case .pair: Image(systemName: "circle.circle").foregroundStyle(.secondary)
-                    }
-                }
-                .font(.subheadline)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
+                StatusPill(text: strip.pill, tone: strip.tone).frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(strip.kind == .pair ? "Opens Ring" : "Opens Status")
-            if strip.showsSyncNow { Button("Sync now", action: syncNow).font(.subheadline) }
+            .accessibilityLabel(Text(verbatim: strip.text))
+            .accessibilityHint("Opens Ring")
         }
     }
 }
 
+/// The day under the large title, with the arrows to the days around it and, off the latest day, a way back to it.
 private struct DayHeader: View {
     let title: String
     let day: SelectedDay
     let dashboard: DashboardModel
+    let offersLatest: Bool
 
     var body: some View {
-        HStack {
-            arrow("chevron.left", "Previous day", enabled: day.previous != nil) { await dashboard.previousDay() }
+        HStack(spacing: 0) {
             Text(verbatim: title)
-                .font(.headline)
-                .frame(maxWidth: .infinity)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.Palette.textMuted)
                 .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: Theme.Space.xs)
+            if offersLatest {
+                Button { Task { await dashboard.latestDay() } } label: { StatusPill(text: "Latest", tone: .neutral) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: "Latest day"))
+            }
+            arrow("chevron.left", "Previous day", enabled: day.previous != nil) { await dashboard.previousDay() }
             arrow("chevron.right", "Next day", enabled: day.next != nil) { await dashboard.nextDay() }
         }
     }
 
     private func arrow(_ symbol: String, _ name: String, enabled: Bool, move: @escaping @Sendable () async -> Void) -> some View {
         Button { Task { await move() } } label: {
-            Image(systemName: symbol).frame(width: 44, height: 44).contentShape(Rectangle())
+            Image(systemName: symbol).font(.subheadline.weight(.semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
         }
+        .tint(Theme.Palette.accent)
         .disabled(!enabled)
         .accessibilityLabel(Text(verbatim: name))
+    }
+}
+
+/// An old page is under it: when it was loaded, and Retry.
+private struct StaleBanner: View {
+    let loadedAt: String
+    let spoken: String?
+    let retry: () -> Void
+
+    var body: some View {
+        TintedBanner(tint: Theme.Palette.warn, icon: "exclamationmark.triangle.fill") {
+            HStack(spacing: Theme.Space.s) {
+                Text(verbatim: "Not updated — loaded at " + loadedAt)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(Text(verbatim: spoken ?? "Not updated — loaded at " + loadedAt))
+                Button("Retry", action: retry).font(.subheadline.weight(.semibold)).tint(Theme.Palette.warn)
+            }
+        }
+    }
+}
+
+/// Three rings and two cards while the day loads; VoiceOver hears "Loading" once.
+private struct TodaySkeleton: View {
+    @ScaledMetric(relativeTo: .title) private var diameter: CGFloat = 96
+
+    var body: some View {
+        let ring = min(diameter, 140)
+        VStack(alignment: .leading, spacing: Theme.Space.gap) {
+            GlowCard(hero: true) {
+                HStack {
+                    ForEach(0 ..< 3, id: \.self) { _ in Skeleton(height: ring, radius: ring / 2).frame(width: ring).frame(maxWidth: .infinity) }
+                }
+                Skeleton(height: 14)
+                Skeleton(height: 14).padding(.trailing, Theme.Space.xxl * 2)
+            }
+            ForEach(0 ..< 2, id: \.self) { _ in
+                GlowCard {
+                    Skeleton(height: 12).frame(width: 120)
+                    Skeleton(height: 56)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "Loading"))
     }
 }
 
@@ -154,19 +207,52 @@ struct StateCard: View {
     let perform: (TodayFace.Tap) -> Void
 
     var body: some View {
-        if face.text != nil || face.button != nil || face.isBusy || face.takesCode {
-            Card {
-                if face.isLocked {
-                    Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.secondary).accessibilityLabel(Text(verbatim: "Locked"))
+        if face.isLocked {
+            LockedCard(face: face, perform: perform)
+        } else if face.text != nil || face.button != nil || face.isBusy || face.takesCode {
+            GlowCard {
+                if let text = face.text {
+                    Text(verbatim: text).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.text).fixedSize(horizontal: false, vertical: true)
                 }
-                if let text = face.text { Text(verbatim: text).fixedSize(horizontal: false, vertical: true) }
                 if face.takesCode { CodeEntry(dashboard: dashboard) }
-                if face.isBusy { ProgressView().frame(maxWidth: .infinity) }
+                if face.isBusy { ProgressView().tint(Theme.Palette.accent).frame(maxWidth: .infinity) }
                 if let button = face.button {
-                    Button { perform(button.tap) } label: { Text(verbatim: button.title) }.buttonStyle(.borderedProminent)
+                    Button { perform(button.tap) } label: { Text(verbatim: button.title) }.buttonStyle(.borderedProminent).tint(Theme.Palette.accent)
                 }
             }
         }
+    }
+}
+
+/// The lock in an accent circle, one sentence and the unlock button, down the middle of the page.
+private struct LockedCard: View {
+    let face: TodayFace
+    let perform: (TodayFace.Tap) -> Void
+    @ScaledMetric(relativeTo: .title) private var circle: CGFloat = 72
+
+    var body: some View {
+        VStack(spacing: Theme.Space.m) {
+            Image(systemName: "lock.fill")
+                .font(.title)
+                .foregroundStyle(Theme.Palette.accent)
+                .frame(width: circle, height: circle)
+                .background(Theme.Palette.accent.opacity(ThemeValues.Palette.chipOpacity), in: Circle())
+                .accessibilityLabel(Text(verbatim: "Locked"))
+            Text(verbatim: face.text ?? "Your health data is locked.")
+                .font(Theme.Typeface.insight)
+                .foregroundStyle(Theme.Palette.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let button = face.button {
+                Button { perform(button.tap) } label: { Text(verbatim: button.title).frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(Theme.Palette.accent)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        // shortcut: a fixed inset, not the page's true middle; measure the page on the Mac if it looks off.
+        .padding(.vertical, Theme.Space.xxl * 3)
     }
 }
 
@@ -201,50 +287,53 @@ private struct CodeEntry: View {
 
 // MARK: - The page
 
-struct Card<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-    }
-}
-
-struct CardTitle: View {
-    let title: String
-    init(_ title: String) { self.title = title }
-    var body: some View {
-        Text(verbatim: title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
-    }
-}
-
 private struct PageView: View {
     let page: TodayPage
     let go: (DashboardLink) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            ForEach(Array(page.sections.enumerated()), id: \.offset) { _, section in
+        VStack(alignment: .leading, spacing: Theme.Space.gap) {
+            ForEach(Array(page.ordered.enumerated()), id: \.offset) { _, section in
                 switch section.drawn {
-                case .verdict(let verdict)?: VerdictCard(verdict: verdict)
+                case .verdict(let verdict)?: VerdictCard(verdict: verdict, day: page.day, go: go)
                 case .night(let night)?:
+                    SectionHeader(title: "Last night") {
+                        Button { go(.night(page.day)) } label: { DetailsLabel() }.accessibilityHidden(true)   // the card opens it too
+                    }
+                    .padding(.top, Theme.Space.xs)
                     Button { go(.night(page.day)) } label: { NightCard(night: night) }.buttonStyle(.plain).accessibilityHint("Opens Sleep")
-                case .tiles(let tiles)?: TileGrid(tiles: tiles.items, day: page.day, go: go)
-                case .alerts(let alerts)?: AlertsCard(alerts: alerts, day: page.day, go: go)
+                case .tiles(let tiles)?:
+                    SectionHeader("Key metrics").padding(.top, Theme.Space.xs)
+                    TileGrid(tiles: tiles.items, day: page.day, go: go)
+                case .alerts(let alerts)?: AlertsView(alerts: alerts, day: page.day, go: go)
                 case .week(let week)?:
+                    SectionHeader("This week").padding(.top, Theme.Space.xs)
                     if let link = week.link {
                         Button { go(link) } label: { WeekCard(week: week) }.buttonStyle(.plain).accessibilityHint("Opens Trends")
                     } else {
                         WeekCard(week: week)
                     }
-                case .tags(let tags)?: TagsCard(tags: tags)
-                case .workouts(let workouts)?: WorkoutsCard(workouts: workouts.items)
-                case nil: if !section.fallback.isEmpty { Card { Text(verbatim: section.fallback) } }
+                case .tags(let tags)?: ExtrasCard(tags: tags, workouts: page.workouts?.items ?? [])
+                case .workouts(let workouts)?: if !page.hasTags { ExtrasCard(tags: nil, workouts: workouts.items) }
+                case nil:
+                    if !section.fallback.isEmpty {
+                        GlowCard { Text(verbatim: section.fallback).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.text) }
+                    }
                 }
             }
-            if let freshness = page.freshness { Text(verbatim: freshness.text).font(.footnote).foregroundStyle(.secondary) }
+            if let freshness = page.freshness {
+                Text(verbatim: freshness.text).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint).padding(.top, Theme.Space.xs)
+            }
+        }
+    }
+}
+
+/// "Details" and a chevron, in a section header's trailing place.
+private struct DetailsLabel: View {
+    var body: some View {
+        HStack(spacing: 2) {
+            Text(verbatim: "Details")
+            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
         }
     }
 }
@@ -260,7 +349,8 @@ private struct Columns<Content: View>: View {
     }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: min(width, 240)), spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 12) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: min(width, 240)), spacing: Theme.Space.s, alignment: .topLeading)], alignment: .leading,
+                  spacing: Theme.Space.s) {
             content
         }
     }
@@ -274,41 +364,111 @@ private struct Figure: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: display).font(.title3.weight(.semibold))
-            if let note { Text(verbatim: note).font(.caption).foregroundStyle(.secondary) }
+            Text(verbatim: label).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            Text(verbatim: display).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.Palette.text)
+            if let note { Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
         }
         .accessibilityElement(children: .combine)
     }
 }
 
+// MARK: - The verdict
+
+/// The three scores as equal rings, each with its change against the usual; the server's sentence and resilience under them.
 private struct VerdictCard: View {
     let verdict: Verdict
+    let day: DashboardDay
+    let go: (DashboardLink) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        Card {
-            Text(verbatim: verdict.sentence).font(.title3)
+        GlowCard(tone: Theme.Palette.accent, hero: true) {
+            // A day without Oura's scores (and none of ours) has only the sentence.
             if !verdict.shownScores.isEmpty {
-                Columns(minimum: 90) {
-                    ForEach(Array(verdict.shownScores.enumerated()), id: \.offset) { _, score in
-                        Figure(label: score.label, display: score.display, note: score.caption)
-                    }
+                // Side by side, three small rings fit a 320pt phone; at the accessibility sizes they stack.
+                if typeSize.isAccessibilitySize {
+                    VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity)
+                } else {
+                    HStack(alignment: .top, spacing: 0) { rings }
                 }
+                Divider().overlay(Theme.Palette.hairline)
             }
-            if let resilience = verdict.resilience { Text(verbatim: "Resilience: " + resilience.label).font(.subheadline) }
+            InsightLine(text: verdict.sentence)
+            if let resilience = verdict.resilience {
+                HStack(spacing: Theme.Space.xxs) {
+                    Image(systemName: "shield.lefthalf.filled").accessibilityHidden(true)
+                    Text(verbatim: "Resilience · " + resilience.label)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.Palette.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, Theme.Space.xxs)
+                .background(Theme.Palette.accent.opacity(ThemeValues.Palette.chipOpacity), in: Capsule())
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private var rings: some View {
+        ForEach(Array(verdict.scores.enumerated()), id: \.offset) { _, score in
+            if let link = score.link(day) {
+                Button { go(link) } label: { ScoreColumn(score: score) }.buttonStyle(.plain).accessibilityHint("Opens its trend")
+            } else {
+                ScoreColumn(score: score)
+            }
         }
     }
 }
+
+/// A score's ring, its name, its change against the usual as a chip and, for our own score, its note.
+private struct ScoreColumn: View {
+    let score: Verdict.Score
+
+    var body: some View {
+        VStack(spacing: Theme.Space.xs) {
+            ScoreRing(value: score.value, display: score.display, score: score.family, label: score.label, size: .small, own: score.source == "own")
+            Text(verbatim: score.label)
+                .font(Theme.Typeface.label)
+                .foregroundStyle(Theme.Palette.textMuted)
+                .lineLimit(2)
+                .accessibilityHidden(true)   // the ring says it
+            if score.value != nil {
+                DeltaChip(text: score.vsUsual.short, vs: score.vsUsual, tone: ThemeValues.Tone(good: score.good))
+                    .accessibilityLabel(Text(verbatim: score.vsUsual.phrase))
+            }
+            if let note = score.note {
+                Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint).lineLimit(2)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - The night
 
 private struct NightCard: View {
     let night: Night
 
     var body: some View {
-        Card {
-            CardTitle("Last night")
+        GlowCard(tone: Theme.Palette.score(.sleep).from) {
+            if let span = night.span {
+                Text(verbatim: span).font(.headline.monospacedDigit()).foregroundStyle(Theme.Palette.text)
+            }
             StageBarView(bar: StageBar(night.stages))
-            Columns(minimum: 90) {
-                ForEach(Array(night.items.enumerated()), id: \.offset) { _, item in Figure(label: item.label, display: item.display) }
+            let figures = night.figures
+            if !figures.isEmpty {
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    ForEach(Array(figures.prefix(4).enumerated()), id: \.offset) { _, item in
+                        Figure(label: item.label, display: item.display).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if figures.count > 4 {
+                    Columns(minimum: 90) {
+                        ForEach(Array(figures.dropFirst(4).enumerated()), id: \.offset) { _, item in Figure(label: item.label, display: item.display) }
+                    }
+                }
             }
         }
     }
@@ -316,7 +476,7 @@ private struct NightCard: View {
 
 private struct StageBarView: View {
     let bar: StageBar
-    @ScaledMetric private var height: CGFloat = 14
+    @ScaledMetric private var height: CGFloat = 12
 
     var body: some View {
         if !bar.parts.isEmpty {
@@ -327,13 +487,13 @@ private struct StageBarView: View {
                 }
             }
             .frame(height: height)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.stage, style: .continuous))
             .accessibilityHidden(true)   // the legend holds it all
-            Columns(minimum: 130) {
+            Columns(minimum: 110) {
                 ForEach(bar.parts, id: \.stage) { part in
                     HStack(spacing: 6) {
-                        Circle().fill(part.stage.color).frame(width: 10, height: 10)
-                        Text(verbatim: part.stage.rawValue + " " + part.duration).font(.caption)
+                        Circle().fill(part.stage.color).frame(width: 8, height: 8)
+                        Text(verbatim: part.stage.rawValue + " " + part.duration).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
                     }
                     .accessibilityElement(children: .combine)
                 }
@@ -342,6 +502,9 @@ private struct StageBarView: View {
     }
 }
 
+// MARK: - Tiles
+
+/// Two cards a row, one at the largest text sizes.
 private struct TileGrid: View {
     let tiles: [Tiles.Tile]
     let day: DashboardDay
@@ -365,67 +528,18 @@ private struct TileView: View {
 
     var body: some View {
         let line = SparkLine(tile.spark)
-        let card = Card {
-            Text(verbatim: tile.label).font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: tile.display).font(.title3.weight(.semibold))
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: symbol).foregroundStyle(tile.good == true ? Color.green : tile.good == false ? Color.orange : Color.secondary)
-                Text(verbatim: tile.phrase)
-            }
-            .font(.caption)
-            if let usual = tile.usual { Text(verbatim: "Usual " + usual).font(.caption).foregroundStyle(.secondary) }
-            if let note = tile.note { Text(verbatim: note).font(.caption).foregroundStyle(.secondary) }
-            if let line { SparkChart(line: line) }
+        let color = MetricFace.signal(tile.id).color
+        // Without a value there is no direction to show, only the words.
+        let chip = DeltaChip(text: tile.phrase, vs: tile.value == nil ? .unknown : tile.vsUsual, tone: ThemeValues.Tone(good: tile.good))
+        let card = MetricCard(label: tile.label, display: tile.display, signal: color, chip: chip, usual: tile.usual, spoken: tile.spoken) {
+            if let note = tile.note { Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
+            if let line { SignalSpark(line: line, color: color) }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: tile.spoken))
         if let line {
             card.accessibilityChartDescriptor(SparkDescriptor(tile: tile, line: line))
         } else {
             card
         }
-    }
-
-    private var symbol: String {
-        guard tile.value != nil else { return "minus" }
-        switch tile.vsUsual {
-        case .wellAbove, .above: return "arrow.up"
-        case .wellBelow, .below: return "arrow.down"
-        case .within: return "equal"
-        case .unknown: return "minus"
-        }
-    }
-}
-
-/// The last 30 days over the usual range. No axis: the tile holds the day's value and the range in words.
-private struct SparkChart: View {
-    let line: SparkLine
-    @ScaledMetric private var height: CGFloat = 44
-
-    var body: some View {
-        Chart {
-            ForEach(line.band) { day in
-                AreaMark(x: .value("Day", day.id), yStart: .value("Usual from", day.low), yEnd: .value("Usual to", day.high),
-                         series: .value("Band", "usual \(day.run)"))
-                    .foregroundStyle(Color.gray.opacity(0.25))
-            }
-            ForEach(line.points) { day in
-                LineMark(x: .value("Day", day.id), y: .value("Value", day.value), series: .value("Run", "value \(day.run)"))
-                    .foregroundStyle(Color.blue)
-                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                if day.isAlone || day.id == line.lastIndex {
-                    PointMark(x: .value("Day", day.id), y: .value("Value", day.value))
-                        .foregroundStyle(Color.blue)
-                        .symbolSize(day.id == line.lastIndex ? 48 : 16)
-                }
-            }
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .chartLegend(.hidden)
-        .chartXScale(domain: 0 ... line.lastIndex)
-        .chartYScale(domain: line.range)
-        .frame(height: height)
     }
 }
 
@@ -446,22 +560,21 @@ private struct SparkDescriptor: AXChartDescriptorRepresentable {
     }
 }
 
-private struct AlertsCard: View {
+// MARK: - Alerts
+
+/// The day's event as a tinted banner, then what stood out as rows with a chip.
+private struct AlertsView: View {
     let alerts: Alerts
     let day: DashboardDay
     let go: (DashboardLink) -> Void
 
     var body: some View {
-        Card {
-            if let event = alerts.event {
-                Text(verbatim: event.title).font(.headline)
-                Text(verbatim: TodayText.days(event.start, event.end)).font(.caption).foregroundStyle(.secondary)
-                Text(verbatim: event.summary)
-                if let note = event.note { Text(verbatim: note).font(.footnote).foregroundStyle(.secondary) }
-            }
-            if !alerts.items.isEmpty {
-                CardTitle("Stood out")
-                ForEach(Array(alerts.items.enumerated()), id: \.offset) { _, alert in
+        if let event = alerts.event { EventBanner(event: event) }
+        if !alerts.items.isEmpty {
+            SectionHeader("Stood out").padding(.top, Theme.Space.xs)
+            GlowCard {
+                ForEach(Array(alerts.items.enumerated()), id: \.offset) { index, alert in
+                    if index > 0 { Divider().overlay(Theme.Palette.hairline) }
                     if let link = alert.link(day) {
                         Button { go(link) } label: { AlertRow(alert: alert) }.buttonStyle(.plain)
                     } else {
@@ -473,66 +586,95 @@ private struct AlertsCard: View {
     }
 }
 
+/// An event on a surface tinted good or warn.
+private struct EventBanner: View {
+    let event: Alerts.Event
+
+    var body: some View {
+        TintedBanner(tint: event.isGood ? Theme.Palette.good : Theme.Palette.warn, icon: event.isGood ? "sparkles" : "exclamationmark.triangle.fill") {
+            Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
+            Text(verbatim: TodayText.days(event.start, event.end)).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text).fixedSize(horizontal: false, vertical: true)
+            if let note = event.note {
+                Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The metric and its value over the usual and the reasons; a chip with its direction.
 private struct AlertRow: View {
     let alert: Alerts.Alert
 
     var body: some View {
-        Label {
+        let up = alert.direction != "down"
+        HStack(alignment: .center, spacing: Theme.Space.s) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: alert.label + " " + alert.display)
+                Text(verbatim: alert.label + " " + alert.display).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
                 let more = ([alert.usual].compactMap { $0 } + alert.reasons).joined(separator: " · ")
-                if !more.isEmpty { Text(verbatim: more).font(.caption).foregroundStyle(.secondary) }
+                if !more.isEmpty {
+                    Text(verbatim: more).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint).fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } icon: {
-            Image(systemName: alert.direction == "down" ? "arrow.down" : "arrow.up")
-                .foregroundStyle(alert.good == true ? Color.green : alert.good == false ? Color.orange : Color.secondary)
+            DeltaChip(text: up ? "Above usual" : "Below usual", vs: up ? .above : .below, tone: ThemeValues.Tone(good: alert.good))
         }
+        .padding(.vertical, Theme.Space.xxs)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 }
 
+// MARK: - The week, tags and workouts
+
 private struct WeekCard: View {
     let week: Week
 
     var body: some View {
-        Card {
-            CardTitle("This week")
-            Text(verbatim: week.headline).font(.headline)
-            ForEach(Array(week.sentences.enumerated()), id: \.offset) { _, sentence in Text(verbatim: sentence).font(.subheadline) }
+        GlowCard {
+            InsightLine(text: week.headline, icon: "calendar")
+            ForEach(Array(week.sentences.enumerated()), id: \.offset) { _, sentence in
+                Text(verbatim: sentence).font(.subheadline).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
+            }
+            if week.link != nil {
+                HStack(spacing: 2) {
+                    Text(verbatim: "See trends")
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                }
+                .font(Theme.Typeface.caption)
+                .foregroundStyle(Theme.Palette.accent)
+                .accessibilityHidden(true)   // the hint says it
+            }
         }
     }
 }
 
-private struct TagsCard: View {
-    let tags: Tags
+/// The tags and the workouts of the day, in one compact card.
+private struct ExtrasCard: View {
+    let tags: Tags?
+    let workouts: [Workouts.Workout]
 
     var body: some View {
-        Card {
-            CardTitle("Tags")
-            rows("Last evening", tags.nightTags)
-            rows("This day", tags.tags)
+        SectionHeader([tags.map { _ in "Tags" }, workouts.isEmpty ? nil : "Workouts"].compactMap { $0 }.joined(separator: " · "))
+            .padding(.top, Theme.Space.xs)
+        GlowCard {
+            if let tags {
+                rows("Last evening", tags.nightTags)
+                rows("This day", tags.tags)
+            }
+            ForEach(Array(workouts.enumerated()), id: \.offset) { _, workout in
+                Figure(label: workout.time, display: workout.label, note: workout.display)
+            }
         }
     }
 
     @ViewBuilder
     private func rows(_ title: String, _ tags: [Tags.Tag]) -> some View {
         if !tags.isEmpty {
-            Text(verbatim: title).font(.caption).foregroundStyle(.secondary)
-            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in Text(verbatim: tag.label + " · " + tag.time) }
-        }
-    }
-}
-
-private struct WorkoutsCard: View {
-    let workouts: [Workouts.Workout]
-
-    var body: some View {
-        Card {
-            CardTitle("Workouts")
-            ForEach(Array(workouts.enumerated()), id: \.offset) { _, workout in
-                Figure(label: workout.time, display: workout.label, note: workout.display)
+            Text(verbatim: title).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                Text(verbatim: tag.label + " · " + tag.time).font(.subheadline).foregroundStyle(Theme.Palette.text)
             }
         }
     }

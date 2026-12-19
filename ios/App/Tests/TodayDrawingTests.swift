@@ -91,6 +91,19 @@ final class TodayDrawingTests: XCTestCase {
         XCTAssertEqual(oura.shownScores.map(\.label), ["Sleep", "Readiness", "Activity"])
         XCTAssertEqual(oura.shownScores.map(\.caption), oura.shownScores.map(\.vsUsual.phrase))
         XCTAssertTrue(try verdict("ring_only").shownScores.isEmpty, "switch off: a ring day has only the sentence")
+        // The server's metric screen refuses an own id (app_routes.py, SHARED): an own ring opens nothing, Oura's do.
+        let day = try XCTUnwrap(DashboardDay("2026-12-10"))
+        for name in ["own_ring_only", "own_calibrating", "own_mixed"] {
+            for score in try verdict(name).scores where score.id?.hasPrefix("own.") == true {
+                XCTAssertEqual(score.source, "own", "\(name): \(score.label)")
+                XCTAssertNil(score.link(day), "\(name): \(score.label)")
+            }
+        }
+        XCTAssertTrue(try verdict("own_mixed").scores.contains { $0.source == "own" }, "the fixture has an own score")
+        XCTAssertTrue(oura.scores.allSatisfy { $0.link(day) != nil })
+        let mixed = try verdict("own_ring_only").scores
+        XCTAssertEqual(mixed.first { $0.id == "activity.score" }?.link(day), MetricRoute("activity.score", end: day).map { .metric($0) },
+                       "Oura's ring next to our own keeps its link")
     }
 
     /// Every captured page of the server: each section is drawn, or its fallback text is there.
@@ -116,5 +129,32 @@ final class TodayDrawingTests: XCTestCase {
         XCTAssertEqual(bare.sections.filter { $0.drawn == nil }.map(\.kind).filter { ["night", "tiles"].contains($0) }.sorted(), ["night", "tiles"],
                        "empty ones show their fallback")
         XCTAssertEqual(Set([VsUsual.wellAbove, .above, .within, .below, .wellBelow, .unknown].map(\.phrase)).count, 6)
+    }
+
+    func testTheScoreChipsWordsDiffer() {
+        XCTAssertEqual(Set([VsUsual.wellAbove, .above, .within, .below, .wellBelow, .unknown].map(\.short)).count, 6)
+    }
+
+    /// The page in Today's order, the tags and workouts in one card, the night's span and figures of its own items,
+    /// and each ring's metric.
+    func testThePageAsTodayDrawsIt() throws {
+        let page = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture("all_kinds")))
+        XCTAssertEqual(page.ordered.map(\.kind), ["verdict", "alerts", "night", "tiles", "week", "tags", "workouts"])
+        XCTAssertTrue(page.hasTags)
+        XCTAssertNotNil(page.workouts)
+        for section in page.sections {
+            if case .night(let night)? = section.drawn {
+                let span = try XCTUnwrap(night.span)
+                XCTAssertTrue(span.hasSuffix(" asleep"), span)
+                XCTAssertTrue(span.contains(" – "), span)
+                XCTAssertFalse(night.figures.contains { ["night.bedtime", "night.wake_time", "night.total_sleep"].contains($0.id) })
+                XCTAssertEqual(night.figures.count, night.items.count - 3)
+            }
+            if case .verdict(let verdict)? = section.drawn {
+                XCTAssertEqual(verdict.scores.map(\.family), [.sleep, .readiness, .activity])
+                XCTAssertEqual(verdict.scores.compactMap(\.id), ["sleep.score", "readiness.score", "activity.score"])
+                XCTAssertEqual(verdict.scores[0].link(page.day), MetricRoute("sleep.score", end: page.day).map { .metric($0) })
+            }
+        }
     }
 }
