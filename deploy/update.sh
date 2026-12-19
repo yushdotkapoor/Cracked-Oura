@@ -83,7 +83,7 @@ main() {
     [ "$(id -u)" != 0 ] || refuse "run it as the user the $UNIT service runs as, without sudo."
     [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] || refuse "CRACKED_OURA_PORT is not a port number: $PORT"
     [[ $HEALTH_WAIT_S =~ ^[0-9]+$ ]] || refuse "UPDATE_HEALTH_WAIT_S is not a number of seconds."
-    [ -f "$REPO/backend/venv/pyvenv.cfg" ] && [ -x "$PY" ] || refuse "no backend/venv in $REPO (see README)."
+    [ -f "$REPO/backend/venv/pyvenv.cfg" ] && [ -x "$PY" ] || refuse "no backend/venv in $REPO (see docs/setup.md, step 1.2)."
 
     # --- 1. Preconditions: every one is checked before anything changes ---------------------------------
     local tool git_dir workdir dirty head return_to_branch="" first=""

@@ -94,7 +94,7 @@ normally expired. If you printed one less than 10 minutes ago, it can work again
 Run both list commands again: each such name is gone from the first list and `revoked …` in the second.
 Dashboard access (`-dash`) appears only in the second.
 
-Then sign out every session the archive brought back. If you changed the dashboard password after the
+Then sign out every session the archive brought back. If you changed the owner password after the
 archive's date, the old one is back: set it again with `backend/venv/bin/python -m backend.src.cli
 set-password`, which signs out every session as well. Otherwise:
 
@@ -106,8 +106,7 @@ systemctl --user start cracked-oura
 Write `backup.conf` again ([backup.md](backup.md) step 4, or `deploy/backup-setup.sh` (new), setup.md
 step 3.3) and run a backup (`deploy/backup-data.sh`): `backup_status.json` is not in the archive,
 so until then the server reports no successful backup, and the ring app's pairing wizard stops at its
-first step. Sign in to Oura again in the dashboard. Settings and dashboards come back from the archive
-with everything else.
+first step. Settings come back from the archive with everything else.
 
 **Remote access (`pki/`).** The archive brings back the CA that `oura-access.sh` made, with its private
 key, the device list and every device's certificate. **Do not run `oura-access.sh init` before `pki/` is
@@ -194,8 +193,7 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   noted the start, or a key the archive already has as proven) the server gives the ring a new start:
   the time its key was proven, when the archive has it as proven, else the moment of this registration.
   Everything the phone uploads from before that start is then stored but not shown: `cli ring status`
-  says `… records are dated outside this ring's interval and are not decoded`, and the ring card on the
-  dashboard says they are not shown.
+  says `… records are dated outside this ring's interval and are not decoded`.
   1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`. If its `start` line is the start
      you wrote down in step 6.9, stop here. Otherwise, to show those readings, steps 2 to 4.
   2. Import again any Oura export you had imported after the archive's date. Do it first: the next

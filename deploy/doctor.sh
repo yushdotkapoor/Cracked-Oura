@@ -95,7 +95,7 @@ cli_blocked="" cli_next=""
 if [ ! -d "$DATA_DIR" ]; then
     cli_blocked="no data directory $DATA_DIR (the service makes it when it first starts)" cli_next="systemctl --user start $UNIT"
 elif [ ! -x "$PY" ]; then
-    cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see README.md, \"Headless server\""
+    cli_blocked="no backend/venv in $REPO, so the CLI cannot run" cli_next="see docs/setup.md, step 1.2"
 elif [ "$(stat -L -c %a -- "$DATA_DIR")" != 700 ]; then
     cli_blocked="can't check: the data directory is not private, and the CLI would change that" cli_next="chmod 700 $(q "$DATA_DIR")"
 fi

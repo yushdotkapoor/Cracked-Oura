@@ -15,10 +15,10 @@ page is the reference: what an archive holds, the same steps by hand, and what t
 | `oura_database.db` | the database, copied with SQLite's `VACUUM INTO` (a consistent snapshot taken in one read while the server runs, never a raw copy of the live file) |
 | `ring_keys.json` | the ring key(s), when present |
 | `ring_devices.json` | the phone device tokens, when present |
-| `auth.json` | the dashboard password hash and sessions |
+| `auth.json` | the owner password hash and sessions |
 | `instance_role` | the `live`/`scratch` marker, when present |
 | `oura_config.json` | your settings (sync schedule and the rest) |
-| `oura_dashboard.json` | your custom dashboards |
+| `oura_dashboard.json` | the old web dashboard's layouts; no longer written, and skipped when it is not there |
 | `pki/` | the remote-access files of `deploy/remote-access/oura-access.sh`, when present: its private CA **with the CA's private key**, `devices.map`, `access.env`, the server certificate and every device's key, certificate and password. The archive is encrypted to your key, so the CA key is as safe as the ring key next to it |
 
 The backup reads `pki/` from `<data dir>/pki` only. `oura-access.sh` keeps it in
