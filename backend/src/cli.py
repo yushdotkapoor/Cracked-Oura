@@ -1642,8 +1642,8 @@ def _retry_kept(service: _Service, sha256: str) -> int:
     if status in (404, 409) and isinstance(body, dict) and body.get("reason"):
         return _error(f"{detail} Nothing was imported.")
     if status == 409:
-        return _error(f"The service is busy ({detail}): a sync or another import is running. Try again when it has "
-                      "finished. Nothing was imported.")
+        return _error(f"The service is busy ({detail}): another import is running. Try again when it has finished. "
+                      "Nothing was imported.")
     if status == 400:
         return _error(f"The kept copy is not an Oura export: {detail}")
     if status >= 500:

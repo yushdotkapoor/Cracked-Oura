@@ -1198,11 +1198,7 @@ def test_service_start_removes_parts_and_expired_copies(retry):
     assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip", f"{SHA_C}.zip.part"])  # A went at B's import
     retry.clock.advance(days=30, milliseconds=1)
 
-    class Config:
-        def get_config(self):
-            return {"state": "idle"}
-
-    SyncService(automator=object(), config=Config()).recover_after_restart()
+    SyncService().recover_after_restart()
     assert retry.names() == []
 
 

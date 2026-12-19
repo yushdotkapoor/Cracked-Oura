@@ -1,5 +1,5 @@
 """
-oura_config.json has writers in several processes (the service's sync state, `cli own-scores`): each
+oura_config.json can have writers in several processes (`cli own-scores` beside the service): each
 read-modify-write holds an flock on oura_config.json.lock, so no process loses another's change.
 """
 
@@ -33,7 +33,7 @@ name, stop, n = sys.argv[1], sys.argv[2], 0
 while not os.path.exists(stop) or n < 300:  # keeps writing until after the last CLI command, at least 300 keys
     config_manager.set_fields(**{f"{name}_{n}": n})
     if n % 7 == 0:
-        config_manager.set_state("idle", f"{name} {n}")
+        config_manager.set_fields(message=f"{name} {n}")
     n += 1
 print(n)
 """
@@ -142,7 +142,7 @@ def test_a_stopped_lock_holder_blocks_no_reader_and_fails_a_writer_in_time(tmp_p
 
         def write():
             try:
-                manager.set_state("idle", "x")
+                manager.set_fields(message="x")
             except config.ConfigLockTimeout as e:
                 failed.append(e)
 
@@ -156,7 +156,7 @@ def test_a_stopped_lock_holder_blocks_no_reader_and_fails_a_writer_in_time(tmp_p
         writer.join(timeout=10)  # a guard: a writer without a deadline fails here instead of hanging
         assert not writer.is_alive() and len(failed) == 1
         assert 2.0 <= time.monotonic() - began < 4.0
-        assert manager.get_config()["message"] != "x"  # that write was not made
+        assert manager.get_config().get("message") != "x"  # that write was not made
     finally:
         holder.kill()
         holder.wait()

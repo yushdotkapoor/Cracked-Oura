@@ -1,4 +1,4 @@
-"""API surface tests: routing, status payload, config updates, uploads, docs/CORS defaults."""
+"""API surface tests: routing, uploads, the config file, docs/CORS defaults."""
 import io
 import os
 import zipfile
@@ -6,40 +6,18 @@ from collections import Counter
 
 import pytest
 
-from backend.src.config import config_manager
 from backend.src.sync import UPLOADS_SUBDIR, sync_service
 
-STATUS_KEYS = {
-    "state", "message", "busy", "pending_action", "last_run", "next_run", "last_error",
-    "email", "schedule_time", "is_active", "headless",
-    "otp_requested_at", "login_retry_action", "login_retry_at",
-}
-
 EXPECTED_ROUTES = {
-    ("GET", "/api/automation/status"),
-    ("POST", "/api/automation/config"),
-    ("POST", "/api/automation/login"),
-    ("POST", "/api/automation/submit-otp"),
-    ("POST", "/api/automation/sync"),
-    ("POST", "/api/automation/download-latest"),
-    ("POST", "/api/automation/send-new-code"),
-    ("POST", "/api/automation/clear-session"),
     ("POST", "/api/ingest/zip"),
+    ("GET", "/api/ingest/retry"),
+    ("POST", "/api/ingest/retry"),
 }
 
-# The web dashboard's routes, removed with it: no route may be served under these.
+# The web dashboard's routes and the Oura export automation, removed with it: no route may be served under these.
 REMOVED_PREFIXES = ("/api/advisor", "/api/insights", "/api/metrics", "/api/day", "/api/nights", "/api/tags",
                     "/api/import/report", "/api/settings", "/api/dashboard", "/api/days", "/api/query", "/api/schema",
-                    "/api/auth/setup", "/api/auth/change-password")
-
-REMOVED_PATHS = {
-    "/api/automation/start-login",
-    "/api/automation/request-export",
-    "/api/automation/check-status",
-    "/api/automation/download",
-    "/api/automation/run-now",
-    "/api/automation/test-login",
-}
+                    "/api/auth/setup", "/api/auth/change-password", "/api/automation")
 
 
 def _flatten_routes(routes, prefix=""):
@@ -60,13 +38,9 @@ def _flatten_routes(routes, prefix=""):
 
 
 @pytest.fixture(autouse=True)
-def reset_state():
-    config_manager.set_state(
-        "idle", "", pending_action=None, last_error=None, last_run=None, last_scheduled_date=None
-    )
-    config_manager.update_config(email="", schedule_time="11:00", is_active=True, headless=True)
+def lock_released():
     yield
-    assert not sync_service.busy, "a test left the sync lock held"
+    assert not sync_service.busy, "a test left the import lock held"
 
 
 def _uploads_dir(data_dir):
@@ -86,7 +60,6 @@ def test_every_route_is_registered_exactly_once(app):
     duplicates = sorted(pair for pair, count in Counter(pairs).items() if count > 1)
     assert duplicates == []
     assert EXPECTED_ROUTES <= set(pairs)
-    assert not {path for _, path in pairs} & REMOVED_PATHS
 
 
 def test_no_route_of_the_removed_web_dashboard_is_mounted(app):
@@ -101,90 +74,23 @@ def test_docs_are_disabled_by_default(client):
 
 
 def test_no_cors_headers_without_allowed_origins(client):
-    res = client.get("/api/automation/status", headers={"Origin": "https://evil.example"})
+    res = client.get("/api/ingest/retry", headers={"Origin": "https://evil.example"})
     assert "access-control-allow-origin" not in res.headers
     preflight = client.options(
-        "/api/automation/status",
+        "/api/ingest/retry",
         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
     )
     assert "access-control-allow-origin" not in preflight.headers
 
 
-# --- Status / config ---
-
-
-def test_status_payload_has_exactly_the_contract_fields(client):
-    res = client.get("/api/automation/status")
-    assert res.status_code == 200
-    body = res.json()
-    assert set(body) == STATUS_KEYS
-    assert body["state"] == "idle"
-    assert body["busy"] is False
-    assert body["pending_action"] is None
-    # No dashboard blob or other config (LLM host etc.) leaks into the payload.
-    assert "dashboard" not in body and "llm_host" not in body
-
-
-def test_config_update_is_partial(client):
-    res = client.post(
-        "/api/automation/config",
-        json={"email": "jane@example.com", "schedule_time": "07:30", "is_active": True, "headless": True},
-    )
-    assert res.status_code == 200
-
-    body = client.post("/api/automation/config", json={"schedule_time": "06:15"}).json()
-    assert set(body) == STATUS_KEYS
-    assert body["schedule_time"] == "06:15"
-    assert body["email"] == "jane@example.com"
-    assert body["headless"] is True and body["is_active"] is True
-
-    body = client.post("/api/automation/config", json={"headless": False}).json()
-    assert body["headless"] is False
-    assert body["schedule_time"] == "06:15" and body["email"] == "jane@example.com"
-
-    assert body["next_run"] is not None  # active + email set
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [{"schedule_time": "25:00"}, {"schedule_time": "7pm"}, {"email": "not-an-email"}, {"unknown": 1}],
-)
-def test_config_update_rejects_invalid_values(client, payload):
-    assert client.post("/api/automation/config", json=payload).status_code == 422
-
-
-def test_config_files_are_private(data_dir):
-    for name in ("oura_config.json", "oura_database.db"):
-        mode = os.stat(os.path.join(data_dir, name)).st_mode & 0o777
-        assert mode == 0o600, (name, oct(mode))
-
-
 # --- Busy handling ---
 
 
-def test_endpoints_return_409_while_a_sync_runs(client):
+def test_an_upload_is_409_while_an_import_runs(client):
     with sync_service.exclusive():
-        for path in (
-            "/api/automation/sync",
-            "/api/automation/download-latest",
-            "/api/automation/login",
-            "/api/automation/clear-session",
-        ):
-            res = client.post(path, json={})
-            assert res.status_code == 409, path
-            assert res.json() == {"detail": "A sync is already running"}
-
-        assert client.get("/api/automation/status").json()["busy"] is True
-
         upload = client.post("/api/ingest/zip", files={"file": ("export.zip", b"PK", "application/zip")})
         assert upload.status_code == 409
-
-    assert client.get("/api/automation/status").json()["busy"] is False
-
-
-def test_submit_otp_without_a_pending_login_is_409(client):
-    res = client.post("/api/automation/submit-otp", json={"otp": "123456"})
-    assert res.status_code == 409
+        assert upload.json() == {"detail": "An import is already running"}
 
 
 # --- Uploads ---
@@ -250,6 +156,12 @@ def test_upload_without_a_file_field_is_400(client):
 
 
 # --- Configuration files ---
+
+
+def test_config_files_are_private(data_dir):
+    for name in ("oura_config.json", "oura_database.db"):
+        mode = os.stat(os.path.join(data_dir, name)).st_mode & 0o777
+        assert mode == 0o600, (name, oct(mode))
 
 
 def test_a_new_install_writes_only_the_config_file(tmp_path, monkeypatch):

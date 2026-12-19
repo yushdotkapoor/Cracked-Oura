@@ -59,44 +59,7 @@ def _write_lock(path: str):
             time.sleep(LOCK_POLL_S)
 
 
-# Sync state machine vocabulary (see the phase-1 contract).
-SYNC_STATES = (
-    "idle",
-    "preparing",
-    "logging_in",
-    "otp_required",
-    "requesting_export",
-    "waiting_for_export",
-    "downloading",
-    "ingesting",
-    "completed",
-    "error",
-)
-
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "email": "",
-    "schedule_time": "11:00",
-    "is_active": True,
-    "headless": True,
-    # Sync state (persisted so the UI shows the last outcome after a restart).
-    "state": "idle",
-    "message": "",
-    "pending_action": None,
-    "last_run": None,
-    "last_error": None,
-    # Local date (YYYY-MM-DD) of the last scheduler-triggered sync.
-    "last_scheduled_date": None,
-    # Set when Oura was still preparing a requested export after the in-browser wait: the
-    # scheduler then checks for the finished export periodically (see sync.EXPORT_FOLLOWUP_*).
-    "export_pending_since": None,
-    "export_last_check": None,
-    # Login codes: when the current one was requested; how many in a row went unanswered (the
-    # scheduler gives up on a code after sync.OTP_ANSWER_WINDOW and retries with a backoff);
-    # when it may ask again; and which flow the next code resumes.
-    "otp_requested_at": None,
-    "otp_unanswered": 0,
-    "login_retry_after": None,
-    "login_retry_action": None,
     # Own scores shown in get_day's own_scores ("sleep", "readiness"); none until the owner turns them on with
     # `cli own-scores show`. Read on every request, so a change applies without a restart.
     "own_scores_shown": [],
@@ -118,37 +81,10 @@ def max_upload_bytes() -> int:
     return int(megabytes * 1024 * 1024)
 
 
-def _legacy_status_to_state(status: str) -> str:
-    """Maps the old free-text `status` values ("Idle", "Waiting for OTP...", ...) to a state."""
-    text = (status or "").strip().lower()
-    if not text or text.startswith("idle") or "cleared" in text or "session saved" in text:
-        return "idle"
-    if "otp" in text and "waiting" in text:
-        return "otp_required"
-    if "error" in text or "fail" in text:
-        return "error"
-    if "complete" in text:
-        return "completed"
-    # Anything else was an in-progress step; startup recovery resets it.
-    return "preparing"
-
-
-def _legacy_timestamp_to_iso(value: Any) -> Any:
-    """Converts the old "YYYY-MM-DD HH:MM:SS" local timestamps to ISO-8601 with offset."""
-    if not isinstance(value, str) or "T" in value:
-        return value
-    from datetime import datetime
-
-    try:
-        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").astimezone().isoformat(timespec="seconds")
-    except ValueError:
-        return value
-
-
 class ConfigManager:
     """
-    Manages application configuration and sync state: oura_config.json in the user data dir, written atomically
-    with 0600 perms. (An oura_dashboard.json left by the removed web dashboard is no longer read or written.)
+    Manages application configuration: oura_config.json in the user data dir, written atomically with 0600
+    perms. (An oura_dashboard.json left by the removed web dashboard is no longer read or written.)
     """
 
     def __init__(self):
@@ -172,29 +108,10 @@ class ConfigManager:
 
     @staticmethod
     def _migrate(conf: Dict[str, Any]) -> Dict[str, Any]:
-        """Replaces the legacy free-text `status` with the state/message model."""
+        """Adds any missing default key. Keys of removed features (the Oura sync, the advisor) stay, unread."""
         conf = dict(conf)
-        if "status" in conf:
-            legacy = conf.pop("status")
-            legacy_text = legacy if isinstance(legacy, str) else ""
-            if conf.get("state") not in SYNC_STATES:
-                state = _legacy_status_to_state(legacy_text)
-                conf["state"] = state
-                if not conf.get("message"):
-                    conf["message"] = legacy_text
-                if state == "error" and not conf.get("last_error"):
-                    conf["last_error"] = conf.get("message") or legacy_text
-        # next_run is computed on demand; the scheduler no longer persists it.
-        conf.pop("next_run", None)
-        if "last_run" in conf:
-            conf["last_run"] = _legacy_timestamp_to_iso(conf["last_run"])
-            if "last_scheduled_date" not in conf and isinstance(conf["last_run"], str):
-                # Count a sync that already happened today as today's scheduled run.
-                conf["last_scheduled_date"] = conf["last_run"][:10]
         for key, value in DEFAULT_CONFIG.items():
             conf.setdefault(key, copy.deepcopy(value))
-        if conf.get("state") not in SYNC_STATES:
-            conf["state"] = "idle"
         return conf
 
     @staticmethod
@@ -235,38 +152,23 @@ class ConfigManager:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    # --- Settings / sync state (oura_config.json) ---
+    # --- Settings (oura_config.json) ---
 
     def get_config(self) -> Dict[str, Any]:
-        """Returns the main configuration (settings + sync state)."""
+        """Returns the main configuration."""
         # No lock: a write replaces the file in one step (_save_file), so a read sees the old or the new file.
         conf = self._load_file(self.config_path)
         merged = copy.deepcopy(DEFAULT_CONFIG)
         merged.update(conf)
         return merged
 
-    def update_config(self, **kwargs):
-        """
-        Partially updates the main configuration. Keys whose value is None are skipped;
-        use set_state() to clear sync fields.
-        """
-        updates = {k: v for k, v in kwargs.items() if v is not None}
-        if updates:
-            self._write_main(updates)
-
     def set_fields(self, **fields: Any):
-        """Writes fields verbatim (None clears a field), leaving the sync state as it is."""
+        """Writes fields verbatim (None clears a field)."""
         if fields:
             self._write_main(fields)
 
-    def set_state(self, state: str, message: str, **fields: Any):
-        """Sets the sync state + message and any extra fields verbatim (None clears a field)."""
-        if state not in SYNC_STATES:
-            raise ValueError(f"Unknown sync state: {state}")
-        self._write_main({"state": state, "message": message, **fields})
-
     def _write_main(self, updates: Dict[str, Any]):
-        # Other processes write this file too (the service's sync state, `cli own-scores`): the flock on
+        # Other processes may write this file too (`cli own-scores` beside the service): the flock on
         # <file>.lock makes each read-modify-write whole, as ring/devices.py does. Only this file's I/O is inside.
         with self._lock, _write_lock(self.config_path):
             conf = self._load_file(self.config_path)

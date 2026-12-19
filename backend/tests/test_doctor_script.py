@@ -148,8 +148,8 @@ class Golden:
         real(sys.executable, "-c", "from backend.src import database; database.init_db()")
         real(sys.executable, "-m", "backend.src.cli", "ring", "init-role", "live")
         real(sys.executable, "-m", "backend.src.cli", "set-password", "--stdin", stdin=PASSWORD + "\n")
-        # oura_config.json, as the service writes it when it loads the sync service.
-        real(sys.executable, "-c", "from backend.src import sync")
+        # oura_config.json, as the service writes it when it loads the configuration.
+        real(sys.executable, "-c", "from backend.src.config import config_manager")
         (self.data / "backup.conf").write_text("RECIPIENT=" + "0" * 40 + "\n")
         (self.data / "backup.conf").chmod(0o600)
         real("bash", str(ACCESS), "init", HOST, str(self.port))

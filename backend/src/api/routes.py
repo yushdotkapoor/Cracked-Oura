@@ -140,7 +140,7 @@ async def _receive_upload(request: Request, dest_path: str, limit: int) -> bool:
 async def ingest_zip(request: Request):
     """
     Uploads an Oura export ZIP (multipart field `file`) and ingests it.
-    400: not a ZIP / not an Oura export. 409: a sync is running. 413: over CRACKED_OURA_MAX_UPLOAD_MB.
+    400: not a ZIP / not an Oura export. 409: another import is running. 413: over CRACKED_OURA_MAX_UPLOAD_MB.
     """
     limit = max_upload_bytes()
     content_length = request.headers.get("content-length")
@@ -269,7 +269,7 @@ def list_import_retry():
 async def retry_import(request: Request):
     """
     Imports one kept copy again, named by its SHA-256. A refused verdict answers 409 with the reason (404 when
-    no copy has the hash) and changes no file. Otherwise as the upload route: 409 while a sync or an import
+    no copy has the hash) and changes no file. Otherwise as the upload route: 409 while another import
     runs, 400 when the copy is not an Oura export, 500 when the import fails (the copy stays).
     """
     sha256 = await _retry_request_sha256(request)

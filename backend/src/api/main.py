@@ -14,7 +14,7 @@ import logging
 import logging.handlers
 import os
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -53,7 +53,6 @@ logger = logging.getLogger("API")
 
 # Imported after logging is configured.
 from backend.src.api.auth import install_auth, is_password_set  # noqa: E402
-from backend.src.api.automation_routes import router as automation_router  # noqa: E402
 from backend.src.api.routes import router  # noqa: E402
 from backend.src.api.ring_routes import router as ring_router  # noqa: E402
 from backend.src.api.app_routes import router as app_router  # noqa: E402
@@ -122,7 +121,6 @@ def _start_ring_decoder() -> Optional[asyncio.Task]:
 async def lifespan(app: FastAPI):
     init_db()
     sync_service.recover_after_restart()
-    scheduler = asyncio.create_task(sync_service.run_scheduler(), name="sync-scheduler")
     decoder = _start_ring_decoder()
     logger.info("API started. Logging to %s", LOG_FILE)
     try:
@@ -136,10 +134,6 @@ async def lifespan(app: FastAPI):
                 pass
             except Exception as e:  # a loop that had already failed must not stop the shutdown
                 logger.error("The ring decode loop had stopped (%s).", e.__class__.__name__)
-        scheduler.cancel()
-        with suppress(asyncio.CancelledError):
-            await scheduler
-        await sync_service.shutdown()
 
 
 app = FastAPI(
@@ -153,7 +147,6 @@ app = FastAPI(
 )
 
 app.include_router(router)
-app.include_router(automation_router)
 app.include_router(ring_router)
 app.include_router(app_router)
 
