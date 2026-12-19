@@ -335,8 +335,17 @@ final class UIStatusTests: XCTestCase {
     }
 
     /// app-sync-2: A3's 401 row and 403 `scope` pause the uploads with their code; the line says to reconnect
-    /// with a new pairing bundle, not only "paused". Another pause keeps the plain line.
+    /// with a new pairing bundle, not only "paused", and opens Server; a second line keeps "Try again" for a refusal
+    /// fixed on the server. Another pause keeps the plain line.
     func testRefusedCredentialsShowTheNewBundleText() {
+        func pauseLines(_ status: Int, _ code: String?) -> [StatusLine] {
+            let reason: String
+            switch uploadAction(status: status, code: code, retryAfter: nil) {
+            case .stopAuth(let c), .pauseUploads(let c): reason = c
+            default: XCTFail("\(status) \(code ?? "")"); return []
+            }
+            return warnings(state { $0.uploadPause = Pause(reason: reason, atMs: Self.now) })
+        }
         func pauseLine(_ status: Int, _ code: String?) -> StatusLine? {
             let reason: String
             switch uploadAction(status: status, code: code, retryAfter: nil) {
@@ -348,7 +357,11 @@ final class UIStatusTests: XCTestCase {
         for (status, code, shown) in [(401, "bad_token", "bad_token"), (401, "no_credentials", "no_credentials"),
                                       (401, nil, "401"), (401, "not_a_code", "unknown code"),
                                       (403, "scope", "scope")] {
-            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload), "\(status) \(code ?? "")")
+            XCTAssertEqual(pauseLines(status, code), [
+                StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload),
+                StatusLine(.warning, "If the refusal was a mistake on your server and you have fixed it there, try the uploads again.", .tryAgainUploads, topic: .upload),
+            ], "\(status) \(code ?? "")")
+            XCTAssertEqual(StatusGroups(pauseLines(status, code)).attention.map(\.action), [.openServer, .tryAgainUploads], "both under Needs attention")
         }
         XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.text, "Uploads to your server are paused (ring_not_authorised). Ring data is kept on this phone.")
         XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.action, .tryAgainUploads, "a pause a retry may clear")
@@ -365,6 +378,10 @@ final class UIStatusTests: XCTestCase {
         m.perform(.openServer)
         XCTAssertEqual(try store.read().uploadPause, Pause(reason: "bad_token", atMs: Self.now))
         XCTAssertEqual(syncs.value, 0)
+        // Its "Try again", for a refusal fixed on the server, clears the pause and wakes the uploads.
+        m.perform(.tryAgainUploads)
+        XCTAssertNil(try store.read().uploadPause)
+        XCTAssertEqual(syncs.value, 1)
     }
 
     func testRejectedBatchesOfferRetryRejected() {

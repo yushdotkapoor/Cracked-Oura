@@ -156,9 +156,4 @@ extension MetricFace.Signal {
         }
     }
 }
-
-extension Optional where Wrapped == Bool {
-    /// Green for a good sign, orange for a bad one; the words say the rest.
-    var signColor: Color { self == true ? Color.green : self == false ? Color.orange : Color.secondary }
-}
 #endif
