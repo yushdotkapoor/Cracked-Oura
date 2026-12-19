@@ -47,42 +47,42 @@ def neighbours(day: date) -> tuple:
         return data_api._neighbours(conn, day, data_api.DAY_TABLES)
 
 
-def test_a_ring_row_at_midnight_makes_the_day_it_starts_not_the_day_it_ends(ring_id, client):
+def test_a_ring_row_at_midnight_makes_the_day_it_starts_not_the_day_it_ends(ring_id, reads):
     heart_rate_at(ring_id, datetime(2026, 12, 4, 0, 0))
     assert has_day(date(2026, 12, 4))
     assert not has_day(date(2026, 12, 3))
-    assert client.get("/api/day/2026-12-03").status_code == 404
-    assert client.get("/api/day/2026-12-04").status_code == 200
-    assert client.get("/api/day/latest").json()["day"] == "2026-12-04"
+    assert reads.day("2026-12-03").status_code == 404
+    assert reads.day("2026-12-04").status_code == 200
+    assert reads.day("latest").json()["day"] == "2026-12-04"
 
 
-def test_the_previous_day_leaves_out_a_ring_row_at_the_days_own_midnight(ring_id, client):
+def test_the_previous_day_leaves_out_a_ring_row_at_the_days_own_midnight(ring_id, reads):
     heart_rate_at(ring_id, datetime(2026, 12, 2, 10, 0), datetime(2026, 12, 4, 0, 0))
     assert neighbours(date(2026, 12, 4)) == ("2026-12-02", None)
-    assert client.get("/api/day/2026-12-04").json()["prev_day"] == "2026-12-02"
+    assert reads.day("2026-12-04").json()["prev_day"] == "2026-12-02"
 
 
-def test_the_next_day_takes_a_ring_row_at_the_next_midnight(ring_id, client):
+def test_the_next_day_takes_a_ring_row_at_the_next_midnight(ring_id, reads):
     heart_rate_at(ring_id, datetime(2026, 12, 3, 12, 0), datetime(2026, 12, 4, 0, 0), datetime(2026, 12, 6, 12, 0))
     assert neighbours(date(2026, 12, 3)) == (None, "2026-12-04")
-    assert client.get("/api/day/2026-12-03").json()["next_day"] == "2026-12-04"
+    assert reads.day("2026-12-03").json()["next_day"] == "2026-12-04"
     assert neighbours(date(2026, 12, 4)) == ("2026-12-03", "2026-12-06")
 
 
 @pytest.mark.parametrize("session_day, ring_day", [(date(2026, 12, 7), date(2026, 12, 5)),
                                                    (date(2026, 12, 5), date(2026, 12, 7))])
-def test_the_next_day_is_the_earlier_of_the_two_candidates(ring_id, client, session_day, ring_day):
+def test_the_next_day_is_the_earlier_of_the_two_candidates(ring_id, reads, session_day, ring_day):
     """One next day from a day table (a sleep session), one from the ring's heart rate: the nearer one wins."""
     heart_rate_at(ring_id, datetime(2026, 12, 3, 12, 0), datetime(ring_day.year, ring_day.month, ring_day.day, 12))
     readside.add_session("ring-AAA1-1", session_day, "long_sleep", 7, 6)
     assert neighbours(date(2026, 12, 3)) == (None, "2026-12-05")
-    assert client.get("/api/day/2026-12-03").json()["next_day"] == "2026-12-05"
+    assert reads.day("2026-12-03").json()["next_day"] == "2026-12-05"
 
 
 @pytest.mark.parametrize("session_day, ring_day", [(date(2026, 12, 2), date(2026, 12, 1)),
                                                    (date(2026, 12, 1), date(2026, 12, 2))])
-def test_the_previous_day_is_the_later_of_the_two_candidates(ring_id, client, session_day, ring_day):
+def test_the_previous_day_is_the_later_of_the_two_candidates(ring_id, reads, session_day, ring_day):
     heart_rate_at(ring_id, datetime(2026, 12, 3, 12, 0), datetime(ring_day.year, ring_day.month, ring_day.day, 12))
     readside.add_session("ring-AAA1-1", session_day, "long_sleep", 7, 6)
     assert neighbours(date(2026, 12, 3)) == ("2026-12-02", None)
-    assert client.get("/api/day/2026-12-03").json()["prev_day"] == "2026-12-02"
+    assert reads.day("2026-12-03").json()["prev_day"] == "2026-12-02"

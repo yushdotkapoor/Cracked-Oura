@@ -95,7 +95,9 @@ def test_older_schema_is_brought_up_to_date(tmp_path, monkeypatch):
     night = data_api.get_night("2026-01-03")
     assert night["prev_day"] == "2026-01-02"
     assert night["sessions"][0]["heart_rate"] == [{"t": "2026-01-02T23:00:00", "v": 55.0}]
-    assert data_api.list_tags()["tags"][0]["night_day"] == "2026-01-02"
+    from backend.src.metric_catalog import load_tag_events
+
+    assert load_tag_events(data_api.MIN_DAY, data_api.MAX_DAY, engine=engine).iloc[0].night_day == date(2026, 1, 2)
 
 
 def test_migrations_are_idempotent(tmp_path):

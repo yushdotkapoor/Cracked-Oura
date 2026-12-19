@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import event, text
 
-from backend.src import data_api, metric_catalog, raw_metrics
+from backend.src import data_api, insights, metric_catalog, raw_metrics
 from backend.src.insights import constants as C
 from backend.src.insights.data import Snapshot, _db_signature, pct_change
 from backend.src.insights.summary import _Week
@@ -80,16 +80,16 @@ def planted(seeded_db, ring_env):
         conn.execute(text("DELETE FROM sleep_session WHERE day >= '2026-12-01'"))
 
 
-def _day_answers(client) -> dict:
-    latest = client.get("/api/day/latest")
-    last = client.get(f"/api/day/{LAST.isoformat()}")
+def _day_answers(reads) -> dict:
+    latest = reads.day("latest")
+    last = reads.day(LAST.isoformat())
     return {
         "latest": (latest.status_code, latest.json().get("day"), latest.json().get("prev_day"),
                    latest.json().get("next_day")),
         "last": (last.status_code, last.json().get("prev_day"), last.json().get("next_day")),
-        "ring_day": client.get("/api/day/2026-12-03").status_code,
+        "ring_day": reads.day("2026-12-03").status_code,
         "range": metric_catalog.data_range(),
-        "overview": client.get("/api/metrics").json()["data_range"],
+        "overview": reads.overview().json()["data_range"],
     }
 
 
@@ -104,17 +104,17 @@ TODAY_ANSWERS = {
 }
 
 
-def test_d_no_ring_registered_every_answer_is_todays(planted, client):
+def test_d_no_ring_registered_every_answer_is_todays(planted, reads):
     from backend.src.database import engine
 
-    before = _day_answers(client)
+    before = _day_answers(reads)
     assert {k: before[k] for k in TODAY_ANSWERS} == TODAY_ANSWERS
 
     # Rows with a ring id and later sessions change nothing while no ring has a cutover: an authorised ring
     # (no cutover) is not a registered one.
     ring_id = _ring_exec("INSERT INTO ring_device (serial, created_at_ms) VALUES ('AAA1', 1)")
     add_heart_rate(date(2026, 12, 3), ring_id)
-    assert {k: v for k, v in _day_answers(client).items() if k != "range"} == {
+    assert {k: v for k, v in _day_answers(reads).items() if k != "range"} == {
         k: v for k, v in before.items() if k != "range"}
     assert metric_catalog.data_range() == (FIRST, LAST)
     add_session("ring-AAA1-1", date(2026, 12, 4), "long_sleep", 7, 6)
@@ -138,71 +138,71 @@ def test_d_no_ring_registered_every_answer_is_todays(planted, client):
     assert statements and not [s for s in statements if "heart_rate" in s]
 
 
-def test_d_ring_day_with_only_heart_rate_is_a_day(planted, client):
+def test_d_ring_day_with_only_heart_rate_is_a_day(planted, reads):
     ring_id = add_ring("AAA1", datetime(2026, 12, 1, 9, 0))
-    assert client.get("/api/day/latest").json()["day"] == "2026-11-30"  # registered, no ring row yet
+    assert reads.day("latest").json()["day"] == "2026-11-30"  # registered, no ring row yet
     assert metric_catalog.data_range() == (FIRST, LAST)
 
     add_heart_rate(date(2026, 12, 3), ring_id)
-    latest = client.get("/api/day/latest")
+    latest = reads.day("latest")
     assert latest.status_code == 200 and latest.json()["day"] == "2026-12-03"
     assert latest.json()["prev_day"] == "2026-11-30" and latest.json()["next_day"] is None
     assert latest.json()["night"] is None  # no bedtime window was detected
-    day = client.get("/api/day/2026-12-03")
+    day = reads.day("2026-12-03")
     assert day.status_code == 200 and day.json()["day"] == "2026-12-03"
-    assert client.get("/api/day/2026-11-30").json()["next_day"] == "2026-12-03"  # prev/next include it
-    assert client.get("/api/day/2026-12-02").status_code == 404  # a day without any row is still no day
-    assert client.get("/api/day/2026-12-04").status_code == 404
+    assert reads.day("2026-11-30").json()["next_day"] == "2026-12-03"  # prev/next include it
+    assert reads.day("2026-12-02").status_code == 404  # a day without any row is still no day
+    assert reads.day("2026-12-04").status_code == 404
     assert metric_catalog.data_range() == (FIRST, date(2026, 12, 3))
-    assert client.get("/api/metrics").json()["data_range"]["last"] == "2026-12-03"
+    assert reads.overview().json()["data_range"]["last"] == "2026-12-03"
 
     add_heart_rate(date(2026, 12, 6), ring_id, hours=(0,))
     add_heart_rate(date(2026, 12, 8), ring_id, hours=(23,))
-    middle = client.get("/api/day/2026-12-06").json()
+    middle = reads.day("2026-12-06").json()
     assert (middle["prev_day"], middle["next_day"]) == ("2026-12-03", "2026-12-08")
-    assert client.get("/api/day/2026-12-03").json()["next_day"] == "2026-12-06"
-    assert client.get("/api/day/latest").json()["day"] == "2026-12-08"
-    assert client.get("/api/day/2026-12-08").json()["prev_day"] == "2026-12-06"
+    assert reads.day("2026-12-03").json()["next_day"] == "2026-12-06"
+    assert reads.day("latest").json()["day"] == "2026-12-08"
+    assert reads.day("2026-12-08").json()["prev_day"] == "2026-12-06"
     assert metric_catalog.data_range()[1] == date(2026, 12, 8)
 
 
-def test_d_export_heart_rate_after_the_cutover_does_not_make_a_day(planted, client):
+def test_d_export_heart_rate_after_the_cutover_does_not_make_a_day(planted, reads):
     add_ring("AAA1", datetime(2026, 12, 1, 9, 0))
     add_heart_rate(date(2026, 12, 3), None)  # ring_id null: an export row
-    assert client.get("/api/day/latest").json()["day"] == "2026-11-30"
-    assert client.get("/api/day/2026-12-03").status_code == 404
-    assert client.get("/api/day/2026-11-30").json()["next_day"] is None
+    assert reads.day("latest").json()["day"] == "2026-11-30"
+    assert reads.day("2026-12-03").status_code == 404
+    assert reads.day("2026-11-30").json()["next_day"] is None
     assert metric_catalog.data_range() == (FIRST, LAST)
 
 
-def test_d_data_range_ends_on_a_day_get_day_can_resolve(planted, client):
-    """With a ring, a later sleep session counts for the range too (it already counts for /api/day)."""
+def test_d_data_range_ends_on_a_day_get_day_can_resolve(planted, reads):
+    """With a ring, a later sleep session counts for the range too (it already counts for get_day)."""
     ring_id = add_ring("AAA1", datetime(2026, 12, 1, 9, 0))
     add_heart_rate(date(2026, 12, 3), ring_id)
     add_session("ring-AAA1-1", date(2026, 12, 5), "long_sleep", 7, None)
     last = metric_catalog.data_range()[1]
     assert last == date(2026, 12, 5)
-    assert client.get(f"/api/day/{last.isoformat()}").status_code == 200
-    assert client.get("/api/day/latest").json()["day"] == last.isoformat()
-    assert client.get("/api/day/2026-12-05").json()["prev_day"] == "2026-12-03"
+    assert reads.day(last.isoformat()).status_code == 200
+    assert reads.day("latest").json()["day"] == last.isoformat()
+    assert reads.day("2026-12-05").json()["prev_day"] == "2026-12-03"
 
 
-def test_d_night_tables_are_not_widened(planted, client):
+def test_d_night_tables_are_not_widened(planted, reads):
     """Only the day tables gain the heart-rate term: a heart-rate-only day has no night page."""
     ring_id = add_ring("AAA1", datetime(2026, 12, 1, 9, 0))
     add_heart_rate(date(2026, 12, 3), ring_id)
-    assert client.get("/api/nights/2026-12-03").status_code == 404
-    assert client.get("/api/nights/latest").json()["day"] == "2026-11-30"
+    assert reads.night("2026-12-03").status_code == 404
+    assert reads.night("latest").json()["day"] == "2026-11-30"
 
 
 # --- (e) main-night ranking ---
 
-def _picked(client, day: date) -> dict:
+def _picked(reads, day: date) -> dict:
     """The main session each of the three pickers chooses for `day`."""
     from backend.src.database import engine
 
-    api = client.get(f"/api/day/{day.isoformat()}").json()["night"]["session_id"]
-    night = [s["id"] for s in client.get(f"/api/nights/{day.isoformat()}").json()["sessions"] if s["is_main"]]
+    api = reads.day(day.isoformat()).json()["night"]["session_id"]
+    night = [s["id"] for s in reads.night(day.isoformat()).json()["sessions"] if s["is_main"]]
     with engine.connect() as conn:
         by_id = {r.id: r for r in conn.execute(text(
             "SELECT id, time_in_bed, bedtime_start FROM sleep_session WHERE day = :d"), {"d": day.isoformat()})}
@@ -219,33 +219,33 @@ def _all(session_id: str) -> dict:
     return {"day": session_id, "nights": session_id, "catalog": session_id, "raw": session_id}
 
 
-def test_e_ring_night_outranks_a_ring_nap(planted, client):
+def test_e_ring_night_outranks_a_ring_nap(planted, reads):
     add_ring("AAA1", datetime(2026, 12, 1, 9, 0))
     # The design's vector: 5 h in bed with 3 h asleep against a nap of 3.5 h in bed with no estimate.
     add_session("ring-AAA1-10", date(2026, 12, 3), "long_sleep", 5, 3, start_hour=1)
     add_session("ring-AAA1-11", date(2026, 12, 3), "long_sleep", 3.5, None, start_hour=14)
-    assert _picked(client, date(2026, 12, 3)) == _all("ring-AAA1-10")
+    assert _picked(reads, date(2026, 12, 3)) == _all("ring-AAA1-10")
     # ... "whether or not either has a motion estimate": the night has none, the nap has 3.2 h asleep.
     add_session("ring-AAA1-20", date(2026, 12, 4), "long_sleep", 5, None, start_hour=1)
     add_session("ring-AAA1-21", date(2026, 12, 4), "long_sleep", 3.5, 3.2, start_hour=14)
-    assert _picked(client, date(2026, 12, 4)) == _all("ring-AAA1-20")
+    assert _picked(reads, date(2026, 12, 4)) == _all("ring-AAA1-20")
     # long_sleep still comes first, whatever the amounts.
     add_session("ring-AAA1-30", date(2026, 12, 5), "sleep", 9, 8, start_hour=1)
     add_session("ring-AAA1-31", date(2026, 12, 5), "long_sleep", 4, 1, start_hour=14)
-    assert _picked(client, date(2026, 12, 5)) == _all("ring-AAA1-31")
+    assert _picked(reads, date(2026, 12, 5)) == _all("ring-AAA1-31")
 
 
-def test_e_oura_sessions_rank_as_today(planted, client):
+def test_e_oura_sessions_rank_as_today(planted, reads):
     """By total sleep, not by time in bed; and the prefix test is exact and case-sensitive."""
     add_session("oura-a", date(2026, 12, 3), "long_sleep", 9, 4, start_hour=1)
     add_session("oura-b", date(2026, 12, 3), "long_sleep", 6, 5, start_hour=14)
-    assert _picked(client, date(2026, 12, 3)) == _all("oura-b")
+    assert _picked(reads, date(2026, 12, 3)) == _all("oura-b")
     add_session("RING-x", date(2026, 12, 4), "long_sleep", 9, 4, start_hour=1)
     add_session("Ring-y", date(2026, 12, 4), "long_sleep", 6, 5, start_hour=14)
-    assert _picked(client, date(2026, 12, 4)) == _all("Ring-y")
+    assert _picked(reads, date(2026, 12, 4)) == _all("Ring-y")
     add_session("oura-c", date(2026, 12, 5), "long_sleep", 9, None, start_hour=1)  # no total: counts as 0, as today
     add_session("oura-d", date(2026, 12, 5), "long_sleep", 2, 1, start_hour=14)
-    assert _picked(client, date(2026, 12, 5)) == _all("oura-d")
+    assert _picked(reads, date(2026, 12, 5)) == _all("oura-d")
 
 
 def test_e_main_session_python_picker_directly():
@@ -326,11 +326,11 @@ def test_f_snapshot_baseline_starts_again_after_the_cutover(planted, metric):
     assert before["n"][days.index(RING_NIGHTS[0])] == 28  # without the split it had a full window
 
 
-def test_f_baselines_endpoint_reports_unknown_for_the_first_seven_ring_nights(planted, client):
+def test_f_baselines_report_unknown_for_the_first_seven_ring_nights(planted):
     add_ring("AAA1", datetime(CUTOVER_DAY.year, CUTOVER_DAY.month, CUTOVER_DAY.day, 14, 0))
     ids = "night.total_sleep,night.average_hrv"
     for i, day in enumerate(RING_NIGHTS):
-        body = client.get(f"/api/insights/baselines?day={day.isoformat()}&ids={ids}").json()
+        body = insights.baselines(day.isoformat(), ids, allow_own=True)  # as the phone's screens call it
         by_id = {m["id"]: m for m in body["metrics"]}
         assert (by_id["night.total_sleep"]["status"] == "unknown") == (i < 7), day
         assert (by_id["night.total_sleep"]["baseline"] is None) == (i < 7), day
@@ -391,11 +391,10 @@ def test_f_weekly_summary_baseline_is_split(planted, metric):
         old_plain.n, old_plain.mean, old_plain.prev_mean, old_plain.baseline, old_plain.z)
 
 
-def test_f_weekly_summary_endpoint_works_across_a_cutover(planted, client):
+def test_f_weekly_summary_works_across_a_cutover(planted):
     add_ring("AAA1", datetime(CUTOVER_DAY.year, CUTOVER_DAY.month, CUTOVER_DAY.day, 14, 0))
     for week_end in (RING_NIGHTS[2], RING_NIGHTS[6], LAST):
-        response = client.get(f"/api/insights/summary?week_end={week_end.isoformat()}")
-        assert response.status_code == 200, response.text
+        assert insights.weekly_summary(week_end.isoformat())["headline"]  # answers, as the route did with a 200
 
 
 def test_f_deviation_within_each_era():

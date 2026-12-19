@@ -148,8 +148,8 @@ class Golden:
         real(sys.executable, "-c", "from backend.src import database; database.init_db()")
         real(sys.executable, "-m", "backend.src.cli", "ring", "init-role", "live")
         real(sys.executable, "-m", "backend.src.cli", "set-password", "--stdin", stdin=PASSWORD + "\n")
-        # oura_config.json and oura_dashboard.json, as the service writes them when it loads the sync service.
-        real(sys.executable, "-c", "from backend.src import sync")
+        # oura_config.json, as the service writes it when it loads the configuration.
+        real(sys.executable, "-c", "from backend.src.config import config_manager")
         (self.data / "backup.conf").write_text("RECIPIENT=" + "0" * 40 + "\n")
         (self.data / "backup.conf").chmod(0o600)
         real("bash", str(ACCESS), "init", HOST, str(self.port))
@@ -711,7 +711,7 @@ def test_a_data_directory_and_database_behind_links_are_judged_by_their_targets(
 def test_the_real_cli_changes_no_config_file(box, config):
     """
     `cli ring status` and `cli status` themselves, on a data directory whose oura_config.json is missing, or
-    lacks a DEFAULT_CONFIG key with both JSON files 0644 (ConfigManager would add the key and chmod both). The
+    lacks a DEFAULT_CONFIG key with the file 0644 (ConfigManager would add the key and chmod it). The
     snapshot of Box.run compares content and mode.
     """
     if config == "missing":
@@ -723,8 +723,7 @@ def test_the_real_cli_changes_no_config_file(box, config):
         dropped = next(key for key in DEFAULT_CONFIG if key in saved)
         del saved[dropped]
         (box.data / "oura_config.json").write_text(json.dumps(saved))
-        for name in ("oura_config.json", "oura_dashboard.json"):
-            (box.data / name).chmod(0o644)
+        (box.data / "oura_config.json").chmod(0o644)
     rc, lines, output = box.run(None)
     assert lines["password"][0], output
     assert lines["ring"][1] == "no ring is authorised", output

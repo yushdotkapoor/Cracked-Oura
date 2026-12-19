@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import stat
 import sys
 from pathlib import Path
@@ -16,7 +15,7 @@ from backend.src.api import auth
 from backend.src import cli
 
 PASSWORD = "correct horse battery"
-PROTECTED = "/api/schema"
+PROTECTED = "/api/ingest/retry"
 
 
 @pytest.fixture(autouse=True)
@@ -27,10 +26,6 @@ def clean_auth_state(app):
     auth._reset_state_for_tests()
     yield
     auth._reset_state_for_tests()
-
-
-def _setup_code(data_dir: str) -> str:
-    return (Path(data_dir) / "setup_code.txt").read_text().strip()
 
 
 def _mode(path: Path) -> int:
@@ -95,39 +90,6 @@ def test_cors_preflight_is_not_blocked(anon_client):
         headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
     )
     assert res.status_code != 401
-
-
-# --- Setup --------------------------------------------------------------------------------------
-
-def test_setup_flow(anon_client, data_dir):
-    code_file = Path(data_dir) / "setup_code.txt"
-    assert code_file.exists()
-    if os.name == "posix":
-        assert _mode(code_file) == 0o600
-    code = _setup_code(data_dir)
-    assert re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}", code)
-
-    res = anon_client.post("/api/auth/setup", json={"setup_code": "AAAA-BBBB-CCCC", "password": PASSWORD})
-    assert res.status_code == 403
-    res = anon_client.post("/api/auth/setup", json={"setup_code": code, "password": "short"})
-    assert res.status_code == 400
-    assert not auth.is_password_set()
-
-    # Codes are case- and dash-insensitive.
-    res = anon_client.post("/api/auth/setup", json={"setup_code": code.lower().replace("-", ""), "password": PASSWORD})
-    assert res.status_code == 200
-    assert res.json() == {"ok": True}
-    assert "co_session=" in res.headers["set-cookie"]
-    assert auth.is_password_set()
-    assert not code_file.exists()
-
-    # The setup cookie signs the browser in.
-    assert anon_client.get(PROTECTED).status_code == 200
-    status = anon_client.get("/api/auth/status").json()
-    assert status == {"authenticated": True, "method": "session", "password_set": True, "setup_required": False}
-
-    res = anon_client.post("/api/auth/setup", json={"setup_code": code, "password": "another password 123"})
-    assert res.status_code == 409
 
 
 def test_auth_file_stores_only_hashes(anon_client, data_dir):
@@ -224,14 +186,6 @@ def test_sixth_bad_login_is_rate_limited(anon_client):
     assert _login(anon_client).status_code == 429
 
 
-def test_bad_setup_codes_are_rate_limited(anon_client):
-    for _ in range(5):
-        res = anon_client.post("/api/auth/setup", json={"setup_code": "AAAA-BBBB-CCCC", "password": PASSWORD})
-        assert res.status_code == 403
-    res = anon_client.post("/api/auth/setup", json={"setup_code": "AAAA-BBBB-CCCC", "password": PASSWORD})
-    assert res.status_code == 429
-
-
 def test_successful_logins_do_not_count_towards_the_limit(anon_client):
     auth.set_password(PASSWORD)
     for _ in range(7):
@@ -275,37 +229,6 @@ def test_origin_matching_behind_proxy(anon_client):
     assert res.status_code == 200
 
 
-# --- Change password ----------------------------------------------------------------------------
-
-def test_change_password_revokes_other_sessions(app, anon_client):
-    auth.set_password(PASSWORD)
-    other = TestClient(app)
-    assert _login(anon_client).status_code == 200
-    assert _login(other).status_code == 200
-    assert other.get(PROTECTED).status_code == 200
-
-    body = {"current_password": "wrong password!", "new_password": "a brand new password"}
-    assert anon_client.post("/api/auth/change-password", json=body).status_code == 403
-    body = {"current_password": PASSWORD, "new_password": "short"}
-    assert anon_client.post("/api/auth/change-password", json=body).status_code == 400
-
-    body = {"current_password": PASSWORD, "new_password": "a brand new password"}
-    res = anon_client.post("/api/auth/change-password", json=body)
-    assert res.status_code == 200
-    assert res.json() == {"ok": True}
-
-    assert anon_client.get(PROTECTED).status_code == 200  # the caller stays signed in
-    assert other.get(PROTECTED).status_code == 401
-    assert _login(other).status_code == 401
-    assert _login(other, "a brand new password").status_code == 200
-
-
-def test_change_password_requires_auth(anon_client):
-    auth.set_password(PASSWORD)
-    body = {"current_password": PASSWORD, "new_password": "a brand new password"}
-    assert anon_client.post("/api/auth/change-password", json=body).status_code == 401
-
-
 # --- Headers ------------------------------------------------------------------------------------
 
 def _assert_security_headers(res):
@@ -333,7 +256,6 @@ def test_cli_set_password_status_and_revoke(anon_client, monkeypatch, capsys, da
     monkeypatch.setattr(sys, "stdin", io.StringIO(PASSWORD + "\n"))
     assert cli.main(["set-password", "--stdin"]) == 0
     assert auth.is_password_set()
-    assert not (Path(data_dir) / "setup_code.txt").exists()
 
     assert _login(anon_client).status_code == 200
     capsys.readouterr()

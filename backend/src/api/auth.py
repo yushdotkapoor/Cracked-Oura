@@ -7,15 +7,14 @@ Three ways to authenticate, tried in this order:
 - Ring upload app: a device token `Authorization: Bearer cor1_...` (backend/src/ring/devices.py,
   design B1). It is valid only under /api/ring/v1/. A `cor1_` bearer that does not verify is
   refused with 401 `bad_token` and never falls through to the session cookie.
-- Browser/phone: a password (scrypt) is set once, either with the one-time setup code printed
-  at startup or with `python -m backend.src.cli set-password`. Logging in issues an HttpOnly
-  `co_session` cookie; the server keeps only a SHA-256 of each session token.
+- Password: set or changed only with `python -m backend.src.cli set-password` (scrypt). Logging in
+  issues an HttpOnly `co_session` cookie; the server keeps only a SHA-256 of each session token.
 
 Public interface:
 - install_auth(app) registers the auth middleware, the /api/auth/* router and the
   security-header middleware. main.py calls it once, after including the other routers and
   before mounting static files.
-- is_password_set() reports whether a web/remote password has been configured.
+- is_password_set() reports whether a password has been configured.
 
 State lives in <data_dir>/auth.json (mode 0600, written atomically). Login rate-limit counters
 are kept in memory only.
@@ -34,7 +33,6 @@ import math
 import os
 import re
 import secrets
-import sys
 import tempfile
 import threading
 import time
@@ -59,15 +57,6 @@ from backend.src.ring.errors import ring_error
 
 logger = logging.getLogger("Auth")
 
-# The setup code goes to the console only, not to backend_debug.log.
-_console = logging.getLogger("Auth.setup")
-_console.propagate = False
-_console.setLevel(logging.WARNING)
-if not _console.handlers:
-    _handler = logging.StreamHandler(sys.stderr)
-    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    _console.addHandler(_handler)
-
 # --- Settings ------------------------------------------------------------------------------
 
 TOKEN_ENV = "CRACKED_OURA_API_TOKEN"
@@ -84,10 +73,8 @@ SCRYPT_PARAMS = {"n": 2**15, "r": 8, "p": 1, "dklen": 32}
 SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 AUTH_FILE_NAME = "auth.json"
-SETUP_CODE_FILE_NAME = "setup_code.txt"
-_SETUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I
 
-PUBLIC_API_PATHS = frozenset({"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/setup"})
+PUBLIC_API_PATHS = frozenset({"/api/health", "/api/auth/status", "/api/auth/login"})
 DEFAULT_DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _SCOPE_KEY = "cracked_oura.auth"
@@ -117,10 +104,6 @@ def _auth_path() -> Path:
     return get_user_data_dir() / AUTH_FILE_NAME
 
 
-def _setup_code_path() -> Path:
-    return get_user_data_dir() / SETUP_CODE_FILE_NAME
-
-
 def _empty_state() -> dict[str, Any]:
     return {"version": 1, "password": None, "sessions": {}}
 
@@ -145,7 +128,7 @@ def _load_state() -> dict[str, Any]:
             if not isinstance(data, dict) or not isinstance(data.get("sessions", {}), dict):
                 raise ValueError("unexpected structure")
         except (OSError, ValueError) as e:
-            # Fail closed: treat the password as set (no setup code, no logins) until it is reset.
+            # Fail closed: treat the password as set (no logins) until it is reset.
             logger.error(
                 "Could not read %s (%s). Logins are disabled until you run "
                 "`python -m backend.src.cli set-password`.", path, e,
@@ -288,70 +271,6 @@ def _valid_session_hash(token: Optional[str]) -> Optional[str]:
     token_hash = _hash_token(token)
     session = _load_state()["sessions"].get(token_hash)
     return token_hash if _session_active(session, time.time()) else None
-
-
-# --- Setup code ----------------------------------------------------------------------------
-
-_setup_code: Optional[str] = None
-
-
-def _normalize_code(code: str) -> str:
-    return "".join(ch for ch in code.upper() if ch.isalnum())
-
-
-def _issue_setup_code(announce: bool = True) -> None:
-    """Generate a fresh one-time setup code, save it to <data_dir>/setup_code.txt and print it."""
-    global _setup_code
-    raw = "".join(secrets.choice(_SETUP_CODE_ALPHABET) for _ in range(12))
-    code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
-    path = _setup_code_path()
-    with _lock:
-        _setup_code = code
-        try:
-            _write_private_file(path, code + "\n")
-        except OSError as e:
-            logger.error("Could not write the setup code file %s: %s", path, e)
-    if announce:
-        _announce_setup_code(code, path)
-
-
-def _announce_setup_code(code: str, path: Path) -> None:
-    _console.warning(
-        "No password is set for browser/phone access. Setup code: %s (also saved to %s). "
-        "Enter it on the setup screen, or run `python -m backend.src.cli set-password`.",
-        code, path,
-    )
-
-
-def _reuse_or_issue_setup_code() -> None:
-    """Keep a still-unused code from setup_code.txt, otherwise issue a new one.
-
-    Dev auto-reload imports the app in more than one process. Without this each process would
-    print a different code and only the last one written to the file would work.
-    """
-    global _setup_code
-    path = _setup_code_path()
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        existing = ""
-    normalized = _normalize_code(existing)
-    if len(normalized) == 12 and all(ch in _SETUP_CODE_ALPHABET for ch in normalized):
-        with _lock:
-            _setup_code = existing
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
-        _announce_setup_code(existing, path)
-        return
-    _issue_setup_code()
-
-
-def _clear_setup_code() -> None:
-    global _setup_code
-    with _lock:
-        _setup_code = None
-        with contextlib.suppress(OSError):
-            _setup_code_path().unlink(missing_ok=True)
 
 
 # --- Rate limiting -------------------------------------------------------------------------
@@ -749,18 +668,8 @@ class SecurityHeadersMiddleware:
 router = APIRouter(tags=["auth"])
 
 
-class SetupRequest(BaseModel):
-    setup_code: str
-    password: str
-
-
 class LoginRequest(BaseModel):
     password: str
-
-
-class ChangePasswordRequest(BaseModel):
-    current_password: str
-    new_password: str
 
 
 def _set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
@@ -793,38 +702,6 @@ def auth_status(request: Request) -> dict[str, Any]:
 
 
 # Plain `def` endpoints: FastAPI runs them in a worker thread, so scrypt doesn't block the event loop.
-@router.post("/api/auth/setup")
-def auth_setup(body: SetupRequest, request: Request) -> JSONResponse:
-    client = _client_key(request)
-    attempt = _limiter.acquire(client)
-    with _lock:
-        if is_password_set():
-            _limiter.release(client, attempt)
-            raise HTTPException(status_code=409, detail="A password is already set. Sign in instead.")
-        if _setup_code is None:
-            _issue_setup_code()  # e.g. auth.json was removed while the server was running
-        expected = _normalize_code(_setup_code or "")
-        if not expected or not hmac.compare_digest(_normalize_code(body.setup_code).encode(), expected.encode()):
-            raise HTTPException(status_code=403, detail="Invalid setup code")
-        _limiter.release(client, attempt)
-        problem = password_problem(body.password)
-        if problem:
-            raise HTTPException(status_code=400, detail=problem)
-        record = _hash_password(body.password)
-
-        def apply(data: dict[str, Any]) -> str:
-            data["password"] = record
-            data["sessions"] = {}
-            return _create_session(data)
-
-        token = _mutate(apply)
-        _clear_setup_code()
-    logger.info("Web access password configured via setup code.")
-    response = JSONResponse({"ok": True})
-    _set_session_cookie(response, request, token)
-    return response
-
-
 @router.post("/api/auth/login")
 def auth_login(body: LoginRequest, request: Request) -> JSONResponse:
     client = _client_key(request)
@@ -862,37 +739,6 @@ def auth_logout(request: Request) -> JSONResponse:
     return response
 
 
-@router.post("/api/auth/change-password")
-def auth_change_password(body: ChangePasswordRequest, request: Request) -> dict[str, bool]:
-    info = _request_auth(request)
-    if not info.authenticated:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    client = _client_key(request)
-    attempt = _limiter.acquire(client)
-    record = _load_state().get("password")
-    if record is None:
-        _limiter.release(client, attempt)
-        raise HTTPException(status_code=409, detail="No password has been set up yet.")
-    # 403 rather than 401: the caller is signed in, only the confirmation is wrong.
-    if not _verify_password(body.current_password, record):
-        raise HTTPException(status_code=403, detail="Current password is incorrect")
-    _limiter.release(client, attempt)
-    problem = password_problem(body.new_password)
-    if problem:
-        raise HTTPException(status_code=400, detail=problem)
-    new_record = _hash_password(body.new_password)
-    keep = info.session_hash if info.method == "session" else None
-
-    def apply(data: dict[str, Any]) -> None:
-        data["password"] = new_record
-        sessions = data.get("sessions", {})
-        data["sessions"] = {keep: sessions[keep]} if keep and keep in sessions else {}
-
-    _mutate(apply)
-    logger.info("Web access password changed; other sessions revoked.")
-    return {"ok": True}
-
-
 # --- Public API ----------------------------------------------------------------------------
 
 def install_auth(app: FastAPI) -> None:
@@ -914,11 +760,12 @@ def install_auth(app: FastAPI) -> None:
     app.add_middleware(SecurityHeadersMiddleware, docs_paths=docs_paths)
 
     if not is_password_set():
-        _reuse_or_issue_setup_code()
+        logger.warning("No password is set, so no one can sign in. Set one with "
+                       "`python -m backend.src.cli set-password`.")
 
 
 def is_password_set() -> bool:
-    """True if a web/remote access password has been configured."""
+    """True if a password has been configured."""
     return _load_state().get("password") is not None
 
 
@@ -951,7 +798,6 @@ def set_password(password: str) -> None:
         data["sessions"] = {}
 
     _mutate(apply)
-    _clear_setup_code()
 
 
 def revoke_all_sessions() -> int:
@@ -979,15 +825,13 @@ def auth_summary() -> dict[str, Any]:
         "password_updated_at": record.get("updated_at") if isinstance(record, dict) else None,
         "scrypt_params": {k: record.get(k) for k in ("n", "r", "p")} if isinstance(record, dict) else None,
         "active_sessions": len(active),
-        "setup_code_file": str(_setup_code_path()) if _setup_code_path().exists() else None,
     }
 
 
 def _reset_state_for_tests() -> None:
-    """Forget the password, sessions and rate-limit counters, and issue a fresh setup code."""
+    """Forget the password, sessions and rate-limit counters."""
     with _lock:
         with contextlib.suppress(OSError):
             _auth_path().unlink(missing_ok=True)
         _cache["key"], _cache["data"] = None, None
         _limiter.reset()
-        _issue_setup_code(announce=False)

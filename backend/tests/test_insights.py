@@ -8,7 +8,6 @@ import pytest
 
 from backend.src import insights
 from backend.src.devtools.synthetic_export import KNOWN_EFFECTS, TAG_CODES
-from backend.src.metric_catalog import CATALOG, load_daily
 
 ALCOHOL = KNOWN_EFFECTS["alcohol"]["tag_type_code"]
 LATE_MEAL = KNOWN_EFFECTS["late_meal"]["tag_type_code"]
@@ -213,86 +212,6 @@ def test_anomalies_min_z_and_limit(full_range):
     assert len(insights.anomalies(*full_range)["anomalies"]) == min(50, everything["counts"]["total"])
 
 
-def test_steps_and_activity_score_strongly_correlated(full_range):
-    result = insights.correlations("activity.score", *full_range)
-    steps = next(r for r in result["results"] if r["id"] == "activity.steps")
-    assert steps["rho"] >= 0.5 and steps["strength"] == "strong"
-    assert steps["derived"] is False and steps["significant"] is True
-    assert 0 < steps["ci_low"] < steps["rho"] < steps["ci_high"] <= 1
-    assert steps["p"] < 1e-6
-    assert 3 <= steps["n_eff"] <= steps["n"]
-
-
-def test_effective_sample_size_reflects_autocorrelation(full_range):
-    # The planted HRV trend makes HRV autocorrelated, so HRV pairs carry fewer independent days.
-    results = insights.correlations("night.average_hrv", *full_range)["results"]
-    assert all(3 <= r["n_eff"] <= r["n"] for r in results)
-    assert any(r["n_eff"] < 0.95 * r["n"] for r in results)
-    for r in results:
-        assert r["ci_low"] <= r["rho"] <= r["ci_high"]
-
-
-def test_total_sleep_and_sleep_score_positive(full_range):
-    result = insights.correlations("sleep.score", *full_range)
-    total = next(r for r in result["results"] if r["id"] == "night.total_sleep")
-    assert total["rho"] > 0.5 and total["derived"] is False
-    # Its own contributor is flagged as derived and listed after every independent pair.
-    contributor = next(r for r in result["results"] if r["id"] == "sleep.total_sleep")
-    assert contributor["derived"] is True
-    flags = [r["derived"] for r in result["results"]]
-    assert flags == sorted(flags)
-    independent = [abs(r["rho"]) for r in result["results"] if not r["derived"]]
-    assert independent == sorted(independent, reverse=True)
-    assert all(r["n"] >= 20 for r in result["results"])
-    assert "sleep.score" not in {r["id"] for r in result["results"]}
-
-
-def test_lag_one_pairs_today_with_tomorrow(full_range):
-    start, end = full_range
-    result = insights.correlation("sleep.score", "readiness.score", start, end, lag=1)
-    df = load_daily(["sleep.score", "readiness.score"], start, end)
-    for p in result["points"][:20]:
-        d = date.fromisoformat(p["t"])
-        assert p["x"] == df.at[d, "sleep.score"]
-        assert p["y"] == df.at[d + timedelta(days=1), "readiness.score"]
-    assert result["n"] == (end - start).days  # every day but the last has a next day
-    assert insights.correlations("readiness.score", start, end, lag=1)["n_days"] == (end - start).days
-
-
-def test_single_correlation_detail(full_range):
-    r = insights.correlation("activity.steps", "activity.score", *full_range)
-    assert r["rho"] > 0.5 and r["slope"] > 0 and r["n"] == len(r["points"])
-    assert 1 <= len(r["bins"]) <= 5
-    assert sum(b["n"] for b in r["bins"]) == r["n"]
-    means = [b["y_mean"] for b in r["bins"]]
-    assert means == sorted(means)  # strongly increasing relationship
-    assert r["x_label"] == "Steps" and r["y_label"] == "Activity score"
-
-
-def test_hrv_trend_visible_in_compare(full_range):
-    start, end = full_range
-    result = insights.compare(end - timedelta(days=59), end, start, start + timedelta(days=59),
-                              ids=["night.average_hrv"])
-    hrv = result["metrics"][0]
-    assert hrv["diff"] > 3 and hrv["good"] is True  # planted trend: +8 ms over the period
-    assert result["a"]["days"] == result["b"]["days"] == 60
-    assert len(result["series"]["night.average_hrv"]["a"]) == 60
-    assert result["series"]["night.average_hrv"]["a"][0]["offset"] == 0
-
-
-def test_compare_defaults_this_week_vs_last(seeded_db):
-    end = seeded_db["end"]
-    result = insights.compare()
-    assert result["a"] == {"start": (end - timedelta(days=6)).isoformat(), "end": end.isoformat(), "days": 7}
-    assert result["b"] == {"start": (end - timedelta(days=13)).isoformat(),
-                           "end": (end - timedelta(days=7)).isoformat(), "days": 7}
-    assert [m["id"] for m in result["metrics"]] == list(insights.KEY_METRICS)
-    for m in result["metrics"]:
-        if m["a_mean"] is not None and m["b_mean"] is not None:
-            unit = 10 ** -(CATALOG[m["id"]].decimals + 1)  # each value is rounded to this
-            assert m["diff"] == pytest.approx(m["a_mean"] - m["b_mean"], abs=1.5 * unit)
-
-
 def test_baselines_latest_day(seeded_db):
     result = insights.baselines()
     assert result["day"] == seeded_db["end"].isoformat() and result["window_days"] == 28
@@ -341,68 +260,44 @@ def test_weekly_summary_flags_illness_week(full_range):
     assert any(s.startswith("Possible illness") for s in summary["sentences"])
 
 
-# --- API -----------------------------------------------------------------------------------------
+# --- String parameters (as the phone's screens pass them) ----------------------------------------
 
-@pytest.mark.parametrize("url, keys", [
-    ("/api/insights/baselines", {"day", "window_days", "metrics"}),
-    ("/api/insights/baselines?day=2026-11-01&ids=sleep.score,night.average_hrv", {"day", "window_days", "metrics"}),
-    ("/api/insights/baseline-series?id=sleep.score", {"id", "label", "unit", "points"}),
-    ("/api/insights/anomalies", {"anomalies", "events", "counts"}),
-    ("/api/insights/anomalies?min_z=3&limit=5", {"anomalies", "events", "counts"}),
-    ("/api/insights/correlations?target=sleep.score&lag=1", {"target", "lag", "n_days", "results"}),
-    ("/api/insights/correlation?x=activity.steps&y=activity.score",
-     {"x", "y", "lag", "rho", "n", "n_eff", "ci_low", "ci_high", "p", "slope", "intercept", "points", "bins"}),
-    ("/api/insights/tags?ids=night.average_hrv", {"tags"}),
-    ("/api/insights/compare?a_start=2026-11-01&a_end=2026-11-30", {"a", "b", "metrics", "series"}),
-    ("/api/insights/summary", {"week_start", "week_end", "headline", "sentences", "highlights", "metrics"}),
-    ("/api/insights/summary?week_end=2026-10-15", {"week_start", "week_end", "headline", "sentences"}),
+@pytest.mark.parametrize("call, keys", [
+    (lambda: insights.baselines(), {"day", "window_days", "metrics"}),
+    (lambda: insights.baselines("2026-11-01", "sleep.score,night.average_hrv"), {"day", "window_days", "metrics"}),
+    (lambda: insights.baseline_series("sleep.score"), {"id", "label", "unit", "points"}),
+    (lambda: insights.anomalies(), {"anomalies", "events", "counts"}),
+    (lambda: insights.anomalies(None, None, "3", "5"), {"anomalies", "events", "counts"}),
+    (lambda: insights.tag_impact(None, None, "night.average_hrv"), {"tags"}),
+    (lambda: insights.weekly_summary(), {"week_start", "week_end", "headline", "sentences", "highlights", "metrics"}),
+    (lambda: insights.weekly_summary("2026-10-15"), {"week_start", "week_end", "headline", "sentences"}),
 ])
-def test_endpoints(client, seeded_db, url, keys):
-    response = client.get(url)
-    assert response.status_code == 200, response.text
-    assert keys <= set(response.json())
+def test_string_parameters(seeded_db, call, keys):
+    assert keys <= set(call())
 
 
-def test_anomaly_params_over_api(client, seeded_db):
-    body = client.get("/api/insights/anomalies?min_z=3&limit=5").json()
+def test_anomaly_params_as_strings(seeded_db):
+    body = insights.anomalies(None, None, "3", "5")
     assert len(body["anomalies"]) <= 5 and all(abs(a["z"]) >= 3 for a in body["anomalies"])
 
 
-def test_endpoint_values_match_python_api(client, seeded_db):
-    assert client.get("/api/insights/summary").json() == insights.weekly_summary()
-    assert client.get("/api/insights/baselines?ids=sleep.score").json() == insights.baselines(ids="sleep.score")
-    compare = client.get("/api/insights/compare?a_start=2026-11-01&a_end=2026-11-30").json()
-    assert compare["b"] == {"start": "2026-10-02", "end": "2026-10-31", "days": 30}
-
-
-@pytest.mark.parametrize("url", [
-    "/api/insights/baselines?day=yesterday",
-    "/api/insights/baselines?ids=sleep.score,nope",
-    "/api/insights/baseline-series",
-    "/api/insights/baseline-series?id=nope",
-    "/api/insights/baseline-series?id=sleep.score&start=2026-11-30&end=2026-01-01",
-    "/api/insights/anomalies?start=2026-13-01",
-    "/api/insights/anomalies?start=1990-01-01&end=2026-01-01",
-    "/api/insights/anomalies?min_z=abc",
-    "/api/insights/anomalies?min_z=0.5",
-    "/api/insights/anomalies?limit=0",
-    "/api/insights/anomalies?limit=2.5",
-    "/api/insights/correlations",
-    "/api/insights/correlations?target=sleep.score&lag=2",
-    "/api/insights/correlations?target=sleep.score&lag=x",
-    "/api/insights/correlation?x=sleep.score",
-    "/api/insights/correlation?x=sleep.score&y=nope",
-    "/api/insights/tags?end=30-11-2026",
-    "/api/insights/tags?ids=,bad.metric",
-    "/api/insights/compare?a_start=2026-11-10&a_end=2026-11-01",
-    "/api/insights/compare?b_start=2026-11-10&b_end=2026-11-01",
-    "/api/insights/summary?week_end=soon",
+@pytest.mark.parametrize("call", [
+    lambda: insights.baselines("yesterday"),
+    lambda: insights.baselines(None, "sleep.score,nope"),
+    lambda: insights.baseline_series(None),
+    lambda: insights.baseline_series("nope"),
+    lambda: insights.baseline_series("sleep.score", "2026-11-30", "2026-01-01"),
+    lambda: insights.anomalies("2026-13-01"),
+    lambda: insights.anomalies("1990-01-01", "2026-01-01"),
+    lambda: insights.anomalies(None, None, "abc"),
+    lambda: insights.anomalies(None, None, "0.5"),
+    lambda: insights.anomalies(None, None, None, "0"),
+    lambda: insights.anomalies(None, None, None, "2.5"),
+    lambda: insights.tag_impact(None, "30-11-2026"),
+    lambda: insights.tag_impact(None, None, ",bad.metric"),
+    lambda: insights.weekly_summary("soon"),
 ])
-def test_invalid_params_are_400(client, seeded_db, url):
-    response = client.get(url)
-    assert response.status_code == 400, response.text
-    assert response.json()["detail"]
-
-
-def test_insights_require_auth(anon_client):
-    assert anon_client.get("/api/insights/summary").status_code == 401
+def test_invalid_params_raise_insights_error(seeded_db, call):
+    with pytest.raises(insights.InsightsError) as raised:
+        call()
+    assert str(raised.value)

@@ -14,7 +14,7 @@ import logging
 import logging.handlers
 import os
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -53,11 +53,7 @@ logger = logging.getLogger("API")
 
 # Imported after logging is configured.
 from backend.src.api.auth import install_auth, is_password_set  # noqa: E402
-from backend.src.api.automation_routes import router as automation_router  # noqa: E402
 from backend.src.api.routes import router  # noqa: E402
-from backend.src.api.data_routes import router as data_router  # noqa: E402
-from backend.src.api.insights_routes import router as insights_router  # noqa: E402
-from backend.src.api.advisor_routes import router as advisor_router  # noqa: E402
 from backend.src.api.ring_routes import router as ring_router  # noqa: E402
 from backend.src.api.app_routes import router as app_router  # noqa: E402
 from backend.src.database import init_db  # noqa: E402
@@ -125,7 +121,6 @@ def _start_ring_decoder() -> Optional[asyncio.Task]:
 async def lifespan(app: FastAPI):
     init_db()
     sync_service.recover_after_restart()
-    scheduler = asyncio.create_task(sync_service.run_scheduler(), name="sync-scheduler")
     decoder = _start_ring_decoder()
     logger.info("API started. Logging to %s", LOG_FILE)
     try:
@@ -139,10 +134,6 @@ async def lifespan(app: FastAPI):
                 pass
             except Exception as e:  # a loop that had already failed must not stop the shutdown
                 logger.error("The ring decode loop had stopped (%s).", e.__class__.__name__)
-        scheduler.cancel()
-        with suppress(asyncio.CancelledError):
-            await scheduler
-        await sync_service.shutdown()
 
 
 app = FastAPI(
@@ -156,10 +147,6 @@ app = FastAPI(
 )
 
 app.include_router(router)
-app.include_router(automation_router)
-app.include_router(data_router)
-app.include_router(insights_router)
-app.include_router(advisor_router)
 app.include_router(ring_router)
 app.include_router(app_router)
 
@@ -227,22 +214,7 @@ def main() -> None:
     # which tests run more than once in one process. Exits with a message when another server holds it.
     ring_role.take_server_lock()
 
-    if getattr(sys, "frozen", False):
-        # PyInstaller bundle (desktop app)
-        try:
-            uvicorn.run(app, host=host, port=port, reload=False)
-        except Exception as e:
-            import traceback
-
-            try:
-                log_path = os.path.join(get_user_data_dir(), "startup_crash.log")
-                with open(log_path, "w", encoding="utf-8") as f:
-                    f.write(f"Startup Crash: {e}\n")
-                    f.write(traceback.format_exc())
-            except OSError:
-                pass
-            raise
-    elif _wants_reload(sys.argv[1:]):
+    if _wants_reload(sys.argv[1:]):
         # Development: auto-reload (run from the repo root)
         uvicorn.run("backend.src.api.main:app", host=host, port=port, reload=True, reload_dirs=["backend"])
     else:
