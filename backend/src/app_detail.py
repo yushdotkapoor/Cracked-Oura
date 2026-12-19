@@ -25,8 +25,8 @@ backend/tests/fixtures/app_v1/release2/<endpoint>_<database>.captured.json are r
 - Every answer is at most app_view.MAX_ANSWER_BYTES. Imported text (tag names inside week sentences and
   reasons, contributor names) is cut as Today cuts it; every list has a fixed cap.
 
-The Sleep tab's ids (SLEEP_TOTALS, SLEEP_BASELINE_IDS) are ported from frontend/src/components/sleep/ids.ts,
-which the web app still uses; a test compares the two lists.
+The Sleep tab's ids (SLEEP_TOTALS, SLEEP_BASELINE_IDS) were ported from the removed web app's sleep/ids.ts;
+a test keeps them equal to a copy of its lists.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ WEEK_REASONS = 3
 METRICS_WINDOW_DAYS = 365  # /metrics lists a metric with a value in the year up to the last data day
 GAP_S = 600  # a step longer than this in a night series is a gap (export detail is every 5 minutes)
 
-# frontend sleep/ids.ts SLEEP_TILES: (id, summary key, divisor to the catalogue's unit)
+# (id, summary key, divisor to the catalogue's unit), as the removed web app's sleep/ids.ts SLEEP_TILES had them
 SLEEP_TOTALS = (
     ("night.total_sleep", "total_sleep_s", 3600),
     ("night.deep_sleep", "deep_s", 3600),

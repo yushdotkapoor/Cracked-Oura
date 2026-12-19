@@ -25,7 +25,7 @@
 #      deployed commit, detached. Only when HEAD is the deployed commit after that is there nothing to do (and
 #      never on the first run);
 #   4. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
-#      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
+#      `uv = ...` line when uv made it). There is no web UI to build;
 #   5. takes a backup with deploy/backup-data.sh (its exit 3, archive kept but the S3 copy failed, is a warning);
 #   6. checks that HEAD is still the commit it rebuilt, writes the stop marker (removed only after a clean
 #      update or rollback, so a run killed from here on leaves it), restarts the service, waits for
@@ -57,7 +57,7 @@
 #   CRACKED_OURA_PORT       the port /api/health is asked on (default 27419)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura); backup-data.sh reads it too
 #   UPDATE_HEALTH_WAIT_S    how many seconds to wait for /api/health after a restart (default 60)
-#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl, flock, timeout) is taken from PATH.
+#   Every command (git, uv, curl, sqlite3, systemctl, journalctl, flock, timeout) is taken from PATH.
 
 # Everything runs from main, which bash reads whole before it starts: `git pull` may replace this file.
 main() {
@@ -87,7 +87,7 @@ main() {
 
     # --- 1. Preconditions: every one is checked before anything changes ---------------------------------
     local tool git_dir workdir dirty head return_to_branch="" first=""
-    for tool in git npm curl sqlite3 systemctl journalctl flock timeout; do
+    for tool in git curl sqlite3 systemctl journalctl flock timeout; do
         command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed (or not on PATH)."
     done
     git_dir=$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null) || refuse "$REPO is not a git checkout."
@@ -95,7 +95,7 @@ main() {
     # (-o: else git's detached `git gc --auto` inherits the lock and holds it after the landing returned).
     exec 9>"$git_dir/cracked-oura-update.lock"
     flock -n 9 || refuse "another update.sh run or a landing holds the lock ($git_dir/cracked-oura-update.lock)."
-    # The trap's stderr: a step run as a function (in_frontend) has the log on fd 2 while the trap fires.
+    # The trap's stderr: a step run as a shell function would have the log on fd 2 while the trap fires.
     exec 8>&2
     MARKER=$git_dir/cracked-oura-update.stopped
     SCHEMA_RECORD=$git_dir/cracked-oura-deployed-schema
@@ -255,8 +255,6 @@ run() {
 # uv writes a `uv = <version>` line into the pyvenv.cfg of a venv it makes; such a venv has no pip.
 venv_by_uv() { grep -qE '^[[:space:]]*uv[[:space:]]*=' "$REPO/backend/venv/pyvenv.cfg"; }
 
-in_frontend() { (cd -- "$REPO/frontend" && "$@"); }
-
 # The commit HEAD was on when the unit last started: HEAD's reflog at its ActiveEnterTimestamp. Fails when that
 # is not known: no timestamp, or a reflog that starts later (git then warns and names its oldest entry, a commit
 # checked out after the start).
@@ -271,7 +269,7 @@ started_on() {
     echo "$out"
 }
 
-# The Python packages and the web UI of the commit checked out now (docs/setup.md section 7.1). On a failure
+# The Python packages of the commit checked out now (docs/setup.md section 7.1). On a failure
 # STEP names the step.
 rebuild() {
     if venv_by_uv; then
@@ -283,10 +281,6 @@ rebuild() {
         run "installing the Python packages (pip)" "$PY" -m pip install -r "$REPO/backend/requirements.txt" ||
             return 1
     fi
-    STEP="npm ci"
-    run "npm ci" in_frontend npm ci --legacy-peer-deps || return 1
-    STEP="npm run build:web"
-    run "npm run build:web" in_frontend npm run build:web
 }
 
 # deploy/backup-data.sh of the new commit; BACKUP_FILE is the archive it wrote.

@@ -43,7 +43,6 @@ from conftest import without_git_history
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "deploy" / "remote-access" / "oura-access.sh"
 TEMPLATE = REPO / "deploy" / "remote-access" / "nginx-site.conf.template"
-ICON = REPO / "frontend" / "public" / "apple-touch-icon.png"
 # The last commit that changed the script or the template before add-app was added.
 OLD_COMMIT = "2736ebcbeec1b4625a9af3e296942d2cfc6f58fd"
 HEADER_LINE = "proxy_set_header X-Client-Fingerprint $ssl_client_fingerprint;"
@@ -248,9 +247,6 @@ class Sandbox:
         (deploy / "oura-access.sh").write_bytes(script)
         (deploy / "oura-access.sh").chmod(0o755)
         (deploy / "nginx-site.conf.template").write_bytes(template)
-        public = self.tree(which) / "frontend" / "public"
-        public.mkdir(parents=True)
-        shutil.copy(ICON, public / "apple-touch-icon.png")
         if python_stub:
             venv_bin = self.tree(which) / "backend" / "venv" / "bin"
             venv_bin.mkdir(parents=True)
@@ -478,7 +474,9 @@ def test_usage_gains_only_the_add_app_line_and_three_paragraphs(both):
         # The old script also showed its first two lines of code and a blank line (heavy audit ops-2); now the
         # usage ends with the comment.
         assert old_lines[-3:] == ["set -euo pipefail", "umask 077", ""]
-        assert [line for line in rest if line not in added] == old_lines[:-3]
+        # icon-profile is gone: it put the removed web UI on a home screen.
+        assert [line for line in rest if line not in added] == [
+            line for line in old_lines[:-3] if not line.startswith("  oura-access.sh icon-profile ")]
         assert new_lines[-1] == new_lines[end]
 
 
@@ -570,7 +568,7 @@ def test_init_is_unchanged(tmp_path, old_files):
     fresh = Sandbox(tmp_path)
     fresh.add_tree("new", SCRIPT.read_bytes(), TEMPLATE.read_bytes())
     fresh.add_tree("old", *old_files)
-    for args in (("list",), ("add-device", "mac"), ("revoke-device", "mac"), ("icon-profile",), ("render", "1", "/x")):
+    for args in (("list",), ("add-device", "mac"), ("revoke-device", "mac"), ("render", "1", "/x")):
         rc, _, err = _same(fresh, *args)
         assert rc == 1 and "run 'oura-access.sh init <hostname>' first" in err
     assert _same(fresh, "init")[0] == 1
@@ -591,7 +589,7 @@ def test_init_is_unchanged(tmp_path, old_files):
     assert fresh.cli_calls() == []
 
 
-def test_add_device_list_and_icon_profile_are_unchanged(both):
+def test_add_device_and_list_are_unchanged(both):
     assert _same(both, "list")[1].endswith("Devices:\n  (none)\n")
     assert _same(both, "add-device")[0] == 1
     assert _same(both, "add-device", "Bad_Name")[0] == 1
@@ -602,8 +600,6 @@ def test_add_device_list_and_icon_profile_are_unchanged(both):
     assert rc == 1 and "already exists" in err
     rc, out, _ = _same(both, "list")
     assert rc == 0 and "  mac (expires <DATE>)" in out and "  iphone (expires <DATE>)" in out
-    rc, out, _ = _same(both, "icon-profile")
-    assert rc == 0 and "Wrote <PKI>/home-screen-icon.mobileconfig" in out
     rc, _, err = _same(both, "install")
     assert rc == 1 and "run with sudo" in err
 
@@ -619,9 +615,8 @@ def test_add_device_list_and_icon_profile_are_unchanged(both):
         text = re.sub(r"[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}", "<UUID>", text)
         return re.sub(r"<data>.*?</data>", "<data/>", text, flags=re.S)
 
-    for name in ("devices/mac.mobileconfig", "home-screen-icon.mobileconfig"):
-        assert profile("new", name) == profile("old", name)
-        assert "<UUID>" in profile("new", name)
+    assert profile("new", "devices/mac.mobileconfig") == profile("old", "devices/mac.mobileconfig")
+    assert "<UUID>" in profile("new", "devices/mac.mobileconfig")
     # add-device never calls the ring commands.
     assert both.cli_calls() == []
 
@@ -657,7 +652,9 @@ def test_render_gains_only_the_fingerprint_header(both):
     old_lines, new_lines = old[1].splitlines(), new[1].splitlines()
     added = [line for line in new_lines if line not in old_lines]
     assert [line.strip() for line in added if not line.strip().startswith("#")] == [HEADER_LINE]
-    assert [line for line in new_lines if line not in added] == old_lines
+    # Comments may be reworded (the timeouts' one no longer names the removed advisor); the directives may not.
+    code = [line for line in old_lines if not line.strip().startswith("#")]
+    assert [line for line in new_lines if line not in added and not line.strip().startswith("#")] == code
     # Without arguments bash itself reports the script line, which moved; nothing else differs.
     old, new = both.result("old", "render"), both.result("new", "render")
     assert old[0] == new[0] == 1 and old[1] == new[1] == ""
@@ -1394,8 +1391,8 @@ def _pki_files(box: Sandbox) -> dict:
             for path in [base, *sorted(base.rglob("*"))] for st in [path.lstat()]}
 
 
-@pytest.mark.parametrize("args", [("init", HOST, PORT), ("add-device", "ipad"), ("revoke-device", "mac"),
-                                  ("icon-profile",)], ids=lambda args: args[0])
+@pytest.mark.parametrize("args", [("init", HOST, PORT), ("add-device", "ipad"), ("revoke-device", "mac")],
+                         ids=lambda args: args[0])
 def test_the_commands_that_write_in_the_pki_directory_refuse_to_run_as_root(box, args):
     """
     WP-O review: whatever they made as root was root's, and a chown back as root in a directory the owner can
@@ -1522,7 +1519,7 @@ GREP_FAILURES = ["devfull", "error", "lying", "empty", "late-error"]
 def _leftovers(box: Sandbox, which: str = "new") -> list:
     """Files in the PKI directory other than the ones a finished command leaves there."""
     known = {"access.env", "ca.crt", "ca.key", "ca.srl", "devices", "devices.map", "server.crt", "server.key",
-             "state.lock", "home-screen-icon.mobileconfig"}
+             "state.lock"}
     return sorted(p.name for p in box.pki(which).iterdir() if p.name not in known)
 
 
@@ -1764,7 +1761,7 @@ def test_every_command_refuses_an_ip_address_an_older_init_wrote(box, host):
     refused = (f"error: {env} line 1: HOST {host} is an IP address, {_IP_WHY}; run init with a DNS name and a new "
                "CRACKED_OURA_PKI_DIR (see docs/setup.md step 2.1); refusing to use it\n")
     for args, extra in ((("add-app", "test1"), {}), (("init", HOST), {}), (("add-device", "ipad"), {}),
-                        (("revoke-device", "mac"), {}), (("list",), {}), (("icon-profile",), {}),
+                        (("revoke-device", "mac"), {}), (("list",), {}),
                         (("render", "1", "/x"), {}), (("install",), {"PATH": box.fake_root()})):
         done = box.run("new", *args, **extra)
         assert (done.returncode, done.stdout, done.stderr) == (1, "", refused), args
@@ -2554,18 +2551,6 @@ def test_add_app_runs_of_one_name_at_the_same_time_leave_the_winner_whole(box):
     bundle = json.loads((box.tmp / box.tmp_entries()[0] / "same.ouraring").read_text())
     assert base64.b64decode(bundle["p12_b64"]) == (devices / "same.p12").read_bytes()
     assert box.ring_calls() == [LIST, LIST, ["add-device", "same"]] and not _leftovers(box)
-
-
-def test_icon_profile_holds_the_lock_while_it_writes_the_profile(box):
-    # backup-data.sh copies pki/ under a shared lock, so it must never see the profile half written. The
-    # profile's UUIDs come from `tr`, run while the heredoc fills the already truncated file.
-    log = box.root / "tr.log"
-    lock = box.pki("new") / "state.lock"
-    path = box.stub_path("tr", f'if flock -n -s "{lock}" true; then echo free; else echo held; fi >> "{log}"\n'
-                               f'exec "{shutil.which("tr")}" "$@"\n')
-    done = box.run("new", "icon-profile", PATH=path)
-    assert done.returncode == 0, done.stderr
-    assert log.read_text().splitlines() == ["held", "held"]
 
 
 def test_a_state_change_waits_while_another_process_holds_the_lock(box):

@@ -1,5 +1,5 @@
-// The design tokens against the web dashboard's (frontend/src/styles/tokens.css), the WCAG contrast of every text and
-// fill on the backgrounds it is drawn on, and the value-to-drawing mappings the shared components use.
+// The WCAG contrast of every text and fill of the design tokens on the backgrounds it is drawn on, and the
+// value-to-drawing mappings the shared components use. ThemeValues.Palette is the only source of the colours.
 
 import Foundation
 import XCTest
@@ -8,41 +8,7 @@ import XCTest
 final class ThemeValuesTests: XCTestCase {
     private typealias P = ThemeValues.Palette
 
-    /// Each colour the phone shares with the web, under the web's name.
-    private static let shared: [(String, Int)] = [
-        ("--g-bg-0", P.bg0), ("--g-bg-1", P.bg1), ("--g-bg-2", P.bg2), ("--g-surface-raised-solid", P.surface),
-        ("--g-text", P.text), ("--g-text-muted", P.textMuted), ("--g-text-faint", P.textFaint),
-        ("--g-sleep", P.sleep), ("--g-sleep-2", P.sleep2), ("--g-readiness", P.readiness), ("--g-readiness-2", P.readiness2),
-        ("--g-activity", P.activity), ("--g-activity-2", P.activity2),
-        ("--g-hrv", P.hrv), ("--g-hr", P.hr), ("--g-temp", P.temp), ("--g-steps", P.steps), ("--g-breath", P.breath), ("--g-spo2", P.spo2),
-        ("--g-good", P.good), ("--g-bad", P.bad), ("--g-warn", P.warn), ("--g-neutral", P.neutral),
-        ("--g-stage-deep", P.stageDeep), ("--g-stage-light", P.stageLight), ("--g-stage-rem", P.stageRem), ("--g-stage-awake", P.stageAwake),
-        ("--g-accent", P.accent), ("--g-accent-strong", P.accentStrong),
-    ]
-
     private static let backgrounds = [("bg0", P.bg0), ("bg1", P.bg1), ("bg2", P.bg2), ("surface", P.surface), ("surfaceRaised", P.surfaceRaised)]
-
-    /// Every `--g-name: #rrggbb;` of tokens.css.
-    static func webTokens() throws -> [String: Int] {
-        let css = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("frontend/src/styles/tokens.css")
-        guard let text = try? String(contentsOf: css, encoding: .utf8) else { throw XCTSkip("no frontend tree beside ios/ (\(css.path))") }
-        var tokens: [String: Int] = [:]
-        for match in text.matches(of: try Regex(#"(--g-[a-z0-9-]+)\s*:\s*#([0-9a-fA-F]{6})\s*;"#)) {
-            guard let name = match.output[1].substring, let hex = match.output[2].substring.flatMap({ Int($0, radix: 16) }) else { continue }
-            // A second block (a light theme, say) must not silently win.
-            if tokens.updateValue(hex, forKey: String(name)) != nil { XCTFail("\(name) is defined twice in tokens.css") }
-        }
-        return tokens
-    }
-
-    func testTheSharedColoursAreTheWebsTokens() throws {
-        let web = try Self.webTokens()
-        XCTAssertGreaterThan(web.count, 25, "tokens.css read")
-        for (name, hex) in Self.shared {
-            XCTAssertEqual(web[name], hex, "\(name): web \(web[name].map { String($0, radix: 16) } ?? "none"), app \(String(hex, radix: 16))")
-        }
-    }
 
     func testTheContrastMathsIsWCAGs() {
         XCTAssertEqual(ThemeValues.contrast(0x000000, 0xFFFFFF), 21, accuracy: 1e-9)

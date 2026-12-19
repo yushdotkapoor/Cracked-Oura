@@ -1,14 +1,13 @@
-// The design tokens as plain numbers, so Linux can test them: the colours (dark only, the web dashboard's "Night glow"
-// hexes from frontend/src/styles/tokens.css under the same names), spacing, radii, the WCAG contrast maths and the few
-// value-to-drawing mappings the shared components use. Theme.swift wraps these for SwiftUI.
+// The design tokens as plain numbers, so Linux can test them: the colours (dark only; this palette is their only
+// source), spacing, radii, the WCAG contrast maths and the few value-to-drawing mappings the shared components use. Theme.swift wraps these for SwiftUI.
 
 import Foundation
 
 enum ThemeValues {
-    /// 0xRRGGBB. Every one that shares a name with the web is checked against tokens.css by ThemeValuesTests.
+    /// 0xRRGGBB. ThemeValuesTests checks the contrast of each on the backgrounds it is drawn on.
     enum Palette {
         static let bg0 = 0x06070F, bg1 = 0x0A0D1C, bg2 = 0x161B3D
-        /// Cards. Opaque (the web's --g-surface-raised-solid): glass blur costs GPU and hurts contrast.
+        /// Cards. Opaque: glass blur costs GPU and hurts contrast.
         static let surface = 0x12162E
         static let surfaceRaised = 0x181D3A
 
