@@ -591,6 +591,10 @@ extension Alerts.Alert {
     func link(_ day: DashboardDay) -> DashboardLink? { MetricRoute(id, end: day).map { .metric($0) } }
 }
 
+extension Verdict.Score {
+    func link(_ day: DashboardDay) -> DashboardLink? { id.flatMap { MetricRoute($0, end: day) }.map { .metric($0) } }
+}
+
 extension Week {
     /// The Trends tab on this week; nil for a week whose end is not a day.
     var link: DashboardLink? { DashboardDay(weekEnd).map { .week($0) } }

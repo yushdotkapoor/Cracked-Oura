@@ -141,6 +141,8 @@ public struct TodayFace: Equatable, Sendable {
     public private(set) var takesCode = false
     /// The previous and next day can be asked for: the dashboard is open.
     public private(set) var showsDays = false
+    /// When an old page shown under a failed load was loaded ("06:12").
+    public private(set) var loadedAt: String?
 
     /// `time` writes a phone time for the owner.
     init(_ state: DashboardState, time: (UInt64) -> String) {
@@ -159,7 +161,10 @@ public struct TodayFace: Equatable, Sendable {
         case .loaded(let page): (self.page, showsDays) = (page, true)
         case .stale(let since, _):
             page = since?.page
-            if let since { text = (text ?? "") + " This was loaded at \(time(since.atMs))." }
+            if let since {
+                loadedAt = time(since.atMs)
+                text = (text ?? "") + " This was loaded at \(time(since.atMs))."
+            }
             (button, showsDays) = (Button(tap: .reload, title: "Retry"), true)
         case .needsUpdate, .noData: (button, showsDays) = (Button(tap: .reload, title: "Retry"), true)
         }

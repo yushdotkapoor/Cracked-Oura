@@ -310,6 +310,9 @@ final class TodayScreenTests: XCTestCase {
         let old = face(.stale(since: .init(page: page, atMs: 7), reached: false))
         XCTAssertEqual(old.page, page)
         XCTAssertEqual(old.text, "Can't reach your server. This was loaded at at 7.")
+        XCTAssertEqual(old.loadedAt, "at 7", "the stale banner's time")
+        XCTAssertNil(face(.stale(since: nil, reached: false)).loadedAt)
+        XCTAssertNil(face(.loaded(page)).loadedAt)
         // Every state says or offers something, but the page itself.
         for state in [DashboardState.noServer, .noPasscode, .noAccess(device: "x"), .enteringCode(malformed: false), .asking, .locked, .loading,
                       .refused(device: "x"), .needsUpdate, .noData] + DashboardAccessFailure.allCases.map(DashboardState.accessFailed) {
@@ -504,7 +507,7 @@ final class TodayViewSourceTests: XCTestCase {
     func testAScoreTileDrawsItsLabelAndNote() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("label: score.label"))
-        XCTAssertTrue(view.contains("note: score.caption"))
+        XCTAssertTrue(view.contains("if let note = score.note { Text(verbatim: note)"))
     }
 
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
@@ -534,6 +537,6 @@ final class TodayViewSourceTests: XCTestCase {
                          ".accessibilityChartDescriptor("] {
             XCTAssertTrue(view.contains(expected), expected)
         }
-        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 3, "the stage bar and the chart")
+        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 2, "the stage bar; the spark is SignalSpark's")
     }
 }

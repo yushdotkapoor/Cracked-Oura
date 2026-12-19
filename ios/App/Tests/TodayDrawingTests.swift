@@ -117,4 +117,39 @@ final class TodayDrawingTests: XCTestCase {
                        "empty ones show their fallback")
         XCTAssertEqual(Set([VsUsual.wellAbove, .above, .within, .below, .wellBelow, .unknown].map(\.phrase)).count, 6)
     }
+
+    /// The toolbar's pill: the sync time alone, the state otherwise, in its tone.
+    func testTheSyncPill() {
+        let ok = SyncStrip(kind: .ok, text: "Ring synced 06:12 · battery 64%", showsSyncNow: false)
+        XCTAssertEqual(ok.pill, "06:12")
+        XCTAssertEqual(SyncStrip(kind: .ok, text: "Ring synced Dec 9, 2026 at 6:12 AM", showsSyncNow: false).pill, "Dec 9, 2026 at 6:12 AM")
+        XCTAssertEqual(SyncStrip(kind: .ok, text: "Ring not synced yet", showsSyncNow: false).pill, "Not synced")
+        XCTAssertEqual(SyncStrip(kind: .attention, text: "Ring needs attention", showsSyncNow: false).pill, "Attention")
+        XCTAssertEqual(SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: false).pill, "Pair ring")
+        XCTAssertEqual(ok.tone, .good)
+        XCTAssertEqual(Set([VsUsual.wellAbove, .above, .within, .below, .wellBelow, .unknown].map(\.short)).count, 6)
+    }
+
+    /// The page in Today's order, the tags and workouts in one card, the night's span and figures of its own items,
+    /// and each ring's metric.
+    func testThePageAsTodayDrawsIt() throws {
+        let page = try XCTUnwrap(TodayPage.parse(try DashboardSectionsTests.fixture("all_kinds")))
+        XCTAssertEqual(page.ordered.map(\.kind), ["verdict", "alerts", "night", "tiles", "week", "tags", "workouts"])
+        XCTAssertTrue(page.hasTags)
+        XCTAssertNotNil(page.workouts)
+        for section in page.sections {
+            if case .night(let night)? = section.drawn {
+                let span = try XCTUnwrap(night.span)
+                XCTAssertTrue(span.hasSuffix(" asleep"), span)
+                XCTAssertTrue(span.contains(" – "), span)
+                XCTAssertFalse(night.figures.contains { ["night.bedtime", "night.wake_time", "night.total_sleep"].contains($0.id) })
+                XCTAssertEqual(night.figures.count, night.items.count - 3)
+            }
+            if case .verdict(let verdict)? = section.drawn {
+                XCTAssertEqual(verdict.scores.map(\.family), [.sleep, .readiness, .activity])
+                XCTAssertEqual(verdict.scores.compactMap(\.id), ["sleep.score", "readiness.score", "activity.score"])
+                XCTAssertEqual(verdict.scores[0].link(page.day), MetricRoute("sleep.score", end: page.day).map { .metric($0) })
+            }
+        }
+    }
 }
