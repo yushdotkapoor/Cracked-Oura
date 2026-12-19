@@ -573,7 +573,8 @@ def test_the_closed_sets():
     assert sa.METRICS == {None, "score", "total_sleep", "efficiency", "latency", "restfulness", "timing",
                           "resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
                           "previous_night", "tst", "waso", "moving_share", "lowest_hr", "ln_rmssd",
-                          "early_ln_rmssd", "skin_plateau", "sleep_heart_rate", "sleep_hrv", "activity_met"}
+                          "early_ln_rmssd", "skin_plateau", "sleep_heart_rate", "sleep_hrv", "activity_met",
+                          "meet_daily_targets", "move_every_hour", "stay_active"}
     assert sa.COMPONENTS == {None, "sleep", "readiness", "activity", "stages", "oura_era", "ring_era",
                              "items-motion-1", "own-sw-1"}
     for section in sorted(sa.SECTIONS):

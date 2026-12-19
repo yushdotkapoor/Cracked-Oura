@@ -56,7 +56,7 @@ ATTRIBUTES = ("hardware_id", "firmware", "bootloader", "api")
 _ATTRIBUTE_COLUMNS = {"hardware_id": "hardware_id", "firmware": "firmware_version",
                       "bootloader": "bootloader_version", "api": "api_version"}
 _EXPORT_READING_TABLES = ("heart_rate", "temperature")           # the readings the cutover bound looks at
-_RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery")
+_RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ONE_MS = timedelta(milliseconds=1)
 

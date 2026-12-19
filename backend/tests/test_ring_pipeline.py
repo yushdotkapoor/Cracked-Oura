@@ -39,7 +39,7 @@ DEVICE = "test-phone"
 MIN = 60_000
 HOUR = 3_600_000
 DAY = 86_400_000
-READINGS = ("heart_rate", "temperature", "ring_battery")
+READINGS = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min")
 COUNTERS = ("undated_records", "outside_interval_records", "approx_dated_records", "ambiguous_records",
             "undated_windows", "far_windows")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -322,9 +322,12 @@ def stored_rows(ring: Ring) -> derive.ChunkRows:
                            (len(ring.prefix), ring.prefix))
         names = [d[0] for d in cur.description]
         sessions = [_stored_session(dict(zip(names, r))) for r in cur.fetchall()]
+        activity = [(datetime.fromisoformat(r[0]), *r[1:]) for r in conn.execute(
+            "SELECT timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask "
+            "FROM ring_activity_5min WHERE ring_id = ? ORDER BY timestamp", (ring.id,))]
     finally:
         conn.close()
-    return derive.ChunkRows(hr, temp, batt, sessions)
+    return derive.ChunkRows(hr, temp, batt, sessions, activity)
 
 
 SERIES_FIELDS = ("hr_data", "hrv_data", "average_heart_rate", "average_hrv", "lowest_heart_rate")
@@ -343,6 +346,7 @@ def assert_equals_one_derive(ring: Ring, skip_series: bool = False, one_bin: boo
         assert got.heart_rate == sorted(want.heart_rate)
     assert got.temperature == sorted(want.temperature)
     assert got.ring_battery == sorted(want.ring_battery)
+    assert got.activity == sorted(want.activity)
     expected = sorted(want.sessions, key=lambda s: s["id"])
     if skip_series:
         expected = [{k: v for k, v in s.items() if k not in SERIES_FIELDS} for s in expected]

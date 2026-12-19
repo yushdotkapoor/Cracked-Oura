@@ -1,6 +1,6 @@
 """
 Derivations from decoded ring records (design v3, section F2): the rows of heart_rate, temperature,
-ring_battery and sleep_session that one decode chunk writes.
+ring_battery, sleep_session and ring_activity_5min that one decode chunk writes.
 
 Pure: no I/O, no database, no wall clock. `derive` is a function of exactly its arguments (the samples in
 any order, the time-zone map, the serial, `convert_ds` and `interval`) and the named constants below. It is
@@ -165,6 +165,18 @@ BEAT_MEDIAN_TOLERANCE = Fraction(3, 10)   # |ibi - m| <= 0.3 x m, inclusive
 HR_BIN_MIN_BEATS = 20
 MS_PER_MINUTE = 60_000                    # bpm = 60000 / median ibi
 
+# --- ring_activity_5min (own-scores design 3.8, WP-OS10) ---
+ACTIVITY_BIN_MS = HR_BIN_MS               # the heart_rate grid, so a bin joins its heart_rate row
+ACTIVITY_MINUTE_MS = 60_000
+ACTIVITY_BIN_MINUTES = ACTIVITY_BIN_MS // ACTIVITY_MINUTE_MS
+ACTIVITY_SLOT_MS = MOVEMENT_SLOT_MS       # one 0x47 per 30-s slot (the owner's measured mode: 30 s)
+ACTIVITY_BIN_SLOTS = ACTIVITY_BIN_MS // ACTIVITY_SLOT_MS
+MOTION15_SLOT_MIN_S = 15                  # motion15_mask: slots with >= 15 s (the active rule is applied on read)
+MOVING_SLOT_MIN_S = 1                     # moving_slots: slots with motion >= 1 s
+WEAR_46_INTERVAL_MS = 60_000              # the measured 0x46 interval mode (60 s, owner's count of 2026-12-18)
+WEAR_JOIN_GAP_MS = WEAR_46_INTERVAL_MS // 2  # worn spans this close join: interpolated record times jitter
+WEAR_MIN_SKIN_C = 30.0                    # as raw_metrics.MIN_SKIN_TEMP: a 0x46 record at or above marks wear
+
 # --- ring_battery: the pipeline writes these with each level (the columns are NOT NULL; the ring does not say) ---
 BATTERY_CHARGING = False
 BATTERY_IN_CHARGER = False
@@ -210,12 +222,16 @@ class ChunkRows:
 
     heart_rate: (local timestamp, bpm, source); temperature: (local timestamp, skin_temp in degrees C);
     ring_battery: (local timestamp, level); sessions: one dict per sleep_session row, in order of start.
+    activity: (local timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask), one per
+    5-minute bin holding a 0x46 or 0x47 record; worn_mask bit i is minute i of the bin, known_mask and
+    motion15_mask bit k are 30-s slot k.
     """
 
     heart_rate: list[tuple[datetime, int, str]] = field(default_factory=list)
     temperature: list[tuple[datetime, float]] = field(default_factory=list)
     ring_battery: list[tuple[datetime, int]] = field(default_factory=list)
     sessions: list[dict] = field(default_factory=list)
+    activity: list[tuple[datetime, int, int, int, int, int, int]] = field(default_factory=list)
 
 
 def half_up(value: Union[int, Fraction]) -> int:
@@ -512,6 +528,70 @@ def _battery_rows(samples: Sequence[Sample], tz: TimezoneMap,
     )
 
 
+def _activity_rows(samples: Sequence[Sample], tz: TimezoneMap,
+                   interval: Optional[IntervalBounds]) -> list[tuple[datetime, int, int, int, int, int, int]]:
+    """
+    ring_activity_5min (design 3.8; the Project Agent's rulings D-1 and D-2 of 2026-12-18). Every record outside the
+    interval counts in no bin.
+
+    - Motion: a 0x47 record stamped t fills slot t // 30 s (two in one slot: the larger). Per bin, known_mask has a
+      bit per slot with a record and motion15_mask one per slot with >= 15 s. Which minutes are active is decided on
+      read (scores/activity.py), because the 0x47 coverage is not settled (design 3.8's flag did not close).
+    - Wear: a 0x46 record stamped t whose largest value is >= 30.0 C marks [t - 60 s, t) worn. Spans whose gap is at
+      most 30 s join (D-1): record times are interpolated between anchors (clock.convert), so the 60-s cadence
+      arrives as 60 s +- jitter, and an exact-touch rule would drop minutes. A longer gap (a missing record) stays
+      unworn. A minute is worn when the joined spans cover it whole.
+    - Sleep is not removed here: sessions can be re-merged, so waking is decided on read.
+    """
+    slot_motion: dict[int, int] = {}
+    spans: list[tuple[int, int]] = []
+    bins: set[int] = set()
+    for sample in samples:
+        decoded, at = sample.decoded, sample.unix_ms
+        if not isinstance(decoded, (Motion, Temperatures)) or not _admits(interval, at):
+            continue
+        bins.add(at // ACTIVITY_BIN_MS)
+        if isinstance(decoded, Motion):
+            slot = at // ACTIVITY_SLOT_MS
+            slot_motion[slot] = max(slot_motion.get(slot, 0), decoded.motion_seconds)
+        elif decoded.celsius and max(decoded.celsius) >= WEAR_MIN_SKIN_C:
+            spans.append((at - WEAR_46_INTERVAL_MS, at))
+    worn = _merge_spans(spans, WEAR_JOIN_GAP_MS)
+    worn_starts = [start for start, _ in worn]
+    rows = []
+    for bin_index in sorted(bins):
+        bin_ms = bin_index * ACTIVITY_BIN_MS
+        if not _admits(interval, bin_ms):
+            continue
+        worn_mask = known_mask = motion15_mask = moving = 0
+        for minute in range(ACTIVITY_BIN_MINUTES):
+            start = bin_ms + minute * ACTIVITY_MINUTE_MS
+            i = bisect.bisect_right(worn_starts, start) - 1
+            if i >= 0 and worn[i][1] >= start + ACTIVITY_MINUTE_MS:
+                worn_mask |= 1 << minute
+        first = bin_ms // ACTIVITY_SLOT_MS
+        for k in range(ACTIVITY_BIN_SLOTS):
+            motion = slot_motion.get(first + k)
+            if motion is not None:
+                known_mask |= 1 << k
+                motion15_mask |= (motion >= MOTION15_SLOT_MIN_S) << k
+                moving += motion >= MOVING_SLOT_MIN_S
+        rows.append((_local(tz, bin_ms), worn_mask.bit_count(), moving, known_mask.bit_count(), worn_mask,
+                     known_mask, motion15_mask))
+    return _keep_first_local(rows)
+
+
+def _merge_spans(spans: Iterable[tuple[int, int]], join_gap_ms: int) -> list[tuple[int, int]]:
+    """Sorted, disjoint spans covering the union of `spans`, the gaps of at most `join_gap_ms` filled."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start - merged[-1][1] <= join_gap_ms:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
 def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
            convert_ds: Callable[[int, int], Optional[int]], *,
            interval: Optional[IntervalBounds] = None) -> ChunkRows:
@@ -551,4 +631,5 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
         temperature=_temperature_rows(ordered, tz, interval),
         ring_battery=_battery_rows(ordered, tz, interval),
         sessions=sessions,
+        activity=_activity_rows(ordered, tz, interval),
     )

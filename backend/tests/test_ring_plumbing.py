@@ -31,6 +31,7 @@ RING_TABLES = {
     "ring_device", "ring_upload_batch", "ring_record", "ring_phone_anchor", "ring_timezone",
     "ring_decode_state", "ring_decode_error",
 }
+DECODED_TABLES = {"ring_activity_5min"}  # derived readings, created by create_all (own-scores WP-OS10)
 PROVENANCE_COLUMNS = {"heart_rate.ring_id", "temperature.ring_id", "ring_battery.ring_id"}
 
 # The schema a database had when made by main at 3bfbbf8 (before this package): Base.metadata.create_all
@@ -256,7 +257,7 @@ def test_main_database_gains_the_ring_tables_and_columns_without_loss(tmp_path):
     assert set(result["added_columns"]) == PROVENANCE_COLUMNS
     assert result["previous_version"] == result["version"] == SCHEMA_VERSION
     new_tables = set(inspect(engine).get_table_names())
-    assert new_tables - old_tables == RING_TABLES  # the inspector does not list sqlite_sequence
+    assert new_tables - old_tables == RING_TABLES | DECODED_TABLES  # the inspector does not list sqlite_sequence
     assert old_tables <= new_tables
 
     for table in old_tables:
@@ -436,7 +437,7 @@ def test_database_from_an_older_wp1a_build_upgrades_without_loss(build, tmp_path
 
     assert result["errors"] == [] and result["created_tables"] == []
     assert set(result["added_columns"]) == missing
-    assert set(inspect(engine).get_table_names()) == tables
+    assert set(inspect(engine).get_table_names()) == tables | DECODED_TABLES
     new_rows = _dump(engine, tables)
     for table in tables:
         width = len(old_info[table])

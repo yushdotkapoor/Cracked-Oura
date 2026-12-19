@@ -26,7 +26,8 @@ from .scores import constants as c
 from .scores.night import lookback
 from .scores.readiness import deviation
 
-COMPONENTS = ("sleep", "readiness")  # activity: not computed yet
+SCORED = ("sleep", "readiness")
+COMPONENTS = (*SCORED, "activity")  # activity: measurements only, its score waits for its gate (3.8, D2)
 CONFIG_KEY = "own_scores_shown"
 # The nights a day's score reads before it: body temperature's 60-day spread of deviations, each against the
 # 28 nights before it; HRV's long baseline; timing's regularity.
@@ -78,7 +79,7 @@ def _ring_days(found: dict, start: date, end: date) -> list:
 
 def load(conn: Connection, columns: Iterable[str], start: date, end: date) -> Dict[str, pd.Series]:
     """The own scores of the ring days in [start, end], each a Series indexed by date (missing days absent)."""
-    kinds = [k for k in COMPONENTS if f"{k}_score" in set(columns)]
+    kinds = [k for k in SCORED if f"{k}_score" in set(columns)]
     if not kinds:
         return {}
     found = nights(conn, start, end)
@@ -142,12 +143,27 @@ def component(kind: str, day: date, found: dict) -> dict:
     return entry
 
 
+ACTIVITY_MEASURES = ("worn_min", "active_min", "motion_known_min", "eligible_hours", "moved_hours", "sedentary_hours")
+
+
+def activity(conn: Connection, day: date) -> dict:
+    """The day's own activity measurements (3.8) from the ring's bins, waking minutes only; not a score. Measures
+    are null on a day without bins; valid = at least 600 worn waking minutes."""
+    found = scores.activity_days(conn.connection.driver_connection, "ring", day, day).get(day)
+    return {"id": "own.activity", "version": scores.activity_version(), "valid": bool(found and found["valid"]),
+            "measurements": {k: found[k] if found else None for k in ACTIVITY_MEASURES}}
+
+
 def block(conn: Connection, day: date) -> Optional[dict]:
     """get_day's own_scores: null outside ring intervals; a hidden component is null."""
     if not _in_interval(conn, day):
         return None
     show = shown()
-    found = nights(conn, day, day) if show else {}
-    return {"version": scores.version(),
-            **{kind: component(kind, day, found) if kind in show else None for kind in COMPONENTS},
-            "activity": None}
+    found = nights(conn, day, day) if show & set(SCORED) else {}
+    out = {"version": scores.version(),
+           **{kind: component(kind, day, found) if kind in show else None for kind in SCORED}, "activity": None}
+    # "activity" stays null: the app reads it as a score (app_view._own). The measurements
+    # get their own key, present only when shown, so the block's default shape is unchanged.
+    if "activity" in show:
+        out["activity_measures"] = activity(conn, day)
+    return out

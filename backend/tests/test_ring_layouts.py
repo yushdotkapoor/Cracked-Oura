@@ -113,8 +113,8 @@ def _raises_layout(tag: int, body: bytes) -> LayoutError:
 # Module contract
 
 
-def test_decoder_version_is_1():
-    assert DECODER_VERSION == 1
+def test_decoder_version_is_2():
+    assert DECODER_VERSION == 2  # 2: ring_activity_5min (own-scores 3.8)
 
 
 def test_decoded_tags_are_exactly_the_nine_of_f1():
