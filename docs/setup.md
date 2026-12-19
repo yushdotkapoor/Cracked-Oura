@@ -994,16 +994,26 @@ From here on the archives hold the ring's key and its registration.
    block, never `show-key`'s output: it is the key in clear.
 2. Request the final Oura export now, at https://membership.ouraring.com/data-export. Any export
    requested from now on was requested after R2's last Oura sync, so it holds that sync's readings.
-   When it has arrived, copy the zip to the server (for example `scp <the zip> "$SERVER:"` from the
-   Mac) and import it there:
+   When it has arrived, download the zip into Downloads on the Mac. Then, on the Mac, type the
+   server's ssh name when `read` waits:
+
+   ```sh
+   read -r SERVER
+   ZIP=$(ls -t ~/Downloads/*.zip | head -1)
+   echo "$ZIP"
+   scp "$ZIP" "$SERVER:oura-export.zip"
+   ```
+
+   The `echo` line must name the export you just downloaded; if it names another file, stop and ask.
+   Then, on the server:
 
    ```sh
    cd ~/Oura
-   backend/venv/bin/python -m backend.src.cli import <path-to-zip>
+   backend/venv/bin/python -m backend.src.cli import ~/oura-export.zip
    ```
 
    It asks for the owner password (1.3). Only after the import has succeeded cancel the membership,
-   then delete the zip's copies on the Mac and the server.
+   then delete the copies: `rm ~/oura-export.zip` on the server, and the zip in Downloads on the Mac.
 
 ### 6.11 From now on, never
 

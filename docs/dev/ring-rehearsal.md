@@ -172,8 +172,7 @@ not check those.
 
 ### In the browser
 
-No longer possible: the web dashboard was removed. The checks above read the data the pages read; to see a
-ring night drawn, use the iPhone app against a scratch server.
+No longer possible: the web dashboard was removed. The checks above read the data the pages read.
 
 ## The re-import check
 

@@ -61,7 +61,7 @@ server {
         # Export uploads are streamed to the backend, which enforces its own size limit.
         client_max_body_size 2100m;
         proxy_request_buffering off;
-        # Long export imports need the time.
+        # The AI advisor can take a while to answer.
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
     }

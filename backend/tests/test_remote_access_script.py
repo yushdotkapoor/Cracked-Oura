@@ -196,13 +196,13 @@ sys.exit(99)
 '''
 
 
-def _git_show(path: str) -> bytes:
+def _git_show(path: str, commit: str = OLD_COMMIT) -> bytes:
     try:
         return subprocess.run(
-            ["git", "-C", str(REPO), "show", f"{OLD_COMMIT}:{path}"], check=True, capture_output=True
+            ["git", "-C", str(REPO), "show", f"{commit}:{path}"], check=True, capture_output=True
         ).stdout
     except (OSError, subprocess.CalledProcessError):
-        without_git_history(f"the script as it was before add-app (commit {OLD_COMMIT[:7]}) is not available from git")
+        without_git_history(f"{path} at commit {commit[:7]} is not available from git")
 
 
 def _mode(path: Path) -> int:
@@ -652,13 +652,30 @@ def test_render_gains_only_the_fingerprint_header(both):
     old_lines, new_lines = old[1].splitlines(), new[1].splitlines()
     added = [line for line in new_lines if line not in old_lines]
     assert [line.strip() for line in added if not line.strip().startswith("#")] == [HEADER_LINE]
-    # Comments may be reworded (the timeouts' one no longer names the removed advisor); the directives may not.
-    code = [line for line in old_lines if not line.strip().startswith("#")]
-    assert [line for line in new_lines if line not in added and not line.strip().startswith("#")] == code
+    assert [line for line in new_lines if line not in added] == old_lines
     # Without arguments bash itself reports the script line, which moved; nothing else differs.
     old, new = both.result("old", "render"), both.result("new", "render")
     assert old[0] == new[0] == 1 and old[1] == new[1] == ""
     assert re.sub(r"line \d+", "line N", new[2]) == re.sub(r"line \d+", "line N", old[2])
+
+
+# The site the owner's nginx has installed is rendered from this commit's script and template.
+INSTALLED_COMMIT = "588b552"
+
+
+def test_render_is_byte_for_byte_the_installed_sites(box, initialised):
+    """
+    doctor.sh compares the installed nginx site byte for byte with `render`, and render copies the template's
+    comments too. So any change to the rendered text, a comment included, sends the owner to a sudo install:
+    a change to it must be meant, and then this pin moves with a note to re-install.
+    """
+    box.add_tree("pinned", _git_show("deploy/remote-access/oura-access.sh", INSTALLED_COMMIT),
+                 _git_show("deploy/remote-access/nginx-site.conf.template", INSTALLED_COMMIT))
+    shutil.copytree(initialised, box.pki("pinned"), symlinks=True)
+    args = ("render", "127.0.0.1:27419", "/etc/nginx/cracked-oura")
+    pinned, new = box.result("pinned", *args), box.result("new", *args)
+    assert pinned[0] == 0 and HEADER_LINE in pinned[1]
+    assert new == pinned
 
 
 def test_render_takes_its_arguments_as_text(both):

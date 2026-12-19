@@ -196,7 +196,8 @@ backend.src.cli`, run from the checkout. The step numbers are those of
   says `… records are dated outside this ring's interval and are not decoded`.
   1. Wait until `cli ring status` shows `Ring <SERIAL>: registered`. If its `start` line is the start
      you wrote down in step 6.9, stop here. Otherwise, to show those readings, steps 2 to 4.
-  2. Import again any Oura export you had imported after the archive's date. Do it first: the next
+  2. Import again any Oura export you had imported after the archive's date, with
+     `backend/venv/bin/python -m backend.src.cli import <path-to-zip>` (setup.md step 6.10). Do it first: the next
      command checks the new start against the Oura readings that are there when it runs.
   3. Run `cli ring set-cutover <SERIAL> '<start>' --force` and type the serial when asked. `<start>` is
      the `start` line you wrote down in step 6.9 with its UTC offset, for example

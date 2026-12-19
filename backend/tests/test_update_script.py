@@ -699,6 +699,21 @@ def test_without_timeout_nothing_changes(server, tmp_path):
     assert server.head() == server.old and not (server.state / "calls.log").exists()
 
 
+def test_an_update_needs_no_npm(server, tmp_path):
+    """There is no web UI to build: a server without npm (none on PATH at all) updates."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for folder in server.env(1)["PATH"].split(os.pathsep):
+        for tool in Path(folder).glob("*"):
+            if tool.name != "npm" and not (tools / tool.name).exists():
+                (tools / tool.name).symlink_to(tool)
+    new = server.commit("ok", "second")
+    result = subprocess.run([shutil.which("bash"), str(server.srv / "deploy" / "update.sh")],
+                            env={**server.env(5), "PATH": str(tools)}, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert server.head() == new and server.deployed() == new
+
+
 def test_a_journal_that_cannot_be_read_rolls_back(server):
     server.commit("journal-unreadable", "journal unreadable")
     result = server.run()
