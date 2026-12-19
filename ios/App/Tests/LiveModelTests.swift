@@ -125,6 +125,9 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
     private var stopped = false
     private var waiting: CheckedContinuation<Void, Never>?
     private(set) var runs: [LiveKind] = []
+    private var playedAll = false
+    /// True once `run` has handed over every event: the page shows them.
+    var played: Bool { lock.withLock { playedAll } }
     private var onEvent: (@Sendable (LiveEvent) -> Void)?
 
     func push(_ event: LiveEvent) { lock.withLock { onEvent }?(event) }
@@ -147,6 +150,7 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
             self.onEvent = onEvent
         }
         for event in events { onEvent(event) }
+        lock.withLock { playedAll = true }
         if waitsForStop {
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 let now: Bool = lock.withLock {
@@ -178,7 +182,7 @@ final class LiveModelTests: XCTestCase {
         let fake = FakeLive(events: [beat(800), beat(1000), beat(1200), beat(1000), beat(1000), beat(900, false)], waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.heartRate) }
-        while fake.runs.isEmpty { await Task.yield() }
+        while !fake.played { await Task.yield() }
         let page = model.heartRate
         XCTAssertEqual(page.bpm, 60_000 * 5 / 5000, "the last five at the last valid beat; an invalid one leaves it")
         XCTAssertEqual(page.pulses, 5)
@@ -204,7 +208,7 @@ final class LiveModelTests: XCTestCase {
         let fake = FakeLive(events: [beat(1000), beat(1000), .beatsStopped], waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.heartRate) }
-        while fake.runs.isEmpty { await Task.yield() }
+        while !fake.played { await Task.yield() }
         XCTAssertNil(model.heartRate.bpm)
         XCTAssertEqual(model.heartRate.message, "No reading")
         XCTAssertTrue(model.isRunning)
@@ -221,7 +225,7 @@ final class LiveModelTests: XCTestCase {
             let fake = FakeLive(waitsForStop: true)
             let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
             let run = Task { await model.start(.motion) }
-            while fake.runs.isEmpty { await Task.yield() }
+            while !fake.played { await Task.yield() }
             XCTAssertTrue(model.isRunning)
             model.phaseChanged(background: false)
             XCTAssertEqual(fake.stops, 0, "an active or inactive scene does not stop it")
@@ -241,7 +245,7 @@ final class LiveModelTests: XCTestCase {
         let fake = FakeLive(waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.heartRate) }
-        while fake.runs.isEmpty { await Task.yield() }
+        while !fake.played { await Task.yield() }
         await model.start(.motion)   // returns at once: one runs
         XCTAssertEqual(fake.runs, [.heartRate])
         model.stop()
@@ -257,7 +261,7 @@ final class LiveModelTests: XCTestCase {
         let model = LiveModel(make: { teachRun }, store: GestureStore(files: files), onDetect: { haptics.add(1) })
         XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap"])
         let run = Task { await model.start(.motion) }
-        while teachRun.runs.isEmpty { await Task.yield() }
+        while !teachRun.played { await Task.yield() }
         model.teach("  Circle ")
         XCTAssertEqual(model.motionPage.teaching, "Do “Circle”, then hold still: 0 of 3")
         // The fake's stream: feed the model as the session would.
