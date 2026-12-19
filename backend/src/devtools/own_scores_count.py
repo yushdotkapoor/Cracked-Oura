@@ -55,7 +55,6 @@ _ALLOWED = {
     "nights_with": _COUNT,
     "records": _COUNT, "pairs": _COUNT, "ring_nights": _COUNT, "null_tst_nights": _COUNT,
 }
-# Statement 6: every cell is one of these labels, a count, a decimal, k/N, or "-" (not computable).
 CHECK_LABELS = (
     "0x72 decode errors = 0", "0x72 accepted lengths = 1", "0x72 best statistic p50 in a night < outside",
     "0x72 best kappa >= 0.4", "0x72 merged coverage >= 80% on >= 8/9 of nights", "0x60 decode errors",
@@ -69,7 +68,8 @@ _LABELS6 = frozenset({
     "hr_0x60", "ibi_sum_ratio", "hr_diff_0x5d", "check", "value", "result", "in a night", "outside", "0x72",
     "PASS", "FAIL", "n/a", "-", *(f"v{k}" for k in range(6)), *(f"p{p}" for p in range(10, 100, 10)), *CHECK_LABELS,
 })
-_NUMBER6 = re.compile(r"[0-9]+|[0-9]+\.[0-9]+|[0-9]+/[0-9]+")
+# Only a decimal may be signed: kappa (and its best value) lies in [-1, 1] and rounds to "-0.000" just below 0.
+_NUMBER6 = re.compile(r"[0-9]+|-?[0-9]+\.[0-9]+|[0-9]+/[0-9]+")
 
 
 def _cell6_ok(cell: str) -> bool:

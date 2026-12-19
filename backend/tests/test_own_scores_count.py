@@ -391,13 +391,13 @@ def _acm(v0: float) -> bytes:
     return layouts.encode_sleep_acm([v0, 0.2, 0.2, 0.0, 0.0, 0.0])
 
 
-def _decoded_ring(overlap: int, extra: list = ()) -> list:
+def _decoded_ring(overlap: int, extra: list = (), invert: bool = False) -> list:
     """
     Two long nights of 23:00-02:30 New York time through the real pipeline, and statement 6's tables.
     Night 1: a 0x72 every 30 s (v0 MOVING on odd slots, else STILL), a 0x47 in the first `overlap` of those slots
-    (5 s on odd slots), a 0x60 every 6 s of six 1000-ms beats except one (250, 2047, 4 x 500), six 0x5d pairs at 62
-    bpm. Night 2: a 0x72 (STILL) in 336 of its 420 slots (80 %), ten 0x60 of 1500-ms beats, three 0x5d pairs.
-    Outside: twenty 0x72 at OUTSIDE and a 13-byte 0x60.
+    (5 s on odd slots; on even slots if `invert`), a 0x60 every 6 s of six 1000-ms beats except one (250, 2047,
+    4 x 500), six 0x5d pairs at 62 bpm. Night 2: a 0x72 (STILL) in 336 of its 420 slots (80 %), ten 0x60 of
+    1500-ms beats, three 0x5d pairs. Outside: twenty 0x72 at OUTSIDE and a 13-byte 0x60.
     """
     origin = ms(2025, 12, 1)
     ring = Ring(origin, tz="America/New_York")
@@ -412,7 +412,7 @@ def _decoded_ring(overlap: int, extra: list = ()) -> list:
         t = first + i * 30_000
         put(t + 1000, 0x72, _acm(MOVING if i % 2 else STILL))
         if i < overlap:
-            put(t, 0x47, layouts.encode_motion(5 if i % 2 else 0))
+            put(t, 0x47, layouts.encode_motion(5 if bool(i % 2) != invert else 0))
     for i in range(2100):
         beats = [(250, 0), (2047, 0)] + [(500, 0)] * 4 if i == 0 else [(1000, 0)] * 6
         put(first + i * 6000 + 500, 0x60, layouts.encode_ibi_amplitude(beats))
@@ -485,6 +485,14 @@ def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
     ]
 
 
+def test_statement_6_prints_a_negative_kappa(pipeline_env):  # noqa: F811
+    # 0x47 moves exactly where 0x72 is still: v0 at p10-p70 disagrees on every pair.
+    kappa, checks = (t for i, t in enumerate(_decoded_ring(overlap=420, invert=True)) if i in (3, 5))
+    assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "-1.000" if p <= 70 else "0.000")
+                           for p in range(10, 100, 10)]
+    assert checks[4] == ("0x72 best kappa >= 0.4", "0.000", "FAIL")
+
+
 def test_statement_6_under_200_shared_slots_reads_the_oura_moving_share(pipeline_env):  # noqa: F811
     from backend.src.ring import db as ring_db
 
@@ -540,7 +548,7 @@ def test_statement_6_allow_list_refuses_hex_serials_and_dates(cell):
 
 def test_statement_6_allow_list_takes_its_labels_and_numbers():
     for cell in ("v0", "p10", "p90", "in a night", "0x72", "PASS", "n/a", "-", "12", "0.6941", "8/9",
-                 *own_scores_count.CHECK_LABELS):
+                 "-0.500", "-0.000", *own_scores_count.CHECK_LABELS):
         assert own_scores_count._cell6_ok(cell), cell
 
 
