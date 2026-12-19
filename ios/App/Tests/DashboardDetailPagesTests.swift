@@ -47,6 +47,17 @@ final class DashboardDetailPagesTests: XCTestCase {
         XCTAssertEqual(count, 16)
     }
 
+    /// Our own score's page (N9): the shared shape, decoded whole.
+    func testTheOwnMetricFixtureDecodes() throws {
+        let name = "metric_own_ring_only"
+        let body = try Self.fixture(name)
+        let parsed = try XCTUnwrap(DetailBody.parse(body, for: try Self.path("metric", body)), name)
+        try Self.compare(parsed, with: try Self.raw(body), name)
+        guard case .metric(let page) = parsed else { return XCTFail(name) }
+        XCTAssertEqual(page.id.text, "own.readiness_score")
+        XCTAssertEqual(page.contributors.map(\.label).last, "Previous night")
+    }
+
     /// What was decoded is all there was: counts and values against the raw JSON.
     static func compare(_ parsed: DetailBody, with json: [String: Any], _ name: String) throws {
         func list(_ value: Any?) -> [Any] { value as? [Any] ?? [] }
