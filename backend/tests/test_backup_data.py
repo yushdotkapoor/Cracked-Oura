@@ -1749,3 +1749,209 @@ def test_docs_setup_and_restore_commands_are_safe_to_follow():
     # Testing never reaches the real keyring: GNUPGHOME is set explicitly.
     assert "must set `GNUPGHOME`" in text
     assert "can be read and written" in _section(text, "### 4. Set the fingerprint")
+
+
+# --- S3: the optional off-machine copy (a fake aws only; no real AWS call is ever made) ------------
+
+S3_URL = "s3://test-bucket.example/nightly/server-1/"
+
+
+def _fake_aws(s: Scratch, exit_code: int = 0) -> Tuple[Path, Path, Path]:
+    """
+    A fake `aws` in its own directory: it appends its arguments (one per line, then a `--end--` line) to a
+    log, copies the file it is given to an `uploaded` directory under the S3 key's base name, and exits
+    with exit_code. Returns (its directory, the log, the uploaded directory).
+    """
+    bin_dir = s.root / "fake-aws-bin"
+    log, uploaded = s.root / "aws-calls.log", s.root / "uploaded"
+    bin_dir.mkdir(mode=0o700, exist_ok=True)
+    uploaded.mkdir(mode=0o700, exist_ok=True)
+    (bin_dir / "aws").write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" --end-- >>'{log}'\n"
+        f'[ "$#" = 6 ] && cp -- "$5" \'{uploaded}\'/"${{6##*/}}"\n'
+        f"exit {exit_code}\n"
+    )
+    (bin_dir / "aws").chmod(0o700)
+    return bin_dir, log, uploaded
+
+
+def _aws_calls(log: Path) -> List[List[str]]:
+    if not log.exists():
+        return []
+    calls, current = [], []
+    for line in log.read_text().splitlines():
+        if line == "--end--":
+            calls.append(current)
+            current = []
+        else:
+            current.append(line)
+    return calls
+
+
+def _path_without_aws() -> str:
+    """A PATH with every tool the script needs and no aws (the real one is at /snap/bin/aws on the server)."""
+    dirs: List[str] = []
+    for tool in ("sqlite3", "gpg", "tar", "realpath", "stat", "flock", "mktemp", "timeout", "findmnt", "git",
+                 "sync", "date", "cp", "mv", "rm", "find", "sort", "awk", "grep", "cut", "df", "id", "dirname"):
+        found = shutil.which(tool)
+        if found and os.path.dirname(found) not in dirs:
+            dirs.append(os.path.dirname(found))
+    path = ":".join(dirs)
+    assert shutil.which("aws", path=path) is None, path
+    return path
+
+
+def test_without_s3_aws_is_never_called(scratch, keys):
+    scratch.good_conf()
+    bin_dir, log, _ = _fake_aws(scratch)
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    assert not log.exists()
+    assert len(scratch.archives()) == 1
+    # Output as before: the one "wrote" line, and on stderr only the same-filesystem warning (scratch DEST).
+    assert [line.split(" ", 2)[:2] for line in result.stdout.splitlines()] == [["backup-data:", "wrote"]]
+    assert all("same filesystem" in line for line in result.stderr.splitlines()), result.stderr
+
+
+def test_with_s3_the_new_archive_alone_is_uploaded_once(scratch, keys):
+    # An older archive in DEST must not be uploaded again.
+    _write(scratch.dest / "cracked-oura-20200101T000000Z.tar.gpg", b"old")
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, uploaded = _fake_aws(scratch)
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[-1]
+    assert archive.name != "cracked-oura-20200101T000000Z.tar.gpg"
+    assert _aws_calls(log) == [["s3", "cp", "--only-show-errors", "--", str(archive), S3_URL + archive.name]]
+    assert sorted(p.name for p in uploaded.iterdir()) == [archive.name]
+    assert (uploaded / archive.name).read_bytes() == archive.read_bytes()
+    assert f"copied {archive.name} to {S3_URL}" in result.stdout
+
+
+def test_check_names_the_s3_destination_and_calls_no_aws(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    result = scratch.run("--check", env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    assert f"ok: copies each new archive to {S3_URL}" in result.stdout
+    assert not log.exists() and not scratch.dest.exists()
+
+
+def _assert_s3_failure(scratch: Scratch, keys: Keys, result, rc: int) -> None:
+    assert result.returncode == 3, (result.returncode, result.stderr)
+    archives = scratch.archives()
+    assert len(archives) == 1
+    archive = archives[0]
+    line = f"backup-data: error: the archive is kept at {archive}; the S3 copy failed with exit {rc}."
+    assert line in result.stderr.splitlines(), result.stderr
+    # The local archive is whole: it decrypts, and the status names it.
+    assert _integrity(_restore_db(keys, archive, scratch.root / "restore")) == "ok"
+    assert json.loads((scratch.data / "backup_status.json").read_text())["archive"] == archive.name
+
+
+def test_a_failed_upload_keeps_the_archive_and_exits_3(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch, exit_code=1)
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert len(_aws_calls(log)) == 1
+    _assert_s3_failure(scratch, keys, result, 1)
+
+
+def test_no_aws_anywhere_keeps_the_archive_and_exits_3(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    result = scratch.run(env=scratch.env(PATH=_path_without_aws(), CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
+    assert "the aws CLI is not installed" in result.stderr
+    _assert_s3_failure(scratch, keys, result, 127)
+
+
+def test_aws_off_path_is_found_in_the_fallback_list(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, uploaded = _fake_aws(scratch)
+    result = scratch.run(env=scratch.env(
+        PATH=_path_without_aws(), CRACKED_OURA_BACKUP_AWS_FALLBACKS=f"{scratch.root}/missing/aws {bin_dir}/aws"))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
+
+
+def test_a_snap_aws_on_path_is_refused_and_keeps_the_archive(scratch, keys):
+    # The real snap layout: /snap/bin/aws is a link to /usr/bin/snap. Here: <dir>/aws -> <dir>/snap.
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    (bin_dir / "aws").rename(bin_dir / "snap")
+    (bin_dir / "aws").symlink_to("snap")
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{_path_without_aws()}", CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
+    assert f"the aws on PATH is a snap ({bin_dir}/aws), which cannot run under the backup timer" in result.stderr
+    assert not log.exists()
+    _assert_s3_failure(scratch, keys, result, 126)
+
+
+def test_an_aws_under_the_snap_root_is_refused_and_a_fallback_is_used(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, uploaded = _fake_aws(scratch)
+    snap_bin = scratch.root / "fake-snap" / "bin"
+    snap_bin.mkdir(parents=True, mode=0o700)
+    (snap_bin / "aws").write_text("#!/bin/sh\nexit 99\n")
+    (snap_bin / "aws").chmod(0o700)
+    result = scratch.run(env=scratch.env(
+        PATH=f"{snap_bin}:{_path_without_aws()}", CRACKED_OURA_BACKUP_SNAP_ROOT=str(scratch.root / "fake-snap"),
+        CRACKED_OURA_BACKUP_AWS_FALLBACKS=f"{bin_dir}/aws"))
+    assert result.returncode == 0, result.stderr
+    archive = scratch.archives()[0]
+    assert len(_aws_calls(log)) == 1 and (uploaded / archive.name).read_bytes() == archive.read_bytes()
+    # Without the fallback, the same snap is refused.
+    result = scratch.run(env=scratch.env(
+        PATH=f"{snap_bin}:{_path_without_aws()}", CRACKED_OURA_BACKUP_SNAP_ROOT=str(scratch.root / "fake-snap"),
+        CRACKED_OURA_BACKUP_AWS_FALLBACKS=""))
+    assert result.returncode == 3 and f"is a snap ({snap_bin}/aws)" in result.stderr, result.stderr
+    assert len(_aws_calls(log)) == 1 and len(scratch.archives()) == 2
+
+
+def test_the_upload_runs_without_the_data_directory_lock_but_with_the_dest_lock(scratch, keys):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={S3_URL}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    # The fake aws tries both locks without waiting and records what it got.
+    probe = scratch.root / "locks"
+    (bin_dir / "aws").write_text(
+        "#!/bin/sh\n"
+        f"flock -n '{scratch.data}' true && echo data-free >>'{probe}' || echo data-held >>'{probe}'\n"
+        f"flock -n '{scratch.dest}' true && echo dest-free >>'{probe}' || echo dest-held >>'{probe}'\n"
+    )
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    assert probe.read_text().split() == ["data-free", "dest-held"]
+
+
+@pytest.mark.parametrize("value", [
+    "s3://test-bucket/nightly",            # no trailing /
+    "s3://test-bucket",                    # no / at all
+    "http://test-bucket/nightly/",
+    "s3://test-bucket/night ly/",
+    "s3://Test-Bucket/nightly/",
+    "s3://test-bucket/../nightly/",
+    "s3://test..bucket/nightly/",
+    "s3://test-bucket/./",
+    "s3://test-bucket//",
+    "s3://test-bucket/a\"b/",
+    "s3://test-bucket/$(id)/",
+    "s3://tb/",                            # bucket names are 3 to 63 characters
+    "s3://-test-bucket/",
+])
+def test_bad_s3_values_are_refused_before_any_work(scratch, keys, value):
+    scratch.conf(f"RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3={value}\n")
+    bin_dir, log, _ = _fake_aws(scratch)
+    data_before = _tree(scratch.data)
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 2, result.stderr
+    assert "refused: S3 in" in result.stderr
+    assert not scratch.dest.exists() and not log.exists()
+    assert _tree(scratch.data) == data_before
+
+
+def test_s3_may_be_quoted_and_have_no_prefix(scratch, keys):
+    scratch.conf(f'RECIPIENT={keys.fpr}\nDEST={scratch.dest}\nS3="s3://test-bucket/"\n')
+    bin_dir, log, _ = _fake_aws(scratch)
+    result = scratch.run(env=scratch.env(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"))
+    assert result.returncode == 0, result.stderr
+    assert _aws_calls(log)[0][-1] == "s3://test-bucket/" + scratch.archives()[0].name

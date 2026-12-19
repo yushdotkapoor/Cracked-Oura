@@ -333,6 +333,8 @@ This must print an error. That is what you want: the server holds only the publi
   3.4. 3.4 shows how to check.
 - A warning `DEST (…) is on the same filesystem as the data directory` is expected: an archive on this
   disk dies with it. 3.4 copies every archive to the Mac.
+- Optional: to also upload each archive to an S3 bucket, add an `S3=s3://<bucket>/<prefix>/` line to
+  `backup.conf`; see "Off-machine copy to S3" in [backup.md](backup.md).
 
 **If it fails:** `refused: … Nothing was imported or written.` means the paste held something else than
 one public key: paste only the public block of 3.2. For other messages, find them in the table at the
