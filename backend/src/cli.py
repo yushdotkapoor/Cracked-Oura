@@ -34,7 +34,9 @@ Ring upload (design B1, C and A5):
     python -m backend.src.cli ring diag [<device>] [--delete]  Print (or delete) the sync log a phone sent
                                                          (exit 3: no log, or no such device)
 
-Failed imports kept for retry (through the running service):
+Import an Oura export ZIP, and the failed imports kept for retry (through the running service):
+    python -m backend.src.cli import <path-to-zip> [--url URL] [--password-stdin]
+                                                         Upload the export to the service, which imports it
     python -m backend.src.cli import-retry [<sha256> | --newest] [--url URL] [--password-stdin]
 
 The phone app's Today screen (docs/dev/app-today-timing.md):
@@ -58,7 +60,9 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import sqlite3
+import stat
 import sys
 import time
 import urllib.error
@@ -66,7 +70,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from backend.src.api import auth
@@ -1401,15 +1405,18 @@ def _printable(text: str) -> str:
     return _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
-# --- Failed imports kept for retry (amendment 15 D-1 points 6 and 7; amendment 18 W D-1 point 6; WP2b) ----
+# --- Imports through the service: `cli import`, and the failed imports kept for retry (amendment 15 D-1 points
+# 6 and 7; amendment 18 W D-1 point 6; WP2b) ----------------------------------------------------------------------
 #
-# `cli import-retry` never imports in its own process and opens no database: it calls the running service's
-# GET and POST /api/ingest/retry, so a kept export is imported under the same busy rule as an upload. It signs
-# in with CRACKED_OURA_API_TOKEN when that is set, otherwise with the owner's password (asked at a no-echo
-# prompt, or read from stdin with --password-stdin), and signs out afterwards. The password and the session
-# are never printed, and neither is sent over plain HTTP to another machine.
+# `cli import` and `cli import-retry` never import in their own process and open no database: they call the
+# running service (POST /api/ingest/zip; GET and POST /api/ingest/retry), so every import runs under the
+# service's busy rule. They sign in with CRACKED_OURA_API_TOKEN when that is set, otherwise with the owner's
+# password (asked at a no-echo prompt, or read from stdin with --password-stdin), and sign out afterwards. The
+# password and the session are never printed, and neither is sent over plain HTTP to another machine.
 
+IMPORT_ZIP_ROUTE = "/api/ingest/zip"
 IMPORT_RETRY_ROUTE = "/api/ingest/retry"
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 _HEALTH_ROUTE = "/api/health"
 _LOGIN_ROUTE = "/api/auth/login"
 _LOGOUT_ROUTE = "/api/auth/logout"
@@ -1534,6 +1541,46 @@ class _Service:
             body = None
         return status, body, response_headers
 
+    def upload(self, path: str, export: BinaryIO, size: int, timeout: float):
+        """
+        POSTs `export` (`size` bytes) as the multipart field `file`, as call() answers. It is streamed from the
+        file, never read into memory whole: an export can be gigabytes. http.client, not urllib: the service
+        answers a refused upload (409 busy, 413 too large) before it has read the body and closes, and only
+        http.client lets that answer be read after the send failed.
+        """
+        boundary = secrets.token_hex(16)
+        head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"export.zip\"\r\n"
+                "Content-Type: application/zip\r\n\r\n").encode("ascii")
+        tail = f"\r\n--{boundary}--\r\n".encode("ascii")
+        parts = urlsplit(self.base_url)  # checked by _service_url: http(s), a host, maybe a port, nothing else
+        kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = kind(parts.hostname, parts.port, timeout=timeout)  # no proxy, and a redirect is never followed
+        try:
+            conn.putrequest("POST", path, skip_accept_encoding=True)
+            for name, value in {"Accept": "application/json", **self._credential,
+                                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                                "Content-Length": str(len(head) + size + len(tail))}.items():
+                conn.putheader(name, value)
+            conn.endheaders()
+            try:
+                conn.send(head)
+                while chunk := export.read(_UPLOAD_CHUNK_BYTES):
+                    conn.send(chunk)
+                conn.send(tail)
+            except OSError:
+                pass  # the service answered early and closed the connection: its answer is read below
+            with conn.getresponse() as response:
+                status, raw, headers = response.status, response.read(_MAX_RESPONSE_BYTES), response.headers
+        except (OSError, http.client.HTTPException) as e:
+            raise _Unreachable(e.__class__.__name__) from None
+        finally:
+            conn.close()
+        try:
+            body = json.loads(raw) if raw else None
+        except ValueError:
+            body = None
+        return status, body, headers
+
     def check_answers(self) -> None:
         """The service is there and is Cracked Oura (its public health route)."""
         status, body, _ = self.call("GET", _HEALTH_ROUTE)
@@ -1651,12 +1698,11 @@ def _retry_kept(service: _Service, sha256: str) -> int:
     return _error(f"The service refused the import ({detail}). Nothing was imported.")
 
 
-def _cmd_import_retry(args: argparse.Namespace) -> int:
-    sha256 = None
-    if args.sha256 is not None:
-        sha256 = args.sha256.strip().lower()
-        if not _SHA256_RE.fullmatch(sha256):
-            return _error("A kept import is named by its SHA-256, 64 hex characters; `cli import-retry` lists them.")
+def _through_service(args: argparse.Namespace, work: Callable[[_Service], int]) -> int:
+    """
+    Finds and checks the service's address (--url, else its configured one), checks that it is Cracked Oura,
+    signs in, runs `work(service)` for the exit code and signs out again.
+    """
     url, source = (args.url, "--url") if args.url is not None else _default_service_url()
     try:
         service = _Service(_service_url(url))
@@ -1673,16 +1719,70 @@ def _cmd_import_retry(args: argparse.Namespace) -> int:
     try:
         service.sign_in(args.password_stdin)
         try:
-            if sha256 is None and not args.newest:
-                _print_kept(_kept_copies(service))
-                return 0
-            return _retry_kept(service, sha256 if sha256 is not None else _newest_retryable(service))
+            return work(service)
         finally:
             service.sign_out()
     except _Refused as e:
         return _error(str(e))
     except _Unreachable as e:
         return _error(f"The service at {service.base_url} stopped answering ({e}). Nothing was imported.")
+
+
+def _cmd_import_retry(args: argparse.Namespace) -> int:
+    sha256 = None
+    if args.sha256 is not None:
+        sha256 = args.sha256.strip().lower()
+        if not _SHA256_RE.fullmatch(sha256):
+            return _error("A kept import is named by its SHA-256, 64 hex characters; `cli import-retry` lists them.")
+
+    def work(service: _Service) -> int:
+        if sha256 is None and not args.newest:
+            _print_kept(_kept_copies(service))
+            return 0
+        return _retry_kept(service, sha256 if sha256 is not None else _newest_retryable(service))
+
+    return _through_service(args, work)
+
+
+def _upload_export(service: _Service, export: BinaryIO, size: int, name: str) -> int:
+    try:
+        status, body, _ = service.upload(IMPORT_ZIP_ROUTE, export, size, timeout=_IMPORT_TIMEOUT_S)
+    except _Unreachable as e:
+        return _error(f"The upload ended without an answer from the service ({e}). If the whole file arrived, the "
+                      "import may still be running there; a file over the service's upload limit "
+                      "(CRACKED_OURA_MAX_UPLOAD_MB) can also end this way.")
+    detail = _printable(_detail(body, status))
+    if status == 200:
+        print(f"{name} was imported.")
+        return 0
+    if status in (401, 403):
+        return _error(f"The service did not accept {service.credential_name} ({detail}). Nothing was imported.")
+    if status == 409:
+        return _error(f"The service is busy ({detail}): another import is running. Try again when it has finished. "
+                      "Nothing was imported.")
+    if status == 400:
+        return _error(f"{name} was not imported: {detail}")
+    if status == 413:
+        return _error(f"{detail} Nothing was imported (CRACKED_OURA_MAX_UPLOAD_MB on the service sets the limit).")
+    if status >= 500:
+        return _error(f"{detail}. If the import had begun, the service keeps a copy for retry: `cli import-retry` "
+                      "lists it.")
+    return _error(f"The service refused the import ({detail}). Nothing was imported.")
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    name = _printable(args.zip)
+    if not os.path.isfile(args.zip):  # before open(): opening a FIFO would wait for a writer
+        return _error(f"{name} is not a file. Nothing was imported.")
+    try:
+        export = open(args.zip, "rb")
+    except OSError as e:
+        return _error(f"{name} cannot be read ({e.strerror or e.__class__.__name__}). Nothing was imported.")
+    with export:
+        st = os.fstat(export.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return _error(f"{name} is not a file. Nothing was imported.")
+        return _through_service(args, lambda service: _upload_export(service, export, st.st_size, name))
 
 
 def _cmd_app_measure_today(_args: argparse.Namespace) -> int:
@@ -1853,6 +1953,19 @@ def _add_ring_commands(commands) -> None:
     diag.set_defaults(func=_cmd_ring_diag)
 
 
+def _add_import_command(commands) -> None:
+    upload = commands.add_parser(
+        "import", help="import an Oura export ZIP: upload it to the running service, which imports it")
+    upload.add_argument("zip", metavar="path-to-zip", help="the Oura export ZIP")
+    upload.add_argument("--url", metavar="URL",
+                        help="the service's address (default: CRACKED_OURA_HOST and CRACKED_OURA_PORT from the "
+                             "environment, else from ~/.config/systemd/user/cracked-oura.service, else "
+                             "http://127.0.0.1:8000)")
+    upload.add_argument("--password-stdin", action="store_true",
+                        help="read the dashboard password from the first line of stdin instead of prompting")
+    upload.set_defaults(func=_cmd_import)
+
+
 def _add_import_retry_command(commands) -> None:
     retry = commands.add_parser(
         "import-retry", help="list the failed imports kept for retry, or import one again through the service")
@@ -1889,6 +2002,7 @@ def main(argv=None) -> int:
     status.set_defaults(func=_cmd_status)
 
     _add_ring_commands(commands)
+    _add_import_command(commands)
     _add_import_retry_command(commands)
     _add_app_commands(commands)
     _add_own_scores_command(commands)

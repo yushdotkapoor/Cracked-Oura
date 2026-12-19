@@ -1558,3 +1558,131 @@ def test_import_retry_in_its_own_process_opens_no_database_and_imports_through_t
     assert done.returncode == 0, done.stderr
     assert kept.state.imported == [str(kept.dir / f"{SHA_A}.zip")] and kept.files() == {}
     assert not own.exists()
+
+
+# --- cli import <zip>, through the service -------------------------------------------------------------
+
+def import_cli(capsys, monkeypatch, *argv, stdin=""):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    code = cli.main(["import", *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture
+def received(served, monkeypatch):
+    """The bytes of each upload the service's importer was given (in place of the stub's path list)."""
+    from backend.src.ingestion import OuraParser
+
+    seen = []
+
+    def parse_zip(parser, zip_path, work_dir=None):
+        seen.append((Path(zip_path).read_bytes(), Path(zip_path).parent.name))
+        if served.kept.state.error is not None:
+            raise served.kept.state.error
+
+    monkeypatch.setattr(OuraParser, "parse_zip", parse_zip)
+    return seen
+
+
+def test_import_uploads_the_export_and_the_service_imports_it(served, received, tmp_path, capsys, monkeypatch):
+    served.kept.keep(EXPORT_A)                                          # a kept copy, removed by a completed import
+    received.clear()
+    export = tmp_path / "my export.zip"
+    export.write_bytes(os.urandom(3 * 1024 * 1024 + 7))                # several upload chunks
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 0, err
+    assert f"{export} was imported." in out
+    assert received == [(export.read_bytes(), "uploads")]               # by the service, from its upload folder
+    assert served.kept.files() == {}
+    assert list((served.kept.data / "uploads").iterdir()) == []         # the upload is removed after the import
+
+
+def test_import_signs_in_with_the_password_and_signs_out(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_B)
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                stdin=PASSWORD + "\n")
+    assert code == 0, err
+    assert received == [(EXPORT_B, "uploads")]
+    assert auth.auth_summary()["active_sessions"] == 0                   # signed out again
+    assert PASSWORD not in out + err
+
+
+def test_import_with_a_wrong_password_uploads_nothing(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_B)
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                stdin="not the password\n")
+    assert code == 1 and "not accepted" in err and "Nothing was imported" in err
+    assert "not the password" not in out + err
+    assert received == []
+
+
+def test_import_reports_what_the_service_refused(served, received, tmp_path, capsys, monkeypatch):
+    from backend.src.ingestion.manager import InvalidExportError
+    from backend.src.sync import sync_service
+
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_C)
+    sync_service._acquire()
+    try:
+        code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    finally:
+        sync_service._release()
+    assert code == 1 and "busy" in err and "Nothing was imported" in err and received == []
+
+    served.kept.state.error = InvalidExportError("This ZIP is not an Oura export.")
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "was not imported: This ZIP is not an Oura export." in err
+
+    served.kept.state.error = RuntimeError("disk I/O error")
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "disk I/O error" in err and "cli import-retry" in err
+    assert list(served.kept.files()) == [f"{SHA_C}.zip"]                # the service kept a copy for retry
+
+    served.kept.state.error = None
+    monkeypatch.setenv("CRACKED_OURA_MAX_UPLOAD_MB", "0.01")             # the service in this process reads it
+    export.write_bytes(b"0" * 5_000_000)  # refused at its Content-Length while the CLI is still sending
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "upload limit" in err and "Nothing was imported" in err
+    assert len(received) == 2
+
+
+def test_import_of_a_path_that_is_not_a_file_contacts_no_service(kept, closed_port, tmp_path, capsys, monkeypatch):
+    url = f"http://127.0.0.1:{closed_port}"                           # never reached: the file is checked first
+    for path in (tmp_path / "missing.zip", tmp_path):
+        code, _, err = import_cli(capsys, monkeypatch, str(path), "--url", url)
+        assert code == 1 and "is not a file" in err and "does not answer" not in err
+
+
+def test_import_with_the_service_stopped_imports_nothing(kept, closed_port, tmp_path, capsys, monkeypatch):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", f"http://127.0.0.1:{closed_port}")
+    assert code == 1 and "does not answer" in err and "Nothing was imported" in err
+    assert kept.state.imported == []
+
+
+def test_import_refuses_an_address_it_would_leak_credentials_to(kept, tmp_path, capsys, monkeypatch):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", "http://192.0.2.10:27419")
+    assert code == 1 and "unencrypted" in err
+    assert kept.state.imported == []
+
+
+def test_import_in_its_own_process_opens_no_database_and_imports_through_the_service(served, received, tmp_path):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    own = tmp_path / "cli-data"                                        # the child's data directory: never created
+    child = dict(_child_env(own), CRACKED_OURA_API_TOKEN=TEST_TOKEN)
+    done = subprocess.run([sys.executable, "-c", _NO_DATABASE, "import", str(export), "--url", served.url],
+                          cwd=REPO_ROOT, env=child, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert received == [(EXPORT_A, "uploads")] and not own.exists()
