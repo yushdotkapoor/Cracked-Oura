@@ -439,7 +439,7 @@ final class UIAdoptTests: XCTestCase {
     }
 
     /// Audit 1 D-2: an older server's 400 `bad_body` at RA2 closes the take-over: no Retry, Change the serial,
-    /// and the Status tab no longer says the take-over is open.
+    /// and the Ring page no longer says the take-over is open.
     func testAnOlderServersBadBodyAtRA2ClosesTheTakeOver() throws {
         let w = try world(entry: true)
         w.server.failures["checkKey"] = ServerError(status: 400, code: "bad_body", retryAfter: nil)

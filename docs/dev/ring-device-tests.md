@@ -261,7 +261,7 @@ imports is the app's real one; don't repeat those steps afterwards.
 6. Delete both other copies of the bundle, as setup.md step 5.7 says (the app deletes its own): on the Mac
    `rm -r ~/oura-bundle`, and on the server the `rm -r /tmp/oura-app-bundle.<random>` line that
    `add-app` printed.
-7. **Do not** tap **Start** on the Ring tab: J6 does not pair. J3's `.refused` is committed, so on a
+7. **Do not** tap **Start** in Ring setup: J6 does not pair. J3's `.refused` is committed, so on a
    build with it **Start** begins the real switch-over. (A build from before that commit stops before
    its reset page, with "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, …)".)
 
@@ -454,7 +454,7 @@ is decisive only on a ring that logs the clock command (M 10).
 
 **The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
 below depends on it. Run the file after R16 and before the next background sync, about 3 hours
-later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.` and no
+later. Before you run it, check that the app's Ring tab shows `Batches waiting: 0.` (under Details) and no
 `Rejected batches:` line. Until then some of R16's records have not reached the server. A
 `Rejected batches:` line means some never will: stop and ask. If `Batches waiting` does not reach
 0, stop and ask. A Q8f with no row is not a pass: stop and ask. On reset day the server holds only
@@ -1026,7 +1026,7 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | The page says (start of the text) | Do |
 |---|---|
 | "Your server does not know this serial. …" | Tap **Change the serial**, type it again from A1, **Take over**. The same again: stop and ask |
-| "Ring sync is paused (see the Status tab). …" (RA1 or RA8) | Stop and ask (D1 found no pause) |
+| "Ring sync is paused (go back to the Ring page to see why). …" (RA1 or RA8) | Stop and ask (D1 found no pause) |
 | "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry** |
 | "Your server is older than this app. …" (RA2) | The take-over is closed and the ring syncs as before. Stop and ask (B5 said the server runs the take-over) |
 | "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |

@@ -206,7 +206,6 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertFalse(w.model.keepsScreenOn, "the finished page")
     }
 
-    /// WP-P review, fix 5: the bundling page gives its real reason: the probe's "off", or R16's refused fetch.
     /// The restyled page: its first strong line is the large title, the rest body text in order; the buttons that give
     /// up progress or take a ring over are drawn destructive.
     func testThePagesTitleBodyAndDestructiveButtons() {
@@ -226,6 +225,7 @@ final class WizardPagesTests: XCTestCase {
         }
     }
 
+    /// WP-P review, fix 5: the bundling page gives its real reason: the probe's "off", or R16's refused fetch.
     func testTheBundlingPageSaysWhyItIsAsked() {
         let off = WizardModel.questionPage(.init(id: 1, question: .approveBundling(fetchRefused: false)), text: "")
         XCTAssertEqual(off.prompt, "The ring reports bundling off. Send the command that turns it on (2f 02 03 01)?")

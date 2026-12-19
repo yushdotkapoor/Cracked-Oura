@@ -200,7 +200,7 @@ itself.
 | 24 | R17 | "The ring is set up. Its key is saved on this phone, on your server and in your written copy. …" | **Done** |
 
 You may also see "Finishing a sync with your ring…" with only a spinner. That page waits for a
-background sync to end; leave it be. Switching tabs while it is up cancels the run, by design.
+background sync to end; leave it be. Switching tabs or going back while it is up cancels the run, by design.
 
 25. **Ring setup:** back on the start page. Go back to Ring.
 26. **Ring** (pull down to refresh): "Ring RING0001" and "Last sync: …" on the Ring card, "Batches waiting: …"
@@ -226,7 +226,7 @@ buttons, or a crash.
 
 ## 4. The scripted fakes on the iPhone
 
-> **Do not pair the real ring from here.** In the live build, do not tap **Start** on the Ring tab
+> **Do not pair the real ring from here.** In the live build, do not tap **Start** in Ring setup
 > and do not import a pairing bundle as part of these checks. The device tests have their own plan,
 > [ring-device-tests.md](ring-device-tests.md); they never pair. The real pairing is step 6 of
 > [setup.md](../setup.md).

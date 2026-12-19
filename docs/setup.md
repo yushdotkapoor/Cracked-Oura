@@ -551,7 +551,7 @@ If iOS says "Untrusted Developer", go to Settings > General > VPN & Device Manag
 open your developer app entry and tap **Trust**. Then press Run again.
 
 **Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
-screen)." Its Status tab says "No server is set up on this phone. Import a pairing bundle on the Server
+screen)." Its Ring tab says "No server is set up on this phone. Import a pairing bundle on the Server
 screen." That comes in step 5; **Server** is at the top right of Status.
 
 - This is the app's first install: from here on its team and bundle id stay as they are, and every
@@ -560,7 +560,7 @@ screen." That comes in step 5; **Server** is at the top right of Status.
   tap **Allow** and say so.
 - Note today's date. The development profile runs out after a year (7.4): set a reminder for 11 months
   from now.
-- Do not tap **Start** on the Ring tab yet. That is step 6.
+- Do not tap **Start** in Ring setup (the Ring tab's menu) yet. That is step 6.
 
 ## 5. Connect the phone
 
@@ -789,7 +789,7 @@ show them.
 If you tapped **Don't Allow** for Bluetooth, turn it on before going on: Settings > Privacy & Security >
 Bluetooth > **Ring Sync**. Otherwise the wizard finds out only at R5, after the ring has been reset.
 
-You can leave the app on P5's page, or close it: **Continue** on the Ring tab's start page brings P5
+You can leave the app on P5's page, or close it: **Continue** on Ring setup's start page brings P5
 back. Tap P5's **Continue** only on reset day, once every item of the STOP box holds.
 
 ### 6.4 Server: confirm your written copy of the key
@@ -940,11 +940,11 @@ This checks the first reading of the ring (R16): that the factory reset kept no 
 old memory. Run it after R16 and before the app's next background sync, about three hours after R16.
 You need the time you reset the ring at R2.
 
-1. On the iPhone, the Status tab must show `Batches waiting: 0.` and no `Rejected batches:` line.
+1. On the iPhone, the Ring tab must show `Batches waiting: 0.` (under Details) and no `Rejected batches:` line.
    Until then some of R16's records have not reached the server. A `Rejected batches:` line means some
    never will: stop and ask. If `Batches waiting` does not reach 0 and the phone is on your home
    Wi-Fi, the router may lack NAT loopback (2.3): try over mobile data. If it still does not reach 0,
-   stop and ask. Do not tap **Sync now**, or anything else on the Status tab, until this check has
+   stop and ask. Do not tap **Sync now**, or anything else on the Ring tab, until this check has
    passed.
 2. On the server, run the read-only queries of
    [dev/ring-m-rows.sql](dev/ring-m-rows.sql) into a file, then show the part this check reads, Q8f:
@@ -1267,7 +1267,7 @@ steps are not checked.
 - The server backs up once a day (04:30 plus up to 10 minutes) and keeps the newest 30 archives. The
   Mac pulls them once a day at 09:00, or when it wakes (3.4). A pull that fails three times shows a
   macOS notification; its log is `~/Library/Logs/cracked-oura-pull-backups.log`.
-- The app's Status tab and `cli ring status` warn when the last backup is more than 48 hours old.
+- The app's Ring tab and `cli ring status` warn when the last backup is more than 48 hours old.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
 - Take a backup right after any change to the ring setup, on the Server: `cd ~/Oura &&
