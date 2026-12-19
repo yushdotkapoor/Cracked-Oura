@@ -19,7 +19,7 @@ enum ScriptedScreen: String, CaseIterable, Sendable {
     case status, server
     /// The host question is open; Server is popped and pushed again.
     case hostAgain = "host-again"
-    /// The wizard waits for a sync to end; and the same after a visit to another tab.
+    /// The wizard, pushed on the Ring tab, waits for a sync to end; and the same after a visit to Trends and back.
     case waiting = "wizard-waiting", left = "wizard-left"
     /// The Sleep and Trends tabs, and the sleep score's metric screen over Today: ScriptedDetailBodies' pages.
     case sleep, trends, metric
@@ -71,7 +71,7 @@ extension ScriptedFakes {
             await screens.today.reload()
         case .status:
             addRing(to: screens, copies: 2)
-            at.pane = .status
+            at.pane = .ring
             await show(at)
         case .server:
             at.showServer()
@@ -82,7 +82,7 @@ extension ScriptedFakes {
             let hosts = screens.server.hosts
             Task { _ = await hosts.confirm(host: Self.host) }
             await pause()
-            at.statusPath = []
+            at.ringPath = []
             await show(at)
             await pause()
             at.showServer()
@@ -97,14 +97,14 @@ extension ScriptedFakes {
             await show(at)
         case .waiting, .left:
             await screens.services.gate.enterPairing()   // never left: the wizard waits for it as for a running sync
-            at.pane = .ring
+            at.follow(.pair)   // the Ring tab with its wizard pushed
             await show(at)
             let wizard = screens.wizard
             if let start = wizard.page.button(.start) { Task { await wizard.perform(start, text: Self.serial) } }
             guard screen == .left else { return }
             await until { wizard.page.kind == .waiting }
             await pause()
-            at.pane = .status
+            at.pane = .trends
             await show(at)
             await pause()
             at.pane = .ring

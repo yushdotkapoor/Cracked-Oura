@@ -113,7 +113,7 @@ They hold made-up values only. To look at them:
 
     open "ios/mac-results/$(git rev-parse --short=12 HEAD)"
 
-Each has the tabs **Today**, **Sleep**, **Trends**, **Status** and **Ring** at the bottom. Say which picture differs from its row, and how.
+Each has the tabs **Today**, **Sleep**, **Trends** and **Ring** at the bottom. Say which picture differs from its row, and how.
 
 | picture | must show |
 |---|---|
@@ -125,15 +125,15 @@ Each has the tabs **Today**, **Sleep**, **Trends**, **Status** and **Ring** at t
 | `sim-no-access.png` | "Dashboard access is not set up. …" with the command, and **Get access** |
 | `sim-code.png` | "Type the code your server printed.", an empty field with a grey "ABCD-EFGH", **Continue** and **Cancel** |
 | `sim-stale.png` | an orange sign with "Ring needs attention"; "Can't reach your server. This was loaded at …." and **Retry**; the page below |
-| `sim-status.png` | the Status tab: "Ring RING0001", its lines, **Sync now**, "Server: reachable."; **Send sync log** at the top left and **Server** at the top right |
-| `sim-server.png` | Server, with a way back to Status: "Open a pairing bundle (.ouraring) with this app: …" |
+| `sim-status.png` | the Ring tab on a dark page, "Ring" at the top and a ⋯ menu at the top right: a card headed "Ring" with "Ring RING0001", "Last sync: …", "Ring battery: 64% (…)", its other lines and **Sync now**; a card headed "Server" with "Server: reachable." |
+| `sim-server.png` | Server on a dark page, with a way back to Ring: "Open a pairing bundle (.ouraring) with this app: …" |
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
-| `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
-| `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
+| `sim-wizard-waiting.png` | "Ring setup" pushed on the Ring tab, with a way back to Ring: a centred spinner over "Finishing a sync with your ring…", no button |
+| `sim-wizard-left.png` | "Ring setup" still pushed on the Ring tab, after a visit to Trends during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and a filled **Retry** |
 | `sim-sleep.png` | the Sleep tab on a dark page: "Sun, Aug 9, 2026" (the captured night, not Today's Dec 10) between two active arrows; a card with a purple ring around 74 and "74 is a little below your usual range (77–87)." under it, and no "Estimated by the ring" (an export night); a card headed "00:16 → 07:01 · 6h 35m asleep" with the stage lane (rounded bars in four colours on the rows Awake, REM, Light and Deep) and "Heart rate" with a red line. The HRV line (blue) and the times under it, the stages, the numbers and the schedule may need scrolling |
 | `sim-trends.png` | the Trends tab on a dark page: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" between two active arrows; one card with "A tough week for recovery." in large type over its first sentences, from "You slept 7 h 08 min a night on average, …" to at least "You averaged 10,697 steps a day, …", with a › after "Your sleep score averaged 78, …" and "Your readiness averaged 73, …" and after none of the other four; the later sentences may need scrolling |
 | `sim-metric.png` | the metric screen over Today on a dark page, with a way back and "Sleep score" at the top: a card with a purple ring around 91, a chip "A little above usual", "91 is a little above your usual range (79–88)." and "Usual 79–88"; under it **30 days** chosen of 30 days, 90 days and 1 year; a card headed "30 days" with a purple line over a faint purple band. No "Touch the chart to read a day." line. The dates under the chart, the contributors (Restfulness 66 first) and the Best, Average and Worst cards may need scrolling |
-| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see. The Sleep tab is dark in both, so `sim-dark-sleep.png` matches `sim-sleep.png` |
+| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see. Since the app is dark only, each now looks like its default shot |
 | `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size, so less of each fits: no text is cut off or runs over another, and the tiles are in one column. On the metric screen the ring stops growing at about two thirds of the screen's width, with the chip and the start of the sentence under it; the rest of the sentence, the picker and the chart may need scrolling |
 
 Sleep, Trends and the metric screen are longer than one screen, and `--sim-run` never scrolls: their rows name only
@@ -161,14 +161,16 @@ Do not start it by tapping its icon. The icon launches the app without `-scripte
 that is the live app.
 
 This build asks for no permission: no notification or Bluetooth prompt appears, not even on
-page 9 (the live app asks for both there, on the wizard's page P5). The app has five tabs:
-**Today** (it opens there, unlocked, as `sim-launch.png` above), **Sleep**, **Trends**, **Status** and **Ring**.
+page 9 (the live app asks for both there, on the wizard's page P5). The app has four tabs:
+**Today** (it opens there, unlocked, as `sim-launch.png` above), **Sleep**, **Trends** and **Ring**.
 
-1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
-   old.". Pull down to refresh. **Send sync log** (top left) says "There is no sync log yet.": this build keeps none.
-2. **Server** (at the top right of Status): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
-   to do here.
-3. **Ring:** shows a "Ring serial" field and **Start**. Type `RING0001` and tap **Start**.
+1. **Ring:** the Server card shows "Server: reachable." and "Your server's last backup is under 48 hours
+   old.". Pull down to refresh. **Send sync log** (in the ⋯ menu at the top right) says "There is no sync log yet.":
+   this build keeps none.
+2. **Server** (in the ⋯ menu): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
+   to do here; go back to Ring.
+3. **Ring setup** (**Set up ring** on the Ring card, or the ⋯ menu): shows a "Ring serial" field and **Start**. Type
+   `RING0001` and tap **Start**.
 
 Pages 4 to 24 follow, one by one. A page without buttons shows a spinner and moves on by
 itself.
@@ -200,9 +202,9 @@ itself.
 You may also see "Finishing a sync with your ring…" with only a spinner. That page waits for a
 background sync to end; leave it be. Switching tabs while it is up cancels the run, by design.
 
-25. **Ring:** back on the start page.
-26. **Status** (pull down to refresh): "Ring RING0001", "Last sync: …", "Batches waiting: …"
-    and "Ring RING0001: fewer than two copies of its key are confirmed …". The scripted
+25. **Ring setup:** back on the start page. Go back to Ring.
+26. **Ring** (pull down to refresh): "Ring RING0001" and "Last sync: …" on the Ring card, "Batches waiting: …"
+    under **Details**, and under NEEDS ATTENTION "Ring RING0001: fewer than two copies of its key are confirmed …". The scripted
     server never confirms copies, so that warning is expected. More warnings about uploads
     can appear, because the fakes have no server to upload to.
 

@@ -78,7 +78,25 @@ final class DetailViewSourceTests: XCTestCase {
         let app = try source("OuraRingApp.swift")
         XCTAssertEqual(app.components(separatedBy: ".preferredColorScheme(").count - 1, 1)
         XCTAssertTrue(app.contains("WindowGroup { Group { if let screens {"), "the window's content is one group")
-        XCTAssertTrue(app.contains("} } .preferredColorScheme(.dark)"), "set on that group")
+        // On that group, after its closing braces, with any other modifiers (no nested parentheses) before it; never
+        // past the App's struct.
+        XCTAssertNotNil(app.firstMatch(of: try Regex(#"WindowGroup \{ Group \{ if let screens \{(?:(?!struct ).)*\} \}(?: \.\w+\([^()]*\))* \.preferredColorScheme\(\.dark\)"#)),
+                     "set on that group")
+    }
+
+    /// Four tabs, the tab bar in the theme's colours, and the Ring tab's one menu.
+    func testTheTabBarAndTheRingTab() throws {
+        let app = try source("OuraRingApp.swift")
+        for expected in [
+            ".tabItem { Label(\"Sleep\", systemImage: \"moon\") }", ".tabItem { Label(\"Ring\", systemImage: \"circle.circle\") }",
+            "} .tint(Theme.Palette.accent) .onOpenURL",
+            "toolbarBackground(Theme.Palette.bg0, for: .tabBar).toolbarBackground(.visible, for: .tabBar)",
+            "Menu { Button(\"Server\") { open(.server) } Button(\"Ring setup\") { open(.setup) } Button(\"Send sync log\")",
+            ".navigationTitle(\"Ring\")", "case .server: ServerView(model: screens.server)",
+        ] { XCTAssertTrue(app.contains(expected), expected) }
+        XCTAssertEqual(app.components(separatedBy: ".tabItem {").count - 1, 4)
+        XCTAssertEqual(app.components(separatedBy: ".tabBarTheme() .tabItem {").count - 1, 4, "each tab sets the bar")
+        XCTAssertFalse(app.contains("Pane.status"))
     }
 
     func testTheTabsAreWired() throws {

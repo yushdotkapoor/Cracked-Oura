@@ -462,20 +462,27 @@ final class TodayScreenTests: XCTestCase {
     func testWhereTheTapsLead() {
         var at = AppNavigation()
         XCTAssertEqual(at.pane, .today, "the app opens on Today")
-        XCTAssertEqual(at.statusPath, [])
+        XCTAssertEqual(at.ringPath, [])
         at.showServer()
-        XCTAssertEqual(at.pane, .status)
-        XCTAssertEqual(at.statusPath, [.server])
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [.server])
         at.showServer()
-        XCTAssertEqual(at.statusPath, [.server], "a second bundle pushes no second screen")
+        XCTAssertEqual(at.ringPath, [.server], "a second bundle pushes no second screen")
         at.pane = .today
         at.follow(.attention)
-        XCTAssertEqual(at.pane, .status)
-        XCTAssertEqual(at.statusPath, [], "the reason is on Status itself")
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [], "the reason is on the Ring tab's status page itself")
         at.follow(.pair)
         XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [.setup], "no ring: the wizard")
+        at.pane = .sleep
         at.follow(.ok)
-        XCTAssertEqual(at.pane, .status)
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [], "the wizard popped")
+        // A metric opens over a dashboard tab only.
+        at.go(.metric(MetricRoute("sleep.score", end: .latest)!))
+        XCTAssertEqual(at.ringPath, [])
+        XCTAssertEqual(at.todayPath + at.sleepPath + at.trendsPath, [])
     }
 }
 
@@ -522,8 +529,10 @@ final class TodayViewSourceTests: XCTestCase {
             "DashboardModel(services: services, tokens: KeychainDashboardTokens())",
             "@State private var navigation = AppNavigation()",
             "TabView(selection: $navigation.pane)",
-            "NavigationStack(path: $navigation.statusPath) { StatusView(model: screens.status)",
-            "WizardView(model: screens.wizard) .tabItem",
+            "NavigationStack(path: $navigation.ringPath) { StatusView(model: screens.status, open: { navigation.ringPath = [$0] })",
+            ".navigationDestination(for: AppNavigation.RingPage.self) { page in switch page {",
+            "case .setup: WizardView(model: screens.wizard).navigationTitle(\"Ring setup\")",
+            ".tag(AppNavigation.Pane.ring)",
             ".onOpenURL { url in navigation.showServer() screens.server.receive(url) }",
             ".onChange(of: scenePhase, initial: true)",
             "case .active: screens.today.phaseChanged(to: .active) case .background: screens.today.phaseChanged(to: .background) "

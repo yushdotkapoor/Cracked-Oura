@@ -70,6 +70,34 @@ final class UIStatusTests: XCTestCase {
                              "Your server's last backup is under 48 hours old."])
     }
 
+    /// The Ring tab's grouping: the ring's and the server's lines in their cards, every warning under "Needs
+    /// attention", the waiting batches, the newest data and the background counters under "Details".
+    func testTheLinesAreGroupedByTopic() {
+        let counters = BackgroundCoordinator.DebugCounters(pendingConnects: 0, connectedPeripherals: 0, sessionsInFlight: 0, armed: 1, connections: 1,
+                                                           failedConnects: 0, sessionsOk: 1, sessionsSkipped: 0, sessionsFailed: 0)
+        let quiet = StatusGroups(lines(state(), server: live(), extras: StatusExtras(counters: counters)))
+        XCTAssertEqual(quiet.ring.map(\.text), ["Ring RING0001", "Last sync: t\(Self.now - Self.hour).",
+                                                "The ring syncs about every 3 hours while it is near this phone."])
+        XCTAssertEqual(quiet.ring.last?.action, .syncNow)
+        XCTAssertEqual(quiet.server.map(\.text), ["Server: reachable.", "Your server's last backup is under 48 hours old."])
+        XCTAssertEqual(quiet.attention, [])
+        XCTAssertEqual(quiet.details.map(\.topic), [.debug, .upload, .debug], "newest data, batches waiting, the counters")
+        XCTAssertTrue(quiet.details.last?.text.hasPrefix("Background since launch: 1 connects armed") == true)
+        XCTAssertFalse(quiet.showsSetup)
+
+        let busy = StatusGroups(lines(state { $0.uploadPause = Pause(reason: "rejected", atMs: Self.now) }, rejected: 1,
+                                      server: live(backup: nil), extras: StatusExtras(certificateProblem: true)))
+        XCTAssertEqual(busy.attention.map(\.topic), [.upload, .upload, .server, .server])
+        XCTAssertEqual(busy.attention.map(\.action), [.tryAgainUploads, .retryRejected, nil, nil])
+        XCTAssertEqual(busy.server.map(\.text), ["Server: reachable."], "the backup warning is not in the card")
+
+        // No ring on this phone: the card offers the wizard, whatever the warnings.
+        let none = StatusGroups(lines(state { $0.rings = [:] }, server: ServerReport.none))
+        XCTAssertTrue(none.showsSetup)
+        XCTAssertEqual(none.attention.map(\.topic), [.server])
+        XCTAssertEqual(none.details, [])
+    }
+
     /// PKG-7 (section 5's two lines): a restart seen, with its time, and an entry with no clean time.
     func testTheRestartAndNoCleanTimeLines() {
         var s = state()
@@ -229,7 +257,7 @@ final class UIStatusTests: XCTestCase {
     /// offers to clear it, and offers no "Sync now". Another latch's reason gets no such advice.
     func testAnAbsentRingKeyShowsAsTheLatch() {
         let s = state { $0.syncLatch = Pause(reason: "this ring's key is not on this phone", atMs: Self.now) }
-        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone. To put the key back: on the Ring tab, type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect.", .clearLatch(s.syncLatch!)))
+        XCTAssertEqual(added(s), StatusLine(.warning, "Ring sync is stopped: this ring's key is not on this phone. To put the key back: open Ring setup (the menu at the top right), type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect.", .clearLatch(s.syncLatch!)))
         XCTAssertFalse(lines(s).contains { $0.action == .syncNow })
         let other = state { $0.syncLatch = Pause(reason: "the ring refused this phone's key", atMs: Self.now) }
         XCTAssertEqual(added(other), StatusLine(.warning, "Ring sync is stopped: the ring refused this phone's key.", .clearLatch(other.syncLatch!)))
@@ -288,7 +316,7 @@ final class UIStatusTests: XCTestCase {
 
     func testTheUploadPauseOffersTryAgain() {
         let s = state { $0.uploadPause = Pause(reason: "rejected", atMs: Self.now) }
-        XCTAssertEqual(added(s), StatusLine(.warning, "Uploads to your server are paused (rejected). Ring data is kept on this phone.", .tryAgainUploads))
+        XCTAssertEqual(added(s), StatusLine(.warning, "Uploads to your server are paused (rejected). Ring data is kept on this phone.", .tryAgainUploads, topic: .upload))
         XCTAssertEqual(StatusAction.tryAgainUploads.title, "Try again")
     }
 
@@ -306,13 +334,13 @@ final class UIStatusTests: XCTestCase {
         for (status, code, shown) in [(401, "bad_token", "bad_token"), (401, "no_credentials", "no_credentials"),
                                       (401, nil, "401"), (401, "not_a_code", "unknown code"),
                                       (403, "scope", "scope")] {
-            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .tryAgainUploads), "\(status) \(code ?? "")")
+            XCTAssertEqual(pauseLine(status, code), StatusLine(.warning, "Your server refused this phone's credentials (\(shown)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .tryAgainUploads, topic: .upload), "\(status) \(code ?? "")")
         }
         XCTAssertEqual(pauseLine(403, "ring_not_authorised")?.text, "Uploads to your server are paused (ring_not_authorised). Ring data is kept on this phone.")
     }
 
     func testRejectedBatchesOfferRetryRejected() {
-        XCTAssertEqual(added(state(), rejected: 2), StatusLine(.warning, "Rejected batches: 2.", .retryRejected))
+        XCTAssertEqual(added(state(), rejected: 2), StatusLine(.warning, "Rejected batches: 2.", .retryRejected, topic: .upload))
         XCTAssertEqual(StatusAction.retryRejected.title, "Retry rejected")
     }
 
@@ -457,7 +485,7 @@ final class UIStatusTests: XCTestCase {
         let body = try XCTUnwrap(files.read(store.directory + "/state.json"))   // any bytes: only counted here
         try files.writeDurably(store.rejectedDirectory + "/0b6f1d2e-9c3a-4e57-8a1b-2c3d4e5f6a7b.orb", body)
         try files.writeDurably(store.rejectedDirectory + "/notes.txt", body)
-        XCTAssertTrue(m.lines.contains(StatusLine(.warning, "Rejected batches: 1.", .retryRejected)))
+        XCTAssertTrue(m.lines.contains(StatusLine(.warning, "Rejected batches: 1.", .retryRejected, topic: .upload)))
         m.perform(.retryRejected)
         XCTAssertEqual(syncs.value, 4)
     }
