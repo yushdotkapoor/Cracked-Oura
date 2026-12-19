@@ -517,13 +517,18 @@ final class TodayViewSourceTests: XCTestCase {
         XCTAssertTrue(view.contains("if let note = score.note { Text(verbatim: note)"))
     }
 
-    /// Three rings side by side, each column a third of the card, so 96pt rings fit a 320pt phone; stacked only at the
+    /// Three rings side by side, each column a third of the card; a ring shrinks to its column (ScoreRing's frame is a
+    /// maximum, square), so a larger text size or a narrow screen does not push them off the card. Stacked only at the
     /// accessibility sizes. An own score's ring has its dashed mark.
     func testTheRingsSitSideBySide() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("if typeSize.isAccessibilitySize { VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity) } "
             + "else { HStack(alignment: .top, spacing: 0) { rings } }"))
         XCTAssertFalse(view.contains("ViewThatFits"))
+        let ring = try source("Components.swift")
+        XCTAssertTrue(ring.contains(".aspectRatio(1, contentMode: .fit) .frame(idealWidth: side, maxWidth: side, idealHeight: side, maxHeight: side)"))
+        XCTAssertFalse(ring.contains(".frame(width: side, height: side)"), "a fixed ring overflows its column")
+        XCTAssertTrue(ring.contains(".minimumScaleFactor("), "the number fits a smaller ring")
         XCTAssertTrue(view.contains("size: .small, own: score.source == \"own\")"))
         XCTAssertTrue(view.contains(".multilineTextAlignment(.center) .frame(maxWidth: .infinity)"), "each column a third")
     }

@@ -10,6 +10,7 @@ import SwiftUI
 
 /// A 0–100 score as an arc in its family's gradient over a faint track, the number in the middle. Our own score (not
 /// the export's) has a dashed outer circle and says so to VoiceOver.
+/// It shrinks to a narrower place than its size; the number scales down with it.
 struct ScoreRing: View {
     enum Size { case large, small }
 
@@ -69,7 +70,9 @@ struct ScoreRing: View {
         }
         // The strokes are centred on their circles: inset by half a line (and the dash's gap) so all fits the frame.
         .padding(own ? line / 2 + 4 : line / 2)
-        .frame(width: side, height: side)
+        // As big as the text size asks, but no wider than its column: three small rings share a narrow phone's row.
+        .aspectRatio(1, contentMode: .fit)
+        .frame(idealWidth: side, maxWidth: side, idealHeight: side, maxHeight: side)
         .onAppear { show() }
         .onChange(of: fraction) { show() }
         .accessibilityElement(children: .ignore)
