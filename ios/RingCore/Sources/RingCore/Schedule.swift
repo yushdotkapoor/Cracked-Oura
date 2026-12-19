@@ -169,6 +169,8 @@ public final class SessionGate: @unchecked Sendable {
         case alreadyRunning
         /// The wizard holds the gate; the link may be the wizard's.
         case gateHeld
+        /// A live session (LiveSession.swift) holds this ring's slot: the drain stops it first (`stopLive`).
+        case liveRunning
         /// `enterPairing()` waits for the running sessions to end; no new one starts meanwhile. The wizard
         /// does not use the link yet.
         case pairingWaits
@@ -184,6 +186,9 @@ public final class SessionGate: @unchecked Sendable {
     private var nextWaiter = 0
     private var observers: [Int: @Sendable (Bool) -> Void] = [:]
     private var nextObserver = 0
+    /// The live session of each ring that runs one: how to stop it, and the `stopLive` calls waiting for its end.
+    private var liveStops: [String: @Sendable (_ forPairing: Bool) -> Void] = [:]
+    private var liveEnded: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     public init() {}
 
@@ -241,11 +246,12 @@ public final class SessionGate: @unchecked Sendable {
     /// gate, whether or not it would have waited.
     @discardableResult
     public func enterPairing() async -> Entry {
-        let id: Int = lock.withLock {
+        let (id, lives): (Int, [@Sendable (Bool) -> Void]) = lock.withLock {
             requests += 1
             nextWaiter += 1
-            return nextWaiter
+            return (nextWaiter, Array(liveStops.values))
         }
+        for stop in lives { stop(true) }   // a live session gives way to the wizard as a drain does
         while true {
             let wake: Wake = await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Wake, Never>) in
@@ -327,13 +333,48 @@ public final class SessionGate: @unchecked Sendable {
             // The built order, which amendment 20 section 3 accepts: this ring's running session, the gate, a
             // waiting `enterPairing()`. A `fromPairing` call skips the last two. No rule reads which refusal
             // applies when two do.
-            if running.contains(serial) { return .alreadyRunning }
+            if running.contains(serial) { return liveStops[serial] != nil ? .liveRunning : .alreadyRunning }
             if !fromPairing {
                 if active { return .gateHeld }
                 if requests > 0 { return .pairingWaits }
             }
             running.insert(serial)
             return .started
+        }
+    }
+
+    /// A live session's start (LiveSession.swift): takes the ring's slot as a session does, so no drain and no wizard
+    /// uses the link meanwhile, and keeps `stop`, which a drain (`stopLive`) or `enterPairing()` calls. Refused while
+    /// a session of that ring runs, the gate is set or `enterPairing()` waits. `stop(true)`: for the wizard.
+    func beginLive(serial: String, stop: @escaping @Sendable (_ forPairing: Bool) -> Void) -> Bool {
+        lock.withLock {
+            guard !running.contains(serial), !active, requests == 0 else { return false }
+            running.insert(serial)
+            liveStops[serial] = stop
+            return true
+        }
+    }
+
+    /// The end of a live session that `beginLive` started: frees the slot, then wakes the `stopLive` calls.
+    func endLive(serial: String) {
+        let waiting: [CheckedContinuation<Void, Never>] = lock.withLock {
+            liveStops[serial] = nil
+            return liveEnded.removeValue(forKey: serial) ?? []
+        }
+        endSession(serial: serial)
+        for continuation in waiting { continuation.resume() }
+    }
+
+    /// Asks the ring's live session to stop and returns once it has ended (its OFF and restore sent, its link
+    /// dropped); at once when none runs.
+    func stopLive(serial: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let stop: (@Sendable (Bool) -> Void)? = lock.withLock {
+                guard let stop = liveStops[serial] else { return nil }
+                liveEnded[serial, default: []].append(continuation)
+                return stop
+            }
+            if let stop { stop(false) } else { continuation.resume() }
         }
     }
 

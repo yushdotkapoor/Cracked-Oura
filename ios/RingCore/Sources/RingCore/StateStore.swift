@@ -107,7 +107,9 @@ public final class StateStore: @unchecked Sendable {
     ///   nothing is rebased, as when that rejection completes;
     /// - an `.orb` file with no entry gets one (the serial from its header, `fetched_at_ms` = now,
     ///   `own_clock_records` 0, `tz_at_ms` empty) and is uploaded; a file whose header or name cannot be read
-    ///   is moved to `Outbox/rejected/`.
+    ///   is moved to `Outbox/rejected/`;
+    /// - LIVE-1 (audit A): a ring whose `live_cleanup` is set (a live session the app could not end) is due now, so its
+    ///   next drain, which runs the cleanup first, is armed at this launch. Once per launch: no retry loop.
     @discardableResult
     public func recoverAtLaunch(nowMs: UInt64) throws -> AppState {
         try lock.withLock {
@@ -156,6 +158,9 @@ public final class StateStore: @unchecked Sendable {
             if movedToRejected {
                 try files.syncDirectory(rejectedDirectory)
                 try files.syncDirectory(outboxDirectory)
+            }
+            for (serial, ring) in state.rings where ring.liveCleanup != nil && ring.nextAttemptMs > nowMs {
+                state.rings[serial]?.nextAttemptMs = nowMs
             }
             if state != before { try commit(state, before: before) }
             return state

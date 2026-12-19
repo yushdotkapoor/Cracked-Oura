@@ -15,10 +15,13 @@ final class DrainAuthTests: XCTestCase {
         XCTAssertEqual(writes[0], [0x2f, 0x01, 0x2b])
         let nonce = (0 ..< 15).map { UInt8(1 + $0) }   // the ring's first nonce
         XCTAssertEqual(writes[1], [0x2f, 0x11, 0x2d] + (try! XorCipher().encryptBlock(key: w.ringKey, block: nonce + [0x01])))
-        XCTAssertEqual(Array(writes[2].prefix(2)), [0x12, 0x09])
-        XCTAssertEqual(writes[3], [0x0c, 0x00])
-        XCTAssertEqual(writes[4], [0x28, 0x01, 0x00])
-        XCTAssertEqual(Array(writes[5].prefix(3)), [0x2f, 0x0c, 0x41])
+        XCTAssertEqual(writes[2], [0x2f, 0x03, 0x22, 0x02, 0x01], "LIVE-1: daytime heart rate automatic, first after AUTH")
+        XCTAssertEqual(Array(writes[3].prefix(2)), [0x12, 0x09])
+        XCTAssertEqual(writes[4], [0x0c, 0x00])
+        XCTAssertEqual(writes[5], [0x28, 0x01, 0x00])
+        XCTAssertEqual(Array(writes[6].prefix(3)), [0x2f, 0x0c, 0x41])
+        XCTAssertEqual(w.log.count(containing: "drain: daytime heart rate automatic: status 00"), 1, "its reply is noted")
+        XCTAssertEqual(w.log.count(containing: "frames ignored"), 0, "and not counted as ignored")
     }
 
     // MARK: AUTH_NONCE
@@ -141,9 +144,9 @@ final class DrainAuthTests: XCTestCase {
         let w = DrainWorld()
         w.ring.add(1)
         XCTAssertEqual(w.session(), .ok)
-        let at = w.ring.writeTimes[2]
-        XCTAssertEqual(w.ring.writes[2], [0x12, 0x09] + littleEndianBytes(at / 1000, count: 8) + [0x00])
-        XCTAssertEqual(w.ring.writeTimes[3] - at, 1000, "wait 1 s after the clock command")
+        let at = w.ring.writeTimes[3]
+        XCTAssertEqual(w.ring.writes[3], [0x12, 0x09] + littleEndianBytes(at / 1000, count: 8) + [0x00])
+        XCTAssertEqual(w.ring.writeTimes[4] - at, 1000, "wait 1 s after the clock command")
         let header = w.batches()[0].header
         XCTAssertEqual(header["clock_set"] as? [String: Int], ["unix_s": Int(at / 1000), "tz_byte": 0, "at_ms": Int(at)])
         XCTAssertEqual((header["battery"] as? [String: Any])?["percent"] as? Int, 80)
@@ -154,7 +157,7 @@ final class DrainAuthTests: XCTestCase {
         w.ring.add(1)
         w.ring.batteryMode = .silence
         XCTAssertEqual(w.session(), .ok)
-        XCTAssertEqual(w.ring.writeTimes[4] - w.ring.writeTimes[3], 5000)
+        XCTAssertEqual(w.ring.writeTimes[5] - w.ring.writeTimes[4], 5000)
         XCTAssertTrue(w.batches().allSatisfy { $0.header["battery"] is NSNull })
     }
 
@@ -175,7 +178,9 @@ final class DrainAuthTests: XCTestCase {
     /// AUTH waits included, and nothing more is written. `2f 02 2f 00` ends COLLECT in error (C3-G2) and is
     /// an ignored frame elsewhere.
     func testA2f022fReplyInEveryState() {
-        let states = ["AUTH_NONCE", "AUTH_RESULT", "PREP (clock)", "PREP (battery)", "FLUSH", "COLLECT"]
+        // LIVE-1: the restore is written right after AUTH_RESULT and the clock command right after it, with no wait
+        // between: a refusal after the restore is read in the clock's settle, with both written.
+        let states = ["AUTH_NONCE", "AUTH_RESULT", "PREP (restore)", "PREP (clock)", "PREP (battery)", "FLUSH", "COLLECT"]
         let clean = DrainWorld()
         clean.ring.add(5)
         XCTAssertEqual(clean.session(), .ok)
@@ -193,7 +198,7 @@ final class DrainAuthTests: XCTestCase {
                     XCTAssertEqual(outcome, .latched(reason: reason), label)
                     XCTAssertEqual(w.state.syncLatch?.reason, reason, label)
                     XCTAssertEqual(w.notifier.kinds, ["sync_latch"], label)
-                    XCTAssertEqual(w.ring.writes.count, write, "nothing more is written; " + label)
+                    XCTAssertEqual(w.ring.writes.count, write + (state == "PREP (restore)" ? 1 : 0), "nothing more is written; " + label)
                     XCTAssertEqual(w.ringState.authFailStreak, 0, label)
                 } else if state == "COLLECT" {
                     XCTAssertEqual(outcome, .error(reason: "the ring answered 0x2f, code 00"), label)
@@ -259,7 +264,7 @@ final class DrainAuthTests: XCTestCase {
         let w = DrainWorld()
         w.ring.flushMode = .silence
         XCTAssertEqual(w.session(), .error(reason: "flush timed out"))
-        XCTAssertEqual(w.now - w.ring.writeTimes[4], 6000)
+        XCTAssertEqual(w.now - w.ring.writeTimes[5], 6000)
         XCTAssertEqual(w.state.outbox.count, 0, "no final batch")
     }
 
@@ -269,7 +274,7 @@ final class DrainAuthTests: XCTestCase {
         let w = DrainWorld()
         w.ring.flushMode = .trickle(live: 3, everyMs: 4000)
         XCTAssertEqual(w.session(), .error(reason: "flush timed out"))
-        XCTAssertEqual(w.now - w.ring.writeTimes[4], 20 + 8000 + 6000, "the last frame at 8020 ms")
+        XCTAssertEqual(w.now - w.ring.writeTimes[5], 20 + 8000 + 6000, "the last frame at 8020 ms")
         XCTAssertEqual(w.log.count(containing: "flush: 1 sent, 3 released, 0 also fetched"), 1, "logged at END(error) too")
     }
 
@@ -277,6 +282,6 @@ final class DrainAuthTests: XCTestCase {
         let w = DrainWorld()
         w.ring.flushMode = .chatter
         XCTAssertEqual(w.session(), .error(reason: "flush timed out"))
-        XCTAssertEqual(w.now - w.ring.writeTimes[4], 60_000)
+        XCTAssertEqual(w.now - w.ring.writeTimes[5], 60_000)
     }
 }

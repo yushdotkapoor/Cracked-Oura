@@ -31,6 +31,9 @@ struct OuraRingApp: App {
                                      askPermissions: { AppDelegate.askNotificationPermission() },
                                      keepScreenOn: { on in
                                          DispatchQueue.main.async { MainActor.assumeIsolated { UIApplication.shared.isIdleTimerDisabled = on } }
+                                     },
+                                     haptic: {
+                                         DispatchQueue.main.async { MainActor.assumeIsolated { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
                                      })
             } else {
                 screens = nil
@@ -119,6 +122,8 @@ private struct RootView: View {
                         switch page {
                         case .server: ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
                         case .setup: WizardView(model: screens.wizard).navigationTitle("Ring setup").navigationBarTitleDisplayMode(.inline)
+                        case .liveHeartRate: LiveHeartRateView(model: screens.live).navigationTitle("Live heart rate").navigationBarTitleDisplayMode(.inline)
+                        case .motion: MotionView(model: screens.live).navigationTitle("Motion").navigationBarTitleDisplayMode(.inline)
                         }
                     }
             }
@@ -137,6 +142,7 @@ private struct RootView: View {
             case .background: screens.today.phaseChanged(to: .background)
             default: screens.today.phaseChanged(to: .inactive)
             }
+            screens.live.phaseChanged(background: phase == .background)   // LIVE-1: live is foreground only
         }
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }
@@ -158,7 +164,8 @@ extension View {
     }
 }
 
-/// The Ring tab's one menu: Server, Ring setup and "Send sync log", with the alert that says what came of the send.
+/// The Ring tab's one menu: Server, Ring setup, "Send sync log" (with the alert that says what came of the send), and the
+/// live screens "Live heart rate" and "Motion" (LIVE-1).
 private struct RingMenu: ViewModifier {
     let sender: SyncLogSender
     let open: (AppNavigation.RingPage) -> Void
@@ -178,6 +185,8 @@ private struct RingMenu: ViewModifier {
                         Button("Server") { open(.server) }
                         Button("Ring setup") { open(.setup) }
                         Button("Send sync log") { Task { await sender.send() } }.disabled(sender.isSending)
+                        Button("Live heart rate") { open(.liveHeartRate) }
+                        Button("Motion") { open(.motion) }
                     } label: {
                         Label("More", systemImage: "ellipsis.circle")
                     }

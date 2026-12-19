@@ -12,6 +12,9 @@ public enum Command: Equatable, Sendable {
     case authenticate(block: [UInt8]), installKey([UInt8])
     case setClock(unixSeconds: UInt64, tzByte: UInt8), fetch(startMs: UInt64)
     case setBundlingOn
+    /// Live, foreground only (LiveSession.swift): the accelerometer stream for one minute, every real-time stream off,
+    /// and daytime heart rate CONNECTED_LIVE (undone by `daytimeHeartRateAuto`).
+    case liveMotionStart, liveOff, liveHeartRateStart
     #endif
 
     /// The frame bytes. Encoding never traps: a block or key of the wrong length gives a frame that no row
@@ -37,6 +40,11 @@ public enum Command: Equatable, Sendable {
             // `2f 0c 41 00 <start_ms u64 LE> 00 10`: buffer 0, at most 4096 events (G2).
             return Self.frame(0x2f, [0x41, 0x00] + littleEndian(startMs) + [0x00, 0x10])
         case .setBundlingOn: return [0x2f, 0x02, 0x03, 0x01]
+        // `06 <len> <type mask u32 LE> <minutes u16 LE> <delay>`: ACM (0x20) for 1 minute; mask 0 stops every stream
+        // (open_oura protocol.rs req_set_realtime / req_realtime_off).
+        case .liveMotionStart: return [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+        case .liveOff: return [0x06, 0x04, 0x00, 0x00, 0x00, 0x00]
+        case .liveHeartRateStart: return [0x2f, 0x03, 0x22, 0x02, 0x03]
         #endif
         }
     }
@@ -54,9 +62,12 @@ func littleEndian(_ value: UInt64) -> [UInt8] {
 public struct SendContext: Sendable {
     public var inPairing: Bool
     public var wizard: WizardState?
+    /// LIVE-1: a live session's sends (LiveSession.swift). Only this context allows the three live frames.
+    public var live: Bool
 
-    public init(inPairing: Bool, wizard: WizardState?) {
+    public init(inPairing: Bool, wizard: WizardState?, live: Bool = false) {
         self.inPairing = inPairing
         self.wizard = wizard
+        self.live = live
     }
 }

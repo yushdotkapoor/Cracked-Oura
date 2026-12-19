@@ -38,7 +38,8 @@ final class UIAppScreensTests: XCTestCase {
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
              server: ServerAPI? = nil, keyedProbeReply: KeyedProbeReply? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
-             dashboardToken: DashboardToken? = nil, keepsSyncLog: Bool = false) throws {
+             dashboardToken: DashboardToken? = nil, keepsSyncLog: Bool = false,
+             runTime: @escaping @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void = { _ in {} }) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
             keychain = KeychainStore(backend: backend ?? InMemoryKeychain())
@@ -48,7 +49,7 @@ final class UIAppScreensTests: XCTestCase {
                 identities: FakeIdentityKeychain(), connections: FakeConnections(transport), cipher: AESCipher(),
                 digest: CryptoKitDigest(), clock: clock, zone: TestZone(), ids: SystemIDSource(),
                 notifier: SilentNotifier(), log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
-                central: BLECentral(driver: driver), runTime: { _ in {} })
+                central: BLECentral(driver: driver), runTime: runTime)
             if let keyedProbeReply { parts.keyedProbeReply = keyedProbeReply }
             if keepsSyncLog {
                 let file = SyncLogFile(files: files, clock: clock)

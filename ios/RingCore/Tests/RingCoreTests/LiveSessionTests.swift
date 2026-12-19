@@ -1,0 +1,615 @@
+// LIVE-1: the live streams (LiveSession.swift): the parsers on open_oura's vectors and their edges, a session's
+// writes and stops on the SimRing, and its exclusion with the drain and the wizard.
+//
+// The two vectors marked "synthetic" are open_oura's own test data (crates/oura-link/src/client.rs,
+// acm_frame_decodes_two_samples and live_hr_frame_decodes), not captures; MIT License, Copyright (c) 2026 Thomas
+// Marchand, as in THIRD_PARTY_NOTICES.md.
+
+import XCTest
+@testable import RingCore
+
+final class LiveEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _events: [LiveEvent] = []
+    var events: [LiveEvent] { lock.withLock { _events } }
+    func add(_ event: LiveEvent) { lock.withLock { _events.append(event) } }
+}
+
+extension DrainWorld {
+    func live() -> LiveSession {
+        LiveSession(serial: serial, deps: DrainDependencies(
+            transport: ring, cipher: XorCipher(), digest: TestSHA256(), clock: phone, zone: zone, ids: ids, state: store,
+            keys: keys, sink: sink, notifier: notifier, log: log, appInfo: (app: "1.0 (1)", os: "iOS 17.5", model: "iPhone15,2"),
+            gate: gate))
+    }
+
+    /// Runs `session` to its end; fails the test on a deadlock.
+    func runLive(_ session: LiveSession, _ kind: LiveKind, events: LiveEvents = LiveEvents(), limitMs: UInt64? = nil,
+                 file: StaticString = #filePath, line: UInt = #line) -> LiveSummary {
+        guard let summary = sim.run({ await session.run(kind, limitMs: limitMs, onEvent: { events.add($0) }) }) else {
+            XCTFail("the live session never ended", file: file, line: line)
+            return LiveSummary(kind: kind, end: .busy)
+        }
+        XCTAssertEqual(ring.refusedWrites.count, 0, "a write the Allowlist refuses reached the transport", file: file, line: line)
+        return summary
+    }
+
+    /// Starts `session` without waiting; the box gets its summary.
+    func spawnLive(_ session: LiveSession, _ kind: LiveKind, into box: ResultBox<LiveSummary>) {
+        sim.spawn { box.set(await session.run(kind, onEvent: { _ in })) }
+    }
+}
+
+private let restore: [UInt8] = [0x2f, 0x03, 0x22, 0x02, 0x01]
+private let off: [UInt8] = [0x06, 0x04, 0x00, 0x00, 0x00, 0x00]
+private let acmStart: [UInt8] = [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+private let hrStart: [UInt8] = [0x2f, 0x03, 0x22, 0x02, 0x03]
+
+final class LiveParseTests: XCTestCase {
+    func testTheAccelerometerVectorSynthetic() {
+        // open_oura acm_frame_decodes_two_samples (synthetic): 33 0c 32 01 | 0100 0200 0300 | 0400 0500 0600
+        let frame = LiveParse.acm([0x33, 0x0c, 0x32, 0x01, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0])
+        XCTAssertEqual(frame?.rate, 0x32)
+        XCTAssertEqual(frame?.seq, 1)
+        XCTAssertEqual(frame?.samples, [AcmSample(x: 1, y: 2, z: 3), AcmSample(x: 4, y: 5, z: 6)])
+    }
+
+    func testTheHeartRateVectorSynthetic() {
+        // open_oura live_hr_frame_decodes (synthetic): ibi 857 ms (0x359), validity 1 -> bpm 70
+        let beat = LiveParse.beat([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13])
+        XCTAssertEqual(beat, LiveBeat(ibiMs: 857, valid: true))
+        XCTAssertEqual(beat?.bpm, 70)
+    }
+
+    func testAccelerometerEdges() {
+        let whole: [UInt8] = [0x33, 0x0e, 0x32, 0x07, 0xff, 0xff, 0x00, 0x80, 0xe8, 0x03, 1, 0, 2, 0, 3, 0]
+        XCTAssertEqual(LiveParse.acm(whole)?.samples.first, AcmSample(x: -1, y: -32768, z: 1000), "i16 LE, signed")
+        for short in 0 ..< 10 { XCTAssertNil(LiveParse.acm(Array(whole.prefix(short))), "\(short) bytes") }
+        for one in 10 ..< 16 { XCTAssertEqual(LiveParse.acm(Array(whole.prefix(one)))?.samples.count, 1, "\(one) bytes: one sample") }
+        XCTAssertEqual(LiveParse.acm(whole + [9, 9])?.samples.count, 2, "at most two")
+        XCTAssertNil(LiveParse.acm([0x34] + whole.dropFirst()), "another tag")
+    }
+
+    func testHeartRateEdges() {
+        func frame(_ lo: UInt8, _ hi: UInt8) -> [UInt8] { [0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, lo, hi] }
+        for validity: UInt8 in [0x0, 0x2, 0x3, 0xf] {
+            let beat = LiveParse.beat(frame(0x59, validity << 4 | 0x03))
+            XCTAssertEqual(beat, LiveBeat(ibiMs: 857, valid: false), "validity \(validity) is a beat, not a valid one")
+            XCTAssertNil(beat?.bpm)
+        }
+        XCTAssertEqual(LiveParse.beat(frame(0x2c, 0x11))?.valid, true, "300 ms")
+        XCTAssertEqual(LiveParse.beat(frame(0x2b, 0x11))?.valid, false, "299 ms")
+        XCTAssertEqual(LiveParse.beat(frame(0xd0, 0x17))?.bpm, 30, "2000 ms")
+        XCTAssertEqual(LiveParse.beat(frame(0xd1, 0x17))?.valid, false, "2001 ms")
+        for short in 0 ..< 10 { XCTAssertNil(LiveParse.beat(Array(frame(0x59, 0x13).prefix(short))), "\(short) bytes") }
+        XCTAssertNil(LiveParse.beat([0x2f, 0x08, 0x23, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]), "another sub-tag")
+        XCTAssertNil(LiveParse.beat([0x2f, 0x08, 0x28, 0x05, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]), "another feature")
+        XCTAssertNil(LiveParse.beat([0x33, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]), "another tag")
+    }
+
+    func testSequenceJumpsAndTheLine() {
+        var summary = LiveSummary(kind: .motion, end: .stopped)
+        for seq: UInt8 in [254, 255, 0, 1, 3, 4, 4, 9] {
+            summary.count(AcmFrame(rate: 0x32, seq: seq, samples: [AcmSample(x: 0, y: 0, z: 0)]))
+        }
+        XCTAssertEqual(summary.seqJumps, 3, "1 -> 3, 4 -> 4, 4 -> 9; 255 -> 0 is no jump")
+        XCTAssertEqual(summary.acmFrames, 8)
+        summary.durationMs = 120_400
+        summary.offAcked = true
+        summary.restoreStatus = "00"
+        XCTAssertEqual(summary.line(), "live motion: 120 s, ended: stopped; rate byte 50, 8 frames, 8 samples, 3 seq jumps; "
+                       + "off acked, restore status 00")
+        var heart = LiveSummary(kind: .heartRate, end: .busy)
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none")
+        heart.count(LiveBeat(ibiMs: 857, valid: true))
+        heart.count(LiveBeat(ibiMs: 857, valid: false))
+        XCTAssertEqual([heart.beats, heart.validBeats], [2, 1])
+        heart.count(LiveBeat(ibiMs: 857, valid: false))
+        XCTAssertTrue(heart.line().hasSuffix("valid share 0.3"), "1 of 3, one decimal, no counts: \(heart.line())")
+        XCTAssertFalse(heart.line().contains(" of ") || heart.line().contains("beats"), "no counts: \(heart.line())")
+    }
+}
+
+final class LiveSessionTests: XCTestCase {
+    private func index(_ frame: [UInt8], in writes: [[UInt8]], after start: Int = 0) -> Int? {
+        writes.indices.first { $0 >= start && writes[$0] == frame }
+    }
+
+    func testMotionStreamsRearmsAndStopsAtItsTimeLimit() {
+        let w = DrainWorld()
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .motion, events: events)
+        XCTAssertEqual(summary.end, .timeLimit)
+        XCTAssertEqual(summary.durationMs, 120_000)
+        let writes = w.ring.writes
+        XCTAssertEqual(writes[0], [0x2f, 0x01, 0x2b], "authenticated first")
+        XCTAssertEqual(Array(writes[1].prefix(3)), [0x2f, 0x11, 0x2d])
+        XCTAssertEqual(Array(writes[2...]), [acmStart, acmStart, acmStart, off, restore],
+                       "re-armed at 45 s and 90 s; then OFF and the restore")
+        let start = w.ring.writeTimes[2]
+        XCTAssertEqual(w.ring.writeTimes[3] - start, 45_000)
+        XCTAssertEqual(w.ring.writeTimes[4] - start, 90_000)
+        XCTAssertEqual(w.ring.events.last, "disconnect")
+        XCTAssertFalse(w.ring.connected)
+        XCTAssertNil(w.ring.acmUntilMs, "the stream is off")
+        XCTAssertEqual(summary.rates, [0x32])
+        XCTAssertEqual(summary.seqJumps, 0)
+        XCTAssertEqual(summary.acmFrames, 120_000 / 40 - 1)
+        XCTAssertEqual(summary.acmSamples, 2 * summary.acmFrames)
+        XCTAssertEqual(events.events.count, summary.acmFrames)
+        XCTAssertEqual(summary.offAcked, true)
+        XCTAssertEqual(summary.restoreStatus, "00")
+        XCTAssertEqual(w.log.lines.filter { $0.hasPrefix("ble: live motion: 120 s, ended: time limit; rate byte 50, 2999 frames") }.count, 1,
+                       w.log.lines.joined(separator: "\n"))
+        XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), "the slot is free again")
+    }
+
+    func testHeartRateCountsBeatsAndRestoresAtItsTimeLimit() {
+        let w = DrainWorld()
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .heartRate, events: events)
+        XCTAssertEqual(summary.end, .timeLimit)
+        XCTAssertEqual(summary.durationMs, 300_000)
+        XCTAssertEqual(summary.startStatus, "00")
+        XCTAssertEqual(summary.beats, 300_000 / 857)
+        XCTAssertEqual(summary.validBeats, summary.beats)
+        XCTAssertEqual(events.events.first, .beat(LiveBeat(ibiMs: 857, valid: true)))
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore])
+        XCTAssertFalse(w.ring.heartRateLive, "AUTOMATIC again")
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0; off acked, restore status 00"), 1,
+                       w.log.lines.joined(separator: "\n"))
+    }
+
+    /// Beats that stop after valid ones: `.beatsStopped` 5 s after the last valid beat, the session going on; again after
+    /// the next valid beat stops.
+    func testBeatsThatStopAreSaidAndTheSessionGoesOn() {
+        let w = DrainWorld()
+        let live = w.live()
+        let events = LiveEvents()
+        let box = ResultBox<LiveSummary>()
+        w.sim.spawn { box.set(await live.run(.heartRate, onEvent: { events.add($0) })) }
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertFalse(events.events.contains(.beatsStopped))
+        w.ring.beatsPaused = true
+        w.sim.runUntil(ms: DrainWorld.start + 30_000)
+        XCTAssertEqual(events.events.filter { $0 == .beatsStopped }.count, 1)
+        XCTAssertNil(box.value, "the session goes on")
+        w.ring.beatsPaused = false
+        w.sim.runUntil(ms: DrainWorld.start + 40_000)
+        w.ring.beatsPaused = true
+        w.sim.runUntil(ms: DrainWorld.start + 50_000)
+        XCTAssertEqual(events.events.filter { $0 == .beatsStopped }.count, 2)
+        let last = events.events.lastIndex(of: .beatsStopped)!, valid = events.events.lastIndex(of: .beat(LiveBeat(ibiMs: 857, valid: true)))!
+        XCTAssertLessThan(valid, last)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 60_000)
+        XCTAssertEqual(box.value?.end, .stopped)
+    }
+
+    func testNoValidBeatFor20SecondsEndsAndRestores() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .beats(ibiMs: 857, validity: 2, everyMs: 857)
+        let summary = w.runLive(w.live(), .heartRate)
+        XCTAssertEqual(summary.end, .noBeats)
+        XCTAssertEqual(summary.durationMs, 20_000)
+        XCTAssertEqual(summary.validBeats, 0)
+        XCTAssertEqual(summary.beats, 20_000 / 857)
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore])
+        XCTAssertFalse(w.ring.heartRateLive)
+    }
+
+    func testARefusedStartStopsAndStillRestores() {
+        for mode in [SimRing.LiveHeartRateMode.status(0x01), .refuse(0x03)] {
+            let w = DrainWorld()
+            w.ring.liveHeartRateMode = mode
+            let summary = w.runLive(w.live(), .heartRate)
+            XCTAssertEqual(summary.end, .refused, "\(mode)")
+            XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore], "\(mode)")
+            XCTAssertNil(w.state.syncLatch, "a live refusal never latches the sync")
+        }
+    }
+
+    func testTheUsersStopEndsWithOffAndRestore() {
+        let w = DrainWorld()
+        let live = w.live()
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertTrue(w.ring.connected)
+        XCTAssertNotNil(w.ring.acmUntilMs)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 20_000)
+        XCTAssertEqual(box.value?.end, .stopped)
+        XCTAssertEqual(Array(w.ring.writes.suffix(2)), [off, restore])
+        XCTAssertFalse(w.ring.connected)
+        XCTAssertNil(w.ring.acmUntilMs)
+    }
+
+    func testAStopBeforeTheConnectSendsNothing() {
+        let w = DrainWorld()
+        let live = w.live()
+        live.stop()
+        let summary = w.runLive(live, .motion)
+        XCTAssertEqual(summary.end, .stopped)
+        XCTAssertFalse(w.ring.writes.contains(acmStart))
+        XCTAssertFalse(w.ring.connected)
+    }
+
+    func testLiveCannotStartDuringADrainOrTheWizard() {
+        // A drain of this ring holds the slot (the drain's own START step).
+        let w = DrainWorld()
+        XCTAssertEqual(w.gate.beginSession(serial: w.serial, fromPairing: false), .started)
+        XCTAssertEqual(w.runLive(w.live(), .motion).end, .busy)
+        XCTAssertEqual(w.ring.totalCalls, 0, "no transport call")
+        XCTAssertEqual(w.log.count(containing: "ble: live motion: 0 s, ended: a sync or ring setup held the ring"), 1)
+        w.gate.endSession(serial: w.serial)
+        // A real drain in flight: the live start comes mid-session.
+        let v = DrainWorld()
+        v.ring.add(5)
+        v.ring.flushMode = .trickle(live: 2, everyMs: 1000)   // a drain that runs a while
+        let drain = ResultBox<SessionOutcome>()
+        let engine = v.engine, serial = v.serial
+        v.sim.spawn { drain.set(await engine.runSession(serial: serial)) }
+        v.sim.runUntil(ms: DrainWorld.start + 2_000)
+        XCTAssertTrue(v.gate.sessionRunning(serial: v.serial))
+        let box = ResultBox<LiveSummary>()
+        v.spawnLive(v.live(), .heartRate, into: box)
+        XCTAssertEqual(box.value?.end, .busy)
+        XCTAssertFalse(v.ring.writes.contains(hrStart))
+        // The wizard's gate, and a waiting enterPairing.
+        let u = DrainWorld()
+        u.enterPairing()
+        XCTAssertEqual(u.runLive(u.live(), .motion).end, .busy)
+        XCTAssertEqual(u.ring.totalCalls, 0)
+    }
+
+    /// A drain that wants the link stops the live session first: OFF and the restore are written and answered, the
+    /// live link is dropped, and only then does the drain connect, authenticate and fetch.
+    func testADrainStopsLiveFirst() {
+        for kind in [LiveKind.motion, .heartRate] {
+            let w = DrainWorld()
+            w.ring.add(5)
+            let box = ResultBox<LiveSummary>()
+            w.spawnLive(w.live(), kind, into: box)
+            w.sim.runUntil(ms: DrainWorld.start + 10_000)
+            let liveWrites = w.ring.writes.count
+            XCTAssertEqual(w.session(), .ok, "\(kind)")
+            XCTAssertEqual(box.value?.end, .sync, "\(kind)")
+            let writes = w.ring.writes
+            XCTAssertEqual(Array(writes[liveWrites ..< liveWrites + 3]), [off, restore, [0x2f, 0x01, 0x2b]],
+                           "\(kind): OFF and the restore, then the drain's nonce")
+            let fetch = writes.indices.first { writes[$0].starts(with: [0x2f, 0x0c, 0x41]) }!
+            XCTAssertLessThan(index(restore, in: writes, after: liveWrites)!, fetch)
+            let events = w.ring.events
+            let liveEnd = events.lastIndex(of: "write 2f0322")!   // the drain's own restore
+            XCTAssertEqual(events.filter { $0 == "connect" }.count, 2, "\(kind): the live link and the drain's own")
+            XCTAssertLessThan(events.firstIndex(of: "disconnect")!, events.lastIndex(of: "connect")!, "dropped before the drain connects")
+            XCTAssertLessThan(events.lastIndex(of: "connect")!, liveEnd)
+            XCTAssertFalse(w.ring.heartRateLive)
+            XCTAssertNil(w.ring.acmUntilMs)
+            XCTAssertEqual(w.log.count(containing: "drain: a live session holds the ring: stopping it first"), 1)
+            XCTAssertEqual(w.log.count(containing: "ended: a sync needed the ring"), 1)
+        }
+    }
+
+    /// The wizard's `enterPairing()` stops a live session and is entered once it has ended.
+    func testTheWizardStopsLive() {
+        let w = DrainWorld()
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(w.live(), .motion, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 5_000)
+        w.enterPairing()
+        XCTAssertEqual(box.value?.end, .wizard)
+        XCTAssertEqual(Array(w.ring.writes.suffix(2)), [off, restore])
+        XCTAssertFalse(w.ring.connected)
+    }
+
+    /// A link lost mid-session sends no stop: `live_cleanup` stays set and the ring is due now. The next drain first runs
+    /// the cleanup in its own connection (authentication, OFF, restore, no start), which clears the flag; then its own
+    /// session, whose first write after AUTH is the restore, as in every drain session.
+    func testALinkLostMidSessionIsCleanedUpByTheNextDrain() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        w.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(w.live(), .heartRate, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertTrue(w.ring.heartRateLive)
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate", "written before the start")
+        w.ring.dropLink()
+        w.sim.runUntil(ms: DrainWorld.start + 15_000)
+        XCTAssertEqual(box.value?.end, .linkLost)
+        XCTAssertEqual(box.value?.restoreStatus, nil)
+        XCTAssertTrue(w.ring.heartRateLive, "left live by the lost link")
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate", "kept: no OFF, no restore")
+        XCTAssertTrue(Schedule.due(w.state, serial: w.serial, nowMs: w.phone.nowMs()), "due now")
+        let before = w.ring.writes.count
+        XCTAssertEqual(w.session(), .ok)
+        let writes = Array(w.ring.writes[before...])
+        XCTAssertEqual(writes[0], [0x2f, 0x01, 0x2b])
+        XCTAssertEqual(Array(writes[2 ..< 5]), [off, restore, [0x2f, 0x01, 0x2b]], "the cleanup's OFF and restore, then the drain's nonce")
+        XCTAssertFalse(writes.contains(hrStart) || writes.contains(acmStart), "the cleanup starts nothing")
+        XCTAssertEqual(writes[6], restore, "the drain's own restore right after its AUTH")
+        XCTAssertFalse(w.ring.heartRateLive)
+        XCTAssertNil(w.ringState.liveCleanup, "cleared: OFF and the restore both acked")
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status 00"), 1,
+                       w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual(w.ring.refusedWrites.count, 0)
+        for _ in 0 ..< 2 {
+            w.ring.add(1)
+            let next = w.ring.writes.count
+            XCTAssertEqual(w.session(), .ok)
+            XCTAssertEqual(w.ring.writes[next + 2], restore, "no cleanup pending: the drain alone, its restore after AUTH")
+        }
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 1)
+        // The accelerometer: started, then never re-armed (a suspended app), stops by itself after its minute.
+        let v = DrainWorld()
+        let live = v.live()
+        let motion = ResultBox<LiveSummary>()
+        v.spawnLive(live, .motion, into: motion)
+        v.sim.runUntil(ms: DrainWorld.start + 1_000)
+        XCTAssertNotNil(v.ring.acmUntilMs)
+        XCTAssertLessThanOrEqual(v.ring.acmUntilMs! - v.ring.writeTimes[2], 60_000, "one minute at a time")
+        live.stop()
+        v.sim.runUntil(ms: DrainWorld.start + 10_000)
+    }
+
+    func testNoRingNoKeyOrALatchSendsNothing() {
+        let w = DrainWorld()
+        w.keys.remove(serial: w.serial)
+        XCTAssertEqual(w.runLive(w.live(), .motion).end, .noRing)
+        let v = DrainWorld()
+        try! v.store.update { $0.syncLatch = Pause(reason: "x", atMs: 0) }
+        XCTAssertEqual(v.runLive(v.live(), .motion).end, .latched)
+        for world in [w, v] {
+            XCTAssertEqual(world.ring.totalCalls, 0)
+            XCTAssertFalse(world.gate.sessionRunning(serial: world.serial))
+        }
+    }
+
+    /// Audit A, item 1: the drain's latch rules in the live authentication. Each row: the ring's behaviour, the end, the
+    /// streak after, and the latch's reason (nil: no latch). No start is ever sent.
+    func testTheAuthenticationLatchesAsTheDrainDoes() {
+        typealias Row = (label: String, setUp: (DrainWorld) -> Void, end: LiveEnd, streak: Int, latch: String?)
+        let rows: [Row] = [
+            ("result 01", { $0.ring.authMode = .result(0x01) }, .authFailed, 0, "authentication refused (result 01)"),
+            ("refusal for the block", { $0.ring.authMode = .refuse(0x05) }, .refused, 0, "the ring refused a command, code 05"),
+            ("refusal for the nonce", { $0.ring.nonceMode = .refuse(0x05) }, .refused, 0, "the ring refused a command, code 05"),
+            ("no result", { $0.ring.authMode = .silence }, .authFailed, 3, nil),
+            ("link lost for the result", { $0.ring.authMode = .drop }, .linkLost, 2, nil),
+            ("no result, streak 3", { $0.ring.authMode = .silence; $0.setRing { $0.authFailStreak = 3 } }, .authFailed, 6,
+             "authentication failed repeatedly"),
+            ("no nonce", { $0.ring.nonceMode = .silence }, .authFailed, 1, nil),
+            ("a nonce of another length", { $0.ring.nonceMode = .length(9) }, .authFailed, 1, nil),
+            ("ok, streak 5", { $0.setRing { $0.authFailStreak = 5 } }, .stopped, 0, nil),
+        ]
+        for row in rows {
+            let w = DrainWorld()
+            if row.label.hasPrefix("no nonce") || row.label.hasPrefix("a nonce") { w.setRing { $0.authFailStreak = 1 } }
+            row.setUp(w)
+            let live = w.live()
+            if row.end == .stopped {
+                let box = ResultBox<LiveSummary>()
+                w.spawnLive(live, .motion, into: box)
+                w.sim.runUntil(ms: DrainWorld.start + 5_000)
+                live.stop()
+                w.sim.runUntil(ms: DrainWorld.start + 10_000)
+                XCTAssertEqual(box.value?.end, .stopped, row.label)
+            } else {
+                XCTAssertEqual(w.runLive(live, .motion).end, row.end, row.label)
+                XCTAssertFalse(w.ring.writes.contains(acmStart), "\(row.label): no start")
+                XCTAssertNil(w.ringState.liveCleanup, "\(row.label): no cleanup flag without a start")
+            }
+            XCTAssertEqual(w.ringState.authFailStreak, row.streak, row.label)
+            XCTAssertEqual(w.state.syncLatch?.reason, row.latch, row.label)
+            XCTAssertEqual(w.notifier.texts, row.latch.map { ["Ring sync stopped: \($0). Open the app to see why."] } ?? [], row.label)
+            XCTAssertFalse(w.ring.connected, row.label)
+        }
+    }
+
+    /// Audit A, nit 5: a stop while authenticating ends with the stop's reason at once, counting nothing.
+    func testAStopWhileAuthenticatingEndsWithTheStop() {
+        let w = DrainWorld()
+        w.ring.authMode = .silence
+        let live = w.live()
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 1_000)
+        XCTAssertNil(box.value)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 1_500)
+        XCTAssertEqual(box.value?.end, .stopped)
+        XCTAssertEqual(w.ringState.authFailStreak, 0)
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertEqual(w.log.count(containing: "ble: live motion: 0 s, ended: stopped"), 1)
+    }
+
+    /// Audit A, items 2 and 3: the flag is written before the start and cleared once OFF and the restore were written,
+    /// whatever their replies (rulings on bac766b and in audit 5ac69fe3, N2); the replies are logged.
+    func testTheCleanupFlagFollowsTheStop() {
+        let w = DrainWorld()
+        w.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
+        let live = w.live()
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 5_000)
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertEqual(box.value?.end, .stopped)
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.ringState.nextAttemptMs, DrainWorld.start + 3_600_000, "the schedule as it was")
+
+        let v = DrainWorld()
+        v.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
+        v.ring.answersOff = false
+        let summary = v.runLive(v.live(), .motion, limitMs: 5_000)
+        XCTAssertEqual([summary.offAcked, summary.offWritten, summary.restoreStatus == "00"], [false, true, true])
+        XCTAssertNil(v.ringState.liveCleanup, "OFF written, not acked, restore 00: cleared")
+        XCTAssertEqual(v.ringState.nextAttemptMs, DrainWorld.start + 3_600_000)
+        XCTAssertEqual(v.log.count(containing: "off not acked, restore status 00"), 1, "the log still tells")
+
+        let u = DrainWorld()
+        u.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
+        u.ring.restoreStatus = 0x01
+        let refused = u.runLive(u.live(), .heartRate, limitMs: 5_000)
+        XCTAssertEqual([refused.offAcked, refused.restoreStatus == "01"], [true, true])
+        XCTAssertNil(u.ringState.liveCleanup, "restore written, status 01: cleared")
+        XCTAssertEqual(u.ringState.nextAttemptMs, DrainWorld.start + 3_600_000)
+        XCTAssertEqual(u.log.count(containing: "off acked, restore status 01"), 1, "the status is logged")
+    }
+
+    /// A killed app runs nothing at its end: the flag stays as the start wrote it; the next launch makes the ring due
+    /// now, and the drain then armed runs the cleanup first.
+    func testAKillMidMotionIsCleanedUpAfterTheNextLaunch() throws {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.setRing { $0.liveCleanup = "motion"; $0.nextAttemptMs = DrainWorld.start + 3_600_000 }   // as the kill left it
+        XCTAssertFalse(Schedule.due(w.state, serial: w.serial, nowMs: w.phone.nowMs()))
+        try w.store.recoverAtLaunch(nowMs: w.phone.nowMs())
+        XCTAssertTrue(Schedule.due(w.state, serial: w.serial, nowMs: w.phone.nowMs()), "due at the launch")
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(Array(w.ring.writes[2 ..< 4]), [off, restore])
+        XCTAssertFalse(w.ring.writes.contains(acmStart))
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off acked, restore status 00"), 1)
+        XCTAssertGreaterThan(w.ringState.nextAttemptMs, w.phone.nowMs(), "the drain's own schedule after")
+    }
+
+    /// A cleanup whose OFF and restore are written clears the flag, whatever their replies (rulings on bac766b and in
+    /// audit 5ac69fe3, N2). One that fails before them (no nonce) keeps it and ends the wake as the drain would have.
+    func testACleanupThatFailsBeforeOffKeepsTheFlag() {
+        let t = DrainWorld()
+        t.ring.add(3)
+        t.ring.answersOff = false
+        t.setRing { $0.liveCleanup = "motion" }
+        XCTAssertEqual(t.session(), .ok)
+        XCTAssertNil(t.ringState.liveCleanup, "OFF written, not acked, restore 00: cleared")
+        XCTAssertEqual(t.log.count(containing: "ble: live motion cleanup: ended: stopped; off not acked, restore status 00"), 1)
+
+        let v = DrainWorld()
+        v.ring.nonceMode = .silence
+        v.setRing { $0.liveCleanup = "heart rate" }
+        XCTAssertEqual(v.session(), .error(reason: "no nonce"))
+        XCTAssertEqual(v.ringState.liveCleanup, "heart rate")
+        XCTAssertEqual(v.log.count(containing: "ble: live heart rate cleanup: ended: authentication failed"), 1)
+        XCTAssertEqual(v.ring.connectCalls, 1, "the drain's own session did not run in this wake")
+        XCTAssertNil(v.state.syncLatch)
+    }
+
+    /// Audit 5ac69fe3, N2: a ring that answers the restore with 01 has the flag cleared by the first cleanup; two drains
+    /// in a row run one cleanup.
+    func testARestoreOf01ClearsTheFlagOnce() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.restoreStatus = 0x01
+        w.setRing { $0.liveCleanup = "motion" }
+        for _ in 0 ..< 2 {
+            XCTAssertEqual(w.session(), .ok)
+            w.ring.add(1)
+        }
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off acked, restore status 01"), 1)
+    }
+
+    /// Audit 5ac69fe3, N1: with the flag set, a wake whose cleanup gets no authentication result ends there, as the drain's
+    /// own session would have: one connection, the streak +3 (not +6), no latch, the drain's back-off and END line. The
+    /// next wake runs as usual. Also for a connect that fails.
+    func testAFailedCleanupEndsTheWake() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.authMode = .silence
+        w.setRing { $0.liveCleanup = "motion"; $0.authFailStreak = 0; $0.retryStep = 0 }
+        XCTAssertEqual(w.session(), .error(reason: "no authentication result"))
+        XCTAssertEqual(w.ringState.authFailStreak, 3)
+        XCTAssertNil(w.state.syncLatch)
+        XCTAssertEqual(w.ring.connectCalls, 1)
+        XCTAssertFalse(w.ring.writes.contains(off), "no OFF: the cleanup failed at its authentication")
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
+        XCTAssertEqual(w.ringState.retryStep, 1, "the drain's back-off")
+        XCTAssertEqual(w.ringState.nextAttemptMs, w.phone.nowMs() + 60_000)
+        XCTAssertEqual(w.log.count(containing: "drain: session ended: error (no authentication result)"), 1,
+                       w.log.lines.joined(separator: "\n"))
+        w.ring.authMode = .ok
+        w.sim.runUntil(ms: w.phone.nowMs() + 60_000)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.ringState.authFailStreak, 0)
+        XCTAssertEqual(w.ring.connectCalls, 3, "the next wake: the cleanup's connection and the drain's")
+
+        let v = DrainWorld()
+        v.ring.connectMode = .fail
+        v.setRing { $0.liveCleanup = "heart rate" }
+        XCTAssertEqual(v.session(), .error(reason: "connect failed"))
+        XCTAssertEqual(v.ring.connectCalls, 1, "one connect wait per wake")
+        XCTAssertEqual(v.ringState.retryStep, 1)
+    }
+
+    /// Delta 99e10647, item 2: OFF written and the restore timing out (written, no reply) clears the flag.
+    func testARestoreTimeoutStillClearsTheFlag() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.restoreSilent = true
+        w.setRing { $0.liveCleanup = "heart rate" }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status no reply"), 1,
+                       w.log.lines.joined(separator: "\n"))
+    }
+
+    /// Delta 99e10647, item 1: with a drain pause, a pending cleanup changes nothing: no transport call, the drain's
+    /// "latch or drain pause" skip, no back-off, the flag kept.
+    func testADrainPauseSkipsTheCleanupAsTheDrain() {
+        let w = DrainWorld()
+        w.ring.connectMode = .fail
+        w.setRing { $0.liveCleanup = "motion"; $0.retryStep = 0 }
+        try! w.store.update { $0.drainPause = Pause(reason: "x", atMs: 0) }
+        let next = w.ringState.nextAttemptMs
+        XCTAssertEqual(w.session(), .skipped(.other))
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 0)
+        XCTAssertEqual(w.log.count(containing: "skipped: latch or drain pause"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual([w.ringState.retryStep, Int(w.ringState.nextAttemptMs - next)], [0, 0])
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
+    }
+
+    /// Audit 5ac69fe3, N4: a cleanup the gate refuses (the wizard holds it) logs nothing; the drain's skip line says why.
+    func testACleanupTheGateRefusesLogsNothing() {
+        let w = DrainWorld()
+        w.setRing { $0.liveCleanup = "motion" }
+        w.enterPairing()
+        XCTAssertEqual(w.session(), .skipped(.gateHeld))
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 0, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual(w.log.count(containing: "drain: skipped: the wizard holds the gate"), 1)
+        XCTAssertEqual(w.ring.totalCalls, 0)
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
+    }
+
+    /// A ring that never acks OFF (ruling on bac766b): the first drain's cleanup clears the flag, so two drains in a row
+    /// run one cleanup, not one each.
+    func testARingThatNeverAcksOffCostsOneCleanupAtMost() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.answersOff = false
+        let summary = w.runLive(w.live(), .motion, limitMs: 5_000)
+        XCTAssertEqual(summary.offAcked, false)
+        XCTAssertNil(w.ringState.liveCleanup, "the session's own stop cleared it")
+        w.setRing { $0.liveCleanup = "motion" }   // as a kill would leave it
+        for _ in 0 ..< 2 {
+            XCTAssertEqual(w.session(), .ok)
+            w.ring.add(1)
+        }
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertNil(w.ringState.liveCleanup)
+    }
+
+    /// No cleanup pending: the drain makes no extra connection.
+    func testNoCleanupPendingMeansOneConnection() {
+        let w = DrainWorld()
+        w.ring.add(2)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ring.events.filter { $0 == "connect" }.count, 1)
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 0)
+    }
+}

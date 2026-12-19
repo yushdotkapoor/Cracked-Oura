@@ -374,6 +374,32 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var stream: AsyncStream<[UInt8]>?
     private var generation = 0
+
+    // LIVE-1: the live streams (LiveSession.swift).
+    enum LiveHeartRateMode {
+        /// Replies status 00, then one beat every `everyMs` with this interval and validity nibble while the mode is live.
+        case beats(ibiMs: UInt16, validity: UInt8, everyMs: UInt64)
+        /// Replies to the start with this status, and sends no beat.
+        case status(UInt8)
+        /// Replies `2f 02 2f xx`.
+        case refuse(UInt8)
+    }
+    var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
+    var acmEveryMs: UInt64 = 40
+    /// Whether the ring answers real-time OFF (`07 01 00`).
+    var answersOff = true
+    /// The status byte of the restore's reply (`2f 03 23 02 xx`).
+    var restoreStatus: UInt8 = 0x00
+    /// The restore gets no reply.
+    var restoreSilent = false
+    /// While true the ring sends no beat (the hand moved off), the mode staying live.
+    var beatsPaused = false
+    /// Daytime heart rate is CONNECTED_LIVE: set by the live start, cleared by the restore; it outlives a disconnect.
+    private(set) var heartRateLive = false
+    /// The accelerometer streams until this phone time; nil when off. A disconnect stops it.
+    private(set) var acmUntilMs: UInt64?
+    private var acmLoop: Int?
+    private var acmSeq: UInt8 = 0
     private var pendingConnect: CheckedContinuation<Void, Error>?
 
     init(clock: SimClock, key: [UInt8]) {
@@ -465,7 +491,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
         writes.append(bytes)
         writeTimes.append(clock.nowMs())
         events.append("write " + hexString(Array(bytes.prefix(3))))
-        if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil {
+        // A sync's table, or a live session's (LIVE-1); the drain's own sends never reach the live frames past its guard.
+        if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil,
+           (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil, live: true), digest: digest)) == nil {
             refusedWrites.append(bytes)
         }
         if failWrite == writeCalls {
@@ -514,6 +542,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     }
 
     private func close() {
+        acmUntilMs = nil
         connected = false
         continuation?.finish()
         continuation = nil
@@ -621,10 +650,53 @@ final class SimRing: RingTransport, @unchecked Sendable {
                     for n in [[0x29, 0x01, 0x00]] + extra { continuation?.yield(n) }
                 }
             }
+        } else if bytes == [0x2f, 0x03, 0x22, 0x02, 0x01] {
+            heartRateLive = false
+            if !restoreSilent { deliver([[0x2f, 0x03, 0x23, 0x02, restoreStatus]]) }
+        } else if bytes == [0x2f, 0x03, 0x22, 0x02, 0x03] {
+            switch liveHeartRateMode {
+            case .beats(let ibi, let validity, let every):
+                heartRateLive = true
+                deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
+                beats(generation, ibi: ibi, validity: validity, everyMs: every)
+            case .status(let x): deliver([[0x2f, 0x03, 0x23, 0x02, x]])
+            case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
+            }
+        } else if bytes == [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] {
+            acmUntilMs = clock.nowMs() + 60_000
+            deliver([[0x07, 0x01, 0x00]])
+            if acmLoop != generation {
+                acmLoop = generation
+                acm(generation)
+            }
+        } else if bytes == [0x06, 0x04, 0x00, 0x00, 0x00, 0x00] {
+            acmUntilMs = nil
+            if answersOff { deliver([[0x07, 0x01, 0x00]]) }
         } else if bytes.starts(with: [0x2f, 0x0c, 0x41]) {
             let start = bytes[4 ..< 12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             fetchStarts.append(start)
             fetch(start: start, mode: fetchMode(fetchStarts.count, start))
+        }
+    }
+
+    private func beats(_ gen: Int, ibi: UInt16, validity: UInt8, everyMs: UInt64) {
+        clock.schedule(afterMs: everyMs) { [self] in
+            guard gen == generation, heartRateLive else { return }
+            if !beatsPaused { continuation?.yield([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, UInt8(ibi & 0xff), validity << 4 | UInt8(ibi >> 8 & 0x0f)]) }
+            beats(gen, ibi: ibi, validity: validity, everyMs: everyMs)
+        }
+    }
+
+    /// Two samples a frame (`33 0e 32 seq` and 12 bytes), one frame every `acmEveryMs`, until `acmUntilMs`.
+    private func acm(_ gen: Int) {
+        clock.schedule(afterMs: acmEveryMs) { [self] in
+            guard gen == generation, let until = acmUntilMs, clock.nowMs() < until else {
+                if gen == generation { acmLoop = nil }
+                return
+            }
+            acmSeq &+= 1
+            continuation?.yield([0x33, 0x0e, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
+            acm(gen)
         }
     }
 
