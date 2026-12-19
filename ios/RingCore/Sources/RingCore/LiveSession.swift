@@ -112,6 +112,9 @@ public struct LiveSummary: Equatable, Sendable {
     /// The status byte of the ring's reply to the live heart rate start (`2f .. 23`), as hex.
     public var startStatus: String?
     public var offAcked: Bool?
+    /// OFF was written (its write did not throw), acked or not. With a restore status of 00 it clears `live_cleanup`:
+    /// the ring's reply to OFF is unverified (the Project Agent's ruling on bac766b).
+    public var offWritten = false
     public var restoreStatus: String?
     /// A cleanup-only session (audit A): authentication, OFF and the restore, no start.
     public var cleanup = false
@@ -161,8 +164,9 @@ public struct LiveSummary: Equatable, Sendable {
 /// `auth_fail_streak` and a link lost while waiting for it 2, latching at 6; a result of 00 resets it. A ring refusing the
 /// live start (its `2f .. 23` reply, or `2f 02 2f xx` once streaming) ends the session without a latch.
 ///
-/// Cleanup (audit A): `live_cleanup` is written before the start and cleared only once OFF and the restore were both
-/// acked. A session that ends with it still set makes the ring due now; the next drain runs `cleanUp` first.
+/// Cleanup (audit A): `live_cleanup` is written before the start and cleared once OFF was written and the restore
+/// answered 00 (OFF's ack is logged, not required: its reply is unverified). A session that ends with it still set
+/// makes the ring due now; the next drain runs `cleanUp` first.
 public final class LiveSession: @unchecked Sendable {
     public static let motionLimitMs: UInt64 = 120_000
     public static let heartRateLimitMs: UInt64 = 300_000
@@ -220,7 +224,7 @@ public final class LiveSession: @unchecked Sendable {
         }
     }
 
-    /// The cleanup of a live session that ended without OFF and the restore both acked (`live_cleanup` set):
+    /// The cleanup of a live session that ended without OFF written and the restore at 00 (`live_cleanup` set):
     /// authentication, OFF, the restore, and the link dropped; nothing is started. Nil, with no transport call, when no
     /// cleanup is pending. `DrainEngine.run` calls it before its own session.
     public func cleanUp() async -> LiveSummary? {
@@ -286,11 +290,11 @@ public final class LiveSession: @unchecked Sendable {
         return summary
     }
 
-    /// After OFF and the restore (or a session that set `live_cleanup` and could not send them): both acked clears the
-    /// flag; else a live session makes the ring due now, so that its next drain cleans up. A cleanup's own failure
+    /// After OFF and the restore (or a session that set `live_cleanup` and could not send them): OFF written and the
+    /// restore at 00 clears the flag; else a live session makes the ring due now, so that its next drain cleans up. A cleanup's own failure
     /// leaves the drain's schedule as it is: the drain that ran it is the next attempt, so no retry loop.
     private func settle(_ s: LiveSummary) {
-        if s.offAcked == true, s.restoreStatus == "00" {
+        if s.offWritten, s.restoreStatus == "00" {
             setRing { $0.liveCleanup = nil }
         } else if !s.cleanup {
             let now = deps.clock.nowMs()
@@ -382,9 +386,9 @@ public final class LiveSession: @unchecked Sendable {
     private func stopStreams(_ s: inout LiveSummary) async {
         do {
             _ = try await sender.request(.liveOff, context: context, timeoutMs: Self.replyMs) { $0.tag == 0x07 }
-            s.offAcked = true
+            (s.offAcked, s.offWritten) = (true, true)
         } catch LinkError.timeout {
-            s.offAcked = false
+            (s.offAcked, s.offWritten) = (false, true)   // written; no reply
         } catch {
             s.offAcked = false
             return

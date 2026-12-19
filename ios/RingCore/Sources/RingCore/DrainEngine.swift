@@ -426,7 +426,7 @@ public final class DrainEngine: @unchecked Sendable {
     /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
     private func run(serial: String, fromPairing: Bool, resetRead: ResetRead?, finishSoon: @escaping @Sendable () -> Bool,
                      okEnd: inout SessionEnd) async -> SessionOutcome {
-        // LIVE-1 (audit A): a live session that did not see OFF and the restore both acked is cleaned up first, in its own
+        // LIVE-1 (audit A): a live session that did not write OFF and see the restore at 00 is cleaned up first, in its own
         // connection (authentication, OFF, restore). Nothing when no cleanup is pending; the gate decides as for any session.
         if !fromPairing { _ = await LiveSession(serial: serial, deps: deps).cleanUp() }
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,

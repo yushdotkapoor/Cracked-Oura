@@ -388,6 +388,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var acmEveryMs: UInt64 = 40
     /// Whether the ring answers real-time OFF (`07 01 00`).
     var answersOff = true
+    /// The status byte of the restore's reply (`2f 03 23 02 xx`).
+    var restoreStatus: UInt8 = 0x00
     /// While true the ring sends no beat (the hand moved off), the mode staying live.
     var beatsPaused = false
     /// Daytime heart rate is CONNECTED_LIVE: set by the live start, cleared by the restore; it outlives a disconnect.
@@ -648,7 +650,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
             }
         } else if bytes == [0x2f, 0x03, 0x22, 0x02, 0x01] {
             heartRateLive = false
-            deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
+            deliver([[0x2f, 0x03, 0x23, 0x02, restoreStatus]])
         } else if bytes == [0x2f, 0x03, 0x22, 0x02, 0x03] {
             switch liveHeartRateMode {
             case .beats(let ibi, let validity, let every):

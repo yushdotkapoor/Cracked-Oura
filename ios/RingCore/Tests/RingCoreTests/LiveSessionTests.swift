@@ -424,8 +424,8 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(w.log.count(containing: "ble: live motion: 0 s, ended: stopped"), 1)
     }
 
-    /// Audit A, items 2 and 3: the flag is written before the start and cleared once OFF and the restore were acked; an
-    /// OFF that is not acked keeps it and makes the ring due now.
+    /// Audit A, items 2 and 3: the flag is written before the start and cleared once OFF was written and the restore
+    /// answered 00, OFF acked or not (ruling on bac766b); a restore other than 00 keeps it and makes the ring due now.
     func testTheCleanupFlagFollowsTheStop() {
         let w = DrainWorld()
         w.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
@@ -444,9 +444,18 @@ final class LiveSessionTests: XCTestCase {
         v.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
         v.ring.answersOff = false
         let summary = v.runLive(v.live(), .motion, limitMs: 5_000)
-        XCTAssertEqual([summary.offAcked, summary.restoreStatus == "00"], [false, true])
-        XCTAssertEqual(v.ringState.liveCleanup, "motion", "OFF not acked: kept")
-        XCTAssertLessThanOrEqual(v.ringState.nextAttemptMs, v.phone.nowMs(), "due now")
+        XCTAssertEqual([summary.offAcked, summary.offWritten, summary.restoreStatus == "00"], [false, true, true])
+        XCTAssertNil(v.ringState.liveCleanup, "OFF written, not acked, restore 00: cleared")
+        XCTAssertEqual(v.ringState.nextAttemptMs, DrainWorld.start + 3_600_000)
+        XCTAssertEqual(v.log.count(containing: "off not acked, restore status 00"), 1, "the log still tells")
+
+        let u = DrainWorld()
+        u.setRing { $0.nextAttemptMs = DrainWorld.start + 3_600_000 }
+        u.ring.restoreStatus = 0x01
+        let refused = u.runLive(u.live(), .heartRate, limitMs: 5_000)
+        XCTAssertEqual([refused.offAcked, refused.restoreStatus == "01"], [true, true])
+        XCTAssertEqual(u.ringState.liveCleanup, "heart rate", "restore not 00: kept")
+        XCTAssertLessThanOrEqual(u.ringState.nextAttemptMs, u.phone.nowMs(), "due now")
     }
 
     /// A killed app runs nothing at its end: the flag stays as the start wrote it; the next launch makes the ring due
@@ -466,18 +475,27 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertGreaterThan(w.ringState.nextAttemptMs, w.phone.nowMs(), "the drain's own schedule after")
     }
 
-    /// A cleanup that fails (no OFF reply, no nonce) keeps the flag; the drain goes on and keeps its own schedule, so the
-    /// cleanup is tried again with the next drain, not in a loop.
+    /// A cleanup whose OFF is written but not acked, with the restore at 00, clears the flag (ruling on bac766b). One that
+    /// fails (restore not 00, no nonce) keeps it; the drain goes on and keeps its own schedule, so the cleanup is tried
+    /// again with the next drain, not in a loop.
     func testAFailedCleanupKeepsTheFlag() {
+        let t = DrainWorld()
+        t.ring.add(3)
+        t.ring.answersOff = false
+        t.setRing { $0.liveCleanup = "motion" }
+        XCTAssertEqual(t.session(), .ok)
+        XCTAssertNil(t.ringState.liveCleanup, "OFF written, not acked, restore 00: cleared")
+        XCTAssertEqual(t.log.count(containing: "ble: live motion cleanup: ended: stopped; off not acked, restore status 00"), 1)
+
         let w = DrainWorld()
         w.ring.add(3)
-        w.ring.answersOff = false
+        w.ring.restoreStatus = 0x01
         w.setRing { $0.liveCleanup = "motion" }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(w.ringState.liveCleanup, "motion")
-        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off not acked, restore status 00"), 1)
+        XCTAssertEqual(w.log.count(containing: "ble: live motion cleanup: ended: stopped; off acked, restore status 01"), 1)
         XCTAssertGreaterThan(w.ringState.nextAttemptMs, w.phone.nowMs(), "the drain's schedule: not due again at once")
-        w.ring.answersOff = true
+        w.ring.restoreStatus = 0x00
         w.ring.add(1)
         XCTAssertEqual(w.session(), .ok)
         XCTAssertNil(w.ringState.liveCleanup, "the next drain's cleanup cleared it")
@@ -489,6 +507,24 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(v.ringState.liveCleanup, "heart rate")
         XCTAssertEqual(v.log.count(containing: "ble: live heart rate cleanup: ended: authentication failed"), 1)
         XCTAssertNil(v.state.syncLatch)
+    }
+
+    /// A ring that never acks OFF (ruling on bac766b): the first drain's cleanup clears the flag, so two drains in a row
+    /// run one cleanup, not one each.
+    func testARingThatNeverAcksOffCostsOneCleanupAtMost() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.answersOff = false
+        let summary = w.runLive(w.live(), .motion, limitMs: 5_000)
+        XCTAssertEqual(summary.offAcked, false)
+        XCTAssertNil(w.ringState.liveCleanup, "the session's own stop cleared it")
+        w.setRing { $0.liveCleanup = "motion" }   // as a kill would leave it
+        for _ in 0 ..< 2 {
+            XCTAssertEqual(w.session(), .ok)
+            w.ring.add(1)
+        }
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertNil(w.ringState.liveCleanup)
     }
 
     /// No cleanup pending: the drain makes no extra connection.

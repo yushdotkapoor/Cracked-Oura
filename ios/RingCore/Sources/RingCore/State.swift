@@ -140,7 +140,7 @@ public struct RingState: Codable, Equatable, Sendable {
     /// its predecessor on this branch, is ignored).
     public var readAgainStartedMs: UInt64?
     /// LIVE-1 (audit A): the live stream (`LiveKind`'s raw value) a live session started and has not yet seen stopped:
-    /// set before its start is sent, cleared once real-time OFF and the restore were both acked. While it is set, the
+    /// set before its start is sent, cleared once real-time OFF was written and the restore answered 00. While it is set, the
     /// next drain first runs a cleanup-only live session (`DrainEngine.run`). Absent from a state.json written before it.
     public var liveCleanup: String?
 
