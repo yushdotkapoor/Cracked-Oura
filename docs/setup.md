@@ -1082,6 +1082,17 @@ After exit 3, and after any run cut off from the restart on (a closed terminal, 
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
 
+**When an update changes the nginx site:** `deploy/update.sh` never touches nginx. After an update that
+changes `deploy/remote-access/nginx-site.conf.template` (or how `oura-access.sh` renders it), `deploy/doctor.sh`
+shows `[not done] nginx site: … differs from what oura-access.sh render makes now` until you install it, as
+in 2.3:
+
+```sh
+cd ~/Oura
+sudo deploy/remote-access/oura-access.sh install
+deploy/doctor.sh
+```
+
 **Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
 store the time before its last reset. Both commands below need the updated server: run them only after
 `deploy/update.sh` has ended with exit 0. Run it first without `--write`. Only use it if the ring's first

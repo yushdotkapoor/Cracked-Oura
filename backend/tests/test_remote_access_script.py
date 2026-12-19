@@ -645,37 +645,36 @@ def test_revoke_device_without_ring_token_is_unchanged(both):
     ]
 
 
-def test_render_gains_only_the_fingerprint_header(both):
+def test_render_fills_in_the_template_as_the_old_script_did(both):
+    # The template changed (the fingerprint header, PKG-10's closed connections: pinned by
+    # test_render_is_byte_for_byte_the_pinned_site); the old script renders the new one the same way.
+    old_template = both.tree("old") / "deploy" / "remote-access" / "nginx-site.conf.template"
+    old_template.write_bytes(TEMPLATE.read_bytes())
     old = both.result("old", "render", "127.0.0.1:47931", "/tmp/conf")
     new = both.result("new", "render", "127.0.0.1:47931", "/tmp/conf")
-    assert old[0] == new[0] == 0 and old[2] == new[2] == ""
-    old_lines, new_lines = old[1].splitlines(), new[1].splitlines()
-    added = [line for line in new_lines if line not in old_lines]
-    assert [line.strip() for line in added if not line.strip().startswith("#")] == [HEADER_LINE]
-    assert [line for line in new_lines if line not in added] == old_lines
+    assert old[0] == new[0] == 0 and old[2] == new[2] == "" and HEADER_LINE in new[1]
+    assert new == old
     # Without arguments bash itself reports the script line, which moved; nothing else differs.
     old, new = both.result("old", "render"), both.result("new", "render")
     assert old[0] == new[0] == 1 and old[1] == new[1] == ""
     assert re.sub(r"line \d+", "line N", new[2]) == re.sub(r"line \d+", "line N", old[2])
 
 
-# The site the owner's nginx has installed is rendered from this commit's script and template.
-INSTALLED_COMMIT = "588b552"
+# sha256 of `render 127.0.0.1:27419 /etc/nginx/cracked-oura` for HOST: the site the owner installs from this tree.
+# Before PKG-10 it was the render of 588b552; PKG-10 closes the connection for every answer nginx itself would
+# have made to a client without a certificate (test_remote_access_nginx_live.py), so the owner re-installs once.
+RENDERED_SHA256 = "505a5d74923144f112999f037ee7d7b082fa8ec74d78f4f147ec369b4304e774"
 
 
-def test_render_is_byte_for_byte_the_installed_sites(box, initialised):
+def test_render_is_byte_for_byte_the_pinned_site(box):
     """
     doctor.sh compares the installed nginx site byte for byte with `render`, and render copies the template's
     comments too. So any change to the rendered text, a comment included, sends the owner to a sudo install:
     a change to it must be meant, and then this pin moves with a note to re-install.
     """
-    box.add_tree("pinned", _git_show("deploy/remote-access/oura-access.sh", INSTALLED_COMMIT),
-                 _git_show("deploy/remote-access/nginx-site.conf.template", INSTALLED_COMMIT))
-    shutil.copytree(initialised, box.pki("pinned"), symlinks=True)
-    args = ("render", "127.0.0.1:27419", "/etc/nginx/cracked-oura")
-    pinned, new = box.result("pinned", *args), box.result("new", *args)
-    assert pinned[0] == 0 and HEADER_LINE in pinned[1]
-    assert new == pinned
+    done = box.run("new", "render", "127.0.0.1:27419", "/etc/nginx/cracked-oura")
+    assert done.returncode == 0 and done.stderr == "" and HEADER_LINE in done.stdout
+    assert hashlib.sha256(done.stdout.encode()).hexdigest() == RENDERED_SHA256
 
 
 def test_render_takes_its_arguments_as_text(both):
