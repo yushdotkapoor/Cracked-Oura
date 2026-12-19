@@ -1091,7 +1091,7 @@ RING_OBJECT_KEYS = {
 DECODE_KEYS = {
     "version", "pending", "last_ok_at_ms", "last_error", "undated_records", "outside_interval_records",
     "approx_dated_records", "ambiguous_records", "collided_rows", "failed_records", "failed_chunks",
-    "undated_windows", "far_windows",
+    "undated_windows", "far_windows", "dropped_anchors",
 }
 
 
@@ -1110,7 +1110,7 @@ def test_ring_object_of_an_authorised_ring(env):
         "decode": {"version": 0, "pending": False, "last_ok_at_ms": None, "last_error": None, "undated_records": 0,
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,
                    "collided_rows": 0, "failed_records": 0, "failed_chunks": [], "undated_windows": 0,
-                   "far_windows": 0},
+                   "far_windows": 0, "dropped_anchors": 0},
         "reset_at_ms": None, "reset_device": None, "repair_device": None, "reset_allowed_until_ms": None,
         "reset_allowed_device": None, "reset_allowed_to_device": None, "clean_before_ms": None,
         "server_now_ms": NOW,
@@ -1190,7 +1190,8 @@ def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env
         conn.execute(
             "UPDATE ring_decode_state SET decoder_version = 4, pending = 0, last_ok_at_ms = 111, last_error = 'busy', "
             "undated_records = 1, outside_interval_records = 2, approx_dated_records = 3, ambiguous_records = 4, "
-            "collided_rows = 5, undated_windows = 6, far_windows = 7, lock_stops = 8, failed_chunks = ? "
+            "collided_rows = 5, undated_windows = 6, far_windows = 7, lock_stops = 8, dropped_anchors = 9, "
+            "failed_chunks = ? "
             "WHERE ring_id = ?",
             (json.dumps({"2027-01-09": {"fails": 1}, "2027-01-02": {"fails": 3}}), ring_id))
         mine = [r[0] for r in conn.execute("SELECT id FROM ring_record WHERE ring_id = ? ORDER BY id", (ring_id,))]
@@ -1202,6 +1203,7 @@ def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env
         "version": 4, "pending": False, "last_ok_at_ms": 111, "last_error": "busy", "undated_records": 1,
         "outside_interval_records": 2, "approx_dated_records": 3, "ambiguous_records": 4, "collided_rows": 5,
         "failed_records": 2, "failed_chunks": ["2027-01-02", "2027-01-09"], "undated_windows": 6, "far_windows": 7,
+        "dropped_anchors": 9,
     }
     assert ring_object(OTHER)["decode"]["failed_records"] == 2
     assert ring_object(OTHER)["decode"]["collided_rows"] == 0

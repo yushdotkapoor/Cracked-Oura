@@ -1105,7 +1105,8 @@ def test_status_decode_object_keys(api):
     decode = client.get(f"{BASE}/status").json()["rings"][0]["decode"]
     assert set(decode) == {"version", "pending", "last_ok_at_ms", "last_error", "undated_records",
                            "outside_interval_records", "approx_dated_records", "ambiguous_records", "collided_rows",
-                           "failed_records", "failed_chunks", "undated_windows", "far_windows"}
+                           "failed_records", "failed_chunks", "undated_windows", "far_windows",
+                           "dropped_anchors"}
 
 
 # --- import_retry: WP4's helpers, called directly (a15 D-1 point 7, a16 S) ----------------------------

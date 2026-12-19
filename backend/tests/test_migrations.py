@@ -367,7 +367,8 @@ def test_init_db_runs_the_migrations():
 # --- ring_decode_state built nullable by an early WP1a branch (final audit critic-live-db-intermediate-schema-1) ---
 
 # The table as the chain 401 -> 3ae -> 075 -> 885 of that branch left it (the final audit's case
-# c_401_3ae_075_885): the four columns added later, nullable, no default.
+# c_401_3ae_075_885): the four columns added later, nullable, no default. With dropped_anchors (PKG-8), a later
+# column that run_migrations would add before the repair: the repair alone is tested here.
 _NULLABLE_STATE = """CREATE TABLE ring_decode_state (
     ring_id INTEGER NOT NULL, decoder_version INTEGER NOT NULL, pending BOOLEAN NOT NULL,
     last_batch_pk INTEGER DEFAULT '0' NOT NULL, redecode_from_ms BIGINT, fail_count INTEGER DEFAULT '0' NOT NULL,
@@ -377,7 +378,7 @@ _NULLABLE_STATE = """CREATE TABLE ring_decode_state (
     collided_rows INTEGER DEFAULT '0' NOT NULL,
     ambiguous_records INTEGER DEFAULT '0' NOT NULL, lock_stops INTEGER DEFAULT '0' NOT NULL, collided_by_chunk JSON,
     zone_data_version VARCHAR, undated_windows INTEGER, far_windows INTEGER, redecode_requests INTEGER,
-    PRIMARY KEY (ring_id))"""
+    dropped_anchors INTEGER DEFAULT '0' NOT NULL, PRIMARY KEY (ring_id))"""
 _STATE_ROWS = [  # one row with NULL in the four columns, one with values in all of them
     {"ring_id": 1, "decoder_version": 3, "pending": 1, "last_batch_pk": 7, "redecode_from_ms": 1_770_000_000_000,
      "failed_chunks": '{"2026-02-02": {"fails": 1}}', "last_error": "busy", "undated_records": 4, "lock_stops": 2,

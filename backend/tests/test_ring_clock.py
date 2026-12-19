@@ -29,6 +29,13 @@ def shape(table):
     return [(s.kind, [a.id for a in s.anchors]) for s in table.segments]
 
 
+@pytest.fixture
+def no_check(monkeypatch):
+    """The anchors of a test that uses this are inconsistent on purpose, to reach a rule that the PKG-8 check
+    (clock._inconsistent) would otherwise pre-empt by leaving a phone anchor out."""
+    monkeypatch.setattr(clock, "_inconsistent", lambda anchors: set())
+
+
 # --- Segments: rule 1 --------------------------------------------------------------------------------
 
 def test_constants_are_the_designs():
@@ -141,7 +148,7 @@ def test_sort_ties_by_unix_then_ring_ms_then_id_whatever_the_input_order():
         assert dict(table.placed) == expected
 
 
-def test_segments_are_ordered_by_first_unix_then_ring_before_phone_then_id():
+def test_segments_are_ordered_by_first_unix_then_ring_before_phone_then_id(no_check):
     anchors = [
         P(50 * HOUR, U0 + 5 * HOUR, 1),                   # phone segment starting at the same instant as R 7
         R(0, U0 + 5 * HOUR, 7),
@@ -1012,3 +1019,107 @@ def test_property_for_a_ring_with_phone_anchors_only():
     assert n["outside"] == 0, n
     assert n["local"] > 200 and n["phone_appends"] == n["appends"] > 200, n
     assert n["bound"] == 0 and n["differ"] == n["differ_approx"] > 100, n
+
+
+# --- PKG-8: the consistency check ("counter faster than wall", audit drain-7, ruling Q1) ------------------------
+
+def phone_night(n=25, step=30 * MIN):
+    """Correct phone anchors every `step` on a counter that reads 0 at U0, each 0 to 24 s late (an upper bound)."""
+    return [P(k * step, U0 + k * step + (k * 7919) % 25 * SEC, k + 1) for k in range(n)]
+
+
+def moved(anchors, id, ring_shift):
+    return [P(a.ring_ms + ring_shift, a.unix_ms, a.id) if a.id == id else a for a in anchors]
+
+
+def dropped(table):
+    return sorted(k for k, (state, _) in table.placed.items() if state == "dropped")
+
+
+@pytest.mark.parametrize("shift", [2 * HOUR, -2 * HOUR, 32 * MIN, -32 * MIN, 10**10, -6 * HOUR])
+@pytest.mark.parametrize("bad", [2, 12, 24])
+def test_one_wrong_phone_anchor_among_right_ones_is_the_only_one_dropped(shift, bad):
+    """The audit's probe: a counter value 2 h ahead (dates records 2 h early) or 2 h behind (a stale anchor: dates
+    them 2 h late) next to either end and in the middle; just over the limit, 30 min + 60 s; and far off."""
+    good = phone_night()
+    table = clock.build_segments(moved(good, bad, shift))
+    assert dropped(table) == [("P", bad)]
+    assert table.segments == clock.build_segments([a for a in good if a.id != bad]).segments
+
+
+def test_a_wrong_anchor_with_no_neighbour_on_its_wrong_side_is_kept():
+    """The limit of any such rule: a counter value ahead at the first anchor looks like a reboot after it, and a
+    stale one at the newest anchor like a reboot before it. The newest one is dropped once later anchors arrive
+    (test_diff_an_old_anchor_dropped_later_is_full_...)."""
+    assert dropped(clock.build_segments(moved(phone_night(), 1, 2 * HOUR))) == []
+    assert dropped(clock.build_segments(moved(phone_night(), 25, -2 * HOUR))) == []
+
+
+def test_two_wrong_anchors_far_apart_are_both_dropped():
+    table = clock.build_segments(moved(moved(phone_night(), 6, 2 * HOUR), 18, -2 * HOUR))
+    assert dropped(table) == [("P", 6), ("P", 18)]
+
+
+@pytest.mark.parametrize("anchors", [
+    # the ring's counter 2 % slow, and 20 ppm fast, over three days of anchors every 30 minutes
+    [P(k * 30 * MIN * 98 // 100, U0 + k * 30 * MIN, k + 1) for k in range(144)],
+    [P(k * 30 * MIN * 1_000_020 // 1_000_000, U0 + k * 30 * MIN, k + 1) for k in range(144)],
+    # a stall: the counter stops for 3 h after anchor 10, then runs on
+    [P(k * 30 * MIN - (3 * HOUR if k > 10 else 0), U0 + k * 30 * MIN, k + 1) for k in range(25)],
+    # a reboot after anchor 10: the counter starts again from 0
+    [P(k * 30 * MIN if k <= 10 else (k - 11) * 30 * MIN, U0 + k * 30 * MIN, k + 1) for k in range(25)],
+    # a phone clock 60 s early at one anchor, and another anchor 30 minutes late (both within the limit)
+    moved(moved(phone_night(), 5, 60 * SEC), 15, -30 * MIN),
+    # ring anchors every 10 minutes with phone anchors between them, a second phone 20 minutes behind the first
+    [R(k * 10 * MIN, U0 + k * 10 * MIN, k + 1) for k in range(60)]
+    + [P(k * 37 * MIN, U0 + k * 37 * MIN + (20 * MIN if k % 2 else 5 * SEC), 100 + k) for k in range(16)],
+])
+def test_normal_drift_stalls_reboots_and_late_anchors_drop_nothing(anchors):
+    assert dropped(clock.build_segments(anchors)) == []
+
+
+def test_a_phone_anchor_ahead_of_the_rings_own_clock_is_dropped_and_ring_anchors_never_are():
+    ring = [R(k * 10 * MIN, U0 + k * 10 * MIN, k + 1) for k in range(30)]
+    table = clock.build_segments(ring + [P(2 * HOUR + 2 * HOUR, U0 + 2 * HOUR, 50)])
+    assert dropped(table) == [("P", 50)]
+    assert shape(table) == [("R", list(range(1, 31)))]
+    # a ring anchor that disagrees with every phone anchor around it stays: the phone anchors go instead
+    table = clock.build_segments(phone_night(5) + [R(HOUR + 2 * HOUR, U0 + HOUR + 1, 99)])
+    assert ("R", 99) not in dropped(table) and table.placed[("R", 99)][0] == "kept"
+
+
+def test_which_anchor_of_a_conflict_is_dropped():
+    # the most conflicts first: a stale anchor conflicts with each of the two before it; they only with it
+    assert dropped(clock.build_segments([P(0, U0, 3), P(HOUR, U0 + HOUR, 2),
+                                         P(4 * HOUR, U0 + 2 * HOUR, 1)])) == [("P", 1)]
+    # equal conflicts: the anchor agreeing with fewer neighbours. Anchor 1 is 2 h late (its counter value is 2 h
+    # behind); it conflicts only with anchor 3 after it, and anchor 3 agrees with anchor 2 while 1 agrees with none.
+    assert dropped(clock.build_segments([P(0, U0, 2), P(HOUR, U0 + 3 * HOUR, 1),
+                                         P(4 * HOUR, U0 + 4 * HOUR, 3)])) == [("P", 1)]
+    # nothing else tells them apart: the newer (higher id)
+    assert dropped(clock.build_segments([P(0, U0, 4), P(3 * HOUR, U0 + HOUR, 5)])) == [("P", 5)]
+    assert dropped(clock.build_segments([P(0, U0, 5), P(3 * HOUR, U0 + HOUR, 4)])) == [("P", 5)]
+
+
+def test_the_check_does_not_depend_on_the_order_of_the_anchors():
+    anchors = (moved(moved(phone_night(40), 7, 2 * HOUR), 30, -2 * HOUR)
+               + [R(k * 25 * MIN, U0 + k * 25 * MIN + 3 * SEC, 200 + k) for k in range(20)]
+               + [P(0, U0 + 9 * HOUR, 90), P(3 * HOUR, U0 + 9 * HOUR, 91)])  # a tie on unix_ms, decided by id
+    want = clock.build_segments(anchors)
+    assert dropped(want)
+    rng = random.Random(8)
+    for _ in range(30):
+        rng.shuffle(anchors)
+        assert clock.build_segments(anchors) == want
+
+
+def test_diff_an_old_anchor_dropped_later_is_full_and_a_new_dropped_anchor_changes_nothing():
+    late = P(10 * HOUR, U0 + 12 * HOUR, 30)                      # 2 h late: conflicts only with anchors after it
+    old = clock.build_segments(phone_night(21) + [late])
+    assert dropped(old) == []                                     # the last anchor: nothing after it yet
+    new = clock.build_segments(phone_night(25) + [late])
+    assert dropped(new) == [("P", 30)]
+    assert clock.diff(old, new).kind == "full"
+    newer = clock.build_segments(phone_night(25) + [late, P(6 * HOUR + 2 * HOUR, U0 + 6 * HOUR, 31)])
+    assert dropped(newer) == [("P", 30), ("P", 31)]
+    assert clock.diff(new, newer) == Change("same", (), ())

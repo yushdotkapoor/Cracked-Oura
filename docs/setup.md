@@ -1222,6 +1222,11 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
 Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
 asked.
 
+Once, after the first update whose `cli ring status` shows `dropped anchors`, run
+`backend/venv/bin/python -m backend.src.cli ring redecode` on the **Server**. That update stops using phone
+clock readings that disagree with the ring. Readings decoded earlier keep any wrong times until they are
+decoded again. After that, new readings are checked as they arrive, and you never need to run it again.
+
 ### 7.2 Server: the doctor (new)
 
 ```sh

@@ -181,7 +181,7 @@ class Ring:
         out["sessions"] = rows("SELECT * FROM sleep_session WHERE substr(id, 1, ?) = ? ORDER BY id",
                                (len(self.prefix), self.prefix))
         s = state(self.id)
-        out["counters"] = {name: s[name] for name in COUNTERS + ("collided_rows",)}
+        out["counters"] = {name: s[name] for name in COUNTERS + ("collided_rows", "dropped_anchors")}
         out["collided_by_chunk"] = json.loads(s["collided_by_chunk"])
         out["errors"] = rows("SELECT e.* FROM ring_decode_error e JOIN ring_record r ON r.id = e.record_id "
                              "WHERE r.ring_id = ? ORDER BY e.record_id", (self.id,))
@@ -199,7 +199,8 @@ class Ring:
                 "redecode_from_ms = NULL, fail_count = 0, next_try_at_ms = NULL, failed_chunks = '{}', "
                 "last_error = NULL, undated_records = 0, outside_interval_records = 0, approx_dated_records = 0, "
                 "ambiguous_records = 0, undated_windows = 0, far_windows = 0, collided_rows = 0, "
-                "collided_by_chunk = '{}', zone_data_version = NULL, redecode_requests = 0, lock_stops = 0 "
+                "collided_by_chunk = '{}', zone_data_version = NULL, redecode_requests = 0, lock_stops = 0, "
+                "dropped_anchors = 0 "
                 "WHERE ring_id = ?", (self.id,))
 
     def reference(self, now=None) -> pipeline.DecodeReport:
@@ -777,6 +778,7 @@ def test_incremental_equals_the_reference_after_every_batch(env, name, order, se
     ring = synthetic_ring(name)
     replay(syn, ring, planned(syn, order, seed))
     assert ring.snapshot()["heart_rate"], "the series decoded to nothing"
+    assert state(ring.id)["dropped_anchors"] == 0       # PKG-8: drift, stalls, reboots, late uploads drop nothing
 
 
 def jittered(body: bytes) -> bytes:
@@ -807,6 +809,7 @@ def test_incremental_equals_the_reference_with_phone_anchors_only(env, name, see
     ring = synthetic_ring(name)
     replay(syn, ring, planned(syn, "plan", seed))
     assert state(ring.id)["approx_dated_records"] > 0
+    assert state(ring.id)["dropped_anchors"] == 0
 
 
 @pytest.mark.parametrize("seed", SEEDS[:1])
@@ -894,8 +897,10 @@ def test_a_phone_append_reaches_batches_received_up_to_w_before_its_anchor(env):
     ring.check()
 
 
-def test_a_late_phone_anchor_segment_does_not_make_ring_appends_full(env):
-    """C3-F4: a phone anchor three hours late forms its own segment; later ring-anchor appends stay local."""
+def test_a_late_phone_anchor_segment_does_not_make_ring_appends_full(env, monkeypatch):
+    """C3-F4: a phone anchor three hours late forms its own segment; later ring-anchor appends stay local. The
+    PKG-8 check is off: it leaves this anchor out once later ring anchors arrive (test_a_newly_dropped_anchor_...)."""
+    monkeypatch.setattr(clock, "_inconsistent", lambda anchors: set())
     cut = ms(2026, 2, 2)
     ring = Ring(cut)
     ring.upload(anchors_every(cut, cut + 10 * MIN, cut + 6 * HOUR), received_ms=cut + 6 * HOUR + 60_000,
@@ -910,6 +915,85 @@ def test_a_late_phone_anchor_segment_does_not_make_ring_appends_full(env):
         assert not report.full and report.dirty_from_ms is not None
         ring.check()
     assert len(ring.temperature()) == 3
+
+
+# --- PKG-8: the anchor probe of audit finding drain-7 ------------------------------------------------------------
+
+def with_bad_anchor(uploads: list, shift_ms: int) -> tuple:
+    """The uploads with the phone anchor of the middle final batch moved by `shift_ms` of counter, and that
+    anchor's new ring_ms. +2 h: a counter value ahead (dates records 2 h early); -2 h: a stale anchor (2 h late)."""
+    finals = [i for i, (_, body, _) in enumerate(uploads) if json.loads(wire.parse_batch(body).header_json)["anchor"]]
+    i = finals[len(finals) // 2]
+    session, body, received = uploads[i]
+    batch = wire.parse_batch(body)
+    header = json.loads(batch.header_json)
+    header["anchor"]["ring_ms"] += shift_ms
+    out = list(uploads)
+    out[i] = (session, wire.encode_batch(json.dumps(header, separators=(",", ":")).encode(), list(batch.records)),
+              received)
+    return out, header["anchor"]["ring_ms"]
+
+
+def decoded(ring: Ring) -> dict:
+    snap = ring.snapshot()
+    return {key: snap[key] for key in READINGS + ("sessions",)}
+
+
+def misdated(got: dict, want: dict) -> int:
+    return sum(len(set(got[key]) - set(want[key])) for key in want)
+
+
+def without_anchor(ring: Ring, ring_ms: int) -> dict:
+    """What the ring decodes to from scratch with that phone anchor never sent."""
+    with tx() as c:
+        assert c.execute("DELETE FROM ring_phone_anchor WHERE ring_id = ? AND ring_ms = ?", (ring.id, ring_ms)).rowcount
+    ring.reference()
+    assert state(ring.id)["dropped_anchors"] == 0
+    return decoded(ring)
+
+
+@pytest.mark.parametrize("records", [dict(clock_records="sync_only"), dict(write_clock_records=False)])
+@pytest.mark.parametrize("shift", [2 * HOUR, -2 * HOUR])
+def test_one_wrong_phone_anchor_misdates_nothing_and_is_counted(env, monkeypatch, shift, records):
+    """The audit's anchor_probe: one wrong phone anchor among right ones, on a ring that writes its clock only at
+    syncs and on one that never does (with a 0x85 every 10 minutes no record depends on a phone anchor). Checked:
+    incremental equals from scratch after every batch with it present; the decoded rows equal those without it;
+    the count is 1. Without the check (the revert) the same upload misdates about a thousand rows."""
+    syn = synthetic("plain", 3, nights=3, **records)
+    uploads, bad = with_bad_anchor(planned(syn, "plan", 3), shift)
+    ring = synthetic_ring("plain")
+    replay(syn, ring, uploads)
+    got = decoded(ring)
+    assert state(ring.id)["dropped_anchors"] == 1
+    assert misdated(got, without_anchor(ring, bad)) == 0
+
+    _clear_ring_state()
+    _empty_data_tables()
+    monkeypatch.setattr(clock, "_inconsistent", lambda anchors: set())
+    ring = synthetic_ring("plain")
+    replay(syn, ring, uploads, check=False)
+    assert misdated(decoded(ring), without_anchor(ring, bad)) > 0
+
+
+def test_redecode_applies_the_check_to_rows_decoded_before_it(env, monkeypatch):
+    """Rows a build without the check decoded keep their wrong times through incremental runs (both tables leave
+    the anchor out, so nothing changed); `ring redecode` dates them again with the check."""
+    syn = synthetic("plain", 4, nights=3, write_clock_records=False)
+    uploads, bad = with_bad_anchor(planned(syn, "plan", 4), 2 * HOUR)
+    ring = synthetic_ring("plain")
+    monkeypatch.setattr(clock, "_inconsistent", lambda anchors: set())
+    replay(syn, ring, uploads, check=False)
+    before = decoded(ring)
+    monkeypatch.undo()
+    report = ring.run()
+    assert not report.full and decoded(ring) == before
+    assert state(ring.id)["dropped_anchors"] == 1
+    with contextlib.redirect_stdout(None):
+        assert cli._cmd_ring_redecode(argparse.Namespace(serial=None, from_date=None)) == 0
+    assert ring.run().full
+    after = decoded(ring)
+    want = without_anchor(ring, bad)
+    assert misdated(before, want) > 0 and misdated(after, want) == 0 and after == want
 
 
 def test_upload_delay_across_a_reboot_dates_records_in_their_own_boot(env):

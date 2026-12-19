@@ -1208,6 +1208,9 @@ def _ring_warnings(ring: Dict[str, Any]) -> List[str]:
                         "--force` (docs/disaster-restore.md).")
     if (decode.get("ambiguous_records") or 0) > 0:
         warnings.append(f"{decode['ambiguous_records']} records could be dated by more than one clock segment.")
+    if (decode.get("dropped_anchors") or 0) > 0:
+        warnings.append(f"{decode['dropped_anchors']} phone clock readings disagree with the ring's counter and are "
+                        "not used for dating.")
     if (decode.get("collided_rows") or 0) > 0:
         warnings.append(f"{decode['collided_rows']} decoded rows were not written because a reading imported from "
                         "Oura holds the same time.")
@@ -1248,7 +1251,8 @@ def _ring_lines(ring: Dict[str, Any], now_ms: int) -> List[str]:
               f"last success {_when(decode.get('last_ok_at_ms'))}; last error {decode.get('last_error') or 'none'}",
               f"                  undated {decode.get('undated_records', 0)}, approximately dated "
               f"{decode.get('approx_dated_records', 0)}, failed records {decode.get('failed_records', 0)}, "
-              f"failed chunks {', '.join(failed_chunks) if failed_chunks else 'none'}"]
+              f"failed chunks {', '.join(failed_chunks) if failed_chunks else 'none'}, "
+              f"dropped anchors {decode.get('dropped_anchors', 0)}"]
     if key.get("escrowed"):
         offline = "confirmed" if key.get("offline_copy_confirmed") else "not confirmed"
         proven = "proven" if key.get("verified") else "not yet proven"
