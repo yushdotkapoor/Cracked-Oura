@@ -1172,7 +1172,7 @@ cd ~/Oura
 backend/venv/bin/python -m backend.src.cli ring status
 ```
 
-Only if they show `dropped anchors` above 0, decode the ring's readings again, once:
+Only if they show `dropped anchors` above 0, decode the ring's readings again, once, in the same terminal:
 
 ```sh
 backend/venv/bin/python -m backend.src.cli ring redecode

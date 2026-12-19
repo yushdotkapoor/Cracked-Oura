@@ -581,6 +581,7 @@ if [ -n "$S3" ]; then
     }
     AWS=""
     snap_aws=""
+    # The test-only CRACKED_OURA_BACKUP_AWS_FALLBACKS is split on spaces: paths with spaces are not supported.
     read -r -a aws_candidates <<<"${CRACKED_OURA_BACKUP_AWS_FALLBACKS-$HOME/.local/bin/aws /usr/local/bin/aws}"
     if on_path=$(command -v aws); then aws_candidates=("$on_path" "${aws_candidates[@]}"); fi
     for candidate in "${aws_candidates[@]}"; do
