@@ -156,8 +156,8 @@ _BATCHED = {layouts.HrvWindows: (lambda d: d.pairs, derive.HRV_SAMPLE_INTERVAL_M
             layouts.SleepTemperatures: (lambda d: d.celsius, derive.SLEEP_TEMP_SAMPLE_INTERVAL_MS)}
 
 # 0x72 (WP-C) is decoded for the sleep slots but counted in none of the six record counters: about a thousand a
-# night would swell the counts `cli ring status` warns about or prints (cli.py:1202-1212, :1254) and the app's
-# warnings (frontend/src/lib/ring-api.ts:394-402). A malformed 0x72 still becomes a ring_decode_error row.
+# night would swell the counts `cli ring status` warns about or prints (cli.py:1202-1212, :1254). A malformed
+# 0x72 still becomes a ring_decode_error row (failed_records).
 UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM})
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
