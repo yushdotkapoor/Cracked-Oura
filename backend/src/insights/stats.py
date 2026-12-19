@@ -8,58 +8,14 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
 from . import constants as C
 
 
-# --- Ranks and correlation -----------------------------------------------------------------------
-
-def rankdata(a: np.ndarray) -> np.ndarray:
-    """Ranks 1..n, ties get their average rank (like scipy.stats.rankdata(method='average'))."""
-    a = np.asarray(a, dtype=float)
-    sorter = np.argsort(a, kind="mergesort")
-    inv = np.empty(sorter.size, dtype=np.intp)
-    inv[sorter] = np.arange(sorter.size, dtype=np.intp)
-    s = a[sorter]
-    obs = np.r_[True, s[1:] != s[:-1]]
-    dense = obs.cumsum()[inv]
-    count = np.r_[np.nonzero(obs)[0], len(obs)]
-    return 0.5 * (count[dense] + count[dense - 1] + 1)
-
-
-def pearson(x: np.ndarray, y: np.ndarray) -> Optional[float]:
-    """Pearson's r, or None when either side is constant or there are fewer than 3 pairs."""
-    if x.size < 3 or x.size != y.size:
-        return None
-    xm = x - x.mean()
-    ym = y - y.mean()
-    sxx = float(xm @ xm)
-    syy = float(ym @ ym)
-    if not (sxx > 1e-12 and syy > 1e-12):
-        return None
-    r = float(xm @ ym) / math.sqrt(sxx * syy)
-    return max(-1.0, min(1.0, r))
-
-
-def spearman(x: np.ndarray, y: np.ndarray) -> Optional[float]:
-    """Spearman's rho: Pearson on average ranks."""
-    if x.size < 3:
-        return None
-    return pearson(rankdata(x), rankdata(y))
-
-
-def fisher_ci(r: float, n: float, se_factor: float = 1.0) -> Tuple[Optional[float], Optional[float]]:
-    """95% interval of a correlation through Fisher's z transform."""
-    if r is None or n <= 3:
-        return None, None
-    rr = min(max(r, -0.9999999), 0.9999999)
-    z = math.atanh(rr)
-    se = math.sqrt(se_factor / (n - 3))
-    return math.tanh(z - C.CI_Z * se), math.tanh(z + C.CI_Z * se)
-
+# --- The t distribution --------------------------------------------------------------------------
 
 def _betacf(a: float, b: float, x: float) -> float:
     """Continued fraction of the incomplete beta function (modified Lentz)."""
@@ -111,76 +67,6 @@ def t_two_sided_p(t: float, df: float) -> Optional[float]:
     return min(1.0, max(0.0, betainc(0.5 * df, 0.5, df / (df + t * t))))
 
 
-def correlation_p(r: Optional[float], n: float) -> Optional[float]:
-    """
-    Two-sided p-value of a correlation via t = r * sqrt((n - 2) / (1 - r^2)) on n - 2 degrees of
-    freedom. n may be an effective sample size (a float, see effective_n).
-    """
-    if r is None or n is None or n <= 2:
-        return None
-    if abs(r) >= 1.0:
-        return 0.0
-    df = n - 2
-    return t_two_sided_p(abs(r) * math.sqrt(df / (1.0 - r * r)), df)
-
-
-def lag1_autocorr(values: np.ndarray) -> Optional[float]:
-    """Lag-1 autocorrelation of a daily series with NaN gaps: Pearson r of consecutive-day pairs."""
-    if values.size < 4:
-        return None
-    a, b = values[:-1], values[1:]
-    ok = ~np.isnan(a) & ~np.isnan(b)
-    if ok.sum() < 3:
-        return None
-    return pearson(a[ok], b[ok])
-
-
-def effective_n(n: int, r1x: Optional[float], r1y: Optional[float]) -> float:
-    """
-    Sample size corrected for autocorrelation in both series (Bartlett; Dawdy & Matalas):
-    n_eff = n * (1 - r1x * r1y) / (1 + r1x * r1y), clipped to [3, n].
-    Day-to-day health data is autocorrelated, so n days carry less independent evidence than n.
-    """
-    prod = (r1x or 0.0) * (r1y or 0.0)
-    n_eff = n * (1.0 - prod) / (1.0 + prod) if prod < 1.0 else 3.0
-    return float(min(max(n_eff, 3.0), n))
-
-
-def benjamini_hochberg(p_values: Sequence[float]) -> List[float]:
-    """Benjamini-Hochberg adjusted p-values (q-values), same order as the input."""
-    p = np.asarray(p_values, dtype=float)
-    m = p.size
-    if m == 0:
-        return []
-    order = np.argsort(p)
-    ranked = p[order] * m / np.arange(1, m + 1)
-    q = np.minimum.accumulate(ranked[::-1])[::-1]
-    out = np.empty(m)
-    out[order] = np.minimum(q, 1.0)
-    return out.tolist()
-
-
-def strength(rho: Optional[float]) -> str:
-    if rho is None:
-        return "none"
-    for threshold, label in C.STRENGTH_LEVELS:
-        if abs(rho) >= threshold:
-            return label
-    return "none"
-
-
-def linear_fit(x: np.ndarray, y: np.ndarray) -> Tuple[Optional[float], Optional[float]]:
-    """Least-squares slope and intercept of y on x."""
-    if x.size < 3:
-        return None, None
-    xm = x - x.mean()
-    sxx = float(xm @ xm)
-    if sxx <= 1e-12:
-        return None, None
-    slope = float(xm @ (y - y.mean())) / sxx
-    return slope, float(y.mean() - slope * x.mean())
-
-
 # --- Group comparisons ---------------------------------------------------------------------------
 
 def standardised_difference(diff: float, a: np.ndarray, b: np.ndarray) -> Optional[float]:
@@ -192,13 +78,6 @@ def standardised_difference(diff: float, a: np.ndarray, b: np.ndarray) -> Option
     if not pooled > 1e-12:
         return None
     return float(diff / math.sqrt(pooled) * (1.0 - 3.0 / (4.0 * (n1 + n2) - 9.0)))
-
-
-def hedges_g(a: np.ndarray, b: np.ndarray) -> Optional[float]:
-    """Standardised mean difference (a - b) with Hedges' small-sample correction."""
-    if a.size < 2 or b.size < 2:
-        return None
-    return standardised_difference(float(a.mean() - b.mean()), a, b)
 
 
 def resample_counts(rng: np.random.Generator, n: int, resamples: int) -> np.ndarray:

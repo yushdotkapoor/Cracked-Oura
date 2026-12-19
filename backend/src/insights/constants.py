@@ -51,7 +51,6 @@ METHOD_CHANGE_METRICS = frozenset({
 
 DEFAULT_WINDOW_DAYS = 90  # tag impact, baseline series: the 90 days ending on the last data day
 ANOMALY_WINDOW_DAYS = 60  # anomalies: the 60 days ending on the last data day
-COMPARE_DEFAULT_DAYS = 7  # compare: this week vs the week before
 MAX_RANGE_DAYS = 3700  # longest window accepted (about 10 years)
 
 # --- Personal baselines --------------------------------------------------------------------------
@@ -104,11 +103,6 @@ GREAT_RECOVERY_HRV_Z = 1.5  # ... HRV z at or above this
 GREAT_RECOVERY_MIN_DAYS = 1  # a single great day is worth showing
 EVENT_CONTEXT_Z = 1.0  # other key metrics this far off (mean z over the event) are named in the summary
 EVENT_LOOKAROUND_DAYS = 14  # events are detected on a slightly wider window so edges aren't cut off
-
-# --- Intervals and strength (stats.py) -----------------------------------------------------------
-
-CI_Z = 1.959964  # 95% two-sided
-STRENGTH_LEVELS = ((0.5, "strong"), (0.3, "moderate"), (0.1, "weak"))  # |rho| >= threshold; below: "none"
 
 # --- Tag impact ----------------------------------------------------------------------------------
 
