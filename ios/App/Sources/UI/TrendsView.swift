@@ -51,10 +51,7 @@ struct TrendsView: View {
             .redacted(reason: scenePhase == .active ? [] : .privacy)
         }
         .background(Theme.Palette.background.ignoresSafeArea())
-        // Dark only for now: system colours on this page (the state card, secondary text) follow the theme, here only.
-        .environment(\.colorScheme, .dark)
         .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
-        .toolbarColorScheme(.dark, for: .navigationBar)
         .refreshable { await dashboard.show(paths) }
         .task(id: DetailVisit(paths: paths, visit: dashboard.visits)) { await dashboard.show(paths) }
         .navigationTitle("Trends")
