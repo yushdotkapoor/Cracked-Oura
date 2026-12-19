@@ -1,6 +1,6 @@
 // Live streams, foreground and on demand only (LIVE-1): the live heart rate (daytime heart rate CONNECTED_LIVE: one
 // inter-beat interval per beat, not raw PPG; unverified on a Ring 5) and the accelerometer (real-time ACM, ~50 Hz,
-// verified on a Ring 5 by open_oura docs/ring-5-observations.md).
+// verified on a Ring 5 by the ring-5-observations.md of open_oura).
 //
 // Exclusion: a live session takes its ring's slot in the SessionGate (`beginLive`), so no drain and no wizard uses the
 // link meanwhile and the app arms no connect. A drain that finds it there stops it and waits for its end (`stopLive`,
