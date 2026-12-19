@@ -1722,11 +1722,19 @@ public final class DrainEngine: @unchecked Sendable {
         deps.progress?.set(.preparing)
         s.progressFrom = s.ring.cursorMs
         guard let e = s.ring.clockEpoch else { return }
-        let now = deps.clock.nowMs()
-        var since = now > e.atMs ? now - e.atMs : 0
-        if let a = e.mono, let elapsed = deps.clock.monotonic()?.elapsedMs(since: a) { since = elapsed }
-        let counter = Int64(e.atMs) - e.offsetMs - e.epochMs + Int64(since)
-        s.progressTop = counter > 0 ? UInt64(counter) : nil
+        s.progressTop = Self.counterEstimate(e, nowMs: deps.clock.nowMs(), mono: deps.clock.monotonic())
+    }
+
+    /// The ring's counter now from the chain's reference; nil when it is not above 0 or any step overflows (a damaged
+    /// state.json must never trap a sync over a display value).
+    static func counterEstimate(_ e: ClockEpoch, nowMs: UInt64, mono: MonoReading?) -> UInt64? {
+        var since = nowMs > e.atMs ? nowMs - e.atMs : 0
+        if let a = e.mono, let elapsed = mono?.elapsedMs(since: a) { since = elapsed }
+        let (a, o1) = Int64(clamping: e.atMs).subtractingReportingOverflow(e.offsetMs)
+        let (b, o2) = a.subtractingReportingOverflow(e.epochMs)
+        let (c, o3) = b.addingReportingOverflow(Int64(clamping: since))
+        guard !o1, !o2, !o3, e.atMs <= UInt64(Int64.max), c > 0 else { return nil }
+        return UInt64(c)
     }
 
     /// Sends one command. A guard refusal latches; a write that throws is a lost link.

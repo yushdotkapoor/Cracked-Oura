@@ -21,19 +21,21 @@ public struct SyncStrip: Equatable, Sendable {
     public let showsSyncNow: Bool
     /// The running sync, nil when none runs: the strip then says what it does instead of the last sync.
     public var syncing: SyncProgress? = nil
-    /// Batch files in the outbox, shown while uploading.
+    /// Batch files the upload pass will try (`StateStore.uploadable`), shown while uploading.
     public var toUpload = 0
 
     /// `state` is `services.state.read()`, nil when it cannot be read (its line on the Ring tab's status page is a
     /// warning); `lines` is `StatusModel.lines`; `time` writes a phone time for the owner. With no ring the strip says so
     /// whatever the lines warn of: a phone that is not set up yet has warnings too.
-    /// `progress` is the board's (`SyncProgressBoard.current`); one that is done or failed shows the strip as before.
-    public static func make(state: AppState?, lines: [StatusLine], progress: SyncProgress? = nil,
+    /// `progress` is the board's (`SyncProgressBoard.current`); one that is done or failed shows the strip as before, and
+    /// so does an upload while a line warns (a latched ring needs attention, not an upload bar). `nowMs` is the phone's
+    /// time, for the batches the upload pass will try.
+    public static func make(state: AppState?, lines: [StatusLine], progress: SyncProgress? = nil, nowMs: UInt64 = 0,
                             time: (UInt64) -> String) -> SyncStrip {
         let syncNow = lines.contains { $0.action == .syncNow }
         if let state, state.rings.isEmpty { return SyncStrip(kind: .pair, text: "Pair your ring", showsSyncNow: syncNow) }
-        if let progress, progress.active {
-            let toUpload = state?.outbox.count ?? 0
+        if let progress, progress.active, progress.phase != .uploading || !lines.contains(where: { $0.kind == .warning }) {
+            let toUpload = state.map { StateStore.uploadable($0, nowMs: nowMs).count } ?? 0
             return SyncStrip(kind: .ok, text: "Syncing: " + Self.doing(progress, toUpload: toUpload), showsSyncNow: false,
                              syncing: progress, toUpload: toUpload)
         }

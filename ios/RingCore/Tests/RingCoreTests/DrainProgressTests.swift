@@ -82,7 +82,9 @@ final class DrainProgressTests: XCTestCase {
         board.beginUpload()
         XCTAssertEqual(board.current, SyncProgress(phase: .uploading))
         board.endUpload()
-        XCTAssertEqual(board.current?.phase, .done)
+        XCTAssertNil(board.current, "nothing to show until the next session")
+        board.beginUpload()
+        XCTAssertNil(board.current, "an upload after a skipped session (no phase set) shows nothing")
     }
 
     /// No clock epoch (a first link): no counter estimate, so no share; the phases still move.
@@ -121,6 +123,28 @@ final class DrainProgressTests: XCTestCase {
         XCTAssertEqual(board.current?.readFraction, 0.4)
         board.set(.connecting)
         XCTAssertNil(board.current?.readFraction, "a new session starts from no share")
+    }
+
+    /// N6: a damaged epoch gives no share and never traps.
+    func testAnAbsurdEpochGivesNoCounter() {
+        let mono = MonoReading(run: "r", ms: 10)
+        for e in [ClockEpoch(epochMs: .min, atMs: .max, offsetMs: .min, mono: nil, spanMs: 0),   // atMs beyond Int64
+                  ClockEpoch(epochMs: .min, atMs: 5, offsetMs: 0, mono: nil, spanMs: 0),       // overflows
+                  ClockEpoch(epochMs: 0, atMs: 5, offsetMs: .min, mono: nil, spanMs: 0),       // overflows
+                  ClockEpoch(epochMs: .max, atMs: 5, offsetMs: 0, mono: nil, spanMs: 0),       // below 0
+                  ClockEpoch(epochMs: -(.max), atMs: UInt64(Int64.max), offsetMs: 0, mono: MonoReading(run: "r", ms: 0), spanMs: 0)] {
+            XCTAssertNil(DrainEngine.counterEstimate(e, nowMs: 6, mono: mono), "\(e)")
+            _ = DrainEngine.counterEstimate(e, nowMs: .max, mono: mono)   // never traps
+        }
+        // A sane one: the counter at the reference (1000 - 0 - 400 = 600) plus the monotonic time since it (10).
+        let e = ClockEpoch(epochMs: 400, atMs: 1000, offsetMs: 0, mono: MonoReading(run: "r", ms: 0), spanMs: 0)
+        XCTAssertEqual(DrainEngine.counterEstimate(e, nowMs: 5000, mono: mono), 610)
+        // And a whole session over an epoch whose counter falls below 0: no share, the session as without a board.
+        let board = SyncProgressBoard()
+        let w = world(board)
+        w.setRing { $0.clockEpoch?.epochMs = Int64(w.phone.nowMs()) * 4 }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertNil(board.current?.readFraction)
     }
 
     func testFraction() {

@@ -50,13 +50,15 @@ public final class SyncProgressBoard: @unchecked Sendable {
         change { $0 = SyncProgress(phase: .reading, readFraction: [$0?.readFraction, fraction].compactMap { $0 }.max()) }
     }
 
-    /// The app's upload pass after a session: shown only when no session is under way.
+    /// The app's upload pass after a session: shown only right after a session that ran (done or failed), so never after
+    /// a skipped one, and never over a session under way.
     public func beginUpload() {
-        change { if $0?.active != true { $0 = SyncProgress(phase: .uploading) } }
+        change { if $0?.active == false { $0 = SyncProgress(phase: .uploading) } }
     }
 
+    /// The pass ended: nothing to show until the next session.
     public func endUpload() {
-        change { if $0?.phase == .uploading { $0 = SyncProgress(phase: .done) } }
+        change { if $0?.phase == .uploading { $0 = nil } }
     }
 
     private func change(_ body: (inout SyncProgress?) -> Void) {

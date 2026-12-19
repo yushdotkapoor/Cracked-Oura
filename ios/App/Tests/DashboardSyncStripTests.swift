@@ -117,7 +117,7 @@ final class DashboardSyncStripTests: XCTestCase {
 
     private func syncing(_ progress: SyncProgress?, _ state: AppState? = nil) -> SyncStrip {
         let state = state ?? self.state()
-        return SyncStrip.make(state: state, lines: lines(state), progress: progress) { "t\($0)" }
+        return SyncStrip.make(state: state, lines: lines(state), progress: progress, nowMs: Self.now) { "t\($0)" }
     }
 
     /// Each phase of a running sync: its words, its pill, no Sync now; phase names, a percentage and a count only.
@@ -146,18 +146,33 @@ final class DashboardSyncStripTests: XCTestCase {
         }
     }
 
-    /// The batch files waiting, while the upload runs.
+    /// The batch files the upload pass will try, while it runs: not one waiting out its back-off, nor a pending ring's.
     func testUploadCount() {
         var state = self.state()
-        for id in ["a", "b", "c"] {
-            state.outbox.append(OutboxEntry(batchId: id, serial: serial, file: id + ".orb", attempts: 0, nextTryMs: 0,
-                                            fetchedAtMs: 1, ownClockRecords: 0, tzAtMs: []))
+        func entry(_ id: String, serial: String? = nil, nextTryMs: UInt64 = 0) -> OutboxEntry {
+            OutboxEntry(batchId: id, serial: serial ?? self.serial, file: id + ".orb", attempts: 0, nextTryMs: nextTryMs,
+                        fetchedAtMs: 1, ownClockRecords: 0, tzAtMs: [])
         }
+        state.outbox = ["a", "b", "c"].map { entry($0) } + [entry("later", nextTryMs: Self.now + Self.hour)]
+        state.rings["PENDING"] = ring { $0.registrationPending = true }
+        state.outbox.append(entry("pending", serial: "PENDING"))
+        XCTAssertEqual(StateStore.uploadable(state, nowMs: Self.now).count, 3)
+        state.rings["PENDING"] = nil   // a pending registration warns, which would show attention
+        state.outbox.removeLast()
         let strip = syncing(SyncProgress(phase: .uploading), state)
         XCTAssertEqual(strip.text, "Syncing: uploading, 3 to upload")
         XCTAssertEqual(strip.pill, "Uploading 3")
         XCTAssertEqual(strip.toUpload, 3)
         XCTAssertEqual(syncing(SyncProgress(phase: .reading), state).text, "Syncing: reading the ring", "the count only while uploading")
+    }
+
+    /// N2: a latched ring (its session failed, the upload after it runs) needs attention, not an upload bar. A running
+    /// session still shows its phase.
+    func testALatchedRingNeedsAttentionWhileItsUploadRuns() {
+        let latched = self.state { $0.syncLatch = Pause(reason: "any", atMs: 1) }
+        XCTAssertEqual(syncing(SyncProgress(phase: .uploading), latched),
+                       SyncStrip(kind: .attention, text: "Ring needs attention", showsSyncNow: false))
+        XCTAssertEqual(syncing(SyncProgress(phase: .reading), latched).text, "Syncing: reading the ring")
     }
 
     /// An ended sync, or none, shows the strip as before; with no ring it still asks to pair one.

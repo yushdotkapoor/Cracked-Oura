@@ -74,9 +74,9 @@ struct TodayView: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                // Once a second: a running sync's phase and bar follow it (SYNC-PROGRESS); a few reads of state.json a second at most.
+                // Once a second the board is read; state.json once a second only while a sync runs, else every 30 s (stripNow).
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    SyncPill(strip: screen.strip, follow: follow) {
+                    SyncPill(strip: screen.stripNow(), follow: follow) {
                         screen.syncNow()
                         tick += 1
                     }

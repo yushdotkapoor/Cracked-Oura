@@ -264,6 +264,34 @@ final class TodayScreenTests: XCTestCase {
         w.app.services.links.cancel(serial: "RINGB")
     }
 
+    /// N1: the toolbar reads the strip each second; idle, the state file only every 30 s, while a sync runs once a second,
+    /// and at once when one starts or ends or after Sync now.
+    func testAnIdleStripReadsTheStateEvery30Seconds() throws {
+        let w = try World()
+        let board = w.app.services.progress
+        XCTAssertEqual(w.today.stripNow().kind, .pair)
+        try w.app.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        for _ in 0 ..< 29 {
+            w.app.clock.set(w.app.clock.nowMs() + 1000)
+            XCTAssertEqual(w.today.stripNow().kind, .pair, "the state file was read again within 30 s")
+        }
+        w.app.clock.set(w.app.clock.nowMs() + 1000)
+        XCTAssertNotEqual(w.today.stripNow().kind, .pair, "read again after 30 s")
+        board.set(.connecting)
+        XCTAssertEqual(w.today.stripNow().pill, "Connecting", "a sync that starts shows at once")
+        board.set(.unlocking)
+        XCTAssertEqual(w.today.stripNow().pill, "Connecting", "at most once a second")
+        w.app.clock.set(w.app.clock.nowMs() + 1000)
+        XCTAssertEqual(w.today.stripNow().pill, "Unlocking")
+        board.set(.done)
+        XCTAssertNil(w.today.stripNow().syncing, "an ended sync shows at once")
+        try w.app.services.state.update { $0.rings = [:] }
+        XCTAssertNotEqual(w.today.stripNow().kind, .pair, "not read again yet")
+        w.today.syncNow()
+        XCTAssertEqual(w.today.stripNow().kind, .pair, "Sync now reads it again")
+        w.app.services.links.cancel(serial: "RINGB")
+    }
+
     /// SwiftUI may cancel the task of a pulled list or a tab that goes away: neither call is cancelled with it.
     func testACancelledPullStillGetsItsAnswers() async throws {
         let w = try await World.shown()
