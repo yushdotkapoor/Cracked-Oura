@@ -122,13 +122,18 @@ loginctl show-user "$USER" -p Linger
 ```
 
 **Success:** `check` prints `ok:` four times (the checkout read-only, the data directory read-write,
-`pki` and `/run/user` inaccessible) and an exposure line ending in `SAFE`; then `active`, then `Linger=yes`.
+`pki` and `/run/user` inaccessible) and an exposure line with a score around 1.0 (anything up to 2 is
+fine; the word after it, such as `OK` or `SAFE`, depends on the systemd version); then `active`, then
+`Linger=yes`.
 
 **If it fails:** send what it printed and the last lines of the log:
 
 ```sh
 journalctl -u cracked-oura --since "-5 min" --no-pager
 ```
+
+Reading the system unit's log without sudo needs your user in the group `adm` or `systemd-journal`
+(`id -nG` lists them); `deploy/update.sh` reads it too.
 
 To go back to the user unit below: `sudo deploy/systemd/system-unit.sh remove`, then
 `systemctl --user enable --now cracked-oura`.
@@ -154,8 +159,9 @@ sudo deploy/systemd/system-unit.sh install
 sudo deploy/systemd/system-unit.sh check
 ```
 
-`install` refuses while the user unit is enabled or anything listens on port 27419. The user unit's
-file stays in `~/.config/systemd/user`, disabled, for the way back.
+`install` refuses while the user unit is enabled or anything but the system unit listens on port 27419.
+Run again, it re-renders the system unit and restarts it. The user unit's file stays in
+`~/.config/systemd/user`, disabled, for the way back.
 
 Every other command in these docs for the service (`systemctl stop`, `start`, `journalctl -u`) is for the
 system unit; with the user unit, add `--user` (`deploy/doctor.sh` says which one runs).

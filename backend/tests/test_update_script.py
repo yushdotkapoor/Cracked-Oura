@@ -75,6 +75,8 @@ with open(state + "/calls.log", "a") as log:
 # The scope probe: the system manager has the unit loaded only when the test says so (FAKE_SCOPE).
 scope = os.environ.get("FAKE_SCOPE", "--user")
 if args == ["--system", "show", "-p", "LoadState", "--value", "{unit}"]:
+    if scope == "broken":  # the system bus cannot be reached
+        sys.exit(1)
     print("loaded" if scope == "--system" else "not-found")
     sys.exit(0)
 if args[:1] != [scope] or args[-1] != "{unit}":
@@ -1227,3 +1229,15 @@ def test_a_system_unit_migration_stop_names_the_system_scope(system_server):
     assert f"stop the service (systemctl --system stop {UNIT})" in err
     assert f"start the service (systemctl --system start {UNIT})" in err
     assert "--user" not in err
+
+
+def test_a_scope_probe_that_fails_refuses_and_restarts_nothing(server):
+    """Review 17189700 item 2: no guess at --user when the system manager cannot be asked."""
+    server.scope = "broken"
+    server.commit("ok", "second")
+    result = server.run()
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "refused: systemctl --system show -p LoadState" in result.stderr
+    assert "nothing was changed or restarted" in result.stderr
+    assert _names(server.calls()) == [PROBE]
+    assert server.head() == server.old and not server.marker.exists()

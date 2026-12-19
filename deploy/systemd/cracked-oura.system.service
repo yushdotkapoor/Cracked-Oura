@@ -44,7 +44,6 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
-RemoveIPC=true
 
 # Privileges: none to gain or keep.
 NoNewPrivileges=true

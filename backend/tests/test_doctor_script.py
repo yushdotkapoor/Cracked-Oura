@@ -70,7 +70,11 @@ FAKE_SYSTEMCTL = r'''#!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "$FAKE_LOG"
 # The scope probe: the system manager has the unit only when FAKE_SYSTEM_LOAD says so; then the service is
 # asked about there and never in the user manager, and the backup timer stays a user unit.
-if [ "$*" = "--system show -p LoadState --value UNIT" ]; then echo "${FAKE_SYSTEM_LOAD:-not-found}"; exit 0; fi
+if [ "$*" = "--system show -p LoadState --value UNIT" ]; then
+    [ "${FAKE_SYSTEM_LOAD:-}" != fail ] || exit 1
+    echo "${FAKE_SYSTEM_LOAD:-not-found}"
+    exit 0
+fi
 if [ "${FAKE_SYSTEM_LOAD:-}" = loaded ]; then
     case "$1 ${!#}" in "--system UNIT" | "--user UNIT-backup.timer") ;; *) exit 97 ;; esac
 else
@@ -338,6 +342,8 @@ CASES = [
      f"systemctl --user start {UNIT}"),
     ("service-not-installed", None, {"FAKE_LOAD": "not-found"}, {}, {"service"}, "service",
      "sudo deploy/systemd/system-unit.sh install"),
+    ("scope-probe-fails", None, {"FAKE_SYSTEM_LOAD": "fail"}, {}, {"service"}, "service",
+     f"systemctl --system show -p LoadState --value {UNIT}"),
     ("system-unit-inactive", None, {"FAKE_SYSTEM_LOAD": "loaded", "FAKE_ACTIVE": "inactive"}, {}, {"service"},
      "service", f"systemctl --system start {UNIT}"),
     ("password-not-set", _rm("auth.json"), {}, {}, {"password"}, "password", "-m backend.src.cli set-password"),

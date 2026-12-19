@@ -80,11 +80,21 @@ cli() { (cd -- "$REPO" && PYTHONDONTWRITEBYTECODE=1 TZ=UTC "$PY" -m backend.src.
 # --- The service --------------------------------------------------------------------------------------------
 
 # The system unit (deploy/systemd/system-unit.sh) when the system manager has it, else the user unit.
+# A probe that fails decides nothing (no guess at --user).
 SCOPE=--user
-[ "$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null)" != loaded ] || SCOPE=--system
+if ! sysload=$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null) || [ -z "$sysload" ]; then
+    SCOPE=""
+elif [ "$sysload" = loaded ]; then
+    SCOPE=--system
+fi
 START="systemctl $SCOPE start $UNIT"
-load=$(systemctl "$SCOPE" show -p LoadState --value "$UNIT" 2>/dev/null) || load=""
-if [ "$load" != loaded ]; then
+[ -n "$SCOPE" ] || START="the service line above"
+load=""
+[ -z "$SCOPE" ] || load=$(systemctl "$SCOPE" show -p LoadState --value "$UNIT" 2>/dev/null) || load=""
+if [ -z "$SCOPE" ]; then
+    todo service "can't tell which unit runs it: systemctl --system show failed" \
+        "systemctl --system show -p LoadState --value $UNIT   # then send what it prints"
+elif [ "$load" != loaded ]; then
     todo service "$UNIT is not installed" "$(in_repo "sudo deploy/systemd/system-unit.sh install")"
 elif systemctl "$SCOPE" is-active --quiet "$UNIT" 2>/dev/null; then
     done_ service "$UNIT is active ($([ "$SCOPE" = --system ] && echo "sandboxed system unit" || echo "user unit"))"

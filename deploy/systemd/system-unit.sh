@@ -14,11 +14,12 @@
 #   deploy/systemd/system-unit.sh render         print the unit install would write (no root needed)
 #
 # install refuses (exit 2, nothing changed) when: not run through sudo by a user other than root; the user unit
-# is still enabled; something listens on 127.0.0.1:27419 (the user unit still runs); a path has a character
-# other than A-Z a-z 0-9 . _ / + @ - (systemd would read it); the venv is missing; the data directory belongs to
-# someone else. The data directory comes from CRACKED_OURA_DATA_DIR (pass it as sudo VAR=value), else
-# <owner's home>/.local/share/CrackedOura; the PKI directory from CRACKED_OURA_PKI_DIR, else <data dir>/pki.
-# Exit 1: started but /api/health never answered, or a check failed. It prints no secret.
+# is still enabled; something other than this system unit listens on port 27419 (the user unit still runs?);
+# there is no /etc/polkit-1/rules.d; a path has a character other than A-Z a-z 0-9 . _ / + @ - (systemd would
+# read it); the venv is missing; the data directory belongs to someone else. The data directory comes from
+# CRACKED_OURA_DATA_DIR (pass it as sudo VAR=value), else <owner's home>/.local/share/CrackedOura; the PKI
+# directory from CRACKED_OURA_PKI_DIR, else <data dir>/pki. Run again, install re-renders the unit and restarts
+# it. Exit 1: started but /api/health never answered, or a check failed. It prints no secret.
 set -euo pipefail
 umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
@@ -30,7 +31,9 @@ REPO=$(dirname -- "$(dirname -- "$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0
 TEMPLATE=$REPO/deploy/systemd/cracked-oura.system.service
 RULE_TEMPLATE=$REPO/deploy/systemd/cracked-oura.polkit.rules
 UNIT_FILE=/etc/systemd/system/$UNIT.service
-RULE_FILE=/etc/polkit-1/rules.d/50-$UNIT.rules
+RULES_DIR=/etc/polkit-1/rules.d
+RULE_FILE=$RULES_DIR/50-$UNIT.rules
+HEALTH_WAIT_S=60
 
 say() { printf '%s: %s\n' "$PROG" "$*"; }
 refuse() {
@@ -70,6 +73,7 @@ owner() {
     plain "$PKI_DIR" "the PKI directory"
     [ -z "$PYTHON_HOME" ] || plain "$PYTHON_HOME" "the Python prefix"
     [[ $OWNER =~ ^[a-z_][a-z0-9_-]*$ ]] || refuse "the user name $OWNER has a character systemd or polkit would read."
+    [[ $GROUP =~ ^[a-z_][a-z0-9_-]*$ ]] || refuse "the group name $GROUP has a character systemd would read."
 }
 
 render() {
@@ -78,14 +82,29 @@ render() {
 }
 
 listening() { [ -n "$(ss -Hltn "sport = :$PORT")" ]; }
+# Every process listening on the port is in this unit's control group: install runs again over itself.
+held_by_this_unit() {
+    local cg pids pid
+    cg=$(systemctl show -p ControlGroup --value "$UNIT")
+    pids=$(ss -Hltnp "sport = :$PORT" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+    [ -n "$cg" ] && [ -n "$pids" ] || return 1
+    for pid in $pids; do
+        grep -qxF "0::$cg" "/proc/$pid/cgroup" || return 1
+    done
+}
 
 install_unit() {
     need_root install
     owner
     [ ! -e "$OWNER_HOME/.config/systemd/user/default.target.wants/$UNIT.service" ] ||
         refuse "the user unit is still enabled. First, as $OWNER without sudo: systemctl --user disable --now $UNIT"
-    ! listening || refuse "something listens on port $PORT (the user unit?). First, as $OWNER without sudo:" \
-        "systemctl --user disable --now $UNIT"
+    if listening && ! held_by_this_unit; then
+        refuse "something other than the system unit $UNIT listens on port $PORT. If it is the user unit, as" \
+            "$OWNER without sudo: systemctl --user disable --now $UNIT. Otherwise see what it is with:" \
+            "sudo ss -ltnp 'sport = :$PORT'"
+    fi
+    [ -d "$RULES_DIR" ] || refuse "there is no $RULES_DIR (polkit with JavaScript rules is not installed); nothing" \
+        "was changed."
     if [ -e "$DATA_DIR" ]; then
         [ "$(stat -c %U -- "$DATA_DIR")" = "$OWNER" ] || refuse "$DATA_DIR does not belong to $OWNER."
     else
@@ -100,13 +119,19 @@ install_unit() {
     rm -f -- "$tmp"
     say "wrote $UNIT_FILE and $RULE_FILE"
     systemctl daemon-reload
-    systemctl enable --now "$UNIT"
-    say "waiting up to 60s for http://127.0.0.1:$PORT/api/health ..."
-    local deadline=$((SECONDS + 60))
+    systemctl enable "$UNIT"
+    # restart: starts it, or runs a unit installed earlier with what was just written.
+    systemctl restart "$UNIT"
+    say "waiting up to ${HEALTH_WAIT_S}s for http://127.0.0.1:$PORT/api/health ..."
+    local deadline=$((SECONDS + HEALTH_WAIT_S))
     until curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORT/api/health"; do
         if ((SECONDS >= deadline)); then
-            say "FAILED: /api/health did not answer within 60s. See: journalctl -u $UNIT -n 50 --no-pager"
-            say "go back with: sudo deploy/systemd/system-unit.sh remove"
+            say "FAILED: /api/health did not answer within ${HEALTH_WAIT_S}s. Next, run these two and send what" \
+                "they print (the log can hold the setup code: do not post it publicly):"
+            say "    systemctl status $UNIT --no-pager"
+            say "    journalctl -u $UNIT -n 50 --no-pager"
+            say "to go back to the user unit: sudo deploy/systemd/system-unit.sh remove, then (without sudo)" \
+                "systemctl --user enable --now $UNIT"
             exit 1
         fi
         sleep 1
@@ -171,6 +196,8 @@ remove_unit() {
     say "now, as ${SUDO_USER:-the owner} without sudo: systemctl --user enable --now $UNIT"
 }
 
+# Sourced (the tests do, to stand in for root's commands): define the functions only.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 case ${1:-} in
     install) install_unit ;;
     check) check_unit ;;

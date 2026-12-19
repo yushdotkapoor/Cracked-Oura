@@ -110,8 +110,13 @@ main() {
     fi
     # The system unit (deploy/systemd/system-unit.sh) when it is installed, else the user unit: every systemctl and
     # journalctl call below names this scope.
+    # A probe that fails decides nothing: guessing --user could restart a unit that is not the one serving.
+    local load
+    load=$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null) && [ -n "$load" ] ||
+        refuse "systemctl --system show -p LoadState $UNIT failed, so it is not known whether $UNIT is the system" \
+            "unit or the user unit; nothing was changed or restarted. Send this output and ask."
     SCOPE=--user
-    [ "$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null)" != loaded ] || SCOPE=--system
+    [ "$load" != loaded ] || SCOPE=--system
     workdir=$(systemctl "$SCOPE" show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
     [ -n "$workdir" ] && [ "$(realpath -m -- "$workdir")" = "$REPO" ] ||
         refuse "$UNIT does not run from this checkout ($REPO): its WorkingDirectory is '$workdir'. Run the" \
