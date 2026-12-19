@@ -457,8 +457,22 @@ def _stats(v0_in: tuple, v0_out: tuple, n_in: int, n_out: int) -> list:
     return rows
 
 
+def _oura_night(items: tuple = (1, 1, 1, 2)) -> None:
+    """One Oura night whose movement_30_sec repeats `items`: by default moving in 1 of 4 slots."""
+    from backend.src.ring import db as ring_db
+
+    conn = sqlite3.connect(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
+    conn.execute("INSERT INTO sleep_session (id, day, type, bedtime_start, bedtime_end, time_in_bed, "
+                 "movement_30_sec) VALUES ('oura-a', '2025-11-20', 'long_sleep', ?, ?, 3600, ?)",
+                 (ring_db.sql_datetime(datetime(2025, 11, 19, 23)), ring_db.sql_datetime(datetime(2025, 11, 20)),
+                  json.dumps({"timestamp": "2025-11-19T23:00:00", "interval": 30, "items": list(items) * 30})))
+    conn.commit()
+    conn.close()
+
+
 def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
-    lengths, stats, shared, kappa, nights, checks = _decoded_ring(overlap=420)
+    _oura_night((1, 2, 1, 2))   # moving_share 0.5: v0 in-night p50 is STILL, so (v0 > T) is exactly (motion > 0)
+    lengths, stats, shared, kappa, option_b, nights, checks = _decoded_ring(overlap=420)
     assert lengths == [("tag", "length", "records"), ("0x72", "12", str(420 + 336 + 20))]
     # in a night: 546 STILL then 210 MOVING; p95 sits at index 718.
     assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 20)
@@ -468,6 +482,10 @@ def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
     assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "1.000" if p <= 70 else "0.000")
                            for p in range(10, 100, 10)]
     assert all(row[3] == "0.000" for row in kappa[10:]) and len(kappa) == 1 + 54
+    # The quantile-match table prints too, with the kappa at its own threshold.
+    header = ("statistic", "oura_moving_share", "threshold", "kappa")
+    assert option_b == [header, ("v0", "0.500", "0.6000", "1.000")] + [
+        (f"v{k}", "0.500", "0.2000" if k < 3 else "0.0000", "0.000") for k in range(1, 6)]
     assert nights == _nights(420)
     assert checks == [
         ("check", "value", "result"),
@@ -487,34 +505,26 @@ def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
 
 def test_statement_6_prints_a_negative_kappa(pipeline_env):  # noqa: F811
     # 0x47 moves exactly where 0x72 is still: v0 at p10-p70 disagrees on every pair.
-    kappa, checks = (t for i, t in enumerate(_decoded_ring(overlap=420, invert=True)) if i in (3, 5))
+    kappa, checks = (t for i, t in enumerate(_decoded_ring(overlap=420, invert=True)) if i in (3, 6))
     assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "-1.000" if p <= 70 else "0.000")
                            for p in range(10, 100, 10)]
     assert checks[4] == ("0x72 best kappa >= 0.4", "0.000", "FAIL")
 
 
 def test_statement_6_under_200_shared_slots_reads_the_oura_moving_share(pipeline_env):  # noqa: F811
-    from backend.src.ring import db as ring_db
-
     extra = [(ms(2025, 12, 3, 17), 0x72, _acm(OUTSIDE) + b"\x00\x00"),   # a second accepted length
              (ms(2025, 12, 3, 17, 1), 0x72, _acm(OUTSIDE)[:11])]           # a decode error
-    # One Oura night whose movement_30_sec is moving in 1 of 4 slots: moving_share 0.25.
-    conn = sqlite3.connect(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
-    conn.execute("INSERT INTO sleep_session (id, day, type, bedtime_start, bedtime_end, time_in_bed, "
-                 "movement_30_sec) VALUES ('oura-a', '2025-11-20', 'long_sleep', ?, ?, 3600, ?)",
-                 (ring_db.sql_datetime(datetime(2025, 11, 19, 23)), ring_db.sql_datetime(datetime(2025, 11, 20)),
-                  json.dumps({"timestamp": "2025-11-19T23:00:00", "interval": 30, "items": [1, 1, 1, 2] * 30})))
-    conn.commit()
-    conn.close()
+    _oura_night()
     lengths, stats, shared, option_b, nights, checks = _decoded_ring(overlap=100, extra=extra)
     assert lengths == [("tag", "length", "records"), ("0x72", "11", "1"), ("0x72", "12", str(420 + 336 + 20)),
                        ("0x72", "14", "1")]
     assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 21)
     assert shared == [("pairs_0x47_and_0x72",), ("100",)]
     # The in-night p75 of each statistic: index 566.25 of 546 STILL then 210 MOVING is MOVING.
-    assert option_b == [("statistic", "oura_moving_share", "threshold"), ("v0", "0.250", "2.0000"),
-                        ("v1", "0.250", "0.2000"), ("v2", "0.250", "0.2000"), ("v3", "0.250", "0.0000"),
-                        ("v4", "0.250", "0.0000"), ("v5", "0.250", "0.0000")]
+    assert option_b == [("statistic", "oura_moving_share", "threshold", "kappa"), ("v0", "0.250", "2.0000", "-"),
+                        ("v1", "0.250", "0.2000", "-"), ("v2", "0.250", "0.2000", "-"),
+                        ("v3", "0.250", "0.0000", "-"), ("v4", "0.250", "0.0000", "-"),
+                        ("v5", "0.250", "0.0000", "-")]
     assert nights == _nights(100)
     assert checks[1:6] == [
         ("0x72 decode errors = 0", "1", "FAIL"),
@@ -527,8 +537,8 @@ def test_statement_6_under_200_shared_slots_reads_the_oura_moving_share(pipeline
 
 def test_statement_6_without_oura_nights_or_records_prints_dashes(planted):
     lines = own_scores_count.run(planted / "oura_database.db")
-    at = lines.index("statistic\toura_moving_share\tthreshold")
-    assert lines[at + 1] == "v0\t-\t-"
+    at = lines.index("statistic\toura_moving_share\tthreshold\tkappa")
+    assert lines[at + 1] == "v0\t-\t-\t-"
     assert "0x72 merged coverage >= 80% on >= 8/9 of nights\t0/0\tFAIL" in lines
     assert "0x60 vs 0x5d median hr within 5 bpm on >= 80% of nights\t0/0\tn/a" in lines
 

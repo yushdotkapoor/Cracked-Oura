@@ -22,11 +22,12 @@ bodies into memory to find them; no body is decoded or printed, only clock ancho
 Statement 6 (WP-B) decodes the stored 0x47, 0x5d, 0x60 and 0x72 bodies in Python (0x60 and 0x72 with their own
 layouts functions: the pipeline stores them raw) and dates them as table 5 does. It prints aggregates only: 0x72
 body lengths, the p5/p50/p95 of each statistic v0-v5 in a night and outside (table 5's places), the 0x47/0x72
-pairs (each 0x72 with the nearest 0x47 of its ring within 15 s, each 0x47 used once), then either Cohen's kappa of
-(v > T) against (0x47 motion_seconds > 0) on those pairs, T the statistic's in-night p10..p90 (>= 200 pairs),
-or the in-night value of each statistic whose upper share matches the Oura-era moving share (score_agreement V3's
-moving_share, median over the last 60 Oura nights). Then one row per long ring night, numbered 1..N by start and
-not dated, and a PASS/FAIL line per criterion. No body, time, serial or date is printed.
+pairs (each 0x72 with the nearest 0x47 of its ring within 15 s, each 0x47 used once), then, with >= 200 pairs,
+Cohen's kappa of (v > T) against (0x47 motion_seconds > 0) on those pairs, T the statistic's in-night p10..p90,
+and always the in-night value T of each statistic whose upper share matches the Oura-era moving share
+(score_agreement V3's moving_share, median over the last 60 Oura nights) with the same kappa at that T. Then one row
+per long ring night, numbered 1..N by start and not dated, and a PASS/FAIL line per criterion. No body, time,
+serial or date is printed.
 """
 
 from __future__ import annotations
@@ -261,12 +262,14 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
                 if kappa is not None and (best_kappa is None or kappa > best_kappa):
                     best_stat, best_kappa = k, kappa
         tables.append(rows)
-    else:
-        share = _oura_moving_share(conn)
-        tables.append([("statistic", "oura_moving_share", "threshold")] + [
-            (STATISTICS[k], _fmt(share, 3),
-             _fmt(None if share is None else _quantile(column["in a night", k], 1 - share)))
-            for k in range(6)])
+    share = _oura_moving_share(conn)
+    rows = [("statistic", "oura_moving_share", "threshold", "kappa")]
+    for k in range(6):
+        threshold = None if share is None else _quantile(column["in a night", k], 1 - share)
+        kappa = None if threshold is None or len(shared) < OVERLAP_MIN else _kappa(
+            [(values[k] > threshold, motion > 0) for values, motion in shared])
+        rows.append((STATISTICS[k], _fmt(share, 3), _fmt(threshold), _fmt(kappa, 3)))
+    tables.append(rows)
     if best_stat is None:
         # No kappa: the statistic that drops most in a night against outside.
         ratios = {}
