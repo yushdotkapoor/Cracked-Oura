@@ -426,7 +426,7 @@ def test_every_route_but_the_facade_refuses_a_dashboard_token(env, app, anon):
     headers = _headers(dash_token)
     paths = {re.sub(r"\{[^}]+\}", "x", re.sub(r"\{[^}:]+:path\}", "x/y", path))
              for _, path in _flatten_routes(app.routes) if path == "/api" or path.startswith("/api/")}
-    assert len(paths) > 30 and {"/api/ring/v1/batches", "/api/ingest/retry", "/api/auth/status"} <= paths
+    assert len(paths) > 15 and {"/api/ring/v1/batches", "/api/ingest/retry", "/api/auth/status"} <= paths
     allowed = []
     for path in sorted(paths):
         for method in ALL_METHODS:

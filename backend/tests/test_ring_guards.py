@@ -762,16 +762,6 @@ def test_c_lock_is_released_after_a_failed_import(guard_env, tmp_path):
     assert not data_write_lock.locked()
 
 
-# --- (k): the schema endpoint ---
-
-def test_k_schema_does_not_list_ring_id(client):
-    schema = client.get("/api/schema").json()
-    for table, columns in (("heart_rate", {"timestamp", "bpm", "source"}), ("temperature", {"timestamp", "skin_temp"}),
-                           ("ring_battery", {"timestamp", "level", "charging", "in_charger"})):
-        assert {field["name"] for field in schema[table]} == columns
-    assert all(field["name"] != "ring_id" for fields in schema.values() for field in fields)
-
-
 # --- (l): the engine waits ---
 
 def test_l_engine_waits_30_seconds_for_a_writer(guard_env):

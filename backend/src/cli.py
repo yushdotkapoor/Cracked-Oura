@@ -108,8 +108,6 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     print(f"Data directory:   {info['data_dir']}")
     if not info["password_set"]:
         print("Password:         not set (browser/phone access is disabled)")
-        if info["setup_code_file"]:
-            print(f"Setup code file:  {info['setup_code_file']}")
         print("Run `python -m backend.src.cli set-password` to enable it.")
     elif not info["password_readable"]:
         print(f"Password:         UNREADABLE ({info['auth_file']} is damaged); run set-password to reset it")

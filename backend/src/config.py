@@ -13,8 +13,6 @@ from .paths import get_user_data_dir
 from .ring.devices import _Busy, file_lock
 
 CONFIG_FILE = "oura_config.json"
-DASHBOARD_FILE = "oura_dashboard.json"
-DEFAULT_DASHBOARD_TEMPLATE = Path(__file__).with_name("default_dashboard.json")
 
 DEFAULT_MAX_UPLOAD_MB = 2048
 
@@ -80,9 +78,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "schedule_time": "11:00",
     "is_active": True,
     "headless": True,
-    # Advisor: a local Ollama model (empty or not installed = the recommended installed model).
-    "llm_model": "gemma4:26b",
-    "llm_host": "http://127.0.0.1:11434",
     # Sync state (persisted so the UI shows the last outcome after a restart).
     "state": "idle",
     "message": "",
@@ -123,20 +118,6 @@ def max_upload_bytes() -> int:
     return int(megabytes * 1024 * 1024)
 
 
-def load_default_dashboard() -> Dict[str, Any]:
-    """The bundled default dashboard layout, shaped like GET /api/dashboard."""
-    try:
-        with open(DEFAULT_DASHBOARD_TEMPLATE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        dashboard = data.get("dashboard", data)
-        if isinstance(dashboard, dict) and isinstance(dashboard.get("dashboards"), list):
-            return dashboard
-        logger.error("Default dashboard template has an unexpected shape.")
-    except Exception as e:
-        logger.error(f"Could not load default dashboard template: {e}")
-    return {"dashboards": [], "activeDashboardId": None}
-
-
 def _legacy_status_to_state(status: str) -> str:
     """Maps the old free-text `status` values ("Idle", "Waiting for OTP...", ...) to a state."""
     text = (status or "").strip().lower()
@@ -166,22 +147,18 @@ def _legacy_timestamp_to_iso(value: Any) -> Any:
 
 class ConfigManager:
     """
-    Manages application configuration, sync state and dashboard state.
-
-    Two JSON files live in the user data dir (both written atomically with 0600 perms):
-    - oura_config.json: settings + persisted sync state
-    - oura_dashboard.json: {"dashboard": {"dashboards": [...], "activeDashboardId": ...}}
+    Manages application configuration and sync state: oura_config.json in the user data dir, written atomically
+    with 0600 perms. (An oura_dashboard.json left by the removed web dashboard is no longer read or written.)
     """
 
     def __init__(self):
         self.data_dir = get_user_data_dir()
         self.config_path = os.path.join(self.data_dir, CONFIG_FILE)
-        self.dashboard_path = os.path.join(self.data_dir, DASHBOARD_FILE)
         self._lock = threading.RLock()
         self._ensure_config()
 
     def _ensure_config(self):
-        """Creates default files, migrates legacy keys and tightens file permissions."""
+        """Creates the default file, migrates legacy keys and tightens the file's permissions."""
         with self._lock, _write_lock(self.config_path):
             if os.path.exists(self.config_path):
                 main_conf = self._load_file(self.config_path)
@@ -191,12 +168,7 @@ class ConfigManager:
                     logger.info("Migrated legacy configuration keys.")
             else:
                 self._save_file(self.config_path, copy.deepcopy(DEFAULT_CONFIG))
-        with self._lock, _write_lock(self.dashboard_path):
-            if not os.path.exists(self.dashboard_path):
-                self._save_file(self.dashboard_path, {"dashboard": load_default_dashboard()})
-
-            for path in (self.config_path, self.dashboard_path):
-                self._restrict_permissions(path)
+            self._restrict_permissions(self.config_path)
 
     @staticmethod
     def _migrate(conf: Dict[str, Any]) -> Dict[str, Any]:
@@ -266,7 +238,7 @@ class ConfigManager:
     # --- Settings / sync state (oura_config.json) ---
 
     def get_config(self) -> Dict[str, Any]:
-        """Returns the main configuration (settings + sync state). Never includes the dashboard."""
+        """Returns the main configuration (settings + sync state)."""
         # No lock: a write replaces the file in one step (_save_file), so a read sees the old or the new file.
         conf = self._load_file(self.config_path)
         merged = copy.deepcopy(DEFAULT_CONFIG)
@@ -276,11 +248,8 @@ class ConfigManager:
     def update_config(self, **kwargs):
         """
         Partially updates the main configuration. Keys whose value is None are skipped;
-        use set_state() to clear sync fields. `dashboard=` is routed to the dashboard file.
+        use set_state() to clear sync fields.
         """
-        dashboard = kwargs.pop("dashboard", None)
-        if dashboard is not None:
-            self.save_dashboard(dashboard)
         updates = {k: v for k, v in kwargs.items() if v is not None}
         if updates:
             self._write_main(updates)
@@ -303,22 +272,6 @@ class ConfigManager:
             conf = self._load_file(self.config_path)
             conf.update(updates)
             self._save_file(self.config_path, conf)
-
-    # --- Dashboard (oura_dashboard.json) ---
-
-    def get_dashboard(self) -> Dict[str, Any]:
-        """The saved dashboard config, or the default template when there are no dashboards."""
-        dash_conf = self._load_file(self.dashboard_path)  # no lock, as get_config
-        dashboard = dash_conf.get("dashboard")
-        if isinstance(dashboard, dict) and (dashboard.get("dashboards") or dashboard.get("widgets")):
-            return dashboard
-        return load_default_dashboard()
-
-    def save_dashboard(self, dashboard: Dict[str, Any]):
-        with self._lock, _write_lock(self.dashboard_path):
-            dash_conf = self._load_file(self.dashboard_path)
-            dash_conf["dashboard"] = dashboard
-            self._save_file(self.dashboard_path, dash_conf)
 
 
 config_manager = ConfigManager()

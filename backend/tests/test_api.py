@@ -1,13 +1,12 @@
-"""API surface tests: routing, status payload, config updates, uploads, dashboard, docs/CORS defaults."""
+"""API surface tests: routing, status payload, config updates, uploads, docs/CORS defaults."""
 import io
-import json
 import os
 import zipfile
 from collections import Counter
 
 import pytest
 
-from backend.src.config import DEFAULT_DASHBOARD_TEMPLATE, config_manager
+from backend.src.config import config_manager
 from backend.src.sync import UPLOADS_SUBDIR, sync_service
 
 STATUS_KEYS = {
@@ -25,19 +24,13 @@ EXPECTED_ROUTES = {
     ("POST", "/api/automation/download-latest"),
     ("POST", "/api/automation/send-new-code"),
     ("POST", "/api/automation/clear-session"),
-    ("GET", "/api/settings"),
-    ("POST", "/api/settings"),
     ("POST", "/api/ingest/zip"),
-    ("GET", "/api/days/{date_str}"),
-    ("GET", "/api/query"),
-    ("GET", "/api/schema"),
-    ("GET", "/api/dashboard"),
-    ("POST", "/api/dashboard"),
 }
 
 # The web dashboard's routes, removed with it: no route may be served under these.
 REMOVED_PREFIXES = ("/api/advisor", "/api/insights", "/api/metrics", "/api/day", "/api/nights", "/api/tags",
-                    "/api/import/report")
+                    "/api/import/report", "/api/settings", "/api/dashboard", "/api/days", "/api/query", "/api/schema",
+                    "/api/auth/setup", "/api/auth/change-password")
 
 REMOVED_PATHS = {
     "/api/automation/start-login",
@@ -151,9 +144,6 @@ def test_config_update_is_partial(client):
 
     assert body["next_run"] is not None  # active + email set
 
-    # Other settings (used by the advisor) are untouched.
-    assert config_manager.get_config()["llm_host"]
-
 
 @pytest.mark.parametrize(
     "payload",
@@ -163,14 +153,8 @@ def test_config_update_rejects_invalid_values(client, payload):
     assert client.post("/api/automation/config", json=payload).status_code == 422
 
 
-def test_settings_alias_round_trip(client):
-    assert client.post("/api/settings", json={"daily_sync_time": "08:45", "email": "a@b.co"}).status_code == 200
-    assert client.get("/api/settings").json() == {"daily_sync_time": "08:45", "email": "a@b.co"}
-    assert client.get("/api/automation/status").json()["schedule_time"] == "08:45"
-
-
 def test_config_files_are_private(data_dir):
-    for name in ("oura_config.json", "oura_dashboard.json", "oura_database.db"):
+    for name in ("oura_config.json", "oura_database.db"):
         mode = os.stat(os.path.join(data_dir, name)).st_mode & 0o777
         assert mode == 0o600, (name, oct(mode))
 
@@ -265,35 +249,13 @@ def test_upload_without_a_file_field_is_400(client):
     assert res.status_code == 400
 
 
-# --- Dashboard ---
+# --- Configuration files ---
 
 
-def test_dashboard_falls_back_to_the_default_template(client):
-    with open(DEFAULT_DASHBOARD_TEMPLATE, encoding="utf-8") as f:
-        template = json.load(f)["dashboard"]
-
-    # Existing installs were seeded with an empty list.
-    config_manager.save_dashboard({"dashboards": [], "activeDashboardId": None})
-    body = client.get("/api/dashboard").json()
-    assert body == template
-    assert body["activeDashboardId"] in {d["id"] for d in body["dashboards"]}
-    for dashboard in body["dashboards"]:
-        assert {"id", "name", "widgets", "layout"} <= set(dashboard)
-
-    saved = {"dashboards": [{"id": "mine", "name": "Mine", "widgets": [], "layout": []}], "activeDashboardId": "mine"}
-    assert client.post("/api/dashboard", json=saved).status_code == 200
-    assert client.get("/api/dashboard").json() == saved
-
-    config_manager.save_dashboard(template)
-
-
-def test_new_install_is_seeded_with_the_default_dashboard(tmp_path, monkeypatch):
-    from backend.src.config import ConfigManager, load_default_dashboard
+def test_a_new_install_writes_only_the_config_file(tmp_path, monkeypatch):
+    from backend.src.config import ConfigManager
 
     monkeypatch.setenv("CRACKED_OURA_DATA_DIR", str(tmp_path))
-    manager = ConfigManager()
-    with open(tmp_path / "oura_dashboard.json", encoding="utf-8") as f:
-        assert json.load(f) == {"dashboard": load_default_dashboard()}
-    assert manager.get_dashboard()["dashboards"]
-    for name in ("oura_config.json", "oura_dashboard.json"):
-        assert (tmp_path / name).stat().st_mode & 0o777 == 0o600
+    ConfigManager()
+    assert (tmp_path / "oura_config.json").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "oura_dashboard.json").exists()

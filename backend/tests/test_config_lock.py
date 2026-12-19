@@ -134,8 +134,8 @@ def test_a_stopped_lock_holder_blocks_no_reader_and_fails_a_writer_in_time(tmp_p
     manager.set_fields(own_scores_shown=["sleep"])
     monkeypatch.setattr(config, "config_manager", manager)  # own_scores.shown reads it
     monkeypatch.setattr(config, "LOCK_WAIT_S", 2.0)
-    holder = subprocess.Popen([sys.executable, "-c", HOLDER, manager.config_path + ".lock",
-                               manager.dashboard_path + ".lock"], stdout=subprocess.PIPE, text=True)
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, manager.config_path + ".lock"], stdout=subprocess.PIPE,
+                              text=True)
     try:
         assert holder.stdout.readline() == "held\n"
         failed = []
@@ -152,7 +152,6 @@ def test_a_stopped_lock_holder_blocks_no_reader_and_fails_a_writer_in_time(tmp_p
         time.sleep(0.2)  # the writer now holds the in-process lock and polls the file lock
         assert writer.is_alive()
         assert manager.get_config()["own_scores_shown"] == ["sleep"] and own_scores.shown() == {"sleep"}
-        assert isinstance(manager.get_dashboard(), dict)
         assert time.monotonic() - began < 1.0  # no reader waited on the writer
         writer.join(timeout=10)  # a guard: a writer without a deadline fails here instead of hanging
         assert not writer.is_alive() and len(failed) == 1

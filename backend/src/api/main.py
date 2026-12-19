@@ -221,22 +221,7 @@ def main() -> None:
     # which tests run more than once in one process. Exits with a message when another server holds it.
     ring_role.take_server_lock()
 
-    if getattr(sys, "frozen", False):
-        # PyInstaller bundle (desktop app)
-        try:
-            uvicorn.run(app, host=host, port=port, reload=False)
-        except Exception as e:
-            import traceback
-
-            try:
-                log_path = os.path.join(get_user_data_dir(), "startup_crash.log")
-                with open(log_path, "w", encoding="utf-8") as f:
-                    f.write(f"Startup Crash: {e}\n")
-                    f.write(traceback.format_exc())
-            except OSError:
-                pass
-            raise
-    elif _wants_reload(sys.argv[1:]):
+    if _wants_reload(sys.argv[1:]):
         # Development: auto-reload (run from the repo root)
         uvicorn.run("backend.src.api.main:app", host=host, port=port, reload=True, reload_dirs=["backend"])
     else:
