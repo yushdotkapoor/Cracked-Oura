@@ -123,7 +123,6 @@ extension View {
         background(Theme.Palette.background.ignoresSafeArea())
             .toolbarBackground(Theme.Palette.bg2, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(.dark, for: .navigationBar)
     }
 }
 
