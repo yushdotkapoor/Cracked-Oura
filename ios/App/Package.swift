@@ -20,7 +20,9 @@ let package = Package(
         .package(path: "../RingCore"),
     ],
     targets: [
-        .target(name: "OuraRing", dependencies: ["RingCore"], path: "Sources", swiftSettings: settings),
+        // The app icon is the Xcode target's resource (project.yml), not this package's.
+        .target(name: "OuraRing", dependencies: ["RingCore"], path: "Sources", exclude: ["Assets.xcassets"],
+                swiftSettings: settings),
         .testTarget(name: "OuraRingTests", dependencies: ["OuraRing", "RingCore"], path: "Tests",
                     swiftSettings: settings),
     ],
