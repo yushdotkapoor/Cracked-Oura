@@ -228,6 +228,16 @@ def test_get_day_calls_the_data_api(fake_module, seeded_db):
                            "scores": {"sleep": 73, "readiness": 70, "activity": None}}
 
 
+def test_get_day_marks_own_contributors_that_are_not_counted(fake_module, seeded_db):
+    contributors = [{"key": "resting_hr", "label": "Resting heart rate", "score": 80},
+                    {"key": "early_hrv", "label": "Early-night HRV (not counted)", "score": 60}]
+    day_result = {"day": "2026-11-29", "own_scores": {"version": "v", "readiness": {
+        "id": "own.readiness_score", "score": 80, "contributors": contributors}}}
+    fake_module("data_api", get_day=_record([], day_result))
+    payload = json.loads(execute("get_day", {"day": "latest"}).model_text)
+    assert payload["own_scores"]["readiness"]["contributors"] == {"resting_hr": 80, "early_hrv (not counted)": 60}
+
+
 def test_data_api_errors_map_to_failures_or_invalid_args(fake_module):
     class NotFound(LookupError):
         status_code = 404

@@ -118,7 +118,14 @@ echo "Wrote RECIPIENT into $CONF."
 # --- 4. Check, then a first backup ----------------------------------------------------------------
 
 "$REPO/deploy/backup-data.sh" --check || die "backup-data.sh --check failed (above). Fix that, then run this script again."
-"$REPO/deploy/backup-data.sh" || die "the first backup failed (above). Fix that, then run this script again."
+rc=0
+"$REPO/deploy/backup-data.sh" || rc=$?
+# 3: the archive was written and kept here; only its optional S3 copy failed. That never stops the setup.
+if [ "$rc" = 3 ]; then
+    printf '%s: warning: the S3 copy of the backup failed (above); the local backup is fine.\n' "$PROG" >&2
+elif [ "$rc" != 0 ]; then
+    die "the first backup failed (above). Fix that, then run this script again."
+fi
 
 # --- 5. The daily timer (docs/backup.md, step 5) ---------------------------------------------------
 

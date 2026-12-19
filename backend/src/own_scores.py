@@ -1,5 +1,5 @@
 """
-Our own sleep and readiness scores (the scores package, own-1), computed on read from the ring's main nights and
+Our own sleep and readiness scores (the scores package, SCORE_VERSION), computed on read from the ring's main nights and
 never stored. Two readers:
 
 - `load` behind the catalogue's pseudo-table "own" (metric_catalog.OWN_TABLE), for the own baselines and history;
@@ -26,7 +26,7 @@ from .scores import constants as c
 from .scores.night import lookback
 from .scores.readiness import deviation
 
-COMPONENTS = ("sleep", "readiness")  # activity: not computed yet (own-2)
+COMPONENTS = ("sleep", "readiness")  # activity: not computed yet
 CONFIG_KEY = "own_scores_shown"
 # The nights a day's score reads before it: body temperature's 60-day spread of deviations, each against the
 # 28 nights before it; HRV's long baseline; timing's regularity.

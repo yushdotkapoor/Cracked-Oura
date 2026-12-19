@@ -1,4 +1,4 @@
-"""Readiness own-1 (3.7): resting HR, HRV balance, body temperature, early HRV, sleep balance, previous night."""
+"""Readiness (3.7): resting HR, HRV balance, body temperature, early HRV, sleep balance, previous night."""
 
 from __future__ import annotations
 

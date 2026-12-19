@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from backend.src.config import ConfigManager, config_manager
+from backend.src.config import ConfigLockTimeout, ConfigManager, config_manager
 from backend.src.ingestion.manager import InvalidExportError
 from backend.src.sync import DOWNLOADS_SUBDIR, SyncConflictError, SyncService, sync_service
 
@@ -250,6 +250,50 @@ def test_failure_sets_error_and_last_error(automator, ingest, reason):
     assert status["last_run"] is None
     assert status["busy"] is False
     assert automator.calls[-1] == "cleanup"
+
+
+@pytest.mark.parametrize("flow", ["sync", "login", "background_login"])
+def test_config_lock_timeout_still_closes_the_browser(monkeypatch, flow):
+    automator = FakeAutomator()
+    service = make_service(automator)
+
+    async def fail_login(action):
+        def locked(*args, **kwargs):
+            raise ConfigLockTimeout("locked")
+        monkeypatch.setattr(service, "_set_state", locked)  # every later state write times out
+        raise ConfigLockTimeout("locked")
+
+    monkeypatch.setattr(service, "_ensure_logged_in", fail_login)
+    call = {"sync": lambda: service._run_flow("sync"), "login": service.login,
+            "background_login": service._run_login}[flow]
+    with pytest.raises(ConfigLockTimeout):
+        run(call())
+    assert automator.calls == ["cleanup"]
+
+
+@pytest.mark.parametrize("kind", ["otp_success", "followup", "cancel"])
+def test_config_lock_timeout_on_later_paths_still_closes_the_browser(monkeypatch, kind):
+    automator = FakeAutomator()
+    automator._is_initialized = True
+    service = make_service(automator)
+
+    def locked(*args, **kwargs):
+        raise ConfigLockTimeout("locked")
+
+    async def fail_login(action):
+        monkeypatch.setattr(service, "_set_state", locked)
+        raise asyncio.CancelledError() if kind == "cancel" else ConfigLockTimeout("locked")
+
+    if kind == "otp_success":
+        # the "Checking the login code..." write succeeds; the "completed" one after the login times out
+        monkeypatch.setattr(service, "_login_succeeded", lambda: monkeypatch.setattr(service, "_set_state", locked))
+        call = service._submit_otp_locked("123456", None)
+    else:
+        monkeypatch.setattr(service, "_ensure_logged_in", fail_login)
+        call = service._run_flow("download", followup=kind == "followup")
+    with pytest.raises(ConfigLockTimeout):
+        run(call)
+    assert automator.calls[-1:] == ["cleanup"]
 
 
 def test_missing_email_is_an_error_without_starting_the_browser():

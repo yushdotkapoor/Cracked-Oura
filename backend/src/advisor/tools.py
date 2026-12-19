@@ -676,8 +676,10 @@ def _own_scores(block: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(block, dict):
         return None
     own = {kind: {**{k: v for k, v in entry.items() if k not in ("id", "contributors")},
-                  "contributors": {c.get("key"): c.get("score") for c in entry.get("contributors") or []
-                                   if isinstance(c, dict)}}
+                  # A weight-0 contributor's label ends "(not counted)" (own_scores.component); keep that mark.
+                  "contributors": {c.get("key") + (" (not counted)" if str(c.get("label")).endswith(" (not counted)")
+                                                   else ""): c.get("score")
+                                   for c in entry.get("contributors") or [] if isinstance(c, dict)}}
            for kind, entry in block.items() if kind != "version" and isinstance(entry, dict)}
     return {"note": OWN_SCORES_NOTE, **own} if own else None
 
