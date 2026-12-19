@@ -2498,3 +2498,27 @@ def test_a_zone_entry_that_arrives_after_the_records_it_covers(env, zones):
     assert sessions[0][1] == utc(night[1] + new_offset * 1000).date().isoformat()
     ring.check()
     assert_equals_one_derive(ring)
+
+
+def test_0x72_counts_in_no_record_counter_but_a_malformed_one_is_a_decode_error(env):
+    """WP-C: 0x72 is decoded (ring-motion-2) but left out of the six record counters (pipeline.UNCOUNTED_TAGS), so it
+    cannot move a `cli ring status` warning. 0x72 records before, inside and long after the interval (the last one
+    undated) leave every counter as it was; the one malformed 0x72 inside the interval is a decode error."""
+    cut = ms(2026, 2, 2)
+    origin = cut - HOUR
+    ring = Ring(cut)
+    ring.upload(anchors_every(origin, cut - HOUR, cut + 2 * HOUR), received_ms=cut + 2 * HOUR + MIN)
+    ring.run()
+    before = {k: state(ring.id)[k] for k in COUNTERS}
+    assert before["outside_interval_records"] > 0                    # the anchors before the cutover
+    acm = layouts.encode_sleep_acm([1.0] * 6)
+    times = [cut - 30 * MIN + 30_000 * i for i in range(5)] + [cut + 30 * MIN + 30_000 * i for i in range(5)]
+    extra = [wrec(t - origin, layouts.TAG_SLEEP_ACM, acm) for t in times + [cut + 40 * DAY]]
+    bad = wrec(cut + HOUR - origin, layouts.TAG_SLEEP_ACM, acm[:11])
+    ring.upload(ordered(extra + [bad]), received_ms=cut + 2 * HOUR + 2 * MIN)
+    ring.run()
+    assert {k: state(ring.id)[k] for k in COUNTERS} == before
+    bad_id = rows("SELECT id FROM ring_record WHERE ring_id = ? AND tag = ? AND length(body) = 11",
+                  (ring.id, layouts.TAG_SLEEP_ACM))[0][0]
+    assert rows("SELECT record_id, error FROM ring_decode_error") == [(bad_id, "LayoutError")]
+    ring.check()

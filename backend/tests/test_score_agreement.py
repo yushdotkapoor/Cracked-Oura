@@ -259,6 +259,12 @@ def test_v3_after_h2_runs_and_leaves_the_ledger_alone(tmp_path, capsys):
     assert not {x["statistic"] for x in lines} & {"part", "opening", "ledger_id", "ledger_sha256"}
     assert ledger.read_bytes() == before
 
+    # The 0x72 calibration derive's ring-era slots were made with (WP-C) shows in V3 and in every ledger opening.
+    from backend.src.ring import derive
+
+    assert [x["value"] for x in lines if x["statistic"] == "calibration"] == [derive.RING_ACM_CALIBRATION]
+    assert [o["ring_acm_calibration"] for o in json.loads(before)["openings"]] == [derive.RING_ACM_CALIBRATION] * 2
+
 
 def test_the_database_file_is_unchanged(tmp_path, capsys):
     db = make_db(tmp_path / "db.sqlite", oura=100, ring=28)

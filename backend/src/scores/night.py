@@ -197,7 +197,7 @@ def features(conn, session: dict, era: str) -> dict:
         night["temperature_deviation"] = _number((_json(session.get("readiness")) or {}).get("temperature_deviation"))
     else:
         # Ring era (3.4): the stored session's candidate, run on its slots. Before WP-OS5a stores a winner the rows
-        # say ring-motion-1, and the default candidate stands in; after it, this equals the stored values.
+        # say ring-motion-1 or -2, and the default candidate stands in; after it, this equals the stored values.
         name = session.get("sleep_algorithm_version")
         run = sleepwake.candidate(name if name in c.CANDIDATES else c.DEFAULT_CANDIDATE, night)
         night.update({key: run[key] for key in ("tst_s", "efficiency", "latency_s", "waso_s", "awakenings",

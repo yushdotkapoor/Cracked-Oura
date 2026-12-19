@@ -46,6 +46,9 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
   (`ceil(duration / 30 s)` slots), so every 0x47 record with start <= t < end has a slot. F2 ignores a
   partial last epoch only for epochs.
 - Epoch motion sum: the sum of motion_seconds of every 0x47 record with t in the epoch (not per-slot maxima).
+- 0x72 (ring-motion-2): a slot with no 0x47 record takes the 0x72 records in it, if any: moving (item 2,
+  motion_seconds RING_ACM_MOVING_S) when any has values[RING_ACM_STAT] > RING_ACM_T, else still (item 1, 0 s).
+  A 0x47 always wins. Coverage counts slots with either record; a filled slot adds its seconds once to its epoch.
 - 0x5d pairs always give source `rest`, also outside a session (F2 says so for night bins); the
   `[start, end)` session test decides only the source of 0x80 bins, against the sessions this call returns
   (so a session the interval drops makes no bin `rest`).
@@ -101,6 +104,7 @@ from backend.src.ring.layouts import (
     Decoded,
     HrvWindows,
     Motion,
+    SleepAcm,
     SleepTemperatures,
     Temperatures,
 )
@@ -133,7 +137,7 @@ SESSION_ID_PREFIX = "ring-"
 LONG_SLEEP_MIN_S = 10_800                 # time_in_bed >= this is long_sleep
 SESSION_TYPE_LONG = "long_sleep"
 SESSION_TYPE_SHORT = "sleep"
-SLEEP_ALGORITHM_VERSION = "ring-motion-1"
+SLEEP_ALGORITHM_VERSION = "ring-motion-2"  # 2: 0x72 fills the slots 0x47 leaves empty
 AVERAGE_HR_DECIMALS = 1
 
 # --- movement_30_sec ---
@@ -146,8 +150,14 @@ MOVEMENT_ITEM_HIGH = 4                    # above
 MOVEMENT_LOW_MAX_S = 5
 MOVEMENT_MID_MAX_S = 15
 
+# --- 0x72 in the empty slots (WP-C). The three values come from the owner's own_scores_count statement 6. ---
+RING_ACM_STAT = 0                         # PROVISIONAL: which of SleepAcm.values (0-5)
+RING_ACM_T = 1.0                          # PROVISIONAL: values[RING_ACM_STAT] > this is moving
+RING_ACM_CALIBRATION = "provisional"      # "overlap-kappa" or "quantile-match" once set; a test fails until then
+RING_ACM_MOVING_S = MOVEMENT_LOW_MAX_S    # the top of item 2: >= 20 s per epoch is 4 of 10 slots moving
+
 # --- Our sleep/wake estimate ---
-MOTION_COVERAGE_MIN = Fraction(80, 100)   # share of the window's slots that need a 0x47 record
+MOTION_COVERAGE_MIN = Fraction(80, 100)   # share of the window's slots that need a 0x47 or 0x72 record
 EPOCH_MS = 300_000
 EPOCH_S = 300
 EPOCH_AWAKE_MOTION_S = 20                 # an epoch whose motion_seconds sum is >= this is awake
@@ -400,7 +410,8 @@ def _sleep_estimate(start_ms: int, end_ms: int, time_in_bed: int, motions: Seque
 
 def _session_row(start_ms: int, end_ms: int, serial: str, tz: TimezoneMap, pairs: Sequence[_Pair],
                  pair_times: Sequence[int], motions: Sequence[tuple[int, int]],
-                 motion_times: Sequence[int]) -> dict[str, Any]:
+                 motion_times: Sequence[int], acms: Sequence[tuple[int, bool]] = (),
+                 acm_times: Sequence[int] = ()) -> dict[str, Any]:
     time_in_bed = _time_in_bed_s(start_ms, end_ms)
     start_local = _local(tz, start_ms)
     end_local = _local(tz, end_ms)
@@ -423,6 +434,13 @@ def _session_row(start_ms: int, end_ms: int, serial: str, tz: TimezoneMap, pairs
     for at, motion_seconds in window_motions:
         slot = (at - start_ms) // MOVEMENT_SLOT_MS
         slot_motion[slot] = max(slot_motion.get(slot, motion_seconds), motion_seconds)
+    filled: dict[int, int] = {}
+    for at, moving in acms[_in_window(acm_times, start_ms, end_ms)]:
+        slot = (at - start_ms) // MOVEMENT_SLOT_MS
+        if slot not in slot_motion:
+            filled[slot] = max(filled.get(slot, 0), RING_ACM_MOVING_S if moving else 0)
+    window_motions = [*window_motions, *((start_ms + slot * MOVEMENT_SLOT_MS, sec) for slot, sec in filled.items())]
+    slot_motion.update(filled)
     items = [movement_item(slot_motion[slot]) if slot in slot_motion else None for slot in range(slot_count)]
 
     row: dict[str, Any] = {
@@ -622,8 +640,11 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
         (s.unix_ms, s.decoded.motion_seconds) for s in ordered if isinstance(s.decoded, Motion)
     )
     motion_times = [at for at, _ in motions]
+    acms = sorted((s.unix_ms, s.decoded.values[RING_ACM_STAT] > RING_ACM_T) for s in ordered
+                  if isinstance(s.decoded, SleepAcm))
+    acm_times = [at for at, _ in acms]
     sessions = [
-        _session_row(start_ms, end_ms, serial, tz, pairs, pair_times, motions, motion_times)
+        _session_row(start_ms, end_ms, serial, tz, pairs, pair_times, motions, motion_times, acms, acm_times)
         for start_ms, end_ms in windows
     ]
     return ChunkRows(
