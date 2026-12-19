@@ -38,7 +38,7 @@ def bodies(app):
             _plant_ring(random.Random(5))
             _plant_daytime_heart_rate(NO_NIGHT_DAY)
             _ring_motion(True)
-            for shown in ((), ("sleep",), ("sleep", "readiness")):
+            for shown in ((), ("sleep",), ("sleep", "readiness"), ("activity",), ("sleep", "readiness", "activity")):
                 with _shown(*shown):
                     insights.invalidate_cache()
                     for q in QUERIES:
@@ -57,10 +57,10 @@ def test_an_own_score_has_a_screen_only_while_shown(bodies):
     for shown, q in bodies:
         res, body = bodies[(shown, q)]
         kind = q.split("own.")[1].split("_score")[0]
-        if kind in shown:
+        if kind in shown and kind != "activity":
             assert res.status_code == 200, (shown, q, body)
             validate_metric(body)
-        else:  # hidden, and activity always: exactly the old answer
+        else:  # hidden, and activity always (shown or not): exactly the old answer
             _assert_error(res, "not_found")
 
 

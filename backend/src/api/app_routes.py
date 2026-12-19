@@ -137,7 +137,9 @@ def get_night(request: Request) -> JSONResponse:
 def get_metric(request: Request) -> JSONResponse:
     metric_id = request.path_params["metric_id"]
     # An own score has a screen only while the owner shows it (own ids stay out of the app's list).
-    if metric_id not in SHARED and metric_id not in {f"own.{k}_score" for k in own_scores.shown()}:
+    # Activity is measured, not scored yet: no screen even when shown.
+    scored = own_scores.shown() & set(own_scores.SCORED)
+    if metric_id not in SHARED and metric_id not in {f"own.{k}_score" for k in scored}:
         return app_error("not_found")
     end, days = _day(request, "end"), _one(request, "days", "30")
     if end is None:
