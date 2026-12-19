@@ -317,14 +317,13 @@ private struct NightCard: View {
 private struct StageBarView: View {
     let bar: StageBar
     @ScaledMetric private var height: CGFloat = 14
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         if !bar.parts.isEmpty {
             GeometryReader { space in
                 let room = max(0, space.size.width - 2 * CGFloat(bar.parts.count - 1))
                 HStack(spacing: 2) {
-                    ForEach(bar.parts, id: \.stage) { part in Rectangle().fill(color(part.stage)).frame(width: room * part.share) }
+                    ForEach(bar.parts, id: \.stage) { part in Rectangle().fill(part.stage.color).frame(width: room * part.share) }
                 }
             }
             .frame(height: height)
@@ -333,30 +332,13 @@ private struct StageBarView: View {
             Columns(minimum: 130) {
                 ForEach(bar.parts, id: \.stage) { part in
                     HStack(spacing: 6) {
-                        Circle().fill(color(part.stage)).frame(width: 10, height: 10)
+                        Circle().fill(part.stage.color).frame(width: 10, height: 10)
                         Text(verbatim: part.stage.rawValue + " " + part.duration).font(.caption)
                     }
                     .accessibilityElement(children: .combine)
                 }
             }
         }
-    }
-
-    /// Four neighbours that stay apart for colour-blind eyes, on the light and the dark card; each is named in the legend.
-    private func color(_ stage: StageBar.Stage) -> Color {
-        let dark = scheme == .dark
-        switch stage {
-        case .deep: return dark ? Color(hex: 0x338CED) : Color(hex: 0x257DE0)
-        case .rem: return dark ? Color(hex: 0xE76624) : Color(hex: 0xF47230)
-        case .light: return dark ? Color(hex: 0x00A888) : Color(hex: 0x00B894)
-        case .awake: return dark ? Color(hex: 0xD28E05) : Color(hex: 0xF2A600)
-        }
-    }
-}
-
-private extension Color {
-    init(hex: Int) {
-        self.init(red: Double(hex >> 16 & 0xFF) / 255, green: Double(hex >> 8 & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
 }
 

@@ -105,7 +105,7 @@ private struct StageLaneChart: View {
         CardTitle("Stages")
         Chart(lane.spans) { span in
             RectangleMark(xStart: .value("From", span.start), xEnd: .value("To", span.end), y: .value("Stage", span.stage.rawValue))
-                .foregroundStyle(Self.color(span.stage))
+                .foregroundStyle(span.stage.color)
         }
         .chartXScale(domain: 0 ... sleep.length)
         .chartYScale(domain: StageLane.order.map(\.rawValue))
@@ -118,15 +118,6 @@ private struct StageLaneChart: View {
         .frame(height: 120)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: "Sleep stages over the night"))
-    }
-
-    private static func color(_ stage: StageBar.Stage) -> Color {
-        switch stage {
-        case .deep: return .blue
-        case .rem: return .orange
-        case .light: return .mint
-        case .awake: return .yellow
-        }
     }
 }
 

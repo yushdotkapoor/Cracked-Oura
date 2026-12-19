@@ -6,7 +6,7 @@ import Foundation
 import XCTest
 
 final class DetailViewSourceTests: XCTestCase {
-    private static let views = ["SleepView.swift", "TrendsView.swift", "MetricView.swift", "DetailViewParts.swift"]
+    private static let views = ["SleepView.swift", "TrendsView.swift", "MetricView.swift", "DetailViewParts.swift", "Theme.swift", "Components.swift"]
 
     private func source(_ name: String) throws -> String {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/" + name)
@@ -54,9 +54,26 @@ final class DetailViewSourceTests: XCTestCase {
         let all = try Self.views.map(source).joined(separator: " ")
         XCTAssertEqual(all.components(separatedBy: ".chartXSelection(value: $selected)").count - 1, 3, "the night lines, the schedule, the metric")
         for newer in ["chartScrollableAxes", "chartGesture", "LinePlot", "AreaPlot", "SectorMark", "chartXSelection(range:", "onScrollGeometryChange",
-                      "containerRelativeFrame", "@Observable", "@Entry"] {
+                      "containerRelativeFrame", "@Observable", "@Entry", "MeshGradient", ".mix(with", "Tab(", ".wiggle", ".breathe",
+                      "symbolEffect(.rotate"] {
             XCTAssertFalse(all.contains(newer), newer)
         }
+    }
+
+    /// One stage palette, Theme's, for Today's bar and Sleep's lane; colours from hexes only in Theme.swift; no UIColor
+    /// in the tokens (not Sendable in the iOS 17 SDK).
+    func testTheThemeIsTheOnlyPalette() throws {
+        XCTAssertTrue(try source("TodayView.swift").contains("Rectangle().fill(part.stage.color)"))
+        XCTAssertTrue(try source("SleepView.swift").contains(".foregroundStyle(span.stage.color)"))
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".swift") }
+        XCTAssertTrue(names.contains("Theme.swift"))
+        for name in names where name != "Theme.swift" {
+            let text = try source(name)
+            XCTAssertFalse(text.contains("Color(hex:"), name)
+            XCTAssertFalse(text.contains("func color(_ stage"), name)
+        }
+        for name in ["Theme.swift", "Components.swift"] { XCTAssertFalse(try source(name).contains("UIColor"), name) }
     }
 
     func testTheTabsAreWired() throws {
