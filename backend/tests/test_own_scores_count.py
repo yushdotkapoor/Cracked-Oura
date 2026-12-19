@@ -100,7 +100,7 @@ def test_hand_counted_output_and_unchanged_file(planted):
     assert sorted(os.listdir(planted)) == ["oura_database.db"]
     presence, cadence, nights, jitter, places = _tables(done.stdout)
     assert places == [("tag", "place", "records", "nights_with", "ring_nights")] + [
-        (tag, place, "0", "0", "0") for tag in ("0x60", "0x72") for place in ("in a night", "outside")]
+        (tag, place, "0", "0", "0") for tag in ("0x60", "0x72") for place in ("in a night", "outside", "undated")]
     assert presence == [
         ("tag", "status", "upload_day", "records"),
         ("0x41", "stored only", "2025-12-06", "1"), ("0x41", "stored only", "2025-12-07", "1"),
@@ -131,7 +131,7 @@ def test_output_holds_only_counts_bins_tags_and_days(planted):
     assert "SNH" not in out and "PLANTED" not in out
     cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
                       r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights"
-                      r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000|place|in a night|outside|nights_with")
+                      r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000|place|in a night|outside|undated|nights_with")
     for line in out.splitlines():
         for value in filter(None, line.split("\t")):
             assert cell.fullmatch(value), value
@@ -170,7 +170,8 @@ def test_a_missing_database_prints_only_the_class_name(tmp_path):
     ("interval_s", ["<=0", ">600", "other", "0", "10", "90", "100", "590", "600"],
      ["5", "05", "605", "610", "700", "1000", "-10", "<0", ">60"]),
     ("tag", ["0x00", "0xff"], ["0xFF", "0x1", "43"]),
-    ("place", ["in a night", "outside"], ["", "inside", "in a night ", "Outside", "2025-12-06 23:00:00"]),
+    ("place", ["in a night", "outside", "undated"], ["Undated", "", "inside", "in a night ", "Outside",
+                                                     "2025-12-06 23:00:00"]),
     ("nights_with", ["0", "12"], ["", "-1", "1.5"]),
     ("jitter_ms", ["0", "1-10", "11-100", "101-300", "301-1000", "1001-5000"],
      ["", "1", "10", "0-10", "1001-5001", ">5000", "-5"]),
@@ -354,6 +355,7 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
     put(0x60, first, first + hour, first + 8 * hour - 1000, second + hour,  # in: both bounds' inner edges
         first - 1000, first + 8 * hour, nap + 60_000, ms(2025, 12, 4, 2))   # out, out, the nap (in), out
     put(0x72, first + 2 * hour, ms(2025, 12, 3, 15), ms(2025, 12, 4, 16))
+    put(0x60, ms(2026, 1, 20))  # its clock puts it weeks after the batch arrived: the server cannot date it
     ring.upload(records, received_ms=ms(2025, 12, 5, 15))
     ring.run()
     assert len(ring.sessions()) == 4
@@ -364,8 +366,10 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
         "tag\tplace\trecords\tnights_with\tring_nights",
         "0x60\tin a night\t5\t2\t3",
         "0x60\toutside\t3\t2\t3",
+        "0x60\tundated\t1\t2\t3",
         "0x72\tin a night\t1\t1\t3",
         "0x72\toutside\t2\t1\t3",
+        "0x72\tundated\t0\t1\t3",
         "",
     ]
     out = "\n".join(lines[at:])

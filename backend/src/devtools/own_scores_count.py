@@ -11,10 +11,11 @@ DatabaseChanged: run it again. Every printed cell is checked against its column'
 On any error only the exception's class name is printed, and the exit code is 1.
 
 Table 5 takes its windows from the stored ring sleep sessions (sleep_session, ring-motion-1: bedtime_start
-<= t < bedtime_end, local time). "in a night" is any such session, naps included; nights_with and ring_nights
-count long_sleep sessions only, as statement 3 does. A record has no wall time of its own, so it is dated as the
-decode pipeline dates it (from the ring's clock anchors; no 0x60 or 0x72 body is read into the dating). A record
-that cannot be dated counts as "outside".
+<= t < bedtime_end, local time). Its places: "in a night" is inside any such session, naps included; "outside"
+is dated and inside none; "undated" is a record the server cannot date, so nothing is known about its night.
+nights_with and ring_nights count long_sleep sessions only, as statement 3 does. A record has no wall time of
+its own, so it is dated as the decode pipeline dates it (from the ring's clock anchors; no 0x60 or 0x72 body is
+read into the dating).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ _ALLOWED = {
     "upload_day": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
     "interval_s": re.compile(r"<=0|>600|other|0|[1-9]0|[1-5][0-9]0|600"),
     "jitter_ms": re.compile(r"0|1-10|11-100|101-300|301-1000|1001-5000"),
-    "place": re.compile(r"in a night|outside"),
+    "place": re.compile(r"in a night|outside|undated"),
     "nights_with": _COUNT,
     "records": _COUNT, "pairs": _COUNT, "ring_nights": _COUNT, "null_tst_nights": _COUNT,
 }

@@ -1,7 +1,7 @@
 -- WP-OS0: record counts and cadence for the own-scores design. SELECT only; reads tag, ring_ms, ring_id,
 -- batch_pk, seq, the batch's receive time, ring ids and serials and some sleep_session columns, never a record body.
--- Five statements. They print counts, tags, upload days, 10-s interval bins, 0x47 jitter bins and in/out of
--- night: no value, no record time, no interval over 600 s.
+-- Five statements. They print counts, tags, upload days, 10-s interval bins, 0x47 jitter bins and
+-- night places: no value, no record time, no interval over 600 s.
 -- Run it with own_scores_count.py: statement 5 calls ring_local(), which only that script defines (statements
 -- 1 to 4 also run under `sqlite3 -readonly`, SQLite >= 3.25).
 
@@ -80,8 +80,9 @@ GROUP BY bins.position, bins.jitter_ms
 ORDER BY bins.position;
 
 -- Statement 5: are 0x60 and 0x72 records written inside ring nights? ring_local(id) is the record's local time
--- (own_scores_count.py; NULL if it cannot be dated, which counts as 'outside'). 'in a night' is inside any ring
--- session; nights_with and ring_nights count long_sleep sessions only. All four rows print, zero counts too.
+-- (own_scores_count.py; NULL if it cannot be dated). Places: 'in a night' is inside any ring session; 'outside' is
+-- dated and inside none; 'undated' is ring_local(id) NULL. nights_with and ring_nights count long_sleep sessions
+-- only. All six rows print, zero counts too.
 WITH nights AS (
   SELECT d.id AS ring_id, s.id AS night, s.type, s.bedtime_start, s.bedtime_end
   FROM sleep_session AS s
@@ -92,16 +93,18 @@ timed AS (
   SELECT id, ring_id, tag, ring_local(id) AS at FROM ring_record WHERE tag IN (0x60, 0x72)
 ),
 matched AS (
-  SELECT t.id, t.tag, n.night, n.type
+  SELECT t.id, t.tag, n.night, n.type,
+         CASE WHEN t.at IS NULL THEN 'undated' WHEN n.night IS NULL THEN 'outside' ELSE 'in a night' END AS place
   FROM timed AS t
   LEFT JOIN nights AS n ON n.ring_id = t.ring_id AND t.at >= n.bedtime_start AND t.at < n.bedtime_end
 ),
 rows_out(tag, place) AS (
-  VALUES (0x60, 'in a night'), (0x60, 'outside'), (0x72, 'in a night'), (0x72, 'outside')
+  VALUES (0x60, 'in a night'), (0x60, 'outside'), (0x60, 'undated'),
+         (0x72, 'in a night'), (0x72, 'outside'), (0x72, 'undated')
 )
 SELECT printf('0x%02x', o.tag) AS tag, o.place AS place,
        (SELECT COUNT(DISTINCT m.id) FROM matched AS m
-        WHERE m.tag = o.tag AND (m.night IS NOT NULL) = (o.place = 'in a night')) AS records,
+        WHERE m.tag = o.tag AND m.place = o.place) AS records,
        (SELECT COUNT(DISTINCT m.night) FROM matched AS m
         WHERE m.tag = o.tag AND m.type = 'long_sleep') AS nights_with,
        (SELECT COUNT(*) FROM nights WHERE type = 'long_sleep') AS ring_nights
