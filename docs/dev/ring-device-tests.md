@@ -318,7 +318,7 @@ M 22 needs only the iPhone.
 
 ### Collect the sync log within a day
 
-**With the button (no Mac).** On the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server, from `~/Oura`:
+**With the button (no Mac).** On the phone: **Ring**, then **Send sync log** (⋯ menu, top right). It says "Sent.". Then, on the server, from `~/Oura`:
 
     backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync.txt
 
@@ -514,7 +514,7 @@ phone is wrong after a failed check. But the app decides several things by this 
   and reading time: it counts as no move at all. A larger gap is taken out, but up to 2 s plus 50 ppm of the time
   between two syncs (this clock's drift against network time) it is not logged as `the phone's clock moved`. After
   the app was closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a
-  ring restart, and records the ring stored meanwhile can stay unread. Status then shows one line, "The ring
+  ring restart, and records the ring stored meanwhile can stay unread. The Ring tab then shows one line, "The ring
   restarted, or its clock jumped, on …. Some records may not have been read since. If this phone's clock was
   changed, set it right first (Settings, General, Date & Time, Set Automatically).", with one button, **Read the
   ring again from the start**. Set the phone's clock right, then tap it. It asks first, then re-checks the ring's
@@ -530,7 +530,7 @@ phone is wrong after a failed check. But the app decides several things by this 
   stops at "It was read again from the start on …".) A phone clock set back heals by itself
   once the clock is right.
 
-Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
+Each time **Today** or **Ring** opens or is pulled down, Ring Sync logs one line (category `background`):
 
     clocks: wall <Unix ms> ms, monotonic <ms> ms, no boot id
 
@@ -542,7 +542,7 @@ or, if the phone's monotonic clock cannot be read:
 two readings only while it has not been closed. In this check `difference` (wall - monotonic) shows a restart:
 it grows by at least the time the phone had been on.
 
-A "reading" below is one pull-down of the **Status** tab. For each, write down the step and the time the
+A "reading" below is one pull-down of the **Ring** tab. For each, write down the step and the time the
 iPhone shows. Opening the tab logs a line too, so a step can have two lines close together: use the later one.
 The server need not answer.
 
@@ -562,7 +562,7 @@ comes before the app's install anyway.
 5. Settings > Bluetooth: **on**.
 6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2. Do
    not restart the phone again until part 2 is over.
-7. The same day, on the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server:
+7. The same day, on the phone: **Ring**, then **Send sync log** (⋯ menu, top right). It says "Sent.". Then, on the server:
 
        cd ~/Oura
        backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-1.txt
@@ -649,7 +649,7 @@ Check 4 is not run: the owner dropped it with A3 on 18 Dec 2026.
 
 | # | do | expected | it is a problem when |
 |---|---|---|---|
-| 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
+| 1 | **Ring** > ⋯ > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
 | 2 | Close the app in the app switcher and open it, three times. Send the log and run **B**. Finish with the app open; a force-quit app is not woken for the ring. | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
 | 4 | **Not run.** Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
@@ -709,7 +709,7 @@ steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
 
 1. In Xcode, choose **Xcode** > **Open Developer Tool** > **Instruments**, then the **File Activity** template. At the top,
    choose the iPhone and Ring Sync, and click record: that opens the app. Wait for its first screen.
-2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Status** shows a new time. Then stop. If the
+2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Ring** shows a new time. Then stop. If the
    trace holds only the last seconds, look in the recording options for a setting like "last … seconds", turn it off and
    record again.
 3. Select **Filesystem Activity**. It lists each call with its size, its duration and its backtrace (the code that made
@@ -743,7 +743,7 @@ asks for anything this run does not name, stop and ask.
 
 ### Part A. Before you start (the day before is fine)
 
-**A1 [phone]** Open Ring Sync, **Status** tab. Pull down to refresh. Note the line `Ring` followed by
+**A1 [phone]** Open Ring Sync, **Ring** tab. Pull down to refresh. Note the line `Ring` followed by
 letters and digits: that is the ring's serial, which you type in D2. Note `Last sync: …` and
 `Batches waiting: …`.
 
@@ -853,9 +853,9 @@ git merge-base --is-ancestor 77c9dc9 HEAD && echo "the Mac built the take-over"
 first run: follow setup.md 7.4 exactly. Exit 1, 3 or 4: setup.md 7.4; never delete the app to make an
 install work. Send the script's screen output (not its log files).
 
-**C2 [phone]** Open Ring Sync once and look at the **Status** tab: the same as A1, no warning line. Lock
+**C2 [phone]** Open Ring Sync once and look at the **Ring** tab: the same as A1, no warning line. Lock
 the phone, write down the time, and leave it next to the ring without opening Ring Sync for about 3
-hours. Then the **Status** tab must show a `Last sync:` time later than the one you wrote down: the new
+hours. Then the **Ring** tab must show a `Last sync:` time later than the one you wrote down: the new
 build's background sync works before the take-over.
 
 ### Part D. The take-over
@@ -863,7 +863,7 @@ build's background sync works before the take-over.
 **D1 [phone] Prepare.** Put the ring on its charger, next to the phone. Settings > Privacy & Security >
 Bluetooth > **Oura**: off (it already is). Close the Oura app in the app switcher (swipe it up). Do **not**
 close Ring Sync. There is one Ring Sync icon on the phone, the one you use: delete nothing. Ring Sync,
-**Status** tab, pull down to refresh: **no** line starting `Ring sync is paused` or `Ring sync is stopped`.
+**Ring** tab, pull down to refresh: **no** line starting `Ring sync is paused` or `Ring sync is stopped`.
 If there is one, stop and ask.
 
 **D2 [phone]** Ring Sync, **Ring** tab. Type the serial from A1 into **Ring serial**. Tap **Take over**
@@ -898,7 +898,7 @@ It reads the ring's whole memory again, so it can take several minutes. Keep the
 **D9 [phone] RA9.** "This phone now syncs the ring. …", then the never-list. **Write down the time.** Tap
 **Done**.
 
-**D10 [phone]** **Status** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
+**D10 [phone]** **Ring** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
 `Take over is open`, no `Ring sync is stopped`; `Batches waiting:` going to `0` within minutes.
 `Registration pending` may show for a while if the server could not be reached at RA7: it retries by
 itself; send it if it is still there an hour later. Screenshot the tab, and cover each line with the serial.
@@ -920,7 +920,7 @@ re-read adds no duplicate); the count `1` or more (the server logged RA2's key c
 ### Part E. The first background sync
 
 **E1 [phone]** Leave the phone next to the ring, locked, and do not open Ring Sync for at least 3 hours
-(overnight is best). Then open it, **Status** tab, pull down to refresh. **Must see:** `Last sync:` later
+(overnight is best). Then open it, **Ring** tab, pull down to refresh. **Must see:** `Last sync:` later
 than the D9 time: the background connected by the identifier RA5 recorded and synced on its own;
 `Batches waiting: 0`; the line `Background since launch: … sessions N ok …` with N at least 1 (if the
 app was not restarted); no warning line. Screenshot it, and cover each line with the serial.
@@ -1018,10 +1018,10 @@ case-(d) take-over that the never-list's lift waits for; it lifts nothing by its
 ### If it stops
 
 The page says what happened. While the take-over is open (from D4 until RA6 has passed) **the ring does
-not sync**, and the **Status** tab says `Take over is open: …`. So never leave a stopped take-over open
+not sync**, and the **Ring** tab says `Take over is open: …`. So never leave a stopped take-over open
 while you wait for an answer: tap **Abandon this pairing** when the page offers it, and the phone syncs as
 before (until RA6 the take-over changed nothing on the phone or the ring). If Ring Sync was closed
-meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-over.
+meanwhile, **Ring setup**'s start page shows **Continue**: it goes on with the same take-over.
 
 | The page says (start of the text) | Do |
 |---|---|
@@ -1042,4 +1042,4 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | "The ring refused this phone…", "The ring refused this key…", "The ring answered (…) as a reset ring…", or any page with **Clear the stop** | Stop and ask. Do not tap **Clear the stop**, do not follow the page's list beyond "keep it", never reset the ring |
 | "The first reading of the ring did not finish…" (RA8) | Ring on its charger, **Retry**. The ring also syncs by itself from here on |
 | "You left while a sync was finishing…" or "The pairing was interrupted…" | **Retry** |
-| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Status** tab, with the serial covered |
+| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Ring** tab, with the serial covered |

@@ -1,4 +1,4 @@
-// The Status screen's "Send sync log" (amendment 31 §6): the owner's tap sends the phone's log file to their server,
+// The Ring tab's "Send sync log" (amendment 31 §6): the owner's tap sends the phone's log file to their server,
 // and the answer is said in the app's own words. Platform independent; OuraRingApp draws the button and the alert.
 //
 // It sends only on a tap, never again by itself, and it knows neither the state file nor the uploader: no answer

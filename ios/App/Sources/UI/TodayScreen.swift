@@ -1,5 +1,5 @@
-// The Today tab as data: when it asks the server and when it asks for Face ID, the sync strip over the Status
-// screen's model, and what each state of the dashboard shows (`TodayFace`). Platform independent and tested on
+// The Today tab as data: when it asks the server and when it asks for Face ID, the sync strip over the Ring tab's
+// status model, and what each state of the dashboard shows (`TodayFace`). Platform independent and tested on
 // Linux; TodayView draws it.
 //
 // Today asks for Face ID by itself once each time it comes up: the tab was selected, or the app came back from the
@@ -79,15 +79,15 @@ public final class TodayScreen: @unchecked Sendable {
 
     // MARK: The ring's sync
 
-    /// Reads the state file, as the Status screen's lines do.
+    /// Reads the state file, as the Ring tab's status lines do.
     public var strip: SyncStrip {
         SyncStrip.make(state: try? state.read(), lines: status.lines, time: SyncStrip.phoneTime(nowMs: clock.nowMs()))
     }
 
     public func syncNow() { status.perform(.syncNow) }
 
-    /// Asks the server for its status, as the Status screen does when it appears: Today is the tab the app starts on,
-    /// and the answer also gives each ring its cutover. Not a child of the caller's task: a call that SwiftUI cancels
+    /// Asks the server for its status, as the Ring tab's status page does when it appears: Today is the tab the app
+    /// starts on, and the answer also gives each ring its cutover. Not a child of the caller's task: a call that SwiftUI cancels
     /// would read as a server that cannot be reached.
     public func refreshStatus() async { await Task { await status.refresh() }.value }
 

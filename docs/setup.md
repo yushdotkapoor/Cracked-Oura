@@ -495,7 +495,7 @@ open your developer app entry and tap **Trust**. Then press Run again.
 
 **Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
 screen)." Its Ring tab says "No server is set up on this phone. Import a pairing bundle on the Server
-screen." That comes in step 5; **Server** is at the top right of Status.
+screen." That comes in step 5; **Server** is in the Ring tab's ⋯ menu at the top right.
 
 - This is the app's first install: from here on its team and bundle id stay as they are, and every
   build goes over this app. If Xcode ever offers to delete the app to install, refuse.
@@ -612,7 +612,7 @@ AirDrop needs Wi-Fi and Bluetooth on, on both devices. In the Finder window, Con
 ### 5.6 iPhone: import the bundle, over mobile data
 
 1. On the iPhone, open the file with **Ring Sync** (from the AirDrop prompt or the Share sheet). Files'
-   preview has no import. The app opens on its **Server** screen (Status > Server), where the passphrase
+   preview has no import. The app opens on its **Server** screen (Ring > ⋯ > Server), where the passphrase
    field and the **Import** button are.
 2. Turn **Wi-Fi off** (Settings > Wi-Fi), so that the import goes over mobile data. That proves the
    phone reaches your server from outside your home, as it must every day.
@@ -1356,7 +1356,7 @@ same way, by its name in the first list (`mac` in the old 2.2).
 Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
 last log of each phone, at most 1 MiB.
 
-On the iPhone, in Ring Sync: **Status**, then **Send sync log** (top left). When the log has arrived, the phone says
+On the iPhone, in Ring Sync: **Ring**, then **Send sync log** (⋯ menu, top right). When the log has arrived, the phone says
 "Sent." and names the command below. Then, on the server:
 
 ```sh
@@ -1470,13 +1470,13 @@ a stop because ring sync was already stopped when you tapped Take over; the quot
 If it stops, read the page: it says what happened and what to do, and **Retry** goes on from there.
 Never use **Forget This Device** and never reset the ring to get past a stop. A stop that says the ring
 refused this phone lists the steps to take; follow them in order and stop and ask before anything they
-do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Status** tab
+do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Ring** tab
 first, then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for
 typos and tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server
 is older than this app has closed the take-over (the ring syncs as before): update the server (7.1),
 then tap **Change the serial** and **Take over** again.
 
-While a take-over is open, until RA6 has passed, the ring does not sync: the **Status** tab says "Take
+While a take-over is open, until RA6 has passed, the ring does not sync: the **Ring** tab says "Take
 over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over
 closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an
 authentication had no result, Abandon is no longer offered: the take-over ends when it finishes, or when
@@ -1487,9 +1487,9 @@ same take-over (from RA1, or from RA7 once RA6 has passed).
 After a take-over, a reset of the ring needs the second complete sync on this phone: let it finish one
 sync first. (Ring Sync has no reset of its own yet, and no other reset is safe: 8.5.)
 
-The **Status** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
+The **Ring** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
 has the time from your server, and it can return for a sync or two after that: the time is dropped when it
-arrives while a sync runs. Nothing is lost: pull down on the **Status** tab when no sync runs, and the next
+arrives while a sync runs. Nothing is lost: pull down on the **Ring** tab when no sync runs, and the next
 sync uses it.
 
 ### 8.5 A lost phone: take the ring over, then change its key
@@ -1506,7 +1506,7 @@ pairing, so close to the ring it could still read it, until the ring gets a new 
 2. **New phone:** install the app (step 4), give it its own name and bundle (5.2 to 5.7), and take the ring
    over (8.4).
 3. Let it finish one sync: that one measures the ring's clock. The reset needs a second complete sync, and
-   its own sync is that one. If the **Status** tab has no line saying that the ring restarted, allow the
+   its own sync is that one. If the **Ring** tab has no line saying that the ring restarted, allow the
    reset on the **Server**, then use **Reset the ring** on the new phone within 30 minutes:
 
    ```sh

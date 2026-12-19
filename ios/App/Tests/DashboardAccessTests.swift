@@ -106,7 +106,7 @@ final class DashboardAccessTests: XCTestCase {
             (json(200, "{\"contract\": 1, \"token\": \"cod1_short\"}"), .noUsableAnswer, "", again),
             (Self.error(400, "bad_body"), .noUsableAnswer, "", again), (Self.error(409, "other"), .noUsableAnswer, "", again),
             (plain(302), .noUsableAnswer, "", again), (plain(502, "<html>"), .noUsableAnswer, "", again),
-            (Self.error(401, "bad_token"), .connectionRefused, "Your server does not accept this phone's connection. See Status.", nil),
+            (Self.error(401, "bad_token"), .connectionRefused, "Your server does not accept this phone's connection. See the Ring tab.", nil),
             (Self.error(403, "scope"), .connectionRefused, "", nil), (plain(403), .connectionRefused, "", nil),
             (Self.error(404, "not_found"), .serverTooOld, "Your server needs an update before it can give dashboard access.", nil),
             (Self.error(429, "rate"), .busy, "Your server is busy. Wait a few minutes.", again), (Self.error(503, "role_not_set"), .busy, "", again),

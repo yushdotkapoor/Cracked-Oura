@@ -60,7 +60,7 @@ public enum DashboardAccessFailure: Equatable, Sendable, CaseIterable {
         switch self {
         case .notGranted: return "The code is wrong, used or older than 10 minutes. Check it, or run the command again."
         case .noUsableAnswer: return "No usable answer from your server. The code may be used up: if it is refused now, run the command again."
-        case .connectionRefused: return "Your server does not accept this phone's connection. See Status."
+        case .connectionRefused: return "Your server does not accept this phone's connection. See the Ring tab."
         case .serverTooOld: return "Your server needs an update before it can give dashboard access."
         case .busy: return "Your server is busy. Wait a few minutes."
         case .serverFault: return "Your server could not give access. Try the same code again."
