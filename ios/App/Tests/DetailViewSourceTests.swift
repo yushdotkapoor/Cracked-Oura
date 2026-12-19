@@ -52,7 +52,7 @@ final class DetailViewSourceTests: XCTestCase {
 
     func testTheChartsUseIOS17APIsOnly() throws {
         let all = try Self.views.map(source).joined(separator: " ")
-        XCTAssertEqual(all.components(separatedBy: ".chartXSelection(value: $selected)").count - 1, 3, "the night lines, the schedule, the metric")
+        XCTAssertEqual(all.components(separatedBy: ".chartXSelection(value: $selected)").count - 1, 4, "the night's lane, its lines, the schedule, the metric")
         for newer in ["chartScrollableAxes", "chartGesture", "LinePlot", "AreaPlot", "SectorMark", "chartXSelection(range:", "onScrollGeometryChange",
                       "containerRelativeFrame", "@Observable", "@Entry", "MeshGradient", ".mix(with", "Tab(", ".wiggle", ".breathe",
                       "symbolEffect(.rotate"] {

@@ -130,16 +130,17 @@ Each has the tabs **Today**, **Sleep**, **Trends**, **Status** and **Ring** at t
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
 | `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
 | `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
-| `sim-sleep.png` | the Sleep tab: "Sun, Aug 9, 2026" (the captured night, not Today's Dec 10) between two active arrows; one card with "Stages" (bars in four colours), "Heart rate" and "HRV" (a red line each) |
+| `sim-sleep.png` | the Sleep tab on a dark page: "Sun, Aug 9, 2026" (the captured night, not Today's Dec 10) between two active arrows; a card with a purple ring around 74 and "74 is a little below your usual range (77–87)." under it, and no "Estimated by the ring" (an export night); a card headed "00:16 → 07:01 · 6h 35m asleep" with the stage lane (rounded bars in four colours on the rows Awake, REM, Light and Deep) and "Heart rate" with a red line. The HRV line (blue) and the times under it, the stages, the numbers and the schedule may need scrolling |
 | `sim-trends.png` | the Trends tab on a dark page: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" between two active arrows; one card with "A tough week for recovery." in large type over its first sentences, from "You slept 7 h 08 min a night on average, …" to at least "You averaged 10,697 steps a day, …", with a › after "Your sleep score averaged 78, …" and "Your readiness averaged 73, …" and after none of the other four; the later sentences may need scrolling |
-| `sim-metric.png` | the metric screen over Today, with a way back and "Sleep score" at the top: **30 days** chosen of 30 days, 90 days and 1 year; a card with a large 91, "91 is a little above your usual range (79–88)." and "Usual 79–88"; "Touch the chart to read a day." over a blue line on a grey band; Best 97 and Worst 63 (the Average 83 row may need scrolling) |
-| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see |
-| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size, so less of each fits: no text is cut off or runs over another, and the tiles are in one column |
+| `sim-metric.png` | the metric screen over Today on a dark page, with a way back and "Sleep score" at the top: a card with a purple ring around 91, a chip "A little above usual", "91 is a little above your usual range (79–88)." and "Usual 79–88"; under it **30 days** chosen of 30 days, 90 days and 1 year; a card headed "30 days" with a purple line over a faint purple band. No "Touch the chart to read a day." line. The dates under the chart, the contributors (Restfulness 66 first) and the Best, Average and Worst cards may need scrolling |
+| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see. The Sleep tab is dark in both, so `sim-dark-sleep.png` matches `sim-sleep.png` |
+| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size, so less of each fits: no text is cut off or runs over another, and the tiles are in one column. On the metric screen the ring stops growing at about two thirds of the screen's width, with the chip and the start of the sentence under it; the rest of the sentence, the picker and the chart may need scrolling |
 
 Sleep, Trends and the metric screen are longer than one screen, and `--sim-run` never scrolls: their rows name only
-what the first screen shows. The rest of each (on Sleep the "This night" card and the bedtime chart; on Trends the
-week's later sentences, the "Events" banner, the "Unusual days" rows with their chips and the metric list, a card per
-category; on the metric screen the contributors) is below the fold and not photographed.
+what the first screen shows. The rest of each (on Sleep the HRV line, the stages, the numbers and the schedule; on
+Trends the week's later sentences, the "Events" banner, the "Unusual days" rows with their chips and the metric list,
+a card per category; on the metric screen the contributors and the Best, Average and Worst cards) is below the fold
+and not photographed.
 
 ## 3. Walkthrough with the scripted fakes
 
