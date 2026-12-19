@@ -112,7 +112,7 @@ extension ScriptedFakes {
         }
     }
 
-    /// A ring that synced two hours ago; under two confirmed copies of its key is a warning on Status.
+    /// A ring that synced two hours ago; under two confirmed copies of its key is a warning on the Ring tab.
     private func addRing(to screens: AppScreens, copies: Int) {
         let now = parts.clock.nowMs(), synced = now - min(now, 2 * 3_600_000)
         server.rings[Self.serial]?.confirmedCopies = copies

@@ -124,7 +124,7 @@ done:
 Archives made before `pki/` was added to the backup don't have it. Then, if `$DATA.old-<date>/pki`
 survived, copy it back before anything else: `cp -a "$DATA.old-<date>/pki" "$DATA/"`. If it is gone too,
 there is no way around a new CA: `oura-access.sh init`, a new key for every device (`add-device`), and a
-new pairing bundle for the ring app (`add-app` under a new name), imported on the app's Server screen (Status > Server).
+new pairing bundle for the ring app (`add-app` under a new name), imported on the app's Server screen (Ring > ⋯ > Server).
 
 **Ring data newer than the archive.** The phone deletes each batch as soon as the server has answered
 200 for it. So the batches the server stored after the archive was made are in neither the archive nor
