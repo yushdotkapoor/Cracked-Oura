@@ -338,17 +338,6 @@ struct Skeleton: View {
 
 // MARK: - Charts
 
-extension View {
-    /// The charts' look: a faint grid and small faint axis labels, no legend. A chart with its own axis labels uses
-    /// `ChartParts.axis(count:label:)` instead of this.
-    @MainActor
-    func chartStyle() -> some View {
-        chartXAxis { ChartParts.axis() }
-            .chartYAxis { ChartParts.axis() }
-            .chartLegend(.hidden)
-    }
-}
-
 /// The marks the charts share, as small builders so no Chart body grows past what the type checker manages.
 @MainActor
 enum ChartParts {

@@ -192,6 +192,8 @@ public enum StatusLines {
     /// none) and 403 `scope`. A 401 pauses with "unknown code"; so could three 411/413/415 rejections in a row
     /// carrying a code the app does not know (`uploadAction`, StateStore's rejection pause), which this screen
     /// then shows as a credentials problem. Neither our server nor nginx sends one.
+    /// Under the refused-credentials line: its "Try again", for a refusal the owner fixed on the server.
+    static let refusalFixedText = "If the refusal was a mistake on your server and you have fixed it there, try the uploads again."
     static let credentialCodes: Set<String> = ["no_credentials", "bad_token", "scope", "401", "unknown code"]
     /// After the absent-key latch's reason (critic-4): the stop alone comes back at the next connect.
     static let noKeyRecoveryText = " To put the key back: open Ring setup (the menu at the top right), type this ring's serial and tap Start, then type the key from your written copy; it must be the one your server holds. Nothing is sent to the ring. Then clear the stop here. Cleared without the key, sync stops again at the next connect."
@@ -232,11 +234,15 @@ public enum StatusLines {
                 : StatusLine(.warning, "Ring sync is paused: this phone holds 256 MiB of ring data that has not reached your server."))
         }
         if let pause = state.uploadPause {
-            // A3's 401 row and 403 `scope` (stopAuth): a retry fails the same way, only a new bundle helps (its import
-            // clears the pause, BundleImport's `clearUploadPause`), so the button opens Server.
-            lines.append(credentialCodes.contains(pause.reason)
-                ? StatusLine(.warning, "Your server refused this phone's credentials (\(pause.reason)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload)
-                : StatusLine(.warning, "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads, topic: .upload))
+            // A3's 401 row and 403 `scope` (stopAuth): usually only a new bundle helps (its import clears the pause,
+            // BundleImport's `clearUploadPause`), so the line opens Server; a second line keeps "Try again" for a refusal
+            // fixed on the server itself.
+            if credentialCodes.contains(pause.reason) {
+                lines.append(StatusLine(.warning, "Your server refused this phone's credentials (\(pause.reason)), so uploads are stopped. Reconnect to your server: on the server run `oura-access.sh add-app` with a new name and `sudo oura-access.sh install`, then import the new pairing bundle on the Server screen. Ring data is kept on this phone.", .openServer, topic: .upload))
+                lines.append(StatusLine(.warning, refusalFixedText, .tryAgainUploads, topic: .upload))
+            } else {
+                lines.append(StatusLine(.warning, "Uploads to your server are paused (\(pause.reason)). Ring data is kept on this phone.", .tryAgainUploads, topic: .upload))
+            }
         }
         if rejected > 0 { lines.append(StatusLine(.warning, "Rejected batches: \(rejected).", .retryRejected, topic: .upload)) }
         if extras.certificateProblem { lines.append(StatusLine(.warning, certificateProblemText, topic: .server)) }

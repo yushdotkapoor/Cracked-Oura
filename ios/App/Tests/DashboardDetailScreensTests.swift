@@ -286,6 +286,13 @@ final class DashboardDetailScreensTests: XCTestCase {
         XCTAssertTrue(face.numbers.contains { $0.id == "night.light_sleep" }, "their times stay as numbers")
     }
 
+    /// Deep and light without REM are not the night's stages either (M6): no rows, no shares.
+    func testNoStageRowsWithoutREM() throws {
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in rows.removeAll { $0["id"] as? String == "night.rem_sleep" } }))
+        XCTAssertEqual(face.stageRows, [], "no stage row and no share")
+        XCTAssertTrue(face.numbers.contains { $0.id == "night.deep_sleep" }, "their times stay as numbers")
+    }
+
     // MARK: Trends
 
     private static func week(_ name: String = "week_export_only") throws -> WeekPage {
