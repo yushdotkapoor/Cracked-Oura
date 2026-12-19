@@ -73,7 +73,7 @@ directory.
 | xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/dev/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
 | xcode-device-jtest (`--device`) | The same for the `OuraRing (J test)` scheme: the J build as it goes on the phone, with the bundle id plus `.jtest`, which it registers with your team. Installs nothing. |
-| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` once for each of 17 screens and saves a screenshot of each (below). About 4 minutes. |
+| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` once for each of 22 screens and saves a screenshot of each (below). About 5 minutes. |
 | xcode-sim-test (`--sim-test`) | `xcodebuild test` on an iPhone simulator: the app's whole test bundle inside the app, including `SimulatorSecurityTests` (the real Keychain, PKCS#12 import and pinned server trust). A few minutes. |
 
 **What the run never touches.** The SwiftPM tests run as you, on your real home folder, so the
@@ -113,7 +113,7 @@ They hold made-up values only. To look at them:
 
     open "ios/mac-results/$(git rev-parse --short=12 HEAD)"
 
-Each has the tabs **Today**, **Status** and **Ring** at the bottom. Say which picture differs from its row, and how.
+Each has the tabs **Today**, **Sleep**, **Trends**, **Status** and **Ring** at the bottom. Say which picture differs from its row, and how.
 
 | picture | must show |
 |---|---|
@@ -130,8 +130,11 @@ Each has the tabs **Today**, **Status** and **Ring** at the bottom. Say which pi
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
 | `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
 | `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
-| `sim-dark.png`, `sim-dark-tiles.png` | as `sim-launch.png` and `sim-tiles.png`, dark; every text and line is easy to see |
-| `sim-large.png`, `sim-large-tiles.png` | the same at the largest text size: no text is cut off or runs over another, and the tiles are in one column |
+| `sim-sleep.png` | the Sleep tab: "Sun, Aug 9, 2026" with both arrows active; the night's sleep score 74, "a little below your usual range (77–87)"; Total sleep 6h 35m and the night's other figures, its stages and its heart rate (the captured night, not Today's Dec 10) |
+| `sim-trends.png` | the Trends tab: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" with both arrows active; "A tough week for recovery." and its sentences; below, the metric list in six groups (Sleep, Readiness, Activity, Night, Body, Stress), Sleep score 91 first |
+| `sim-metric.png` | the metric screen pushed over Today, with a way back: "Sleep score" at the top, **30 days** chosen; 91, "a little above your usual range (79–88)"; a line of 30 days (Nov 1–30) over a grey band; best 97, worst 63, average 83; the seven contributors |
+| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see |
+| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size: no text is cut off or runs over another, and the tiles are in one column |
 
 ## 3. Walkthrough with the scripted fakes
 

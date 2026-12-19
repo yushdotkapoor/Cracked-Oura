@@ -110,6 +110,36 @@ final class ScriptedScreenTests: XCTestCase {
         }
     }
 
+    /// Sleep, Trends and the metric screen over the captured detail bodies. The test asks for what each view asks for.
+    func testTheDetailScreens() async throws {
+        try await play(.sleep) { shell in
+            XCTAssertEqual(shell.at.pane, .sleep)
+            let dashboard = shell.screens.today.dashboard
+            await dashboard.show([shell.at.night.path])
+            let night = try XCTUnwrap(dashboard.face(shell.at.night.path).night)
+            XCTAssertEqual(night.day.text, "2026-08-09")
+            let sleep = SleepFace(night)
+            XCTAssertEqual(sleep.title, "Sun, Aug 9, 2026")
+            XCTAssertTrue(sleep.previous != nil && sleep.next != nil, "both arrows")
+        }
+        try await play(.trends) { shell in
+            XCTAssertEqual(shell.at.pane, .trends)
+            let dashboard = shell.screens.today.dashboard, week = DashboardPath.week(end: shell.at.weekEnd)
+            await dashboard.show([week, .metrics])
+            let face = WeekFace(try XCTUnwrap(dashboard.face(week).week))
+            XCTAssertEqual(face.title, "Mon, Aug 3, 2026 – Sun, Aug 9, 2026")
+            XCTAssertTrue(face.previous != nil && face.next != nil, "both arrows")
+            XCTAssertEqual(try XCTUnwrap(dashboard.face(.metrics).metrics).groups.count, 6)
+        }
+        try await play(.metric) { shell in
+            XCTAssertEqual(shell.at.pane, .today)
+            XCTAssertEqual(shell.at.todayPath, [ScriptedScreen.metricRoute])
+            let dashboard = shell.screens.today.dashboard, path = MetricFace.path(ScriptedScreen.metricRoute, days: .thirty)
+            await dashboard.show([path])
+            XCTAssertEqual(try XCTUnwrap(dashboard.face(path).metric).label, "Sleep score")
+        }
+    }
+
     /// Popping Server leaves the host question open, and the pushed screen asks it again.
     func testTheHostQuestionSurvivesAPop() async throws {
         try await play(.hostAgain) { shell in
