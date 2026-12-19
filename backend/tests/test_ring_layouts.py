@@ -11,9 +11,12 @@
 #   :1159-1166  0x61 body 245f6810 -> 95 %, 4200 mV
 #   :1421-1430  synthetic 0x5d body 3c283e2d3a32 -> (60, 40), (62, 45), (58, 50)
 #   :1506-1515  synthetic 0x47 body 6f0c1d070c07 (accepted; low 5 bits of byte 0 = 15)
+#   :1488-1494  real 0x72 body b1004601f0001e003e000200 -> v0 0.6941, v1 1.2745
 #   :1246-1280  real Ring 5 bundle: 0x46 body cf0bb80bdd0c and 0x47 bodies 3daf114d15, 3ab8054f1002, 3cd0ec600b01
 # Expected values not asserted by open_oura itself (the other five of the seven 0x46 values, beats 2-7, the motion
-# seconds of the bundle's 0x47 bodies, the bundle's 0x46 values) were computed by hand from the layout in design F1.
+# seconds of the bundle's 0x47 bodies, the bundle's 0x46 values, 0x72 v2-v5) were computed by hand from the layout in
+# design F1 or events.rs. open_oura has no captured 0x60 body: every 0x60 test here is synthetic, built by hand from
+# the layout at events.rs:426-460, so it pins our reading of that layout, not the ring's.
 #
 # The open_oura test vectors are used under this licence:
 #
@@ -58,8 +61,10 @@ from backend.src.ring.layouts import (
     Beats,
     BedtimeWindow,
     HrvWindows,
+    IbiAmplitude,
     LayoutError,
     Motion,
+    SleepAcm,
     SleepTemperatures,
     Temperatures,
     TimeAnchor,
@@ -68,7 +73,9 @@ from backend.src.ring.layouts import (
     encode_beats,
     encode_bedtime,
     encode_hrv,
+    encode_ibi_amplitude,
     encode_motion,
+    encode_sleep_acm,
     encode_temperatures,
     encode_time_anchor,
 )
@@ -85,10 +92,12 @@ RESULT_TYPES = {
     0x47: Motion,
     0x76: BedtimeWindow,
     0x61: Battery,
+    0x72: SleepAcm,
+    0x60: IbiAmplitude,
 }
 TEMPERATURE_TAGS = [(0x46, Temperatures), (0x75, SleepTemperatures)]
 # Design F1, "Not decoded (stored raw)".
-NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x60, 0x69, 0x72, 0x7e, 0x7f, 0x8b, 0x50]
+NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x69, 0x6a, 0x6b, 0x7e, 0x7f, 0x8b, 0x50]
 
 
 @pytest.fixture(autouse=True)
@@ -113,11 +122,11 @@ def _raises_layout(tag: int, body: bytes) -> LayoutError:
 # Module contract
 
 
-def test_decoder_version_is_2():
-    assert DECODER_VERSION == 2  # 2: ring_activity_5min (own-scores 3.8)
+def test_decoder_version_is_3():
+    assert DECODER_VERSION == 3  # 2: ring_activity_5min (own-scores 3.8); 3: 0x72 and 0x60
 
 
-def test_decoded_tags_are_exactly_the_nine_of_f1():
+def test_decoded_tags_are_the_nine_of_f1_and_0x72_0x60():
     assert DECODED_TAGS == frozenset(RESULT_TYPES)
 
 
@@ -136,6 +145,8 @@ def test_layout_error_is_a_value_error():
         (Motion, {"motion_seconds": int}),
         (BedtimeWindow, {"start_ds": int, "end_ds": int}),
         (Battery, {"percent": int, "voltage_mv": int}),
+        (SleepAcm, {"values": tuple[float, ...]}),
+        (IbiAmplitude, {"beats": tuple[tuple[int, int], ...]}),
     ],
 )
 def test_result_dataclasses_have_the_design_fields_and_are_frozen(cls, hints):
@@ -202,6 +213,8 @@ def test_wrong_argument_types_raise_type_error():
         (0x80, H("de")),
         (0x47, H("deadbeef40")),
         (0x76, H("deadbeefdeadbeef")),
+        (0x72, H("deadbeefcafe")),
+        (0x60, H("deadbeefcafebabe")),
     ],
 )
 def test_layout_error_messages_carry_no_body_bytes(tag, body):
@@ -557,6 +570,13 @@ def _assert_well_formed(result) -> None:
         assert 0 <= result.motion_seconds <= 31
     elif isinstance(result, BedtimeWindow):
         assert 0 <= result.start_ds < result.end_ds <= 0xffffffff
+    elif isinstance(result, SleepAcm):
+        assert type(result.values) is tuple and len(result.values) == 6
+        assert all(type(v) is float and 0 <= v <= 256 for v in result.values[:3])
+        assert all(type(v) is float and 0 <= v <= 16 for v in result.values[3:])
+    elif isinstance(result, IbiAmplitude):
+        assert type(result.beats) is tuple and len(result.beats) == 6
+        assert all(0 <= ibi <= 2047 and 0 <= amp <= 127 << 16 for ibi, amp in result.beats)
     elif isinstance(result, Battery):
         assert 0 <= result.percent <= 255 and 0 <= result.voltage_mv <= 0xffff
     else:
@@ -607,6 +627,65 @@ def test_decode_record_is_deterministic():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# 0x72 sleep accelerometer statistics
+
+
+def test_0x72_open_oura_real_vector():
+    values = decode_record(0x72, H("b1004601f0001e003e000200")).values
+    assert round(values[0], 4) == 0.6941 and round(values[1], 4) == 1.2745  # open_oura asserts these two
+    assert values[2] == 240 / 255
+    assert values[3:] == (30 / 4095, 62 / 4095, 2 / 4095)
+
+
+@pytest.mark.parametrize("length", range(12))
+def test_0x72_shorter_than_12_is_rejected(length):
+    _raises_layout(0x72, bytes(length))
+
+
+def test_0x72_bytes_after_12_are_ignored():
+    body = H("b1004601f0001e003e000200")
+    assert decode_record(0x72, body + H("ffff")) == decode_record(0x72, body)
+
+
+def test_0x72_q12_high_nibble_is_the_whole_part():
+    # v3: lo 0xff, hi 0x3f -> (0xff | 0xf << 8)/4095 + 3 = 4.0; v4: lo 0, hi 0xa1 -> (1 << 8)/4095 + 10
+    body = bytes(6) + H("ff3f00a10000")
+    assert decode_record(0x72, body).values[3:] == (4.0, 256 / 4095 + 10, 0.0)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 0x60 IBI and amplitude (synthetic bodies only: no captured body exists)
+
+
+def test_0x60_synthetic_hand_built_body():
+    # ibi0 = 1000: b0 125, no low bits. ibi1 = 2047: b1 255, b7 bit 0, b12 bits 5-4. ibi4 = 6: b13 bits 7-6.
+    # amplitudes: b6 >> 1 = 3, b7 >> 1 = 1; shift nibble 1 -> shift 2.
+    body = bytes([125, 255, 0, 0, 0, 0, 6, 3, 0, 0, 0, 0, 0b00110000, 0b11000001])
+    beats = decode_record(0x60, body).beats
+    assert beats == ((1000, 12), (2047, 4), (0, 0), (0, 0), (6, 0), (0, 0))
+
+
+def test_0x60_synthetic_every_high_bit_pair_lands_on_its_own_beat():
+    for k in range(6):
+        ibi = [0] * 6
+        ibi[k] = 6
+        body = encode_ibi_amplitude([(i, 0) for i in ibi])
+        assert body[:12] == bytes(12)  # only byte 12 or 13 carries the pair
+        assert [b for b, _ in decode_record(0x60, body).beats] == ibi
+
+
+@pytest.mark.parametrize("nibble, shift", [(0, 1), (6, 7), (7, 0), (8, 9), (15, 16)])
+def test_0x60_synthetic_amplitude_shift(nibble, shift):
+    body = bytes(6) + bytes([0xfe] * 6) + bytes([0, nibble])
+    assert all(amp == 127 << shift for _, amp in decode_record(0x60, body).beats)
+
+
+@pytest.mark.parametrize("length", [0, 1, 12, 13, 15, 28])
+def test_0x60_length_other_than_14_is_rejected(length):
+    _raises_layout(0x60, bytes(length))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Encoders
 
 
@@ -619,12 +698,44 @@ def test_encoders_reproduce_the_published_bodies():
     assert encode_motion(26) == H("1a0000000000")
     assert encode_bedtime(6_371_188, 6_633_190) == H("74376100e6366500")
     assert encode_battery(95, 4200) == bytes([0x24, 95, 0x68, 0x10])
+    assert encode_sleep_acm([177 / 255, 1 + 70 / 255, 240 / 255, 30 / 4095, 62 / 4095, 2 / 4095]) == H(
+        "b1004601f0001e003e000200")
+
+
+def test_sleep_acm_round_trip():
+    rng = random.Random(72)
+    for _ in range(2000):
+        body = bytes(rng.randrange(256) for _ in range(6)) + bytes(
+            b for _ in range(3) for b in (rng.randrange(256), rng.randrange(256)))
+        values = decode_record(0x72, body).values
+        # A full fraction (255/255, 4095/4095) reads like the next whole number, so the body is not always unique.
+        assert decode_record(0x72, encode_sleep_acm(values)).values == values
+        if 255 not in body[0:6:2] and all(body[i] | (body[i + 1] & 0x0f) << 8 != 4095 for i in (6, 8, 10)):
+            assert encode_sleep_acm(values) == body
+    assert encode_sleep_acm([256.0] * 3 + [16.0] * 3) == H("ffff" * 3 + "ffff" * 3)
+
+
+def test_ibi_amplitude_synthetic_round_trip():
+    rng = random.Random(60)
+    for _ in range(2000):
+        nibble = rng.randrange(16)
+        shift = 0 if nibble == 7 else nibble + 1
+        beats = [(rng.randrange(2048), rng.randrange(128) << shift) for _ in range(6)]
+        body = encode_ibi_amplitude(beats, shift_nibble=nibble)
+        assert decode_record(0x60, body).beats == tuple(beats)
+        assert decode_record(0x60, bytes(body)) == decode_record(0x60, body)
+    # and every 14-byte body re-encodes to itself
+    for _ in range(2000):
+        body = rng.randbytes(14)
+        decoded = decode_record(0x60, body)
+        assert encode_ibi_amplitude(decoded.beats, shift_nibble=body[13] & 0x0f) == body
 
 
 def test_encoders_return_bytes():
     for body in (
         encode_time_anchor(1), encode_time_anchor(1, tag=0x85), encode_temperatures([1.0]), encode_hrv([(1, 2)]),
         encode_beats([(800, 1)]), encode_motion(3), encode_bedtime(1, 2), encode_battery(1, 2),
+        encode_sleep_acm([0.0] * 6), encode_ibi_amplitude([(800, 0)] * 6),
     ):
         assert type(body) is bytes
 
@@ -727,6 +838,16 @@ def test_battery_round_trip_and_the_printable_case():
         lambda: encode_bedtime(1, 1 << 32),
         lambda: encode_battery(256, 4200),
         lambda: encode_battery(95, 0x10000),
+        lambda: encode_sleep_acm([0.0] * 5),
+        lambda: encode_sleep_acm([256.01] + [0.0] * 5),
+        lambda: encode_sleep_acm([0.0] * 3 + [16.001, 0.0, 0.0]),
+        lambda: encode_sleep_acm([-0.1] + [0.0] * 5),
+        lambda: encode_sleep_acm([math.nan] + [0.0] * 5),
+        lambda: encode_ibi_amplitude([(800, 0)] * 5),
+        lambda: encode_ibi_amplitude([(2048, 0)] + [(800, 0)] * 5),
+        lambda: encode_ibi_amplitude([(800, 128)] + [(800, 0)] * 5),
+        lambda: encode_ibi_amplitude([(800, 3)] + [(800, 0)] * 5, shift_nibble=0),
+        lambda: encode_ibi_amplitude([(800, 0)] * 6, shift_nibble=16),
     ],
 )
 def test_encoders_refuse_values_that_do_not_fit_their_field(call):

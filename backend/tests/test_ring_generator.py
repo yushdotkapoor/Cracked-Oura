@@ -373,7 +373,12 @@ def test_every_body_decodes_except_the_one_malformed_0x46(options):
         try:
             decoded = decode_record(r.tag, r.body)
         except LayoutError:
+            if r.tag in (0x60, 0x72):  # an ignored tag's random body that does not fit the version-3 layout
+                assert r.tag in sr.IGNORED_TAGS
+                continue
             failures.append(r)
+            continue
+        if r.tag in (0x60, 0x72):
             continue
         if r.tag in DECODED:
             assert decoded is not None, hex(r.tag)  # every 0x61 is a battery record
