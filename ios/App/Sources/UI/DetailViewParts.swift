@@ -135,7 +135,10 @@ enum DetailAxes {
         AxisMarks(values: .automatic(desiredCount: count)) { value in
             AxisGridLine().foregroundStyle(Theme.Palette.grid)
             AxisValueLabel {
-                Text(verbatim: value.as(Int.self).map(label) ?? "").font(.caption2).foregroundStyle(Theme.Palette.textFaint)
+                // An Int-plotted tick may come back as a Double: either way it is a day.
+                Text(verbatim: (value.as(Int.self) ?? value.as(Double.self).map { Int($0.clamped.rounded()) }).map(label) ?? "")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.Palette.textFaint)
             }
         }
     }
