@@ -1,6 +1,6 @@
-// The app's entry point, its five tabs (Today, Sleep and Trends, in TodayView.swift, SleepView.swift and
-// TrendsView.swift, Status and Ring) and the Server screen Status
-// pushes, drawn from the platform-independent models (TodayScreen, AppNavigation, StatusModel, WizardModel,
+// The app's entry point, its four tabs (Today, Sleep and Trends, in TodayView.swift, SleepView.swift and
+// TrendsView.swift, and Ring: the status page, which pushes the Server screen and the pairing wizard),
+// drawn from the platform-independent models (TodayScreen, AppNavigation, StatusModel, WizardModel,
 // ServerModel; tested on Linux). The views hold no logic of their own: they draw the model's page and pass the
 // owner's taps back. Compiled only with Apple's SDK; not built on Linux.
 
@@ -93,38 +93,40 @@ private struct RootView: View {
                           go: { navigation.go($0) })
                     .navigationDestination(for: MetricRoute.self) { metric($0) }
             }
+            .tabBarTheme()
             .tabItem { Label("Today", systemImage: "sun.max") }
             .tag(AppNavigation.Pane.today)
             NavigationStack(path: $navigation.sleepPath) {
                 SleepView(dashboard: dashboard, choice: $navigation.night, go: { navigation.go($0) }, connect: { navigation.showServer() })
                     .navigationDestination(for: MetricRoute.self) { metric($0) }
             }
-            .tabItem { Label("Sleep", systemImage: "bed.double") }
+            .tabBarTheme()
+            .tabItem { Label("Sleep", systemImage: "moon") }
             .tag(AppNavigation.Pane.sleep)
             NavigationStack(path: $navigation.trendsPath) {
                 TrendsView(dashboard: dashboard, weekEnd: $navigation.weekEnd, go: { navigation.go($0) }, connect: { navigation.showServer() })
                     .navigationDestination(for: MetricRoute.self) { metric($0) }
             }
+            .tabBarTheme()
             .tabItem { Label("Trends", systemImage: "chart.line.uptrend.xyaxis") }
             .tag(AppNavigation.Pane.trends)
-            NavigationStack(path: $navigation.statusPath) {
-                StatusView(model: screens.status)
-                    .navigationTitle("Status")
+            NavigationStack(path: $navigation.ringPath) {
+                StatusView(model: screens.status, open: { navigation.ringPath = [$0] })
+                    .navigationTitle("Ring")
                     .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) { Button("Server") { navigation.showServer() } }
-                    }
-                    .modifier(SendSyncLog(sender: screens.syncLog))
-                    .navigationDestination(for: AppNavigation.StatusPage.self) { _ in
-                        ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
+                    .modifier(RingMenu(sender: screens.syncLog, open: { navigation.ringPath = [$0] }))
+                    .navigationDestination(for: AppNavigation.RingPage.self) { page in
+                        switch page {
+                        case .server: ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
+                        case .setup: WizardView(model: screens.wizard).navigationTitle("Ring setup").navigationBarTitleDisplayMode(.inline)
+                        }
                     }
             }
-            .tabItem { Label("Status", systemImage: "waveform.path.ecg") }
-            .tag(AppNavigation.Pane.status)
-            WizardView(model: screens.wizard)
-                .tabItem { Label("Ring", systemImage: "circle.circle") }
-                .tag(AppNavigation.Pane.ring)
+            .tabBarTheme()
+            .tabItem { Label("Ring", systemImage: "circle.circle") }
+            .tag(AppNavigation.Pane.ring)
         }
+        .tint(Theme.Palette.accent)
         .onOpenURL { url in
             navigation.showServer()
             screens.server.receive(url)
@@ -148,21 +150,37 @@ private struct RootView: View {
     }
 }
 
-/// The Status screen's "Send sync log", and the alert that says what came of it.
-private struct SendSyncLog: ViewModifier {
+extension View {
+    /// The tab bar in Theme's colours. A tab's own content sets it: on the TabView it does nothing.
+    @MainActor
+    func tabBarTheme() -> some View {
+        toolbarBackground(Theme.Palette.bg0, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
+    }
+}
+
+/// The Ring tab's one menu: Server, Ring setup and "Send sync log", with the alert that says what came of the send.
+private struct RingMenu: ViewModifier {
     let sender: SyncLogSender
+    let open: (AppNavigation.RingPage) -> Void
     @StateObject private var redraw: Redraw
 
-    init(sender: SyncLogSender) {
+    init(sender: SyncLogSender, open: @escaping (AppNavigation.RingPage) -> Void) {
         self.sender = sender
+        self.open = open
         _redraw = StateObject(wrappedValue: Redraw(sender.onChange))
     }
 
     func body(content: Content) -> some View {
         content
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Send sync log") { Task { await sender.send() } }.disabled(sender.isSending)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Server") { open(.server) }
+                        Button("Ring setup") { open(.setup) }
+                        Button("Send sync log") { Task { await sender.send() } }.disabled(sender.isSending)
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
                 }
             }
             .alert("Sync log", isPresented: Binding(get: { sender.said != nil }, set: { if !$0 { sender.dismiss() } }),
@@ -197,26 +215,44 @@ struct WizardView: View {
         TimelineView(.periodic(from: .now, by: 0.25)) { _ in
             let page = model.page
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                if page.kind == .waiting {
                     // `lines` is all the text the page shows (WizardStopTests check it holds the reason).
-                    ForEach(Array(page.lines.enumerated()), id: \.offset) { _, line in
-                        Text(line.text).font(line.strong ? .headline : .body)
-                    }
-                    entry(page)
-                    if page.showsProgress { ProgressView() }
-                    ForEach(page.buttons, id: \.action) { button in
-                        Button(button.title) {
-                            let text = typed
-                            typed = ""
-                            Task { await model.perform(button, text: text) }   // the button as drawn: it acts for this page only
+                    VStack(spacing: Theme.Space.m) {
+                        ProgressView()
+                        ForEach(Array(page.lines.enumerated()), id: \.offset) { _, line in
+                            Text(verbatim: line.text).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                                .multilineTextAlignment(.center)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
+                    .padding(Theme.Space.page)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    VStack(alignment: .leading, spacing: Theme.Space.m) {
+                        if let title = page.title {
+                            Text(verbatim: title).font(Theme.Typeface.title).foregroundStyle(Theme.Palette.text)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                        ForEach(Array(page.bodyLines.enumerated()), id: \.offset) { _, line in
+                            Text(verbatim: line).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        entry(page)
+                        if page.showsProgress { ProgressView().frame(maxWidth: .infinity) }
+                        ForEach(Array(page.buttons.enumerated()), id: \.element.action) { index, button in
+                            let tap = Button(button.title, role: button.isDestructive ? .destructive : nil) {
+                                let text = typed
+                                typed = ""
+                                Task { await model.perform(button, text: text) }   // the button as drawn: it acts for this page only
+                            }
+                            if index == 0 { tap.buttonStyle(.borderedProminent) } else { tap.buttonStyle(.bordered) }
+                        }
+                    }
+                    .padding(Theme.Space.page)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .detailPage()
         // Leaving the waiting page cancels the run (A23:27); on any other page this does nothing.
         .onDisappear { model.leave() }
     }
@@ -241,39 +277,65 @@ struct WizardView: View {
                 .textFieldStyle(.roundedBorder)
                 .privacySensitive()
         case .keyGroups(let groups):
-            Text(scenePhase == .active ? groups.joined(separator: " ") : "Hidden while the app is not in front.")
-                .font(.title3.monospaced())
-                .textSelection(.disabled)
-                .privacySensitive()
+            GlowCard {
+                Text(scenePhase == .active ? groups.joined(separator: " ") : "Hidden while the app is not in front.")
+                    .font(.title3.monospaced())
+                    .textSelection(.disabled)
+                    .privacySensitive()
+            }
         }
     }
 }
 
+/// The Ring tab's root: a card for the ring and one for the server, the warnings with their buttons, and the rest
+/// under a collapsed "Details" (StatusGroups).
 struct StatusView: View {
     let model: StatusModel
+    /// Pushes a page over this one: the Server screen (a line's "Open Server") or the wizard ("Set up ring").
+    let open: (AppNavigation.RingPage) -> Void
     @State private var tick = 0
+    @State private var details = false
     /// An action whose `confirmation` the owner is asked first.
     @State private var asking: StatusAction?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { _ in
-            List(Array(model.lines.enumerated()), id: \.offset) { _, line in
-                VStack(alignment: .leading, spacing: 8) {
-                    Label {
-                        Text(line.text)
-                    } icon: {
-                        if line.kind == .warning { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+            let groups = StatusGroups(model.lines)
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                    GlowCard(tone: Theme.Palette.accent) {
+                        Label { Text(verbatim: "Ring").font(Theme.Typeface.label) } icon: { Image(systemName: "circle.circle") }
+                            .foregroundStyle(Theme.Palette.text)
+                        rows(groups.ring)
+                        if groups.showsSetup {
+                            Text(verbatim: "No ring is paired with this phone.").foregroundStyle(Theme.Palette.textMuted)
+                            Button("Set up ring") { open(.setup) }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
-                    if let action = line.action {
-                        Button(action.title) {
-                            if action.confirmation != nil { asking = action; return }
-                            model.perform(action)
-                            tick += 1
+                    if !groups.server.isEmpty {
+                        GlowCard {
+                            Label { Text(verbatim: "Server").font(Theme.Typeface.label) } icon: { Image(systemName: "server.rack") }
+                                .foregroundStyle(Theme.Palette.text)
+                            rows(groups.server)
+                        }
+                    }
+                    if !groups.attention.isEmpty {
+                        SectionHeader("Needs attention")
+                        GlowCard(tone: Theme.Palette.warn) { rows(groups.attention) }
+                    }
+                    if !groups.details.isEmpty {
+                        DisclosureGroup(isExpanded: $details) {
+                            rows(groups.details).padding(.top, Theme.Space.s)
+                        } label: {
+                            SectionHeader("Details")
                         }
                     }
                 }
+                .padding(Theme.Space.page)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .id(tick)   // a tap or a refresh reads the lines again
             }
-            .id(tick)   // a tap or a refresh reads the lines again
             .confirmationDialog(asking?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
                                 titleVisibility: .visible, presenting: asking) { action in
                 Button(action.title) {
@@ -289,9 +351,37 @@ struct StatusView: View {
                 tick += 1
             }
         }
+        .detailPage()
         .task {
             await model.refresh()
             tick += 1
+        }
+    }
+
+    /// The lines, each with its button; a warning has the warning symbol.
+    private func rows(_ lines: [StatusLine]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                        if line.kind == .warning {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.Palette.warn).accessibilityHidden(true)
+                        }
+                        Text(verbatim: line.text).font(.subheadline)
+                            .foregroundStyle(line.kind == .warning ? Theme.Palette.text : Theme.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let action = line.action {
+                        Button(action.title) {
+                            if action == .openServer { return open(.server) }
+                            if action.confirmation != nil { asking = action; return }
+                            model.perform(action)
+                            tick += 1
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
     }
 }
@@ -327,6 +417,8 @@ struct ServerView: View {
                 Text("Open a pairing bundle (.ouraring) with this app: AirDrop it to the phone, or use \"Open in\" from Files.")
             }
         }
+        .scrollContentBackground(.hidden)
+        .detailPage()
     }
 }
 #endif

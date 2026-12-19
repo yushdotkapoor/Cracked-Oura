@@ -35,12 +35,12 @@ public enum DashboardLink: Hashable, Sendable {
 }
 
 public struct AppNavigation: Equatable, Sendable {
-    public enum Pane: Hashable, Sendable { case today, sleep, trends, status, ring }
-    /// What the Status tab pushes.
-    public enum StatusPage: Hashable, Sendable { case server }
+    public enum Pane: Hashable, Sendable { case today, sleep, trends, ring }
+    /// What the Ring tab pushes over its status page: the Server screen and the pairing wizard.
+    public enum RingPage: Hashable, Sendable { case server, setup }
 
     public var pane = Pane.today
-    public var statusPath: [StatusPage] = []
+    public var ringPath: [RingPage] = []
     /// The metric screens each dashboard tab has pushed.
     public var todayPath: [MetricRoute] = []
     public var sleepPath: [MetricRoute] = []
@@ -53,15 +53,14 @@ public struct AppNavigation: Equatable, Sendable {
 
     /// The Server screen: a bundle was opened, or Today says that this phone has no server.
     public mutating func showServer() {
-        pane = .status
-        statusPath = [.server]
+        pane = .ring
+        ringPath = [.server]
     }
 
-    /// The sync strip was tapped: the Status screen has the reason, the Ring screen pairs.
+    /// The sync strip was tapped: the Ring tab's status page has the reason; with no ring, its wizard pairs one.
     public mutating func follow(_ strip: SyncStrip.Kind) {
-        if strip == .pair { return pane = .ring }
-        pane = .status
-        statusPath = []
+        pane = .ring
+        ringPath = strip == .pair ? [.setup] : []
     }
 
     /// A metric opens over the dashboard tab it was tapped on; a night or a week opens its own tab at its root.
@@ -72,7 +71,7 @@ public struct AppNavigation: Equatable, Sendable {
             case .today: todayPath.append(route)
             case .sleep: sleepPath.append(route)
             case .trends: trendsPath.append(route)
-            case .status, .ring: break
+            case .ring: break
             }
         case .night(let day):
             (pane, night, sleepPath) = (.sleep, NightChoice(day: day), [])

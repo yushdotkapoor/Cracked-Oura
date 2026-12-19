@@ -130,10 +130,12 @@ private struct NightChartsCard: View {
     var body: some View {
         GlowCard {
             // Always one line, so the charts never move while a finger reads them.
-            Text(verbatim: selected.flatMap({ sleep.reading(at: $0) }) ?? sleep.span ?? " ")
+            let header = selected.flatMap({ sleep.reading(at: $0) }) ?? sleep.span
+            Text(verbatim: header ?? " ")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(selected == nil ? Theme.Palette.textMuted : Theme.Palette.text)
                 .lineLimit(1)
+                .accessibilityHidden(header == nil)   // the placeholder " " only holds the line
             if let lane = sleep.stages {
                 StageLaneChart(lane: lane, sleep: sleep, selected: $selected, axis: sleep.heartRate == nil && sleep.hrv == nil, labelWidth: labelWidth)
             }

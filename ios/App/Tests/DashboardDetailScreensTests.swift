@@ -352,9 +352,10 @@ final class DashboardDetailScreensTests: XCTestCase {
         at.go(.metric(route))
         at.go(.metric(route))
         XCTAssertEqual(at.trendsPath, [route, route])
-        at.pane = .status
+        at.pane = .ring
         at.go(.metric(route))
-        XCTAssertEqual([at.todayPath.count, at.sleepPath.count, at.trendsPath.count], [1, 1, 2], "never over Status or Ring")
+        XCTAssertEqual([at.todayPath.count, at.sleepPath.count, at.trendsPath.count], [1, 1, 2], "never over Ring")
+        XCTAssertEqual(at.ringPath, [])
         at.go(.night(Self.day))
         XCTAssertEqual(at.pane, .sleep)
         XCTAssertEqual(at.night, NightChoice(day: Self.day))

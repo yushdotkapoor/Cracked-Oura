@@ -85,6 +85,8 @@ targets:
       properties:
         CFBundleDisplayName: Ring Sync
         UILaunchScreen: {}
+        # v1 is dark only (Theme has no light colours): the launch screen and the system's sheets too.
+        UIUserInterfaceStyle: Dark
         # Xcode's SwiftUI template value: SwiftUI needs UISceneConfigurations, even empty (swift-build's InfoPlistProcessorTaskAction).
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
