@@ -5,11 +5,13 @@ with hand-counted values, and leaves the database file unchanged.
 """
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from test_ring_pipeline import env as pipeline_env  # noqa: F401 (a fixture)
 
 from backend.src.devtools import own_scores_count
 from backend.src.models import Base
+from backend.src.ring import layouts
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SECRET = b"SNH;PLANTED-SERIAL"  # a hand-made 0x43 body; must never show
@@ -98,7 +101,7 @@ def test_hand_counted_output_and_unchanged_file(planted):
     assert (done.returncode, done.stderr) == (0, "")
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
     assert sorted(os.listdir(planted)) == ["oura_database.db"]
-    presence, cadence, nights, jitter, places = _tables(done.stdout)
+    presence, cadence, nights, jitter, places = _tables(done.stdout)[:5]
     assert places == [("tag", "place", "records", "nights_with", "ring_nights")] + [
         (tag, place, "0", "0", "0") for tag in ("0x60", "0x72") for place in ("in a night", "outside", "undated")]
     assert presence == [
@@ -127,7 +130,7 @@ def test_hand_counted_output_and_unchanged_file(planted):
 
 
 def test_output_holds_only_counts_bins_tags_and_days(planted):
-    out = _run(planted).stdout
+    out = "\n\n".join(_run(planted).stdout.split("\n\n")[:5])  # statement 6 has its own test below
     assert "SNH" not in out and "PLANTED" not in out
     cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
                       r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights"
@@ -363,7 +366,7 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
 
     lines = own_scores_count.run(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
     at = lines.index("tag\tplace\trecords\tnights_with\tring_nights")
-    assert lines[at:] == [
+    assert lines[at:at + 8] == [
         "tag\tplace\trecords\tnights_with\tring_nights",
         "0x60\tin a night\t5\t2\t3",
         "0x60\toutside\t3\t2\t3",
@@ -373,5 +376,215 @@ def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # no
         "0x72\tundated\t0\t1\t3",
         "",
     ]
-    out = "\n".join(lines[at:])
+    out = "\n".join(lines[at:at + 8])
     assert "SNH" not in out and "PLANTED" not in out and "2025" not in out
+
+
+# --- Statement 6: the decoded 0x72 and 0x60 records (WP-B) ---
+
+HOUR = 3_600_000
+NIGHT_MS = 7 * HOUR // 2   # 3.5 h: long_sleep, 420 slots
+STILL, MOVING, OUTSIDE = 0.6, 2.0, 3.0   # v0 values that encode exactly (153/255, 2, 3)
+
+
+def _acm(v0: float) -> bytes:
+    return layouts.encode_sleep_acm([v0, 0.2, 0.2, 0.0, 0.0, 0.0])
+
+
+def _decoded_ring(overlap: int, extra: list = (), invert: bool = False) -> list:
+    """
+    Two long nights of 23:00-02:30 New York time through the real pipeline, and statement 6's tables.
+    Night 1: a 0x72 every 30 s (v0 MOVING on odd slots, else STILL), a 0x47 in the first `overlap` of those slots
+    (5 s on odd slots; on even slots if `invert`), a 0x60 every 6 s of six 1000-ms beats except one (250, 2047,
+    4 x 500), six 0x5d pairs at 62 bpm. Night 2: a 0x72 (STILL) in 336 of its 420 slots (80 %), ten 0x60 of
+    1500-ms beats, three 0x5d pairs. Outside: twenty 0x72 at OUTSIDE and a 13-byte 0x60.
+    """
+    origin = ms(2025, 12, 1)
+    ring = Ring(origin, tz="America/New_York")
+    first, second = ms(2025, 12, 3, 4), ms(2025, 12, 4, 4)
+    records = anchors_every(origin, ms(2025, 12, 3), ms(2025, 12, 4, 14), step_ms=HOUR)
+    records += [bedtime(origin, s + NIGHT_MS + 60_000, s, s + NIGHT_MS) for s in (first, second)]
+
+    def put(at, tag, body):
+        records.append(wrec(at - origin, tag, body))
+
+    for i in range(420):
+        t = first + i * 30_000
+        put(t + 1000, 0x72, _acm(MOVING if i % 2 else STILL))
+        if i < overlap:
+            put(t, 0x47, layouts.encode_motion(5 if bool(i % 2) != invert else 0))
+    for i in range(2100):
+        beats = [(250, 0), (2047, 0)] + [(500, 0)] * 4 if i == 0 else [(1000, 0)] * 6
+        put(first + i * 6000 + 500, 0x60, layouts.encode_ibi_amplitude(beats))
+    put(first + HOUR + 10_000, 0x5d, layouts.encode_hrv([(62, 30)] * 6))
+    for i in range(336):
+        put(second + i * 30_000 + 1000, 0x72, _acm(STILL))
+    for i in range(10):
+        put(second + i * 60_000 + 3000, 0x60, layouts.encode_ibi_amplitude([(1500, 0)] * 6))
+    put(second + HOUR + 10_000, 0x5d, layouts.encode_hrv([(45, 30)] * 3))
+    for i in range(20):
+        put(ms(2025, 12, 3, 15) + i * 30_000 + 1000, 0x72, _acm(OUTSIDE))
+    put(ms(2025, 12, 3, 16), 0x60, SECRET[:13])
+    for at, tag, body in extra:
+        put(at, tag, body)
+    ring.upload(records, received_ms=ms(2025, 12, 4, 15))
+    ring.run()
+    assert [s[2] for s in ring.sessions()] == [NIGHT_MS // 1000] * 2
+    lines = own_scores_count.run(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
+    at = lines.index("tag\tlength\trecords")
+    tables = [[tuple(line.split("\t")) for line in block.split("\n")]
+              for block in "\n".join(lines[at:]).strip("\n").split("\n\n")]
+    out = "\n".join(lines[at:])
+    assert "SNH" not in out and "PLANTED" not in out and "2025" not in out and "ring-" not in out
+    return tables
+
+
+NIGHTS = [("night", "slots", "coverage_0x47", "coverage_merged", "hr_0x60", "ibi_sum_ratio", "hr_diff_0x5d"),
+          ("1", "420", None, "1.000", "60.0", "1.000", "2.0"),
+          ("2", "420", "0.000", "0.800", "40.0", "0.007", "-")]
+
+
+def _nights(overlap: int) -> list:
+    return [NIGHTS[0], NIGHTS[1][:2] + (f"{overlap / 420:.3f}",) + NIGHTS[1][3:], NIGHTS[2]]
+
+
+def _stats(v0_in: tuple, v0_out: tuple, n_in: int, n_out: int) -> list:
+    rows = [("statistic", "place", "values", "p5", "p50", "p95")]
+    for k in range(6):
+        for place, n, v0 in (("in a night", n_in, v0_in), ("outside", n_out, v0_out)):
+            rest = "0.2000" if k < 3 else "0.0000"
+            rows.append((f"v{k}", place, str(n), *(v0 if k == 0 else (rest,) * 3)))
+    return rows
+
+
+def test_statement_6_with_200_or_more_shared_slots(pipeline_env):  # noqa: F811
+    lengths, stats, shared, kappa, nights, checks = _decoded_ring(overlap=420)
+    assert lengths == [("tag", "length", "records"), ("0x72", "12", str(420 + 336 + 20))]
+    # in a night: 546 STILL then 210 MOVING; p95 sits at index 718.
+    assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 20)
+    assert shared == [("pairs_0x47_and_0x72",), ("420",)]
+    # v0: thresholds p10-p70 are STILL, so (v0 > T) is exactly (motion > 0); p80/p90 are MOVING: nothing is above.
+    assert kappa[0] == ("statistic", "quantile", "threshold", "kappa")
+    assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "1.000" if p <= 70 else "0.000")
+                           for p in range(10, 100, 10)]
+    assert all(row[3] == "0.000" for row in kappa[10:]) and len(kappa) == 1 + 54
+    assert nights == _nights(420)
+    assert checks == [
+        ("check", "value", "result"),
+        ("0x72 decode errors = 0", "0", "PASS"),
+        ("0x72 accepted lengths = 1", "1", "PASS"),
+        ("0x72 best statistic p50 in a night < outside", "v0", "PASS"),
+        ("0x72 best kappa >= 0.4", "1.000", "PASS"),
+        ("0x72 merged coverage >= 80% on >= 8/9 of nights", "2/2", "PASS"),
+        ("0x60 decode errors", "1", "-"),
+        ("0x60 ibi in 300-2000 ms >= 85%", "1.000", "PASS"),
+        ("0x60 night median hr in 35-80", "2/2", "PASS"),
+        ("0x60 hr > 100 share <= 15%", "0.000", "PASS"),
+        ("0x60 ibi sum / window in 0.6-1.1", "1/2", "FAIL"),
+        ("0x60 vs 0x5d median hr within 5 bpm on >= 80% of nights", "1/1", "PASS"),
+    ]
+
+
+def test_statement_6_prints_a_negative_kappa(pipeline_env):  # noqa: F811
+    # 0x47 moves exactly where 0x72 is still: v0 at p10-p70 disagrees on every pair.
+    kappa, checks = (t for i, t in enumerate(_decoded_ring(overlap=420, invert=True)) if i in (3, 5))
+    assert kappa[1:10] == [("v0", f"p{p}", "0.6000" if p <= 70 else "2.0000", "-1.000" if p <= 70 else "0.000")
+                           for p in range(10, 100, 10)]
+    assert checks[4] == ("0x72 best kappa >= 0.4", "0.000", "FAIL")
+
+
+def test_statement_6_under_200_shared_slots_reads_the_oura_moving_share(pipeline_env):  # noqa: F811
+    from backend.src.ring import db as ring_db
+
+    extra = [(ms(2025, 12, 3, 17), 0x72, _acm(OUTSIDE) + b"\x00\x00"),   # a second accepted length
+             (ms(2025, 12, 3, 17, 1), 0x72, _acm(OUTSIDE)[:11])]           # a decode error
+    # One Oura night whose movement_30_sec is moving in 1 of 4 slots: moving_share 0.25.
+    conn = sqlite3.connect(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
+    conn.execute("INSERT INTO sleep_session (id, day, type, bedtime_start, bedtime_end, time_in_bed, "
+                 "movement_30_sec) VALUES ('oura-a', '2025-11-20', 'long_sleep', ?, ?, 3600, ?)",
+                 (ring_db.sql_datetime(datetime(2025, 11, 19, 23)), ring_db.sql_datetime(datetime(2025, 11, 20)),
+                  json.dumps({"timestamp": "2025-11-19T23:00:00", "interval": 30, "items": [1, 1, 1, 2] * 30})))
+    conn.commit()
+    conn.close()
+    lengths, stats, shared, option_b, nights, checks = _decoded_ring(overlap=100, extra=extra)
+    assert lengths == [("tag", "length", "records"), ("0x72", "11", "1"), ("0x72", "12", str(420 + 336 + 20)),
+                       ("0x72", "14", "1")]
+    assert stats == _stats(("0.6000", "0.6000", "2.0000"), ("3.0000",) * 3, 756, 21)
+    assert shared == [("pairs_0x47_and_0x72",), ("100",)]
+    # The in-night p75 of each statistic: index 566.25 of 546 STILL then 210 MOVING is MOVING.
+    assert option_b == [("statistic", "oura_moving_share", "threshold"), ("v0", "0.250", "2.0000"),
+                        ("v1", "0.250", "0.2000"), ("v2", "0.250", "0.2000"), ("v3", "0.250", "0.0000"),
+                        ("v4", "0.250", "0.0000"), ("v5", "0.250", "0.0000")]
+    assert nights == _nights(100)
+    assert checks[1:6] == [
+        ("0x72 decode errors = 0", "1", "FAIL"),
+        ("0x72 accepted lengths = 1", "2", "FAIL"),
+        ("0x72 best statistic p50 in a night < outside", "v0", "PASS"),   # the largest drop: no kappa
+        ("0x72 best kappa >= 0.4", "-", "n/a"),
+        ("0x72 merged coverage >= 80% on >= 8/9 of nights", "2/2", "PASS"),
+    ]
+
+
+def test_statement_6_without_oura_nights_or_records_prints_dashes(planted):
+    lines = own_scores_count.run(planted / "oura_database.db")
+    at = lines.index("statistic\toura_moving_share\tthreshold")
+    assert lines[at + 1] == "v0\t-\t-"
+    assert "0x72 merged coverage >= 80% on >= 8/9 of nights\t0/0\tFAIL" in lines
+    assert "0x60 vs 0x5d median hr within 5 bpm on >= 80% of nights\t0/0\tn/a" in lines
+
+
+def test_statement_6_cells_outside_the_allow_list_raise(planted, monkeypatch):
+    monkeypatch.setattr(own_scores_count, "decoded_tables", lambda conn: [[("check",), ("2025-12-06 23:00",)]])
+    with pytest.raises(ValueError) as caught:
+        own_scores_count.run(planted / "oura_database.db")
+    assert str(caught.value) == ""
+
+
+@pytest.mark.parametrize("cell", ["deadbeef", "0a1b2c3d", "b1004601f0001e003e000200", "snh", "ring_abc",
+                                  "2025-12-06", "0x47", "v6", "p95x", "1.2.3", "-1"])
+def test_statement_6_allow_list_refuses_hex_serials_and_dates(cell):
+    assert not own_scores_count._cell6_ok(cell)
+
+
+def test_statement_6_allow_list_takes_its_labels_and_numbers():
+    for cell in ("v0", "p10", "p90", "in a night", "0x72", "PASS", "n/a", "-", "12", "0.6941", "8/9",
+                 "-0.500", "-0.000", *own_scores_count.CHECK_LABELS):
+        assert own_scores_count._cell6_ok(cell), cell
+
+
+def _m(ring, at, seconds=0):
+    return (ring, at, None, layouts.Motion(seconds))
+
+
+def _a(ring, at, v0=0.0):
+    return (ring, at, None, layouts.SleepAcm((v0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+
+
+def test_pairs_ignore_the_30_s_grid_phase():
+    # Jitter of +-100 ms around each slot edge, opposite for the two tags: a shared 30-s grid pairs none of them.
+    motions = [_m(1, 30_000 * i + (-100 if i % 2 else 100), i % 2 * 5) for i in range(1, 301)]
+    acms = [_a(1, 30_000 * i + (100 if i % 2 else -100), float(i % 2)) for i in range(1, 301)]
+    grid = {(r, t // 30_000) for r, t, _, _ in motions} & {(r, t // 30_000) for r, t, _, _ in acms}
+    assert len(grid) == 0
+    pairs = own_scores_count._pairs(motions, acms)
+    assert len(pairs) == 300 and all((values[0] > 0.5) == (motion > 0) for values, motion in pairs)
+
+
+def test_pairs_take_the_nearest_unused_0x47_within_15_s_of_the_same_ring():
+    pairs = own_scores_count._pairs([_m(1, 100_000, 1), _m(1, 110_000, 2), _m(2, 200_000, 3), _m(1, 300_000, 4)],
+                                    [_a(1, 104_000), _a(1, 103_000),     # both nearest 100 000: one takes 110 000
+                                     _a(1, 125_000),                    # 110 000 is used: no other within 15 s
+                                     _a(1, 200_000),                    # ring 2's 0x47 does not pair
+                                     _a(1, 315_000), _a(1, 285_001)])   # 285 001 (earlier) takes 300 000
+    assert [motion for _, motion in pairs] == [1, 2, 4]
+    assert len(own_scores_count._pairs([_m(1, 300_000, 4)], [_a(1, 315_000)])) == 1   # 15 s is in
+    assert own_scores_count._pairs([_m(1, 300_000, 4)], [_a(1, 315_001)]) == []
+
+
+def test_kappa_and_quantile():
+    assert own_scores_count._kappa([(True, True), (False, False)] * 5) == 1.0
+    assert own_scores_count._kappa([(True, False), (False, True)] * 5) == -1.0
+    assert own_scores_count._kappa([(True, True)] * 4) is None
+    assert own_scores_count._quantile([], 0.5) is None
+    assert own_scores_count._quantile([4, 1, 3, 2], 0.5) == 2.5
+    assert own_scores_count._quantile([1, 2, 3], 1.0) == 3

@@ -21,6 +21,18 @@ tag's layout. It raises nothing else for any `bytes` body.
 - 0x61 -> Battery only when body[0] == 0x24, len >= 4 and some byte is neither 0x00 nor in 0x20-0x7e:
   percent = body[1], voltage_mv = u16 LE at [2:4]. Otherwise None, never an error.
 
+Two more layouts are read only by their own functions, not by decode_record (to which 0x72 and 0x60 are stored-raw
+tags, so the pipeline neither loads nor counts them): `decode_sleep_acm` and `decode_ibi_amplitude`, for the
+owner's counts-only check (devtools/own_scores_count.py). Both raise LayoutError for a body that does not fit.
+
+- 0x72 -> SleepAcm: six statistics, len >= 12 (bytes past 12 are ignored). v0-v2 = body[2k+1] + body[2k]/255;
+  v3-v5 = (lo | (hi & 0x0f) << 8)/4095 + (hi >> 4) with (lo, hi) = body[6+2j], body[7+2j]. Units and axes unknown
+  (open_oura: "accelerometer MAD statistics" during sleep).
+- 0x60 -> IbiAmplitude: len == 14, six (ibi_ms, amplitude) beats. ibi_k (11 bits) = (body[6+k] & 1) |
+  body[k] << 3 | two bits from body[12] (k 0-3, bits 7-6, 5-4, 3-2, 1-0) or body[13] (k 4-5, bits 7-6, 5-4) at
+  bits 2-1. amplitude_k = (body[6+k] >> 1) << shift, shift = (body[13] & 0x0f) + 1, or 0 when that nibble is 7.
+  No captured body pins this layout; open_oura reports 7-13 % of night beats above 100 bpm with it.
+
 The layout facts were checked against open_oura (MIT) at e57c43c, crates/oura-protocol/src/events.rs.
 
 The encoders (`encode_*`) are the inverse of each row, for tests and the synthetic generator. They
@@ -47,8 +59,12 @@ __all__ = [
     "Motion",
     "BedtimeWindow",
     "Battery",
+    "SleepAcm",
+    "IbiAmplitude",
     "Decoded",
     "decode_record",
+    "decode_sleep_acm",
+    "decode_ibi_amplitude",
     "encode_time_anchor",
     "encode_temperatures",
     "encode_hrv",
@@ -56,6 +72,8 @@ __all__ = [
     "encode_motion",
     "encode_bedtime",
     "encode_battery",
+    "encode_sleep_acm",
+    "encode_ibi_amplitude",
 ]
 
 # Any change to this file that can change decoded output bumps this (design F1, "Versioning").
@@ -70,6 +88,8 @@ TAG_BEATS = 0x80
 TAG_MOTION = 0x47
 TAG_BEDTIME = 0x76
 TAG_DEBUG_DATA = 0x61
+TAG_SLEEP_ACM = 0x72
+TAG_IBI_AMPLITUDE = 0x60
 
 TIME_SYNC_MIN_LEN = 4
 TIME_SYNC_TZ_OFFSET = 8
@@ -95,6 +115,16 @@ MOTION_FLAG_OFFSETS = (4, 5)
 MOTION_ENCODED_LEN = 6
 
 BEDTIME_MIN_LEN = 8
+
+SLEEP_ACM_MIN_LEN = 12
+_Q12_SCALE = 4095
+_FP_SCALE = 255
+
+IBI_AMPLITUDE_LEN = 14
+IBI_AMPLITUDE_BEATS = 6
+IBI_AMPLITUDE_NO_SHIFT = 7  # this shift nibble means amplitude is not shifted
+# (byte, right shift) holding bits 2-1 of ibi_k, k = 0..5
+_IBI_HIGH_BITS = ((12, 5), (12, 3), (12, 1), (12, -1), (13, 5), (13, 3))
 
 BATTERY_SUBTYPE = 0x24
 BATTERY_MIN_LEN = 4
@@ -169,6 +199,20 @@ class Battery:
 
     percent: int
     voltage_mv: int
+
+
+@dataclass(frozen=True)
+class SleepAcm:
+    """0x72: six accelerometer statistics written every 30 s in sleep, in body order. Units unknown."""
+
+    values: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class IbiAmplitude:
+    """0x60: six (ibi_ms, amplitude) beats, in body order. ibi_ms is 0-2047, read as absolute."""
+
+    beats: tuple[tuple[int, int], ...]
 
 
 Decoded = Union[TimeAnchor, Temperatures, SleepTemperatures, HrvWindows, Beats, Motion, BedtimeWindow, Battery]
@@ -265,6 +309,33 @@ def _decode_debug_data(body: bytes) -> Optional[Battery]:
         return None  # a text record that happens to start with "$"
     # shortcut: no value range defined (design v3:754); revisit with M13 device data
     return Battery(percent=body[1], voltage_mv=_u16(body, 2))
+
+
+def decode_sleep_acm(body: bytes) -> SleepAcm:
+    """A 0x72 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    body = bytes(body)
+    _need(TAG_SLEEP_ACM, body, SLEEP_ACM_MIN_LEN)
+    fixed = [body[2 * k + 1] + body[2 * k] / _FP_SCALE for k in range(3)]
+    q12 = [(lo | (hi & 0x0f) << 8) / _Q12_SCALE + (hi >> 4) for lo, hi in (body[6:8], body[8:10], body[10:12])]
+    return SleepAcm(values=tuple(fixed + q12))
+
+
+def _shifted(byte: int, shift: int) -> int:
+    return byte >> shift if shift >= 0 else byte << -shift
+
+
+def decode_ibi_amplitude(body: bytes) -> IbiAmplitude:
+    """A 0x60 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    body = bytes(body)
+    if len(body) != IBI_AMPLITUDE_LEN:
+        raise LayoutError(f"tag 0x{TAG_IBI_AMPLITUDE:02x}: length {len(body)}, expected {IBI_AMPLITUDE_LEN}")
+    nibble = body[13] & 0x0f
+    shift = 0 if nibble == IBI_AMPLITUDE_NO_SHIFT else nibble + 1
+    beats = []
+    for k, (at, right) in enumerate(_IBI_HIGH_BITS):
+        ibi = (body[6 + k] & 1) | body[k] << 3 | (_shifted(body[at], right) & 6)
+        beats.append((ibi, (body[6 + k] >> 1) << shift))
+    return IbiAmplitude(beats=tuple(beats))
 
 
 _DECODERS: dict[int, Callable[[bytes], Optional[Decoded]]] = {
@@ -400,3 +471,46 @@ def encode_battery(percent: int, voltage_mv: int) -> bytes:
     _check_int("percent", percent, 0, _U8_MAX)
     _check_int("voltage_mv", voltage_mv, 0, _U16_MAX)
     return bytes([BATTERY_SUBTYPE, percent]) + voltage_mv.to_bytes(2, "little")
+
+
+def encode_sleep_acm(values: Iterable[float]) -> bytes:
+    """
+    The 12-byte body of a 0x72 record from six non-negative values: v0-v2 as int byte + frac/255 (int 0-255),
+    v3-v5 as nibble + 12-bit/4095 (nibble 0-15). Each fraction rounds to its nearest step.
+    """
+    values = list(values)
+    if len(values) != 6:
+        raise ValueError("a 0x72 body holds six values")
+    out = bytearray()
+    for k, v in enumerate(values):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise ValueError(f"value {k} must be a finite number >= 0")
+        scale = _FP_SCALE if k < 3 else _Q12_SCALE
+        whole = min(int(v), _U8_MAX if k < 3 else 0x0f)  # the top whole part takes a full fraction: 255 + 255/255
+        frac = round((v - whole) * scale)
+        if frac > scale:
+            raise ValueError(f"value {k} is above the field's range")
+        out += bytes([frac, whole]) if k < 3 else bytes([frac & 0xff, whole << 4 | frac >> 8])
+    return bytes(out)
+
+
+def encode_ibi_amplitude(beats: Iterable[tuple[int, int]], shift_nibble: int = IBI_AMPLITUDE_NO_SHIFT) -> bytes:
+    """
+    The 14-byte body of a 0x60 record from six (ibi_ms 0-2047, amplitude) beats. amplitude must be a 7-bit value
+    shifted left by the shift shift_nibble (0-15) gives: (shift_nibble + 1), or 0 when shift_nibble is 7.
+    """
+    beats = list(beats)
+    if len(beats) != IBI_AMPLITUDE_BEATS:
+        raise ValueError("a 0x60 body holds six beats")
+    _check_int("shift_nibble", shift_nibble, 0, 0x0f)
+    shift = 0 if shift_nibble == IBI_AMPLITUDE_NO_SHIFT else shift_nibble + 1
+    out = bytearray(IBI_AMPLITUDE_LEN)
+    out[13] = shift_nibble
+    for k, ((ibi, amplitude), (at, right)) in enumerate(zip(beats, _IBI_HIGH_BITS)):
+        _check_int("ibi_ms", ibi, 0, BEAT_IBI_MAX)
+        if amplitude < 0 or amplitude & ((1 << shift) - 1) or amplitude >> shift > 0x7f:
+            raise ValueError(f"amplitude {k} does not fit 7 bits shifted by {shift}")
+        out[k] = ibi >> 3
+        out[6 + k] = (amplitude >> shift) << 1 | (ibi & 1)
+        out[at] |= _shifted(ibi & 6, -right)
+    return bytes(out)
