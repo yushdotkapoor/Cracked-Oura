@@ -1,5 +1,6 @@
 """
-WP-OS0: runs own_scores_count.sql on the owner's database, read-only, and prints its three tables.
+WP-OS0: runs own_scores_count.sql on the owner's database, read-only, and prints its four tables
+(the fourth: 0x47 intervals counted by their distance from 30 s).
 
     backend/venv/bin/python -m backend.src.devtools.own_scores_count
 
@@ -26,6 +27,7 @@ _ALLOWED = {
     "status": re.compile(r"decoded|decoded \(0x24 only\)|stored only"),
     "upload_day": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
     "interval_s": re.compile(r"<=0|>600|other|0|[1-9]0|[1-5][0-9]0|600"),
+    "jitter_ms": re.compile(r"0|1-10|11-100|101-300|301-1000|1001-5000"),
     "records": _COUNT, "pairs": _COUNT, "ring_nights": _COUNT, "null_tst_nights": _COUNT,
 }
 

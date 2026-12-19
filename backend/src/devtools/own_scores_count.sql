@@ -1,6 +1,7 @@
 -- WP-OS0: record counts and cadence for the own-scores design. SELECT only; reads tag, ring_ms, ring_id,
 -- batch_pk, seq, the batch's receive time and three sleep_session columns, never a record body.
--- It prints counts, tags, upload days and 10-s interval bins: no value, no record time, no interval over 600 s.
+-- Four statements. They print counts, tags, upload days, 10-s interval bins and 0x47 jitter bins: no value,
+-- no record time, no interval over 600 s.
 -- Run it with own_scores_count.py, or
 -- `sqlite3 -readonly -header -separator "$(printf '\t')" <database> < this file` (SQLite >= 3.25).
 
@@ -51,3 +52,29 @@ ORDER BY tag, pairs DESC, interval_s;
 SELECT COUNT(*) AS ring_nights, COALESCE(SUM(total_sleep_duration IS NULL), 0) AS null_tst_nights
 FROM sleep_session
 WHERE sleep_algorithm_version = 'ring-motion-1' AND type = 'long_sleep';
+
+-- Statement 4: 0x47 per-record timing jitter. Pairs as in statement 2 whose interval is 25000..35000 ms,
+-- counted by |interval - 30000 ms|. Every bin prints, zero counts too.
+WITH pairs AS (
+  SELECT ring_ms - LAG(ring_ms) OVER (PARTITION BY ring_id ORDER BY batch_pk, seq) AS d
+  FROM ring_record
+  WHERE tag = 0x47
+),
+binned AS (
+  SELECT CASE WHEN ABS(d - 30000) = 0 THEN '0'
+              WHEN ABS(d - 30000) <= 10 THEN '1-10'
+              WHEN ABS(d - 30000) <= 100 THEN '11-100'
+              WHEN ABS(d - 30000) <= 300 THEN '101-300'
+              WHEN ABS(d - 30000) <= 1000 THEN '301-1000'
+              ELSE '1001-5000' END AS jitter_ms
+  FROM pairs
+  WHERE d BETWEEN 25000 AND 35000
+),
+bins(position, jitter_ms) AS (
+  VALUES (1, '0'), (2, '1-10'), (3, '11-100'), (4, '101-300'), (5, '301-1000'), (6, '1001-5000')
+)
+SELECT '0x47' AS tag, bins.jitter_ms AS jitter_ms, COUNT(binned.jitter_ms) AS pairs
+FROM bins
+LEFT JOIN binned ON binned.jitter_ms = bins.jitter_ms
+GROUP BY bins.position, bins.jitter_ms
+ORDER BY bins.position;
