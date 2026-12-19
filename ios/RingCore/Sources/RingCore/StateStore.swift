@@ -175,13 +175,15 @@ public final class StateStore: @unchecked Sendable {
     /// backwards (m-D8), and counts as come. No answer sets more: back-off and showBug (507 included) end at
     /// 6 hours, a Retry-After is clamped to 1 hour (testEveryWaitAnAnswerSetsIsWithinTheBound).
     public func uploadable(nowMs: UInt64) throws -> [OutboxEntry] {
-        try lock.withLock {
-            let state = try load()
-            guard state.uploadPause == nil else { return [] }
-            return state.outbox.filter { entry in
-                if let ring = state.rings[entry.serial], ring.registrationPending { return false }
-                return entry.nextTryMs <= nowMs || entry.nextTryMs - nowMs > Self.uploadBackoffLastMs
-            }
+        try lock.withLock { Self.uploadable(try load(), nowMs: nowMs) }
+    }
+
+    /// `uploadable(nowMs:)` of a state already read (the Today strip's count).
+    public static func uploadable(_ state: AppState, nowMs: UInt64) -> [OutboxEntry] {
+        guard state.uploadPause == nil else { return [] }
+        return state.outbox.filter { entry in
+            if let ring = state.rings[entry.serial], ring.registrationPending { return false }
+            return entry.nextTryMs <= nowMs || entry.nextTryMs - nowMs > uploadBackoffLastMs
         }
     }
 
