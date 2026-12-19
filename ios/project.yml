@@ -85,7 +85,7 @@ targets:
       # Written by XcodeGen at generate time.
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Ring Sync
+        CFBundleDisplayName: Cracked Oura
         UILaunchScreen: {}
         # v1 is dark only (Theme has no light colours): the launch screen and the system's sheets too.
         UIUserInterfaceStyle: Dark
@@ -110,14 +110,14 @@ targets:
           - org.crackedoura.ring.refresh
         LSSupportsOpeningDocumentsInPlace: false
         CFBundleDocumentTypes:
-          - CFBundleTypeName: Ring Sync pairing bundle
+          - CFBundleTypeName: Cracked Oura pairing bundle
             CFBundleTypeRole: Viewer
             LSHandlerRank: Owner
             LSItemContentTypes:
               - org.crackedoura.ring-bundle
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: org.crackedoura.ring-bundle
-            UTTypeDescription: Ring Sync pairing bundle
+            UTTypeDescription: Cracked Oura pairing bundle
             UTTypeConformsTo:
               - public.data
             UTTypeTagSpecification:

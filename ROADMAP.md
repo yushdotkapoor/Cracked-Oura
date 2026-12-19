@@ -21,7 +21,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - ✅ **Self-hosted server:** a systemd user service, `deploy/update.sh` with automatic rollback, encrypted backups
   pulled to a Mac, `deploy/doctor.sh`. See [docs/setup.md](docs/setup.md).
 - ✅ **Remote access:** nginx with client certificates (`deploy/remote-access/oura-access.sh`).
-- ✅ **Ring over Bluetooth:** the Ring Sync app holds the ring's key, uploads raw records, and the server decodes
+- ✅ **Ring over Bluetooth:** the Cracked Oura app holds the ring's key, uploads raw records, and the server decodes
   them.
 - ✅ **iPhone app views:** Today, Sleep, Trends and metric detail, built on the server.
 - ✅ **Oura export import:** `cli import <zip>` brings in an export you requested from Oura yourself.
