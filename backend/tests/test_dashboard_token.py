@@ -375,7 +375,7 @@ def test_an_invalid_cod1_bearer_gets_bad_token_and_never_falls_through(env, app)
     session = TestClient(app)
     assert session.post("/api/auth/login", json={"password": PASSWORD}).status_code == 200
     for bad in (dash_token, "cod1_garbage", "cod1_abcd1234_" + "A" * 43):
-        for path in (FACADE, "/api/day/latest", "/api/ring/v1/status", "/api/app/v1/other"):
+        for path in (FACADE, "/api/ingest/retry", "/api/ring/v1/status", "/api/app/v1/other"):
             # A session cookie beside it does not rescue the request.
             _assert_ring_error(session.get(path, headers=_headers(bad)), 401, "bad_token", bad)
 
@@ -396,8 +396,7 @@ def test_a_dashboard_token_may_only_get(env, anon, method):
     "/api/app/v1/week/", "/api/app/v1/weeks", "/api/app/v1/metrics/", "/api/app/v1/metricsx",
     "/api/app/v2/night/latest", "/api/app/v1/nights/latest",
     "/api/ring/v1/status", "/api/ring/v1/batches", "/api/ring/v1/rings/ABC123", "/api/auth/status", "/api/health",
-    "/api/advisor/status", "/api/automation/status", "/api/settings", "/api/day/latest", "/api/days",
-    "/api/query", "/api/schema", "/api/insights/baselines", "/api/nights/latest", "/api/metrics", "/docs",
+    "/api/ingest/retry", "/api/ingest/zip", "/api/auth/login", "/api/auth/logout", "/docs",
 ])
 def test_a_dashboard_token_elsewhere_gets_scope(env, anon, path):
     _, _, _, dash_token = _phone(env)
@@ -427,7 +426,7 @@ def test_every_route_but_the_facade_refuses_a_dashboard_token(env, app, anon):
     headers = _headers(dash_token)
     paths = {re.sub(r"\{[^}]+\}", "x", re.sub(r"\{[^}:]+:path\}", "x/y", path))
              for _, path in _flatten_routes(app.routes) if path == "/api" or path.startswith("/api/")}
-    assert len(paths) > 40 and {"/api/ring/v1/batches", "/api/advisor/chat", "/api/query"} <= paths
+    assert len(paths) > 30 and {"/api/ring/v1/batches", "/api/ingest/retry", "/api/auth/status"} <= paths
     allowed = []
     for path in sorted(paths):
         for method in ALL_METHODS:
@@ -481,7 +480,7 @@ def test_a_ring_token_on_the_facade_gets_scope_and_is_unchanged_elsewhere(env, a
     for method in ALL_METHODS:
         _assert_ring_error(anon.request(method, FACADE, headers=_headers(ring_token)), 403, "scope", ring_token)
     assert anon.get("/api/ring/v1/status", headers=_headers(ring_token)).json()["method"] == "device"
-    _assert_ring_error(anon.get("/api/day/latest", headers=_headers(ring_token)), 403, "scope")
+    _assert_ring_error(anon.get("/api/ingest/retry", headers=_headers(ring_token)), 403, "scope")
     _assert_ring_error(anon.get("/api/ring/v1/status", headers=_headers(ring_token, OTHER_CERT)), 401, "bad_token")
 
 

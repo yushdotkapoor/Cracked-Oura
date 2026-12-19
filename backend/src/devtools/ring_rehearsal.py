@@ -69,15 +69,17 @@ API_TOKEN_ENV = "CRACKED_OURA_API_TOKEN"
 MARKER_NAME = "instance_role"   # ring/role.py MARKER_NAME
 BATCH_MEDIA_TYPE = "application/vnd.cracked-oura.ring-batch"
 RING_API = "/api/ring/v1"
+APP_API = "/api/app/v1"   # the phone's screens (api/app_routes.py)
 # F3: the Today tiles a ring-only day fills, and those it leaves empty (temperature: see _check_tiles).
 FILLED_TILES = ("night.average_hrv", "night.lowest_heart_rate", "night.total_sleep", "night.efficiency",
                 "night.latency")
 EMPTY_TILES = ("night.deep_sleep", "night.rem_sleep", "night.average_breath", "activity.steps",
                "readiness.temperature_deviation")
-TEMP_FALLBACK_TILE = "body.skin_temp_deviation"
+TEMP_TILE = "readiness.temperature_deviation"
+TEMP_FALLBACK_TILE = "body.skin_temp_deviation"   # the temperature tile's stand-in (app_view.TILE_FALLBACK)
 SKIN_TEMP = "body.skin_temp"    # a night's skin temperature from the ring's raw readings (raw_metrics.py), any night
 TEMP_FALLBACK_FIRST_NIGHT = 8   # raw_metrics.TEMP_BASELINE_MIN earlier nights of the ring's era, plus this one
-NO_STAGES_TEXT = "Stages are not available for this night."   # frontend StageBreakdown.tsx
+STAGE_TOTALS = ("night.deep_sleep", "night.rem_sleep", "night.light_sleep")   # a ring night has none of them
 
 
 class Refused(SystemExit):
@@ -704,59 +706,74 @@ def wait_for_decode(http: Http, token: str, after_ms: int) -> Tuple[Optional[dic
 
 
 def _check_pages(http: Http, token: str, synthetic, nights: int, report: Report) -> None:
-    """Step b, the Today and Sleep pages, through the endpoints they call (docs/dev/ring-rehearsal.md)."""
+    """Step b, the phone's Today and Sleep screens, through the /api/app/v1 routes they call."""
     newest = synthetic.truth.nights[-1].day.isoformat()
-    status, day = http.call("GET", "/api/day/latest", token)
+    status, day = http.call("GET", f"{APP_API}/today", token)
     day = day if status == 200 and isinstance(day, dict) else {}
     report.check(day.get("day") == newest, "Today opens on the newest ring day "
-                 f"(GET /api/day/latest: {_shown(day.get('day') or status)}; ring: {newest})")
+                 f"(GET {APP_API}/today: {_shown(day.get('day') or status)}; ring: {newest})")
     _check_tiles(day, nights, report)
     _check_temperature(http, token, synthetic, report)
 
-    status, night = http.call("GET", "/api/nights/latest", token)
+    status, night = http.call("GET", f"{APP_API}/night/latest", token)
     night = night if status == 200 and isinstance(night, dict) else {}
-    main = next((s for s in night.get("sessions", []) if s.get("is_main")), {})
-    hr, hrv = len(main.get("heart_rate", [])), len(main.get("hrv", []))
-    report.check(night.get("day") == newest and str(main.get("id", "")).startswith(f"ring-{SERIAL}-")
+    main = night.get("session") if isinstance(night.get("session"), dict) else {}
+    hr, hrv = (sum(v is not None for v in (main.get(k) or {}).get("v", [])) for k in ("heart_rate", "hrv"))
+    report.check(night.get("day") == newest and main.get("source") == "ring" and main.get("is_main") is True
                  and hr > 0 and hrv > 0,
                  f"Sleep shows the ring night of {_shown(night.get('day') or status)} with its two charts "
-                 f"(GET /api/nights/latest: {hr} heart-rate and {hrv} HRV points)")
-    summary = main.get("summary", {})
-    stages = {k: summary.get(k, "missing") for k in ("deep_s", "rem_s", "light_s")}
-    report.check(bool(main) and all(v is None for v in stages.values()),
-                 f'Sleep shows "{NO_STAGES_TEXT}" (deep, REM and light are '
-                 f'{", ".join(_shown(v) for v in stages.values())})')
+                 f"(GET {APP_API}/night/latest: {hr} heart-rate and {hrv} HRV points)")
+    totals = {t.get("id") for t in main.get("totals", []) if isinstance(t, dict)}
+    stages = [m for m in STAGE_TOTALS if m in totals]
+    report.check(bool(main) and not stages, "Sleep shows no deep, REM or light sleep for the ring night "
+                 f"({', '.join(stages) or 'none'} of its totals)")
 
 
 def _check_temperature(http: Http, token: str, synthetic, report: Report) -> None:
     """
     The ring's temperature readings (0x46, 0x75) were decoded for every rehearsed night: each night has a skin
-    temperature in the daily series the Compare page reads (GET /api/metrics/series, TagCompare.tsx). The Today
+    temperature in the daily series of its metric screen (GET /api/app/v1/metric/body.skin_temp). The Today
     tile needs 7 earlier nights; this needs none.
     """
     days = [n.day.isoformat() for n in synthetic.truth.nights]
-    status, body = http.call("GET", f"/api/metrics/series?ids={SKIN_TEMP}&start={days[0]}&end={days[-1]}", token)
+    # shortcut: the screen's longest span is 365 days, so a rehearsal of more nights fails this check; none does.
+    span = next((n for n in (30, 90, 365) if n >= len(days)), 365)
+    status, body = http.call("GET", f"{APP_API}/metric/{SKIN_TEMP}?end={days[-1]}&days={span}", token)
     series = body.get("series") if status == 200 and isinstance(body, dict) else None
-    points = series.get(SKIN_TEMP) if isinstance(series, dict) else None
-    values = {p.get("t"): p.get("v") for p in points if isinstance(p, dict)} if isinstance(points, list) else {}
+    values = {}
+    if isinstance(series, dict) and isinstance(series.get("v"), list) and isinstance(series.get("start"), str):
+        try:
+            start = date.fromisoformat(series["start"])
+        except ValueError:
+            start = None
+        if start is not None:
+            values = {(start + timedelta(days=i)).isoformat(): v for i, v in enumerate(series["v"])}
     found = [d for d in days if isinstance(values.get(d), (int, float))]
     report.check(len(found) == len(days), f"the ring's temperature readings give a skin temperature for every ring "
-                 f"night (GET /api/metrics/series?ids={SKIN_TEMP}: {len(found)} of {len(days)} nights)")
+                 f"night (GET {APP_API}/metric/{SKIN_TEMP}: {len(found)} of {len(days)} nights)")
 
 
 def _check_tiles(day: dict, nights: int, report: Report) -> None:
-    """F3: which Today tiles a ring-only day fills; the three Oura scores stay empty."""
-    metrics = day.get("metrics", {})
-    filled = [t for t in FILLED_TILES if metrics.get(t) is None]
-    empty = [t for t in EMPTY_TILES if metrics.get(t) is not None]
-    scores = [_shown(k) for k, v in day.get("scores", {}).items() if v.get("score") is not None]
+    """F3: which Today tiles a ring-only day fills with its own value; the three Oura scores stay empty."""
+    sections = {x.get("kind"): x for x in day.get("sections", []) if isinstance(x, dict)}
+    tiles = {t.get("id"): t for t in sections.get("tiles", {}).get("items", []) if isinstance(t, dict)}
+
+    def own_value(tid: str):
+        tile = tiles.get(tid, {})
+        return tile.get("value") if tile.get("source") == tid else None
+
+    filled = [t for t in FILLED_TILES if own_value(t) is None]
+    empty = [t for t in EMPTY_TILES if own_value(t) is not None]
+    scores = [_shown(x.get("kind")) for x in sections.get("verdict", {}).get("scores", [])
+              if isinstance(x, dict) and x.get("value") is not None]
     # The temperature tile falls back to the raw deviation, which needs TEMP_BASELINE_MIN earlier ring nights.
     want_temp = nights >= TEMP_FALLBACK_FIRST_NIGHT
-    has_temp = metrics.get(TEMP_FALLBACK_TILE) is not None
+    temp = tiles.get(TEMP_TILE, {})
+    has_temp = temp.get("source") == TEMP_FALLBACK_TILE and temp.get("value") is not None
     ok = bool(day) and not filled and not empty and not scores and has_temp == want_temp
     report.check(ok, "Today shows the ring tiles of F3 (filled: "
-                 + ", ".join(f"{t}={_shown(metrics.get(t))}" for t in FILLED_TILES)
-                 + f"; empty: {', '.join(EMPTY_TILES)}; Oura scores empty; {TEMP_FALLBACK_TILE} "
+                 + ", ".join(f"{t}={_shown(own_value(t))}" for t in FILLED_TILES)
+                 + f"; empty: {', '.join(EMPTY_TILES)}; Oura scores empty; {TEMP_TILE} from {TEMP_FALLBACK_TILE} "
                  + f"{'present' if has_temp else 'empty'}, expected {'present' if want_temp else 'empty'} "
                  + f"for {nights} nights)"
                  + (f"; NOT FILLED {filled}" if filled else "") + (f"; NOT EMPTY {empty}" if empty else "")

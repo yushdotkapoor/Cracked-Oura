@@ -1,7 +1,7 @@
 """
 Every tunable number of the insights engine, in one place.
 
-Change a threshold here and the API, the advisor and the weekly summary all follow.
+Change a threshold here and the phone's screens and the weekly summary all follow.
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ METHOD_CHANGE_METRICS = frozenset({
 
 # --- Date windows --------------------------------------------------------------------------------
 
-DEFAULT_WINDOW_DAYS = 90  # correlations, tag impact, baseline series: the 90 days ending on the last data day
+DEFAULT_WINDOW_DAYS = 90  # tag impact, baseline series: the 90 days ending on the last data day
 ANOMALY_WINDOW_DAYS = 60  # anomalies: the 60 days ending on the last data day
 COMPARE_DEFAULT_DAYS = 7  # compare: this week vs the week before
 MAX_RANGE_DAYS = 3700  # longest window accepted (about 10 years)
@@ -105,52 +105,10 @@ GREAT_RECOVERY_MIN_DAYS = 1  # a single great day is worth showing
 EVENT_CONTEXT_Z = 1.0  # other key metrics this far off (mean z over the event) are named in the summary
 EVENT_LOOKAROUND_DAYS = 14  # events are detected on a slightly wider window so edges aren't cut off
 
-# --- Correlations --------------------------------------------------------------------------------
+# --- Intervals and strength (stats.py) -----------------------------------------------------------
 
-CORR_MIN_PAIRS = 20  # fewer paired days -> not reported
-BIN_MIN_PAIRS = 10  # fewer -> no quintile bins in the single-pair view
 CI_Z = 1.959964  # 95% two-sided
-# Fieller, Hartley & Pearson (1957): for Spearman's rho, Var(atanh(rho)) ~ 1.06 / (n - 3).
-SPEARMAN_SE_FACTOR = 1.06
 STRENGTH_LEVELS = ((0.5, "strong"), (0.3, "moderate"), (0.1, "weak"))  # |rho| >= threshold; below: "none"
-FDR_Q = 0.05  # Benjamini-Hochberg false discovery rate for the "significant" flag
-
-# Score families: a score and its own contributors move together by construction.
-SCORE_FAMILIES = ("sleep", "readiness", "activity")
-RESILIENCE_FAMILY = frozenset({"stress.resilience_level", "stress.sleep_recovery", "stress.daytime_recovery"})
-# Other pairs where one metric is computed from the other, or is a part of it.
-DERIVED_PAIRS = frozenset(frozenset(p) for p in (
-    # raw measurement <-> the score contributor Oura computes from it
-    ("night.total_sleep", "sleep.total_sleep"),
-    ("night.deep_sleep", "sleep.deep_sleep"),
-    ("night.rem_sleep", "sleep.rem_sleep"),
-    ("night.efficiency", "sleep.efficiency"),
-    ("night.latency", "sleep.latency"),
-    ("night.restless_periods", "sleep.restfulness"),
-    ("night.bedtime", "sleep.timing"),
-    ("night.average_hrv", "readiness.hrv_balance"),
-    ("night.lowest_heart_rate", "readiness.resting_heart_rate"),
-    ("night.lowest_heart_rate", "readiness.recovery_index"),
-    ("readiness.temperature_deviation", "readiness.body_temperature"),
-    ("night.total_sleep", "readiness.sleep_balance"),
-    ("sleep.score", "readiness.previous_night"),
-    ("activity.score", "readiness.previous_day_activity"),
-    ("activity.steps", "activity.stay_active"),
-    ("activity.active_calories", "activity.meet_daily_targets"),
-    ("activity.sedentary_time", "activity.move_every_hour"),
-    ("activity.high_activity_time", "activity.training_volume"),
-    # parts of a whole
-    ("night.deep_sleep", "night.total_sleep"),
-    ("night.rem_sleep", "night.total_sleep"),
-    ("night.light_sleep", "night.total_sleep"),
-    ("night.total_sleep", "night.time_in_bed"),
-    ("night.awake_time", "night.time_in_bed"),
-    ("night.awake_time", "night.efficiency"),
-    ("night.total_sleep", "night.efficiency"),
-    ("activity.active_calories", "activity.total_calories"),
-    # two summaries of the same night's heart rate
-    ("night.average_heart_rate", "night.lowest_heart_rate"),
-))
 
 # --- Tag impact ----------------------------------------------------------------------------------
 

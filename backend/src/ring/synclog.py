@@ -2,7 +2,7 @@
 The phones' sync logs (amendment 31, sections 4 and 5): `<data_dir>/sync_logs/<device id>.log`, the last body
 each phone sent to `POST /api/ring/v1/diagnostics`, as sent. The file's modification time is the time received.
 
-They are files and not rows, so that no backup, no query of the advisor and no upload ever meets them. A phone
+They are files and not rows, so that no backup, no database query and no upload ever meets them. A phone
 wrote every line: the line check keeps control characters and other scripts out, but plain words pass it, so
 every reader treats the text as data and names the phone.
 

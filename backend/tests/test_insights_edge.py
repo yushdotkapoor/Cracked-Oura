@@ -63,30 +63,25 @@ def test_empty_database_gives_empty_results(empty_db):
     assert insights.baselines() == {"day": None, "window_days": 28, "metrics": []}
     assert insights.baseline_series("sleep.score")["points"] == []
     assert insights.anomalies() == EMPTY_ANOMALIES
-    assert insights.correlations("sleep.score") == {"target": "sleep.score", "lag": 0, "n_days": 0, "results": []}
-    pair = insights.correlation("activity.steps", "activity.score")
-    assert pair["rho"] is None and pair["points"] == [] and pair["bins"] == []
     assert insights.tag_impact() == {"tags": []}
-    compare = insights.compare()
-    assert compare["metrics"] == [] and compare["series"] == {} and compare["a"]["days"] == 7
     summary = insights.weekly_summary()
     assert summary["week_end"] is None and summary["sentences"] == [] and summary["headline"]
 
 
-@pytest.mark.parametrize("url", [
-    "/api/insights/baselines", "/api/insights/baseline-series?id=sleep.score", "/api/insights/anomalies",
-    "/api/insights/correlations?target=sleep.score", "/api/insights/correlation?x=sleep.score&y=activity.score",
-    "/api/insights/tags", "/api/insights/compare", "/api/insights/summary",
-    "/api/insights/summary?week_end=2026-01-07", "/api/insights/baselines?day=2026-01-07",
+@pytest.mark.parametrize("call", [
+    lambda: insights.baselines(), lambda: insights.baseline_series("sleep.score"), lambda: insights.anomalies(),
+    lambda: insights.tag_impact(), lambda: insights.weekly_summary(), lambda: insights.weekly_summary("2026-01-07"),
+    lambda: insights.baselines("2026-01-07"),
 ])
-def test_empty_database_endpoints(client, empty_db, url):
-    response = client.get(url)
-    assert response.status_code == 200, response.text
+def test_empty_database_string_parameters(empty_db, call):
+    assert isinstance(call(), dict)
 
 
-def test_invalid_params_on_empty_database(client, empty_db):
-    assert client.get("/api/insights/correlations?target=nope").status_code == 400
-    assert client.get("/api/insights/baselines?day=2026-02-30").status_code == 400
+def test_invalid_params_on_empty_database(empty_db):
+    with pytest.raises(insights.InsightsError):
+        insights.baselines(ids="nope")
+    with pytest.raises(insights.InsightsError):
+        insights.baselines("2026-02-30")
 
 
 # --- Constant series and too little data ---------------------------------------------------------
@@ -104,24 +99,6 @@ def test_too_little_history_is_unknown(tiny_db):
     assert readiness["value"] is not None and readiness["n"] == 4
     assert readiness["status"] == "unknown" and readiness["z"] is None and readiness["baseline"] is None
     assert hrv["value"] is None and hrv["n"] == 0 and hrv["status"] == "unknown"
-
-
-def test_constant_metric_left_out_of_correlations(tiny_db):
-    result = insights.correlations("activity.score", START, END)
-    ids = {r["id"]: r for r in result["results"]}
-    assert ids["activity.steps"]["rho"] == 1.0 and ids["activity.steps"]["n"] == DAYS
-    assert "sleep.score" not in ids  # constant: no correlation can be computed
-    assert "readiness.temperature_deviation" not in ids
-    assert "night.average_hrv" not in ids  # no data at all
-
-
-def test_too_few_pairs_for_a_correlation(tiny_db):
-    short_end = START + timedelta(days=18)  # 19 days < 20
-    assert insights.correlations("activity.score", START, short_end)["results"] == []
-    pair = insights.correlation("activity.steps", "activity.score", START, short_end)
-    assert pair["n"] == 19 and len(pair["points"]) == 19
-    assert pair["rho"] is None and pair["slope"] is None and pair["p"] is None
-    assert len(pair["bins"]) == 5  # descriptive quintiles still shown
 
 
 def test_tags_need_three_occurrences(tiny_db):
@@ -169,10 +146,10 @@ def test_window_outside_data(tiny_db):
 
 
 def test_python_api_accepts_strings_and_lists(tiny_db):
-    a = insights.compare(START.isoformat(), (START + timedelta(days=9)).isoformat(), ids="activity.steps")
-    b = insights.compare(START, START + timedelta(days=9), ids=["activity.steps"])
-    assert a == b and a["b"]["end"] == (START - timedelta(days=1)).isoformat()
+    a = insights.baselines(END.isoformat(), ids="sleep.score,activity.steps")
+    b = insights.baselines(END, ids=["sleep.score", "activity.steps"])
+    assert a == b and [m["id"] for m in a["metrics"]] == ["sleep.score", "activity.steps"]
     with pytest.raises(insights.InsightsError):
-        insights.correlations("sleep.score", lag=3)
+        insights.anomalies(min_z="0.5")
     with pytest.raises(ValueError):
         insights.baselines(ids=["unknown.metric"])

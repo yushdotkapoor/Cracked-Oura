@@ -33,8 +33,11 @@ EXPECTED_ROUTES = {
     ("GET", "/api/schema"),
     ("GET", "/api/dashboard"),
     ("POST", "/api/dashboard"),
-    ("POST", "/api/advisor/chat"),
 }
+
+# The web dashboard's routes, removed with it: no route may be served under these.
+REMOVED_PREFIXES = ("/api/advisor", "/api/insights", "/api/metrics", "/api/day", "/api/nights", "/api/tags",
+                    "/api/import/report")
 
 REMOVED_PATHS = {
     "/api/automation/start-login",
@@ -91,6 +94,12 @@ def test_every_route_is_registered_exactly_once(app):
     assert duplicates == []
     assert EXPECTED_ROUTES <= set(pairs)
     assert not {path for _, path in pairs} & REMOVED_PATHS
+
+
+def test_no_route_of_the_removed_web_dashboard_is_mounted(app):
+    paths = {path for _, path in _flatten_routes(app.routes)}
+    assert "/api/ingest/zip" in paths and "/api/app/v1/today" in paths  # the sweep sees the app's routes
+    assert sorted(p for p in paths for gone in REMOVED_PREFIXES if p == gone or p.startswith(gone + "/")) == []
 
 
 def test_docs_are_disabled_by_default(client):

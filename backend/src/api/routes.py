@@ -49,8 +49,6 @@ class DashboardConfigRequest(BaseModel):
     layout: Optional[List[Any]] = None
     widgets: Optional[List[Any]] = None
 
-# The advisor endpoints (/api/advisor/*) live in advisor_routes.py.
-
 # -----------------------------------------------------------------------------
 # Settings Endpoints (compatibility aliases of /api/automation/config)
 # -----------------------------------------------------------------------------

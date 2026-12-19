@@ -76,7 +76,7 @@ def test_the_probe_answers_options_when_nothing_refuses_it(env, anon, client):
     assert anon.options("/api/ring/v1/status").status_code == 200  # a preflight carries no credentials
 
 
-@pytest.mark.parametrize("path", [OUTSIDE, "/api/day/latest", "/api/schema", "/api/ring/v2/status", "/docs"])
+@pytest.mark.parametrize("path", [OUTSIDE, "/api/ingest/retry", "/api/auth/status", "/api/ring/v2/status", "/docs"])
 def test_a_device_token_outside_the_ring_api_gets_scope_for_options_too(env, anon, path):
     """B1: method "device" on a path not under /api/ring/v1/ is 403 scope, whatever the HTTP method."""
     _, token = devices.create_device("phone")

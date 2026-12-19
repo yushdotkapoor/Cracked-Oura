@@ -48,8 +48,8 @@ DEVICE_ONLY = [
     ("POST", "/api/ring/v1/diagnostics/"),
 ]
 SHARED = [("GET", "/api/ring/v1/status"), ("GET", "/api/ring/v1/rings/ABC123")]
-NOT_RING = ["/api/day/latest", "/api/schema", "/api/health", "/api/auth/status", "/api/ring/v1", "/api/ring/v2/status",
-            "/api/ringx/v1/status", "/docs"]
+NOT_RING = ["/api/ingest/retry", "/api/ingest/zip", "/api/health", "/api/auth/status", "/api/ring/v1",
+            "/api/ring/v2/status", "/api/ringx/v1/status", "/docs"]
 
 
 @pytest.fixture(scope="module")
@@ -157,7 +157,7 @@ def test_no_credentials_on_a_ring_path(env, anon, headers):
 
 
 def test_other_paths_keep_their_old_answer_without_credentials(env, anon):
-    res = anon.get("/api/schema")
+    res = anon.get("/api/ingest/retry")
     assert res.status_code == 401 and res.json() == {"detail": "Not authenticated"}
     assert anon.get("/api/health").status_code == 200
 
@@ -175,9 +175,9 @@ def test_a_failing_device_token_does_not_fall_through_to_a_session(env, app):
     devices.revoke_device("rehearsal")
     session = _session_client(app)
     assert session.get("/api/ring/v1/status").status_code == 200
-    assert session.get("/api/schema").status_code == 200
+    assert session.get("/api/ingest/retry").status_code == 200
     for bad in (token, "cor1_garbage"):
-        for method, path in [("GET", "/api/ring/v1/status"), ("GET", "/api/schema"), ("GET", "/api/auth/status")]:
+        for method, path in [("GET", "/api/ring/v1/status"), ("GET", "/api/ingest/retry"), ("GET", "/api/auth/status")]:
             res = session.request(method, path, headers=_bearer(bad))
             _assert_ring_error(res, 401, "bad_token", bad)
 
@@ -278,7 +278,7 @@ def test_first_used_at_is_set_once(env, anon, monkeypatch):
 def test_a_token_refused_for_scope_still_counts_as_used(env, anon):
     """The token verified; only the path was wrong. The owner sees that the token has been used."""
     _, token = _scratch_device(env)
-    _assert_ring_error(anon.get("/api/schema", headers=_bearer(token)), 403, "scope", token)
+    _assert_ring_error(anon.get("/api/ingest/retry", headers=_bearer(token)), 403, "scope", token)
     assert devices.list_devices()[0]["first_used_at"] is not None
 
 
@@ -294,68 +294,3 @@ def test_an_unreadable_devices_file_refuses_every_device_token(env, anon):
     path = devices._path()
     path.write_text(json.dumps({"version": 1, "devices": "broken"}), encoding="utf-8")
     _assert_ring_error(anon.get("/api/ring/v1/status", headers=_bearer(token)), 401, "bad_token", token)
-
-
-# --- the advisor cannot read the ring tables --------------------------------------------------------
-
-def _ring_tables():
-    from conftest import RING_TABLES
-
-    return RING_TABLES
-
-
-def test_the_advisor_list_is_the_seven_ring_tables():
-    from backend.src.advisor import sql as advisor_sql
-
-    assert advisor_sql.RING_RAW_TABLES == frozenset(_ring_tables())
-    assert len(advisor_sql.RING_RAW_TABLES) == 7
-    assert not advisor_sql.RING_RAW_TABLES & set(advisor_sql.HINT_TABLES)
-
-
-@pytest.mark.parametrize("table", _ring_tables())
-@pytest.mark.parametrize("template", [
-    "SELECT * FROM {t}",
-    "SELECT count(*) FROM {t}",
-    "SELECT COUNT(1) FROM {T}",
-    "SELECT 1 FROM main.{t} LIMIT 1",
-    "SELECT rowid FROM {t}",
-    "SELECT EXISTS (SELECT 1 FROM {t})",
-    "SELECT (SELECT count(*) FROM {t}) AS n",
-    "WITH x AS (SELECT * FROM {t}) SELECT count(*) FROM x",
-    "SELECT * FROM heart_rate WHERE 0 < (SELECT count(*) FROM \"{T}\")",
-    "SELECT max(rowid) FROM {t}",
-])
-def test_the_advisor_cannot_select_from_a_ring_table(ring_env, table, template):
-    from backend.src.advisor.sql import SqlError, run_select
-
-    with pytest.raises(SqlError):
-        run_select(template.format(t=table, T=table.upper()))
-
-
-@pytest.mark.parametrize("query", [
-    "SELECT name, sum(ncell) FROM dbstat WHERE name = 'ring_record' GROUP BY name",
-    "SELECT * FROM sqlite_sequence",
-    "SELECT seq FROM SQLITE_SEQUENCE WHERE name = 'ring_record'",
-    "SELECT count(*) FROM sqlite_sequence",
-])
-def test_the_advisor_cannot_count_ring_rows_another_way(ring_env, query):
-    """AUTOINCREMENT keeps each ring table's highest id in sqlite_sequence: in effect its row count."""
-    from sqlalchemy import text
-
-    from backend.src.advisor.sql import SqlError, run_select
-    from backend.src.database import engine
-
-    with engine.begin() as conn:
-        conn.execute(text("INSERT INTO ring_device (serial, created_at_ms) VALUES ('SYNTHETIC1', 1)"))
-        assert conn.execute(text("SELECT count(*) FROM sqlite_sequence WHERE name = 'ring_device'")).scalar() == 1
-    with pytest.raises(SqlError):
-        run_select(query)
-
-
-def test_the_advisor_still_reads_the_decoded_tables(ring_env):
-    from backend.src.advisor.sql import run_select
-
-    for table in ("heart_rate", "temperature", "ring_battery", "sleep_session", "sleep"):
-        assert run_select(f"SELECT count(*) FROM {table}")["row_count"] == 1
-    names = run_select("SELECT name FROM sqlite_master WHERE type = 'table'")["rows"]
-    assert ["ring_record"] in names  # the schema stays visible; only the rows are hidden

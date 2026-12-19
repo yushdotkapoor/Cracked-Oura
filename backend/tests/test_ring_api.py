@@ -279,7 +279,7 @@ def test_scope_the_device_only_endpoints_refuse_the_owner(api):
 
 def test_a_device_token_is_refused_outside_the_ring_prefix(api):
     _, client = api.ready()
-    assert_error(client.get("/api/schema"), 403, "scope")
+    assert_error(client.get("/api/ingest/retry"), 403, "scope")
 
 
 def test_role_not_set_comes_after_authentication_and_before_everything_else(api):
