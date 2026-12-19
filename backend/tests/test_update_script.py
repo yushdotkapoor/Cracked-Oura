@@ -72,7 +72,14 @@ state = os.environ["FAKE_STATE"]
 args = sys.argv[1:]
 with open(state + "/calls.log", "a") as log:
     log.write(json.dumps(["systemctl"] + args) + "\n")
-if args[:1] != ["--user"] or args[-1] != "{unit}":
+# The scope probe: the system manager has the unit loaded only when the test says so (FAKE_SCOPE).
+scope = os.environ.get("FAKE_SCOPE", "--user")
+if args == ["--system", "show", "-p", "LoadState", "--value", "{unit}"]:
+    if scope == "broken":  # the system bus cannot be reached
+        sys.exit(1)
+    print("loaded" if scope == "--system" else "not-found")
+    sys.exit(0)
+if args[:1] != [scope] or args[-1] != "{unit}":
     sys.exit(97)
 verb = args[1]
 db_path = os.environ["CRACKED_OURA_DATA_DIR"] + "/oura_database.db"
@@ -169,7 +176,7 @@ args = sys.argv[1:]
 {journal}
 with open(state + "/calls.log", "a") as log:
     log.write(json.dumps(["journalctl"] + args) + "\n")
-if "--user" not in args or args[args.index("-u") + 1] != "{unit}":
+if os.environ.get("FAKE_SCOPE", "--user") not in args or args[args.index("-u") + 1] != "{unit}":
     sys.exit(97)
 with open(os.environ["FAKE_CHECKOUT"] + "/behaviour") as f:
     behaviour = f.read().strip()
@@ -311,8 +318,8 @@ def _make_db(db: Path) -> None:
 class Server:
     """The scratch origin, the server's checkout (`srv`), its data directory and the fakes."""
 
-    def __init__(self, base: Path, uv: bool):
-        self.base = base
+    def __init__(self, base: Path, uv: bool, scope: str = "--user"):
+        self.base, self.scope = base, scope
         self.origin, self.dev, self.srv = base / "origin.git", base / "dev", base / "srv"
         self.data, self.state, self.bin = base / "data", base / "state", base / "bin"
         for d in (self.data, self.state, self.bin, base / "home", base / "backups"):
@@ -379,6 +386,7 @@ class Server:
             "FAKE_STATE": str(self.state),
             "FAKE_SANDBOX": str(self.base),
             "FAKE_CHECKOUT": str(self.srv),
+            "FAKE_SCOPE": self.scope,
         }
 
     def run(self, *args: str, wait_s: int = 5) -> subprocess.CompletedProcess:
@@ -454,11 +462,20 @@ def uv_server(tmp_path):
     s.close()
 
 
+@pytest.fixture
+def system_server(tmp_path):
+    """The service runs as the system unit deploy/systemd/system-unit.sh installs (Q5)."""
+    s = Server(tmp_path, uv=False, scope="--system")
+    yield s
+    s.close()
+
+
 def _names(calls: list) -> list:
     """Each call as one line: the tool and its arguments, without the working directory."""
     return [" ".join(a for a in c if not a.startswith("@")) for c in calls]
 
 
+PROBE = f"systemctl --system show -p LoadState --value {UNIT}"
 SHOW = f"systemctl --user show -p WorkingDirectory --value {UNIT}"
 RESTART = f"systemctl --user restart {UNIT}"
 STOP = f"systemctl --user stop {UNIT}"
@@ -512,7 +529,7 @@ def test_nothing_new_means_no_rebuild_and_no_restart(server):
     result = server.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"{server.old[:7]} is deployed and nothing is new; nothing to do." in result.stdout
-    assert _names(server.calls()) == [SHOW, "python -m pip --version", "backup-data.sh --check"]
+    assert _names(server.calls()) == [PROBE, SHOW, "python -m pip --version", "backup-data.sh --check"]
 
 
 def test_the_first_run_rebuilds_and_restarts_even_when_nothing_is_new(server):
@@ -862,7 +879,7 @@ def test_a_dirty_checkout_is_refused_before_anything_changes(server, change):
     assert result.returncode == 2, result.stdout + result.stderr
     assert "has changes" in result.stderr
     assert server.head() == server.old
-    assert _names(server.calls()) == [SHOW]
+    assert _names(server.calls()) == [PROBE, SHOW]
 
 
 @pytest.mark.parametrize("where", ["elsewhere", "no-branch"])
@@ -880,7 +897,7 @@ def test_a_detached_head_is_refused_unless_a_rollback_left_it(server, where):
     assert result.returncode == 2, result.stdout + result.stderr
     assert expected in result.stderr and "Send this output and ask." in result.stderr
     assert server.head() == at
-    assert _names(server.calls()) == [SHOW]
+    assert _names(server.calls()) == [PROBE, SHOW]
 
 
 def test_a_failing_backup_check_refuses_before_the_pull(server):
@@ -952,7 +969,7 @@ def test_the_units_working_directory_must_be_this_checkout(server, workdir):
     if workdir == "elsewhere":
         assert result.returncode == 2, result.stdout + result.stderr
         assert f"its WorkingDirectory is '{server.dev}'" in result.stderr
-        assert _names(server.calls()) == [SHOW]
+        assert _names(server.calls()) == [PROBE, SHOW]
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "nothing to do" in result.stdout
@@ -1174,3 +1191,53 @@ def test_a_first_run_that_migrates_stops_without_a_rollback(server):
     assert result.returncode == 3, result.stdout + result.stderr
     assert "from 1 to 2" in result.stderr and "ROLLED BACK" not in result.stderr
     assert server.head() == new
+
+
+# --- The system unit (Q5): every call names the scope the unit is loaded in ---------------------------------
+
+
+def test_the_system_unit_is_updated_in_the_system_scope(system_server):
+    new = system_server.commit("ok", "second")
+    result = system_server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert system_server.deployed() == new and "health: OK" in result.stdout
+    names = _names(system_server.calls())
+    assert names[0] == PROBE
+    assert SHOW.replace("--user", "--system") in names and RESTART.replace("--user", "--system") in names
+    assert f"systemctl --system is-active --quiet {UNIT}" in names
+    assert any(n.startswith(f"journalctl --system -u {UNIT}") for n in names)
+    assert not [n for n in names if "--user" in n], "the user manager is never asked once the system unit is in use"
+
+
+def test_a_system_unit_that_fails_rolls_back_and_prints_system_commands(system_server):
+    system_server.commit("down", "broken")
+    result = system_server.run(wait_s=2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ROLLED BACK" in result.stderr and system_server.head() == system_server.old
+    assert system_server.journal_command(result).startswith(f"journalctl --system -u {UNIT} --since")
+    assert system_server.paste(system_server.journal_command(result)).returncode == 0
+    names = _names(system_server.calls())
+    assert names.count(RESTART.replace("--user", "--system")) == 2 and STOP.replace("--user", "--system") in names
+
+
+def test_a_system_unit_migration_stop_names_the_system_scope(system_server):
+    system_server.commit("migrate-down", "migrates and breaks")
+    result = system_server.run(wait_s=2)
+    assert result.returncode == 3, result.stdout + result.stderr
+    err = result.stderr
+    assert f"The service is stopped (systemctl --system stop {UNIT})" in err
+    assert f"stop the service (systemctl --system stop {UNIT})" in err
+    assert f"start the service (systemctl --system start {UNIT})" in err
+    assert "--user" not in err
+
+
+def test_a_scope_probe_that_fails_refuses_and_restarts_nothing(server):
+    """Review 17189700 item 2: no guess at --user when the system manager cannot be asked."""
+    server.scope = "broken"
+    server.commit("ok", "second")
+    result = server.run()
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "refused: systemctl --system show -p LoadState" in result.stderr
+    assert "nothing was changed or restarted" in result.stderr
+    assert _names(server.calls()) == [PROBE]
+    assert server.head() == server.old and not server.marker.exists()

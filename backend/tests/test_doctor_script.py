@@ -68,8 +68,19 @@ cd -- "$REAL_REPO" && exec "$REAL_PY" "$@"
 
 FAKE_SYSTEMCTL = r'''#!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "$FAKE_LOG"
-[ "$1" = --user ] || exit 97
-case ${!#} in UNIT | UNIT-backup.timer) ;; *) exit 97 ;; esac
+# The scope probe: the system manager has the unit only when FAKE_SYSTEM_LOAD says so; then the service is
+# asked about there and never in the user manager, and the backup timer stays a user unit.
+if [ "$*" = "--system show -p LoadState --value UNIT" ]; then
+    [ "${FAKE_SYSTEM_LOAD:-}" != fail ] || exit 1
+    echo "${FAKE_SYSTEM_LOAD:-not-found}"
+    exit 0
+fi
+if [ "${FAKE_SYSTEM_LOAD:-}" = loaded ]; then
+    case "$1 ${!#}" in "--system UNIT" | "--user UNIT-backup.timer") ;; *) exit 97 ;; esac
+else
+    [ "$1" = --user ] || exit 97
+    case ${!#} in UNIT | UNIT-backup.timer) ;; *) exit 97 ;; esac
+fi
 case $2 in
     show) echo "$FAKE_LOAD" ;;
     is-active) [ "$3" = --quiet ] || echo "$FAKE_ACTIVE"; [ "$FAKE_ACTIVE" = active ] ;;
@@ -330,7 +341,11 @@ CASES = [
     ("service-inactive", None, {"FAKE_ACTIVE": "inactive"}, {}, {"service"}, "service",
      f"systemctl --user start {UNIT}"),
     ("service-not-installed", None, {"FAKE_LOAD": "not-found"}, {}, {"service"}, "service",
-     f"systemctl --user enable --now {UNIT}"),
+     "sudo deploy/systemd/system-unit.sh install"),
+    ("scope-probe-fails", None, {"FAKE_SYSTEM_LOAD": "fail"}, {}, {"service"}, "service",
+     f"systemctl --system show -p LoadState --value {UNIT}"),
+    ("system-unit-inactive", None, {"FAKE_SYSTEM_LOAD": "loaded", "FAKE_ACTIVE": "inactive"}, {}, {"service"},
+     "service", f"systemctl --system start {UNIT}"),
     ("password-not-set", _rm("auth.json"), {}, {}, {"password"}, "password", "-m backend.src.cli set-password"),
     ("access-env-missing", _rm("pki/access.env"), {}, {}, {"access.env", "nginx site", "devices", "remote address"},
      "access.env", "oura-access.sh init <hostname> 27443"),
@@ -737,3 +752,13 @@ def test_the_cli_reads_kept_imports_without_loading_sync(tmp_path):
             "assert 'backend.src.sync' not in sys.modules, 'sync was loaded'")
     env = dict(os.environ, CRACKED_OURA_DATA_DIR=str(tmp_path), HOME=str(tmp_path), PYTHONDONTWRITEBYTECODE="1")
     subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env, check=True, timeout=60)
+
+
+def test_the_system_unit_is_checked_in_the_system_scope(box, monkeypatch):
+    """Q5: with the system unit installed every service question goes to the system manager; all is done."""
+    rc, lines, output = box.run(_ring_status(monkeypatch), FAKE_SYSTEM_LOAD="loaded")
+    assert rc == 0, output
+    assert lines["service"][:2] == (True, f"{UNIT} is active (sandboxed system unit)")
+    calls = [c for c in box.log.read_text().splitlines() if c.startswith("systemctl ")]
+    assert f"systemctl --system is-active --quiet {UNIT}" in calls
+    assert not [c for c in calls if c.startswith("systemctl --user") and not c.endswith("-backup.timer")], calls

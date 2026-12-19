@@ -99,6 +99,48 @@ to import an Oura export (6.10).
 
 ### 1.4 Server: run it as a service
 
+The recommended way is a **sandboxed system unit** that runs as you (not as root): it sees this checkout
+and its Python read-only, its data directory read-write, and nothing else of your home (not your shell
+files, `~/.ssh`, `~/.config/systemd`, or the certificate directory `pki/`). Run from `~/Oura`, as yourself:
+
+```sh
+cd ~/Oura
+sudo deploy/systemd/system-unit.sh install
+sudo loginctl enable-linger "$USER"
+```
+
+`install` writes `/etc/systemd/system/cracked-oura.service` with this checkout, your user and your data
+directory (with `CRACKED_OURA_DATA_DIR` set, pass it: `sudo CRACKED_OURA_DATA_DIR=... deploy/...`), and a
+polkit rule that lets only you start, stop and restart it without a password (so `deploy/update.sh`
+runs without sudo). It starts the service and waits for `/api/health`. Lingering keeps the backup timer
+(a user unit, step 3) running after you log out. Then check:
+
+```sh
+sudo deploy/systemd/system-unit.sh check
+systemctl is-active cracked-oura
+loginctl show-user "$USER" -p Linger
+```
+
+**Success:** `check` prints `ok:` four times (the checkout read-only, the data directory read-write,
+`pki` and `/run/user` inaccessible) and an exposure line with a score around 1.0 (anything up to 2 is
+fine; the word after it, such as `OK` or `SAFE`, depends on the systemd version); then `active`, then
+`Linger=yes`.
+
+**If it fails:** send what it printed and the last lines of the log:
+
+```sh
+journalctl -u cracked-oura --since "-5 min" --no-pager
+```
+
+Reading the system unit's log without sudo needs your user in the group `adm` or `systemd-journal`
+(`id -nG` lists them); `deploy/update.sh` reads it too.
+
+To go back to the user unit below: `sudo deploy/systemd/system-unit.sh remove`, then
+`systemctl --user enable --now cracked-oura`.
+
+**The older way, a user unit** (on hosts that restrict unprivileged user namespaces, as Ubuntu 24.04 does,
+its sandbox lines are silently skipped):
+
 ```sh
 mkdir -p ~/.config/systemd/user
 sed "s|@REPO@|$PWD|g" deploy/systemd/cracked-oura.service > ~/.config/systemd/user/cracked-oura.service
@@ -107,21 +149,22 @@ systemctl --user enable --now cracked-oura
 sudo loginctl enable-linger "$USER"
 ```
 
-Lingering keeps your user's services and timers running after you log out. Then check:
+Check it with `systemctl --user is-active cracked-oura`; its log is `journalctl --user -u cracked-oura`.
+
+**From the user unit to the system unit**, from `~/Oura`, one line at a time:
 
 ```sh
-for _ in $(seq 60); do curl -fs http://127.0.0.1:27419/api/health && break; sleep 0.5; done; echo
-systemctl --user is-active cracked-oura
-loginctl show-user "$USER" -p Linger
+systemctl --user disable --now cracked-oura
+sudo deploy/systemd/system-unit.sh install
+sudo deploy/systemd/system-unit.sh check
 ```
 
-**Success:** `{"ok":true}`, then `active`, then `Linger=yes`. The first line waits up to 30 seconds.
+`install` refuses while the user unit is enabled or anything but the system unit listens on port 27419.
+Run again, it re-renders the system unit and restarts it. The user unit's file stays in
+`~/.config/systemd/user`, disabled, for the way back.
 
-**If it fails:** send the last lines of the log:
-
-```sh
-journalctl --user -u cracked-oura --since "-5 min" --no-pager
-```
+Every other command in these docs for the service (`systemctl stop`, `start`, `journalctl -u`) is for the
+system unit; with the user unit, add `--user` (`deploy/doctor.sh` says which one runs).
 
 The service listens on `127.0.0.1:27419` only. Never open port 27419 to the internet or forward it on
 your router. Step 2 is the only way in from outside.
@@ -1063,6 +1106,10 @@ service last started on, when git still knows it. In this order, it:
    migration (the deployed commit may not read what the new code wrote), nor when no way back is
    known: then it stops with exit 3.
 
+It works on the system unit when one is installed (1.4), else on the user unit, and every
+`systemctl` or `journalctl` line it prints names that one (`--system` or `--user`). Run it without
+sudo either way: the polkit rule from 1.4 lets you restart the system unit.
+
 Its exit code says what happened (`echo $?` prints it):
 
 - **0:** updated. The summary names both commits and the backup, or it says nothing is new and
@@ -1173,7 +1220,7 @@ Then stop the service, record the way back, check it out and rebuild it:
 
 ```sh
 cd ~/Oura
-systemctl --user stop cracked-oura
+systemctl stop cracked-oura
 git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
 git checkout --detach "$OLD"
@@ -1202,7 +1249,7 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
   `kickstart`. Then `ls ~/CrackedOuraBackups` must list the archive you are to restore. Then restore
   it as [disaster-restore.md](disaster-restore.md) shows, from its first block on. That page starts
   the service at its end; don't start it earlier.
-- Otherwise, start it: `systemctl --user start cracked-oura`.
+- Otherwise, start it: `systemctl start cracked-oura`.
 
 Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
 asked.

@@ -1410,9 +1410,10 @@ def _install_unit(home: Path, port: int) -> Path:
 
 @pytest.fixture
 def no_address_settings(tmp_path, monkeypatch):
-    """A home with no unit file and no CRACKED_OURA_HOST or CRACKED_OURA_PORT in the environment."""
+    """A home with no unit file, no system unit and no CRACKED_OURA_HOST or CRACKED_OURA_PORT in the environment."""
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setattr(cli, "SYSTEM_UNIT_FILE", tmp_path / "etc" / "cracked-oura.service")  # never the host's
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CRACKED_OURA_HOST", raising=False)
     monkeypatch.delenv("CRACKED_OURA_PORT", raising=False)
@@ -1439,6 +1440,17 @@ def test_import_retry_default_address_takes_the_last_port_line_as_systemd_does(n
     two = "\nEnvironment=CRACKED_OURA_PORT=27419\nEnvironment=CRACKED_OURA_PORT=27420\n"
     unit.write_text(unit.read_text().replace("\nEnvironment=CRACKED_OURA_PORT=27419\n", two))
     assert cli._default_service_url() == ("http://127.0.0.1:27420", str(unit))
+
+
+def test_the_default_address_comes_from_the_system_unit_when_it_is_installed(no_address_settings, tmp_path):
+    """Q5: once deploy/systemd/system-unit.sh installed the system unit, its Environment= lines are the ones read."""
+    _install_unit(no_address_settings, 27420)  # the user unit, left behind disabled
+    system = tmp_path / "etc" / "cracked-oura.service"
+    system.parent.mkdir()
+    template = (REPO_ROOT / "deploy" / "systemd" / "cracked-oura.system.service").read_text()
+    assert template.count("\nEnvironment=CRACKED_OURA_PORT=27419\n") == 1
+    system.write_text(template)
+    assert cli._default_service_url() == ("http://127.0.0.1:27419", str(system))
 
 
 def test_import_retry_without_url_reaches_the_service_its_unit_names(served, no_address_settings, capsys,

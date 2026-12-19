@@ -1,0 +1,69 @@
+# Cracked Oura as a sandboxed systemd *system* service that runs as the owner (not root).
+# The recommended way (docs/setup.md, step 1.4). Do not install it by hand: from the repository root, as the owner,
+#   sudo deploy/systemd/system-unit.sh install    # renders this file with the real paths and user, and starts it
+#   sudo deploy/systemd/system-unit.sh check      # shows the sandbox at work
+#   sudo deploy/systemd/system-unit.sh remove     # goes back to the user unit (cracked-oura.service)
+#
+# Same program, port and environment as the user unit. The sandbox below needs mount namespaces, which a
+# user manager cannot make on hosts that restrict unprivileged user namespaces: there, the user unit's own
+# sandbox lines are silently skipped. The service sees the checkout and the Python it runs on read-only,
+# its data directory read-write, and nothing else of any home directory.
+
+[Unit]
+Description=Cracked Oura (server for the Ring Sync iPhone app), sandboxed
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/backend/venv/bin/python -m backend.src.api.main
+Environment=CRACKED_OURA_HOST=127.0.0.1
+Environment=CRACKED_OURA_PORT=27419
+Environment=PYTHONUNBUFFERED=1
+Environment=CRACKED_OURA_DATA_DIR=@DATA_DIR@
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Files: the whole OS read-only, every home an empty read-only tmpfs; then only what the service needs.
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=@REPO@ @PYTHON_HOME@
+BindPaths=@DATA_DIR@
+InaccessiblePaths=-@PKI_DIR@ /run/user
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+
+# Privileges: none to gain or keep.
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateUsers=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# Network: it only listens on loopback, and only nginx on this machine talks to it.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
