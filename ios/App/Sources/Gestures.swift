@@ -190,13 +190,39 @@ public struct MotionRecognizer: Sendable {
 /// The taught gestures on the phone (the app's own storage, never uploaded).
 public struct GestureStore: Sendable {
     static let path = "Gestures/templates.json"
+    /// Where a file that cannot be decoded is moved before anything is saved over it.
+    static let unreadablePath = "Gestures/templates.unreadable.json"
     let files: FileStore
 
     public init(files: FileStore) { self.files = files }
 
-    public func load() -> [GestureTemplate] {
-        guard let bytes = try? files.read(Self.path) else { return [] }
-        return (try? JSONDecoder().decode([GestureTemplate].self, from: Data(bytes))) ?? []
+    public struct Loaded: Equatable, Sendable {
+        public var templates: [GestureTemplate]
+        /// What to tell the owner, when the file could not be read.
+        public var problem: String?
+        /// False when saving would overwrite gestures that could not be read: nothing is saved in this run.
+        public var canSave: Bool
+    }
+
+    /// The saved gestures. A file that does not decode is moved aside first, so the next save cannot lose it; a file
+    /// that cannot be read (or moved) blocks saving for this run.
+    public func load() -> Loaded {
+        let bytes: [UInt8]?
+        do {
+            bytes = try files.read(Self.path)
+        } catch {
+            return Loaded(templates: [], problem: "Your taught gestures could not be read just now. New ones are not saved until the app is opened again.", canSave: false)
+        }
+        guard let bytes else { return Loaded(templates: [], problem: nil, canSave: true) }
+        if let templates = try? JSONDecoder().decode([GestureTemplate].self, from: Data(bytes)) {
+            return Loaded(templates: templates, problem: nil, canSave: true)
+        }
+        do {
+            try files.rename(Self.path, Self.unreadablePath)
+            return Loaded(templates: [], problem: "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.", canSave: true)
+        } catch {
+            return Loaded(templates: [], problem: "Your taught gestures could not be read. New ones are not saved, so the old file is not overwritten.", canSave: false)
+        }
     }
 
     public func save(_ templates: [GestureTemplate]) throws {

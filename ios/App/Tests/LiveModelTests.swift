@@ -11,13 +11,26 @@ final class LiveMemoryFiles: FileStore, @unchecked Sendable {
     private let lock = NSLock()
     private var files: [String: [UInt8]] = [:]
     var failWrites = false
-    func read(_ path: String) throws -> [UInt8]? { lock.withLock { files[path] } }
+    func read(_ path: String) throws -> [UInt8]? {
+        struct Unreadable: Error {}
+        if failReads { throw Unreadable() }
+        return lock.withLock { files[path] }
+    }
     func writeDurably(_ path: String, _ data: [UInt8]) throws {
         struct Refused: Error {}
         if failWrites { throw Refused() }
         lock.withLock { files[path] = data }
     }
-    func rename(_ from: String, _ to: String) throws {}
+    var failReads = false
+    var failRenames = false
+    func rename(_ from: String, _ to: String) throws {
+        struct Refused: Error {}
+        if failRenames { throw Refused() }
+        lock.withLock {
+            files[to] = files[from]
+            files[from] = nil
+        }
+    }
     func remove(_ path: String) throws { lock.withLock { files[path] = nil } }
     func list(_ directory: String) throws -> [String] { [] }
     func syncDirectory(_ directory: String) throws {}
@@ -95,10 +108,10 @@ final class GestureTests: XCTestCase {
     func testTemplatesRoundTripThroughTheStore() throws {
         let files = LiveMemoryFiles()
         let store = GestureStore(files: files)
-        XCTAssertEqual(store.load(), [])
+        XCTAssertEqual(store.load(), GestureStore.Loaded(templates: [], problem: nil, canSave: true))
         let template = Gestures.template(name: "Snap", recordings: [[Vec3(0, 0, 1), Vec3(0, 1, 1)], [Vec3(0, 0, 1), Vec3(0, 1.2, 1)]])
         try store.save([template])
-        XCTAssertEqual(store.load(), [template])
+        XCTAssertEqual(store.load().templates, [template])
         XCTAssertNotNil(try files.read("Gestures/templates.json"), "in the app's own storage")
     }
 }
@@ -113,6 +126,8 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
     private var waiting: CheckedContinuation<Void, Never>?
     private(set) var runs: [LiveKind] = []
     private var onEvent: (@Sendable (LiveEvent) -> Void)?
+
+    func push(_ event: LiveEvent) { lock.withLock { onEvent }?(event) }
 
     /// Two samples a frame, as the ring sends them, to the running session's model.
     func send(_ samples: [AcmSample]) {
@@ -160,15 +175,19 @@ final class LiveModelTests: XCTestCase {
     private func beat(_ ms: Int, _ valid: Bool = true) -> LiveEvent { .beat(LiveBeat(ibiMs: ms, valid: valid)) }
 
     func testHeartRateIsSmoothedAndSaysWhenBeatsAreInvalid() async {
-        let fake = FakeLive(events: [beat(800), beat(1000), beat(1200), beat(1000), beat(1000), beat(900, false)], end: .timeLimit)
+        let fake = FakeLive(events: [beat(800), beat(1000), beat(1200), beat(1000), beat(1000), beat(900, false)], waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
-        await model.start(.heartRate)
+        let run = Task { await model.start(.heartRate) }
+        while fake.runs.isEmpty { await Task.yield() }
         let page = model.heartRate
         XCTAssertEqual(page.bpm, 60_000 * 5 / 5000, "the last five at the last valid beat; an invalid one leaves it")
         XCTAssertEqual(page.pulses, 5)
-        XCTAssertFalse(page.running)
-        XCTAssertEqual(page.message, "Stopped after 5 minutes.")
-        XCTAssertEqual(fake.runs, [.heartRate])
+        XCTAssertTrue(page.running)
+        model.stop()
+        await run.value
+        XCTAssertNil(model.heartRate.bpm, "no reading stays on the page after the session (nor in the app switcher)")
+        XCTAssertFalse(model.heartRate.running)
+        XCTAssertEqual(model.heartRate.message, "Stopped.")
         let invalid = FakeLive(events: [beat(800)] + (0 ..< 5).map { _ in beat(900, false) }, end: .noBeats)
         let messages = LiveCollected<String?>()
         let watched = LiveModel(make: { invalid }, store: GestureStore(files: LiveMemoryFiles()))
@@ -177,6 +196,22 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(messages.items, ["Hold still…", nil, "Hold still…", "Hold still…", "Hold still…", "Hold still…", "No reading",
                                   LiveModel.notAvailable])
         XCTAssertEqual(watched.heartRate.message, "Live heart rate isn't available from this ring.")
+    }
+
+    /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page
+    /// says so while the session goes on; the next valid beat shows a rate of the new beats only.
+    func testBeatsThatStopHideTheRate() async {
+        let fake = FakeLive(events: [beat(1000), beat(1000), .beatsStopped], waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while fake.runs.isEmpty { await Task.yield() }
+        XCTAssertNil(model.heartRate.bpm)
+        XCTAssertEqual(model.heartRate.message, "No reading")
+        XCTAssertTrue(model.isRunning)
+        fake.push(beat(500))
+        XCTAssertEqual(model.heartRate.bpm, 120, "the old beats are not averaged in")
+        model.stop()
+        await run.value
     }
 
     /// Foreground only: the app going to the background stops the session; so does leaving the screen (the views'
@@ -188,13 +223,14 @@ final class LiveModelTests: XCTestCase {
             let run = Task { await model.start(.motion) }
             while fake.runs.isEmpty { await Task.yield() }
             XCTAssertTrue(model.isRunning)
-            model.phaseChanged(active: true)
-            XCTAssertEqual(fake.stops, 0, "an active scene does not stop it")
-            if path == "background" { model.phaseChanged(active: false) } else { model.stop() }
+            model.phaseChanged(background: false)
+            XCTAssertEqual(fake.stops, 0, "an active or inactive scene does not stop it")
+            if path == "background" { model.phaseChanged(background: true) } else { model.stop() }
             await run.value
             XCTAssertEqual(fake.stops, 1, path)
             XCTAssertFalse(model.isRunning, path)
             XCTAssertEqual(model.motionPage.message, "Stopped.", path)
+            XCTAssertEqual(model.motionPage.trace, [], "\(path): no trace stays on the page")
         }
     }
 
@@ -228,7 +264,7 @@ final class LiveModelTests: XCTestCase {
         teachRun.send(samples)
         XCTAssertNil(model.motionPage.teaching)
         XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap", "Circle"])
-        XCTAssertEqual(GestureStore(files: files).load().map(\.name), ["Circle"], "saved on the phone")
+        XCTAssertEqual(GestureStore(files: files).load().templates.map(\.name), ["Circle"], "saved on the phone")
         XCTAssertEqual(model.motionPage.trace.count, LiveModel.traceLength)
         teachRun.send(liveSamples(seconds: 1.1, circle(0.65)))
         XCTAssertEqual(model.motionPage.flash?.name, "Circle")
@@ -241,7 +277,62 @@ final class LiveModelTests: XCTestCase {
         let next = LiveModel(make: { nil }, store: GestureStore(files: files))
         XCTAssertEqual(next.motionPage.gestures.map(\.name).last, "Circle")
         next.forget("Circle")
-        XCTAssertEqual(GestureStore(files: files).load(), [])
+        XCTAssertEqual(GestureStore(files: files).load().templates, [])
+    }
+
+    /// A name a gesture has, built-in or taught, in any case, is refused with a message, and nothing is taught.
+    func testATakenNameIsRefused() async {
+        let files = LiveMemoryFiles()
+        try! GestureStore(files: files).save([Gestures.template(name: "Circle", recordings: [[Vec3(0, 0, 1), Vec3(0, 1, 1)]])])
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        for name in ["wave", " FLICK ", "Double Tap", "circle"] {
+            model.teach(name)
+            XCTAssertNil(model.motionPage.teaching, name)
+            XCTAssertEqual(model.motionPage.message, "A gesture is already called “\(name.trimmingCharacters(in: .whitespaces))”. Choose another name.")
+        }
+        model.teach("Square")
+        XCTAssertEqual(model.motionPage.teaching, "Do “Square”, then hold still: 0 of 3")
+        XCTAssertEqual(Set(model.motionPage.gestures.map { $0.name.lowercased() }).count, model.motionPage.gestures.count, "ids unique")
+    }
+
+    /// A templates file that does not decode is moved aside before anything is saved, and the owner is told; one that
+    /// cannot be read (or moved) blocks saving, so it is never overwritten.
+    func testAnUnreadableStoreIsNeverOverwritten() async {
+        let garbage = Array("not json".utf8)
+        let files = LiveMemoryFiles()
+        try! files.writeDurably("Gestures/templates.json", garbage)
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        XCTAssertEqual(model.motionPage.message, "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.")
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable.json"), garbage)
+        XCTAssertNil(try files.read("Gestures/templates.json"))
+        for failure in ["read", "rename"] {
+            let blocked = LiveMemoryFiles()
+            try! blocked.writeDurably("Gestures/templates.json", garbage)
+            if failure == "read" { blocked.failReads = true } else { blocked.failRenames = true }
+            let store = GestureStore(files: blocked)
+            XCTAssertFalse(store.load().canSave, failure)
+            let model = LiveModel(make: { nil }, store: store)
+            XCTAssertNotNil(model.motionPage.message, failure)
+            blocked.failReads = false
+            model.forget("anything")   // a save attempt
+            XCTAssertEqual(try blocked.read("Gestures/templates.json"), garbage, "\(failure): not overwritten")
+            XCTAssertEqual(model.motionPage.message, "The gesture is not saved on this phone: it lasts until the app is closed.")
+        }
+    }
+
+    /// Both live screens are hidden unless the app is in front, as the dashboard's are; the app's phase reaches the
+    /// tested `phaseChanged(background:)`.
+    func testTheScreensAreHiddenInTheAppSwitcher() throws {
+        let ui = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI")
+        func source(_ name: String) throws -> String {
+            guard let text = try? String(contentsOf: ui.appendingPathComponent(name), encoding: .utf8) else { throw XCTSkip("\(name) is not readable here") }
+            return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+        let views = try source("LiveViews.swift")
+        XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 2)
+        XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 2,
+                       "each screen's whole content")
+        XCTAssertTrue(try source("OuraRingApp.swift").contains("screens.live.phaseChanged(background: phase == .background)"))
     }
 
     /// The session's line reaches the sync log as written: the scrubber keeps it whole, under "ble".

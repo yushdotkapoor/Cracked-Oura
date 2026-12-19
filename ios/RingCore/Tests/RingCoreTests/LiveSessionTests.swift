@@ -100,10 +100,13 @@ final class LiveParseTests: XCTestCase {
         XCTAssertEqual(summary.line(), "live motion: 120 s, ended: stopped; rate byte 50, 8 frames, 8 samples, 3 seq jumps; "
                        + "off acked, restore status 00")
         var heart = LiveSummary(kind: .heartRate, end: .busy)
-        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, beats 0 valid of 0")
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none")
         heart.count(LiveBeat(ibiMs: 857, valid: true))
         heart.count(LiveBeat(ibiMs: 857, valid: false))
         XCTAssertEqual([heart.beats, heart.validBeats], [2, 1])
+        heart.count(LiveBeat(ibiMs: 857, valid: false))
+        XCTAssertTrue(heart.line().hasSuffix("valid share 0.3"), "1 of 3, one decimal, no counts: \(heart.line())")
+        XCTAssertFalse(heart.line().contains(" of ") || heart.line().contains("beats"), "no counts: \(heart.line())")
     }
 }
 
@@ -153,8 +156,34 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(events.events.first, .beat(LiveBeat(ibiMs: 857, valid: true)))
         XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore])
         XCTAssertFalse(w.ring.heartRateLive, "AUTOMATIC again")
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, beats 350 valid of 350; off acked, restore status 00"), 1,
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0; off acked, restore status 00"), 1,
                        w.log.lines.joined(separator: "\n"))
+    }
+
+    /// Beats that stop after valid ones: `.beatsStopped` 5 s after the last valid beat, the session going on; again after
+    /// the next valid beat stops.
+    func testBeatsThatStopAreSaidAndTheSessionGoesOn() {
+        let w = DrainWorld()
+        let live = w.live()
+        let events = LiveEvents()
+        let box = ResultBox<LiveSummary>()
+        w.sim.spawn { box.set(await live.run(.heartRate, onEvent: { events.add($0) })) }
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertFalse(events.events.contains(.beatsStopped))
+        w.ring.beatsPaused = true
+        w.sim.runUntil(ms: DrainWorld.start + 30_000)
+        XCTAssertEqual(events.events.filter { $0 == .beatsStopped }.count, 1)
+        XCTAssertNil(box.value, "the session goes on")
+        w.ring.beatsPaused = false
+        w.sim.runUntil(ms: DrainWorld.start + 40_000)
+        w.ring.beatsPaused = true
+        w.sim.runUntil(ms: DrainWorld.start + 50_000)
+        XCTAssertEqual(events.events.filter { $0 == .beatsStopped }.count, 2)
+        let last = events.events.lastIndex(of: .beatsStopped)!, valid = events.events.lastIndex(of: .beat(LiveBeat(ibiMs: 857, valid: true)))!
+        XCTAssertLessThan(valid, last)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 60_000)
+        XCTAssertEqual(box.value?.end, .stopped)
     }
 
     func testNoValidBeatFor20SecondsEndsAndRestores() {

@@ -142,7 +142,7 @@ private struct RootView: View {
             case .background: screens.today.phaseChanged(to: .background)
             default: screens.today.phaseChanged(to: .inactive)
             }
-            if phase == .background { screens.live.stop() }   // LIVE-1: live is foreground only
+            screens.live.phaseChanged(background: phase == .background)   // LIVE-1: live is foreground only
         }
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }

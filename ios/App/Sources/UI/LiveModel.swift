@@ -51,6 +51,9 @@ public final class LiveModel: @unchecked Sendable {
     private let store: GestureStore
     private let onDetect: @Sendable () -> Void
     private let lock = NSLock()
+    /// Taken before `lock`, never inside it: one save at a time, each of the templates as they are when it writes.
+    private let saveLock = NSLock()
+    private var canSave: Bool
     private var current: LiveStreaming?
     private var running: LiveKind?
     private var heart = HeartRatePage()
@@ -65,7 +68,10 @@ public final class LiveModel: @unchecked Sendable {
         self.make = make
         self.store = store
         self.onDetect = onDetect
-        recognizer = MotionRecognizer(templates: store.load())
+        let loaded = store.load()
+        recognizer = MotionRecognizer(templates: loaded.templates)
+        canSave = loaded.canSave
+        motion.message = loaded.problem
         motion.gestures = rows()
     }
 
@@ -99,11 +105,13 @@ public final class LiveModel: @unchecked Sendable {
         lock.withLock {
             running = nil
             current = nil
+            recentBeats = []
             let text = Self.text(summary.end, kind)
+            // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
             switch kind {
-            case .heartRate: (heart.running, heart.message) = (false, text)
+            case .heartRate: (heart.running, heart.message, heart.bpm) = (false, text, nil)
             case .motion:
-                (motion.running, motion.message) = (false, text)
+                (motion.running, motion.message, motion.trace) = (false, text, [])
                 if recognizer.teaching != nil {
                     recognizer.cancelTeaching()
                     motion.teaching = nil
@@ -118,16 +126,22 @@ public final class LiveModel: @unchecked Sendable {
         lock.withLock { current }?.stop()
     }
 
-    /// The scene's phase: anything but active stops the session (foreground only).
-    public func phaseChanged(active: Bool) {
-        if !active { stop() }
+    /// The scene's phase (OuraRingApp): the background stops the session (foreground only).
+    public func phaseChanged(background: Bool) {
+        if background { stop() }
     }
 
-    /// The next three motions become the gesture `name`. Needs the Motion session running.
+    /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a
+    /// taught gesture has, in any case, is refused.
     public func teach(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         lock.withLock {
+            let taken = (Gestures.builtIn + recognizer.templates.map(\.name)).contains { $0.lowercased() == trimmed.lowercased() }
+            if taken {
+                motion.message = "A gesture is already called “\(trimmed)”. Choose another name."
+                return
+            }
             recognizer.teach(trimmed)
             motion.teaching = Self.teachingText(trimmed, 0)
         }
@@ -146,8 +160,8 @@ public final class LiveModel: @unchecked Sendable {
         lock.withLock {
             recognizer.forget(name)
             motion.gestures = rows()
-            save()
         }
+        save()
         notify()
     }
 
@@ -156,8 +170,12 @@ public final class LiveModel: @unchecked Sendable {
     private func handle(_ event: LiveEvent) {
         var redraw = false
         var detected = false
+        var taught = false
         lock.withLock {
             switch event {
+            case .beatsStopped:
+                redraw = true
+                (heart.bpm, heart.message, recentBeats) = (nil, "No reading", [])
             case .beat(let beat):
                 redraw = true
                 recentBeats = Array((recentBeats + [beat]).suffix(Self.smoothing))
@@ -187,7 +205,7 @@ public final class LiveModel: @unchecked Sendable {
                     case .taught?:
                         motion.teaching = nil
                         motion.gestures = rows()
-                        save()
+                        taught = true
                         redraw = true
                     case nil:
                         break
@@ -195,12 +213,13 @@ public final class LiveModel: @unchecked Sendable {
                 }
                 if motion.trace.count > Self.traceLength { motion.trace.removeFirst(motion.trace.count - Self.traceLength) }
                 framesSinceRedraw += 1
-                if framesSinceRedraw >= 3 {   // ~16 redraws a second at 50 Hz
+                if framesSinceRedraw >= 3 {   // two samples a frame at 50 Hz: ~8 redraws a second
                     framesSinceRedraw = 0
                     redraw = true
                 }
             }
         }
+        if taught { save() }
         if detected { onDetect() }
         if redraw || detected { notify() }
     }
@@ -211,9 +230,21 @@ public final class LiveModel: @unchecked Sendable {
             + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) }
     }
 
-    /// Under the lock. A template that cannot be saved stays for this run; the screen says so.
+    /// Outside the lock (the write syncs to disk). A template that cannot be saved stays for this run; the screen says so.
     private func save() {
-        do { try store.save(recognizer.templates) } catch { motion.message = "The gesture could not be saved on this phone." }
+        let failed: Bool = saveLock.withLock {
+            let (templates, allowed) = lock.withLock { (recognizer.templates, canSave) }
+            guard allowed else { return true }
+            do {
+                try store.save(templates)
+                return false
+            } catch {
+                return true
+            }
+        }
+        guard failed else { return }
+        lock.withLock { motion.message = "The gesture is not saved on this phone: it lasts until the app is closed." }
+        notify()
     }
 
     /// Under the lock.

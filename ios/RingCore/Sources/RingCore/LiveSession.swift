@@ -73,6 +73,8 @@ public enum LiveKind: String, Sendable {
 public enum LiveEvent: Equatable, Sendable {
     case motion([AcmSample])
     case beat(LiveBeat)
+    /// No valid beat for `LiveSession.staleMs` after one: the shown rate is out of date (the session goes on).
+    case beatsStopped
 }
 
 /// Why a live session ended, or did not start.
@@ -137,7 +139,10 @@ public struct LiveSummary: Equatable, Sendable {
             let rateText = rates.isEmpty ? "none" : rates.sorted().map { "\($0)" }.joined(separator: "/")
             what = "rate byte \(rateText), \(acmFrames) frames, \(acmSamples) samples, \(seqJumps) seq jumps"
         case .heartRate:
-            what = "start status \(startStatus ?? "none"), beats \(validBeats) valid of \(beats)"
+            // A share, not counts: counts and the duration would give the mean heart rate.
+            let tenths = beats == 0 ? 0 : (validBeats * 10 + beats / 2) / beats
+            let share = beats == 0 ? "none" : "\(tenths / 10).\(tenths % 10)"
+            what = "start status \(startStatus ?? "none"), valid share \(share)"
         }
         let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")" } ?? ""
         return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(end.rawValue); \(what)\(stopped)"
@@ -152,6 +157,8 @@ public final class LiveSession: @unchecked Sendable {
     static let rearmMs: UInt64 = 45_000
     /// The live heart rate is "not available" when no valid beat came this long after the start.
     static let noBeatMs: UInt64 = 20_000
+    /// After a valid beat, this long without another sends `.beatsStopped`.
+    static let staleMs: UInt64 = 5_000
     static let replyMs: UInt64 = 2_000
     static let authMs: UInt64 = 5_000
     static let connectTimeoutMs: UInt64 = 30_000
@@ -263,7 +270,8 @@ public final class LiveSession: @unchecked Sendable {
         let limit = link.arm(afterMs: limitMs)
         var rearm = kind == .motion ? link.arm(afterMs: Self.rearmMs) : nil
         var noBeat = kind == .heartRate ? link.arm(afterMs: Self.noBeatMs) : nil
-        defer { for timer in [limit, rearm, noBeat].compactMap({ $0 }) { link.disarm(timer) } }
+        var stale: Int?
+        defer { for timer in [limit, rearm, noBeat, stale].compactMap({ $0 }) { link.disarm(timer) } }
         while true {
             if let asked { return asked }
             switch await link.next() {
@@ -278,9 +286,10 @@ public final class LiveSession: @unchecked Sendable {
                     onEvent(.motion(frame.samples))
                 } else if kind == .heartRate, let beat = LiveParse.beat(bytes) {
                     s.count(beat)
-                    if beat.valid, let timer = noBeat {
-                        link.disarm(timer)
+                    if beat.valid {
+                        for timer in [noBeat, stale].compactMap({ $0 }) { link.disarm(timer) }
                         noBeat = nil
+                        stale = link.arm(afterMs: Self.staleMs)
                     }
                     onEvent(.beat(beat))
                 }
@@ -288,6 +297,9 @@ public final class LiveSession: @unchecked Sendable {
                 return .timeLimit
             case .timeout(let id) where id == noBeat:
                 return .noBeats
+            case .timeout(let id) where id == stale:
+                stale = nil   // armed again by the next valid beat
+                onEvent(.beatsStopped)
             case .timeout(let id) where id == rearm:
                 do {
                     try await sender.send(.liveMotionStart, context: context)

@@ -9,6 +9,8 @@ import SwiftUI
 struct LiveHeartRateView: View {
     let model: LiveModel
     @StateObject private var redraw: Redraw
+    /// Hidden unless the app is in front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
+    @Environment(\.scenePhase) private var scenePhase
 
     init(model: LiveModel) {
         self.model = model
@@ -48,6 +50,8 @@ struct LiveHeartRateView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(Theme.Space.page)
+            .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)
         }
         .background(Theme.Palette.background)
         .onDisappear { model.stop() }
@@ -57,6 +61,8 @@ struct LiveHeartRateView: View {
 struct MotionView: View {
     let model: LiveModel
     @StateObject private var redraw: Redraw
+    /// Hidden unless the app is in front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
+    @Environment(\.scenePhase) private var scenePhase
     @State private var naming = false
     @State private var name = ""
     @State private var lit: String?
@@ -135,6 +141,8 @@ struct MotionView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(Theme.Space.page)
+            .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)
         }
         .background(Theme.Palette.background)
         .onChange(of: page.flashes) { _, _ in

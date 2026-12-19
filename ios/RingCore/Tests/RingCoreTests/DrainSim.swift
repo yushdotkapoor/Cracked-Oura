@@ -388,6 +388,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var acmEveryMs: UInt64 = 40
     /// Whether the ring answers real-time OFF (`07 01 00`).
     var answersOff = true
+    /// While true the ring sends no beat (the hand moved off), the mode staying live.
+    var beatsPaused = false
     /// Daytime heart rate is CONNECTED_LIVE: set by the live start, cleared by the restore; it outlives a disconnect.
     private(set) var heartRateLive = false
     /// The accelerometer streams until this phone time; nil when off. A disconnect stops it.
@@ -674,7 +676,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private func beats(_ gen: Int, ibi: UInt16, validity: UInt8, everyMs: UInt64) {
         clock.schedule(afterMs: everyMs) { [self] in
             guard gen == generation, heartRateLive else { return }
-            continuation?.yield([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, UInt8(ibi & 0xff), validity << 4 | UInt8(ibi >> 8 & 0x0f)])
+            if !beatsPaused { continuation?.yield([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, UInt8(ibi & 0xff), validity << 4 | UInt8(ibi >> 8 & 0x0f)]) }
             beats(gen, ibi: ibi, validity: validity, everyMs: everyMs)
         }
     }
