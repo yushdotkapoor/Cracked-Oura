@@ -223,11 +223,15 @@ public struct GestureStore: Sendable {
             let taken = Set(try files.list(Self.directory))
             let name = (1...).lazy.map(Self.unreadableName).first { !taken.contains($0) }!
             try files.rename(Self.path, Self.directory + "/" + name)
-            try files.syncDirectory(Self.directory)   // the move is durable before a save can replace the file
-            return Loaded(templates: [], problem: "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.", canSave: true)
         } catch {
             return Loaded(templates: [], problem: "Your taught gestures could not be read. New ones are not saved, so the old file is not overwritten.", canSave: false)
         }
+        do {
+            try files.syncDirectory(Self.directory)   // the move is durable before a save can replace the file
+        } catch {
+            return Loaded(templates: [], problem: "Your taught gestures could not be read. Their file was moved aside and kept; new ones are not saved until the app is opened again.", canSave: false)
+        }
+        return Loaded(templates: [], problem: "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.", canSave: true)
     }
 
     public func save(_ templates: [GestureTemplate]) throws {

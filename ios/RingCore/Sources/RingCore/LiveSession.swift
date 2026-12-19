@@ -112,8 +112,8 @@ public struct LiveSummary: Equatable, Sendable {
     /// The status byte of the ring's reply to the live heart rate start (`2f .. 23`), as hex.
     public var startStatus: String?
     public var offAcked: Bool?
-    /// OFF was written (its write did not throw), acked or not. With a restore status of 00 it clears `live_cleanup`:
-    /// the ring's reply to OFF is unverified (the Project Agent's ruling on bac766b).
+    /// OFF was written (answered or timed out), acked or not. With `restoreWritten` it clears `live_cleanup`: the ring's
+    /// reply to OFF is unverified (the Project Agent's ruling on bac766b).
     public var offWritten = false
     /// The restore was written (answered or not). With `offWritten` it clears `live_cleanup`, whatever the restore's
     /// status: every drain sends the restore again after its AUTH (audit 5ac69fe3, N2).
@@ -238,7 +238,9 @@ public final class LiveSession: @unchecked Sendable {
     /// cleanup is pending. `DrainEngine.run` calls it before its own session. A cleanup the gate refuses logs nothing
     /// (audit 5ac69fe3, N4): the drain's own gate decision that follows logs why.
     public func cleanUp() async -> LiveSummary? {
-        guard let pending = try? deps.state.read().rings[serial]?.liveCleanup else { return nil }
+        // A drain pause: as without the flag, the drain's START row skips (delta 99e10647, item 1).
+        guard let state = try? deps.state.read(), state.drainPause == nil, let pending = state.rings[serial]?.liveCleanup
+        else { return nil }
         var start = LiveSummary(kind: LiveKind(rawValue: pending) ?? .motion, end: .busy)
         start.cleanup = true
         return await session(start, prepare: {}) { _, s in

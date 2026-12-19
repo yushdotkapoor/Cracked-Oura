@@ -478,7 +478,7 @@ final class LiveSessionTests: XCTestCase {
 
     /// A cleanup whose OFF and restore are written clears the flag, whatever their replies (rulings on bac766b and in
     /// audit 5ac69fe3, N2). One that fails before them (no nonce) keeps it and ends the wake as the drain would have.
-    func testAFailedCleanupKeepsTheFlag() {
+    func testACleanupThatFailsBeforeOffKeepsTheFlag() {
         let t = DrainWorld()
         t.ring.add(3)
         t.ring.answersOff = false
@@ -544,6 +544,34 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(v.session(), .error(reason: "connect failed"))
         XCTAssertEqual(v.ring.connectCalls, 1, "one connect wait per wake")
         XCTAssertEqual(v.ringState.retryStep, 1)
+    }
+
+    /// Delta 99e10647, item 2: OFF written and the restore timing out (written, no reply) clears the flag.
+    func testARestoreTimeoutStillClearsTheFlag() {
+        let w = DrainWorld()
+        w.ring.add(3)
+        w.ring.restoreSilent = true
+        w.setRing { $0.liveCleanup = "heart rate" }
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status no reply"), 1,
+                       w.log.lines.joined(separator: "\n"))
+    }
+
+    /// Delta 99e10647, item 1: with a drain pause, a pending cleanup changes nothing: no transport call, the drain's
+    /// "latch or drain pause" skip, no back-off, the flag kept.
+    func testADrainPauseSkipsTheCleanupAsTheDrain() {
+        let w = DrainWorld()
+        w.ring.connectMode = .fail
+        w.setRing { $0.liveCleanup = "motion"; $0.retryStep = 0 }
+        try! w.store.update { $0.drainPause = Pause(reason: "x", atMs: 0) }
+        let next = w.ringState.nextAttemptMs
+        XCTAssertEqual(w.session(), .skipped(.other))
+        XCTAssertEqual(w.ring.connectCalls, 0)
+        XCTAssertEqual(w.log.count(containing: "cleanup"), 0)
+        XCTAssertEqual(w.log.count(containing: "skipped: latch or drain pause"), 1, w.log.lines.joined(separator: "\n"))
+        XCTAssertEqual([w.ringState.retryStep, Int(w.ringState.nextAttemptMs - next)], [0, 0])
+        XCTAssertEqual(w.ringState.liveCleanup, "motion")
     }
 
     /// Audit 5ac69fe3, N4: a cleanup the gate refuses (the wizard holds it) logs nothing; the drain's skip line says why.

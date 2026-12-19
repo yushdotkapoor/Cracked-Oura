@@ -201,7 +201,8 @@ final class LiveModelTests: XCTestCase {
         })
         try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
         let live = try XCTUnwrap(w.services.liveStream())
-        let run = Task { await live.run(.motion) { _ in } }
+        let ended = LiveCollected<LiveSummary>()
+        let run = Task { ended.add(await live.run(.motion) { _ in }) }
         await waitUntil("the live session connects") { w.driver.starts.count == 1 }
         w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
         func answer(_ n: Int, _ values: [[UInt8]]) async -> [UInt8] {
@@ -222,7 +223,9 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(off, [0x06, 0x04, 0x00, 0x00, 0x00, 0x00], "the expiry's stop sends OFF")
         let restore = await answer(5, [[0x2f, 0x03, 0x23, 0x02, 0x00]])
         XCTAssertEqual(restore, [0x2f, 0x03, 0x22, 0x02, 0x01], "then the restore")
-        let summary = await run.value
+        await waitUntil("the live session ended") { !ended.items.isEmpty }
+        guard let summary = ended.items.first else { return }   // failed above; `run` is left waiting, not awaited
+        await run.value
         XCTAssertEqual(summary.end, .stopped)
         XCTAssertEqual([summary.offAcked, summary.restoreWritten], [true, true])
         XCTAssertEqual(order.all, ["begin", "end"], "the task ended after OFF and the restore")
@@ -397,7 +400,7 @@ final class LiveModelTests: XCTestCase {
             let loaded = store.load()
             XCTAssertFalse(loaded.canSave, failure)
             if failure == "sync" {   // moved, not known to be durable: nothing is saved in this run
-                XCTAssertNotNil(loaded.problem)
+                XCTAssertEqual(loaded.problem, "Your taught gestures could not be read. Their file was moved aside and kept; new ones are not saved until the app is opened again.")
                 XCTAssertEqual(try blocked.read("Gestures/templates.unreadable-1.json"), garbage)
                 continue
             }
